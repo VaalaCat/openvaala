@@ -1,0 +1,1 @@
+import{ot as e}from"./paths-CTXO_wol.js";var t={reasoning:!0,tools:!0,agentMessages:!0},n=e(`openvaala.processAggregation`,t,{encode:JSON.stringify,decode:r});function r(e){try{let t=JSON.parse(e);return{reasoning:t?.reasoning!==!1,tools:t?.tools!==!1,agentMessages:t?.agentMessages!==!1}}catch{return t}}export{t as n,n as t};

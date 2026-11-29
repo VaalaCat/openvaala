@@ -1,0 +1,1 @@
+import{r as e}from"./clsx-C5NLMtLp.js";import{_a as t}from"./paths-CTXO_wol.js";var n=e();function r({className:e,...r}){return(0,n.jsx)(`div`,{"data-slot":`skeleton`,className:t(`animate-pulse rounded-none bg-muted`,e),...r})}export{r as t};
