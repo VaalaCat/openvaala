@@ -21,6 +21,14 @@ export interface ServerEntry {
   nodeAddr?: string
 }
 
+// World 档案以公钥标识，直连档案以 URL 标识。
+export function getServerIdentityKey(entry: {
+  url: string
+  worldTarget?: WorldTarget
+}): string {
+  return entry.worldTarget ? "world:" + entry.worldTarget.public_key : entry.url
+}
+
 export type ParseServerInputError =
   "required" | "invalid" | "unsupportedScheme" | "missingHost"
 
@@ -200,7 +208,7 @@ export function upsertServer(input: {
   url: string
   token: string
   name?: string
-}): void {
+}): string | undefined {
   const servers = $servers.get()
   const parsed = parseServerInput(input.url, input.token)
   if (!parsed.ok) return
@@ -212,13 +220,42 @@ export function upsertServer(input: {
     )
   const matchURL = existing?.url ?? parsed.url
   const sameServer = key ? key === existing?.publicKey : matchURL === parsed.url
+  let url = parsed.url
+  if (parsed.worldTarget && existing && sameServer && matchURL !== url) {
+    const target = parsed.worldTarget
+    const savedEntries = parseWorldLink(existing.url).target.entries
+    const direct = [
+      ...new Set([
+        ...(target.entries.direct_urls ?? []),
+        ...(savedEntries.direct_urls ?? []),
+      ]),
+    ]
+    const relays = [
+      ...new Set([
+        ...(target.entries.relays ?? []),
+        ...(savedEntries.relays ?? []),
+      ]),
+    ]
+    target.entries = {
+      ...(direct.length ? { direct_urls: direct } : {}),
+      ...(relays.length ? { relays } : {}),
+    }
+    const bytes = new TextEncoder().encode(JSON.stringify(target))
+    const payload = btoa(
+      Array.from(bytes, (byte) => String.fromCharCode(byte)).join("")
+    )
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "")
+    url = url.slice(0, url.indexOf("#world=")) + "#world=" + payload
+  }
   const name = input.name === undefined ? existing?.name : input.name.trim()
   const nextEntry: ServerEntry = {
-    url: parsed.url,
+    url,
     token: parsed.token,
     ...(key ? { publicKey: key } : {}),
     ...(name ? { name } : {}),
-    ...(matchURL === parsed.url ? { nodeAddr: existing?.nodeAddr } : {}),
+    ...(sameServer ? { nodeAddr: existing?.nodeAddr } : {}),
     ...(existing?.serverID && sameServer
       ? { serverID: existing.serverID }
       : {}),
@@ -226,7 +263,7 @@ export function upsertServer(input: {
   const filtered = servers.filter(
     (server) =>
       server.url !== matchURL &&
-      server.url !== parsed.url &&
+      server.url !== url &&
       (!key || server.publicKey !== key)
   )
   const existingIndex = servers.findIndex((server) => server.url === matchURL)
@@ -237,8 +274,9 @@ export function upsertServer(input: {
   } else {
     $servers.set([...filtered, nextEntry])
   }
-  if ($activeServerURL.get() === matchURL && matchURL !== parsed.url)
-    $activeServerURL.set(parsed.url)
+  if ($activeServerURL.get() === matchURL && matchURL !== url)
+    $activeServerURL.set(url)
+  return url
 }
 
 // 删除一条远端服务器档案；如果它正是当前活跃服务器，自动退回默认页服务器
@@ -286,6 +324,41 @@ export function saveServerNodeAddress(url: string, nodeAddr: string): void {
   const servers = $servers.get()
   if (servers.some((s) => s.url === url && s.nodeAddr !== nodeAddr))
     $servers.set(servers.map((s) => (s.url === url ? { ...s, nodeAddr } : s)))
+}
+
+// 用节点返回的最新入口更新同公钥的档案和下一次拨号目标。
+export function syncWorldServerTarget(
+  connection: ServerConnection,
+  remoteAccessURL?: string
+): void {
+  // 1. 解析节点链接，核对公钥和当前页面的档案地址。
+  const { url, worldTarget } = connection.entry
+  if (!worldTarget || !remoteAccessURL) return
+
+  let parsed: ReturnType<typeof parseWorldLink>
+  try {
+    parsed = parseWorldLink(remoteAccessURL)
+  } catch {
+    return
+  }
+  if (parsed.target.public_key !== worldTarget.public_key) return
+
+  const fragment = parsed.url.slice(parsed.url.indexOf("#world="))
+  const nextURL = window.location.origin + "/web/v1/" + fragment
+  if (nextURL === url) return
+
+  // 2. 写回档案、当前选择和下次拨号目标。
+  $servers.set(
+    $servers
+      .get()
+      .map((server) =>
+        server.publicKey === worldTarget.public_key
+          ? { ...server, url: nextURL }
+          : server
+      )
+  )
+  if ($activeServerURL.get() === url) $activeServerURL.set(nextURL)
+  connection.updateWorldTarget(nextURL, parsed.target)
 }
 
 // 用独立临时连接测试目标地址的连通性、Token 和协议版本，结束后立即断开，不影响当前主连接

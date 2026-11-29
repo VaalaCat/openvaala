@@ -1,5 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
+import { ServerConnection } from "./server-connection"
+import { parseWorldLink } from "./world-transport"
 import {
   $activeServerURL,
   $servers,
@@ -8,6 +10,7 @@ import {
   parseServerInput,
   removeServer,
   setActiveServerURL,
+  syncWorldServerTarget,
   takeTokenFromHash,
   upsertServer,
 } from "./servers"
@@ -28,6 +31,184 @@ test("takeTokenFromHash reads the token written by openvaala web", () => {
   ]
   for (const { name, hash, want } of cases)
     assert.equal(takeTokenFromHash(hash), want, name)
+})
+
+test("World imports keep known fallback entries until the node publishes its routes", (t) => {
+  const origin = "https://browser.example"
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { location: { origin } },
+  })
+  const originalServers = $servers.get()
+  const originalActiveURL = $activeServerURL.get()
+  t.after(() => {
+    $servers.set(originalServers)
+    $activeServerURL.set(originalActiveURL)
+    if (originalWindow)
+      Object.defineProperty(globalThis, "window", originalWindow)
+    else Reflect.deleteProperty(globalThis, "window")
+  })
+
+  const publicKey = Buffer.alloc(32).toString("base64")
+  const link = (names: string[]) => {
+    const target = {
+      public_key: publicKey,
+      name: "工作站",
+      entries: {
+        direct_urls: names.map((name) => `https://direct-${name}.example`),
+        relays: names.map((name) => `https://relay-${name}.example`),
+      },
+    }
+    return `${origin}/web/v1/#world=${Buffer.from(JSON.stringify(target)).toString("base64url")}`
+  }
+
+  for (const { imported, token, routes } of [
+    { imported: ["a"], token: "original", routes: ["a", "b"] },
+    { imported: ["c", "b"], token: "new", routes: ["c", "b", "a"] },
+  ]) {
+    const profile = {
+      url: link(["a"]),
+      token: "original",
+      publicKey,
+      nodeAddr: "studio@world.test",
+    }
+    $servers.set([profile])
+    $activeServerURL.set(profile.url)
+    syncWorldServerTarget(
+      new ServerConnection({ ...profile }),
+      link(["a", "b"])
+    )
+
+    const savedURL = upsertServer({
+      url: `${link(imported)}&token=${token}`,
+      token: "fallback",
+    })
+
+    assert.ok(savedURL)
+    assert.equal($activeServerURL.get(), savedURL)
+    const entries = parseWorldLink(savedURL).target.entries
+    assert.deepEqual(entries, parseWorldLink(link(routes)).target.entries)
+    const saved = $servers.get()[0]
+    assert.deepEqual(saved, { ...profile, url: savedURL, token })
+
+    const connection = new ServerConnection({ ...saved })
+    syncWorldServerTarget(connection, link(["b"]))
+    assert.deepEqual($servers.get(), [{ ...profile, url: link(["b"]), token }])
+    assert.equal($activeServerURL.get(), link(["b"]))
+  }
+})
+
+test("syncWorldServerTarget replaces only the entries of the same World profile", (t) => {
+  const origin = "https://browser.example"
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { location: { origin } },
+  })
+  const originalServers = $servers.get()
+  const originalActiveURL = $activeServerURL.get()
+  t.after(() => {
+    $servers.set(originalServers)
+    $activeServerURL.set(originalActiveURL)
+    if (originalWindow)
+      Object.defineProperty(globalThis, "window", originalWindow)
+    else Reflect.deleteProperty(globalThis, "window")
+  })
+
+  const publicKey = Buffer.alloc(32).toString("base64")
+  const oldTarget = {
+    public_key: publicKey,
+    entries: { relays: ["https://old.example"] },
+  }
+  const newTarget = {
+    public_key: publicKey,
+    entries: { relays: ["https://new.example"] },
+  }
+  const makeURL = (page: string, target: typeof oldTarget) =>
+    `${page}/web/v1/#world=${Buffer.from(JSON.stringify(target)).toString("base64url")}`
+  const oldURL = makeURL(origin, oldTarget)
+  const newURL = makeURL(origin, newTarget)
+  const advertisedURL =
+    makeURL("https://new.example", newTarget) + "&token=other"
+  const directURL = "wss://node.example/api/v1/openvaala"
+  const direct = { url: directURL, token: "direct-token" }
+  const profile = {
+    url: oldURL,
+    token: "saved-token",
+    publicKey,
+    name: "Studio",
+    serverID: "srv",
+    nodeAddr: "studio@world.test",
+  }
+
+  for (const { name, url, remoteAccessURL, changes } of [
+    {
+      name: "同公钥替换入口",
+      url: oldURL,
+      remoteAccessURL: advertisedURL,
+      changes: true,
+    },
+    {
+      name: "不同公钥",
+      url: oldURL,
+      remoteAccessURL: makeURL(origin, {
+        ...newTarget,
+        public_key: Buffer.alloc(32, 1).toString("base64"),
+      }),
+      changes: false,
+    },
+    {
+      name: "普通直连",
+      url: directURL,
+      remoteAccessURL: advertisedURL,
+      changes: false,
+    },
+    {
+      name: "入口无变化",
+      url: oldURL,
+      remoteAccessURL:
+        makeURL("https://old.example", oldTarget) + "&token=other",
+      changes: false,
+    },
+    {
+      name: "链接无效",
+      url: oldURL,
+      remoteAccessURL: `${origin}/web/v1/#world=invalid`,
+      changes: false,
+    },
+    {
+      name: "状态没有链接",
+      url: oldURL,
+      remoteAccessURL: undefined,
+      changes: false,
+    },
+  ]) {
+    const saved = [profile, direct]
+    $servers.set(saved)
+    $activeServerURL.set(url)
+    const connection = new ServerConnection(
+      url === directURL ? { ...direct } : { ...profile }
+    )
+    const previousTarget = connection.entry.worldTarget
+
+    syncWorldServerTarget(connection, remoteAccessURL)
+
+    assert.equal(connection.entry.url, changes ? newURL : url, name)
+    assert.deepEqual(
+      connection.entry.worldTarget,
+      changes ? newTarget : previousTarget,
+      name
+    )
+    assert.equal($activeServerURL.get(), changes ? newURL : url, name)
+    if (changes)
+      assert.deepEqual(
+        $servers.get(),
+        [{ ...profile, url: newURL }, direct],
+        name
+      )
+    else assert.strictEqual($servers.get(), saved, name)
+  }
 })
 
 test("getPageServerURL follows the page protocol and host", () => {

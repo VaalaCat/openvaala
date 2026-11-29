@@ -2,6 +2,7 @@ import type {
   Content,
   ExecutorSettings,
   Message,
+  NodeStatus,
 } from "../src/lib/api/protocol.gen"
 import { createServer } from "node:net"
 import { promisify } from "node:util"
@@ -122,6 +123,8 @@ export class WebUIFixture {
       token: string
       url: string
       relay: string
+      replacementRelay?: string
+      stopRelay: () => Promise<void>
       card: string
       adminToken: string
       joinNode: (
@@ -140,6 +143,7 @@ export class WebUIFixture {
       nodeName = "b",
       publicDefault = false,
       withoutModels = false,
+      replacementRelayMode = undefined as "attached" | "standby" | undefined,
     } = {}
   ) {
     const binary = process.env.OPENVAALA_BINARY!
@@ -230,11 +234,30 @@ export class WebUIFixture {
           },
         })
       )
-      await start(
+      const relayProcess = await start(
         relayHome,
         ["world", "serve", "--listen", relayAddress],
         relay + "/world/v1/healthz"
       )
+      let replacementRelay: string | undefined
+      if (replacementRelayMode) {
+        const replacementHome = path.join(root, "replacement-relay")
+        await mkdir(replacementHome)
+        await writeFile(
+          path.join(replacementHome, "config.yaml"),
+          "world: {relay_mode: public}"
+        )
+        const replacementAddress = await address()
+        replacementRelay = "http://" + replacementAddress
+        await start(
+          replacementHome,
+          ["world", "serve", "--listen", replacementAddress],
+          replacementRelay + "/world/v1/healthz"
+        )
+      }
+      const relays = [relay]
+      if (replacementRelay && replacementRelayMode === "attached")
+        relays.push(replacementRelay)
       // 网页和配对端点分开监听，以便仅停止网页进程。
       const webHome = path.join(root, "web")
       await mkdir(webHome)
@@ -259,7 +282,7 @@ world:
   server: {enabled: true, domain: ${domainName}, admin_token: ${admin}}
   web_url: ${webURL}
   relay_mode: off
-  relays: [${relay}]
+  relays: [${relays.join(", ")}]
   node: ${publicDefault ? "{advertise_targets: [{name: default, visibility: public}]}" : "{}"}
 `
       )
@@ -303,9 +326,21 @@ models: {default: {context_window: 32000}}
             url.replace("http", "ws") + "/api/v1/openvaala",
             "--json"
           )
-          const status = JSON.parse(stdout)
-          link = status.remote_access_url
-          return joinDomain ? status.relay_attachments?.[1]?.connected : status.remote_access_relays?.[0]?.connected
+          const status: NodeStatus = JSON.parse(stdout)
+          link = status.remote_access_url ?? ""
+          const attachments = joinDomain
+            ? status.relay_attachments
+            : status.remote_access_relays
+          return (
+            !!link &&
+            relays.every((relay) =>
+              attachments?.some(
+                (attachment) =>
+                  attachment.url === relay.replace("http:", "ws:") &&
+                  attachment.connected
+              )
+            )
+          )
         })
         .toBe(true)
       const domain = {
@@ -318,6 +353,8 @@ models: {default: {context_window: 32000}}
         token,
         url,
         relay,
+        replacementRelay,
+        stopRelay: () => stop(relayProcess),
         adminToken: admin,
         joinNode: async (controlURL, owner, name, tags, reusable = true) => {
           const nodeHome = await mkdtemp(path.join(root, "member-"))

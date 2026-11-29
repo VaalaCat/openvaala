@@ -143,6 +143,12 @@ export class ServerConnection {
     this.deps = deps
   }
 
+  // 更新下次拨号使用的 World 入口，沿用当前连接和订阅。
+  updateWorldTarget(url: string, worldTarget: WorldTarget): void {
+    this.entry.url = url
+    this.entry.worldTarget = worldTarget
+  }
+
   // 建立连接并保持到返回的函数被调用；断线按退避重连
   run(): () => void {
     // 1. 登记这一次运行并开始连接。
@@ -326,6 +332,7 @@ export class ServerConnection {
             "world/admin/createToken",
             "server/resetToken",
             "world/getStatus",
+            "config/setWorld",
           ].includes(pending.method)
           ? undefined
           : message,

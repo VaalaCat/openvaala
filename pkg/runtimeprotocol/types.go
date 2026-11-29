@@ -867,7 +867,8 @@ type SetWorldParams struct {
 }
 
 type SetWorldResult struct {
-	Restarting bool `json:"restarting"`
+	Restarting      bool   `json:"restarting"`
+	RemoteAccessURL string `json:"remote_access_url,omitempty"`
 }
 
 // ── World 通知参数 ──

@@ -19,6 +19,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/VaalaCat/openvaala/pkg/storage"
+	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/world"
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
 )
@@ -1684,6 +1685,7 @@ func handleGetWorld(_ context.Context, c *serverConnection, _ *runtimeprotocol.E
 }
 
 func handleSetWorld(ctx context.Context, c *serverConnection, p *runtimeprotocol.SetWorldParams) (response *runtimeprotocol.SetWorldResult, err error) {
+	// 1. 串行保存配置，失败时释放写入资格。
 	select {
 	case c.worldConfigWrite <- struct{}{}:
 	case <-ctx.Done():
@@ -1694,6 +1696,7 @@ func handleSetWorld(ctx context.Context, c *serverConnection, p *runtimeprotocol
 			<-c.worldConfigWrite
 		}
 	}()
+	// 2. 校验设置，并在入域时用控制面确认的身份保存节点。
 	saved, err := c.configuration.GetWorldSettings()
 	if err != nil {
 		return nil, err
@@ -1732,7 +1735,31 @@ func handleSetWorld(ctx context.Context, c *serverConnection, p *runtimeprotocol
 		return nil, err
 	}
 	c.restartAfterResponse = &ServeRestartRequest{ArchiveWorldServer: archive}
-	return &runtimeprotocol.SetWorldResult{Restarting: true}, nil
+	// 3. 按重启时读取的配置生成链接，生成失败时仍完成重启。
+	response = &runtimeprotocol.SetWorldResult{Restarting: true}
+	response.RemoteAccessURL, err = getNextRemoteAccessURL(c)
+	if err != nil {
+		telemetry.GetLogger(ctx).Warn("cannot generate the remote access URL after saving World settings", "error", err)
+	}
+	return response, nil
+}
+
+// getNextRemoteAccessURL 从已保存的配置读取重启后生效的入口和节点身份。
+func getNextRemoteAccessURL(c *serverConnection) (string, error) {
+	// 1. 重新读取设置，包含入域后的注册结果及本次启动参数的覆盖值。
+	next, err := c.configuration.GetWorldConfig()
+	if err != nil {
+		return "", err
+	}
+	if !next.RemoteAccess.Enabled || len(next.GetRemoteAccessRelays()) == 0 {
+		return "", nil
+	}
+	// 2. 首次开启时提前保存身份，重启后继续使用同一公钥。
+	identity, err := world.LoadOrCreateIdentity(c.worldIdentityPath)
+	if err != nil {
+		return "", err
+	}
+	return next.GetRemoteAccessURL(identity.SignPublic, c.token)
 }
 
 func handleResetToken(_ context.Context, c *serverConnection, _ *runtimeprotocol.EmptyParams) (*runtimeprotocol.ResetTokenResult, error) {

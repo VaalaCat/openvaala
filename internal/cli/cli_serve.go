@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -167,14 +166,7 @@ func runServeOnce(ctx context.Context, args *AppArgs) (restart *runtimeserver.Se
 		publicRelay.RegisterRoutes(engine)
 	}
 	remote := args.Config.World.RemoteAccess
-	publicRelays := args.Config.World.Relays
-	if nodeCfg.Enabled && worldServer != nil && args.Config.World.Server.Domain == nodeCfg.Domain && args.Config.World.GetRelayMode() != "public" {
-		home, _ := world.GetWorldSocketURL(nodeCfg.ServerURL, "")
-		publicRelays = slices.DeleteFunc(slices.Clone(publicRelays), func(raw string) bool {
-			base, _ := world.GetWorldSocketURL(raw, "")
-			return base == home
-		})
-	}
+	publicRelays := args.Config.World.GetRemoteAccessRelays()
 	if remote.Name == "" && nodeCfg.Enabled {
 		remote.Name, _ = os.Hostname()
 	}
@@ -193,7 +185,7 @@ func runServeOnce(ctx context.Context, args *AppArgs) (restart *runtimeserver.Se
 		nodeOpt := world.NewWorldNodeOpt(database.Record(), identity, nodeCfg.Name, nodeCfg.Domain, nodeCfg.ServerURL)
 		nodeOpt.DirectURLs, nodeOpt.DefaultTarget, nodeOpt.AdvertiseTargets = nodeCfg.DirectURLs, nodeCfg.DefaultTarget, nodeCfg.AdvertiseTargets
 		nodeOpt.RemoteAccessName = remote.Name
-		nodeOpt.WebURL = args.Config.World.WebURL
+		nodeOpt.WebURL = world.SelectRemoteAccessPage(args.Config.World.WebURL, publicRelays, args.Config.World.Node.DirectURLs)
 		nodeOpt.Relays = publicRelays
 		nodeOpt.Telemetry = tel
 		node, err = world.NewWorldNode(nodeOpt)
@@ -232,7 +224,7 @@ func runServeOnce(ctx context.Context, args *AppArgs) (restart *runtimeserver.Se
 		serverOpt.RegisteredNode = world.Address{Node: nodeCfg.Name, Domain: nodeCfg.Domain}
 	}
 	serverOpt.RemoteAccessRelays = publicRelays
-	serverOpt.RemoteAccessWebURL = world.SelectRemoteAccessPage(args.Config.World.WebURL, publicRelays, nodeCfg.DirectURLs)
+	serverOpt.RemoteAccessWebURL = world.SelectRemoteAccessPage(args.Config.World.WebURL, publicRelays, nil)
 	serverOpt.WorldRunning = runtimeprotocol.WorldRunning{RemoteAccessEnabled: remote.Enabled, NodeEnabled: node != nil, ServerEnabled: worldServer != nil}
 	serverOpt.WorldNode, serverOpt.WorldServer = node, worldServer
 	serverOpt.WorldIdentityPath = filepath.Join(dataDirectory, "world", "identity.json")
@@ -389,7 +381,8 @@ func writeRuntimeServerFile(cfg *config.Config, listener net.Listener) (RuntimeS
 		}
 	}
 	// 3. 按实际绑定的地址生成连接 URL，监听全部网卡时改用 127.0.0.1。
-	host, port, err := net.SplitHostPort(listener.Addr().String())
+	listen := listener.Addr().String()
+	host, port, err := net.SplitHostPort(listen)
 	if err != nil {
 		return RuntimeServerConnection{}, err
 	}
@@ -399,6 +392,7 @@ func writeRuntimeServerFile(cfg *config.Config, listener net.Listener) (RuntimeS
 	file := RuntimeServerConnection{
 		ResetFor: resetFor,
 		URL:      "ws://" + net.JoinHostPort(host, port) + "/api/v1/openvaala",
+		Listen:   listen,
 		Token:    token,
 		ServerID: serverID,
 	}

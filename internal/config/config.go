@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -77,6 +78,8 @@ type Config struct {
 	Server *struct {
 		// Listen 是 Runtime Server 的监听地址；局域网访问时设为 0.0.0.0:<port>。
 		Listen string `mapstructure:"listen" yaml:"listen" default:"127.0.0.1:8790"`
+		// PublicURL 是浏览器通过反向代理访问 Runtime 的页面来源。
+		PublicURL string `mapstructure:"public_url" yaml:"public_url"`
 		// Token 是 Runtime Server 的访问令牌，明文保存；为空时 serve 生成并复用 runtime-server.yaml 里的 token。
 		Token string `mapstructure:"token" yaml:"token"`
 		// WorkspaceDirectory 是新对话没指定目录时 local Executor 用的目录；为空时用 serve 的启动目录。支持 ~/ 开头。
@@ -368,6 +371,11 @@ func (cfg *Config) Validate() error {
 	}
 	if strings.TrimSpace(cfg.Server.Listen) == "" {
 		return errors.New("server.listen must not be empty")
+	}
+	if cfg.Server.PublicURL != "" {
+		if _, err := world.ParseWebOrigin(cfg.Server.PublicURL); err != nil {
+			return fmt.Errorf("server.public_url: %w", err)
+		}
 	}
 	if cfg.Server.ConversationIdleTimeout < 0 {
 		return errors.New("server.conversation_idle_timeout must not be negative")
@@ -973,7 +981,7 @@ func (cfg *Config) loadDefinitions(home string) error {
 	return nil
 }
 
-// WorldNodeWithDefaults 补齐域内通告目标，不依赖宿主的 Agent 定义。
+// WorldNodeWithDefaults 补齐运行时的域内通告目标和直连入口。
 func (cfg *Config) WorldNodeWithDefaults() WorldNodeConfig {
 	node := cfg.World.Node
 	// 1. 未通告目标时补齐默认 Agent，仅通告 default 且未指定默认目标时使用 default。
@@ -983,6 +991,8 @@ func (cfg *Config) WorldNodeWithDefaults() WorldNodeConfig {
 	} else if node.DefaultTarget == "" && len(node.AdvertiseTargets) == 1 && node.AdvertiseTargets[0].Name == "default" {
 		node.DefaultTarget = "default"
 	}
+	// 2. 配置加载时已校验直连入口，发布时使用规范化的拨号地址。
+	node.DirectURLs, _ = getWorldDirectURLs(node.DirectURLs)
 	return node
 }
 
@@ -1355,4 +1365,61 @@ func (w WorldConfig) GetRelayMode() string {
 		return "domain"
 	}
 	return "off"
+}
+
+// GetRemoteAccessRelays 返回对外开放的 relay 入口，跳过同进程受域限制的控制面。
+func (w WorldConfig) GetRemoteAccessRelays() []string {
+	// 1. 公开 relay 模式下，控制面入口也可供独立 Runtime 挂靠。
+	if !w.Server.Enabled || w.GetRelayMode() == "public" {
+		return w.Relays
+	}
+	// 2. 无论节点是否入域，都排除本控制面的公开地址和同域节点的控制面地址。
+	public, _ := world.GetWorldSocketURL(w.Server.PublicURL, "")
+	var home string
+	if w.Node.Domain == w.Server.Domain {
+		home, _ = world.GetWorldSocketURL(w.Node.ServerURL, "")
+	}
+	return slices.DeleteFunc(slices.Clone(w.Relays), func(raw string) bool {
+		base, _ := world.GetWorldSocketURL(raw, "")
+		return base != "" && (base == public || base == home)
+	})
+}
+
+// GetRemoteAccessURL 生成下次启动后的远程访问链接，未开启或没有公开 relay 时返回空串。
+func (w WorldConfig) GetRemoteAccessURL(publicKey ed25519.PublicKey, token string) (string, error) {
+	// 1. 仅在启动会启用远程 RPC 时生成链接。
+	publicRelays := w.GetRemoteAccessRelays()
+	if !w.RemoteAccess.Enabled || len(publicRelays) == 0 {
+		return "", nil
+	}
+	name := w.RemoteAccess.Name
+	if name == "" {
+		name, _ = os.Hostname()
+	}
+	target := world.RemoteAccessTarget{Name: name, PublicKey: publicKey, Token: token}
+	relays := publicRelays
+	var directURLs []string
+	if w.Node.Enabled {
+		target.Node, target.Domain = w.Node.Name, w.Node.Domain
+		directURLs = w.Node.DirectURLs
+		relays = append([]string{w.Node.ServerURL}, publicRelays...)
+	}
+
+	// 2. 先选择页面，再规范化公布给客户端的拨号入口，保留 relay 拨号顺序。
+	page := world.SelectRemoteAccessPage(w.WebURL, publicRelays, directURLs)
+	for _, raw := range relays {
+		base, err := world.GetWorldSocketURL(raw, "")
+		if err != nil {
+			return "", err
+		}
+		if !slices.Contains(target.Entries.Relays, base) {
+			target.Entries.Relays = append(target.Entries.Relays, base)
+		}
+	}
+	var err error
+	target.Entries.DirectURLs, err = getWorldDirectURLs(directURLs)
+	if err != nil {
+		return "", err
+	}
+	return world.FormatRemoteAccessURL(page, target)
 }

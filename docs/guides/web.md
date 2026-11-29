@@ -12,7 +12,7 @@ The web UI is served by the runtime server itself, so it shows the same conversa
 openvaala web
 ```
 
-This prints an address like `http://127.0.0.1:8790/web/v1/#token=…` and tries to open it in your browser. If the local runtime server is not running, `openvaala web` starts it and leaves it running until you run `openvaala serve stop`.
+This prints the local address with its Token and any available public, World remote access, or LAN addresses. It tries to open your browser in a desktop session. On SSH and headless Linux it only prints the links. If the local runtime server is not running, `openvaala web` starts it and leaves it running until you run `openvaala serve stop`.
 
 The web UI is built into GitHub Release binaries, into `go install` of a published version, and into the desktop app. `go install` of `@main` does not include it, and the page shows *web UI is not built into this binary*; see [Install](../getting-started/install.md).
 
@@ -87,6 +87,10 @@ The web UI is laid out for small screens too, so you can check on a long task, a
 
 On the machine running serve, open **Settings → World → Local → Remote access**, turn it on, then save and restart. When the relay shows connected, scan the QR code on your phone to open your conversations. Keep the link private because it grants control of the machine. After a token reset, scan again or paste the new link.
 
+You can also run `openvaala web --qr` on the Runtime machine and scan the terminal QR code once the remote entry is ready. If you configured a reverse proxy, the QR code uses the `Public:` link first.
+
+To replace a relay, add the new relay alongside the old one, save, and wait for the Runtime to restart. Open the node in each browser where it is already saved so each browser can sync the latest entries. Then remove the old relay. Browsers that missed the overlap need to scan or paste a fresh link. If you replace the relay in one step from the remote settings page, that browser receives the new link before the restart and uses it to reconnect. If the old relay also hosts the Web UI and you have no separate `world.web_url`, set a stable `world.web_url` and open the Web UI there before taking the old site offline. Reloading the old site after shutdown will fail to load the page.
+
 ## Access from another machine
 
 By default the runtime server only listens on `127.0.0.1`. To use the web UI from another computer on a network you trust:
@@ -105,7 +109,7 @@ By default the runtime server only listens on `127.0.0.1`. To use the web UI fro
    openvaala serve
    ```
 
-3. In another terminal on the server, run `openvaala web`. Besides the local address it prints a `Network:` address for each of the server's IPv4 addresses. Open one of those in a browser on the other machine.
+3. In another terminal on the server, run `openvaala web`. Besides the local address, it lists candidate LAN IPv4 addresses under `Network:`. Open one of those in a browser on the other machine.
 
 This is plain HTTP: the token and everything you do travel unencrypted. Only do this on a network you trust.
 
@@ -143,7 +147,7 @@ server {
 }
 ```
 
-Then open `https://openvaala.example.com/web/v1/#token=<token>`. The page connects back over `wss://` automatically. `openvaala web` prints the local address with the token; you can also set a fixed `server.token` in the configuration.
+Set `server.public_url: https://openvaala.example.com` in your configuration, run `openvaala web`, and copy the `Public:` link into your browser. The page connects back over `wss://` automatically.
 
 Other clients can use the same proxy: set `client.url: wss://openvaala.example.com/api/v1/openvaala` and `client.token` on your laptop to run the terminal UI, an editor or Codex against that server. See [Configuration → client](../configuration/overview.md#client).
 

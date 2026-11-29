@@ -129,6 +129,7 @@ telemetry:
 这些设置属于 `openvaala serve`，也就是 Runtime 服务。
 
 - `listen`：监听的 `host:port`。默认只接受本机连接。用 `0.0.0.0:8790` 可以接受网络里其他机器的连接；改之前先看 [Web 界面](../guides/web.md#从另一台机器访问)。
+- `public_url`：浏览器通过反向代理访问 Runtime 的 origin，例如 `https://openvaala.example.com`。只填 HTTP(S) 协议、主机和可选端口，可带结尾斜杠。`openvaala web` 每次读取它并生成 `Public:` 链接。
 - `token`：客户端必须出示的访问 token，以明文保存。为空时，serve 沿用 `~/.local/state/openvaala/runtime-server.yaml` 里的 token，第一次启动时随机生成一个。客户端通过 `Authorization: Bearer <token>` 请求头或 `?token=` 查询参数发送它。本机客户端会从那个文件读取，所以只有想要固定 token 时才需要设置。
 - `workspace_directory`：新对话没指定工作目录时，`local` Executor 用的目录。必须是绝对路径，或者以 `~/` 开头。为空时，serve 用它的启动目录。由客户端自动拉起的 Runtime 服务，启动目录是你的主目录。
 - `conversation_idle_timeout`：已保存的对话没人查看、没有 Turn 或后台命令在运行时，等多久由 serve 停止。对话记录不受影响，下次打开时重新加载，MCP server 也会重新连接。默认 `30m`，写 `0s` 表示不停止。改了它要重启 serve，重新加载不会生效。

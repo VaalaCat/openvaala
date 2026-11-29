@@ -2170,3 +2170,74 @@ func TestRemoteAccessOnboarding(t *testing.T) {
 		}
 	}
 }
+
+// TestWorldRemoteAccessRelayReplacement 验证经旧 relay 保存新入口后，回传的链接可以在重启后连接。
+func TestWorldRemoteAccessRelayReplacement(t *testing.T) {
+	// 1. 启动两个公开 relay，Runtime 最初只挂靠旧 relay。
+	startRelay := func(name string) (*httptest.Server, func()) {
+		router := gin.New()
+		relay := worldserver.NewRelay(nil)
+		relay.RegisterRoutes(router)
+		stop := runFederationService(t, name, relay.Run)
+		server := httptest.NewServer(router)
+		t.Cleanup(server.Close)
+		return server, stop
+	}
+	oldRelay, stopOld := startRelay("old relay")
+	newRelay, _ := startRelay("new relay")
+	model := newE2EModel(t)
+	f := &conversationManagementFixture{binary: buildOpenVaala(t), config: writeE2EConfig(t, model.server.URL), model: model}
+	appendE2EConfig(t, f.config, fmt.Sprintf("\nworld:\n  remote_access: {enabled: true}\n  relays: [%q]\n", oldRelay.URL))
+	f.startServe(t)
+	t.Cleanup(f.stopControl)
+	ctx, cancel := context.WithTimeout(t.Context(), e2eTimeout)
+	defer cancel()
+	var oldLink string
+	federationEventually(t, "old relay attachment", func() bool {
+		status, err := f.control.GetWorldStatus(ctx)
+		oldLink = status.RemoteAccessURL
+		return err == nil && oldLink != "" && len(status.RemoteAccessRelays) == 1 && status.RemoteAccessRelays[0].Connected
+	})
+	oldTarget, err := world.ParseRemoteAccessURL(oldLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 用旧链接连接并提交替换，检查回包可直接用于新入口。
+	remote := &remoteRuntimeFixture{}
+	client := remote.connect(t, oldLink, "")
+	settings, err := client.GetWorldSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.Settings.Relays = []string{newRelay.URL}
+	path := getE2EServerConnectionPath(f.config)
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := client.SetWorldSettings(ctx, runtimeprotocol.SetWorldParams{Settings: settings.Settings})
+	if err != nil || !result.Restarting {
+		t.Fatalf("set World settings: %v, restarting = %t", err, result.Restarting)
+	}
+	next, err := world.ParseRemoteAccessURL(result.RemoteAccessURL)
+	newBase, _ := world.GetWorldSocketURL(newRelay.URL, "")
+	if err != nil || !slices.Equal(next.Entries.Relays, []string{newBase}) ||
+		!bytes.Equal(next.PublicKey, oldTarget.PublicKey) || next.Token != oldTarget.Token {
+		t.Fatalf("returned remote access link has unexpected identity or relay: %v", err)
+	}
+
+	// 3. 停旧 relay，等待同一进程重启及新挂靠，然后用回传链接读取 Runtime。
+	stopOld()
+	oldRelay.Close()
+	f.serve.waitServeHealthy(t, path, before, http.DefaultClient, 25*time.Millisecond)
+	federationEventually(t, "new relay attachment", func() bool {
+		status, err := f.control.GetWorldStatus(ctx)
+		return err == nil && status.RemoteAccessURL == result.RemoteAccessURL &&
+			len(status.RemoteAccessRelays) == 1 && status.RemoteAccessRelays[0].Connected
+	})
+	nextClient := remote.connect(t, result.RemoteAccessURL, "")
+	if _, err := nextClient.ListConversations(ctx, &runtimeclient.ListConversationsRequest{}); err != nil {
+		t.Fatal(err)
+	}
+}

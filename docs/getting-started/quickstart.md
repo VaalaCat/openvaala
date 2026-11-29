@@ -53,7 +53,7 @@ In another terminal, run:
 openvaala web
 ```
 
-Your browser opens the web UI, and the conversation from the terminal is in the sidebar — still running, if the agent has not finished. Both clients are connected to the same runtime server, so you can send the next message from either.
+`openvaala web` tries to open the Web UI in your browser in a desktop session. Over SSH or on headless Linux, it prints the available addresses. Open one to find the terminal conversation in the sidebar, where the agent can continue running. Both clients are connected to the same runtime server, so you can send the next message from either.
 
 Release binaries and `go install ...@latest` include the web UI. Builds from `@main` need a separate web UI build; see [Install](install.md).
 

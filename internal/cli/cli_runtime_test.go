@@ -820,7 +820,13 @@ func TestGetRuntimeConnection(t *testing.T) {
 		Token:    "file-token",
 		ServerID: "file-server-id",
 	}
+	_, port, err := net.SplitHostPort(localServer.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wildcardListen := net.JoinHostPort("0.0.0.0", port)
 	otherExecutableFile := &RuntimeServerConnection{
+		Listen:               wildcardListen,
 		URL:                  localURL,
 		Token:                "file-token",
 		ServerID:             "file-server-id",
@@ -902,6 +908,7 @@ func TestGetRuntimeConnection(t *testing.T) {
 				URL:           localURL,
 				Token:         "file-token",
 				Source:        runtimeConnectionSourceLocal,
+				Listen:        "127.0.0.1:8790",
 				LocalServerID: "file-server-id",
 			},
 		},
@@ -913,6 +920,7 @@ func TestGetRuntimeConnection(t *testing.T) {
 				URL:           localURL,
 				Token:         "file-token",
 				Source:        runtimeConnectionSourceLocal,
+				Listen:        "127.0.0.1:8790",
 				LocalServerID: "file-server-id",
 			},
 		},
@@ -923,6 +931,7 @@ func TestGetRuntimeConnection(t *testing.T) {
 				URL:                   localURL,
 				Token:                 "file-token",
 				Source:                runtimeConnectionSourceLocal,
+				Listen:                wildcardListen,
 				LocalServerID:         "file-server-id",
 				IsFromOtherExecutable: true,
 			},

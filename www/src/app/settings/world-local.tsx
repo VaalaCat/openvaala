@@ -52,7 +52,7 @@ import type {
   GetWorldResult,
 } from "@/lib/api/protocol.gen"
 import { getRemoteAccessPage } from "@/lib/api/world-transport"
-import { saveServerToken } from "@/lib/api/servers"
+import { saveServerToken, syncWorldServerTarget } from "@/lib/api/servers"
 import { agentCatalogOptions } from "@/lib/query/agent-settings"
 import { worldStatusOptions } from "@/lib/query/world"
 import { notifySuccess } from "@/lib/notify"
@@ -407,10 +407,11 @@ function WorldEditor({
     setSaving(true)
     setError(undefined)
     try {
-      await connection.call("config/setWorld", {
+      const result = await connection.call("config/setWorld", {
         settings: draft,
         join: confirm === "join" ? { invite_code: inviteCode } : undefined,
       })
+      syncWorldServerTarget(connection, result.remote_access_url)
       onRestart()
     } catch (e) {
       const sections = getWorldErrorSections(e, node)

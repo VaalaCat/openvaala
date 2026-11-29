@@ -60,7 +60,7 @@ import { WorldIconWithStatus } from "@/components/world/contact-list"
 import {
   $servers,
   getServerDisplay,
-  saveServerNodeAddress,
+  getServerIdentityKey,
 } from "@/lib/api/servers"
 import type { WorldStatus } from "@/lib/api/world"
 import type { ConversationID } from "@/lib/api/protocol.gen"
@@ -94,11 +94,6 @@ export function AppLayout() {
     useState<HTMLDivElement | null>(null)
   const activeServerID = connection.getServerID()
   const worldStatusState = useWorldConnection(connection)
-  const nodeAddress = worldStatusState.status?.node_addr
-  useEffect(() => {
-    if (nodeAddress !== undefined)
-      saveServerNodeAddress(connection.entry.url, nodeAddress)
-  }, [connection, nodeAddress])
   const page = navigation?.locationKey === location.key ? navigation : undefined
   const title = page?.title ?? t("common.loading")
   const parent = page?.parent
@@ -282,7 +277,7 @@ export function AppLayout() {
             >
               <PageActionsTargetContext.Provider value={pageActionsTarget}>
                 <WorldStatusContext.Provider
-                  key={connection.entry.url}
+                  key={getServerIdentityKey(connection.entry)}
                   value={worldStatusState}
                 >
                   <Outlet context={setNavigation} />

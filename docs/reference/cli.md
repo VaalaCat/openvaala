@@ -91,10 +91,16 @@ Reloads agents, models, executors, MCP servers, hooks, skills and plugins in the
 ## web
 
 ```bash
-openvaala web [--url <ws-url>]
+openvaala web [--url <ws-url-or-world-link>] [--no-open] [--qr | --json]
 ```
 
-Prints the web UI address — including the access token — and tries to open it in your browser. When the local runtime server listens on all interfaces, it also prints a `Network:` address for each local IPv4 address. See [Web UI](../guides/web.md).
+Lists the local Runtime's available web entry points in order. `Public:` comes from `server.public_url`, `Remote:` from World remote access, `Local:` from the local connection, and `Network:` lists candidate LAN IPv4 addresses when serve listens on all interfaces. When `--url`, `OPENVAALA_URL`, or `client.url` specifies a target, the command labels a regular address `URL:` and a World link `Remote:`. The latter can indicate that the relay is still connecting or that the page is local only. If only a loopback address is available and the command skips opening the browser, it prints a hint that includes SSH port forwarding.
+
+- `--no-open` prints the URLs without opening a browser. SSH sessions and Linux sessions without a graphical display also skip opening.
+- `--qr` prints a QR code for the first available public, World, explicit, or LAN URL, in that order.
+- `--json` writes JSON without opening a browser and cannot be combined with `--qr`. Fields are `public_url`, `remote_url`, `remote_status`, `local_url`, `network_urls`, and `url`. Absent fields are omitted. The remote status can be `ready`, `connecting`, or `local_only`.
+
+Keep links and QR codes carrying a Token private. See [Web UI](../guides/web.md).
 
 ## acp
 

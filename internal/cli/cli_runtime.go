@@ -129,6 +129,7 @@ func getRuntimeConnection(ctx context.Context, args *AppArgs, idleTimeout time.D
 		}
 		return runtimeConnection{
 			URL:                   file.URL,
+			Listen:                cmp.Or(file.Listen, args.Config.Server.Listen),
 			Token:                 cmp.Or(token, file.Token),
 			ConversationID:        conversationID,
 			SessionID:             sessionID,
@@ -404,11 +405,20 @@ func addRuntimeCommandFlags(flags *pflag.FlagSet) {
 }
 
 // runRuntimeCommand 连接并在退出前等待客户端停止。
-func runRuntimeCommand(ctx context.Context, args *AppArgs, run func(context.Context, runtimeclient.Client, runtimeConnection, string) error) (err error) {
+func runRuntimeCommand(ctx context.Context, args *AppArgs, run func(context.Context, runtimeclient.Client, runtimeConnection, string) error) error {
+	// 1. 解析一次目标，连上后将服务端返回的身份传给命令。
 	connection, err := getRuntimeConnection(ctx, args, runtimeServerIdleTimeout)
 	if err != nil {
 		return err
 	}
+	return withRuntimeClient(ctx, connection, func(ctx context.Context, client runtimeclient.Client, serverID string) error {
+		return run(ctx, client, connection, serverID)
+	})
+}
+
+// withRuntimeClient 连上选定的 Runtime，执行一次命令并等待客户端退出。
+func withRuntimeClient(ctx context.Context, connection runtimeConnection, run func(context.Context, runtimeclient.Client, string) error) (err error) {
+	// 1. 启动临时连接，退出时取消并等待连接结束。
 	opt := runtimeclient.NewClientOpt(connection.URL, connection.Token)
 	opt.FailRequestsWhenDisconnected = true
 	opt.DisableSubmitInputRetry = true
@@ -425,6 +435,7 @@ func runRuntimeCommand(ctx context.Context, args *AppArgs, run func(context.Cont
 			err = runErr
 		}
 	}()
+	// 2. 收到运行实例标识后执行命令，首次连接失败时直接返回。
 	for {
 		event, err := nextRuntimeEvent(ctx, client)
 		if err != nil {
@@ -435,7 +446,7 @@ func runRuntimeCommand(ctx context.Context, args *AppArgs, run func(context.Cont
 			return err
 		}
 		if changed, ok := event.(*runtimeclient.ConnectionChanged); ok && changed.State == runtimeclient.ConnectionConnected {
-			return run(ctx, client, connection, changed.ServerID)
+			return run(ctx, client, changed.ServerID)
 		}
 	}
 }

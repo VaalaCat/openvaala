@@ -10,6 +10,7 @@ import {
   type GlobalServerNotification,
   type WebSocketLike,
 } from "./server-connection"
+import type { WorldTarget } from "./world-transport"
 
 const serveURL = "ws://127.0.0.1:8790/api/v1/openvaala"
 
@@ -21,8 +22,10 @@ class FakeWebSocket implements WebSocketLike {
   readonly sent: string[] = []
   isClosed = false
   readonly url: string
-  constructor(url: string) {
+  readonly worldTarget?: WorldTarget
+  constructor(url: string, worldTarget?: WorldTarget) {
     this.url = url
+    this.worldTarget = worldTarget
   }
   send(data: string) {
     this.sent.push(data)
@@ -68,7 +71,7 @@ function createHarness(
   const deps: ServerConnectionDeps = {
     createTransport(entry) {
       const url = entry.url + "?token=" + encodeURIComponent(entry.token)
-      const socket = new FakeWebSocket(url)
+      const socket = new FakeWebSocket(url, entry.worldTarget)
       sockets.push(socket)
       return socket
     },
@@ -172,6 +175,50 @@ test("initialize_sends_protocol_version", async () => {
   assert.equal(harness.connection.$state.get(), "connected")
   assert.equal(harness.connection.$serverID.get(), "srv")
   assert.equal(harness.connection.getServerID(), "srv")
+})
+
+test("updateWorldTarget keeps the current socket and uses the new target on reconnect", async () => {
+  const target: WorldTarget = {
+    public_key: Buffer.alloc(32).toString("base64"),
+    entries: { relays: ["https://old.example"] },
+  }
+  const nextTarget = { ...target, entries: { relays: ["https://new.example"] } }
+  const link = (target: WorldTarget) =>
+    "https://browser.example/web/v1/#world=" +
+    Buffer.from(JSON.stringify(target)).toString("base64url")
+  const harness = createHarness({ url: link(target) })
+  const { socket, stop } = await start(harness)
+  try {
+    const notifications: GlobalServerNotification[] = []
+    harness.connection.listenServer((notification) =>
+      notifications.push(notification)
+    )
+    const pending = harness.connection.call("executor/list", {})
+    assert.deepEqual(socket.worldTarget, target)
+
+    harness.connection.updateWorldTarget(link(nextTarget), nextTarget)
+
+    assert.equal(harness.connection.entry.url, link(nextTarget))
+    assert.equal(socket.isClosed, false)
+    assert.equal(harness.sockets.length, 1)
+    assert.equal(harness.connection.$state.get(), "connected")
+    socket.receive({
+      method: "world/messageUpdated",
+      params: { event: "status_changed", data: true },
+    })
+    assert.equal(notifications.length, 1)
+    socket.receive({ id: socket.getSentFrame(1).id, result: { executors: [] } })
+    assert.deepEqual(await pending, { executors: [] })
+
+    socket.drop()
+    harness.fireReconnectTimer()
+    const reconnected = await connect(harness)
+    assert.equal(harness.sockets.length, 2)
+    assert.deepEqual(reconnected.worldTarget, nextTarget)
+    assert.equal(harness.connection.$state.get(), "connected")
+  } finally {
+    stop()
+  }
 })
 
 test("response_matched_by_id", async () => {
@@ -544,6 +591,7 @@ test("含凭据的响应只在 RPC 日志保留元数据", async (t) => {
     { method: "world/admin/createToken", wantPayload: false },
     { method: "server/resetToken", wantPayload: false },
     { method: "world/getStatus", wantPayload: false },
+    { method: "config/setWorld", wantPayload: false },
     { method: "world/admin/listTokens", wantPayload: true },
   ] as const) {
     await t.test(method, async () => {
@@ -557,11 +605,43 @@ test("含凭据的响应只在 RPC 日志保留元数据", async (t) => {
               reusable: false,
               expires_at: 2000,
             })
-          : harness.connection.call(method, {})
+          : method === "config/setWorld"
+            ? harness.connection.call(method, {
+                settings: {
+                  remote_access: { enabled: true },
+                  relays: ["https://new.example"],
+                  relay_mode: "off",
+                  web_url: "",
+                  node: {
+                    enabled: false,
+                    name: "",
+                    domain: "",
+                    server_url: "",
+                    direct_urls: [],
+                    default_target: "",
+                    advertise_targets: [],
+                  },
+                  server: {
+                    enabled: false,
+                    domain: "",
+                    is_database_created: false,
+                  },
+                },
+              })
+            : harness.connection.call(method, {})
       const id = socket.getSentFrame(socket.sent.length - 1).id
       const payload = {
         id,
-        result: wantPayload ? [] : { token: "plaintext-invite" },
+        result:
+          method === "config/setWorld"
+            ? {
+                restarting: true,
+                remote_access_url:
+                  "https://relay.example/web/v1/#world=target&token=plaintext-invite",
+              }
+            : wantPayload
+              ? []
+              : { token: "plaintext-invite" },
       }
       socket.receive(payload)
       assert.deepEqual(await result, payload.result)

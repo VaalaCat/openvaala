@@ -1,11 +1,11 @@
 import jsQR from "jsqr"
 import path from "node:path"
 import { mkdir } from "node:fs/promises"
-import type { WebSocketRoute } from "@playwright/test"
-import { startConversation } from "./fixture"
-import type { Page, Locator } from "@playwright/test"
+import type { Locator, Page, WebSocket, WebSocketRoute } from "@playwright/test"
+import { getMessages, startConversation } from "./fixture"
 import { captureWorldReview, expect, routeWorldRPC, test } from "./fixture"
 import type { WorldAdminNode, WorldJoinToken } from "../src/lib/api/world-admin"
+import { parseWorldLink } from "../src/lib/api/world-transport"
 
 const adminToken = "test-world-admin"
 function mockNode(id: string, owner: string, online: boolean): WorldAdminNode {
@@ -1513,6 +1513,173 @@ test("relay onboarding saves one server, reconnects from home and replaces a rev
     ).toBe(1)
     await owner.close()
   })
+})
+
+function observeRelayDials(page: Page) {
+  const dials: WebSocket[] = []
+  page.on("websocket", (socket) => {
+    if (new URL(socket.url()).pathname === "/world/v1/relay/dial")
+      dials.push(socket)
+  })
+  return {
+    dials,
+    origins: () => dials.map((socket) => new URL(socket.url()).origin),
+  }
+}
+
+async function savedRelayEntries(page: Page) {
+  const { activeURL, profiles } = await page.evaluate(() => ({
+    activeURL: localStorage.getItem("openvaala.activeServerURL"),
+    profiles: JSON.parse(localStorage.getItem("openvaala.servers") ?? "[]") as {
+      url: string
+    }[],
+  }))
+  if (profiles.length !== 1 || profiles[0].url !== activeURL) return []
+  return parseWorldLink(profiles[0].url).target.entries.relays
+}
+
+test("remote access syncs both relays without reconnecting and survives old relay shutdown", async ({
+  page,
+  fixture,
+}) => {
+  await fixture.withWorldRuntime(async (world) => {
+    const oldRelay = world.relay.replace("http:", "ws:")
+    const newRelay = world.replacementRelay!.replace("http:", "ws:")
+    const { target } = parseWorldLink(world.link)
+    expect(target.entries.relays).toEqual([oldRelay, newRelay])
+    target.entries.relays = [oldRelay]
+    const link = new URL(world.link)
+    const fragment = new URLSearchParams(link.hash.slice(1))
+    fragment.set(
+      "world",
+      Buffer.from(JSON.stringify(target)).toString("base64url")
+    )
+    link.hash = fragment.toString()
+
+    const owner = await page.context().newPage()
+    await owner.goto(world.url + "/web/v1/#token=" + world.token)
+    await expect(owner).toHaveURL(/\/s\/[^/#]+$/)
+    const settingsPath = new URL(owner.url()).pathname + "/settings/world-admin"
+    const message = "旧中继下线后继续读取对话"
+    await startConversation(owner, message)
+    await expect(getMessages(owner).getByText("ok", { exact: true })).toBeVisible()
+    const conversationURL = new URL(new URL(owner.url()).pathname, link.origin)
+
+    // 延后浏览器读取真实状态中的入口，先在已经挂载的设置页留下草稿。
+    await page.addInitScript(() => {
+      const api = crypto.subtle
+      const decrypt = api.decrypt.bind(api)
+      api.decrypt = async (...args) => {
+        const data = await decrypt(...args)
+        if (!Reflect.get(window, "holdWorldEntrySync")) return data
+        const reply = JSON.parse(new TextDecoder().decode(data))
+        if (!reply.result?.remote_access_url) return data
+        delete reply.result.remote_access_url
+        return new TextEncoder().encode(JSON.stringify(reply)).buffer
+      }
+      Reflect.set(window, "holdWorldEntrySync", true)
+    })
+    const { dials, origins } = observeRelayDials(page)
+    const settingsURL = new URL(settingsPath, link.origin)
+    settingsURL.hash = link.hash
+    await page.goto(settingsURL.href)
+    await localSection(page, "远程访问").click()
+    const name = page.getByLabel("本机名称", { exact: true })
+    await name.fill("未保存的工作站名称")
+    expect(await savedRelayEntries(page)).toEqual([oldRelay])
+    await page.evaluate(() => Reflect.set(window, "holdWorldEntrySync", false))
+    await expect.poll(() => savedRelayEntries(page)).toEqual([oldRelay, newRelay])
+    await expect(name).toHaveValue("未保存的工作站名称")
+    expect(origins()).toEqual([oldRelay])
+    expect(dials[0].isClosed()).toBe(false)
+
+    await page.close()
+    await world.stopRelay()
+    await owner.goto(world.url + settingsPath)
+    await localSection(owner, "中继节点").click()
+    await owner
+      .getByRole("listitem")
+      .filter({ hasText: world.relay })
+      .getByRole("button", { name: "移除", exact: true })
+      .click()
+    await owner
+      .locator("header")
+      .getByRole("button", { name: "保存并重启" })
+      .click()
+    await owner
+      .getByRole("alertdialog")
+      .getByRole("button", { name: "保存并重启" })
+      .click()
+    await expect(localSection(owner, "远程访问")).toHaveAccessibleDescription(
+      `${world.replacementRelay} · 已连接`
+    )
+    await owner.close()
+
+    // 新页面仍使用同一 origin 的档案，重新打开最初只有旧 relay 的书签。
+    const reopened = await page.context().newPage()
+    const replacement = observeRelayDials(reopened)
+    await expect(
+      reopened.request.get(world.relay + "/world/v1/healthz")
+    ).rejects.toThrow(/ECONNREFUSED/)
+    await reopened.goto(link.href)
+    await expect.poll(() => savedRelayEntries(reopened)).toEqual([newRelay])
+    await reopened.goto(conversationURL.href)
+    await expect(
+      getMessages(reopened).getByText(message, { exact: true })
+    ).toBeVisible()
+    await expect(
+      reopened.getByRole("button", { name: "studio · 已连接" })
+    ).toBeVisible()
+    expect(replacement.origins().at(-1)).toBe(newRelay)
+    expect(replacement.dials.at(-1)?.isClosed()).toBe(false)
+  }, { joinDomain: false, replacementRelayMode: "attached" })
+})
+
+test("remote access reconnects after replacing its only relay in World settings", async ({
+  page,
+  fixture,
+}) => {
+  await fixture.withWorldRuntime(async (world) => {
+    const oldRelay = world.relay.replace("http:", "ws:")
+    const newRelay = world.replacementRelay!
+    const newSocketOrigin = newRelay.replace("http:", "ws:")
+    const { dials, origins } = observeRelayDials(page)
+    await page.goto(world.link)
+    const connected = page.getByRole("button", { name: "studio · 已连接" })
+    await expect(connected).toBeVisible()
+    expect(origins()).toEqual([oldRelay])
+    expect(await savedRelayEntries(page)).toEqual([oldRelay])
+
+    await page.goto(page.url() + "/settings/world-admin")
+    await localSection(page, "中继节点").click()
+    const relays = page.getByRole("group", { name: "中继节点", exact: true })
+    await expect(relays.getByRole("listitem")).toHaveText(world.relay)
+    await relays.getByRole("button", { name: "移除", exact: true }).click()
+    await relays.getByLabel("中继节点地址").fill(newRelay)
+    await relays.getByRole("button", { name: "添加", exact: true }).click()
+    await expect(relays.getByRole("listitem")).toHaveText(newRelay)
+    expect(origins()).toEqual([oldRelay, oldRelay])
+    await page
+      .locator("header")
+      .getByRole("button", { name: "保存并重启" })
+      .click()
+    await page
+      .getByRole("alertdialog")
+      .getByRole("button", { name: "保存并重启" })
+      .click()
+
+    await expect.poll(() => savedRelayEntries(page)).toEqual([newSocketOrigin])
+    await expect(page.getByText("serve 已重启", { exact: true })).toBeVisible()
+    await expect(connected).toBeVisible()
+    await expect(localSection(page, "远程访问")).toHaveAccessibleDescription(
+      `${newRelay} · 已连接`
+    )
+    const reconnects = origins().slice(2)
+    expect(reconnects.length).toBeGreaterThan(0)
+    expect(new Set(reconnects)).toEqual(new Set([newSocketOrigin]))
+    expect(dials[1].isClosed()).toBe(true)
+    expect(dials.at(-1)?.isClosed()).toBe(false)
+  }, { joinDomain: false, replacementRelayMode: "standby" })
 })
 
 test("reviews World domain invitations and explains a conflicting card", async ({

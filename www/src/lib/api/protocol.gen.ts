@@ -2562,6 +2562,7 @@ export interface SetWorldParams {
 // From runtimeprotocol/types.go
 export interface SetWorldResult {
     restarting: boolean;
+    remote_access_url?: string;
 }
 
 // From skill/skill.go

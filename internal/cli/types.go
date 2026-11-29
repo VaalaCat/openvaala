@@ -70,7 +70,9 @@ type AppArgs struct {
 type RuntimeServerConnection struct {
 	ResetFor string `yaml:"reset_for,omitempty"`
 	URL      string `yaml:"url"`
-	Token    string `yaml:"token"`
+	// Listen 是本机 serve 实际绑定的地址，保留通配监听的 host。
+	Listen string `yaml:"listen,omitempty"`
+	Token  string `yaml:"token"`
 	// Executable 是 serve 的可执行文件路径（软链接已解析），取不到时为空；客户端拿它和自己的可执行文件比较，发现升级或重新编译前的旧 serve。
 	Executable string `yaml:"executable"`
 	// ExecutableModifiedAt 是 serve 启动时 Executable 的修改时间，取不到时为零值。
@@ -90,6 +92,8 @@ type runtimeConnection struct {
 	Token string
 	// Source 是地址的来源：--url、client.url，还是本机 runtime-server.yaml。
 	Source runtimeConnectionSource
+	// Listen 是本机 serve 的监听地址。
+	Listen string
 	// LocalServerID 是本机 runtime-server.yaml 里的 server_id，文件不存在或读不出来时为空；
 	// 连上后和 serve 返回的 server_id 比较，判断连的是不是本机 serve。
 	LocalServerID string
@@ -194,4 +198,23 @@ type acpRelayStream struct {
 	incoming chan json.RawMessage
 	// cancel 结束这条流：serve 要求断开、消息积压写满或会话结束时调用，可重复调用；cause 作为结束原因告知 serve，nil 表示没有特别的原因。
 	cancel context.CancelCauseFunc
+}
+
+// ── Web 命令参数与结果 ──
+
+type webCommandFlags struct {
+	noOpen     bool
+	qr         bool
+	jsonOutput bool
+}
+
+type webUIResult struct {
+	PublicURL    string   `json:"public_url,omitempty"`
+	RemoteURL    string   `json:"remote_url,omitempty"`
+	RemoteStatus string   `json:"remote_status,omitempty"`
+	LocalURL     string   `json:"local_url,omitempty"`
+	NetworkURLs  []string `json:"network_urls,omitempty"`
+	URL          string   `json:"url,omitempty"`
+	// 本机服务是否只监听回环地址？
+	isLoopbackListen bool
 }

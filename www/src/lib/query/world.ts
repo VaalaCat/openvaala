@@ -7,6 +7,7 @@ import {
 } from "@tanstack/react-query"
 import type { RecordCursor } from "../api/protocol.gen"
 import type { ServerConnection } from "../api/server-connection"
+import { saveServerNodeAddress, syncWorldServerTarget } from "../api/servers"
 import {
   getWorldMessages,
   getWorldPeers,
@@ -40,7 +41,12 @@ export function useWorldStatusState() {
 export function worldStatusOptions(connection: ServerConnection) {
   return queryOptions({
     queryKey: getWorldQueryKey(connection, "status"),
-    queryFn: () => connection.call("world/getStatus", {}),
+    queryFn: async () => {
+      const status = await connection.call("world/getStatus", {})
+      syncWorldServerTarget(connection, status.remote_access_url)
+      saveServerNodeAddress(connection.entry.url, status.node_addr)
+      return status
+    },
   })
 }
 

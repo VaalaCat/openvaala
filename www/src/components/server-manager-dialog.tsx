@@ -161,14 +161,15 @@ export function ServerManagerDialog({
 
   function handleSave(switchNow: boolean) {
     if (!parsed.ok) return
-    upsertServer({
+    const url = upsertServer({
       previousURL: form.editingURL,
       url: parsed.url,
       token: parsed.token,
       name: form.name || (form.editingURL ? "" : undefined),
     })
+    if (!url) return
     if (switchNow) {
-      handleSwitch(parsed.url)
+      handleSwitch(url)
       return
     }
     setMode("list")

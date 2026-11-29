@@ -272,8 +272,13 @@ func TestServe(t *testing.T) {
 					}
 					t.Run(tt.name, func(t *testing.T) {
 						startTestServe(t, newServeConfig(t, modelURL, tt.host+":"+port, ""), "127.0.0.1:"+port)
-						if want := "ws://127.0.0.1:" + port + "/api/v1/openvaala"; getTestRuntimeServerFile(t).URL != want {
-							t.Fatalf("url = %q, want %q", getTestRuntimeServerFile(t).URL, want)
+						file := getTestRuntimeServerFile(t)
+						if want := "ws://127.0.0.1:" + port + "/api/v1/openvaala"; file.URL != want {
+							t.Fatalf("url = %q, want %q", file.URL, want)
+						}
+						host, boundPort, err := net.SplitHostPort(file.Listen)
+						if err != nil || !net.ParseIP(host).IsUnspecified() || boundPort != port {
+							t.Fatalf("listen = %q, want wildcard host and port %s", file.Listen, port)
 						}
 					})
 				}

@@ -27,6 +27,7 @@ import {
   $servers,
   getPageServerURL,
   getServerDisplay,
+  getServerIdentityKey,
   saveServerIdentity,
   saveServerToken,
   setActiveServerURL,
@@ -124,8 +125,8 @@ export function ServerConnectionProvider({
       setShowHome(false)
       setManagerOpen(false)
       if (parsed.ok && parsed.token && globalThis.crypto?.subtle) {
-        upsertServer({ url: parsed.url, token: parsed.token })
-        setActiveServerURL(parsed.url, pageURL)
+        const url = upsertServer({ url: parsed.url, token: parsed.token })
+        if (url) setActiveServerURL(url, pageURL)
         setWorldLink(undefined)
       } else {
         setWorldLink(link)
@@ -165,13 +166,25 @@ export function ServerConnectionProvider({
         (target ? getWorldTargetName(target) : new URL(activeURL).host)
       : undefined
 
+  const connectionKey = getServerIdentityKey({
+    url: activeURL,
+    worldTarget: target,
+  })
+  const canConnect =
+    token !== undefined && parsed?.ok !== false && !needsSecurePage
   const connection = useMemo(
     () =>
-      token === undefined || parsed?.ok === false || needsSecurePage
-        ? undefined
-        : new ServerConnection({ url: activeURL, token, worldTarget: target }),
-    [activeURL, token, parsed, target, needsSecurePage]
+      canConnect
+        ? new ServerConnection({ url: activeURL, token, worldTarget: target })
+        : undefined,
+    // 同一 World 公钥的入口变化由现有连接接收。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [connectionKey, token, canConnect]
   )
+  useEffect(() => {
+    if (target && connection && connection.entry.url !== activeURL)
+      connection.updateWorldTarget(activeURL, target)
+  }, [connection, activeURL, target])
 
   const { t } = useTranslation()
   if (
@@ -185,8 +198,8 @@ export function ServerConnectionProvider({
     return <StandalonePage title={t("worldSettings.securePage")} />
   function submitToken(value: string) {
     if (worldLink && parsed?.ok) {
-      upsertServer({ url: parsed.url, token: value })
-      setActiveServerURL(parsed.url, pageURL)
+      const url = upsertServer({ url: parsed.url, token: value })
+      if (url) setActiveServerURL(url, pageURL)
       setWorldLink(undefined)
     } else saveServerToken(activeURL, value)
   }
@@ -308,8 +321,9 @@ function RemoteLinkInput({
       window.location.hash = value.slice(value.indexOf("#") + 1)
       return
     }
-    upsertServer({ url: p.url, token: p.token })
-    setActiveServerURL(p.url, getPageServerURL(window.location))
+    const url = upsertServer({ url: p.url, token: p.token })
+    if (!url) return
+    setActiveServerURL(url, getPageServerURL(window.location))
     onConnect?.()
   }
   return (
@@ -395,7 +409,6 @@ function ConnectionGate({
     () => new RunningTerminalsSync(connection),
     [connection]
   )
-  const url = connection.entry.url
   useEffect(() => {
     // 1. 登记连上后的处理：首次连上时还没有查询，跳过；之后每次重连让全部查询过期。
     let hasConnected = false
@@ -416,13 +429,7 @@ function ConnectionGate({
       stopRunningConversationsSync()
       stop()
     }
-  }, [
-    connection,
-    queryClient,
-    runningConversationsSync,
-    runningTerminalsSync,
-    url,
-  ])
+  }, [connection, queryClient, runningConversationsSync, runningTerminalsSync])
   if (state === "unauthorized" && connection.entry.worldTarget)
     return (
       <StandalonePage

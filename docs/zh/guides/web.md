@@ -12,7 +12,7 @@ Web 界面由 Runtime 服务自己提供，所以它显示的对话和其他客�
 openvaala web
 ```
 
-它会打印一个类似 `http://127.0.0.1:8790/web/v1/#token=…` 的地址，并尝试用浏览器打开。如果本机的 Runtime 服务没在运行，`openvaala web` 会启动它，并且让它一直运行，直到你执行 `openvaala serve stop`。
+它会打印带 Token 的本机地址，以及可用的公网、World 远程访问和局域网入口。桌面会话会尝试打开浏览器，SSH 和无图形会话的 Linux 则只输出链接。如果本机的 Runtime 服务没在运行，`openvaala web` 会启动它，并且让它一直运行，直到你执行 `openvaala serve stop`。
 
 GitHub Releases 里的二进制、已发布版本的 `go install`，以及桌面端，都内置了 Web 界面。`go install` 的 `@main` 没有，页面会显示 *web UI is not built into this binary*，见[安装](../getting-started/install.md)。
 
@@ -87,6 +87,10 @@ Web 界面也为小屏幕做了布局，你可以在手机上查看长任务的�
 
 在本机打开「设置 → World → 本机 → 远程访问」，启用开关，保存并重启。等 relay 显示已连接，用手机扫描二维码即可进入对话列表。链接可以直接控制这台机器，请勿分享。重置 Token 后，其他设备需要重新扫码或粘贴新链接。
 
+在运行 Runtime 的机器上也可以执行 `openvaala web --qr`，等远程入口就绪后用手机扫终端里的二维码。有反向代理时，二维码优先使用 `Public:` 链接。
+
+更换 relay 时，先加入新 relay 并保留旧 relay，保存并等 Runtime 重启。让每台已添加该节点的浏览器至少连上一次，浏览器会自动保存最新入口。随后可移除旧 relay。过渡期间没连过的浏览器需要重新扫码或粘贴链接。如果在远程设置页一次性替换 relay，当前浏览器会在重启前收到新的链接并用它重连。如果旧 relay 同时托管 Web 界面，且没有配置独立的 `world.web_url`，请在旧站下线前设置稳定的 `world.web_url`，并从新地址打开 Web 界面。旧站下线后，刷新旧地址将无法加载页面。
+
 ## 从另一台机器访问
 
 默认情况下 Runtime 服务只监听 `127.0.0.1`。要在可信网络里的另一台电脑上用 Web 界面：
@@ -105,7 +109,7 @@ Web 界面也为小屏幕做了布局，你可以在手机上查看长任务的�
    openvaala serve
    ```
 
-3. 在服务器的另一个终端里运行 `openvaala web`。除了本机地址，它还会为服务器的每个 IPv4 地址打印一行 `Network:` 地址。在另一台机器的浏览器里打开其中一个。
+3. 在服务器的另一个终端里运行 `openvaala web`。除了本机地址，它还会在 `Network:` 下列出候选局域网 IPv4 地址。在另一台机器的浏览器里打开其中一个。
 
 这样走的是明文 HTTP：token 和你的所有操作都不加密传输。只在可信网络里这样用。
 
@@ -143,7 +147,7 @@ server {
 }
 ```
 
-然后打开 `https://openvaala.example.com/web/v1/#token=<token>`。页面会自动通过 `wss://` 连回去。`openvaala web` 会打印带 token 的本机地址；也可以在配置里设一个固定的 `server.token`。
+在配置中设置 `server.public_url: https://openvaala.example.com`，再运行 `openvaala web`，复制 `Public:` 链接到浏览器。页面会自动通过 `wss://` 连回去。
 
 其他客户端也能走同一个代理：在笔记本上设置 `client.url: wss://openvaala.example.com/api/v1/openvaala` 和 `client.token`，就能让终端界面、编辑器或 Codex 连这台服务器。见[配置 → client](../configuration/overview.md#client)。
 

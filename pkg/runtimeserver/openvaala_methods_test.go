@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -37,6 +38,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/VaalaCat/openvaala/pkg/telemetry/telemetrytest"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
+	"github.com/VaalaCat/openvaala/pkg/world"
 	"github.com/google/uuid"
 )
 
@@ -4566,11 +4568,27 @@ func TestAgentConfigurationMethods(t *testing.T) {
 }
 
 func TestWorldSettingsRPC(t *testing.T) {
-	for _, scenario := range []string{"operator", "session token", "bad target", "invalid invite", "invalid join settings", "rename"} {
+	for _, tt := range []struct {
+		scenario                               string
+		enableRemote, brokenIdentity, wantLink bool
+		restrictedRelay                        bool
+	}{
+		{scenario: "operator"},
+		{scenario: "session token"},
+		{scenario: "bad target"},
+		{scenario: "invalid invite"},
+		{scenario: "invalid join settings"},
+		{scenario: "rename"},
+		{scenario: "new relay", enableRemote: true, wantLink: true},
+		{scenario: "disable remote access"},
+		{scenario: "broken identity", enableRemote: true, brokenIdentity: true},
+		{scenario: "restricted control plane without a node", enableRemote: true, restrictedRelay: true},
+	} {
+		scenario := tt.scenario
 		t.Run(scenario, func(t *testing.T) {
 			home := t.TempDir()
 			path := filepath.Join(home, "config.yaml")
-			original := "world:\n  node:\n    enabled: true\n    name: one\n    domain: team\n    server_url: https://team\n  server:\n    domain: team\n"
+			original := fmt.Sprintf("world:\n  remote_access: {enabled: %t}\n  relays: [https://old.example]\n  node:\n    enabled: true\n    name: one\n    domain: team\n    server_url: https://team\n  server:\n    domain: team\n    public_url: https://control.example\n", scenario == "disable remote access")
 			if err := os.WriteFile(path, []byte(original), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -4584,10 +4602,16 @@ func TestWorldSettingsRPC(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			identityPath := filepath.Join(home, "identity", "identity.json")
+			if tt.brokenIdentity {
+				if err := os.Mkdir(filepath.Dir(identityPath), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
 			restart := make(chan runtimeserver.ServeRestartRequest, 1)
 			h := startTestServer(t, func(o *runtimeserver.RuntimeServerOpt) {
 				o.Configuration = files
-				o.WorldIdentityPath = filepath.Join(home, "identity", "identity.json")
+				o.WorldIdentityPath = identityPath
 				o.WorldRunning.ServerEnabled = true
 				o.RestartRequests = restart
 			})
@@ -4647,8 +4671,24 @@ func TestWorldSettingsRPC(t *testing.T) {
 				}
 			}
 			result.Settings.Server.Domain = "team2"
+			result.Settings.RemoteAccess.Enabled = tt.enableRemote
+			result.Settings.Relays = []string{"https://new.example"}
+			if tt.restrictedRelay {
+				result.Settings.Node.Enabled = false
+				result.Settings.Server.Enabled = true
+				result.Settings.RelayMode = "domain"
+				result.Settings.Relays = []string{"https://control.example"}
+			}
 			var response runtimeprotocol.SetWorldResult
 			client.callResult(t, "config/setWorld", map[string]any{"settings": result.Settings}, &response)
+			if tt.wantLink {
+				target, err := world.ParseRemoteAccessURL(response.RemoteAccessURL)
+				if err != nil || !slices.Equal(target.Entries.Relays, []string{"wss://team", "wss://new.example"}) || target.Token == "" {
+					t.Fatalf("remote access target = %+v, error = %v", target, err)
+				}
+			} else if response.RemoteAccessURL != "" {
+				t.Fatal("expected no remote access URL")
+			}
 			if !response.Restarting {
 				t.Fatal(response)
 			}
@@ -4661,7 +4701,7 @@ func TestWorldSettingsRPC(t *testing.T) {
 				t.Fatal("missing restart")
 			}
 			got, err := files.GetWorldSettings()
-			if err != nil || got.Node.Enabled == (scenario == "rename") {
+			if err != nil || got.Node.Enabled != (scenario != "rename" && !tt.restrictedRelay) || got.RemoteAccess.Enabled != tt.enableRemote || !slices.Equal(got.Relays, result.Settings.Relays) {
 				t.Fatal(got, err)
 			}
 		})

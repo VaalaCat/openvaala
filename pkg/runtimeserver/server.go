@@ -76,6 +76,7 @@ type runtimeServerImpl struct {
 // Configuration 读写 serve 本机的模型配置。写方法写完重新加载整份配置，加载失败时恢复写之前的文件并返回加载错误；
 // 成功时返回新的整份定义，由 handler 交给 Runtime.SetDefinitions。由 config.ConfigFiles 实现。
 type Configuration interface {
+	GetWorldConfig() (config.WorldConfig, error)
 	GetWorldSettings() (config.WorldSettings, error)
 	PrepareWorldSettings(config.WorldSettings, bool) (*config.WorldSettingsUpdate, error)
 	SaveWorldSettings(*config.WorldSettingsUpdate, *worldserver.RegisterNodeResponse, string) error
@@ -166,7 +167,7 @@ func NewRuntimeServer(opt *RuntimeServerOpt) (RuntimeServer, error) {
 		return nil, errors.New("runtime server requires a runtime, a configuration, a model catalog, and a token")
 	}
 	// 2. 确定 Runtime 名称并创建连接就绪和关闭请求通道，最多暂存一个关闭请求。
-	target := world.RemoteAccessTarget{Name: opt.RemoteAccessName, Node: opt.RegisteredNode.Node, Domain: opt.RegisteredNode.Domain}
+	target := world.RemoteAccessTarget{Name: opt.RemoteAccessName}
 	if target.Name == "" {
 		target.Name, _ = os.Hostname()
 	}

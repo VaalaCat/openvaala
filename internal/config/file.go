@@ -547,6 +547,16 @@ func (f *ConfigFiles) getDefaultModelEdit(ref defs.ModelRef) (*originalFile, []b
 	return original, content, nil
 }
 
+// GetWorldConfig 读取当前配置文件和启动覆盖值生效后的完整 World 配置。
+func (f *ConfigFiles) GetWorldConfig() (WorldConfig, error) {
+	// 1. 按本次启动使用的配置来源重新加载设置。
+	cfg, _, err := LoadConfigSettings(&f.opt)
+	if err != nil {
+		return WorldConfig{}, err
+	}
+	return cfg.World, nil
+}
+
 // GetWorldSettings 读取实际保存的选项；未入网时建议使用本机主机名。
 func (f *ConfigFiles) GetWorldSettings() (WorldSettings, error) {
 	cfg, _, err := LoadConfigSettings(&f.opt)

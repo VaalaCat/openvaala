@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"cmp"
+	"crypto/ed25519"
 	"errors"
 	"io/fs"
 	"log/slog"
@@ -23,9 +24,93 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/prompt"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
+	"github.com/VaalaCat/openvaala/pkg/world"
 	"github.com/spf13/pflag"
 	"gopkg.in/yaml.v3"
 )
+
+func TestServerPublicURL(t *testing.T) {
+	for _, tt := range []struct {
+		name, publicURL string
+		wantError       bool
+	}{
+		{name: "unset"},
+		{name: "https", publicURL: "https://web.example"},
+		{name: "http_port_and_slash", publicURL: "http://web.example:8790/"},
+		{name: "path", publicURL: "https://web.example/proxy", wantError: true},
+		{name: "query", publicURL: "https://web.example/?token=x", wantError: true},
+		{name: "fragment", publicURL: "https://web.example/#x", wantError: true},
+		{name: "scheme", publicURL: "wss://web.example", wantError: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("OPENVAALA_SERVER_PUBLIC_URL", tt.publicURL)
+			cfg, _, err := config.LoadConfigSettings(&config.LoadConfigOpt{Home: home, Path: filepath.Join(home, "config.yaml")})
+			if tt.wantError {
+				if err == nil || !strings.Contains(err.Error(), "server.public_url: ") {
+					t.Fatalf("LoadConfigSettings() error = %v", err)
+				}
+				return
+			}
+			if err != nil || cfg.Server.PublicURL != tt.publicURL {
+				t.Fatalf("LoadConfigSettings() = %v, %v", cfg, err)
+			}
+		})
+	}
+}
+
+func TestWorldRemoteAccessURL(t *testing.T) {
+	node := config.WorldNodeConfig{Enabled: true, Name: "studio", Domain: "team", ServerURL: "https://home.example/", DirectURLs: []string{"https://direct.example:443/"}}
+	home := config.WorldServerConfig{Enabled: true, Domain: "team", PublicURL: "https://control.example"}
+	for _, tt := range []struct {
+		name                   string
+		cfg                    config.WorldConfig
+		public, relays, direct []string
+		page                   string
+	}{
+		{name: "disabled", cfg: config.WorldConfig{Relays: []string{"https://relay.example"}}, public: []string{"https://relay.example"}},
+		{name: "no_public_relay", cfg: config.WorldConfig{RemoteAccess: config.WorldRemoteAccessConfig{Enabled: true}, Node: node, Server: home, Relays: []string{"wss://home.example:443"}}},
+		{name: "restricted_control_plane_without_node", cfg: config.WorldConfig{RemoteAccess: config.WorldRemoteAccessConfig{Enabled: true}, RelayMode: "domain", Server: home, Relays: []string{"wss://CONTROL.example:443/"}}},
+		{name: "public_control_plane_without_node", cfg: config.WorldConfig{RemoteAccess: config.WorldRemoteAccessConfig{Enabled: true}, RelayMode: "public", Server: home, Relays: []string{"https://control.example"}},
+			public: []string{"https://control.example"}, relays: []string{"wss://control.example"}, page: "https://control.example"},
+		{name: "standalone", cfg: config.WorldConfig{RemoteAccess: config.WorldRemoteAccessConfig{Enabled: true}, Node: config.WorldNodeConfig{DirectURLs: []string{"https://unused.example"}}, Relays: []string{"https://RELAY.example/", "wss://relay.example:443"}},
+			public: []string{"https://RELAY.example/", "wss://relay.example:443"}, relays: []string{"wss://relay.example"}, page: "https://RELAY.example"},
+		{name: "joined", cfg: config.WorldConfig{RemoteAccess: config.WorldRemoteAccessConfig{Enabled: true}, Node: node, Relays: []string{"https://relay.example"}},
+			public: []string{"https://relay.example"}, relays: []string{"wss://home.example", "wss://relay.example"}, direct: []string{"wss://direct.example"}, page: "https://relay.example"},
+		{name: "joined_excludes_restricted_control_plane", cfg: config.WorldConfig{RemoteAccess: config.WorldRemoteAccessConfig{Enabled: true}, Node: node, Server: home, Relays: []string{"https://control.example", "https://relay.example"}},
+			public: []string{"https://relay.example"}, relays: []string{"wss://home.example", "wss://relay.example"}, direct: []string{"wss://direct.example"}, page: "https://relay.example"},
+		{name: "same_domain", cfg: config.WorldConfig{RemoteAccess: config.WorldRemoteAccessConfig{Enabled: true, Name: "Studio"}, Node: node, Server: home, Relays: []string{"wss://home.example:443", "https://relay.example"}},
+			public: []string{"https://relay.example"}, relays: []string{"wss://home.example", "wss://relay.example"}, direct: []string{"wss://direct.example"}, page: "https://relay.example"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.cfg.GetRemoteAccessRelays(); !slices.Equal(got, tt.public) {
+				t.Fatalf("GetRemoteAccessRelays() = %v, want %v", got, tt.public)
+			}
+			key := make(ed25519.PublicKey, ed25519.PublicKeySize)
+			link, err := tt.cfg.GetRemoteAccessURL(key, "a+b")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.page == "" {
+				if link != "" {
+					t.Fatalf("GetRemoteAccessURL() = %q, want empty", link)
+				}
+				return
+			}
+			target, err := world.ParseRemoteAccessURL(link)
+			if err != nil || !strings.HasPrefix(link, tt.page+"/web/v1/#world=") || target.Token != "a+b" || !slices.Equal(target.PublicKey, key) ||
+				!slices.Equal(target.Entries.Relays, tt.relays) || !slices.Equal(target.Entries.DirectURLs, tt.direct) {
+				t.Fatalf("GetRemoteAccessURL() = %q, target = %+v, error = %v", link, target, err)
+			}
+			if tt.cfg.Node.Enabled && (target.Node != tt.cfg.Node.Name || target.Domain != tt.cfg.Node.Domain) {
+				t.Fatalf("target node = %s@%s", target.Node, target.Domain)
+			}
+			if want := tt.cfg.RemoteAccess.Name; want != "" && target.Name != want {
+				t.Fatalf("target name = %q, want %q", target.Name, want)
+			}
+		})
+	}
+}
 
 func TestDataDirectory(t *testing.T) {
 	for _, tt := range []struct {

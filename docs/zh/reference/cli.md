@@ -91,10 +91,16 @@ openvaala serve reload
 ## web
 
 ```bash
-openvaala web [--url <ws-url>]
+openvaala web [--url <ws-url-or-world-link>] [--no-open] [--qr | --json]
 ```
 
-打印 Web 界面的地址（带访问 token），并尝试用浏览器打开。本机 Runtime 服务监听全部网卡时，还会为本机的每个 IPv4 地址打印一行 `Network:` 地址。见 [Web 界面](../guides/web.md)。
+默认列出本机 Runtime 的可用 Web 入口。标签依次为 `Public:`（`server.public_url`）、`Remote:`（World 远程访问）、`Local:`（本机）和 `Network:`（监听全部网卡时的局域网 IPv4 候选地址）。指定 `--url`、`OPENVAALA_URL` 或 `client.url` 时，普通地址显示为 `URL:`，World 链接显示为 `Remote:`。relay 尚未挂靠或页面只适合内网时，远程入口会带状态标签。只有回环入口且未尝试打开浏览器时，命令会提示 SSH 端口转发等访问方法。
+
+- `--no-open` 只输出地址。SSH 会话和没有图形会话的 Linux 也只输出地址。
+- `--qr` 按公网、World、显式目标、局域网的顺序为第一条候选链接打印二维码。
+- `--json` 输出 JSON 并跳过打开浏览器，与 `--qr` 互斥。字段为 `public_url`、`remote_url`、`remote_status`、`local_url`、`network_urls`、`url`，缺省项省略。远程状态可为 `ready`、`connecting` 或 `local_only`。
+
+带 Token 的链接和二维码可以用于访问 Runtime，请妥善保管。见 [Web 界面](../guides/web.md)。
 
 ## acp
 

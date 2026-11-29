@@ -1,6 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query"
 import type { NotificationParams } from "../api/protocol.gen"
 import type { ServerConnection } from "../api/server-connection"
+import { getServerIdentityKey } from "../api/servers"
 import type { WorldEvent } from "../api/world"
 
 // 每种通知让哪些查询过期：列出 query key 的第二段，按 [serverID, 第二段] 前缀失效
@@ -40,7 +41,7 @@ const worldSegments = {
   message_updated: ["messages", "threads", "status", "peers"],
 } as const satisfies Record<WorldEvent, readonly string[]>
 
-// 按服务器和资源分组，URL 区分同一服务器的不同连接地址。
+// 按服务器身份和资源分组，World 拨号入口变化时沿用已有缓存。
 export function getWorldQueryKey(
   connection: ServerConnection,
   segment: "status" | "peers" | "messages" | "threads"
@@ -49,7 +50,7 @@ export function getWorldQueryKey(
     connection.getServerID(),
     "world",
     segment,
-    connection.entry.url,
+    getServerIdentityKey(connection.entry),
   ] as const
 }
 

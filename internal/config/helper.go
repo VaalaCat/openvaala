@@ -26,6 +26,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/prompt"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
+	"github.com/VaalaCat/openvaala/pkg/world"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 	"golang.org/x/net/http/httpguts"
@@ -567,4 +568,18 @@ func getTargetHeaders(headers map[string]string) map[string][]string {
 		targetHeaders[name] = []string{value}
 	}
 	return targetHeaders
+}
+
+// getWorldDirectURLs 保留配置顺序，将直连入口规范化为 WebSocket 基地址。
+func getWorldDirectURLs(rawURLs []string) ([]string, error) {
+	// 1. 使用 World 拨号的地址格式，保留每个入口的部署路径。
+	var urls []string
+	for _, raw := range rawURLs {
+		base, err := world.GetWorldSocketURL(raw, "")
+		if err != nil {
+			return nil, err
+		}
+		urls = append(urls, base)
+	}
+	return urls, nil
 }
