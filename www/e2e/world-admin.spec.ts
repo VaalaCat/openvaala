@@ -991,6 +991,32 @@ test("a World link with one entry opens remote conversations through a relay ins
     )
     expect(dial).toBeDefined()
     expect(instances).toContain(new URL(dial!).origin)
+    const instanceHost = new URL(dial!).host
+    const entryHost = new URL(entry).host
+    const connection = page.getByRole("button", { name: "studio · 已连接" })
+    await connection.hover()
+    const tooltip = page.locator('[data-slot="tooltip-content"]')
+    await expect(tooltip).toBeVisible()
+    await expect(tooltip).toHaveText(
+      `studio · 经 ${instanceHost}（${entryHost}）`
+    )
+    await connection.click()
+    await expect(page.getByRole("menuitemradio", { checked: true })).toContainText(
+      `· 经 ${instanceHost}`
+    )
+    await page.getByRole("menuitem", { name: "管理服务器…" }).click()
+    const manager = page.getByRole("dialog", { name: "管理服务器" })
+    await expect(
+      manager.getByRole("button").filter({ hasText: `· 经 ${instanceHost}` })
+    ).toContainText("当前")
+    await manager.getByRole("button", { name: "关闭", exact: true }).last().click()
+    await page.getByRole("link", { name: "设置", exact: true }).click()
+    await page.getByRole("tab", { name: "World", exact: true }).click()
+    await localSection(page, "中继节点").click()
+    const relays = page.getByRole("group", { name: "中继节点", exact: true })
+    await expect(
+      relays.getByText("当前连接", { exact: true })
+    ).toHaveAttribute("title", instanceHost)
   }, { multiInstance: true })
 })
 
@@ -1734,15 +1760,23 @@ test("remote access reconnects after replacing its only relay in World settings"
     await expect(connected).toBeVisible()
     expect(origins()).toEqual([oldRelay])
     expect(await savedRelayEntries(page)).toEqual([oldRelay])
+    await connected.click()
+    await expect(page.getByRole("menuitemradio", { checked: true })).toContainText(
+      `· 经 ${new URL(oldRelay).host}`
+    )
+    await page.keyboard.press("Escape")
 
     await page.goto(page.url() + "/settings/world-admin")
     await localSection(page, "中继节点").click()
     const relays = page.getByRole("group", { name: "中继节点", exact: true })
-    await expect(relays.getByRole("listitem")).toHaveText(world.relay)
+    await expect(relays.getByRole("listitem")).toContainText(world.relay)
+    const current = relays.getByText("当前连接", { exact: true })
+    await expect(current).toBeVisible()
     await relays.getByRole("button", { name: "移除", exact: true }).click()
     await relays.getByLabel("中继节点地址").fill(newRelay)
     await relays.getByRole("button", { name: "添加", exact: true }).click()
     await expect(relays.getByRole("listitem")).toHaveText(newRelay)
+    await expect(current).toHaveCount(0)
     expect(origins()).toEqual([oldRelay, oldRelay])
     await page
       .locator("header")
@@ -1758,6 +1792,16 @@ test("remote access reconnects after replacing its only relay in World settings"
     await expect(connected).toBeVisible()
     await expect(localSection(page, "远程访问")).toHaveAccessibleDescription(
       `${newRelay} · 已连接`
+    )
+    const relaySection = localSection(page, "中继节点")
+    if ((await relaySection.getAttribute("aria-expanded")) === "false")
+      await relaySection.click()
+    await expect(
+      relays.getByRole("listitem").filter({ hasText: newRelay }).getByText("当前连接", { exact: true })
+    ).toBeVisible()
+    await connected.click()
+    await expect(page.getByRole("menuitemradio", { checked: true })).toContainText(
+      `· 经 ${new URL(newRelay).host}`
     )
     const reconnects = origins().slice(2)
     expect(reconnects.length).toBeGreaterThan(0)

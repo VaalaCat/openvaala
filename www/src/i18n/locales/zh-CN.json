@@ -123,6 +123,7 @@
     "resetToken": "重置 Token",
     "resetWarning": "已连接的设备和正在运行的外部 Agent 都会断开，旧链接将失效。",
     "relays": "中继节点",
+    "currentConnection": "当前连接",
     "relaySummary": "{{total}} 个 · {{connected}} 个已连接",
     "domainHelp": "域是你和成员共用的名字，出现在地址 alice@home 里，不需要拥有真实域名。",
     "revoked": "已被 {{domain}} 移出",
@@ -359,6 +360,11 @@
       "reconnecting": "已断开，正在重连",
       "unauthorized": "token 无效",
       "incompatible": "版本不一致"
+    },
+    "route": {
+      "direct": "直连 {{host}}",
+      "relay": "经 {{host}}",
+      "relayInstance": "经 {{instance}}（{{entry}}）"
     },
     "servers": {
       "current": "当前",

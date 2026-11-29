@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next"
 import type { WebSocketLike } from "./server-connection"
 
 type Bytes = Uint8Array<ArrayBuffer>
@@ -12,6 +13,33 @@ export type WorldTarget = {
   domain?: string
   public_key: string
   entries: { direct_urls?: string[]; relays?: string[] }
+}
+
+export type WorldConnectionRoute =
+  | { kind: "direct"; url: string }
+  | { kind: "relay"; entry: string; instance: string }
+
+export function getWorldRouteHost(url: string): string {
+  try {
+    return new URL(url).host || url
+  } catch {
+    return url
+  }
+}
+
+export function formatWorldConnectionRoute(
+  route: WorldConnectionRoute,
+  t: TFunction,
+  full = false
+): string {
+  if (route.kind === "direct")
+    return t("connection.route.direct", { host: getWorldRouteHost(route.url) })
+
+  const instance = getWorldRouteHost(route.instance)
+  const entry = getWorldRouteHost(route.entry)
+  return full && instance !== entry
+    ? t("connection.route.relayInstance", { instance, entry })
+    : t("connection.route.relay", { host: instance })
 }
 
 function decode64(value: string): Bytes {
@@ -326,6 +354,7 @@ export class WorldTransport implements WebSocketLike {
   onopen: WebSocketLike["onopen"] = null
   onmessage: WebSocketLike["onmessage"] = null
   onclose: WebSocketLike["onclose"] = null
+  route?: WorldConnectionRoute
   private socket?: WebSocket
   private channel?: Awaited<ReturnType<typeof openWorldChannel>>
   private writes = Promise.resolve()
@@ -352,6 +381,7 @@ export class WorldTransport implements WebSocketLike {
   private finish(code = 1006, reason = "") {
     if (this.stopped) return
     this.stopped = true
+    this.route = undefined
     this.socket?.close()
     this.onclose?.(new CloseEvent("close", { code, reason }))
   }
@@ -363,7 +393,10 @@ export class WorldTransport implements WebSocketLike {
       if (this.stopped) return
       const remaining = directDeadline - performance.now()
       if (remaining <= 0) break
-      if (await this.tryRoute(base, true, target, token, remaining)) return
+      if (
+        await this.tryRoute({ kind: "direct", url: base }, target, token, remaining)
+      )
+        return
     }
     for (const entry of target.entries.relays ?? []) {
       if (this.stopped) return
@@ -373,7 +406,14 @@ export class WorldTransport implements WebSocketLike {
         : [entry]
       for (const base of selected) {
         if (this.stopped) return
-        if (await this.tryRoute(base, false, target, token, relayDialTimeout))
+        if (
+          await this.tryRoute(
+            { kind: "relay", entry, instance: base },
+            target,
+            token,
+            relayDialTimeout
+          )
+        )
           return
       }
     }
@@ -381,14 +421,15 @@ export class WorldTransport implements WebSocketLike {
   }
 
   private async tryRoute(
-    base: string,
-    direct: boolean,
+    route: WorldConnectionRoute,
     target: WorldTarget,
     token: string,
     timeout: number
   ) {
+    this.route = undefined
     try {
-      const url = baseURL(base, true)
+      const direct = route.kind === "direct"
+      const url = baseURL(direct ? route.url : route.instance, true)
       url.protocol = url.protocol.replace("http", "ws")
       const suffix = direct ? "/world/v1/direct" : "/world/v1/relay/dial"
       const prefix = url.pathname.replace(/\/+$/, "")
@@ -401,7 +442,7 @@ export class WorldTransport implements WebSocketLike {
           .replace(/=+$/, "")
       )
       if (direct) url.searchParams.set("purpose", "rpc")
-      await this.runRoute(url, target, token, timeout)
+      await this.runRoute(url, route, target, token, timeout)
       return true
     } catch {
       if (!this.channel) return false
@@ -412,6 +453,7 @@ export class WorldTransport implements WebSocketLike {
 
   private async runRoute(
     url: URL,
+    route: WorldConnectionRoute,
     target: WorldTarget,
     token: string,
     timeout: number
@@ -491,6 +533,7 @@ export class WorldTransport implements WebSocketLike {
       if (result.ok !== true)
         throw new Error("invalid World authentication response")
       if (this.stopped) return
+      this.route = route
       const initialized = this.onopen?.(new Event("open"))
       void Promise.resolve(initialized).finally(() =>
         clearTimeout(initializeTimer)

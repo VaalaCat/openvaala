@@ -126,6 +126,7 @@
     "resetToken": "Reset Token",
     "resetWarning": "Connected devices and running external agents will be disconnected, and previous links will stop working.",
     "relays": "Relays",
+    "currentConnection": "Current connection",
     "relaySummary": "{{total}} total · {{connected}} connected",
     "domainHelp": "A World domain is a name you share with members. It appears in addresses such as alice@home. You do not need to own a DNS domain.",
     "revoked": "Removed from {{domain}}",
@@ -370,6 +371,11 @@
       "reconnecting": "Disconnected, reconnecting",
       "unauthorized": "Invalid token",
       "incompatible": "Version mismatch"
+    },
+    "route": {
+      "direct": "direct {{host}}",
+      "relay": "via {{host}}",
+      "relayInstance": "via {{instance}} ({{entry}})"
     },
     "servers": {
       "current": "Current",

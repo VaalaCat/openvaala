@@ -10,7 +10,7 @@ import {
   type GlobalServerNotification,
   type WebSocketLike,
 } from "./server-connection"
-import type { WorldTarget } from "./world-transport"
+import { WorldTransport, type WorldTarget } from "./world-transport"
 
 const serveURL = "ws://127.0.0.1:8790/api/v1/openvaala"
 
@@ -173,8 +173,62 @@ test("initialize_sends_protocol_version", async () => {
   })
   await settle()
   assert.equal(harness.connection.$state.get(), "connected")
+  assert.deepEqual(harness.connection.$status.get(), { state: "connected" })
   assert.equal(harness.connection.$serverID.get(), "srv")
   assert.equal(harness.connection.getServerID(), "srv")
+})
+
+test("publishes an authenticated World route only while the RPC connection is initialized", async (t) => {
+  let finishDiscovery!: (response: Response) => void
+  const discovery = new Promise<Response>((resolve) => {
+    finishDiscovery = resolve
+  })
+  t.mock.method(globalThis, "fetch", () => discovery)
+  const entries = { relays: ["https://entry.test"] }
+  const target = { public_key: Buffer.alloc(32).toString("base64"), entries }
+  const url =
+    "https://entry.test/web/v1/#world=" +
+    Buffer.from(JSON.stringify(target)).toString("base64url")
+  const route = {
+    kind: "relay",
+    entry: entries.relays[0],
+    instance: "wss://instance.test",
+  } as const
+  const transport = new WorldTransport(target, "secret")
+  const sent = t.mock.method(transport, "send", () => {})
+  const connection = new ServerConnection(
+    { url, token: "secret" },
+    {
+      createTransport: () => transport,
+      fetch,
+      setTimeout,
+      clearTimeout: (timer) =>
+        clearTimeout(timer as ReturnType<typeof setTimeout>),
+    }
+  )
+  const stop = connection.run()
+  try {
+    transport.route = route
+    const initialized = transport.onopen?.(new Event("open"))
+    assert.deepEqual(connection.$status.get(), { state: "connecting" })
+    assert.equal(sent.mock.callCount(), 1)
+    transport.onmessage?.(
+      new MessageEvent("message", {
+        data: JSON.stringify({ id: 1, result: { server_id: "srv" } }),
+      })
+    )
+    await initialized
+    assert.deepEqual(connection.$status.get(), { state: "connected", route })
+    transport.close()
+    assert.equal(transport.route, undefined)
+    assert.deepEqual(connection.$status.get(), {
+      state: "reconnecting",
+      reason: undefined,
+    })
+  } finally {
+    stop()
+    finishDiscovery(new Response(null, { status: 404 }))
+  }
 })
 
 test("updateWorldTarget keeps the current socket and uses the new target on reconnect", async () => {

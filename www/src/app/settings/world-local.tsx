@@ -51,7 +51,10 @@ import type {
   WorldNodeSettings,
   GetWorldResult,
 } from "@/lib/api/protocol.gen"
-import { getRemoteAccessPage } from "@/lib/api/world-transport"
+import {
+  getRemoteAccessPage,
+  getWorldRouteHost,
+} from "@/lib/api/world-transport"
 import { saveServerToken, syncWorldServerTarget } from "@/lib/api/servers"
 import { agentCatalogOptions } from "@/lib/query/agent-settings"
 import { worldStatusOptions } from "@/lib/query/world"
@@ -216,7 +219,10 @@ function WorldEditor({
 }) {
   const { t } = useTranslation()
   const connection = useServerConnection()
-  const connected = useStore(connection.$state) === "connected"
+  const { state: connectionState, route: connectionRoute } = useStore(
+    connection.$status
+  )
+  const connected = connectionState === "connected"
   const agents = useQuery(agentCatalogOptions(connection))
   const { hash } = useLocation()
   const linkedSection = localTabActive
@@ -325,7 +331,7 @@ function WorldEditor({
   }
   function relayKey(raw: string) {
     try {
-      return new URL(raw.replace(/^http/, "ws")).href.replace(/\/+$/, "")
+      return new URL(raw.replace(/^http/i, "ws")).href.replace(/\/+$/, "")
     } catch {
       return raw
     }
@@ -335,6 +341,15 @@ function WorldEditor({
       .filter((item) => item.connected)
       .map((item) => relayKey(item.url))
   )
+  const currentRelay =
+    connectionRoute?.kind === "relay"
+      ? relayKey(connectionRoute.entry)
+      : undefined
+  const currentInstance =
+    connectionRoute?.kind === "relay" &&
+    relayKey(connectionRoute.instance) !== currentRelay
+      ? getWorldRouteHost(connectionRoute.instance)
+      : undefined
   const relayRows = [
     ...(home ? [{ url: home, implicit: true }] : []),
     ...relays.map((url) => ({ url, implicit: false })),
@@ -743,6 +758,11 @@ function WorldEditor({
                   tone={connected ? "success" : "neutral"}
                 />
                 <span className="min-w-0 flex-1 truncate text-code">{url}</span>
+                {currentRelay === relayKey(url) && (
+                  <Badge variant="outline" title={currentInstance}>
+                    {t("worldSettings.currentConnection")}
+                  </Badge>
+                )}
                 {implicit ? (
                   <span className="text-caption color-muted">
                     {t("worldSettings.homeRelay")}

@@ -35,6 +35,7 @@ import {
   connectToServer,
 } from "@/lib/api/servers"
 import { cn } from "@/lib/utils"
+import { formatWorldConnectionRoute } from "@/lib/api/world-transport"
 
 const connectionStatuses = {
   connected: { tone: "success", labelKey: "connection.state.connected" },
@@ -67,7 +68,7 @@ export function ServerConnectionControl({
 }) {
   const { t } = useTranslation()
   const connection = useServerConnection()
-  const { state, reason } = useStore(connection.$status)
+  const { state, reason, route } = useStore(connection.$status)
   const pending = useStore(connection.$isManualReconnectPending)
   const entries = usePageServers()
   const activeServerURL = useStore($activeServerURL)
@@ -140,7 +141,9 @@ export function ServerConnectionControl({
             <TooltipContent className="text-caption">
               {reason && connection.entry.worldTarget
                 ? t("connection.servers.offline", { name: activeName })
-                : reason || tooltipLabel}
+                : route
+                  ? `${activeName} · ${formatWorldConnectionRoute(route, t, true)}`
+                  : reason || tooltipLabel}
             </TooltipContent>
           </Tooltip>
 
@@ -168,6 +171,7 @@ export function ServerConnectionControl({
                     <ServerListLabel
                       server={server}
                       disconnected={disconnected}
+                      route={server.url === activeURL ? route : undefined}
                     />
                   </DropdownMenuRadioItem>
                 )

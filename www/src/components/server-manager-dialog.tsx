@@ -23,10 +23,7 @@ import {
   FieldLabel,
 } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
-import type {
-  ConnectionState,
-  ServerConnection,
-} from "@/lib/api/server-connection"
+import type { ServerConnection } from "@/lib/api/server-connection"
 import { Spinner } from "@/components/ui/spinner"
 import {
   $activeServerURL,
@@ -41,7 +38,9 @@ import {
   type ServerTestResult,
 } from "@/lib/api/servers"
 
-const $noConnection = atom<ConnectionState | undefined>(undefined)
+const $noConnection = atom<
+  ReturnType<ServerConnection["$status"]["get"]> | undefined
+>(undefined)
 
 interface FormState {
   editingURL?: string
@@ -92,7 +91,7 @@ export function ServerManagerDialog({
   initialMode?: "list" | "form"
 }) {
   const { t } = useTranslation()
-  const state = useStore(connection?.$state ?? $noConnection)
+  const { state, route } = useStore(connection?.$status ?? $noConnection) ?? {}
   const activeServerURL = useStore($activeServerURL)
   const activeURL = activeServerURL || pageURL
 
@@ -228,6 +227,7 @@ export function ServerManagerDialog({
                       <ServerListLabel
                         server={server}
                         disconnected={isActive && state === "reconnecting"}
+                        route={isActive ? route : undefined}
                       />
                       {isActive && (
                         <Badge

@@ -16,6 +16,7 @@ import {
   WorldTransport,
   connectionBudget,
   parseWorldLink,
+  type WorldConnectionRoute,
   type WorldTarget,
 } from "./world-transport"
 import type { ServerEntry } from "./servers"
@@ -96,7 +97,11 @@ const textEncoder = new TextEncoder()
 // ServerConnection 保存页面和一个 serve 之间的 WebSocket 连接：握手、请求与响应、通知分发、断线重连和 RPC 记录。
 export class ServerConnection {
   readonly entry: ConnectionEntry
-  readonly $status = atom<{ state: ConnectionState; reason?: string }>({
+  readonly $status = atom<{
+    state: ConnectionState
+    reason?: string
+    route?: WorldConnectionRoute
+  }>({
     state: "connecting",
   })
   readonly $state = computed(this.$status, ({ state }) => state)
@@ -307,7 +312,8 @@ export class ServerConnection {
     this.$isManualReconnectPending.set(false)
     this.failedConnectionAttempts = 0
     this.$identity.set(result)
-    this.$status.set({ state: "connected" })
+    const route = socket instanceof WorldTransport ? socket.route : undefined
+    this.$status.set({ state: "connected", ...(route && { route }) })
     for (const handler of [...this.connectedHandlers]) handler()
   }
 
