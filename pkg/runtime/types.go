@@ -34,7 +34,7 @@ var ErrConversationNotOpen = errors.New("conversation is not open")
 var ErrConversationNotFound = errors.New("conversation not found")
 
 // ErrSessionNotFound 是按 SessionID 找不到 Session 时返回的错误。
-var ErrSessionNotFound = errors.New("session not found")
+var ErrSessionNotFound = conversation.ErrSessionNotFound
 
 // ErrSubscriberTooSlow 表示订阅者的缓冲已满，订阅被关闭；调用方用最后看到的位置重新订阅。
 var ErrSubscriberTooSlow = errors.New("subscriber is too slow")
@@ -58,6 +58,8 @@ type CreateConversationRequest struct {
 	InitialOptions []defs.ExternalOptionSelection
 	// ConversationID 是调用方指定的新对话 ID；为空时由 Runtime 生成。不检查是否重复。
 	ConversationID defs.ConversationID
+	// Source 标记新对话从哪里创建；空值按本地对话处理。
+	Source defs.ConversationSource
 	// AgentName 是根 Session 使用的 Agent 名。
 	AgentName string
 	// Model 是根 Session 的模型选择；零值时使用根 Agent 的默认模型。
@@ -223,15 +225,20 @@ type DeleteConversationRequest struct {
 	ConversationID defs.ConversationID
 }
 
-// SubmitInputRequest 是交给对话根 Session 的一次输入。
+// SubmitInputRequest 是交给对话内指定 Session 的一次输入。
 type SubmitInputRequest struct {
 	ConversationID defs.ConversationID
-	// InputID 可选：根 Session 本次运行期内重复的 InputID 只接收一次，返回首次的 ItemID。
+	// SessionID 为空时提交给根 Session。
+	SessionID defs.SessionID
+	// InputID 可选：目标 Session 重复接收同一 InputID 时返回首次的 ItemID。
 	InputID defs.InputID
 	Mode    session.SessionInputMode
 	// From 必须是用户或 Agent 身份。
-	From    *defs.Address
-	Content []*defs.Content
+	From *defs.Address
+	// Model 和 ReasoningEffort 可选，保存为目标 Session 下一轮的模型选择。
+	Model           string
+	ReasoningEffort string
+	Content         []*defs.Content
 }
 
 // InterruptTurnRequest 请求取消对话根 Session 的活动 Turn。

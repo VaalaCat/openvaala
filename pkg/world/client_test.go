@@ -238,7 +238,7 @@ func TestWorldClientMessageUpdates(t *testing.T) {
 		case "running":
 			conversationID = inboundMessage.ConversationID
 		case "submitted":
-			page, err := b.rt.ListConversations(ctx, &dao.ListConversationsRequest{Limit: 10})
+			page, err := b.rt.ListConversations(ctx, &dao.ListConversationsRequest{Limit: 10, Source: "world"})
 			if err != nil || len(page.Items) != 1 {
 				t.Fatalf("conversations after submit = %+v, %v", page.Items, err)
 			}

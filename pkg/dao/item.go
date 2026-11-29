@@ -49,8 +49,8 @@ type ListItemsRequest struct {
 // LoggedItem 是写入或读出的一条 Item 和它的对外序号。
 type LoggedItem struct {
 	// Ordinal 是对外序号；用户分叉的根 Session 已经接在来源历史的序号之后。
-	Ordinal storage.Ordinal
-	Item    *defs.Item
+	Ordinal storage.Ordinal `json:"ordinal"`
+	Item    *defs.Item      `json:"item"`
 }
 
 // AppendItems 检查并一次追加一批 Item，返回带对外序号和保存时间的副本。

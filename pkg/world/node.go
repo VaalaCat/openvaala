@@ -43,6 +43,9 @@ type WorldNode interface {
 	// WaitMessage 等待入队消息的投递结果。
 	WaitMessage(ctx context.Context, message WorldMessage, finished <-chan WorldMessage) (WorldMessage, error)
 	Forward(ctx context.Context, rt runtime.Runtime, req ForwardRequest) (WorldMessage, error)
+	InspectPeer(ctx context.Context, req InspectNodeRequest) (InspectNodeResult, error)
+	ReadConversation(ctx context.Context, req ReadConversationRequest) (ReadConversationResult, error)
+	InterruptSession(ctx context.Context, req InterruptSessionRequest) (InterruptSessionResult, error)
 	ListMessages(ctx context.Context, params ListMessagesParams) (MessagePage, error)
 	CancelMessage(ctx context.Context, messageID string) (WorldMessage, error)
 	ListThreads(ctx context.Context, params ListThreadsParams) (ThreadPage, error)
@@ -65,21 +68,23 @@ type worldNodeImpl struct {
 	rpc               WorldRPCServer
 	homeIsPublicEntry bool
 
-	revoked              bool
-	control              *websocket.Conn
-	controlDone          chan struct{}
-	domains              map[string]worldserver.PeerDomain
-	memberCache          syncmap.SyncMap[memberCacheKey, cachedMember]
-	lookupWaiters        syncmap.SyncMap[string, memberLookupWaiter]
-	replyChannels        map[string]*peerChannel
-	directory            map[string]worldserver.DirectoryNode
-	channels             map[*peerChannel]struct{}
-	attachments          map[string]bool
-	lastReceivedSequence uint64
-	threadQueues         map[string][]WorldMessage
-	notificationRunning  map[string]bool
-	waiters              map[string]messageWaiter
-	subscribers          map[chan NodeNotification]struct{}
+	revoked                  bool
+	control                  *websocket.Conn
+	controlDone              chan struct{}
+	domains                  map[string]worldserver.PeerDomain
+	memberCache              syncmap.SyncMap[memberCacheKey, cachedMember]
+	lookupWaiters            syncmap.SyncMap[string, memberLookupWaiter]
+	replyChannels            map[string]*peerChannel
+	directory                map[string]worldserver.DirectoryNode
+	channels                 map[*peerChannel]struct{}
+	attachments              map[string]bool
+	lastReceivedSequence     uint64
+	threadQueues             map[string][]WorldMessage
+	inboundAwaitingDirectory []string
+	notificationRunning      map[string]bool
+	waiters                  map[string]messageWaiter
+	controlWaiters           map[string]controlWaiter
+	subscribers              map[chan NodeNotification]struct{}
 }
 
 // WorldNodeOpt 保存本机身份、通告目标、控制面地址与独立记录库。
@@ -160,6 +165,7 @@ func NewWorldNode(opt *WorldNodeOpt) (WorldNode, error) {
 		threadQueues:        make(map[string][]WorldMessage),
 		notificationRunning: make(map[string]bool),
 		waiters:             make(map[string]messageWaiter),
+		controlWaiters:      make(map[string]controlWaiter),
 		subscribers:         make(map[chan NodeNotification]struct{}),
 	}, nil
 }
@@ -371,6 +377,23 @@ func (n *worldNodeImpl) handleNodeEvent(ctx context.Context, event nodeEvent) er
 	case clientRequested:
 		result := n.handleClient(ctx, e)
 		e.result <- result
+	case peerControlRequested:
+		n.handlePeerControlRequested(ctx, e)
+	case peerControlWaitEnded:
+		if waiter, found := n.controlWaiters[e.messageID]; found {
+			delete(n.controlWaiters, e.messageID)
+			waiter.link.outbound = slices.DeleteFunc(waiter.link.outbound, func(msg wireMessage) bool {
+				return msg.Kind == "control_request" && msg.MessageID == e.messageID
+			})
+		}
+	case inboundControlFinished:
+		if _, open := n.channels[e.link]; open {
+			if n.directory[e.link.peer.NodeAddress()].AllowPeerControl {
+				n.queueControlResponse(ctx, e.link, e.response, nil)
+			} else {
+				n.queueControlResponse(ctx, e.link, e.response, errWorldControlNotAllowed)
+			}
+		}
 	case notificationFinished:
 		if e.err != nil {
 			telemetry.GetLogger(ctx).Warn("deliver world reply to conversation", "message_id", e.worldMessage.MessageID, "error", e.err)
@@ -461,6 +484,12 @@ func (n *worldNodeImpl) handleControl(ctx context.Context, e controlReceived) er
 			}
 		}
 		n.publish("peers_changed", n.getPeers())
+		for _, threadID := range n.inboundAwaitingDirectory {
+			if err := n.startInbound(ctx, n.threadQueues[threadID][0]); err != nil {
+				return err
+			}
+		}
+		n.inboundAwaitingDirectory = nil
 		if reconnected {
 			n.publish("status_changed", true)
 			return n.reconcile(ctx, "")
@@ -639,6 +668,12 @@ func (n *worldNodeImpl) writeNext(link *peerChannel) {
 func (n *worldNodeImpl) dropChannel(ctx context.Context, link *peerChannel, failure error) error {
 	// 1. 撤销路由并唤醒读写任务。
 	delete(n.channels, link)
+	for id, waiter := range n.controlWaiters {
+		if waiter.link == link {
+			waiter.response <- wireMessage{ErrorCode: ErrorCode(errWorldPeerOffline), Body: errWorldPeerOffline.Error()}
+			delete(n.controlWaiters, id)
+		}
+	}
 	link.cancel()
 	if link.secure != nil {
 		n.tasks.Go(func() { link.secure.Close() })
@@ -794,7 +829,17 @@ func (n *worldNodeImpl) readNext(link *peerChannel) {
 
 // receiveMessage 检查信封地址并按本域或外域身份核实来信。
 func (n *worldNodeImpl) receiveMessage(ctx context.Context, link *peerChannel, msg wireMessage) error {
-	if msg.MessageID == "" || msg.ThreadID == "" || msg.To.NodeAddress() != n.address.NodeAddress() ||
+	// 1. 校验对端认证地址与该类信封的必填字段。
+	switch msg.Kind {
+	case "message", "reply", "ack", "status_query":
+		if msg.ThreadID == "" {
+			return n.dropChannel(ctx, link, nil)
+		}
+	case "control_request", "control_response":
+	default:
+		return n.dropChannel(ctx, link, nil)
+	}
+	if msg.MessageID == "" || msg.To.NodeAddress() != n.address.NodeAddress() ||
 		msg.From.NodeAddress() != link.peer.NodeAddress() || !nodeOrTargetPattern.MatchString(msg.From.Node) || !worldserver.IsValidDomain(msg.From.Domain) ||
 		(msg.From.Target != "" && !nodeOrTargetPattern.MatchString(msg.From.Target)) {
 		return n.dropChannel(ctx, link, nil)
@@ -805,7 +850,7 @@ func (n *worldNodeImpl) receiveMessage(ctx context.Context, link *peerChannel, m
 	if msg.From.Domain == n.address.Domain {
 		peer := n.directory[link.peer.NodeAddress()]
 		var err error
-		if !slices.Equal(peer.SignPublic, link.peerKey) || (msg.Kind == "message" && !peer.CanReceive) {
+		if !slices.Equal(peer.SignPublic, link.peerKey) {
 			err = senderNotAllowed(link.peer.NodeAddress())
 		}
 		return n.handleVerifiedMessage(ctx, link, msg, "", err)
@@ -835,7 +880,7 @@ func (n *worldNodeImpl) receiveMessage(ctx context.Context, link *peerChannel, m
 func (n *worldNodeImpl) handleVerifiedMessage(ctx context.Context, link *peerChannel, msg wireMessage, threadPeer string, failure error) error {
 	if failure == nil {
 		link.verified = true
-		if msg.Kind == "message" && msg.From.Domain != n.address.Domain && threadPeer != msg.From.NodeAddress() {
+		if msg.Kind == "message" && msg.From.Domain != n.address.Domain && msg.RunOptions == nil && threadPeer != msg.From.NodeAddress() {
 			target := cmp.Or(msg.To.Target, n.opt.DefaultTarget)
 			if !slices.ContainsFunc(n.opt.AdvertiseTargets, func(t worldserver.AdvertisedTarget) bool { return t.Name == target && t.Visibility == "public" }) {
 				failure = &worldError{"world_target_not_public", fmt.Sprintf("target %q does not accept messages from other domains", target)}
@@ -843,6 +888,10 @@ func (n *worldNodeImpl) handleVerifiedMessage(ctx context.Context, link *peerCha
 		}
 	}
 	if failure != nil {
+		if msg.Kind == "control_request" {
+			response := wireMessage{Kind: "control_response", MessageID: string(defs.NewItemID()), From: n.address, To: link.peer, InReplyTo: msg.MessageID}
+			n.queueControlResponse(ctx, link, response, errWorldControlNotAllowed)
+		}
 		if msg.Kind == "message" || msg.Kind == "status_query" {
 			id := msg.MessageID
 			if msg.Kind == "status_query" {
@@ -863,6 +912,18 @@ func (n *worldNodeImpl) handleVerifiedMessage(ctx context.Context, link *peerCha
 
 // handleMessage 只按已认证来源处理发往本节点的信封。
 func (n *worldNodeImpl) handleMessage(ctx context.Context, link *peerChannel, msg wireMessage) error {
+	// 1. 同步控制按请求 ID 和认证对端交付，普通消息走持久收发。
+	switch msg.Kind {
+	case "control_request":
+		n.handleInboundControl(ctx, link, msg)
+		return nil
+	case "control_response":
+		if waiter, found := n.controlWaiters[msg.InReplyTo]; found && waiter.link.peer.NodeAddress() == link.peer.NodeAddress() {
+			waiter.response <- msg
+			delete(n.controlWaiters, msg.InReplyTo)
+		}
+		return nil
+	}
 	ack := wireMessage{
 		Kind:      "ack",
 		MessageID: string(defs.NewItemID()),
@@ -891,6 +952,32 @@ func (n *worldNodeImpl) handleMessage(ctx context.Context, link *peerChannel, ms
 			ack.Status = "not_found"
 			n.queueMessage(ctx, ack, link)
 			return nil
+		}
+		var binding ThreadBinding
+		if msg.Kind == "message" {
+			var err error
+			binding, _, err = getRecord[ThreadBinding](ctx, n.opt.Records, worldThreads, msg.ThreadID)
+			if err != nil {
+				return err
+			}
+			target := cmp.Or(msg.To.Target, n.opt.DefaultTarget)
+			peer := n.directory[link.peer.NodeAddress()]
+			var failure error
+			switch {
+			case n.isInboundControlRequired(target, msg.RunOptions, binding) && !peer.AllowPeerControl:
+				failure = errWorldControlNotAllowed
+			case msg.From.Domain == n.address.Domain && !peer.CanReceive:
+				failure = senderNotAllowed(link.peer.NodeAddress())
+			case msg.HopLimit <= 0:
+				failure = &worldError{"world_hop_limit_exceeded", "world_hop_limit_exceeded"}
+			default:
+				failure = validateMessageRunOptions(msg.RunOptions)
+			}
+			if failure != nil {
+				ack.Status, ack.ErrorCode, ack.Body = "failed", ErrorCode(failure), failure.Error()
+				n.queueMessage(ctx, ack, link)
+				return nil
+			}
 		}
 		if found {
 			if inboundMessage.Direction != WorldMessageDirectionInbound ||
@@ -928,16 +1015,6 @@ func (n *worldNodeImpl) handleMessage(ctx context.Context, link *peerChannel, ms
 			}
 			return nil
 		}
-		if msg.HopLimit <= 0 {
-			ack.ErrorCode, ack.Body = "world_hop_limit_exceeded", "world_hop_limit_exceeded"
-		} else if msg.From.Domain == n.address.Domain && !isTargetAdvertised(n.opt.AdvertiseTargets, cmp.Or(msg.To.Target, n.opt.DefaultTarget)) {
-			ack.ErrorCode, ack.Body = "world_target_not_exposed", "world_target_not_exposed"
-		}
-		if ack.Body != "" {
-			ack.Status = "failed"
-			n.queueMessage(ctx, ack, link)
-			return nil
-		}
 		n.lastReceivedSequence++
 		inboundMessage = WorldMessage{
 			MessageID:        key,
@@ -946,6 +1023,7 @@ func (n *worldNodeImpl) handleMessage(ctx context.Context, link *peerChannel, ms
 			PeerAddr:         msg.From.String(),
 			Target:           msg.To.Target,
 			Kind:             msg.Kind,
+			RunOptions:       msg.RunOptions,
 			Subject:          msg.Subject,
 			Body:             msg.Body,
 			InReplyTo:        msg.InReplyTo,
@@ -964,6 +1042,9 @@ func (n *worldNodeImpl) handleMessage(ctx context.Context, link *peerChannel, ms
 		n.replyChannels[key] = link
 		ack.Status = "accepted"
 		n.queueMessage(ctx, ack, link)
+		if binding.Direction == "inbound" && binding.ConversationID != "" && msg.RunOptions != nil && msg.RunOptions.Mode == "steer" {
+			return n.openInbound(ctx, inboundMessage, binding, true)
+		}
 		n.threadQueues[msg.ThreadID] = append(n.threadQueues[msg.ThreadID], inboundMessage)
 		if len(n.threadQueues[msg.ThreadID]) == 1 {
 			return n.startInbound(ctx, inboundMessage)
@@ -1095,17 +1176,58 @@ func (n *worldNodeImpl) completeOutbound(ctx context.Context, outboundMessage *W
 
 // startInbound 为线程队首的来信打开或创建本地对话。
 func (n *worldNodeImpl) startInbound(ctx context.Context, inboundMessage WorldMessage) error {
-	// 1. 线程归属同时绑定对端和本地目标。
-	target := cmp.Or(inboundMessage.Target, n.opt.DefaultTarget)
+	// 1. 读取队首消息执行时的最新线程绑定。
 	threadBinding, _, err := getRecord[ThreadBinding](ctx, n.opt.Records, worldThreads, inboundMessage.ThreadID)
 	if err != nil {
 		return err
 	}
+	return n.openInbound(ctx, inboundMessage, threadBinding, false)
+}
+
+// openInbound 核对来信权限和绑定，再把目标对话交给宿主打开。
+func (n *worldNodeImpl) openInbound(ctx context.Context, inboundMessage WorldMessage, threadBinding ThreadBinding, steeringBoundThread bool) error {
+	// 1. 线程归属同时绑定对端和本地目标。
+	target := cmp.Or(inboundMessage.Target, n.opt.DefaultTarget)
 	peerNode, _, _ := strings.Cut(threadBinding.PeerAddr, "/")
 	incomingNode, _, _ := strings.Cut(inboundMessage.PeerAddr, "/")
 	if peerNode != incomingNode || threadBinding.Direction == "inbound" && (threadBinding.Target != target || threadBinding.PeerAddr != inboundMessage.PeerAddr) {
 		return n.finishInbound(ctx, inboundFinished{worldMessage: inboundMessage, err: errors.New("world thread belongs to another peer or target")})
 	}
+	if n.isInboundControlRequired(target, inboundMessage.RunOptions, threadBinding) {
+		if n.directory == nil && !n.revoked && strings.HasSuffix(incomingNode, "@"+n.address.Domain) {
+			n.inboundAwaitingDirectory = append(n.inboundAwaitingDirectory, inboundMessage.ThreadID)
+			return nil
+		}
+		if !n.directory[incomingNode].AllowPeerControl {
+			return n.finishInbound(ctx, inboundFinished{worldMessage: inboundMessage, err: errWorldControlNotAllowed})
+		}
+	}
+	existingID := threadBinding.ConversationID
+	targetSessionID := threadBinding.TargetSessionID
+	requireExisting := threadBinding.RequiresControl || steeringBoundThread
+	var requestedSessionID defs.SessionID
+	if options := inboundMessage.RunOptions; options != nil {
+		if options.ConversationID != "" {
+			if existingID != "" && existingID != options.ConversationID {
+				return n.finishInbound(ctx, inboundFinished{worldMessage: inboundMessage, err: errWorldTargetNotFound})
+			}
+			existingID = options.ConversationID
+			requireExisting = true
+		}
+		if options.SessionID != "" {
+			if existingID == "" || targetSessionID != "" && targetSessionID != options.SessionID {
+				return n.finishInbound(ctx, inboundFinished{worldMessage: inboundMessage, err: errWorldTargetNotFound})
+			}
+			if steeringBoundThread {
+				requestedSessionID = defs.SessionID(options.SessionID)
+			} else {
+				targetSessionID = options.SessionID
+			}
+			requireExisting = true
+		}
+	}
+	threadBinding.TargetSessionID = targetSessionID
+	threadBinding.RequiresControl = requireExisting || !isTargetAdvertised(n.opt.AdvertiseTargets, target)
 	threadBinding.PeerAddr = inboundMessage.PeerAddr
 	threadBinding.Direction = "inbound"
 	threadBinding.Target = target
@@ -1118,12 +1240,21 @@ func (n *worldNodeImpl) startInbound(ctx context.Context, inboundMessage WorldMe
 			Target:            target,
 			PeerAddr:          inboundMessage.PeerAddr,
 			Title:             string(summary[:min(48, len(summary))]),
-			ExistingSessionID: threadBinding.ConversationID,
+			ExistingSessionID: existingID,
+			TargetSessionID:   defs.SessionID(targetSessionID),
+			RunOptions:        inboundMessage.RunOptions,
+			RequireExisting:   requireExisting,
 		})
 		if err == nil && opened.SessionID == "" {
 			err = errors.New("host returned an empty session ID")
 		}
-		n.post(ctx, inboundOpened{worldMessage: inboundMessage, openedSession: opened, threadBinding: threadBinding, err: err})
+		if err == nil && requestedSessionID != "" && requestedSessionID != cmp.Or(defs.SessionID(targetSessionID), opened.RootSessionID) {
+			err = errWorldTargetNotFound
+		}
+		n.post(ctx, inboundOpened{
+			worldMessage: inboundMessage, openedSession: opened, threadBinding: threadBinding,
+			steeringBoundThread: steeringBoundThread, err: err,
+		})
 	})
 	return nil
 }
@@ -1134,11 +1265,17 @@ func (n *worldNodeImpl) handleInboundOpened(ctx context.Context, e inboundOpened
 		return n.finishInbound(ctx, inboundFinished{worldMessage: e.worldMessage, err: e.err})
 	}
 	inboundMessage := e.worldMessage
-	inboundMessage.ConversationID = e.openedSession.SessionID
 	threadBinding := e.threadBinding
-	threadBinding.ConversationID = inboundMessage.ConversationID
-	if err := putRecord(ctx, n.opt.Records, worldThreads, threadBinding.ThreadID, inboundMessage.CreatedAt, threadBinding); err != nil {
-		return err
+	peer, _, _ := strings.Cut(inboundMessage.PeerAddr, "/")
+	if n.isInboundControlRequired(threadBinding.Target, inboundMessage.RunOptions, threadBinding) && !n.directory[peer].AllowPeerControl {
+		return n.finishInbound(ctx, inboundFinished{worldMessage: inboundMessage, err: errWorldControlNotAllowed})
+	}
+	inboundMessage.ConversationID = e.openedSession.SessionID
+	if !e.steeringBoundThread {
+		threadBinding.ConversationID = inboundMessage.ConversationID
+		if err := putRecord(ctx, n.opt.Records, worldThreads, threadBinding.ThreadID, inboundMessage.CreatedAt, threadBinding); err != nil {
+			return err
+		}
 	}
 	inboundMessage.Status = WorldMessageStatusRunning
 	if err := n.saveMessage(ctx, &inboundMessage); err != nil {
@@ -1146,7 +1283,11 @@ func (n *worldNodeImpl) handleInboundOpened(ctx context.Context, e inboundOpened
 	}
 	// 2. 在任务里等且只等读入本消息的 Turn。
 	n.tasks.Go(func() {
-		req := InboundTurnRequest{OpenedSession: e.openedSession, Message: inboundMessage, Target: threadBinding.Target}
+		req := InboundTurnRequest{
+			OpenedSession: e.openedSession, Message: inboundMessage, Target: threadBinding.Target,
+			TargetSessionID: defs.SessionID(threadBinding.TargetSessionID), RunOptions: inboundMessage.RunOptions,
+			PreserveTitle: threadBinding.RequiresControl,
+		}
 		reply, err := n.host.RunInboundTurn(ctx, req, func() {
 			n.post(ctx, inboundSubmitted{worldMessage: inboundMessage})
 		})
@@ -1163,6 +1304,10 @@ func (n *worldNodeImpl) finishInbound(ctx context.Context, e inboundFinished) er
 	if e.err != nil {
 		inboundMessage.Status = WorldMessageStatusFailed
 		inboundMessage.ErrorText = e.err.Error()
+		var failure *worldError
+		if errors.As(e.err, &failure) {
+			inboundMessage.ErrorCode = failure.code
+		}
 		if errors.Is(e.err, conversation.ErrNoModelConfigured) {
 			inboundMessage.ErrorCode = "world_agent_no_model"
 		}
@@ -1210,8 +1355,12 @@ func (n *worldNodeImpl) finishInbound(ctx context.Context, e inboundFinished) er
 	} else if link != nil {
 		n.queueMessage(ctx, wireMessage{Kind: "ack", MessageID: string(defs.NewItemID()), ThreadID: inboundMessage.ThreadID, InReplyTo: inboundMessage.MessageID, From: n.address, To: to, Status: "failed", ErrorCode: inboundMessage.ErrorCode, Body: inboundMessage.ErrorText, HopLimit: 1}, link)
 	}
-	// 3. 前一条来信的回复已保存，此时才开始线程内的下一条。
-	rest := n.threadQueues[inboundMessage.ThreadID][1:]
+	// 3. 只有队首的回复已保存时，才推进串行队列。
+	queue := n.threadQueues[inboundMessage.ThreadID]
+	if len(queue) == 0 || queue[0].MessageID != inboundMessage.MessageID {
+		return nil
+	}
+	rest := queue[1:]
 	if len(rest) == 0 {
 		delete(n.threadQueues, inboundMessage.ThreadID)
 		return nil
@@ -1231,10 +1380,11 @@ func (n *worldNodeImpl) getPeers() []WorldPeer {
 		}
 		link := n.getChannel(addr)
 		peer := WorldPeer{
-			Address:  addr,
-			NodeName: node.NodeName,
-			Targets:  node.Targets,
-			Online:   link != nil && link.secure != nil || n.control != nil && node.Online,
+			Address:    addr,
+			NodeName:   node.NodeName,
+			CanControl: node.CanControl,
+			Targets:    node.Targets,
+			Online:     link != nil && link.secure != nil || n.control != nil && node.Online,
 		}
 		descriptions := make([]string, 0, len(node.Targets))
 		for _, target := range node.Targets {
@@ -1324,6 +1474,9 @@ func (n *worldNodeImpl) handleClient(ctx context.Context, req clientRequested) c
 		return clientResult{err: err}
 	}
 	peer, ok := n.directory[to.NodeAddress()]
+	if send.RunOptions != nil && (to.Domain != n.address.Domain || ok && !peer.CanControl) {
+		return clientResult{err: errWorldControlNotAllowed}
+	}
 	if ok && !peer.CanSend {
 		return clientResult{err: senderNotAllowed(n.address.String())}
 	}
@@ -1334,7 +1487,10 @@ func (n *worldNodeImpl) handleClient(ctx context.Context, req clientRequested) c
 	} else if !ok {
 		return clientResult{err: &worldError{"world_peer_not_found", fmt.Sprintf("world peer %q is not in directory", to.NodeAddress())}}
 	}
-	if to.Target != "" && peer.Online && len(peer.Targets) > 0 && !isTargetAdvertised(peer.Targets, to.Target) {
+	if err := validateMessageRunOptions(send.RunOptions); err != nil {
+		return clientResult{err: err}
+	}
+	if to.Target != "" && peer.Online && len(peer.Targets) > 0 && !isTargetAdvertised(peer.Targets, to.Target) && !peer.CanControl {
 		return clientResult{err: &worldError{"world_target_not_exposed", fmt.Sprintf("target %q is not exposed on node %q", to.Target, to.Node)}}
 	}
 	if strings.TrimSpace(send.Message) == "" {
@@ -1345,6 +1501,15 @@ func (n *worldNodeImpl) handleClient(ctx context.Context, req clientRequested) c
 	}
 	hops := 5
 	if send.SourceConversationID != "" {
+		if send.ThreadID != "" {
+			first, found, err := n.getFirstOutboundThreadMessage(ctx, send.ThreadID)
+			if err != nil {
+				return clientResult{err: err}
+			}
+			if found && first.ConversationID != send.SourceConversationID {
+				return clientResult{err: errWorldTargetNotFound}
+			}
+		}
 		threadBindings, err := listRecords[ThreadBinding](ctx, n.opt.Records, worldThreads, matchField("conversation_id", send.SourceConversationID))
 		if err != nil {
 			return clientResult{err: err}
@@ -1367,6 +1532,8 @@ func (n *worldNodeImpl) handleClient(ctx context.Context, req clientRequested) c
 		MessageID:          string(defs.NewItemID()),
 		ThreadID:           send.ThreadID,
 		ConversationID:     send.SourceConversationID,
+		SourceSessionID:    send.SourceSessionID,
+		RunOptions:         send.RunOptions,
 		PeerAddr:           to.String(),
 		Kind:               "message",
 		Subject:            send.Subject,

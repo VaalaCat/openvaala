@@ -31,7 +31,7 @@ export function conversationListOptions(
   filter: ConversationListFilter
 ) {
   return infiniteQueryOptions({
-    queryKey: [connection.getServerID(), "conversations", filter],
+    queryKey: [connection.getServerID(), "conversations", filter] as const,
     queryFn: ({ pageParam }) =>
       connection.call("conversation/list", { ...filter, cursor: pageParam }),
     initialPageParam: undefined as RecordCursor<ConversationID> | undefined,

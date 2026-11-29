@@ -2919,6 +2919,9 @@ func (c *fakeClient) ListConversations(_ context.Context, request *runtimeclient
 	defer c.mutex.Unlock()
 	var listed []dao.ConversationListEntry
 	for _, each := range c.conversations {
+		if request.Source == "" && each.Source == defs.ConversationSourceWorld {
+			continue
+		}
 		if (each.ArchivedAt != 0) == request.Archived {
 			listed = append(listed, dao.ConversationListEntry{
 				Conversation: each,

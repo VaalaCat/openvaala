@@ -36,7 +36,10 @@ import { DefaultTool } from "../components/conversation/tools/default"
 import { ReadFileTool } from "../components/conversation/tools/read-file"
 import {
   GetWorldMessageTool,
+  InspectWorldPeerTool,
+  InterruptWorldSessionTool,
   ListWorldPeersTool,
+  ReadWorldConversationTool,
   SendWorldMessageTool,
 } from "../components/conversation/tools/world"
 import {
@@ -181,6 +184,9 @@ const toolRenderers: Record<string, ToolRenderer> = {
   send_world_message: SendWorldMessageTool,
   list_world_peers: ListWorldPeersTool,
   get_world_message: GetWorldMessageTool,
+  inspect_world_peer: InspectWorldPeerTool,
+  read_world_conversation: ReadWorldConversationTool,
+  interrupt_world_session: InterruptWorldSessionTool,
   wait_agent: WaitAgentTool,
   interrupt_agent: InterruptAgentTool,
   list_agents: ListAgentsTool,
@@ -226,6 +232,9 @@ export function getToolActionLabel(name: string, t: TFunction): string {
     send_world_message: "conversation.process.actions.send_world_message",
     list_world_peers: "conversation.process.actions.list_world_peers",
     get_world_message: "conversation.process.actions.get_world_message",
+    inspect_world_peer: "conversation.process.actions.inspect_world_peer",
+    read_world_conversation: "conversation.process.actions.read_world_conversation",
+    interrupt_world_session: "conversation.process.actions.interrupt_world_session",
     wait_agent: "conversation.process.actions.wait_agent",
     interrupt_agent: "conversation.process.actions.interrupt_agent",
     list_agents: "conversation.process.actions.list_agents",

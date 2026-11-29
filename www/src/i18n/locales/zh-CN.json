@@ -299,6 +299,14 @@
     "forwarded": "已转发给 {{address}}",
     "viewInContacts": "在联系人页查看",
     "peerCount_other": "{{count}} 位联系人",
+    "tools": {
+      "agentCount_other": "{{count}} 个 Agent",
+      "modelCount_other": "{{count}} 个模型",
+      "conversationCount_other": "{{count}} 个对话",
+      "sessionCount_other": "{{count}} 个会话",
+      "itemCount_other": "{{count}} 条记录",
+      "moreHistory": "还有更多历史"
+    },
     "errors": {
       "noModel": "已送达，Agent 未运行：还没有配置模型",
       "notPublic": "对方目标不接受外域来信，请对方在「设置 › World › 通告目标」中设为公开。",
@@ -647,6 +655,9 @@
         "send_world_message": "发送消息",
         "list_world_peers": "列出联系人",
         "get_world_message": "查询消息",
+        "inspect_world_peer": "查看远端节点",
+        "read_world_conversation": "读取远端对话",
+        "interrupt_world_session": "中断远端会话",
         "wait_agent": "等待消息",
         "interrupt_agent": "中断任务",
         "list_agents": "查看子 Agent",
@@ -682,6 +693,12 @@
     "newConversation": "新对话",
     "untitled": "新对话",
     "search": "搜索对话",
+    "sourceFilter": {
+      "label": "按对话来源筛选",
+      "local": "本地对话",
+      "world": "节点来信",
+      "all": "全部"
+    },
     "empty": {
       "title": "还没有对话",
       "archivedTitle": "没有已归档的对话",

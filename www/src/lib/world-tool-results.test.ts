@@ -57,6 +57,7 @@ test("reads peer snapshots and treats a null list as empty", () => {
     address: "office@example.test",
     node_name: "office",
     online: true,
+    can_control: true,
     targets: [{ name: "assistant", visibility: "domain" }],
   }
   for (const [value, expected] of [

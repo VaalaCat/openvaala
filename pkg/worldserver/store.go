@@ -291,10 +291,11 @@ func getACL(db *gorm.DB) ([]ACLRule, error) {
 	rules := make([]ACLRule, 0, len(records))
 	for _, record := range records {
 		rules = append(rules, ACLRule{
-			Priority: record.Priority,
-			From:     record.From,
-			To:       record.To,
-			Action:   record.Action,
+			Priority:     record.Priority,
+			From:         record.From,
+			To:           record.To,
+			Action:       record.Action,
+			Capabilities: record.Capabilities,
 		})
 	}
 	return rules, nil
@@ -322,10 +323,11 @@ func aclRuleRecords(rules []ACLRule) []ACLRuleRecord {
 	records := make([]ACLRuleRecord, 0, len(rules))
 	for _, rule := range rules {
 		records = append(records, ACLRuleRecord{
-			Priority: rule.Priority,
-			From:     datatypes.JSONSlice[string](rule.From),
-			To:       datatypes.JSONSlice[string](rule.To),
-			Action:   rule.Action,
+			Priority:     rule.Priority,
+			From:         rule.From,
+			To:           rule.To,
+			Action:       rule.Action,
+			Capabilities: rule.Capabilities,
 		})
 	}
 	return records

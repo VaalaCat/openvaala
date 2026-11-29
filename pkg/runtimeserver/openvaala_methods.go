@@ -72,6 +72,11 @@ var scopedOpenVaalaMethods = map[string]sessionMethodScope{
 	"session/details":                sessionMethodDescendant,
 	"session/subscribe":              sessionMethodDescendant,
 	"session/unsubscribe":            sessionMethodDescendant,
+	"world/listPeers":                sessionMethodGlobal,
+	"world/sendMessage":              sessionMethodGlobal,
+	"world/inspectPeer":              sessionMethodGlobal,
+	"world/readConversation":         sessionMethodGlobal,
+	"world/interruptSession":         sessionMethodGlobal,
 }
 
 // openvaalaMethods 是 OpenVaala 协议的方法表：方法名 → 解析参数 → 调用对应的 Runtime 公开方法。
@@ -80,6 +85,9 @@ var openvaalaMethods = map[string]methodHandler{
 	"world/getStatus":          newMethodHandler(handleWorldGetStatus),
 	"world/listPeers":          newMethodHandler(handleWorldListPeers),
 	"world/sendMessage":        newMethodHandlerWithResult[world.SendMessageRequest, *world.WorldMessage](handleWorldSendMessage),
+	"world/inspectPeer":        newMethodHandlerWithResult[world.InspectNodeRequest, *world.InspectNodeResult](handleWorldInspectPeer),
+	"world/readConversation":   newMethodHandlerWithResult[world.ReadConversationRequest, *world.ReadConversationResult](handleWorldReadConversation),
+	"world/interruptSession":   newMethodHandlerWithResult[world.InterruptSessionRequest, *world.InterruptSessionResult](handleWorldInterruptSession),
 	"world/forward":            newMethodHandler(handleWorldForward),
 	"world/listMessages":       newMethodHandler(handleWorldListMessages),
 	"world/cancelMessage":      newMethodHandler(handleWorldCancelMessage),
@@ -253,9 +261,15 @@ func handleConversationList(ctx context.Context, connection *serverConnection, p
 	if err != nil {
 		return nil, err
 	}
+	switch params.Source {
+	case "", "local", "world", "all":
+	default:
+		return nil, newJSONRPCError(runtimeprotocol.ErrorCodeInvalidParams, "invalid source filter")
+	}
 	// 2. 按请求筛选和游标读取一页记录，不要求对话已打开；未指定条数时使用默认值。
 	page, err := connection.runtime.ListConversations(ctx, &dao.ListConversationsRequest{
 		Directories: params.Directories,
+		Source:      params.Source,
 		SearchTerm:  params.SearchTerm,
 		Order:       order,
 		Cursor:      params.Cursor,

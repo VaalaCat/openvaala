@@ -615,6 +615,7 @@ func TestResumePanel(t *testing.T) {
 			run: func(t *testing.T, h *tuiHarness) {
 				archived := conversationWith("c8", "旧周报", 0)
 				archived.ArchivedAt = 1
+				archived.Source = defs.ConversationSourceWorld
 				h.client.set(func(c *fakeClient) {
 					c.conversations = []defs.Conversation{conversationWith("c7", "修复输入丢失", 0), archived}
 				})

@@ -35,6 +35,7 @@ export function readWorldToolPeers(content: unknown): WorldPeer[] {
         address,
         node_name: getStringField(peer, "node_name") ?? "",
         online: getBooleanField(peer, "online") === true,
+        can_control: getBooleanField(peer, "can_control") === true,
         targets: getArrayField(peer, "targets").flatMap((target) => {
           const name = getStringField(target, "name")
           const visibility = getStringField(target, "visibility")

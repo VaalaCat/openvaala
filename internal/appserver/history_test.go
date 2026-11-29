@@ -112,6 +112,9 @@ func (f *fakeHistoryClient) ListConversations(_ context.Context, request *runtim
 		if (record.ArchivedAt != 0) != request.Archived {
 			return true
 		}
+		if request.Source == "" && record.Source == defs.ConversationSourceWorld {
+			return true
+		}
 		if len(request.Directories) > 0 && !slices.Contains(request.Directories, record.ExecutorSettings.GetConversationDirectory()) {
 			return true
 		}
@@ -1230,6 +1233,7 @@ func TestListThreads(t *testing.T) {
 		// d4 已归档，只出现在 archived 为 true 的列表里。
 		archived := newConversation(conversationD, 4000, "Delta", "/w1")
 		archived.ArchivedAt = 4500
+		archived.Source = defs.ConversationSourceWorld
 		client := &fakeHistoryClient{
 			pageSize: 2,
 			conversations: []defs.Conversation{

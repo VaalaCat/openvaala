@@ -261,9 +261,28 @@ func (b *worldBridge) handleRequest(ctx context.Context, method string, params j
 }
 
 func (b *worldBridge) OpenSession(ctx context.Context, req OpenSessionRequest) (OpenedSession, error) {
+	// 1. Paseo 宿主只打开普通来信线程。
+	if req.RunOptions != nil {
+		return OpenedSession{}, errWorldControlUnsupported
+	}
 	var opened OpenedSession
 	err := b.call(ctx, "world/open", req, &opened)
 	return opened, err
+}
+
+func (b *worldBridge) InspectNode(context.Context, InspectNodeRequest) (InspectNodeResult, error) {
+	// 1. Paseo 宿主不提供节点目录。
+	return InspectNodeResult{}, errWorldControlUnsupported
+}
+
+func (b *worldBridge) ReadConversation(context.Context, ReadConversationRequest) (ReadConversationResult, error) {
+	// 1. Paseo 宿主不提供会话历史。
+	return ReadConversationResult{}, errWorldControlUnsupported
+}
+
+func (b *worldBridge) InterruptSession(context.Context, InterruptSessionRequest) (InterruptSessionResult, error) {
+	// 1. Paseo 宿主不接受中断请求。
+	return InterruptSessionResult{}, errWorldControlUnsupported
 }
 
 func (b *worldBridge) RunInboundTurn(ctx context.Context, req InboundTurnRequest, _ func()) (string, error) {

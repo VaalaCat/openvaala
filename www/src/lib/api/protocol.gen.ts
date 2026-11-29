@@ -34,6 +34,7 @@ export interface ACLRule {
     from: string[];
     to: string[];
     action: string;
+    capabilities?: string[];
 }
 
 // From defs/session.go
@@ -518,6 +519,10 @@ export interface Conversation {
      * ArchivedAt 是归档时间（Unix 毫秒），0 表示没归档。
      */
     archived_at?: number;
+    /**
+     * Source 为空时归入本地对话。
+     */
+    source?: ConversationSource;
 }
 
 // From defs/id.go
@@ -550,6 +555,12 @@ export interface ConversationParams {
 export interface ConversationResult {
     conversation: Conversation;
 }
+
+// From defs/conversation.go
+/**
+ * ConversationSource 是创建对话的来源。
+ */
+export type ConversationSource = "local" | "world";
 
 // From runtimeprotocol/types.go
 /**
@@ -1123,6 +1134,41 @@ export interface InitializeResult {
  */
 export type InputID = string;
 
+// From world/types.go
+export interface InspectNodeRequest {
+    to: string;
+    agent_name?: string;
+    search?: string;
+    cwd?: string;
+    limit?: number;
+}
+
+// From world/types.go
+export interface InspectNodeResult {
+    agents: AgentInfo[];
+    models: (ModelDefinition | null)[];
+    agent_default_model?: ModelRef;
+    default_cwd: string;
+    conversations: RemoteConversationSummary[];
+}
+
+// From world/types.go
+export interface InterruptSessionRequest {
+    thread_id?: string;
+    to?: string;
+    conversation_id?: ConversationID;
+    session_id?: SessionID;
+    source_conversation_id?: ConversationID;
+}
+
+// From world/types.go
+export interface InterruptSessionResult {
+    conversation_id: ConversationID;
+    session_id: SessionID;
+    turn_id?: TurnID;
+    status: string;
+}
+
 // From runtimeprotocol/types.go
 /**
  * InterruptTurnResult 是 conversation/interruptTurn 的结果：被中断的 TurnID，没有活动 Turn 时省略。
@@ -1341,6 +1387,7 @@ export interface ListCatalogProvidersResult {
 export interface ListConversationsParams {
     directories?: string[];
     search_term?: string;
+    source?: string;
     order?: Order;
     cursor?: RecordCursor<ConversationID>;
     limit?: number;
@@ -1621,6 +1668,20 @@ export interface Message {
 export interface MessagePage {
     items: WorldMessage[];
     next_cursor?: RecordCursor<string>;
+}
+
+// From world/types.go
+/**
+ * MessageRunOptions 指定远端对话、Session 和本次派活的运行参数。
+ */
+export interface MessageRunOptions {
+    conversation_id?: string;
+    session_id?: string;
+    mode?: string;
+    model?: string;
+    reasoning_effort?: string;
+    cwd?: string;
+    initial_options?: ExternalOptionSelection[];
 }
 
 // From defs/id.go
@@ -1995,6 +2056,28 @@ export interface ProviderParams {
     provider: ProviderConfig;
 }
 
+// From world/types.go
+export interface ReadConversationRequest {
+    thread_id?: string;
+    to?: string;
+    conversation_id?: ConversationID;
+    session_id?: SessionID;
+    source_conversation_id?: ConversationID;
+    cursor?: number;
+    limit?: number;
+}
+
+// From world/types.go
+export interface ReadConversationResult {
+    conversation_id: ConversationID;
+    session_id: SessionID;
+    title: string;
+    cwd: string;
+    sessions: RemoteSessionSummary[];
+    items: LoggedItem[];
+    next_cursor: number;
+}
+
 // From runtimeprotocol/types.go
 /**
  * ReadSessionHistoryParams 指定来源、目标和本地历史游标。
@@ -2055,6 +2138,32 @@ export interface RelayStatus {
      * 是否收到 relay 的挂靠确认？
      */
     connected: boolean;
+}
+
+// From world/types.go
+export interface RemoteConversationSummary {
+    conversation_id: ConversationID;
+    root_session_id: SessionID;
+    title: string;
+    cwd: string;
+    updated_at: number;
+    /**
+     * 对话内是否有活动 Turn？
+     */
+    running: boolean;
+}
+
+// From world/types.go
+export interface RemoteSessionSummary {
+    session_id: SessionID;
+    parent_session_id?: SessionID;
+    task_name?: string;
+    agent_name: string;
+    model?: ModelSelection;
+    /**
+     * Session 是否有活动 Turn？
+     */
+    running: boolean;
 }
 
 // From runtimeprotocol/types.go
@@ -2155,6 +2264,8 @@ export interface SendMessageRequest {
     subject?: string;
     thread_id?: string;
     source_conversation_id?: string;
+    source_session_id?: string;
+    run_options?: MessageRunOptions;
     /**
      * 是否等到收到回复？
      */
@@ -2948,6 +3059,11 @@ export interface ThreadBinding {
     conversation_id: string;
     peer_addr: string;
     direction: string; // inbound | outbound
+    target_session_id?: string;
+    /**
+     * 续聊是否需要对端仍有控制权限？
+     */
+    requires_control?: boolean;
     remaining_hops: number; // 收到时保存的剩余跳数
     created_at: number;
 }
@@ -3250,6 +3366,8 @@ export interface WorldMessage {
     target?: string;
     kind: string; // message | reply
     conversation_id?: string;
+    source_session_id?: string;
+    run_options?: MessageRunOptions;
     subject?: string;
     body: string;
     in_reply_to?: string;
@@ -3318,6 +3436,10 @@ export interface WorldPeer {
      * 联系人是否可以投递？
      */
     online: boolean;
+    /**
+     * 联系人是否授予本节点控制权限？
+     */
+    can_control: boolean;
     description?: string;
     targets: AdvertisedTarget[];
 }
@@ -3386,6 +3508,9 @@ export interface MethodParams {
     "world/getStatus": EmptyParams;
     "world/listPeers": EmptyParams;
     "world/sendMessage": SendMessageRequest;
+    "world/inspectPeer": InspectNodeRequest;
+    "world/readConversation": ReadConversationRequest;
+    "world/interruptSession": InterruptSessionRequest;
     "world/forward": ForwardRequest;
     "world/listMessages": ListMessagesParams;
     "world/cancelMessage": WorldMessageParams;
@@ -3501,6 +3626,9 @@ export interface MethodResult {
     "world/getStatus": NodeStatus;
     "world/listPeers": ListPeersResult;
     "world/sendMessage": WorldMessage;
+    "world/inspectPeer": InspectNodeResult;
+    "world/readConversation": ReadConversationResult;
+    "world/interruptSession": InterruptSessionResult;
     "world/forward": WorldMessage;
     "world/listMessages": MessagePage;
     "world/cancelMessage": WorldMessage;

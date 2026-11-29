@@ -92,12 +92,69 @@ func handleWorldSendMessage(ctx context.Context, connection *serverConnection, p
 	if connection.worldNode == nil {
 		return nil, worldRPCError(errWorldNodeDisabled)
 	}
+	// 1. 会话连接的发件来源使用令牌中的对话和 Session。
+	if caller := connection.sessionCaller; caller != nil {
+		if params.SourceConversationID != "" && params.SourceConversationID != string(caller.conversationID) ||
+			params.SourceSessionID != "" && params.SourceSessionID != string(caller.sessionID) {
+			return nil, errSessionPermissionDenied
+		}
+		params.SourceConversationID = string(caller.conversationID)
+		params.SourceSessionID = string(caller.sessionID)
+	}
+	// 2. 发信入队后把等待交给连接任务。
 	message, finished, err := connection.worldNode.EnqueueMessage(ctx, *params)
 	if finished == nil {
 		return &message, worldRPCError(err)
 	}
 	return deferredResponse(func() (any, error) {
 		result, err := connection.worldNode.WaitMessage(ctx, message, finished)
+		return &result, worldRPCError(err)
+	}), nil
+}
+
+func handleWorldInspectPeer(ctx context.Context, connection *serverConnection, params *world.InspectNodeRequest) (any, error) {
+	// 1. 等待对端响应期间让连接继续处理其他请求。
+	if connection.worldNode == nil {
+		return nil, worldRPCError(errWorldNodeDisabled)
+	}
+	return deferredResponse(func() (any, error) {
+		result, err := connection.worldNode.InspectPeer(ctx, *params)
+		return &result, worldRPCError(err)
+	}), nil
+}
+
+func handleWorldReadConversation(ctx context.Context, connection *serverConnection, params *world.ReadConversationRequest) (any, error) {
+	// 1. 会话连接只按自己的来源对话查线程。
+	if connection.worldNode == nil {
+		return nil, worldRPCError(errWorldNodeDisabled)
+	}
+	if caller := connection.sessionCaller; caller != nil {
+		if params.SourceConversationID != "" && params.SourceConversationID != caller.conversationID {
+			return nil, errSessionPermissionDenied
+		}
+		params.SourceConversationID = caller.conversationID
+	}
+	// 2. 由连接任务等待远端历史。
+	return deferredResponse(func() (any, error) {
+		result, err := connection.worldNode.ReadConversation(ctx, *params)
+		return &result, worldRPCError(err)
+	}), nil
+}
+
+func handleWorldInterruptSession(ctx context.Context, connection *serverConnection, params *world.InterruptSessionRequest) (any, error) {
+	// 1. 会话连接只按自己的来源对话查线程。
+	if connection.worldNode == nil {
+		return nil, worldRPCError(errWorldNodeDisabled)
+	}
+	if caller := connection.sessionCaller; caller != nil {
+		if params.SourceConversationID != "" && params.SourceConversationID != caller.conversationID {
+			return nil, errSessionPermissionDenied
+		}
+		params.SourceConversationID = caller.conversationID
+	}
+	// 2. 由连接任务等待远端中断结果。
+	return deferredResponse(func() (any, error) {
+		result, err := connection.worldNode.InterruptSession(ctx, *params)
 		return &result, worldRPCError(err)
 	}), nil
 }

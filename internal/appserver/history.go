@@ -86,6 +86,9 @@ func (c *appServerConnection) listRootThreads(ctx context.Context, params codexT
 		Archived:    params.Archived != nil && *params.Archived,
 		Directories: serverCwds,
 	}
+	if request.Archived {
+		request.Source = "all"
+	}
 	if params.SearchTerm != nil {
 		request.SearchTerm = *params.SearchTerm
 	}

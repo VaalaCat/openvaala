@@ -19,7 +19,7 @@ func getRecordFieldPaths(namespaces []storage.RecordNamespace) (map[string]map[s
 		if _, found := paths[namespace.Name]; found {
 			return nil, fmt.Errorf("duplicate record namespace %q", namespace.Name)
 		}
-		// 2. 检查字段名称和路径，逐段编码 JSON 键并转义 SQL 单引号。
+		// 2. 检查字段名称和路径，逐段编码 JSON 键。
 		fields := make(map[string]string, len(namespace.Fields))
 		for _, field := range namespace.Fields {
 			if field.Name == "" || len(field.PayloadJSONPath) == 0 {
@@ -33,7 +33,7 @@ func getRecordFieldPaths(namespaces []storage.RecordNamespace) (map[string]map[s
 				encoded, _ := json.Marshal(key)
 				path += "." + string(encoded)
 			}
-			fields[field.Name] = "'" + strings.ReplaceAll(path, "'", "''") + "'"
+			fields[field.Name] = path
 		}
 		// 3. 要求索引字段已在分组中声明。
 		for _, field := range namespace.IndexedFields {
@@ -66,7 +66,7 @@ func getRecordFilterSQL(fieldPaths map[string]string, filter storage.RecordFilte
 	default:
 		return "", nil, fmt.Errorf("unsupported filter logic %q", filter.Logic)
 	}
-	// 2. 检查字段和操作符，生成仅匹配字符串的条件，值放入独立参数。
+	// 2. 检查字段和操作符，等值比较将缺失字段按空串处理。
 	conditions := make([]string, 0, len(filter.Conditions))
 	var arguments []any
 	for _, condition := range filter.Conditions {
@@ -74,6 +74,19 @@ func getRecordFilterSQL(fieldPaths map[string]string, filter storage.RecordFilte
 		if !found {
 			return "", nil, fmt.Errorf("unknown filter field %q", condition.Field)
 		}
+		if condition.Operator == storage.RecordFilterOperatorEqual || condition.Operator == storage.RecordFilterOperatorNotEqual {
+			if len(condition.Values) != 1 {
+				return "", nil, fmt.Errorf("filter %q requires exactly one value", condition.Field)
+			}
+			operator := " = "
+			if condition.Operator == storage.RecordFilterOperatorNotEqual {
+				operator = " != "
+			}
+			conditions = append(conditions, "(COALESCE(CAST(json_extract(payload, ?) AS TEXT), '')"+operator+"?)")
+			arguments = append(arguments, path, condition.Values[0])
+			continue
+		}
+		path = quoteRecordFieldPath(path)
 		expression := "json_extract(CAST(payload AS TEXT), " + path + ")"
 		var comparison string
 		switch condition.Operator {
@@ -102,4 +115,9 @@ func getRecordFilterSQL(fieldPaths map[string]string, filter storage.RecordFilte
 	}
 	// 3. 用选定的连接符组合条件并添加外层括号。
 	return "(" + strings.Join(conditions, separator) + ")", arguments, nil
+}
+
+// quoteRecordFieldPath 将 JSON 路径写为 SQL 字符串常量，使查询和索引使用相同表达式。
+func quoteRecordFieldPath(path string) string {
+	return "'" + strings.ReplaceAll(path, "'", "''") + "'"
 }

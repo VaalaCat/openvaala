@@ -91,6 +91,87 @@ func TestSQLitePersistence(t *testing.T) {
 	}
 }
 
+func TestSQLiteACLCapabilities(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		capabilities []string
+	}{
+		{name: "unscoped rule"},
+		{name: "control rule", capabilities: []string{ACLCapabilityControl}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// 1. 从初始规则读取管理端可编辑的完整 ACL。
+			path := filepath.Join(t.TempDir(), "worldserver", "world.db")
+			initialACL := []ACLRule{
+				{Priority: 10, From: []string{"node:office"}, To: []string{"node:home"}, Action: "allow", Capabilities: tt.capabilities},
+				{Priority: 20, From: []string{"*"}, To: []string{"*"}, Action: "deny"},
+			}
+			db, closeDB, err := openSQLiteDB(path, "example.com", initialACL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = closeDB() })
+			rules, err := getACL(db)
+			if err != nil || !reflect.DeepEqual(rules, initialACL) {
+				t.Fatalf("seeded ACL = %+v, err = %v", rules, err)
+			}
+
+			// 2. 修改另一条规则，整份保存后重新打开数据库。
+			rules[1].To = []string{"owner:bob"}
+			if err := replaceACL(db, rules); err != nil {
+				t.Fatal(err)
+			}
+			if err := closeDB(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, closeReopened, err := openSQLiteDB(path, "example.com", initialACL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeReopened()
+			want := cloneACL(initialACL)
+			want[1].To = []string{"owner:bob"}
+			if saved, err := getACL(reopened); err != nil || !reflect.DeepEqual(saved, want) {
+				t.Fatalf("reopened ACL = %+v, err = %v, want %+v", saved, err, want)
+			}
+		})
+	}
+}
+
+func TestSQLiteACLBeforeCapabilities(t *testing.T) {
+	// 1. 将已初始化的域数据库设为升级前的 ACL 表结构。
+	path := filepath.Join(t.TempDir(), "worldserver", "world.db")
+	db, closeDB, err := openSQLiteDB(path, "example.com", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = closeDB() })
+	for _, statement := range []string{
+		`DROP TABLE acl_rules`,
+		`CREATE TABLE acl_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, priority INTEGER NOT NULL, "from" JSON NOT NULL, "to" JSON NOT NULL, action TEXT NOT NULL)`,
+		`CREATE INDEX idx_acl_rules_priority ON acl_rules (priority)`,
+		`INSERT INTO acl_rules (priority, "from", "to", action) VALUES (10, '["owner:alice"]', '["owner:bob"]', 'allow')`,
+	} {
+		if err := db.Exec(statement).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := closeDB(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 重开数据库后核对旧规则及其原有选择器。
+	reopened, closeReopened, err := openSQLiteDB(path, "example.com", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeReopened()
+	want := []ACLRule{{Priority: 10, From: []string{"owner:alice"}, To: []string{"owner:bob"}, Action: "allow"}}
+	if saved, err := getACL(reopened); err != nil || !reflect.DeepEqual(saved, want) {
+		t.Fatalf("upgraded ACL = %+v, err = %v, want %+v", saved, err, want)
+	}
+}
+
 func TestRegisterNodeTokenTransaction(t *testing.T) {
 	for _, tt := range []struct {
 		name string

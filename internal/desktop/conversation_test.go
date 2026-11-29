@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"context"
 	"math"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -559,4 +561,40 @@ func TestStartNewConversation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDesktopConversationListSource 核对侧栏两种视图发出的来源筛选。
+func TestDesktopConversationListSource(t *testing.T) {
+	for _, tc := range []struct {
+		name, source string
+		archived     bool
+	}{
+		{"recent", "", false},
+		{"archived", "all", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. 通过桌面侧栏的分页入口读取视图对应的筛选。
+			d := testDesktop()
+			d.window = &mygo.Window{}
+			client := &conversationListClient{}
+			d.client = client
+			d.archived = tc.archived
+			d.loadConversations(true)
+			d.tasks.Wait()
+			if client.request.Archived != tc.archived || client.request.Source != tc.source {
+				t.Fatalf("list request = %+v, want archived=%t source=%q", client.request, tc.archived, tc.source)
+			}
+		})
+	}
+}
+
+type conversationListClient struct {
+	runtimeclient.Client
+	request runtimeclient.ListConversationsRequest
+}
+
+func (c *conversationListClient) ListConversations(_ context.Context, req *runtimeclient.ListConversationsRequest) (runtimeclient.ListConversationsResult, error) {
+	// 1. 记录侧栏发送的筛选。
+	c.request = *req
+	return runtimeclient.ListConversationsResult{}, nil
 }

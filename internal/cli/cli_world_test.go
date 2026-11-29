@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -19,9 +20,12 @@ import (
 	"github.com/VaalaCat/openvaala/internal/config"
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/world"
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
 	"github.com/VaalaCat/openvaala/www"
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 )
 
 func TestWorldServeListen(t *testing.T) {
@@ -649,6 +653,94 @@ func TestWorldServeAdminRoutes(t *testing.T) {
 					!strings.Contains(resp.Header.Get("Access-Control-Allow-Methods"), "PUT") {
 					t.Fatalf("%s: response = %d, headers = %v", request.method, resp.StatusCode, resp.Header)
 				}
+			}
+		})
+	}
+}
+
+func TestWorldCommandRPC(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		method    string
+		params    string
+		wantError string
+	}{
+		{"send", []string{"send", "bob", "task", "--thread", "thread", "--wait", "--conversation", "remote", "--session", "child", "--mode", "steer", "--model", "provider/model", "--reasoning-effort", "high", "--cwd", "/remote", "--option", "model:sonnet", "--option", "mode:policy=approve"},
+			"world/sendMessage", `{"to":"bob","message":"task","thread_id":"thread","wait":true,"source_conversation_id":"local","source_session_id":"local-child","run_options":{"conversation_id":"remote","session_id":"child","mode":"steer","model":"provider/model","reasoning_effort":"high","cwd":"/remote","initial_options":[{"kind":"model","value":"sonnet"},{"kind":"mode","id":"policy","value":"approve"}]}}`, ""},
+		{"plain send", []string{"send", "bob", "hello"}, "world/sendMessage", `{"to":"bob","message":"hello","source_conversation_id":"local","source_session_id":"local-child"}`, ""},
+		{"inspect", []string{"inspect", "bob", "--agent", "assistant", "--search", "task", "--cwd", "/remote", "--limit", "7"}, "world/inspectPeer", `{"to":"bob","agent_name":"assistant","search":"task","cwd":"/remote","limit":7}`, ""},
+		{"read thread", []string{"read", "--thread", "thread", "--cursor", "42", "--limit", "2"}, "world/readConversation", `{"thread_id":"thread","source_conversation_id":"local","cursor":42,"limit":2}`, ""},
+		{"read direct", []string{"read", "bob", "--conversation", "remote", "--session", "child"}, "world/readConversation", `{"to":"bob","conversation_id":"remote","session_id":"child"}`, ""},
+		{"interrupt thread", []string{"interrupt", "--thread", "thread", "--conversation", "local"}, "world/interruptSession", `{"thread_id":"thread","source_conversation_id":"local"}`, ""},
+		{"interrupt direct", []string{"interrupt", "bob", "--conversation", "remote", "--session", "child"}, "world/interruptSession", `{"to":"bob","conversation_id":"remote","session_id":"child"}`, ""},
+		{"invalid mode", []string{"send", "bob", "hello", "--mode", "interrupt"}, "", "", "--mode"},
+		{"invalid option", []string{"send", "bob", "hello", "--option", "model"}, "", "", "kind:value"},
+		{"empty option", []string{"send", "bob", "hello", "--option", "mode:policy="}, "", "", "kind:value"},
+		{"missing conversation", []string{"read", "bob"}, "", "", "--conversation"},
+		{"mixed targets", []string{"interrupt", "bob", "--thread", "thread"}, "", "", "--thread"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. 捕获命令经 Runtime 连接发出的请求，检查参数和身份。
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("OPENVAALA_CONVERSATION_ID", "local")
+			t.Setenv("OPENVAALA_SESSION_ID", "local-child")
+			t.Setenv("OPENVAALA_TOKEN", "test-token")
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			type request struct {
+				ID     json.RawMessage
+				Method string
+				Params json.RawMessage
+			}
+			requests := make(chan request, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer test-token" {
+					t.Error("runtime token not sent")
+				}
+				conn, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.CloseNow()
+				var req request
+				if err := wsjson.Read(ctx, conn, &req); err != nil || req.Method != "initialize" {
+					t.Errorf("initialize: %s, %v", req.Method, err)
+					return
+				}
+				if err := wsjson.Write(ctx, conn, map[string]any{"id": req.ID, "result": runtimeprotocol.InitializeResult{ProtocolVersion: runtimeprotocol.ProtocolVersion, ServerID: "test"}}); err != nil {
+					t.Error(err)
+					return
+				}
+				if err := wsjson.Read(ctx, conn, &req); err != nil {
+					t.Error(err)
+					return
+				}
+				requests <- req
+				if err := wsjson.Write(ctx, conn, map[string]any{"id": req.ID, "result": map[string]any{}}); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+			output, err := runCLIWithContext(ctx, "", append(append([]string{"world"}, tc.args...), "--json", "--url", server.URL+"/api/v1/openvaala")...)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("error = %v, want %q", err, tc.wantError)
+				}
+				return
+			}
+			if err != nil || !json.Valid([]byte(output)) {
+				t.Fatalf("output = %q, err = %v", output, err)
+			}
+			select {
+			case req := <-requests:
+				var got, want map[string]any
+				if json.Unmarshal(req.Params, &got) != nil || json.Unmarshal([]byte(tc.params), &want) != nil || req.Method != tc.method || !reflect.DeepEqual(got, want) {
+					t.Fatalf("%s %s, want %s %s", req.Method, req.Params, tc.method, tc.params)
+				}
+			default:
+				t.Fatal("missing request")
 			}
 		})
 	}

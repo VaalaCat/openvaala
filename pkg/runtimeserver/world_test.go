@@ -1,6 +1,7 @@
 package runtimeserver_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,12 +9,16 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/runtimeserver"
+	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/sessiontoken"
 	"github.com/VaalaCat/openvaala/pkg/world"
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
@@ -53,6 +58,7 @@ func TestWorldRPCContacts(t *testing.T) {
 			for _, method := range []string{
 				"world/listPeers", "world/sendMessage", "world/forward", "world/listMessages",
 				"world/cancelMessage", "world/listThreads", "world/subscribe",
+				"world/inspectPeer", "world/readConversation", "world/interruptSession",
 			} {
 				t.Run(method, func(t *testing.T) {
 					response := client.call(t, method, nil)
@@ -87,6 +93,10 @@ func TestWorldRPCSubscription(t *testing.T) {
 	scoped.initialize(t)
 	for _, method := range runtimeprotocol.Methods {
 		if !strings.HasPrefix(method.Name, "world/") {
+			continue
+		}
+		switch method.Name {
+		case "world/listPeers", "world/sendMessage", "world/inspectPeer", "world/readConversation", "world/interruptSession":
 			continue
 		}
 		t.Run(method.Name, func(t *testing.T) {
@@ -352,4 +362,125 @@ func TestWorldAdminQueries(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWorldRPCConversationSource(t *testing.T) {
+	h := startTestServer(t)
+	client := h.dial(t)
+	client.initialize(t)
+
+	// 1. 保存两种来源，再经 RPC 检查筛选结果。
+	ids := make(map[defs.ConversationSource]defs.ConversationID)
+	for _, source := range []defs.ConversationSource{defs.ConversationSourceLocal, defs.ConversationSourceWorld} {
+		record, err := h.runtime.CreateConversation(t.Context(), &runtime.CreateConversationRequest{AgentName: "assistant", Source: source})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = h.runtime.SubmitInput(t.Context(), &runtime.SubmitInputRequest{
+			ConversationID: record.ID, Mode: session.SessionInputModeNormal, From: &defs.Address{Kind: defs.IdentityUser, ID: "test"},
+			Content: []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: "save conversation"}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[source] = record.ID
+	}
+	for _, tc := range []struct {
+		source  string
+		want    []defs.ConversationID
+		invalid bool
+	}{
+		{"", []defs.ConversationID{ids[defs.ConversationSourceLocal]}, false},
+		{"local", []defs.ConversationID{ids[defs.ConversationSourceLocal]}, false},
+		{"world", []defs.ConversationID{ids[defs.ConversationSourceWorld]}, false},
+		{"all", []defs.ConversationID{ids[defs.ConversationSourceLocal], ids[defs.ConversationSourceWorld]}, false},
+		{"unknown", nil, true},
+	} {
+		t.Run(cmp.Or(tc.source, "default"), func(t *testing.T) {
+			// 1. 验证跨 RPC 的对话来源筛选和参数错误。
+			params := runtimeprotocol.ListConversationsParams{Source: tc.source}
+			if tc.invalid {
+				response := client.call(t, "conversation/list", params)
+				if response.Error == nil || response.Error.Code != runtimeprotocol.ErrorCodeInvalidParams || response.Error.Message != "invalid source filter" {
+					t.Fatalf("response = %+v", response)
+				}
+				return
+			}
+			var result runtimeprotocol.ListConversationsResult
+			client.callResult(t, "conversation/list", params, &result)
+			var got []defs.ConversationID
+			for _, entry := range result.Conversations {
+				got = append(got, entry.Conversation.ID)
+			}
+			if !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(tc.want))) {
+				t.Fatalf("conversations = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWorldRPCControlAndSessionSource(t *testing.T) {
+	h := startTestServer(t, func(opt *runtimeserver.RuntimeServerOpt) { opt.WorldNode = worldControlRPCNode{} })
+	operator := h.dial(t)
+	operator.initialize(t)
+	record := operator.createConversation(t)
+	token := sessiontoken.Issue(testToken, record.ID, record.RootSessionID)
+	socket, _, err := h.dialWith(t, "/api/v1/openvaala", http.Header{"Authorization": {"Bearer " + token}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newTestClient(t, socket)
+	client.initialize(t)
+
+	for _, tc := range []struct {
+		method string
+		params any
+		want   any
+	}{
+		{"world/listPeers", nil, world.ListPeersResult{Peers: []world.WorldPeer{{Address: "bob@remote.test", CanControl: true}}}},
+		{"world/inspectPeer", world.InspectNodeRequest{To: "remote", Cwd: "/work"}, world.InspectNodeResult{DefaultCwd: "remote:/work"}},
+		{"world/readConversation", world.ReadConversationRequest{ThreadID: "thread", Cursor: 11}, world.ReadConversationResult{ConversationID: record.ID, Title: "thread", NextCursor: 11}},
+		{"world/interruptSession", world.InterruptSessionRequest{To: "remote", ConversationID: "remote-conversation", SessionID: "remote-session"},
+			world.InterruptSessionResult{ConversationID: "remote-conversation", SessionID: "remote-session", Status: "cancel_requested", TurnID: "turn"}},
+		{"world/sendMessage", world.SendMessageRequest{To: "remote", RunOptions: &world.MessageRunOptions{ConversationID: "remote-conversation", Mode: "steer"}},
+			world.WorldMessage{ConversationID: string(record.ID), SourceSessionID: string(record.RootSessionID), RunOptions: &world.MessageRunOptions{ConversationID: "remote-conversation", Mode: "steer"}}},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			// 1. 同一个会话 Token 可以调用 World 功能，并自动带上来源。
+			response := client.callResult(t, tc.method, tc.params, nil)
+			want, err := json.Marshal(tc.want)
+			if err != nil || string(response.Result) != string(want) {
+				t.Fatalf("result = %s, want %s: %v", response.Result, want, err)
+			}
+		})
+	}
+	for _, req := range []world.SendMessageRequest{{SourceConversationID: "other-conversation"}, {SourceSessionID: "other-session"}} {
+		response := client.call(t, "world/sendMessage", req)
+		if response.Error == nil || response.Error.Message != "permission denied" {
+			t.Fatalf("spoofed source response = %+v", response)
+		}
+	}
+}
+
+type worldControlRPCNode struct{ world.WorldNode }
+
+func (worldControlRPCNode) ListPeers(context.Context) (world.ListPeersResult, error) {
+	// 1. 返回会话 Token 可见的联系人及控制权限。
+	return world.ListPeersResult{Peers: []world.WorldPeer{{Address: "bob@remote.test", CanControl: true}}}, nil
+}
+
+func (worldControlRPCNode) InspectPeer(_ context.Context, req world.InspectNodeRequest) (world.InspectNodeResult, error) {
+	return world.InspectNodeResult{DefaultCwd: req.To + ":" + req.Cwd}, nil
+}
+
+func (worldControlRPCNode) ReadConversation(_ context.Context, req world.ReadConversationRequest) (world.ReadConversationResult, error) {
+	return world.ReadConversationResult{ConversationID: req.SourceConversationID, Title: req.ThreadID, NextCursor: req.Cursor}, nil
+}
+
+func (worldControlRPCNode) InterruptSession(_ context.Context, req world.InterruptSessionRequest) (world.InterruptSessionResult, error) {
+	return world.InterruptSessionResult{ConversationID: req.ConversationID, SessionID: req.SessionID, Status: "cancel_requested", TurnID: "turn"}, nil
+}
+
+func (worldControlRPCNode) EnqueueMessage(_ context.Context, req world.SendMessageRequest) (world.WorldMessage, <-chan world.WorldMessage, error) {
+	return world.WorldMessage{ConversationID: req.SourceConversationID, SourceSessionID: req.SourceSessionID, RunOptions: req.RunOptions}, nil, nil
 }

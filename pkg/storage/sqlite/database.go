@@ -121,7 +121,7 @@ func OpenDatabase(opt *DatabaseOpt) (Database, error) {
 		}
 		for _, field := range namespace.IndexedFields {
 			indexName := quoteIdentifier(namespace.Name + "." + field + ".updated_at")
-			expression := "json_extract(CAST(payload AS TEXT), " + fieldPaths[namespace.Name][field] + ")"
+			expression := "json_extract(CAST(payload AS TEXT), " + quoteRecordFieldPath(fieldPaths[namespace.Name][field]) + ")"
 			if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS ` + indexName + ` ON ` + table + ` (` + expression + `, updated_at, key)`); err != nil {
 				return nil, errors.Join(fmt.Errorf("create record namespace %q field %q index: %w", namespace.Name, field, err), db.Close())
 			}

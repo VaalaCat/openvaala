@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/executor"
+	"github.com/VaalaCat/openvaala/pkg/runtime"
+	"github.com/VaalaCat/openvaala/pkg/worldserver"
 	"github.com/coder/websocket"
 )
 
@@ -212,6 +215,124 @@ func TestWorldToolWaitDeadline(t *testing.T) {
 			outboundMessage := a.waitOutbox(t, msg.MessageID, want)
 			if !outboundMessage.NotifyConversation {
 				t.Fatalf("timeout: %+v", outboundMessage)
+			}
+		})
+	}
+}
+
+func TestWorldControlTools(t *testing.T) {
+	f := newTestFederation(t)
+	a, b := f.node(t, "alice", ""), f.node(t, "bob", "")
+	f.node(t, "offline", "")
+	bridge := f.node(t, "bridge", "")
+	release := make(chan struct{})
+	b.model.release = release
+	a.start(t)
+	b.start(t)
+	bridge.startHost(t, &worldBridge{})
+	a.waitPeer(t, "bob", true)
+	a.waitPeer(t, "offline", false)
+	a.waitPeer(t, "bridge", true)
+
+	// 1. 启动本地模型 Turn，控制工具可读取和中断它。
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	record, err := b.rt.CreateConversation(ctx, &runtime.CreateConversationRequest{AgentName: "assistant"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.rt.SubmitInput(ctx, worldInput(record.ID, "opening", "inspect this local conversation")); err != nil {
+		t.Fatal(err)
+	}
+	awaitWorld(t, func() bool { return b.model.calls.Load() == 1 })
+	tools, err := a.node.GetTools(ctx, "source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]executor.Tool{}
+	for _, tool := range tools {
+		byName[tool.GetDefinition().Name] = tool
+	}
+
+	for _, tc := range []struct {
+		name  string
+		tool  string
+		args  map[string]any
+		code  string
+		check func(json.RawMessage)
+	}{
+		{"inspect", "inspect_world_peer", map[string]any{"to": "bob", "agent_name": "assistant", "search": "inspect this"}, "", func(raw json.RawMessage) {
+			got := decodeWorld[InspectNodeResult](t, raw)
+			if len(got.Agents) != 2 || got.AgentDefaultModel.String() != "test/test" || len(got.Models) != 2 ||
+				len(got.Conversations) != 1 || got.Conversations[0].ConversationID != record.ID || !got.Conversations[0].Running {
+				t.Fatalf("inspect = %+v", got)
+			}
+		}},
+		{"read", "read_world_conversation", map[string]any{"to": "bob", "conversation_id": record.ID, "limit": 1}, "", func(raw json.RawMessage) {
+			got := decodeWorld[ReadConversationResult](t, raw)
+			if got.SessionID != record.RootSessionID || len(got.Sessions) != 1 || !got.Sessions[0].Running || len(got.Items) != 1 {
+				t.Fatalf("read = %+v", got)
+			}
+			if got.NextCursor != 0 {
+				older, err := a.node.ReadConversation(ctx, ReadConversationRequest{To: "bob", ConversationID: record.ID, Cursor: got.NextCursor, Limit: 100})
+				if err != nil || len(older.Items) == 0 || older.Items[len(older.Items)-1].Ordinal >= got.Items[0].Ordinal {
+					t.Fatalf("older page = %+v, %v", older, err)
+				}
+			}
+		}},
+		{"interrupt", "interrupt_world_session", map[string]any{"to": "bob", "conversation_id": record.ID, "session_id": record.RootSessionID}, "", func(raw json.RawMessage) {
+			got := decodeWorld[InterruptSessionResult](t, raw)
+			if got.Status != "cancel_requested" || got.TurnID == "" || got.SessionID != record.RootSessionID {
+				t.Fatalf("interrupt = %+v", got)
+			}
+		}},
+		{"missing thread", "read_world_conversation", map[string]any{"thread_id": "missing"}, "world_target_not_found", nil},
+		{"missing conversation", "read_world_conversation", map[string]any{"to": "bob", "conversation_id": "missing"}, "world_target_not_found", nil},
+		{"missing session", "interrupt_world_session", map[string]any{"to": "bob", "conversation_id": record.ID, "session_id": "missing"}, "world_target_not_found", nil},
+		{"offline", "inspect_world_peer", map[string]any{"to": "offline"}, "world_peer_offline", nil},
+		{"cross domain", "inspect_world_peer", map[string]any{"to": "bob@remote.test"}, "world_control_not_allowed", nil},
+		{"bridge inspect", "inspect_world_peer", map[string]any{"to": "bridge"}, "world_control_unsupported", nil},
+		{"bridge read", "read_world_conversation", map[string]any{"to": "bridge", "conversation_id": "bridge-id"}, "world_control_unsupported", nil},
+		{"bridge interrupt", "interrupt_world_session", map[string]any{"to": "bridge", "conversation_id": "bridge-id"}, "world_control_unsupported", nil},
+		{"bridge send", "send_world_message", map[string]any{"to": "bridge", "message": "choose model", "model": "test/test"}, "", func(raw json.RawMessage) {
+			got := decodeWorld[map[string]string](t, raw)
+			if got["status"] != "failed" || got["error_code"] != "world_control_unsupported" || got["message_id"] == "" || got["thread_id"] == "" {
+				t.Fatalf("bridge send = %+v", got)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tool := byName[tc.tool]
+			if tool == nil {
+				t.Fatalf("missing tool %s", tc.tool)
+			}
+			result := tool.Execute(ctx, testWorldCall(tc.tool, tc.args), nil).Result
+			if tc.code != "" {
+				if result.Error == nil || result.Error.Code != tc.code {
+					t.Fatalf("tool error = %+v, want %s", result.Error, tc.code)
+				}
+				return
+			}
+			if result.Error != nil {
+				t.Fatal(result.Error)
+			}
+			tc.check(result.Content)
+		})
+	}
+
+	// 2. 撤掉节点控制授权后，工具直接返回明确错误。
+	worldHTTP(t, "PUT", f.url+"/world/v1/admin/acl", []worldserver.ACLRule{{
+		From: []string{"node:alice"}, To: []string{"node:bob"}, Action: "deny", Capabilities: []string{"control"},
+	}}, 204)
+	awaitWorld(t, func() bool {
+		peers, err := a.node.ListPeers(ctx)
+		return err == nil && slices.ContainsFunc(peers.Peers, func(p WorldPeer) bool { return p.NodeName == "bob" && !p.CanControl })
+	})
+	for _, toolName := range []string{"inspect_world_peer", "send_world_message"} {
+		t.Run(toolName+" without permission", func(t *testing.T) {
+			result := byName[toolName].Execute(ctx, testWorldCall(toolName, map[string]any{"to": "bob", "model": "test/test", "message": "denied"}), nil).Result
+			if result.Error == nil || result.Error.Code != "world_control_not_allowed" {
+				t.Fatalf("unauthorized tool = %+v", result)
 			}
 		})
 	}

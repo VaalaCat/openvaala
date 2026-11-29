@@ -9,6 +9,7 @@ import (
 )
 
 type sendToolArgs struct {
+	*MessageRunOptions
 	To       string `json:"to"`
 	Message  string `json:"message"`
 	ThreadID string `json:"thread_id,omitempty"`
@@ -37,6 +38,39 @@ type getMessageTool struct {
 	conversationID string
 }
 
+type inspectPeerTool struct {
+	*executor.BaseTool[InspectNodeRequest]
+	node *worldNodeImpl
+}
+
+type readConversationTool struct {
+	*executor.BaseTool[readConversationToolArgs]
+	node           *worldNodeImpl
+	conversationID defs.ConversationID
+}
+
+type interruptSessionTool struct {
+	*executor.BaseTool[interruptSessionToolArgs]
+	node           *worldNodeImpl
+	conversationID defs.ConversationID
+}
+
+type readConversationToolArgs struct {
+	ThreadID       string              `json:"thread_id,omitempty"`
+	To             string              `json:"to,omitempty"`
+	ConversationID defs.ConversationID `json:"conversation_id,omitempty"`
+	SessionID      defs.SessionID      `json:"session_id,omitempty"`
+	Cursor         uint64              `json:"cursor,omitempty"`
+	Limit          int                 `json:"limit,omitempty"`
+}
+
+type interruptSessionToolArgs struct {
+	ThreadID       string              `json:"thread_id,omitempty"`
+	To             string              `json:"to,omitempty"`
+	ConversationID defs.ConversationID `json:"conversation_id,omitempty"`
+	SessionID      defs.SessionID      `json:"session_id,omitempty"`
+}
+
 // GetTools 为调用方对话绑定联系人、发信与查询工具。
 func (n *worldNodeImpl) GetTools(_ context.Context, conversationID defs.ConversationID) ([]executor.Tool, error) {
 	// 1. 由参数结构生成工具 schema，来源对话只从绑定信息取得。
@@ -61,7 +95,32 @@ func (n *worldNodeImpl) GetTools(_ context.Context, conversationID defs.Conversa
 	if err != nil {
 		return nil, err
 	}
-	return []executor.Tool{&listPeersTool{list, n}, &sendMessageTool{send, n, string(conversationID)}, &getMessageTool{get, n, string(conversationID)}}, nil
+	// 2. 把查询和中断工具绑定到来源对话。
+	inspect, err := executor.NewBaseTool[InspectNodeRequest](&executor.BaseToolOpt{
+		Name:        "inspect_world_peer",
+		Description: "查询有控制权限的在线节点上的 Agent、模型、默认目录和本地对话。",
+	})
+	if err != nil {
+		return nil, err
+	}
+	read, err := executor.NewBaseTool[readConversationToolArgs](&executor.BaseToolOpt{
+		Name:        "read_world_conversation",
+		Description: "按本对话的 thread_id，或按远端 to 与 conversation_id，读取在线节点的会话与过程历史。",
+	})
+	if err != nil {
+		return nil, err
+	}
+	interrupt, err := executor.NewBaseTool[interruptSessionToolArgs](&executor.BaseToolOpt{
+		Name:        "interrupt_world_session",
+		Description: "按本对话的 thread_id，或按远端 to 与 conversation_id，中断在线节点上指定 Session 的活动轮次。",
+	})
+	if err != nil {
+		return nil, err
+	}
+	return []executor.Tool{
+		&listPeersTool{list, n}, &sendMessageTool{send, n, string(conversationID)}, &getMessageTool{get, n, string(conversationID)},
+		&inspectPeerTool{inspect, n}, &readConversationTool{read, n, conversationID}, &interruptSessionTool{interrupt, n, conversationID},
+	}, nil
 }
 
 func (t *listPeersTool) Execute(ctx context.Context, call *defs.Item, _ chan<- *executor.ExecutionProgressEvent) *executor.ToolExecutionResult {
@@ -86,6 +145,8 @@ func (t *sendMessageTool) Execute(ctx context.Context, call *defs.Item, _ chan<-
 		ThreadID:             args.ThreadID,
 		Wait:                 args.Wait,
 		SourceConversationID: t.conversationID,
+		SourceSessionID:      string(defs.GetSessionCtxMeta(ctx).SessionID),
+		RunOptions:           args.MessageRunOptions,
 	}, true)
 	return toolResult(call, toolMessage(outboundMessage), err)
 }
@@ -105,6 +166,42 @@ func (t *getMessageTool) Execute(ctx context.Context, call *defs.Item, _ chan<- 
 	}
 	outboundMessages, err := listRecords[WorldMessage](ctx, t.node.opt.Records, worldMessages, matchField("thread_id", args.ThreadID), matchField("conversation_id", t.conversationID), matchField("direction", string(WorldMessageDirectionOutbound)))
 	return toolResult(call, outboundMessages, err)
+}
+
+func (t *inspectPeerTool) Execute(ctx context.Context, call *defs.Item, _ chan<- *executor.ExecutionProgressEvent) *executor.ToolExecutionResult {
+	// 1. 按指定节点查询并返回同步结果。
+	args, err := t.ParseArguments(call.ToolCall.Arguments)
+	if err != nil {
+		return toolResult(call, nil, &worldError{"invalid_arguments", err.Error()})
+	}
+	result, err := t.node.InspectPeer(ctx, *args)
+	return toolResult(call, result, err)
+}
+
+func (t *readConversationTool) Execute(ctx context.Context, call *defs.Item, _ chan<- *executor.ExecutionProgressEvent) *executor.ToolExecutionResult {
+	// 1. 将来源对话和分页位置交给节点查询。
+	args, err := t.ParseArguments(call.ToolCall.Arguments)
+	if err != nil {
+		return toolResult(call, nil, &worldError{"invalid_arguments", err.Error()})
+	}
+	result, err := t.node.ReadConversation(ctx, ReadConversationRequest{
+		ThreadID: args.ThreadID, To: args.To, ConversationID: args.ConversationID, SessionID: args.SessionID,
+		Cursor: args.Cursor, Limit: args.Limit, SourceConversationID: t.conversationID,
+	})
+	return toolResult(call, result, err)
+}
+
+func (t *interruptSessionTool) Execute(ctx context.Context, call *defs.Item, _ chan<- *executor.ExecutionProgressEvent) *executor.ToolExecutionResult {
+	// 1. 以来源对话定位线程，向目标 Session 请求中断。
+	args, err := t.ParseArguments(call.ToolCall.Arguments)
+	if err != nil {
+		return toolResult(call, nil, &worldError{"invalid_arguments", err.Error()})
+	}
+	result, err := t.node.InterruptSession(ctx, InterruptSessionRequest{
+		ThreadID: args.ThreadID, To: args.To, ConversationID: args.ConversationID, SessionID: args.SessionID,
+		SourceConversationID: t.conversationID,
+	})
+	return toolResult(call, result, err)
 }
 
 func toolMessage(outboundMessage WorldMessage) map[string]string {

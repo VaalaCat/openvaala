@@ -86,15 +86,20 @@ type ClientMCPServer struct {
 
 // ── Conversation 输入参数 ──
 
-// ConversationInput 是应用交给根 Session 的一次输入。
+// ErrSessionNotFound 表示指定的 Session 不属于此对话或不存在。
+var ErrSessionNotFound = errors.New("session not found")
+
+// ConversationInput 是应用交给对话内一个 Session 的输入。
 type ConversationInput struct {
+	// SessionID 为空时提交给根 Session。
+	SessionID defs.SessionID
 	// Mode 是提交方式，含义见 session.SessionInputMode。
 	Mode session.SessionInputMode
 	// From 是发送方，必须是用户或 Agent。
 	From *defs.Address
 	// Content 是消息内容，HandleInput 会复制一份。
 	Content []*defs.Content
-	// InputID 可选：根 Session 本次运行期内重复的 InputID 只接收一次。
+	// InputID 可选：目标 Session 重复接收同一 InputID 时返回首次的 ItemID。
 	InputID defs.InputID
 }
 

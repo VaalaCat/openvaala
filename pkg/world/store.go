@@ -23,6 +23,18 @@ func (n *worldNodeImpl) getThreadPeerNode(ctx context.Context, threadID string) 
 	return node, nil
 }
 
+// getFirstOutboundThreadMessage 返回本机在该线程发出的首封消息及其来源对话。
+func (n *worldNodeImpl) getFirstOutboundThreadMessage(ctx context.Context, threadID string) (WorldMessage, bool, error) {
+	// 1. 消息 ID 按创建顺序排列，后续更新投递状态不影响归属。
+	page, err := listRecordPage[WorldMessage](ctx, n.opt.Records, worldMessages,
+		storage.Order{By: storage.OrderByKey, Direction: storage.DirectionAsc}, 1, storage.RecordCursor{},
+		matchField("thread_id", threadID), matchField("direction", string(WorldMessageDirectionOutbound)), matchField("kind", "message"))
+	if err != nil || len(page.Items) == 0 {
+		return WorldMessage{}, false, err
+	}
+	return page.Items[0], true, nil
+}
+
 // getRecentPeers 从最近二十个外域线程中按活动顺序列出对端。
 func (n *worldNodeImpl) getRecentPeers(ctx context.Context) ([]RecentContact, error) {
 	threads, err := listRecordPage[ThreadBinding](ctx, n.opt.Records, worldThreads, storage.Order{By: storage.OrderByUpdatedAt, Direction: storage.DirectionDesc}, 20, storage.RecordCursor{}, storage.RecordFilterCondition{Field: "peer_domain", Operator: storage.RecordFilterNotIn, Values: []string{n.address.Domain}})

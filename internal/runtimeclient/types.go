@@ -85,6 +85,8 @@ type ListConversationsRequest struct {
 	Directories []string
 	// SearchTerm 按区分大小写的标题子串筛选，为空时不限。
 	SearchTerm string
+	// Source 为空或 local 时只列本地对话，world 只列 World 对话，all 包括两种来源。
+	Source string
 	// Order 为零值时按 key（即创建顺序）升序。
 	Order storage.Order
 	// Cursor 为零值时从起点开始。

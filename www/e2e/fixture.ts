@@ -134,6 +134,7 @@ export class WebUIFixture {
         tags: string[],
         reusable?: boolean
       ) => Promise<void>
+      startPeer: (name: string) => Promise<{ url: string; token: string }>
       stopWebPage: () => Promise<void>
     }) => Promise<void>,
     {
@@ -348,6 +349,46 @@ models: {default: {context_window: 32000}}
         public_key: Buffer.alloc(32, 17).toString("base64"),
         entries: { relays: [relay] },
       }
+      async function joinNode(
+        controlURL: string,
+        owner: string,
+        name: string,
+        tags: string[],
+        reusable = true,
+        server?: { listen: string; token: string }
+      ) {
+        const nodeHome = await mkdtemp(path.join(root, "member-"))
+        const configFile = path.join(nodeHome, "config.yaml")
+        await writeFile(configFile, JSON.stringify({ server }))
+        const invite = await fetch(controlURL + "/world/v1/admin/tokens", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer " + admin,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            owner,
+            tags,
+            reusable,
+            expires_at: Date.now() + 3_600_000,
+          }),
+        })
+        expect(invite.status).toBe(201)
+        await promisify(execFile)(
+          binary,
+          [
+            "--config-file",
+            configFile,
+            "world",
+            "join",
+            (await invite.json()).token,
+            "--name",
+            name,
+          ],
+          { env: env(nodeHome) }
+        )
+        return nodeHome
+      }
       await run({
         link,
         token,
@@ -356,37 +397,19 @@ models: {default: {context_window: 32000}}
         replacementRelay,
         stopRelay: () => stop(relayProcess),
         adminToken: admin,
-        joinNode: async (controlURL, owner, name, tags, reusable = true) => {
-          const nodeHome = await mkdtemp(path.join(root, "member-"))
-          const configFile = path.join(nodeHome, "config.yaml")
-          await writeFile(configFile, "{}")
-          const invite = await fetch(controlURL + "/world/v1/admin/tokens", {
-            method: "POST",
-            headers: {
-              Authorization: "Bearer " + admin,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              owner,
-              tags,
-              reusable,
-              expires_at: Date.now() + 3_600_000,
-            }),
+        joinNode: async (...args) => {
+          await joinNode(...args)
+        },
+        startPeer: async (name) => {
+          const listen = await address()
+          const token = randomUUID()
+          const peerURL = "http://" + listen
+          const nodeHome = await joinNode(url, "studio", name, [], false, {
+            listen,
+            token,
           })
-          expect(invite.status).toBe(201)
-          await promisify(execFile)(
-            binary,
-            [
-              "--config-file",
-              configFile,
-              "world",
-              "join",
-              (await invite.json()).token,
-              "--name",
-              name,
-            ],
-            { env: env(nodeHome) }
-          )
+          await start(nodeHome, ["serve"], peerURL + "/api/v1/healthz")
+          return { url: peerURL, token }
         },
         stopWebPage: async () => {
           await stop(webProcess)

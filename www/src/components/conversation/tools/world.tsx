@@ -5,7 +5,11 @@ import { NavigationButton } from "@/components/base/navigation-button"
 import { useTranslation } from "react-i18next"
 import { StatusDot } from "@/components/base/status-dot"
 import { MarkdownView } from "@/components/conversation/markdown-view"
-import { ToolCard, ToolMeta } from "@/components/conversation/tool-call-view"
+import {
+  KnownValueLabel,
+  ToolCard,
+  ToolMeta,
+} from "@/components/conversation/tool-call-view"
 import { useServerConnection } from "@/components/server-connection-provider"
 import { CancelWorldSend } from "@/components/world/cancel-send"
 import {
@@ -16,7 +20,11 @@ import type { ToolRendererProps } from "@/lib/item-renderers"
 import { getWorldContactAddress, parseWorldAddress } from "@/lib/api/world"
 import { getContactsPath } from "@/lib/paths"
 import { useWorldStatus, worldMessagesOptions } from "@/lib/query/world"
-import { getStringField } from "@/lib/tool-arguments"
+import {
+  getArrayField,
+  getNumberField,
+  getStringField,
+} from "@/lib/tool-arguments"
 import {
   readWorldToolMessages,
   readWorldToolPeers,
@@ -204,5 +212,93 @@ function WorldToolReply({ reply, error }: { reply?: string; error?: string }) {
         </details>
       )}
     </>
+  )
+}
+
+export function InspectWorldPeerTool(props: ToolRendererProps) {
+  const { t } = useTranslation()
+  const content = props.result?.content
+  return (
+    <ToolCard
+      {...props}
+      argumentSummary={getStringField(props.arguments.value, "to")}
+      resultSummary={
+        content != null && (
+          <ToolMeta
+            items={[
+              t("world.tools.agentCount", {
+                count: getArrayField(content, "agents").length,
+              }),
+              t("world.tools.modelCount", {
+                count: getArrayField(content, "models").length,
+              }),
+              t("world.tools.conversationCount", {
+                count: getArrayField(content, "conversations").length,
+              }),
+              getStringField(content, "default_cwd"),
+            ]}
+          />
+        )
+      }
+    />
+  )
+}
+
+export function ReadWorldConversationTool(props: ToolRendererProps) {
+  const { t } = useTranslation()
+  const { value } = props.arguments
+  const content = props.result?.content
+  return (
+    <ToolCard
+      {...props}
+      argumentSummary={
+        getStringField(content, "title") ||
+        getStringField(value, "conversation_id") ||
+        getStringField(value, "thread_id")
+      }
+      resultSummary={
+        content != null && (
+          <ToolMeta
+            items={[
+              t("world.tools.sessionCount", {
+                count: getArrayField(content, "sessions").length,
+              }),
+              t("world.tools.itemCount", {
+                count: getArrayField(content, "items").length,
+              }),
+              !!getNumberField(content, "next_cursor") &&
+                t("world.tools.moreHistory"),
+            ]}
+          />
+        )
+      }
+    />
+  )
+}
+
+const interruptStatusKeys = {
+  cancel_requested: "conversation.tool.agent.interrupt.cancelRequested",
+  no_active_turn: "conversation.tool.agent.interrupt.noActiveTurn",
+} as const
+
+export function InterruptWorldSessionTool(props: ToolRendererProps) {
+  const { value } = props.arguments
+  const content = props.result?.content
+  const status = getStringField(content, "status")
+  return (
+    <ToolCard
+      {...props}
+      argumentSummary={
+        getStringField(content, "session_id") ||
+        getStringField(value, "session_id") ||
+        getStringField(value, "conversation_id") ||
+        getStringField(value, "thread_id")
+      }
+      resultSummary={
+        status && (
+          <KnownValueLabel labelKeys={interruptStatusKeys} value={status} />
+        )
+      }
+    />
   )
 }

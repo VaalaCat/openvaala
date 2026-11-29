@@ -165,7 +165,7 @@ func NewDAO(opt *DAOOpt) (Query, Mutation, error) {
 
 // RecordNamespaces 返回 DAO 使用的记录分组、筛选字段和索引。
 func RecordNamespaces() []storage.RecordNamespace {
-	// 1. 声明普通对话和归档对话的目录、标题字段及目录索引。
+	// 1. 声明普通对话和归档对话的目录、标题、来源字段及目录索引。
 	namespaces := make([]storage.RecordNamespace, 0, 4)
 	for _, name := range []string{ConversationNamespace, ArchivedConversationNamespace} {
 		namespaces = append(namespaces, storage.RecordNamespace{
@@ -179,6 +179,7 @@ func RecordNamespaces() []storage.RecordNamespace {
 					Name:            "title",
 					PayloadJSONPath: []string{"title"},
 				},
+				{Name: "source", PayloadJSONPath: []string{"source"}},
 			},
 			IndexedFields: []string{"directory"},
 		})

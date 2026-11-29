@@ -152,13 +152,14 @@ func isValidAnnouncement(announcement NodeAnnounce) bool {
 	return true
 }
 
-// cloneACL 复制规则及其选择器。
+// cloneACL 复制规则及其选择器和能力列表。
 func cloneACL(rules []ACLRule) []ACLRule {
-	// 1. 复制规则后逐条复制两侧选择器。
+	// 1. 复制规则后逐条复制两侧选择器和能力列表。
 	cloned := slices.Clone(rules)
 	for i := range cloned {
 		cloned[i].From = slices.Clone(cloned[i].From)
 		cloned[i].To = slices.Clone(cloned[i].To)
+		cloned[i].Capabilities = slices.Clone(cloned[i].Capabilities)
 	}
 	return cloned
 }

@@ -1,6 +1,7 @@
 package conversation
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -76,7 +77,7 @@ type Conversation interface {
 	// Run 启动执行环境和根 Session，串行处理换配置和客户端 MCP 登记，等 Session、连接和工作区全部停止后关闭 events；只能调用一次。
 	// events 为 nil 时不发事件，否则调用方要一直读到它关闭；返回根 Session 的错误或停止原因，调用时 ctx 已取消则只做清理并返回 ctx.Err()。
 	Run(ctx context.Context, events chan<- ConversationEvent) error
-	// HandleInput 向根 Session 提交输入并返回 ItemID，执行结果看 Turn 结束事件；先等根 Session 首次启动，对话已停止或正在换配置时返回错误。
+	// HandleInput 向指定 Session 提交输入并返回 ItemID，未指定目标时使用根 Session。
 	HandleInput(ctx context.Context, input *ConversationInput) (defs.ItemID, error)
 	// InterruptTurn 请求取消根 Session 的活动 Turn，返回它的 ID，不等取消完成；先等根 Session 首次启动，根 Session 没在运行或空闲时返回空。
 	InterruptTurn(ctx context.Context) (defs.TurnID, error)
@@ -183,6 +184,7 @@ type ConversationOpt struct {
 	// ForkSummary 只移交给外部根会话的第一个运行实例。
 	ForkSummary  string
 	ForkedFromID defs.ConversationID
+	Source       defs.ConversationSource
 	// DetachedConversations 用于临时来源对话读取已持久保存的转出目标。
 	DetachedConversations dao.ConversationQuery
 	ServerURL             string
@@ -239,6 +241,7 @@ func CreateConversation(ctx context.Context, conversationID defs.ConversationID,
 		ForkedFromID:     opt.ForkedFromID,
 		RootSessionID:    defs.NewSessionID(),
 		ExecutorSettings: config.settings,
+		Source:           opt.Source,
 	}
 	root := defs.Session{
 		ID:             record.RootSessionID,
@@ -776,7 +779,7 @@ func (c *conversationImpl) SetClientExecutor(ctx context.Context, registration C
 	return <-change.reply
 }
 
-// HandleInput 向根 Session 提交应用发来的消息，返回接收的 ItemID。
+// HandleInput 向指定 Session 提交应用发来的消息，返回接收的 ItemID。
 func (c *conversationImpl) HandleInput(ctx context.Context, input *ConversationInput) (defs.ItemID, error) {
 	// 1. 校验发送方为用户或 Agent，等待根 Session 首次启动。
 	if input == nil || input.From == nil || (input.From.Kind != defs.IdentityUser && input.From.Kind != defs.IdentityAgent) {
@@ -787,20 +790,26 @@ func (c *conversationImpl) HandleInput(ctx context.Context, input *ConversationI
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
-	// 2. 取运行中的根 Session，没在运行时返回错误。
-	root, found := c.runningSessions.Load(c.rootSessionID)
+	// 2. 使用已有实例；子 Session 尚未运行时按保存的记录打开。
+	id := cmp.Or(input.SessionID, c.rootSessionID)
+	record, found := c.sessionRecords.Load(id)
 	if !found {
-		record, _ := c.sessionRecords.Load(c.rootSessionID)
-		if record.External == nil {
+		return "", fmt.Errorf("%w: Session %s in Conversation %s", ErrSessionNotFound, id, c.id)
+	}
+	var instance session.Session
+	var err error
+	if id == c.rootSessionID && record.External == nil {
+		instance, found = c.runningSessions.Load(id)
+		if !found {
 			return "", errors.New("Conversation root Session is not running")
 		}
-		external, err := c.getExternalSession(ctx, record)
+	} else {
+		instance, err = c.getOrOpenSession(ctx, record, nil)
 		if err != nil {
 			return "", err
 		}
-		root = external
 	}
-	// 3. 复制消息内容并分配 Item ID，按指定模式和 InputID 提交给根 Session。
+	// 3. 保留消息身份和 InputID，由目标会话接收、去重并决定补充方式。
 	item := &defs.Item{
 		ID:   defs.NewItemID(),
 		Kind: defs.ItemMessage,
@@ -808,20 +817,16 @@ func (c *conversationImpl) HandleInput(ctx context.Context, input *ConversationI
 			From: input.From.Clone(),
 			To: &defs.Address{
 				Kind: defs.IdentityAgent,
-				ID:   string(c.rootSessionID),
+				ID:   string(id),
 			},
 			Content: cloneContent(input.Content),
 		},
 	}
-	itemID, err := root.HandleInput(ctx, &session.SessionInput{
+	return instance.HandleInput(ctx, &session.SessionInput{
 		Mode:    input.Mode,
 		Item:    item,
 		InputID: input.InputID,
 	})
-	if err != nil {
-		return "", err
-	}
-	return itemID, nil
 }
 
 // InterruptTurn 请求取消根 Session 的活动 Turn。
@@ -976,11 +981,12 @@ func (c *conversationImpl) SetSessionModel(ctx context.Context, sessionID defs.S
 	// 1. 校验 Session 和模型存在，选择受支持的推理强度。
 	record, found := c.sessionRecords.Load(sessionID)
 	if !found {
-		return defs.Session{}, fmt.Errorf("Session %s is not in Conversation %s", sessionID, c.id)
+		return defs.Session{}, fmt.Errorf("Session %s is not in Conversation %s: %w", sessionID, c.id, ErrSessionNotFound)
 	}
 	config := c.config.Load()
+	effortOnly := model.Ref == (defs.ModelRef{}) && model.ReasoningEffort != ""
 	if record.External != nil {
-		if model.Ref.ProviderID != record.AgentName {
+		if !effortOnly && model.Ref.ProviderID != record.AgentName {
 			return defs.Session{}, errors.New("cannot switch agent in an existing session")
 		}
 		instance, err := c.getExternalSession(ctx, record)
@@ -990,11 +996,37 @@ func (c *conversationImpl) SetSessionModel(ctx context.Context, sessionID defs.S
 		if err = instance.waitForHistory(ctx); err != nil {
 			return defs.Session{}, err
 		}
-		if err = instance.SetOption(ctx, defs.ExternalOptionSelection{Kind: "model", Value: model.Ref.ModelID}); err != nil {
-			return defs.Session{}, err
+		var thought *defs.ExternalOptionGroup
+		if model.ReasoningEffort != "" {
+			thought = instance.state.Load().Options.Thought
+			if thought == nil || !slices.ContainsFunc(thought.Options, func(option defs.ExternalOptionChoice) bool {
+				return option.Value == model.ReasoningEffort
+			}) {
+				return defs.Session{}, fmt.Errorf("unsupported reasoning effort %q for external agent %s", model.ReasoningEffort, record.AgentName)
+			}
+		}
+		if !effortOnly {
+			if err = instance.SetOption(ctx, defs.ExternalOptionSelection{Kind: "model", Value: model.Ref.ModelID}); err != nil {
+				return defs.Session{}, err
+			}
+		}
+		if thought != nil {
+			if err = instance.SetOption(ctx, defs.ExternalOptionSelection{Kind: thought.Kind, ID: thought.ID, Value: model.ReasoningEffort}); err != nil {
+				return defs.Session{}, err
+			}
 		}
 		record, _ = c.sessionRecords.Load(sessionID)
 		return record, nil
+	}
+	if effortOnly {
+		model.Ref = record.Model.Ref
+		if model.Ref == (defs.ModelRef{}) {
+			definition := config.agentDefinitions[record.AgentName]
+			if definition == nil {
+				return defs.Session{}, newAgentNotConfiguredError(record)
+			}
+			model.Ref = definition.Model
+		}
 	}
 	if def := config.agentDefinitions[model.Ref.ProviderID]; def != nil && def.Type.IsExternal() {
 		return defs.Session{}, errors.New("cannot switch agent in an existing session")

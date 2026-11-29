@@ -238,6 +238,7 @@ type ConversationParams struct {
 type ListConversationsParams struct {
 	Directories []string                              `json:"directories,omitempty"`
 	SearchTerm  string                                `json:"search_term,omitempty"`
+	Source      string                                `json:"source,omitempty"`
 	Order       storage.Order                         `json:"order,omitzero"`
 	Cursor      dao.RecordCursor[defs.ConversationID] `json:"cursor,omitzero"`
 	Limit       int                                   `json:"limit,omitempty"`

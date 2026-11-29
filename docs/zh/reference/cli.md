@@ -9,6 +9,7 @@ openvaala serve                    运行 Runtime 服务
 openvaala serve stop               停止本机 Runtime 服务
 openvaala serve reload             让本机 Runtime 服务重新加载配置
 openvaala web                      打开 Web 界面
+openvaala world <subcommand>       收发 World 消息并控制对端
 openvaala acp                      通过 stdio 以 ACP 协议服务一个编辑器
 openvaala app-server               以 Codex app-server 协议服务 Codex 客户端
 openvaala codex [-- CODEX_ARGS]    打开连着 OpenVaala 的 Codex 终端界面
@@ -101,6 +102,24 @@ openvaala web [--url <ws-url-or-world-link>] [--no-open] [--qr | --json]
 - `--json` 输出 JSON 并跳过打开浏览器，与 `--qr` 互斥。字段为 `public_url`、`remote_url`、`remote_status`、`local_url`、`network_urls`、`url`，缺省项省略。远程状态可为 `ready`、`connecting` 或 `local_only`。
 
 带 Token 的链接和二维码可以用于访问 Runtime，请妥善保管。见 [Web 界面](../guides/web.md)。
+
+## world
+
+这些命令连接已启用 World 的 Runtime。用 `--url` 指定 Runtime，用 `--json` 输出紧凑 JSON。对端地址用 `节点@域` 表示，也可用 `节点@域/Agent` 指定目标 Agent。同一控制面的节点可以省略域名。
+
+```bash
+openvaala world send bob@team.example 'Review the changes' --model team/reviewer --cwd /work/project --wait
+openvaala world inspect bob@team.example --agent assistant --search review --cwd /work/project --limit 10
+openvaala world read bob@team.example --conversation '<id>' --session '<session-id>' --limit 20
+openvaala world read bob@team.example --conversation '<id>' --cursor '<next-cursor>'
+openvaala world interrupt bob@team.example --conversation '<id>' --session '<session-id>'
+```
+
+- `world send` 返回消息 ID、线程 ID 和投递状态。用 `--wait` 等待回信，用 `--thread <id>` 沿线程续聊。用 `--conversation <id>` 接管远端已有对话，用 `--session '<id>'` 选择其中的 Session。`--mode normal` 将输入排到后续轮次，`--mode steer` 在目标支持时补充正在执行的轮次。`--model` 使用 `provider_id/model_id` 格式，`--reasoning-effort` 设置下一轮的推理强度。`--cwd` 和可重复的 `--option` 在新建对话时生效，选项格式为 `kind:value` 或 `kind:id=value`。
+- `world inspect` 列出对端的 Agent、模型、默认工作目录和本地对话。用 `--agent` 查看指定 Agent 的默认模型，用 `--search`、`--cwd` 和 `--limit` 筛选对话。
+- `world read` 返回最新一页历史及对话中的 Session 列表，页内按时间正序排列。把返回的 `next_cursor` 传给 `--cursor` 可查看更早的历史。每页默认 20 条，最多 100 条。`world interrupt` 请求取消活动轮次，并在有活动轮次时返回其 ID。按远端对话 ID 操作时默认使用根 Session。也可传 `--thread <id>` 操作线程绑定的目标。操作者可直接指定线程 ID。会话 Token 只能访问由该会话所属对话发出首封出站消息的线程。
+- Agent 子进程可以直接使用注入的 `OPENVAALA_URL` 和 `OPENVAALA_TOKEN` 调用命令。`world send` 用 `OPENVAALA_CONVERSATION_ID` 和 `OPENVAALA_SESSION_ID` 将异步回信投递到发起 Session。`world read` 和 `world interrupt` 按线程操作时也会读取来源对话环境变量。
+- 派活参数和三个控制命令需要对端授予 `control` 权限。同步控制要求对端在线，等待上限为 15 秒。
 
 ## acp
 

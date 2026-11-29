@@ -207,7 +207,9 @@ func TestWorldExternalReady(t *testing.T) {
 }
 
 func TestWorldExternalReplyDuringTurn(t *testing.T) {
-	host, rt, audit := newExternalHost(t, "-prompt", "wait-cancel")
+	// 1. 保持不支持 steer 的 ACP Session 首轮活动。
+	gate := filepath.Join(t.TempDir(), "finish")
+	host, rt, audit := newExternalHost(t, "-prompt-gate", gate)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	opened, err := host.OpenSession(ctx, world.OpenSessionRequest{Target: "peer", Title: "outbox"})
@@ -224,23 +226,34 @@ func TestWorldExternalReplyDuringTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitExternalPrompt(t, audit, "held turn")
-	if err = host.NotifyOutbound(ctx, world.WorldMessage{ConversationID: opened.SessionID, MessageID: "reply", ReplyBody: "async body"}); err != nil {
+
+	// 2. 回信以 Agent 身份排队，当前 ACP prompt 继续运行。
+	if err = host.NotifyOutbound(ctx, world.WorldMessage{
+		ConversationID: opened.SessionID, SourceSessionID: string(opened.RootSessionID),
+		PeerAddr: "peer@world.test", MessageID: "reply", ReplyBody: "async body",
+	}); err != nil {
 		t.Fatal(err)
 	}
 	sub, err := rt.SubscribeSession(ctx, &ovruntime.SubscribeSessionRequest{ConversationID: cid, SessionID: opened.RootSessionID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(sub.PendingInputs.Inputs) != 1 {
-		t.Fatalf("pending replies = %+v", sub.PendingInputs)
+	if len(sub.PendingInputs.Inputs) != 0 {
+		t.Fatalf("reply unexpectedly queued as a user input: %+v", sub.PendingInputs)
 	}
-	if _, err = rt.InterruptTurn(ctx, &ovruntime.InterruptTurnRequest{ConversationID: cid}); err != nil {
+	if err = os.WriteFile(gate, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
+
+	// 3. 首轮正常完成后，下一轮 prompt 收到回信，ACP 没有收到取消。
 	waitExternalPrompt(t, audit, "async body")
-	b, err := os.ReadFile(audit)
-	if err != nil || strings.Count(string(b), `"method":"session/cancel"`) != 1 {
-		t.Fatalf("cancels after explicit interrupt: %s (%v)", b, err)
+	turns, err := rt.ListTurns(ctx, &ovruntime.ListTurnsRequest{ConversationID: cid, SessionID: opened.RootSessionID, Limit: 2})
+	if err != nil || len(turns.Items) < 1 || turns.Items[0].Status != defs.TurnStatusCompleted {
+		t.Fatalf("ACP turns = %+v, %v", turns, err)
+	}
+	data, err := os.ReadFile(audit)
+	if err != nil || strings.Contains(string(data), `"method":"session/cancel"`) {
+		t.Fatalf("unexpected ACP cancel: %s (%v)", data, err)
 	}
 }
 
@@ -1903,4 +1916,54 @@ func TestExternalToolCLI(t *testing.T) {
 			t.Fatal(text)
 		}
 	})
+}
+
+func TestWorldExternalModelSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name, model string
+		existing    bool
+		modelWrites int
+	}{
+		{"new conversation with default", "peer/default", false, 0},
+		{"existing conversation with default", "peer/default", true, 0},
+		{"new conversation with explicit model", "peer/large", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. 用支持或不支持选模的 ACP 后端打开目标对话。
+			var args []string
+			if tc.model == "peer/default" {
+				args = []string{"-no-model-options"}
+			}
+			host, _, audit := newExternalHost(t, args...)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			options := &world.MessageRunOptions{Model: tc.model}
+			request := world.OpenSessionRequest{Target: "peer", Title: "task", RunOptions: options}
+			if tc.existing {
+				existing, err := host.OpenSession(ctx, world.OpenSessionRequest{Target: "peer", Title: "existing"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				request.ExistingSessionID, request.RequireExisting = existing.SessionID, true
+			}
+			opened, err := host.OpenSession(ctx, request)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// 2. 执行来信，通过 ACP 记录核对首次派活或接管时的选模次数。
+			reply, err := host.RunInboundTurn(ctx, world.InboundTurnRequest{
+				OpenedSession: opened, RunOptions: options, PreserveTitle: tc.existing,
+				Message: world.WorldMessage{MessageID: "assignment", Body: "run world assignment", PeerAddr: "sender@world.test"},
+			}, func() {})
+			if err != nil || reply != "OK" {
+				t.Fatalf("reply = %q, %v", reply, err)
+			}
+			waitExternalPrompt(t, audit, "run world assignment")
+			data, err := os.ReadFile(audit)
+			if err != nil || strings.Count(string(data), `"method":"session/set_config_option"`) != tc.modelWrites {
+				t.Fatalf("expected %d model selections, ACP calls = %s, error = %v", tc.modelWrites, data, err)
+			}
+		})
+	}
 }

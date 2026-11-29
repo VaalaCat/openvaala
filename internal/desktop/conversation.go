@@ -317,6 +317,9 @@ func (d *Desktop) loadConversations(reset bool) {
 		cursor = dao.RecordCursor[defs.ConversationID]{}
 	}
 	request := runtimeclient.ListConversationsRequest{SearchTerm: d.conversationSearch, Archived: d.archived, Cursor: cursor, Limit: 40, Order: storage.Order{By: storage.OrderByUpdatedAt, Direction: storage.DirectionDesc}}
+	if request.Archived {
+		request.Source = "all"
+	}
 	client := d.client
 	// 2. 合并当前筛选页，不循环拉取全部历史。
 	d.tasks.Go(func() {

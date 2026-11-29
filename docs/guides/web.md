@@ -23,6 +23,7 @@ The part after `#token=` is the runtime server's access token, and the only cred
 ## Find your way around
 
 - **Sidebar** — your conversations, newest first, with search. Each conversation's menu offers **Rename**, **Fork**, **Archive** and **Delete**. Archived conversations are under **Settings → Archived conversations**.
+- **Conversation filter** — when World is enabled, use the filter next to sidebar search to switch between **Local conversations** (default), **Node inbox**, and **All conversations**. The archived view includes both local conversations and conversations created from World messages.
 - **New conversation** — choose the model and reasoning effort, the executor and the working directory (with suggestions from that executor), then send your first message.
 - **Composer** — **Enter** sends, **Shift+Enter** adds a line. Paste, drop or attach images (up to 10 MB in total). Type `/` to pick a [skill](../configuration/extensions.md#skills).
 - **Tabs** — the main area is the workspace of the conversation you picked in the sidebar. Its tabs are the main conversation, subagents, side conversations and terminals. See [Tabs, splits and terminals](#tabs-splits-and-terminals).

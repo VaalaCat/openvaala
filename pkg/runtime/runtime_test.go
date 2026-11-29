@@ -1,6 +1,7 @@
 package runtime_test
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -1017,6 +1018,101 @@ func TestRuntimeSetConversationTitle(t *testing.T) {
 			record, found, err := h.store.query.GetConversation(t.Context(), conv.ID)
 			if err != nil || !found || record.Title != tt.want {
 				t.Fatalf("saved title = %q, %v; want %q", record.Title, err, tt.want)
+			}
+		})
+	}
+}
+
+// TestRuntimeSubmitInputTarget 检查首次保存、定向投递、去重和下一轮选模。
+func TestRuntimeSubmitInputTarget(t *testing.T) {
+	for _, tt := range []struct {
+		name, model, effort string
+		source              defs.ConversationSource
+		initialModel        defs.ModelRef
+		wantModel           string
+		target              string
+	}{
+		{name: "default_root", wantModel: "test"},
+		{name: "world_root", source: defs.ConversationSourceWorld, model: "test/b", effort: "high", wantModel: "model-b"},
+		{name: "effort_only", initialModel: defs.ModelRef{ProviderID: "test", ModelID: "b"}, effort: "high", wantModel: "model-b"},
+		{name: "child", source: defs.ConversationSourceLocal, target: "child", model: "test/b", effort: "high", wantModel: "model-b"},
+		{name: "missing", target: "missing"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// 1. 创建尚未进入共享库的对话，子会话场景先完成一轮派活。
+			ctx := t.Context()
+			h := startTestRuntime(t, openRuntimeStore(t), newRuntimeModel(t))
+			record, err := h.rt.CreateConversation(ctx, &runtime.CreateConversationRequest{
+				AgentName: "assistant",
+				Source:    tt.source,
+				Model:     defs.ModelSelection{Ref: tt.initialModel},
+			})
+			if err != nil || record.Source != tt.source {
+				t.Fatalf("CreateConversation() = %+v, %v, want source %q", record, err, tt.source)
+			}
+			if _, found, err := h.store.query.GetConversation(ctx, record.ID); err != nil || found {
+				t.Fatalf("shared GetConversation() before input = %t, %v", found, err)
+			}
+			request := newSubmitInputRequest(record.ID, "targeted input", "targeted-input-id")
+			request.Model, request.ReasoningEffort = tt.model, tt.effort
+			target := record.RootSessionID
+			switch tt.target {
+			case "child":
+				h.submit(t, record.ID, "delegate", "")
+				h.model.receive(t).reply <- runtimeModelResponse{calls: []llmkit.ToolCall{{
+					ID: "spawn", Name: "spawn_agent",
+					Arguments: `{"task_name":"review","message":"first child turn","notify_on_finish":false}`,
+				}}}
+				root, child := h.model.receiveRootAndTask(t, "review")
+				target = h.getChildSessionID(t, record)
+				request.SessionID = target
+				watcher := h.subscribeSession(t, record.ID, target)
+				root.reply <- runtimeModelResponse{chunks: []string{"delegated"}}
+				child.reply <- runtimeModelResponse{chunks: []string{"ready for follow-up"}}
+				collectUntil(t, watcher.Events, isTurnFinished)
+				request.From = &defs.Address{Kind: defs.IdentityAgent, ID: "peer@example"}
+			case "missing":
+				request.SessionID = "missing"
+			}
+
+			// 2. 检查输入进入指定会话，重试返回相同 ItemID。
+			id, err := h.rt.SubmitInput(ctx, request)
+			if tt.target == "missing" {
+				if !errors.Is(err, runtime.ErrSessionNotFound) || !strings.Contains(err.Error(), string(request.SessionID)) {
+					t.Fatalf("SubmitInput() = %v, want missing Session error", err)
+				}
+				return
+			}
+			if err != nil || id == "" {
+				t.Fatalf("SubmitInput() = %q, %v", id, err)
+			}
+			modelRequest := h.model.receive(t)
+			if again, err := h.rt.SubmitInput(ctx, request); err != nil || again != id {
+				t.Fatalf("repeated SubmitInput() = %q, %v, want %q", again, err, id)
+			}
+			if modelRequest.body["model"] != tt.wantModel || !strings.Contains(fmt.Sprint(modelRequest.body["messages"]), "targeted input") {
+				t.Fatalf("model request = %+v, want %q and submitted input", modelRequest.body, tt.wantModel)
+			}
+			modelRequest.reply <- runtimeModelResponse{chunks: []string{"received"}}
+
+			// 3. 检查共享库保留来源以及目标 Session 的输入和模型选择。
+			stored, found, err := h.store.query.GetConversation(ctx, record.ID)
+			if err != nil || !found || stored.Source != tt.source {
+				t.Fatalf("saved Conversation = %+v, %v, want source %q", stored, err, tt.source)
+			}
+			items := h.waitLog(t, record.ID, target, 2)
+			if !slices.ContainsFunc(items, func(item dao.LoggedItem) bool {
+				return item.Item.ID == id && item.Item.Message != nil && item.Item.Message.From.Kind == request.From.Kind &&
+					item.Item.Message.To.ID == string(target)
+			}) {
+				t.Fatalf("target Session %s is missing input %s: %+v", target, id, items)
+			}
+			if tt.model != "" || tt.effort != "" {
+				saved, err := h.rt.GetSession(ctx, record.ID, target)
+				wantRef := cmp.Or(tt.model, tt.initialModel.String())
+				if err != nil || saved.Model.Ref.String() != wantRef || saved.Model.ReasoningEffort != tt.effort {
+					t.Fatalf("saved model = %+v, %v", saved.Model, err)
+				}
 			}
 		})
 	}

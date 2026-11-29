@@ -49,11 +49,15 @@ export type SettingsSection =
   | "archived"
   | "world-admin"
 
-// 页面跳转只保留侧栏搜索词。
+// 页面跳转只保留侧栏搜索词和来源筛选。
 export function getConversationListSearch(search: string): string {
-  // 1. 取出侧栏搜索条件。
-  const keyword = new URLSearchParams(search).get("q")
-  return keyword ? "?" + new URLSearchParams({ q: keyword }).toString() : ""
+  const params = new URLSearchParams(search)
+  const keyword = params.get("q")
+  const source = params.get("source")
+  const filters = new URLSearchParams()
+  if (keyword) filters.set("q", keyword)
+  if (source === "world" || source === "all") filters.set("source", source)
+  return filters.size ? "?" + filters.toString() : ""
 }
 
 // 设置页的一节

@@ -13,6 +13,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/storage/sqlite"
@@ -202,7 +204,11 @@ func (f *testFederation) node(t *testing.T, name, direct string, relays ...strin
 	ref := defs.ModelRef{ProviderID: "test", ModelID: "test"}
 	model := new(federationModel)
 	rt, err := runtime.NewRuntime(runtime.NewRuntimeOpt(runtimeDB.Record(), runtimeDB.Log(), &runtime.Definitions{
-		Agents: []*agent.AgentDefinition{{Name: "assistant", Model: ref}}, Models: []*defs.ModelDefinition{{Ref: ref, Target: &llmkit.Target{Protocol: llmkit.ProtocolOpenAIChat, Model: "test", BaseURL: "http://unused.invalid"}}},
+		Agents: []*agent.AgentDefinition{{Name: "assistant", Model: ref}, {Name: "hidden", Model: ref}},
+		Models: []*defs.ModelDefinition{
+			{Ref: ref, Target: &llmkit.Target{Protocol: llmkit.ProtocolOpenAIChat, Model: "test", BaseURL: "http://unused.invalid"}},
+			{Ref: defs.ModelRef{ProviderID: "test", ModelID: "alternate"}, Target: &llmkit.Target{Protocol: llmkit.ProtocolOpenAIChat, Model: "alternate", BaseURL: "http://unused.invalid"}},
+		},
 		ExtraTools: node,
 	}).WithModelClient(model))
 	if err != nil {
@@ -223,10 +229,15 @@ func (f *testFederation) node(t *testing.T, name, direct string, relays ...strin
 }
 func (w *testWorldNode) start(t *testing.T) {
 	t.Helper()
+	w.startHost(t, NewRuntimeHost(w.rt))
+}
+
+func (w *testWorldNode) startHost(t *testing.T, host WorldHost) {
+	t.Helper()
 	// 1. 节点退出后再停止 Runtime。
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- w.node.Run(ctx, NewRuntimeHost(w.rt), nil) }()
+	go func() { done <- w.node.Run(ctx, host, nil) }()
 	w.stop = sync.OnceFunc(func() {
 		cancel()
 		select {
@@ -406,7 +417,7 @@ func TestWorldInboundThread(t *testing.T) {
 		hops         int
 		failure      string
 	}{
-		{"serialized and duplicate", "", 5, ""}, {"exhausted", "", 0, "world_hop_limit_exceeded"}, {"closed target", "private", 2, "world_target_not_exposed"},
+		{"serialized and duplicate", "", 5, ""}, {"exhausted", "", 0, "world_hop_limit_exceeded"}, {"closed target without control", "private", 2, "world_control_not_allowed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// 1. 从已注册的对端通过真实直连投递信封。
@@ -414,6 +425,11 @@ func TestWorldInboundThread(t *testing.T) {
 			a := f.node(t, "alice", "")
 			b := f.node(t, "bob", "")
 			b.model.release = make(chan struct{}, 2)
+			if tc.target != "" {
+				worldHTTP(t, "PUT", f.url+"/world/v1/admin/acl", []worldserver.ACLRule{{
+					From: []string{"node:alice"}, To: []string{"node:bob"}, Action: "deny", Capabilities: []string{"control"},
+				}}, 204)
+			}
 			b.start(t)
 			b.waitPeer(t, "alice", false)
 			ch := testDialDirect(t, a, b)
@@ -421,7 +437,7 @@ func TestWorldInboundThread(t *testing.T) {
 			writeWireMessage(t, ch, m)
 			ack := readWireMessage(t, ch)
 			if tc.failure != "" {
-				if ack.Status != "failed" || ack.Body != tc.failure || b.model.calls.Load() != 0 {
+				if ack.Status != "failed" || ack.ErrorCode != tc.failure || b.model.calls.Load() != 0 {
 					t.Fatalf("invalid: %+v", ack)
 				}
 				return
@@ -499,11 +515,13 @@ func replaceControlConnection(t *testing.T, w *testWorldNode) {
 
 func TestWorldAsyncReplyWakesConversation(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		active bool
+		name            string
+		active          bool
+		sourceSessionID string
 	}{
 		{name: "steers active turn", active: true},
 		{name: "starts turn when idle"},
+		{name: "missing source session falls back to root", sourceSessionID: "deleted-session"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// 1. 订阅来源对话；活跃场景先让原输入进入模型，保持本轮可接收补充。
@@ -533,6 +551,7 @@ func TestWorldAsyncReplyWakesConversation(t *testing.T) {
 			reply := WorldMessage{
 				MessageID:          string(defs.NewItemID()),
 				ConversationID:     string(conv.ID),
+				SourceSessionID:    tc.sourceSessionID,
 				Direction:          WorldMessageDirectionOutbound,
 				Kind:               "message",
 				PeerAddr:           "bob@" + testDomain,
@@ -675,7 +694,7 @@ func TestWorldNodeReconciliation(t *testing.T) {
 			if tc.missing {
 				ack.Status = "not_found"
 				writeWireMessage(t, ch, ack)
-				if resent := readWireMessage(t, ch); resent != original {
+				if resent := readWireMessage(t, ch); !reflect.DeepEqual(resent, original) {
 					t.Fatalf("resend: %+v, original: %+v", resent, original)
 				}
 			}
@@ -1362,4 +1381,414 @@ type discardRemoteRPC struct{}
 func (discardRemoteRPC) ServeWorldRPC(_ context.Context, channel SecureChannel) error {
 	channel.Close()
 	return nil
+}
+
+func TestWorldControlWire(t *testing.T) {
+	f := newTestFederation(t)
+	a, b := f.node(t, "alice", ""), f.node(t, "bob", "")
+	a.start(t)
+	b.start(t)
+	b.waitPeer(t, "alice", true)
+	stolen := ThreadBinding{ThreadID: "other-peer", ConversationID: "private", PeerAddr: "carol@" + testDomain}
+	if err := putRecord(t.Context(), b.opt.Records, worldThreads, stolen.ThreadID, 1, stolen); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		action, thread, payload, code string
+	}{
+		{"inspect_peer", "", "{}", ""},
+		{"read_conversation", "", `{"conversation_id":"missing"}`, "world_target_not_found"},
+		{"read_conversation", stolen.ThreadID, "{}", "world_target_not_found"},
+		{"interrupt_session", "", `{"conversation_id":"missing"}`, "world_target_not_found"},
+		{"unknown", "", "{}", "world_control_unsupported"},
+	} {
+		t.Run(tc.action+"/"+tc.thread, func(t *testing.T) {
+			ch := testDialDirect(t, a, b)
+			defer ch.Close()
+			id := string(defs.NewItemID())
+			request := map[string]any{
+				"kind": "control_request", "message_id": id, "action": tc.action, "thread_id": tc.thread, "payload": json.RawMessage(tc.payload),
+				"from": Address{Node: "alice", Domain: testDomain}, "to": Address{Node: "bob", Domain: testDomain},
+			}
+			data, err := json.Marshal(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = ch.WriteMessage(t.Context(), data); err != nil {
+				t.Fatal(err)
+			}
+			result := readWireMessage(t, ch)
+			if result.Kind != "control_response" || result.InReplyTo != id || result.ErrorCode != tc.code {
+				t.Fatalf("control response = %+v", result)
+			}
+		})
+	}
+}
+
+func TestWorldControlledMessage(t *testing.T) {
+	f := newTestFederation(t)
+	a, b := f.node(t, "alice", ""), f.node(t, "bob", "")
+	release := make(chan struct{})
+	b.model.release = release
+	a.start(t)
+	b.start(t)
+	a.waitPeer(t, "bob", true)
+	b.waitPeer(t, "alice", true)
+
+	// 1. 准备一个有独立子 Session 的本地对话。
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	local, childID := createWorldTestChildSession(t, b)
+	close(release)
+	cwd := t.TempDir()
+	for _, tc := range []struct {
+		name, to string
+		options  *MessageRunOptions
+		existing bool
+		wantCode string
+	}{
+		{"new with options", "bob", &MessageRunOptions{Model: "test/alternate", Cwd: cwd, InitialOptions: []defs.ExternalOptionSelection{{Kind: "model", Value: "test"}}}, false, ""},
+		{"unadvertised target", "bob/hidden", nil, false, ""},
+		{"take over existing session", "bob", &MessageRunOptions{ConversationID: string(local.ID), SessionID: string(childID)}, true, ""},
+		{"missing conversation", "bob", &MessageRunOptions{ConversationID: "missing"}, false, "world_target_not_found"},
+		{"missing session", "bob", &MessageRunOptions{ConversationID: string(local.ID), SessionID: "missing"}, false, "world_target_not_found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			message := a.send(t, SendMessageRequest{To: tc.to, Message: tc.name, Wait: true, RunOptions: tc.options, SourceConversationID: "source"})
+			if tc.wantCode != "" {
+				if message.Status != WorldMessageStatusFailed || message.ErrorCode != tc.wantCode {
+					t.Fatalf("message = %+v", message)
+				}
+				return
+			}
+			if message.Status != WorldMessageStatusReplied || !strings.HasPrefix(message.ReplyBody, "reply-") {
+				t.Fatalf("message = %+v", message)
+			}
+			binding, found, err := getRecord[ThreadBinding](ctx, b.opt.Records, worldThreads, message.ThreadID)
+			if err != nil || !found {
+				t.Fatalf("binding = %+v, %v", binding, err)
+			}
+			read, err := a.node.ReadConversation(ctx, ReadConversationRequest{ThreadID: message.ThreadID, SourceConversationID: "source"})
+			if err != nil || read.ConversationID != defs.ConversationID(binding.ConversationID) {
+				t.Fatalf("read = %+v, %v", read, err)
+			}
+			record, err := b.rt.GetConversation(ctx, &runtime.GetConversationRequest{ConversationID: read.ConversationID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.existing {
+				_, err := a.node.ReadConversation(ctx, ReadConversationRequest{ThreadID: message.ThreadID, SourceConversationID: "other-source"})
+				if ErrorCode(err) != "world_target_not_found" {
+					t.Fatalf("read another conversation's thread: %v", err)
+				}
+				if !binding.RequiresControl || binding.TargetSessionID != string(childID) || read.SessionID != childID ||
+					record.ID != local.ID || record.Title != local.Title || record.Source != local.Source {
+					t.Fatalf("takeover changed history or conversation: %+v %+v %+v", binding, read, record)
+				}
+				again := a.send(t, SendMessageRequest{To: tc.to, ThreadID: message.ThreadID, Message: "continue child", Wait: true})
+				if again.Status != WorldMessageStatusReplied {
+					t.Fatalf("child continuation = %+v", again)
+				}
+				worldHTTP(t, "PUT", f.url+"/world/v1/admin/acl", []worldserver.ACLRule{{
+					From: []string{"node:alice"}, To: []string{"node:bob"}, Action: "deny", Capabilities: []string{"control"},
+				}}, 204)
+				awaitWorld(t, func() bool {
+					peers, err := a.node.ListPeers(ctx)
+					return err == nil && len(peers.Peers) == 1 && !peers.Peers[0].CanControl
+				})
+				denied := a.send(t, SendMessageRequest{To: tc.to, ThreadID: message.ThreadID, Message: "after revoke", Wait: true})
+				if denied.Status != WorldMessageStatusFailed || denied.ErrorCode != "world_control_not_allowed" {
+					t.Fatalf("continuation after revoke = %+v", denied)
+				}
+				worldHTTP(t, "PUT", f.url+"/world/v1/admin/acl", []worldserver.ACLRule{}, 204)
+				awaitWorld(t, func() bool {
+					peers, err := a.node.ListPeers(ctx)
+					return err == nil && len(peers.Peers) == 1 && peers.Peers[0].CanControl
+				})
+				if err := b.rt.DeleteConversation(ctx, &runtime.DeleteConversationRequest{ConversationID: local.ID}); err != nil {
+					t.Fatal(err)
+				}
+				missing := a.send(t, SendMessageRequest{To: tc.to, ThreadID: message.ThreadID, Message: "after delete", Wait: true})
+				if missing.Status != WorldMessageStatusFailed || missing.ErrorCode != "world_target_not_found" {
+					t.Fatalf("continuation after delete = %+v", missing)
+				}
+				return
+			}
+			root, err := b.rt.GetSession(ctx, record.ID, record.RootSessionID)
+			if err != nil || record.Source != defs.ConversationSourceWorld {
+				t.Fatalf("new world conversation = %+v, root = %+v, err = %v", record, root, err)
+			}
+			if tc.options != nil {
+				if root.Model.Ref.String() != "test/alternate" || record.ExecutorSettings.GetConversationDirectory() != cwd {
+					t.Fatalf("run options not applied: %+v %+v", root, record)
+				}
+				inbox, err := b.node.ListMessages(ctx, ListMessagesParams{ThreadID: message.ThreadID, Direction: "inbound"})
+				if err != nil || len(inbox.Items) != 1 || !reflect.DeepEqual(inbox.Items[0].RunOptions, tc.options) {
+					t.Fatalf("persisted run options = %+v, %v", inbox, err)
+				}
+			} else if root.AgentName != "hidden" || !binding.RequiresControl {
+				t.Fatalf("unadvertised target = %+v, binding = %+v", root, binding)
+			}
+		})
+	}
+}
+
+func createWorldTestChildSession(t *testing.T, w *testWorldNode) (defs.Conversation, defs.SessionID) {
+	t.Helper()
+	// 1. 新建本地对话，并在首轮活动时创建一个子 Session。
+	ctx := t.Context()
+	conv, err := w.rt.CreateConversation(ctx, &runtime.CreateConversationRequest{AgentName: "assistant", Source: defs.ConversationSourceLocal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.rt.SetConversationTitle(ctx, &runtime.SetConversationTitleRequest{ConversationID: conv.ID, Title: "Local title"}); err != nil {
+		t.Fatal(err)
+	}
+	conv.Title = "Local title"
+	// 2. 通过协作入口在活动根 Turn 下创建子 Session。
+	instance, err := w.rt.GetCollaborationConversation(ctx, conv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.rt.SubmitInput(ctx, worldInput(conv.ID, "source-root", "local task")); err != nil {
+		t.Fatal(err)
+	}
+	notify := false
+	spawn, err := instance.SpawnAgent(ctx, conv.RootSessionID, &conversation.SpawnAgentParam{TaskName: "helper", Message: "child task", NotifyOnFinish: &notify})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return conv, spawn.SessionID
+}
+
+func TestWorldReplyReachesSourceSession(t *testing.T) {
+	f := newTestFederation(t)
+	a, b := f.node(t, "alice", ""), f.node(t, "bob", "")
+	release := make(chan struct{})
+	a.model.release = release
+	a.start(t)
+	b.start(t)
+	a.waitPeer(t, "bob", true)
+
+	// 1. 让来源的子 Session 保持活动，并等待 Agent 消息。
+	conv, childID := createWorldTestChildSession(t, a)
+	awaitWorld(t, func() bool { return a.model.calls.Load() == 2 })
+	instance, err := a.rt.GetCollaborationConversation(t.Context(), conv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	type waitReply struct {
+		result conversation.WaitAgentResult
+		err    error
+	}
+	wait := make(chan waitReply, 1)
+	go func(waitCtx context.Context) {
+		result, err := instance.WaitAgent(waitCtx, childID, &conversation.WaitAgentParam{})
+		wait <- waitReply{result, err}
+	}(ctx)
+
+	// 2. 从子 Session 通过工具发信，检查异步回信唤醒该 Session。
+	ctx = defs.ContextWithSessionCtxMeta(ctx, defs.SessionCtxMeta{ConversationID: conv.ID, SessionID: childID})
+	tools, err := a.node.GetTools(ctx, conv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := slices.IndexFunc(tools, func(tool executor.Tool) bool { return tool.GetDefinition().Name == "send_world_message" })
+	if index < 0 {
+		t.Fatal("missing send_world_message")
+	}
+	sent := tools[index].Execute(ctx, testWorldCall("send_world_message", map[string]any{"to": "bob", "message": "reply to child", "wait": false}), nil)
+	if sent.Result.Error != nil {
+		t.Fatal(sent.Result.Error)
+	}
+	id := decodeWorld[map[string]string](t, sent.Result.Content)["message_id"]
+	if msg := a.waitOutbox(t, id, WorldMessageStatusReplied); msg.SourceSessionID != string(childID) {
+		t.Fatalf("message source = %+v, want %s", msg, childID)
+	}
+	select {
+	case reply := <-wait:
+		if reply.err != nil || reply.result.Reason != "agent_message" || !slices.Equal(reply.result.From, []defs.SessionID{"bob@" + testDomain}) {
+			t.Fatalf("wait_agent = %+v, %v", reply.result, reply.err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	// 3. 结束 Turn 后只在子 Session 的日志中找到回信正文。
+	close(release)
+	for _, tc := range []struct {
+		id      defs.SessionID
+		present bool
+	}{{childID, true}, {conv.RootSessionID, false}} {
+		awaitWorld(t, func() bool {
+			page, err := a.rt.ListItems(ctx, &runtime.ListItemsRequest{ConversationID: conv.ID, SessionID: tc.id, Limit: 100})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return len(page.Items) > 0 && slices.ContainsFunc(page.Items, func(item dao.LoggedItem) bool {
+				return messageText(item.Item) == "[回信] bob@"+testDomain+"\nreply-1"
+			}) == tc.present
+		})
+	}
+}
+
+func TestWorldQueuedControlRechecksPermission(t *testing.T) {
+	f := newTestFederation(t)
+	a, b := f.node(t, "alice", ""), f.node(t, "bob", "")
+	release := make(chan struct{})
+	b.model.release = release
+	b.start(t)
+	b.waitPeer(t, "alice", false)
+	ch := testDialDirect(t, a, b)
+	defer ch.Close()
+
+	// 1. 先执行受控来信，再将普通续聊排到同一线程。
+	from := Address{Node: "alice", Domain: testDomain}
+	to := Address{Node: "bob", Domain: testDomain, Target: "hidden"}
+	for _, tc := range []struct {
+		id      string
+		options *MessageRunOptions
+	}{
+		{"first", &MessageRunOptions{Model: "test/test"}},
+		{"queued", nil},
+	} {
+		writeWireMessage(t, ch, wireMessage{Kind: "message", MessageID: tc.id, ThreadID: "thread", From: from, To: to, HopLimit: 1, Body: tc.id, RunOptions: tc.options})
+		if ack := readWireMessage(t, ch); ack.Status != "accepted" {
+			t.Fatalf("ack = %+v", ack)
+		}
+	}
+	awaitWorld(t, func() bool { return b.model.calls.Load() == 1 })
+
+	// 2. 在前一轮结束前确认收件端已撤权。
+	worldHTTP(t, "PUT", f.url+"/world/v1/admin/acl", []worldserver.ACLRule{{
+		From: []string{"node:alice"}, To: []string{"node:bob"}, Action: "deny", Capabilities: []string{"control"},
+	}}, 204)
+	awaitWorld(t, func() bool {
+		writeWireMessage(t, ch, wireMessage{Kind: "control_request", MessageID: "inspect", From: from, To: to, Action: "inspect_peer", Payload: json.RawMessage("{}")})
+		return readWireMessage(t, ch).ErrorCode == "world_control_not_allowed"
+	})
+	close(release)
+
+	// 3. 第一轮正常回信，队列中的续聊直接失败。
+	if reply := readWireMessage(t, ch); reply.Kind != "reply" || reply.InReplyTo != "first" {
+		t.Fatalf("reply = %+v", reply)
+	}
+	if ack := readWireMessage(t, ch); ack.Kind != "ack" || ack.InReplyTo != "queued" || ack.ErrorCode != "world_control_not_allowed" {
+		t.Fatalf("queued ack = %+v", ack)
+	}
+	if b.model.calls.Load() != 1 {
+		t.Fatal("revoked request reached the model")
+	}
+}
+
+func TestWorldOutboundThreadOwnership(t *testing.T) {
+	// 1. 通过真实消息建立出站线程，并保留修复前由其他对话发出的旧记录。
+	f := newTestFederation(t)
+	a, b := f.node(t, "alice", ""), f.node(t, "bob", "")
+	a.start(t)
+	b.start(t)
+	a.waitPeer(t, "bob", true)
+	b.waitPeer(t, "alice", true)
+	original := a.send(t, SendMessageRequest{To: "bob", Message: "first", SourceConversationID: "source", Wait: true})
+	if original.Status != WorldMessageStatusReplied {
+		t.Fatalf("original = %+v", original)
+	}
+	legacy := original
+	legacy.MessageID = string(defs.NewItemID())
+	legacy.ConversationID = "another"
+	if err := putRecord(t.Context(), a.opt.Records, worldMessages, legacy.MessageID, legacy.UpdatedAt, legacy); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 按线程读和中断只允许操作者或首封出站信的来源对话。
+	for _, tc := range []struct {
+		name   string
+		source defs.ConversationID
+		code   string
+	}{
+		{"operator", "", ""},
+		{"source conversation", "source", ""},
+		{"conversation with a later message", "another", "world_target_not_found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			read, err := a.node.ReadConversation(t.Context(), ReadConversationRequest{ThreadID: original.ThreadID, SourceConversationID: tc.source})
+			interrupt, interruptErr := a.node.InterruptSession(t.Context(), InterruptSessionRequest{ThreadID: original.ThreadID, SourceConversationID: tc.source})
+			if tc.code != "" {
+				if ErrorCode(err) != tc.code || ErrorCode(interruptErr) != tc.code {
+					t.Fatalf("read = %v; interrupt = %v, want %s", err, interruptErr, tc.code)
+				}
+				return
+			}
+			if err != nil || interruptErr != nil || read.Title != "first" || interrupt.ConversationID != read.ConversationID {
+				t.Fatalf("read = %+v, %v; interrupt = %+v, %v", read, err, interrupt, interruptErr)
+			}
+		})
+	}
+
+	// 3. 禁止其他来源对话借用线程，原对话仍可续聊。
+	for _, source := range []string{"another", "source"} {
+		t.Run("send/"+source, func(t *testing.T) {
+			message, err := a.node.SendMessage(t.Context(), SendMessageRequest{To: "bob", Message: "next", ThreadID: original.ThreadID, SourceConversationID: source, Wait: true})
+			if source == "another" {
+				if ErrorCode(err) != "world_target_not_found" || message.MessageID != "" {
+					t.Fatalf("send = %+v, %v", message, err)
+				}
+			} else if err != nil || message.Status != WorldMessageStatusReplied {
+				t.Fatalf("send = %+v, %v", message, err)
+			}
+		})
+	}
+}
+
+func TestWorldBoundThreadSteersActiveTurn(t *testing.T) {
+	// 1. 保持首封来信的模型调用活动，并取得已经建立的目标 Session。
+	f := newTestFederation(t)
+	a, b := f.node(t, "alice", ""), f.node(t, "bob", "")
+	release := make(chan struct{})
+	b.model.release = release
+	a.start(t)
+	b.start(t)
+	a.waitPeer(t, "bob", true)
+	b.waitPeer(t, "alice", true)
+	first := a.send(t, SendMessageRequest{To: "bob", Message: "first"})
+	awaitWorld(t, func() bool { return b.model.calls.Load() == 1 })
+	binding, found, err := getRecord[ThreadBinding](t.Context(), b.opt.Records, worldThreads, first.ThreadID)
+	if err != nil || !found || binding.ConversationID == "" {
+		t.Fatalf("binding = %+v, %v", binding, err)
+	}
+	instance, err := b.rt.GetCollaborationConversation(t.Context(), defs.ConversationID(binding.ConversationID))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 已绑定线程不能借 steer 改投其他对话，原轮继续执行。
+	rejected := a.send(t, SendMessageRequest{
+		To: "bob", ThreadID: first.ThreadID, Message: "unbound target", Wait: true,
+		RunOptions: &MessageRunOptions{Mode: "steer", ConversationID: "missing"},
+	})
+	if rejected.Status != WorldMessageStatusFailed || rejected.ErrorCode != "world_target_not_found" {
+		t.Fatalf("steer to a different target = %+v", rejected)
+	}
+
+	// 3. 首轮仍在执行时，第二封信应唤醒该轮的 wait_agent。
+	second := a.send(t, SendMessageRequest{To: "bob", ThreadID: first.ThreadID, Message: "steer into first turn", RunOptions: &MessageRunOptions{Mode: "steer"}})
+	wake, err := instance.WaitAgent(t.Context(), instance.GetRootSessionID(), &conversation.WaitAgentParam{TimeoutSeconds: 2})
+	if err != nil || wake.Reason != "agent_message" || !slices.Equal(wake.From, []defs.SessionID{"alice@" + testDomain}) {
+		t.Fatalf("wait_agent = %+v, %v", wake, err)
+	}
+	close(release)
+
+	// 4. 两封信各自收到同一轮的回复。
+	originalReply := a.waitOutbox(t, first.MessageID, WorldMessageStatusReplied)
+	steerReply := a.waitOutbox(t, second.MessageID, WorldMessageStatusReplied)
+	if originalReply.ReplyBody == "" || steerReply.ReplyBody != originalReply.ReplyBody {
+		t.Fatalf("first = %+v, steer = %+v", originalReply, steerReply)
+	}
+	conversationID := defs.ConversationID(binding.ConversationID)
+	turns, err := b.rt.ListTurns(t.Context(), &runtime.ListTurnsRequest{ConversationID: conversationID, SessionID: instance.GetRootSessionID(), Limit: 10})
+	if err != nil || len(turns.Items) != 1 {
+		t.Fatalf("turns = %+v, %v", turns, err)
+	}
 }

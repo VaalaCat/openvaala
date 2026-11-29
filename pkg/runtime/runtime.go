@@ -86,7 +86,7 @@ type Runtime interface {
 	// UploadAttachment 将文件写到指定 Executor 上该对话的附件目录。
 	UploadAttachment(ctx context.Context, request *UploadAttachmentRequest) (*defs.FileRef, error)
 
-	// SubmitInput 将输入交给已打开对话的根 Session，返回 ItemID；普通新对话先保存，用户输入接收后用正文给空标题命名。
+	// SubmitInput 将输入交给已打开对话的目标 Session；普通新对话先保存，未指定目标时使用根 Session。
 	SubmitInput(ctx context.Context, request *SubmitInputRequest) (defs.ItemID, error)
 	// InterruptTurn 请求取消根 Session 的活动 Turn，不等待结束；没有活动 Turn 时返回空 TurnID。
 	InterruptTurn(ctx context.Context, request *InterruptTurnRequest) (defs.TurnID, error)
@@ -404,6 +404,7 @@ func (r *runtimeImpl) createConversation(ctx context.Context, request *CreateCon
 		Ephemeral:             request.Ephemeral,
 		ForkSummary:           request.forkSummary,
 		ForkedFromID:          request.forkedFromID,
+		Source:                request.Source,
 		ModelClient:           r.opt.ModelClient,
 		Query:                 store.query,
 		Mutation:              store.mutation,
@@ -591,7 +592,7 @@ func (r *runtimeImpl) SetConversationTitle(ctx context.Context, request *SetConv
 	return <-change.reply
 }
 
-// SubmitInput 保存新对话，把输入交给根 Session，用户输入时给空标题自动命名。
+// SubmitInput 保存新对话，把输入交给指定 Session，用户输入时给空标题自动命名。
 func (r *runtimeImpl) SubmitInput(ctx context.Context, request *SubmitInputRequest) (defs.ItemID, error) {
 	// 1. 取得运行实例，并将尚未保存的新对话写进共享库；写入失败时不转交输入。
 	running, err := r.getRunningConversation(ctx, request.ConversationID)
@@ -601,12 +602,37 @@ func (r *runtimeImpl) SubmitInput(ctx context.Context, request *SubmitInputReque
 	if err := r.saveConversation(ctx, request.ConversationID); err != nil {
 		return "", err
 	}
-	// 2. 把输入交给对话根 Session。
+	// 2. 先保存下一轮的模型选择，再把输入交给目标 Session。
+	if request.Model != "" || request.ReasoningEffort != "" {
+		selection := defs.ModelSelection{ReasoningEffort: request.ReasoningEffort}
+		if request.Model != "" {
+			selection.Ref, err = defs.ParseModelRef(request.Model)
+			if err != nil {
+				return "", err
+			}
+		}
+		id := cmp.Or(request.SessionID, running.conversation.GetRootSessionID())
+		if selection.Ref.ModelID == "default" {
+			record, err := r.GetSession(ctx, request.ConversationID, id)
+			if err != nil {
+				return "", err
+			}
+			if record.External != nil && record.External.AgentType == defs.AgentTypeACP && selection.Ref.ProviderID == record.AgentName {
+				selection.Ref = defs.ModelRef{}
+			}
+		}
+		if selection != (defs.ModelSelection{}) {
+			if _, err := running.setSessionModel(ctx, id, selection); err != nil {
+				return "", err
+			}
+		}
+	}
 	itemID, err := running.conversation.HandleInput(ctx, &conversation.ConversationInput{
-		Mode:    request.Mode,
-		From:    request.From,
-		Content: request.Content,
-		InputID: request.InputID,
+		SessionID: request.SessionID,
+		Mode:      request.Mode,
+		From:      request.From,
+		Content:   request.Content,
+		InputID:   request.InputID,
 	})
 	if err != nil {
 		return "", err
@@ -1684,12 +1710,18 @@ func (r *runtimeImpl) SetDefinitions(ctx context.Context, request *Definitions) 
 
 // SetSessionModel 保存 Session 所选模型并更新运行信息。
 func (r *runtimeImpl) SetSessionModel(ctx context.Context, request *SetSessionModelRequest) (defs.Session, error) {
-	// 1. 取得运行实例并保存所选模型；没保存成功时直接返回错误。
+	// 1. 取得运行实例并保存所选模型。
 	running, err := r.getSessionConversation(ctx, request.ConversationID, request.SessionID)
 	if err != nil {
 		return defs.Session{}, err
 	}
-	record, err := running.conversation.SetSessionModel(ctx, request.SessionID, request.Model)
+	return running.setSessionModel(ctx, request.SessionID, request.Model)
+}
+
+// setSessionModel 保存选模并同步运行信息，让选模请求和提交输入使用相同路径。
+func (running *runtimeConversation) setSessionModel(ctx context.Context, id defs.SessionID, selection defs.ModelSelection) (defs.Session, error) {
+	// 1. 保存目标 Session 的模型，没保存成功时直接返回错误。
+	record, err := running.conversation.SetSessionModel(ctx, id, selection)
 	if record.ID == "" || record.External != nil {
 		return record, err
 	}

@@ -50,12 +50,14 @@ const (
 type RecordFilterOperator string
 
 const (
-	RecordFilterIn       RecordFilterOperator = "in"
-	RecordFilterNotIn    RecordFilterOperator = "not_in"
-	RecordFilterContains RecordFilterOperator = "contains"
+	RecordFilterIn               RecordFilterOperator = "in"
+	RecordFilterNotIn            RecordFilterOperator = "not_in"
+	RecordFilterContains         RecordFilterOperator = "contains"
+	RecordFilterOperatorEqual    RecordFilterOperator = "equal"
+	RecordFilterOperatorNotEqual RecordFilterOperator = "not_equal"
 )
 
-// RecordFilterCondition 筛选一个已声明字段；缺失、null 或非字符串值不匹配。
+// RecordFilterCondition 筛选已声明的字段；等值比较把缺失和 null 当作空串，并把其他 JSON 值转成文本。
 type RecordFilterCondition struct {
 	Field    string
 	Operator RecordFilterOperator

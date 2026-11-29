@@ -7,6 +7,11 @@ import { ClientInstructionItem } from "../components/conversation/items/client-i
 import { FallbackItem } from "../components/conversation/items/fallback"
 import { BashTool } from "../components/conversation/tools/bash"
 import { DefaultTool } from "../components/conversation/tools/default"
+import {
+  InspectWorldPeerTool,
+  InterruptWorldSessionTool,
+  ReadWorldConversationTool,
+} from "../components/conversation/tools/world"
 import type { ViewItem } from "./api/conversation-items"
 import type { Item, ToolCall, ToolResult, Turn } from "./api/protocol.gen"
 import {
@@ -43,9 +48,12 @@ test("getItemRenderer shows client instructions as a collapsed notice", () => {
   assert.equal(getItemRenderer("client_instruction"), ClientInstructionItem)
 })
 
-test("getToolRenderer shows MCP and unknown tools as JSON", () => {
+test("getToolRenderer selects registered cards and falls back to JSON", () => {
   const cases: { name: string; want: unknown }[] = [
     { name: "bash", want: BashTool },
+    { name: "inspect_world_peer", want: InspectWorldPeerTool },
+    { name: "read_world_conversation", want: ReadWorldConversationTool },
+    { name: "interrupt_world_session", want: InterruptWorldSessionTool },
     { name: "mcp__serena__find", want: DefaultTool },
     { name: "unknown", want: DefaultTool },
   ]

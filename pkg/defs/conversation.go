@@ -26,6 +26,14 @@ func (s ExecutorSettings) GetConversationDirectory() string {
 	return s.WorkspaceDirectories[LocalExecutorID]
 }
 
+// ConversationSource 是创建对话的来源。
+type ConversationSource string
+
+const (
+	ConversationSourceLocal ConversationSource = "local"
+	ConversationSourceWorld ConversationSource = "world"
+)
+
 // Conversation 是一个对话的记录；每个对话有唯一的根 Session。
 type Conversation struct {
 	ID ConversationID `json:"id"`
@@ -42,4 +50,6 @@ type Conversation struct {
 	ForkedFromID ConversationID `json:"forked_from_id,omitempty"`
 	// ArchivedAt 是归档时间（Unix 毫秒），0 表示没归档。
 	ArchivedAt int64 `json:"archived_at,omitempty"`
+	// Source 为空时归入本地对话。
+	Source ConversationSource `json:"source,omitempty"`
 }

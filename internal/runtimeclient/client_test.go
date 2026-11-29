@@ -4472,6 +4472,7 @@ func TestClientConversationList(t *testing.T) {
 		directories []string
 		searchTerm  string
 		archived    bool
+		source      string
 		missingRoot bool
 		wantIDs     []defs.ConversationID
 	}{
@@ -4500,6 +4501,12 @@ func TestClientConversationList(t *testing.T) {
 			wantIDs:     []defs.ConversationID{"e"},
 		},
 		{
+			name: "world conversations", source: "world", wantIDs: []defs.ConversationID{"f"},
+		},
+		{
+			name: "all archives", source: "all", archived: true, wantIDs: []defs.ConversationID{"e", "g"},
+		},
+		{
 			name:        "empty",
 			directories: []string{"/missing"},
 		},
@@ -4518,39 +4525,43 @@ func TestClientConversationList(t *testing.T) {
 				directory string
 				title     string
 				archived  int64
+				source    defs.ConversationSource
 			}{
 				{
 					"a",
 					"/project",
 					"fix bug",
-					0,
+					0, "",
 				},
 				{
 					"b",
 					"/other",
 					"fix bug",
-					0,
+					0, "",
 				},
 				{
 					"c",
 					"/project",
 					"fix BUG",
-					0,
+					0, "",
 				},
 				{
 					"d",
 					"/project",
 					"another bug",
-					0,
+					0, "",
 				},
 				{
 					"e",
 					"/project",
 					"archived bug",
-					1,
+					1, "",
 				},
+				{"f", "/project", "remote bug", 0, defs.ConversationSourceWorld},
+				{"g", "/project", "archived remote bug", 1, defs.ConversationSourceWorld},
 			} {
 				conversation := defs.Conversation{
+					Source:           row.source,
 					ID:               row.id,
 					RootSessionID:    defs.SessionID("root-" + row.id),
 					Title:            row.title,
@@ -4583,6 +4594,7 @@ func TestClientConversationList(t *testing.T) {
 				Directories: tt.directories,
 				SearchTerm:  tt.searchTerm,
 				Archived:    tt.archived,
+				Source:      tt.source,
 				Limit:       1,
 			}
 			var got []defs.ConversationID

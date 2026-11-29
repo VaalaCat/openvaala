@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,8 +31,10 @@ import (
 	"github.com/VaalaCat/openvaala/internal/modelcatalog"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/agent"
+	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/runtimeserver"
@@ -56,6 +59,8 @@ func TestWorldFederation(t *testing.T) {
 		run  func(*testing.T, *federationServer)
 	}{
 		{"relay_chain", testFederationRelayChain},
+		{"same_owner_control", testFederationSameOwnerControl},
+		{"different_owner_message_only", testFederationDifferentOwnerControl},
 		{"hop_limit", testFederationHopLimit},
 		{"offline_delivery_and_cancel", testFederationOffline},
 		{"reconnect_status_query", testFederationReconnect},
@@ -68,6 +73,228 @@ func TestWorldFederation(t *testing.T) {
 			scenario.run(t, f)
 		})
 	}
+}
+
+func testFederationSameOwnerControl(t *testing.T, f *federationServer) {
+	// 1. 启动同 owner 两节点，CLI 查到对端的模型和本地对话。
+	a := f.node(t, "alice", "team", "", false)
+	b := f.node(t, "bob", "team", "", false)
+	a.start(t)
+	b.start(t)
+	a.waitPeer(t, "bob", true)
+	b.waitPeer(t, "alice", true)
+	local := b.submit(t, "local working conversation")
+	b.model.next(t).answer("local answer")
+	b.assertTurns(t, local, 1)
+	local, err := b.client.GetConversation(t.Context(), local.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"OPENVAALA_TOKEN=" + federationToken}
+	inspect := federationCLIResult[world.InspectNodeResult](t, a, env, "inspect", "bob", "--agent", "assistant", "--search", "local working")
+	if len(inspect.Agents) != 1 || inspect.Agents[0].Name != "assistant" || inspect.AgentDefaultModel.String() != "test/test" ||
+		inspect.DefaultCwd == "" || !slices.ContainsFunc(inspect.Models, func(m *defs.ModelDefinition) bool { return m.Ref.String() == "test/alternate" }) ||
+		len(inspect.Conversations) != 1 || inspect.Conversations[0].ConversationID != local.ID {
+		t.Fatalf("inspect = %+v", inspect)
+	}
+
+	// 2. 用指定模型和 cwd 派活，远端执行工具并产生两页以上的过程历史。
+	cwd := t.TempDir()
+	sent := federationCLIResult[world.WorldMessage](t, a, env, "send", "bob", "remote assignment", "--model", "test/alternate", "--cwd", cwd)
+	call := b.model.next(t)
+	if call.model != "alternate" {
+		t.Fatalf("model = %q", call.model)
+	}
+	call.callTool(t, "list_executors", "{}")
+	b.model.next(t).answer("assignment completed")
+	a.waitOutbox(t, sent.MessageID, world.WorldMessageStatusReplied)
+	assignment := b.inbound(t, "remote assignment")
+	if assignment.Source != defs.ConversationSourceWorld || assignment.ExecutorSettings.GetConversationDirectory() != cwd {
+		t.Fatalf("assignment = %+v", assignment)
+	}
+	for _, tc := range []struct {
+		source            string
+		archived, visible bool
+	}{{"", false, false}, {"world", false, true}, {"all", true, true}} {
+		if tc.archived {
+			if _, err := b.client.SetConversationArchived(t.Context(), &runtimeclient.SetConversationArchivedRequest{ConversationID: assignment.ID, Archived: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		page, err := b.client.ListConversations(t.Context(), &runtimeclient.ListConversationsRequest{Source: tc.source, Archived: tc.archived, SearchTerm: assignment.Title})
+		if err != nil || slices.ContainsFunc(page.Conversations, func(entry dao.ConversationListEntry) bool { return entry.Conversation.ID == assignment.ID }) != tc.visible {
+			t.Fatalf("source %q archived=%t: %+v, %v", tc.source, tc.archived, page, err)
+		}
+	}
+	var cursor uint64
+	var sawCall, sawResult bool
+	for pageIndex := range 20 {
+		args := []string{"read", "bob", "--conversation", string(assignment.ID), "--limit", "2"}
+		if cursor != 0 {
+			args = append(args, "--cursor", strconv.FormatUint(cursor, 10))
+		}
+		page := federationCLIResult[world.ReadConversationResult](t, a, env, args...)
+		if page.ConversationID != assignment.ID || page.SessionID != assignment.RootSessionID || len(page.Sessions) != 1 || page.Cwd != cwd ||
+			len(page.Items) == 0 || len(page.Items) > 2 || pageIndex == 0 && page.NextCursor == 0 {
+			t.Fatalf("history page = %+v", page)
+		}
+		for i, item := range page.Items {
+			if i > 0 && page.Items[i-1].Ordinal >= item.Ordinal {
+				t.Fatalf("history items out of order: %+v", page.Items)
+			}
+			sawCall = sawCall || item.Item.Kind == defs.ItemToolCall && item.Item.ToolCall.Name == "list_executors"
+			sawResult = sawResult || item.Item.Kind == defs.ItemToolResult
+		}
+		if page.NextCursor == 0 {
+			break
+		}
+		if page.NextCursor == cursor {
+			t.Fatalf("read cursor did not advance: %d", cursor)
+		}
+		cursor = page.NextCursor
+	}
+	if !sawCall || !sawResult {
+		t.Fatal("remote history is missing the tool call or result")
+	}
+
+	// 3. 接管本地对话，保留原来的标题和来源，再中断这次长任务。
+	adopted := federationCLIResult[world.WorldMessage](t, a, env, "send", "bob", "adopt this conversation", "--conversation", string(local.ID))
+	b.model.next(t)
+	latest, err := b.client.GetConversation(t.Context(), local.ID)
+	if err != nil || latest.Title != local.Title || latest.Source != local.Source {
+		t.Fatalf("local conversation changed: before=%+v after=%+v err=%v", local, latest, err)
+	}
+	interrupted := federationCLIResult[world.InterruptSessionResult](t, a, env, "interrupt", "--thread", adopted.ThreadID)
+	if interrupted.Status != "cancel_requested" || interrupted.TurnID == "" || interrupted.SessionID != local.RootSessionID {
+		t.Fatalf("interrupt = %+v", interrupted)
+	}
+	a.waitOutbox(t, adopted.MessageID, world.WorldMessageStatusFailed)
+	turns, err := b.client.ListTurns(t.Context(), &runtimeclient.ListTurnsRequest{ConversationID: local.ID, SessionID: local.RootSessionID})
+	if err != nil || !slices.ContainsFunc(turns.Turns, func(turn defs.Turn) bool {
+		return turn.ID == interrupted.TurnID && turn.Status == defs.TurnStatusInterrupted
+	}) {
+		t.Fatalf("interrupted Turn = %+v, %v", turns, err)
+	}
+
+	// 4. 用子 Session 的环境和令牌运行 CLI，回信唤醒该子 Session，并仅写入它的日志。
+	source := a.submit(t, "delegate a task")
+	parentCall := a.model.next(t)
+	notifyParent := false
+	child, err := a.client.SpawnSession(t.Context(), &runtimeprotocol.SpawnSessionParams{
+		CollaborationSource: runtimeprotocol.CollaborationSource{ConversationID: source.ID, SourceSessionID: source.RootSessionID},
+		SpawnAgentParam:     conversation.SpawnAgentParam{TaskName: "helper", Message: "wait for Bob", NotifyOnFinish: &notifyParent},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.model.next(t).callTool(t, "wait_agent", `{"timeout_seconds":20}`)
+	childEnv := []string{
+		"OPENVAALA_TOKEN=" + sessiontoken.Issue(federationToken, source.ID, child.SessionID),
+		"OPENVAALA_CONVERSATION_ID=" + string(source.ID),
+		"OPENVAALA_SESSION_ID=" + string(child.SessionID),
+	}
+	childSent := federationCLIResult[world.WorldMessage](t, a, childEnv, "send", "bob", "reply to the child")
+	if childSent.SourceSessionID != string(child.SessionID) || childSent.ConversationID != string(source.ID) {
+		t.Fatalf("child send = %+v", childSent)
+	}
+	b.model.next(t).answer("for the child only")
+	a.waitOutbox(t, childSent.MessageID, world.WorldMessageStatusReplied)
+	resumed := a.model.next(t)
+	var wake conversation.WaitAgentResult
+	toolResult := resumed.toolResult(t)
+	if toolResult.Error != nil || json.Unmarshal(toolResult.Content, &wake) != nil || wake.Reason != "agent_message" ||
+		!slices.Equal(wake.From, []defs.SessionID{"bob@" + federationDomain}) {
+		t.Fatalf("wait_agent = %+v (%s)", wake, toolResult.Content)
+	}
+	resumed.answer("child received the reply")
+	parentCall.answer("delegated")
+	for _, tc := range []struct {
+		id       defs.SessionID
+		hasReply bool
+	}{{child.SessionID, true}, {source.RootSessionID, false}} {
+		federationEventually(t, "reply history "+string(tc.id), func() bool {
+			history, err := a.client.ListItems(t.Context(), &runtimeclient.ListItemsRequest{ConversationID: source.ID, SessionID: tc.id, Limit: 100})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hasReply := slices.ContainsFunc(history.Items, func(item runtimeprotocol.LoggedItem) bool {
+				message := item.Item.Message
+				return message != nil && message.From != nil && message.From.Kind == defs.IdentityAgent && message.From.ID == "bob@"+federationDomain &&
+					slices.ContainsFunc(message.Content, func(content *defs.Content) bool {
+						return content.Text != nil && strings.Contains(content.Text.Text, "[回信]") && strings.Contains(content.Text.Text, "for the child only")
+					})
+			})
+			return len(history.Items) > 0 && hasReply == tc.hasReply
+		})
+	}
+	read := federationCLIResult[world.ReadConversationResult](t, a, childEnv, "read", "--thread", childSent.ThreadID)
+	if read.Title != "reply to the child" || read.ConversationID == "" {
+		t.Fatalf("thread history = %+v", read)
+	}
+}
+
+func testFederationDifferentOwnerControl(t *testing.T, f *federationServer) {
+	// 1. 给不同 owner 的节点只授予发信权限。
+	a := f.node(t, "alice", "team-a", "", false)
+	b := f.node(t, "bob", "team-b", "", false)
+	federationHTTP(t, http.MethodPut, f.url+"/world/v1/admin/acl", nil, []worldserver.ACLRule{
+		{From: []string{"*"}, To: []string{"*"}, Action: "allow", Capabilities: []string{worldserver.ACLCapabilityMessage}},
+	}, http.StatusNoContent)
+	a.start(t)
+	b.start(t)
+	a.waitPeer(t, "bob", true)
+	b.waitPeer(t, "alice", true)
+	env := []string{"OPENVAALA_TOKEN=" + federationToken}
+	ordinary := federationCLIResult[world.WorldMessage](t, a, env, "send", "bob", "ordinary message")
+	b.model.next(t).answer("ordinary reply")
+	a.waitOutbox(t, ordinary.MessageID, world.WorldMessageStatusReplied)
+	conv := b.inbound(t, "ordinary message")
+
+	// 2. 派活参数和同步控制均返回明确的权限错误。
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"send", []string{"send", "bob", "denied", "--model", "test/test"}},
+		{"inspect", []string{"inspect", "bob"}},
+		{"read", []string{"read", "bob", "--conversation", string(conv.ID)}},
+		{"interrupt", []string{"interrupt", "bob", "--conversation", string(conv.ID)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := runFederationCLI(t, a, env, tc.args...)
+			if err == nil || !strings.Contains(body, "world_control_not_allowed") {
+				t.Fatalf("command output = %q, error = %v", body, err)
+			}
+		})
+	}
+	b.model.assertCalls(t, 1)
+}
+
+// runFederationCLI 用临时 HOME 运行命令，经真实 Runtime 连接访问节点。
+func runFederationCLI(t *testing.T, node *federationNode, env []string, args ...string) (string, error) {
+	t.Helper()
+	// 1. 每次调用使用明确的节点地址和令牌。
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, buildOpenVaala(t), append(append([]string{"world", "--json"}, args...), "--url", "ws"+strings.TrimPrefix(node.url, "http")+"/api/v1/openvaala")...)
+	command.Dir = t.TempDir()
+	command.Env = append(getE2EEnvironment(command.Dir), env...)
+	body, err := command.CombinedOutput()
+	return string(body), err
+}
+
+func federationCLIResult[T any](t *testing.T, node *federationNode, env []string, args ...string) T {
+	t.Helper()
+	// 1. 解码 CLI 的 JSON 输出，保留失败时的命令输出。
+	output, err := runFederationCLI(t, node, env, args...)
+	if err != nil {
+		t.Fatalf("world %s: %v: %s", args[0], err, output)
+	}
+	var result T
+	if err := json.Unmarshal([]byte(output), &result); err != nil {
+		t.Fatalf("world %s JSON: %v: %s", args[0], err, output)
+	}
+	return result
 }
 
 func testFederationRelayChain(t *testing.T, f *federationServer) {
@@ -419,9 +646,13 @@ func (f *federationServer) node(t *testing.T, name, owner, controlURL string, di
 	ref := defs.ModelRef{ProviderID: "test", ModelID: "test"}
 	rt, err := runtime.NewRuntime(runtime.NewRuntimeOpt(rtDB.Record(), rtDB.Log(), &runtime.Definitions{
 		Agents: []*agent.AgentDefinition{{Name: "assistant", Model: ref}},
-		Models: []*defs.ModelDefinition{{Ref: ref, Target: &llmkit.Target{
-			Protocol: llmkit.ProtocolOpenAIChat, Model: "test", BaseURL: "http://127.0.0.1:1",
-		}}},
+		Models: []*defs.ModelDefinition{
+			{Ref: ref, Target: &llmkit.Target{Protocol: llmkit.ProtocolOpenAIChat, Model: "test", BaseURL: "http://127.0.0.1:1"}},
+			{Ref: defs.ModelRef{ProviderID: "test", ModelID: "alternate"}, Target: &llmkit.Target{Protocol: llmkit.ProtocolOpenAIChat, Model: "alternate", BaseURL: "http://127.0.0.1:1"}},
+		},
+		Executors: executor.NewConfigExecutorProvider([]executor.Executor{
+			executor.NewLocalExecutor(&defs.ExecutorDefinition{ID: defs.LocalExecutorID, Kind: defs.ExecutorKindLocal, WorkspaceDirectory: dir}),
+		}),
 		ExtraTools: node,
 	}).WithModelClient(model))
 	if err != nil {
@@ -494,7 +725,7 @@ func (n *federationNode) inbound(t *testing.T, title string) defs.Conversation {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), federationWait)
 	defer cancel()
-	result, err := n.client.ListConversations(ctx, &runtimeclient.ListConversationsRequest{SearchTerm: title})
+	result, err := n.client.ListConversations(ctx, &runtimeclient.ListConversationsRequest{SearchTerm: title, Source: "world"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -722,12 +953,13 @@ type federationModel struct {
 
 type federationModelCall struct {
 	request llmkit.Request
+	model   string
 	reply   chan llmkit.Event
 }
 
-func (m *federationModel) Call(ctx context.Context, req llmkit.Request, _ llmkit.Target, _ llmkit.CallOptions) (<-chan llmkit.Event, error) {
+func (m *federationModel) Call(ctx context.Context, req llmkit.Request, target llmkit.Target, _ llmkit.CallOptions) (<-chan llmkit.Event, error) {
 	m.calls.Add(1)
-	call := federationModelCall{request: req, reply: make(chan llmkit.Event, 2)}
+	call := federationModelCall{request: req, model: target.Model, reply: make(chan llmkit.Event, 2)}
 	select {
 	case m.requests <- call:
 		return call.reply, nil
@@ -756,12 +988,18 @@ func (m *federationModel) assertCalls(t *testing.T, want int32) {
 
 func (c federationModelCall) send(t *testing.T, to, text string, wait bool) {
 	t.Helper()
-	if !slices.ContainsFunc(c.request.Tools, func(tool llmkit.Tool) bool { return tool.Name == "send_world_message" }) {
-		t.Fatal("Agent did not receive the send_world_message tool")
+	// 1. 调用模型收到的 World 发信工具。
+	c.callTool(t, "send_world_message", fmt.Sprintf(`{"to":%q,"message":%q,"wait":%t}`, to, text, wait))
+}
+
+func (c federationModelCall) callTool(t *testing.T, name, args string) {
+	t.Helper()
+	// 1. 通过模型事件调用该轮已注册的真实工具。
+	if !slices.ContainsFunc(c.request.Tools, func(tool llmkit.Tool) bool { return tool.Name == name }) {
+		t.Fatalf("Agent did not receive the %s tool", name)
 	}
-	args := fmt.Sprintf(`{"to":%q,"message":%q,"wait":%t}`, to, text, wait)
 	c.finish(llmkit.Event{Type: llmkit.EventToolCallEnd, ToolCall: &llmkit.StreamingToolCall{
-		CallID: string(defs.NewItemID()), Name: "send_world_message", Arguments: args,
+		CallID: string(defs.NewItemID()), Name: name, Arguments: args,
 	}}, "tool_calls")
 }
 

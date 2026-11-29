@@ -6,6 +6,7 @@ import { getMessages, startConversation } from "./fixture"
 import { captureWorldReview, expect, routeWorldRPC, test } from "./fixture"
 import type { WorldAdminNode, WorldJoinToken } from "../src/lib/api/world-admin"
 import { parseWorldLink } from "../src/lib/api/world-transport"
+import { ServerConnection } from "../src/lib/api/server-connection"
 
 const adminToken = "test-world-admin"
 function mockNode(id: string, owner: string, online: boolean): WorldAdminNode {
@@ -859,6 +860,90 @@ test("imports a World link and manages peer domains", async ({
       /ERR_CONNECTION_REFUSED/
     )
     await fresh.close()
+  })
+})
+
+test("World inbound conversations can be filtered, opened, archived and restored", async ({
+  page,
+  fixture,
+}) => {
+  const filter = page.getByRole("button", { name: "按对话来源筛选" })
+  await fixture.openApp(page)
+  await expect(
+    page.getByRole("textbox", { name: "搜索对话", exact: true })
+  ).toBeVisible()
+  await expect(filter).toHaveCount(0)
+
+  await fixture.withWorldRuntime(async (world) => {
+    const peer = await world.startPeer("sender")
+    const connection = new ServerConnection({
+      url: peer.url.replace(/^http/, "ws") + "/api/v1/openvaala",
+      token: peer.token,
+    })
+    const stop = connection.run()
+    const subject = "跨节点归档验证"
+    const message = "来自发送节点的验证消息"
+    try {
+      await expect.poll(() => connection.$state.get()).toBe("connected")
+      await expect
+        .poll(async () => {
+          const { peers } = await connection.call("world/listPeers", {})
+          return peers.some(
+            (peer) => peer.address === "b@home.test" && peer.online
+          )
+        })
+        .toBe(true)
+      const sent = await connection.call("world/sendMessage", {
+        to: "b@home.test",
+        subject,
+        message,
+        wait: true,
+      })
+      expect(sent.status).toBe("replied")
+    } finally {
+      stop()
+    }
+
+    await page.goto(world.url + "/web/v1/#token=" + world.token)
+    await startConversation(page, "本地对话验证")
+    const local = page.getByRole("link", { name: "本地对话验证", exact: true })
+    const inbound = page.getByRole("link", { name: subject, exact: true })
+    await expect(local).toBeVisible()
+    await expect(inbound).toHaveCount(0)
+    await expect(filter).toBeVisible()
+    await filter.click()
+    await expect(
+      page.getByRole("menuitemradio", { name: "本地对话", checked: true })
+    ).toBeVisible()
+    await page.getByRole("menuitemradio", { name: "节点来信" }).click()
+    await expect(filter).toHaveAttribute("aria-expanded", "false")
+    await expect(inbound).toBeVisible()
+    await expect(local).toHaveCount(0)
+    await filter.click()
+    await page.getByRole("menuitemradio", { name: "全部", exact: true }).click()
+    await expect(local).toBeVisible()
+    await expect(inbound).toBeVisible()
+    await filter.click()
+    await page.getByRole("menuitemradio", { name: "节点来信" }).click()
+
+    const row = page.locator("[data-conversation-id]").filter({ has: inbound })
+    await inbound.click()
+    await expect(
+      getMessages(page).getByText(message, { exact: true })
+    ).toBeVisible()
+    await row.getByRole("button", { name: /的更多操作$/ }).click()
+    await page.getByRole("menuitem", { name: "归档", exact: true }).click()
+    await expect(inbound).toHaveCount(0)
+
+    await page.getByRole("link", { name: "设置", exact: true }).click()
+    await page.getByRole("tab", { name: "归档对话", exact: true }).click()
+    const archive = page.getByRole("region", { name: "归档对话", exact: true })
+    const archived = archive.getByRole("link", { name: subject, exact: true })
+    await expect(archived).toBeVisible()
+    await archive.getByRole("button", { name: `「${subject}」的更多操作` }).click()
+    await page.getByRole("menuitem", { name: "取消归档", exact: true }).click()
+    await expect(archived).toHaveCount(0)
+    await expect(inbound).toBeVisible()
   })
 })
 

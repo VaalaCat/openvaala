@@ -34,6 +34,9 @@ type Client interface {
 	GetWorldStatus(context.Context) (world.NodeStatus, error)
 	ListWorldPeers(context.Context) (world.ListPeersResult, error)
 	SendWorldMessage(context.Context, world.SendMessageRequest) (world.WorldMessage, error)
+	InspectWorldPeer(context.Context, world.InspectNodeRequest) (world.InspectNodeResult, error)
+	ReadWorldConversation(context.Context, world.ReadConversationRequest) (world.ReadConversationResult, error)
+	InterruptWorldSession(context.Context, world.InterruptSessionRequest) (world.InterruptSessionResult, error)
 	ForwardWorldConversation(context.Context, world.ForwardRequest) (world.WorldMessage, error)
 	ListWorldMessages(context.Context, world.ListMessagesParams) (world.MessagePage, error)
 	CancelWorldMessage(context.Context, string) (world.WorldMessage, error)
@@ -889,6 +892,9 @@ func (c *clientImpl) ListConversations(ctx context.Context, request *ListConvers
 	}
 	if request.SearchTerm != "" {
 		params["search_term"] = request.SearchTerm
+	}
+	if request.Source != "" {
+		params["source"] = request.Source
 	}
 	if request.Cursor != (dao.RecordCursor[defs.ConversationID]{}) {
 		params["cursor"] = request.Cursor
@@ -2013,6 +2019,24 @@ func (c *clientImpl) ListWorldPeers(ctx context.Context) (world.ListPeersResult,
 
 func (c *clientImpl) SendWorldMessage(ctx context.Context, params world.SendMessageRequest) (world.WorldMessage, error) {
 	return callResult[world.WorldMessage](ctx, c, "world/sendMessage", &params)
+}
+
+// InspectWorldPeer 查询对端的 Agent、模型和本地对话。
+func (c *clientImpl) InspectWorldPeer(ctx context.Context, params world.InspectNodeRequest) (world.InspectNodeResult, error) {
+	// 1. 请求指定对端的目录与对话摘要。
+	return callResult[world.InspectNodeResult](ctx, c, "world/inspectPeer", &params)
+}
+
+// ReadWorldConversation 读取远端 Session 的一页历史。
+func (c *clientImpl) ReadWorldConversation(ctx context.Context, params world.ReadConversationRequest) (world.ReadConversationResult, error) {
+	// 1. 返回会话历史、Session 列表与下一页游标。
+	return callResult[world.ReadConversationResult](ctx, c, "world/readConversation", &params)
+}
+
+// InterruptWorldSession 请求中断远端 Session 的活动 Turn。
+func (c *clientImpl) InterruptWorldSession(ctx context.Context, params world.InterruptSessionRequest) (world.InterruptSessionResult, error) {
+	// 1. 提交中断并返回对端受理状态。
+	return callResult[world.InterruptSessionResult](ctx, c, "world/interruptSession", &params)
 }
 
 func (c *clientImpl) ForwardWorldConversation(ctx context.Context, params world.ForwardRequest) (world.WorldMessage, error) {

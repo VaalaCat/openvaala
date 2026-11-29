@@ -305,6 +305,19 @@
     "viewInContacts": "View in Contacts",
     "peerCount_one": "{{count}} contact",
     "peerCount_other": "{{count}} contacts",
+    "tools": {
+      "agentCount_one": "{{count}} agent",
+      "agentCount_other": "{{count}} agents",
+      "modelCount_one": "{{count}} model",
+      "modelCount_other": "{{count}} models",
+      "conversationCount_one": "{{count}} conversation",
+      "conversationCount_other": "{{count}} conversations",
+      "sessionCount_one": "{{count}} session",
+      "sessionCount_other": "{{count}} sessions",
+      "itemCount_one": "{{count}} history item",
+      "itemCount_other": "{{count}} history items",
+      "moreHistory": "More history available"
+    },
     "errors": {
       "noModel": "Delivered. The Agent did not run because no model is configured.",
       "notPublic": "This target does not accept foreign messages. Ask the recipient to make it public in Settings › World › Advertised targets.",
@@ -661,6 +674,9 @@
         "send_world_message": "Send World message",
         "list_world_peers": "List World contacts",
         "get_world_message": "Get World message",
+        "inspect_world_peer": "Inspect remote node",
+        "read_world_conversation": "Read remote conversation",
+        "interrupt_world_session": "Interrupt remote session",
         "wait_agent": "Wait for message",
         "interrupt_agent": "Interrupt task",
         "list_agents": "List agents",
@@ -698,6 +714,12 @@
     "newConversation": "New conversation",
     "untitled": "New conversation",
     "search": "Search conversations",
+    "sourceFilter": {
+      "label": "Filter conversations by source",
+      "local": "Local conversations",
+      "world": "Node inbox",
+      "all": "All conversations"
+    },
     "empty": {
       "title": "No conversations yet",
       "archivedTitle": "No archived conversations",

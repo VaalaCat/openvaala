@@ -471,7 +471,7 @@ func (s *worldServerImpl) handleWorldServerEvent(ctx context.Context, event worl
 	case worldServerACLReplacementRequested:
 		err := replaceACL(s.db.WithContext(ctx), event.rules)
 		if err == nil {
-			s.acl = sortedACL(cloneACL(event.rules))
+			s.acl = sortedACL(event.rules)
 			s.pushDirectories(ctx)
 		}
 		event.result <- err
@@ -579,7 +579,7 @@ func (s *worldServerImpl) pushDirectories(ctx context.Context) {
 		directory[i] = s.directoryNode(node)
 	}
 
-	// 2. 按接收节点的访问权限过滤并发送完整通讯录；允许入站的来源也下发公钥以便验签握手。
+	// 2. 为接收方计算两个方向的发信和控制权限，下发至少一个发信方向获准的节点及其公钥。
 	s.onlineNodes.Range(func(_ string, connection *worldServerNodeConnection) bool {
 		visible := make([]DirectoryNode, 0, len(directory))
 		for i, node := range nodes {
@@ -589,6 +589,8 @@ func (s *worldServerImpl) pushDirectories(ctx context.Context) {
 				directoryNode := directory[i]
 				directoryNode.CanSend = canSend
 				directoryNode.CanReceive = canReceive
+				directoryNode.CanControl, _ = isCapabilityAllowedByACL(s.acl, connection.node, node, ACLCapabilityControl)
+				directoryNode.AllowPeerControl, _ = isCapabilityAllowedByACL(s.acl, node, connection.node, ACLCapabilityControl)
 				visible = append(visible, directoryNode)
 			}
 		}
@@ -866,14 +868,16 @@ func (s *worldServerImpl) GetACL(ctx context.Context) ([]ACLRule, error) {
 const expectedACLRuleArray = "expected an ACL rule array"
 
 func (s *worldServerImpl) ReplaceACL(ctx context.Context, rules []ACLRule) error {
+	// 1. 校验提交的整份规则。
 	if rules == nil {
 		return &InvalidAdminRequestError{errors.New(expectedACLRuleArray)}
 	}
 	if err := validateACL(rules); err != nil {
 		return &InvalidAdminRequestError{err}
 	}
+	// 2. 将规则副本交给控制面事件循环并等待保存结果。
 	result := make(chan error, 1)
-	if err := s.submitWorldServerEvent(ctx, worldServerACLReplacementRequested{rules: rules, result: result}); err != nil {
+	if err := s.submitWorldServerEvent(ctx, worldServerACLReplacementRequested{rules: cloneACL(rules), result: result}); err != nil {
 		return err
 	}
 	return awaitWorldServerResult(ctx, result)

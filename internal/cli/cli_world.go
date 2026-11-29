@@ -39,6 +39,11 @@ type worldCommandFlags struct {
 	messageLimit                                 int
 	messageCursorID                              string
 	wait                                         bool
+	sendOptions                                  world.MessageRunOptions
+	initialOptions                               []string
+	session, agent, search, cwd                  string
+	controlLimit                                 int
+	readCursor                                   uint64
 	tokenOwner, revokeOwner, aclFile             string
 	reusable                                     bool
 	tags                                         []string
@@ -61,6 +66,9 @@ func newWorldCommand() *cobra.Command {
 		{"status", "Show this node's connection status", 0},
 		{"peers", "List visible peers", 0},
 		{"send <address> <message>", "Send a message to a peer", 2},
+		{"inspect <address>", "Inspect peer Agents, models and conversations", 1},
+		{"read [address]", "Read a remote conversation or thread", 1},
+		{"interrupt [address]", "Interrupt the active turn in a remote session", 1},
 		{"forward <conversation-id> <address>", "Forward the latest assistant reply", 2},
 		{"messages", "List World messages", 0},
 		{"cancel <message-id>", "Cancel an offline message", 1},
@@ -71,6 +79,27 @@ func newWorldCommand() *cobra.Command {
 		case "send":
 			cmd.Flags().StringVar(&f.thread, "thread", "", "continue this thread")
 			cmd.Flags().BoolVar(&f.wait, "wait", false, "wait for the peer's reply")
+			cmd.Flags().StringVar(&f.sendOptions.ConversationID, "conversation", "", "continue a remote conversation")
+			cmd.Flags().StringVar(&f.sendOptions.SessionID, "session", "", "target session within the remote conversation")
+			cmd.Flags().StringVar(&f.sendOptions.Mode, "mode", "", "remote input mode: normal or steer")
+			cmd.Flags().StringVar(&f.sendOptions.Model, "model", "", "remote model (provider_id/model_id)")
+			cmd.Flags().StringVar(&f.sendOptions.ReasoningEffort, "reasoning-effort", "", "remote model reasoning effort")
+			cmd.Flags().StringVar(&f.sendOptions.Cwd, "cwd", "", "working directory for a new remote conversation")
+			cmd.Flags().StringArrayVar(&f.initialOptions, "option", nil, "initial remote option (kind:value or kind:id=value, repeatable)")
+		case "inspect":
+			cmd.Flags().StringVar(&f.agent, "agent", "", "show this Agent's default model")
+			cmd.Flags().StringVar(&f.search, "search", "", "filter by conversation title")
+			cmd.Flags().StringVar(&f.cwd, "cwd", "", "filter by remote working directory")
+			cmd.Flags().IntVar(&f.controlLimit, "limit", 0, "maximum conversations (default 20, up to 100)")
+		case "read", "interrupt":
+			cmd.Args = f.validateControlTarget
+			cmd.Flags().StringVar(&f.thread, "thread", "", "use the conversation and session bound to this thread")
+			cmd.Flags().StringVar(&f.conversation, "conversation", "", "remote conversation ID, or local source conversation ID with --thread")
+			cmd.Flags().StringVar(&f.session, "session", "", "target session within the remote conversation")
+			if cmd.Name() == "read" {
+				cmd.Flags().Uint64Var(&f.readCursor, "cursor", 0, "continue from next_cursor")
+				cmd.Flags().IntVar(&f.controlLimit, "limit", 0, "maximum history items (default 20, up to 100)")
+			}
 		case "forward":
 			cmd.Flags().StringVar(&f.note, "note", "", "note to append")
 		case "messages":
@@ -118,7 +147,31 @@ func newWorldCommand() *cobra.Command {
 
 // runNodeCommand 通过 Runtime RPC 操作 World 节点。
 func (f *worldCommandFlags) runNodeCommand(cmd *cobra.Command, args *AppArgs, argv []string) error {
-	return runRuntimeCommand(cmd.Context(), args, func(ctx context.Context, client runtimeclient.Client, _ runtimeConnection, _ string) error {
+	// 1. 校验派活参数，发信来源单独从连接环境取得。
+	var runOptions *world.MessageRunOptions
+	if cmd.Name() == "send" {
+		options := f.sendOptions
+		switch options.Mode {
+		case "", "normal", "steer":
+		default:
+			return errors.New("--mode must be normal or steer")
+		}
+		for _, text := range f.initialOptions {
+			option, err := parseWorldOption(text)
+			if err != nil {
+				return err
+			}
+			options.InitialOptions = append(options.InitialOptions, option)
+		}
+		if options.ConversationID != "" || options.SessionID != "" || options.Mode != "" ||
+			options.Model != "" || options.ReasoningEffort != "" || options.Cwd != "" || len(options.InitialOptions) != 0 {
+			runOptions = &options
+		}
+		args.ConversationID = ""
+	}
+
+	// 2. 按命令提交 RPC，再将结果写到标准输出。
+	return runRuntimeCommand(cmd.Context(), args, func(ctx context.Context, client runtimeclient.Client, connection runtimeConnection, _ string) error {
 		var result any
 		var err error
 		switch cmd.Name() {
@@ -128,8 +181,32 @@ func (f *worldCommandFlags) runNodeCommand(cmd *cobra.Command, args *AppArgs, ar
 			result, err = client.ListWorldPeers(ctx)
 		case "send":
 			result, err = client.SendWorldMessage(ctx, world.SendMessageRequest{
-				To: argv[0], Message: argv[1], ThreadID: f.thread, Wait: f.wait,
+				To: argv[0], Message: argv[1], ThreadID: f.thread, Wait: f.wait, RunOptions: runOptions,
+				SourceConversationID: string(connection.ConversationID), SourceSessionID: string(connection.SessionID),
 			})
+		case "inspect":
+			result, err = client.InspectWorldPeer(ctx, world.InspectNodeRequest{
+				To: argv[0], AgentName: f.agent, Search: f.search, Cwd: f.cwd, Limit: f.controlLimit,
+			})
+		case "read", "interrupt":
+			var to string
+			var conversationID, sourceID defs.ConversationID
+			if f.thread != "" {
+				sourceID = connection.ConversationID
+			} else {
+				to, conversationID = argv[0], defs.ConversationID(f.conversation)
+			}
+			sessionID := defs.SessionID(f.session)
+			if cmd.Name() == "read" {
+				result, err = client.ReadWorldConversation(ctx, world.ReadConversationRequest{
+					To: to, ThreadID: f.thread, ConversationID: conversationID, SessionID: sessionID, SourceConversationID: sourceID,
+					Cursor: f.readCursor, Limit: f.controlLimit,
+				})
+			} else {
+				result, err = client.InterruptWorldSession(ctx, world.InterruptSessionRequest{
+					To: to, ThreadID: f.thread, ConversationID: conversationID, SessionID: sessionID, SourceConversationID: sourceID,
+				})
+			}
 		case "forward":
 			result, err = client.ForwardWorldConversation(ctx, world.ForwardRequest{
 				ConversationID: defs.ConversationID(argv[0]), To: argv[1], Note: f.note,
@@ -158,6 +235,21 @@ func (f *worldCommandFlags) runNodeCommand(cmd *cobra.Command, args *AppArgs, ar
 		}
 		return printWorldResult(args.Stdout, f.jsonOutput, data)
 	})
+}
+
+// validateControlTarget 核对线程和显式远端地址两种寻址方式。
+func (f *worldCommandFlags) validateControlTarget(_ *cobra.Command, argv []string) error {
+	// 1. 按线程访问时使用绑定的远端 Session，按地址访问时必须指定远端对话。
+	if f.thread != "" {
+		if len(argv) != 0 || f.session != "" {
+			return errors.New("--thread cannot be used with an address or --session")
+		}
+		return nil
+	}
+	if len(argv) != 1 || f.conversation == "" {
+		return errors.New("specify --thread or an address with --conversation")
+	}
+	return nil
 }
 
 // runAdminCommand 通过控制面管理凭据操作入网码、节点和 ACL。

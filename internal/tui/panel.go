@@ -512,6 +512,10 @@ func (p *resumePanel) getTitle() string {
 func (p *resumePanel) getFetch(m *tuiModel) func(ctx context.Context) (any, error) {
 	// 1. 生成按更新时间倒序、最多 resumeListLimit 条、指定归档状态的查询；查询成功后取出分页结果里的对话记录。
 	client, archived := m.opt.Client, p.isArchivedView
+	var source string
+	if archived {
+		source = "all"
+	}
 	return func(ctx context.Context) (any, error) {
 		page, err := client.ListConversations(ctx, &runtimeclient.ListConversationsRequest{
 			Order: storage.Order{
@@ -520,6 +524,7 @@ func (p *resumePanel) getFetch(m *tuiModel) func(ctx context.Context) (any, erro
 			},
 			Limit:    resumeListLimit,
 			Archived: archived,
+			Source:   source,
 		})
 		if err != nil {
 			return nil, err

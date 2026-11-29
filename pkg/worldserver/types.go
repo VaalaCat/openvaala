@@ -82,9 +82,13 @@ type DirectoryNode struct {
 	// CanSend 接收本通讯录的节点是否有权主动向该节点发起消息？
 	CanSend bool `json:"can_send"`
 	// CanReceive 该节点是否有权向本通讯录的接收方发信？
-	CanReceive bool               `json:"can_receive"`
-	Entries    PeerEntries        `json:"entries"`
-	Targets    []AdvertisedTarget `json:"targets"`
+	CanReceive bool `json:"can_receive"`
+	// CanControl 接收本通讯录的节点是否有权控制该节点？
+	CanControl bool `json:"can_control"`
+	// AllowPeerControl 该节点是否有权控制本通讯录的接收方？
+	AllowPeerControl bool               `json:"allow_peer_control"`
+	Entries          PeerEntries        `json:"entries"`
+	Targets          []AdvertisedTarget `json:"targets"`
 }
 
 // Directory 由控制面在通讯录变更时推送给在线节点。
@@ -223,12 +227,18 @@ type ACLMatrixCell struct {
 
 // ── 控制面权限规则 ──
 
+const (
+	ACLCapabilityMessage = "message"
+	ACLCapabilityControl = "control"
+)
+
 // ACLRule 按 Priority 从小到大匹配，同优先级按提交顺序匹配。
 type ACLRule struct {
-	Priority int      `json:"priority" yaml:"priority"`
-	From     []string `json:"from" yaml:"from"`
-	To       []string `json:"to" yaml:"to"`
-	Action   string   `json:"action" yaml:"action"`
+	Priority     int      `json:"priority" yaml:"priority"`
+	From         []string `json:"from" yaml:"from"`
+	To           []string `json:"to" yaml:"to"`
+	Action       string   `json:"action" yaml:"action"`
+	Capabilities []string `json:"capabilities,omitempty" yaml:"capabilities,omitempty"`
 }
 
 // ── 域握手身份 ──
@@ -320,11 +330,12 @@ type NodeRecord struct {
 
 // ACLRuleRecord 保存一条有序的访问规则。
 type ACLRuleRecord struct {
-	ID       uint                        `gorm:"primaryKey;autoIncrement"`
-	Priority int                         `gorm:"index;not null"`
-	From     datatypes.JSONSlice[string] `gorm:"not null"`
-	To       datatypes.JSONSlice[string] `gorm:"not null"`
-	Action   string                      `gorm:"not null"`
+	ID           uint     `gorm:"primaryKey;autoIncrement"`
+	Priority     int      `gorm:"not null;index"`
+	From         []string `gorm:"column:from;serializer:json;not null"`
+	To           []string `gorm:"column:to;serializer:json;not null"`
+	Action       string   `gorm:"not null"`
+	Capabilities []string `gorm:"serializer:json"`
 }
 
 // ── 控制面连接状态 ──

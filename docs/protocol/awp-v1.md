@@ -8,10 +8,12 @@ Control messages are JSON text frames with `type` and optional `payload`. Binary
 
 | Endpoint under `/world/v1/` | Wire behavior |
 | --- | --- |
-| `connect` | A domain member answers a challenge and sends `node.announce` with `entries: {direct_urls, relays}` and `targets`. The server sends ACL-filtered `directory` snapshots with signing keys, entries, targets, `online`, `can_send` and `can_receive`. Each snapshot also includes `domains`, the trusted domain cards. Control frames include `ping`, `pong` and `node.revoked`. |
+| `connect` | A domain member answers a challenge and sends `node.announce` with `entries: {direct_urls, relays}` and `targets`. The server sends ACL-filtered `directory` snapshots with signing keys, entries, targets, `online`, `can_send`, `can_receive`, `can_control` and `allow_peer_control`. Each snapshot also includes `domains`, the trusted domain cards. Control frames include `ping`, `pong` and `node.revoked`. |
 | `relay/attach` | An additional relay challenges the attaching node. Both attach and relay-enabled connect send `relay.attached` after registration. |
 | `relay/dial?target=<key>` | The target is an Ed25519 public key in unpadded base64url. The relay notifies its attachment with `relay.incoming` and a random 128-bit `connection_id` in unpadded base64url. |
 | `relay/accept?connection_id=<id>` | The ID pairs one accept with one dial within 10 seconds. The relay forwards binary messages in both directions with message boundaries intact. An unavailable target, expired pairing or unknown ID closes with code 4004 and reason `world_target_unreachable`. |
+
+ACL rules can include `capabilities` containing `message` or `control`. Allowing `control` also allows messaging, and a matching message denial prevents control. When the field is omitted, an allow grants messaging and a deny blocks both capabilities. With no matching rule, nodes with the same owner can exchange messages and control requests. In a directory entry, `can_control` authorizes the local node to control the listed peer and `allow_peer_control` authorizes the reverse direction. Control capabilities apply within the same domain.
 
 The server sends `challenge` with 32 random bytes. The node returns `challenge.response` with `public_key`, `node_id`, `timestamp` (Unix seconds) and an Ed25519 `signature`. The signed bytes begin with the NUL-terminated UTF-8 label `openvaala-world-connect/v1` for connect or `openvaala-world-relay-attach/v1` for attach. The challenge, node ID bytes and 8-byte big-endian timestamp follow, each prefixed with its 8-byte big-endian length.
 
@@ -58,20 +60,29 @@ The `domain` purpose authenticates the initiating control plane's signing key. E
 
 A trust exchange returns an encrypted `{}` when there is no decision to send. A pending invitation survives an unreachable peer. Once the domain channel is authenticated, a responder with an outstanding invitation sends its `trust_request` immediately. If the caller has sent a trust operation, that operation also answers the invitation. A caller requesting a lookup returns its saved decision or `{}` before reading the member result. Only mutual domains appear in member directories. Sending to any other domain returns `world_domain_not_trusted`.
 
-For the `world` purpose, the decrypted payload is one UTF-8 JSON envelope with `kind`, `message_id`, `thread_id`, `from`, `to`, and `hop_limit`. Each address is an object with `node`, `domain`, and optional `target`.
+For the `world` purpose, the decrypted payload is one UTF-8 JSON envelope with `kind`, `message_id`, `from`, and `to`. Message, reply, ACK and status-query frames also require `thread_id`. Message frames carry a `hop_limit`. Each address is an object with `node`, `domain`, and optional `target`.
 
 | Kind | Additional fields and behavior |
 | --- | --- |
-| `message` | `body`, optional `subject`. The recipient persists the message before acknowledging it and processes each thread in receive order. |
+| `message` | `body`, optional `subject` and `run_options`. The recipient persists the message before acknowledging it and processes each thread in receive order. |
 | `reply` | `in_reply_to` identifies the original message. `body` is the reply. The original sender persists the reply receipt and acknowledges it. |
 | `ack` | `in_reply_to` identifies the acknowledged message or reply. `status` is `accepted`, `running`, `completed`, `failed`, or `not_found`. `body` can carry the reply or failure text. |
 | `status_query` | `in_reply_to` identifies a message or reply whose acknowledgement is uncertain. The recipient returns its saved status or `not_found`. The sender retransmits on `not_found` for an outstanding query. |
+| `control_request` | `action` is `inspect_peer`, `read_conversation` or `interrupt_session`. `payload` carries the arguments. An optional `thread_id` selects a bound conversation and Session for read or interrupt. |
+| `control_response` | `in_reply_to` identifies the request. `payload` carries the result on success. On failure, `error_code` and `body` carry the code and text. |
 
 The recipient checks local senders against the directory signing key and `can_receive`. Foreign senders require a trusted domain, a verified member key matching the handshake, and a public explicit or default target for a new thread. A foreign message in an existing thread may reach a private target when the local thread belongs to the same remote node. Successful lookups remain in memory for one hour. Removing or replacing a domain key invalidates its cached identities when the node receives the snapshot.
+
+`run_options` accepts `conversation_id`, `session_id`, `mode` (`normal` or `steer`), `model`, `reasoning_effort`, `cwd` and `initial_options`. Run options, unadvertised targets and controlled thread continuations require control permission. The receiving node checks it on receipt and again when dequeuing. A thread bound to an existing conversation or unadvertised target continues to require control.
+
+For a control request by thread, the sender uses the first outbound message to resolve the peer and checks the source conversation when supplied. The receiver verifies the authenticated peer against the thread binding. An explicit conversation and optional Session use the receiver's node-level control grant. The sender matches responses by `in_reply_to` and authenticated peer, waits up to 15 seconds, and leaves these requests out of the message outbox. Read responses return history items in chronological order within each page, with a cursor for the next older page.
+
 
 A failed ACK carries `error_code` and the error text in `body`; the outbox exposes `error_code` and `error_text`. Unreachable peers and unverified identities can be retried. An untrusted domain, a known missing destination, a private target or an ACL denial ends the send. A failed processing ACK with `world_agent_no_model` means the message was delivered but the receiving Agent could not run. Replies use the original connection. After a disconnect the sender can recover its saved result with a status query on a newly authenticated connection.
 
 New messages start with a hop limit of 5. A send from a session bound to an inbound thread inherits that binding's remaining limit minus one. A limit of zero or less is rejected. World limits request and reply bodies to 512 KiB before JSON encoding.
+
+Runtime clients call `world/inspectPeer`, `world/readConversation` and `world/interruptSession`. For `world/sendMessage`, `source_conversation_id` and `source_session_id` identify where asynchronous replies are delivered. A session-token connection supplies these values when omitted. The receiving host resolves a missing original Session to the source conversation's root Session.
 
 ## L3 Local bridge
 
@@ -130,3 +141,5 @@ The node saves the returned session ID and the inbound hop limit before invoking
 | `-32002` | Frame exceeded the limit. Oversized input closes the stdio session. |
 
 World operation codes include `invalid_world_address`, `world_peer_not_found`, `world_target_not_exposed`, `world_hop_limit_exceeded`, `world_message_not_found`, `world_outbox_not_cancellable`, and `world_request_failed`. Business parameter errors use `-32602` with `error.data.code: "invalid_arguments"`.
+
+Control requests can return `world_control_not_allowed`, `world_peer_offline`, `world_control_timeout`, `world_target_not_found` or `world_control_unsupported`. The stdio bridge returns `world_control_unsupported` for inbound control requests and messages carrying `run_options`.

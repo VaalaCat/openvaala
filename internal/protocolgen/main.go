@@ -53,6 +53,12 @@ type ExternalTableTypes struct {
 	WorldStatus                  world.NodeStatus
 	WorldPeers                   world.ListPeersResult
 	WorldSendMessage             world.SendMessageRequest
+	WorldInspectPeerRequest      world.InspectNodeRequest
+	WorldInspectPeerResult       world.InspectNodeResult
+	WorldReadConversationRequest world.ReadConversationRequest
+	WorldReadConversationResult  world.ReadConversationResult
+	WorldInterruptSessionRequest world.InterruptSessionRequest
+	WorldInterruptSessionResult  world.InterruptSessionResult
 	WorldForward                 world.ForwardRequest
 	WorldListMessages            world.ListMessagesParams
 	WorldListThreads             world.ListThreadsParams
@@ -128,6 +134,9 @@ func generateProtocolTypes() (string, error) {
 	golang.PreserveComments()
 	golang.IncludeCustomDeclaration(map[string]guts.TypeOverride{
 		"encoding/json.RawMessage": config.OverrideLiteral(bindings.KeywordUnknown),
+		packagePrefix + "dao.LoggedItem": func() bindings.ExpressionType {
+			return bindings.Reference(bindings.Identifier{Name: "LoggedItem"})
+		},
 	})
 	if err := golang.IncludeCustom(map[string]string{
 		"github.com/VaalaCat/llmkit/ir.Role": "string",

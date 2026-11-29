@@ -7,30 +7,41 @@ import (
 
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
 	"github.com/coder/websocket"
 )
 
 // OpenSessionRequest 指定来信线程及其已有的宿主会话。
 type OpenSessionRequest struct {
-	ThreadID          string `json:"thread_id"`
-	Target            string `json:"target"`
-	PeerAddr          string `json:"peer_addr"`
-	Title             string `json:"title"`
-	ExistingSessionID string `json:"existing_session_id,omitempty"`
+	ThreadID          string             `json:"thread_id"`
+	Target            string             `json:"target"`
+	PeerAddr          string             `json:"peer_addr"`
+	Title             string             `json:"title"`
+	ExistingSessionID string             `json:"existing_session_id,omitempty"`
+	RunOptions        *MessageRunOptions `json:"run_options,omitempty"`
+	TargetSessionID   defs.SessionID     `json:"-"`
+	// 目标对话或 Session 不存在时是否直接失败？
+	RequireExisting bool `json:"-"`
 }
 
 // OpenedSession 保存线程绑定的宿主 ID 和本次执行使用的根 Session ID。
 type OpenedSession struct {
 	SessionID     string         `json:"session_id"`
 	RootSessionID defs.SessionID `json:"-"`
+	// 对话是否为本封来信首次创建？
+	NewConversation bool `json:"-"`
 }
 
 // InboundTurnRequest 将已打开的会话和待处理的来信交给宿主。
 type InboundTurnRequest struct {
-	OpenedSession OpenedSession
-	Message       WorldMessage
-	Target        string
+	OpenedSession   OpenedSession
+	Message         WorldMessage
+	Target          string
+	RunOptions      *MessageRunOptions
+	TargetSessionID defs.SessionID
+	// 是否沿用目标对话的标题？
+	PreserveTitle bool
 }
 
 // ── 联邦地址 ──
@@ -57,17 +68,31 @@ type NodeIdentity struct {
 
 // wireMessage 是在 SecureChannel 密文内传输的联邦消息信封。
 type wireMessage struct {
-	Kind      string  `json:"kind"` // message | reply | ack | status_query
-	MessageID string  `json:"message_id"`
-	ThreadID  string  `json:"thread_id"`
-	From      Address `json:"from"`
-	To        Address `json:"to"`
-	HopLimit  int     `json:"hop_limit"` // 默认 5，每转发一跳减 1，<=0 拒绝
-	Subject   string  `json:"subject,omitempty"`
-	Body      string  `json:"body,omitempty"`
-	InReplyTo string  `json:"in_reply_to,omitempty"`
-	ErrorCode string  `json:"error_code,omitempty"`
-	Status    string  `json:"status,omitempty"` // accepted | running | completed | failed | not_found
+	Kind       string             `json:"kind"` // message | reply | ack | status_query | control_request | control_response
+	MessageID  string             `json:"message_id"`
+	ThreadID   string             `json:"thread_id,omitempty"`
+	From       Address            `json:"from"`
+	To         Address            `json:"to"`
+	HopLimit   int                `json:"hop_limit"` // 默认 5，每转发一跳减 1，<=0 拒绝
+	Subject    string             `json:"subject,omitempty"`
+	Body       string             `json:"body,omitempty"`
+	InReplyTo  string             `json:"in_reply_to,omitempty"`
+	ErrorCode  string             `json:"error_code,omitempty"`
+	Status     string             `json:"status,omitempty"` // accepted | running | completed | failed | not_found
+	RunOptions *MessageRunOptions `json:"run_options,omitempty"`
+	Action     string             `json:"action,omitempty"`
+	Payload    json.RawMessage    `json:"payload,omitempty"`
+}
+
+// MessageRunOptions 指定远端对话、Session 和本次派活的运行参数。
+type MessageRunOptions struct {
+	ConversationID  string                         `json:"conversation_id,omitempty"`
+	SessionID       string                         `json:"session_id,omitempty"`
+	Mode            string                         `json:"mode,omitempty" jsonschema:"enum=normal,enum=steer"`
+	Model           string                         `json:"model,omitempty"`
+	ReasoningEffort string                         `json:"reasoning_effort,omitempty"`
+	Cwd             string                         `json:"cwd,omitempty"`
+	InitialOptions  []defs.ExternalOptionSelection `json:"initial_options,omitempty"`
 }
 
 // ── 节点存储记录 ──
@@ -105,6 +130,8 @@ type WorldMessage struct {
 	Target             string                `json:"target,omitempty"`
 	Kind               string                `json:"kind"` // message | reply
 	ConversationID     string                `json:"conversation_id,omitempty"`
+	SourceSessionID    string                `json:"source_session_id,omitempty"`
+	RunOptions         *MessageRunOptions    `json:"run_options,omitempty"`
 	Subject            string                `json:"subject,omitempty"`
 	Body               string                `json:"body"`
 	InReplyTo          string                `json:"in_reply_to,omitempty"`
@@ -121,14 +148,17 @@ type WorldMessage struct {
 
 // ThreadBinding 将来信线程绑定到本地对话及该轮的转发预算。
 type ThreadBinding struct {
-	PeerDomain     string `json:"peer_domain"`
-	Target         string `json:"target"`
-	ThreadID       string `json:"thread_id"`
-	ConversationID string `json:"conversation_id"`
-	PeerAddr       string `json:"peer_addr"`
-	Direction      string `json:"direction"`      // inbound | outbound
-	RemainingHops  int    `json:"remaining_hops"` // 收到时保存的剩余跳数
-	CreatedAt      int64  `json:"created_at"`
+	PeerDomain      string `json:"peer_domain"`
+	Target          string `json:"target"`
+	ThreadID        string `json:"thread_id"`
+	ConversationID  string `json:"conversation_id"`
+	PeerAddr        string `json:"peer_addr"`
+	Direction       string `json:"direction"` // inbound | outbound
+	TargetSessionID string `json:"target_session_id,omitempty"`
+	// 续聊是否需要对端仍有控制权限？
+	RequiresControl bool  `json:"requires_control,omitempty"`
+	RemainingHops   int   `json:"remaining_hops"` // 收到时保存的剩余跳数
+	CreatedAt       int64 `json:"created_at"`
 }
 
 // ── 节点客户端请求与视图 ──
@@ -140,11 +170,13 @@ type listPage[T any] struct {
 }
 
 type SendMessageRequest struct {
-	To                   string `json:"to"`
-	Message              string `json:"message"`
-	Subject              string `json:"subject,omitempty"`
-	ThreadID             string `json:"thread_id,omitempty"`
-	SourceConversationID string `json:"source_conversation_id,omitempty"`
+	To                   string             `json:"to"`
+	Message              string             `json:"message"`
+	Subject              string             `json:"subject,omitempty"`
+	ThreadID             string             `json:"thread_id,omitempty"`
+	SourceConversationID string             `json:"source_conversation_id,omitempty"`
+	SourceSessionID      string             `json:"source_session_id,omitempty"`
+	RunOptions           *MessageRunOptions `json:"run_options,omitempty"`
 	// 是否等到收到回复？
 	Wait bool `json:"wait,omitempty"`
 }
@@ -185,7 +217,9 @@ type WorldPeer struct {
 	Address  string `json:"address"`
 	NodeName string `json:"node_name"`
 	// 联系人是否可以投递？
-	Online      bool                           `json:"online"`
+	Online bool `json:"online"`
+	// 联系人是否授予本节点控制权限？
+	CanControl  bool                           `json:"can_control"`
 	Description string                         `json:"description,omitempty"`
 	Targets     []worldserver.AdvertisedTarget `json:"targets"`
 }
@@ -228,6 +262,79 @@ type ListThreadsParams struct {
 type MessagePage listPage[WorldMessage]
 type ThreadPage listPage[ThreadBinding]
 
+// ── World 控制请求与结果 ──
+
+type InspectNodeRequest struct {
+	To        string `json:"to"`
+	AgentName string `json:"agent_name,omitempty"`
+	Search    string `json:"search,omitempty"`
+	Cwd       string `json:"cwd,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+}
+
+type ReadConversationRequest struct {
+	ThreadID             string              `json:"thread_id,omitempty"`
+	To                   string              `json:"to,omitempty"`
+	ConversationID       defs.ConversationID `json:"conversation_id,omitempty"`
+	SessionID            defs.SessionID      `json:"session_id,omitempty"`
+	SourceConversationID defs.ConversationID `json:"source_conversation_id,omitempty"`
+	Cursor               uint64              `json:"cursor,omitempty"`
+	Limit                int                 `json:"limit,omitempty"`
+}
+
+type InterruptSessionRequest struct {
+	ThreadID             string              `json:"thread_id,omitempty"`
+	To                   string              `json:"to,omitempty"`
+	ConversationID       defs.ConversationID `json:"conversation_id,omitempty"`
+	SessionID            defs.SessionID      `json:"session_id,omitempty"`
+	SourceConversationID defs.ConversationID `json:"source_conversation_id,omitempty"`
+}
+
+type InspectNodeResult struct {
+	Agents            []runtime.AgentInfo         `json:"agents"`
+	Models            []*defs.ModelDefinition     `json:"models"`
+	AgentDefaultModel defs.ModelRef               `json:"agent_default_model,omitzero"`
+	DefaultCwd        string                      `json:"default_cwd"`
+	Conversations     []RemoteConversationSummary `json:"conversations"`
+}
+
+type RemoteConversationSummary struct {
+	ConversationID defs.ConversationID `json:"conversation_id"`
+	RootSessionID  defs.SessionID      `json:"root_session_id"`
+	Title          string              `json:"title"`
+	Cwd            string              `json:"cwd"`
+	UpdatedAt      int64               `json:"updated_at"`
+	// 对话内是否有活动 Turn？
+	Running bool `json:"running"`
+}
+
+type RemoteSessionSummary struct {
+	SessionID       defs.SessionID      `json:"session_id"`
+	ParentSessionID defs.SessionID      `json:"parent_session_id,omitempty"`
+	TaskName        string              `json:"task_name,omitempty"`
+	AgentName       string              `json:"agent_name"`
+	Model           defs.ModelSelection `json:"model,omitzero"`
+	// Session 是否有活动 Turn？
+	Running bool `json:"running"`
+}
+
+type ReadConversationResult struct {
+	ConversationID defs.ConversationID    `json:"conversation_id"`
+	SessionID      defs.SessionID         `json:"session_id"`
+	Title          string                 `json:"title"`
+	Cwd            string                 `json:"cwd"`
+	Sessions       []RemoteSessionSummary `json:"sessions"`
+	Items          []dao.LoggedItem       `json:"items"`
+	NextCursor     uint64                 `json:"next_cursor"`
+}
+
+type InterruptSessionResult struct {
+	ConversationID defs.ConversationID `json:"conversation_id"`
+	SessionID      defs.SessionID      `json:"session_id"`
+	TurnID         defs.TurnID         `json:"turn_id,omitempty"`
+	Status         string              `json:"status"`
+}
+
 type clientResult struct {
 	worldMessage WorldMessage
 	status       NodeStatus
@@ -242,6 +349,12 @@ type messageWaiter struct {
 	finished chan WorldMessage
 	// 工具移交等待后是否唤醒来源对话？
 	notify bool
+}
+
+// controlWaiter 将同步请求的结果交给发起人，并记录拨号所用通道。
+type controlWaiter struct {
+	link     *peerChannel
+	response chan wireMessage
 }
 
 // peerChannel 保存一次握手及其认证后的有序收发队列。
@@ -364,12 +477,36 @@ type clientRequested struct {
 	subscription chan NodeNotification
 }
 
+// peerControlRequested 由客户端发出，交给节点循环查找对端并发出控制帧。
+type peerControlRequested struct {
+	ctx                  context.Context
+	message              wireMessage
+	to                   string
+	sourceConversationID defs.ConversationID
+	response             chan wireMessage
+}
+
+// peerControlWaitEnded 由调用方在取消或超时后发出。
+type peerControlWaitEnded struct{ messageID string }
+
+// inboundControlFinished 由宿主完成控制请求后发出。
+type inboundControlFinished struct {
+	link     *peerChannel
+	response wireMessage
+}
+
+func (peerControlRequested) isNodeEvent()   {}
+func (peerControlWaitEnded) isNodeEvent()   {}
+func (inboundControlFinished) isNodeEvent() {}
+
 // inboundOpened 由对话打开任务在提交来信前发出。
 type inboundOpened struct {
 	threadBinding ThreadBinding
 	worldMessage  WorldMessage
 	openedSession OpenedSession
-	err           error
+	// 本次补充是否已命中已绑定线程？
+	steeringBoundThread bool
+	err                 error
 }
 
 // inboundSubmitted 由运行来信的任务在 Runtime 接收输入并将对话写入共享库后发出。

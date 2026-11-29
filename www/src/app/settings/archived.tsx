@@ -34,6 +34,7 @@ export function ArchivedConversationsPage() {
   const query = useInfiniteQuery({
     ...conversationListOptions(connection, {
       archived: true,
+      source: "all",
       search_term: searchTerm || undefined,
       order: { by: "updated_at", direction: "desc" },
     }),

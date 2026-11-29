@@ -848,6 +848,20 @@ func parseSessionOption(text string) (defs.ExternalOptionSelection, error) {
 	return defs.ExternalOptionSelection{Kind: kind, ID: id, Value: value}, nil
 }
 
+// parseWorldOption 读取 World 派活命令中的初始选项。
+func parseWorldOption(text string) (defs.ExternalOptionSelection, error) {
+	// 1. 接受 kind:value 或带选项组 ID 的 kind:id=value。
+	kind, selection, hasKind := strings.Cut(text, ":")
+	id, value, hasID := strings.Cut(selection, "=")
+	if !hasID {
+		id, value = "", selection
+	}
+	if !hasKind || kind == "" || value == "" || hasID && id == "" {
+		return defs.ExternalOptionSelection{}, fmt.Errorf("invalid --option %q: expected kind:value or kind:id=value", text)
+	}
+	return defs.ExternalOptionSelection{Kind: kind, ID: id, Value: value}, nil
+}
+
 func printSessionOptions(out io.Writer, options defs.ExternalOptions) {
 	groups := []*defs.ExternalOptionGroup{options.Model, options.Mode, options.Thought}
 	for i := range options.Others {

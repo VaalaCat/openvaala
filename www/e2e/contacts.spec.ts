@@ -51,6 +51,7 @@ async function mockWorld(page: Page, messages: WorldMessage[]) {
     address,
     node_name: address.split("@")[0],
     online: true,
+    can_control: false,
     targets: [{ name: "default", visibility: "domain" }],
   }))
   let releaseEarlier: (() => void) | undefined

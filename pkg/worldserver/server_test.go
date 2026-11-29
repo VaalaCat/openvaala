@@ -121,7 +121,8 @@ func TestWorldServerDirectory(t *testing.T) {
 	}
 	writeWorldControl(t, home, ControlTypeNodeAnnounce, announcement)
 	waitForWorldNode(t, office, homeID, func(node DirectoryNode) bool {
-		return node.Online && node.CanSend && !node.CanReceive && slices.Equal(node.Entries.DirectURLs, announcement.Entries.DirectURLs) &&
+		return node.Online && node.CanSend && !node.CanReceive && !node.CanControl && !node.AllowPeerControl &&
+			slices.Equal(node.Entries.DirectURLs, announcement.Entries.DirectURLs) &&
 			slices.Equal(node.Targets, announcement.Targets)
 	})
 
@@ -663,15 +664,16 @@ func TestWorldAdminACLMatrix(t *testing.T) {
 	base, server := serveWorldDirectoryForTest(t)
 	officeID, officeKey := registerWorldNode(t, base, "office", "alice", nil)
 	homeID, homeKey := registerWorldNode(t, base, "home", "bob", nil)
-	rules := []ACLRule{{Priority: 10, From: []string{"owner:alice"}, To: []string{"owner:bob"}, Action: "allow"}}
+	rules := []ACLRule{{Priority: 10, From: []string{"owner:alice"}, To: []string{"owner:bob"}, Action: "allow", Capabilities: []string{ACLCapabilityControl}}}
 	submitted := cloneACL(rules)
 	if err := server.ReplaceACL(t.Context(), submitted); err != nil {
 		t.Fatal(err)
 	}
-	// 调用方复用规则和选择器切片后，新连接按已保存的规则接收通讯录。
+	// 调用方复用规则、选择器和能力切片后，新连接按已保存的规则接收通讯录。
 	submitted[0].From[0] = "owner:bob"
 	submitted[0].To[0] = "owner:alice"
 	submitted[0].Action = "deny"
+	submitted[0].Capabilities[0] = ACLCapabilityMessage
 	matrix, err := server.GetACLMatrix(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -685,12 +687,14 @@ func TestWorldAdminACLMatrix(t *testing.T) {
 		{"office", connectWorldNode(t, base, officeID, officeKey), 1},
 	} {
 		t.Run(row.name+" after caller reuses ACL", func(t *testing.T) {
+			// 1. 核对管理矩阵的发信权限和通讯录的双向控制权限。
 			directory := receiveWorldPayload[Directory](t, row.socket, ControlTypeDirectory)
 			if len(directory.Nodes) != 2 {
 				t.Fatalf("directory = %+v, matrix = %+v", directory, matrix)
 			}
 			for j, node := range directory.Nodes {
-				if matrix.Nodes[j].Name != node.NodeName || node.CanSend != matrix.Cells[row.index][j].Allowed || node.CanReceive != matrix.Cells[j][row.index].Allowed {
+				if matrix.Nodes[j].Name != node.NodeName || node.CanSend != matrix.Cells[row.index][j].Allowed || node.CanReceive != matrix.Cells[j][row.index].Allowed ||
+					node.CanControl != node.CanSend || node.AllowPeerControl != node.CanReceive {
 					t.Fatalf("directory = %+v, matrix = %+v", directory, matrix)
 				}
 			}

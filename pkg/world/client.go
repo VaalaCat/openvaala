@@ -27,15 +27,15 @@ func (n *worldNodeImpl) ListPeers(ctx context.Context) (ListPeersResult, error) 
 }
 
 func (n *worldNodeImpl) SendMessage(ctx context.Context, req SendMessageRequest) (WorldMessage, error) {
-	return n.sendMessage(ctx, req, false)
+	return n.sendMessage(ctx, req, req.SourceSessionID != "")
 }
 
 func (n *worldNodeImpl) EnqueueMessage(ctx context.Context, req SendMessageRequest) (WorldMessage, <-chan WorldMessage, error) {
-	return n.enqueueMessage(ctx, req, false)
+	return n.enqueueMessage(ctx, req, req.SourceSessionID != "")
 }
 
 func (n *worldNodeImpl) WaitMessage(ctx context.Context, message WorldMessage, finished <-chan WorldMessage) (WorldMessage, error) {
-	return n.waitMessage(ctx, message, finished, false)
+	return n.waitMessage(ctx, message, finished, message.SourceSessionID != "")
 }
 
 func (n *worldNodeImpl) ListMessages(ctx context.Context, params ListMessagesParams) (MessagePage, error) {

@@ -9,6 +9,7 @@ openvaala serve                    run the runtime server
 openvaala serve stop               stop the local runtime server
 openvaala serve reload             reload configuration in the local runtime server
 openvaala web                      open the web UI
+openvaala world <subcommand>       send messages and control World peers
 openvaala acp                      serve an editor over ACP on stdio
 openvaala app-server               serve Codex clients over the Codex app-server protocol
 openvaala codex [-- CODEX_ARGS]    open the Codex TUI connected to OpenVaala
@@ -101,6 +102,24 @@ Lists the local Runtime's available web entry points in order. `Public:` comes f
 - `--json` writes JSON without opening a browser and cannot be combined with `--qr`. Fields are `public_url`, `remote_url`, `remote_status`, `local_url`, `network_urls`, and `url`. Absent fields are omitted. The remote status can be `ready`, `connecting`, or `local_only`.
 
 Keep links and QR codes carrying a Token private. See [Web UI](../guides/web.md).
+
+## world
+
+These commands connect to a Runtime with World enabled. Use `--url` to select the Runtime and `--json` for compact JSON output. Addresses identify a peer as `node@domain`, or a target Agent as `node@domain/agent`. You can omit the domain for a peer on the same control plane.
+
+```bash
+openvaala world send bob@team.example 'Review the changes' --model team/reviewer --cwd /work/project --wait
+openvaala world inspect bob@team.example --agent assistant --search review --cwd /work/project --limit 10
+openvaala world read bob@team.example --conversation '<id>' --session '<session-id>' --limit 20
+openvaala world read bob@team.example --conversation '<id>' --cursor '<next-cursor>'
+openvaala world interrupt bob@team.example --conversation '<id>' --session '<session-id>'
+```
+
+- `world send` returns a message ID, thread ID and delivery status. Use `--wait` to wait for the reply and `--thread <id>` to continue a thread. Use `--conversation <id>` to take over an existing remote conversation and `--session '<id>'` to select a Session in it. `--mode normal` queues input and `--mode steer` adds input to an active turn when supported. `--model` takes `provider_id/model_id` and `--reasoning-effort` sets the effort for the next turn. `--cwd` and repeatable `--option` apply when creating a conversation. Options accept `kind:value` and `kind:id=value`.
+- `world inspect` lists Agents, models, the default working directory and local conversations on the peer. `--agent` selects the Agent whose default model is shown. `--search`, `--cwd` and `--limit` filter the conversation list.
+- `world read` returns the newest page of Items in chronological order, plus the Sessions in the conversation. Pass the returned `next_cursor` as `--cursor` for the next older page. The default page size is 20 and the maximum is 100. `world interrupt` requests cancellation of the active turn and returns its ID when there is one. Both commands default to the root Session for an explicit remote conversation. To use a thread's bound target, pass `--thread <id>`. An operator can pass the thread ID alone. A session token limits thread access to conversations that sent the first outbound message in the thread.
+- Agent subprocesses can call these commands with the injected `OPENVAALA_URL` and `OPENVAALA_TOKEN`. `world send` uses `OPENVAALA_CONVERSATION_ID` and `OPENVAALA_SESSION_ID` to route asynchronous replies back to the sending Session. In thread mode, `world read` and `world interrupt` also use the source conversation from the environment.
+- Remote run options and the three control commands require the peer's `control` permission. The synchronous commands also require an online peer and have a 15-second deadline.
 
 ## acp
 

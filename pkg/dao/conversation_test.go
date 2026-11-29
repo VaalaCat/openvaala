@@ -91,6 +91,73 @@ func TestConversationStorage(t *testing.T) {
 	}
 }
 
+// TestConversationListSource 验证筛选在分页之前生效，旧记录仍归入本地对话。
+func TestConversationListSource(t *testing.T) {
+	for _, archive := range []struct {
+		name     string
+		archived bool
+	}{
+		{name: "active"},
+		{name: "archived", archived: true},
+	} {
+		t.Run(archive.name, func(t *testing.T) {
+			// 1. 交错保存旧记录、本地记录和 World 记录；旧记录的 Source 零值不会写入 JSON。
+			query, mutation, _ := openDAO(t)
+			for _, row := range []struct {
+				id     defs.ConversationID
+				source defs.ConversationSource
+			}{
+				{"a-legacy", ""},
+				{"b-world", defs.ConversationSourceWorld},
+				{"c-local", defs.ConversationSourceLocal},
+				{"d-world", defs.ConversationSourceWorld},
+			} {
+				record := defs.Conversation{ID: row.id, RootSessionID: defs.NewSessionID(), Source: row.source}
+				if archive.archived {
+					record.ArchivedAt = 1
+				}
+				if err := mutation.SetSession(t.Context(), defs.Session{ID: record.RootSessionID, ConversationID: record.ID, AgentName: "test"}); err != nil {
+					t.Fatal(err)
+				}
+				if err := mutation.SetConversation(t.Context(), record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// 2. 每页只取一条，验证筛选、游标及最后一页。
+			for _, tt := range []struct {
+				name, source string
+				want         []defs.ConversationID
+			}{
+				{"default", "", []defs.ConversationID{"a-legacy", "c-local"}},
+				{"local", "local", []defs.ConversationID{"a-legacy", "c-local"}},
+				{"world", "world", []defs.ConversationID{"b-world", "d-world"}},
+				{"all", "all", []defs.ConversationID{"a-legacy", "b-world", "c-local", "d-world"}},
+				{"invalid", "invalid", nil},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					request := dao.ListConversationsRequest{Archived: archive.archived, Source: tt.source, Limit: 1}
+					for index := 0; index < max(1, len(tt.want)); index++ {
+						page, err := query.ListConversations(t.Context(), request)
+						if tt.want == nil {
+							if err == nil || err.Error() != "invalid source filter" {
+								t.Fatalf("ListConversations() error = %v", err)
+							}
+							return
+						}
+						if err != nil || len(page.Items) != 1 || page.Items[0].Conversation.ID != tt.want[index] {
+							t.Fatalf("page %d = %+v, %v, want %s", index, page, err, tt.want[index])
+						}
+						if (page.Next.ID != "") != (index+1 < len(tt.want)) {
+							t.Fatalf("page %d cursor = %+v", index, page.Next)
+						}
+						request.Cursor = page.Next
+					}
+				})
+			}
+		})
+	}
+}
+
 // TestConversationListCursorWithoutIDStartsFromBeginning 检查未带 ID 的对话游标从起点读取。
 func TestConversationListCursorWithoutIDStartsFromBeginning(t *testing.T) {
 	// 1. 准备不同排序条件。

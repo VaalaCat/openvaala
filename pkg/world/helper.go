@@ -191,7 +191,7 @@ func outboundEnvelope(from, to Address, message WorldMessage) wireMessage {
 	return wireMessage{
 		Kind: message.Kind, MessageID: message.MessageID, ThreadID: message.ThreadID,
 		From: from, To: to, Subject: message.Subject, Body: message.Body,
-		InReplyTo: message.InReplyTo, HopLimit: message.HopLimit,
+		InReplyTo: message.InReplyTo, HopLimit: message.HopLimit, RunOptions: message.RunOptions,
 	}
 }
 
@@ -221,4 +221,42 @@ func GetJoinNodeName(name string) (string, error) {
 	host, err := os.Hostname()
 	short, _, _ := strings.Cut(host, ".")
 	return strings.ToLower(short), err
+}
+
+var (
+	errWorldControlNotAllowed  = &worldError{"world_control_not_allowed", "world peer has not granted control permission"}
+	errWorldPeerOffline        = &worldError{"world_peer_offline", "world peer is offline or unreachable"}
+	errWorldControlTimeout     = &worldError{"world_control_timeout", "world control request timed out"}
+	errWorldTargetNotFound     = &worldError{"world_target_not_found", "world thread, conversation or session was not found"}
+	errWorldControlUnsupported = &worldError{"world_control_unsupported", "world peer does not support this control request"}
+)
+
+func worldTargetError(err error) error {
+	// 1. 将宿主查不到对话或 Session 的结果统一返回给对端。
+	if errors.Is(err, runtime.ErrConversationNotFound) || errors.Is(err, runtime.ErrSessionNotFound) {
+		return errWorldTargetNotFound
+	}
+	return err
+}
+
+func validateMessageRunOptions(options *MessageRunOptions) error {
+	// 1. 来信只能开启或补充 Turn；指定 Session 时使用对话或已绑定线程定位。
+	if options != nil && options.Mode != "" && options.Mode != "normal" && options.Mode != "steer" {
+		return &worldError{"invalid_arguments", "mode must be normal or steer"}
+	}
+	return nil
+}
+
+// isInboundControlRequired 这条来信是否使用对端的控制权限？
+func (n *worldNodeImpl) isInboundControlRequired(target string, options *MessageRunOptions, binding ThreadBinding) bool {
+	// 1. 核对来信的运行参数、目标通告和线程绑定。
+	return options != nil || binding.RequiresControl || !isTargetAdvertised(n.opt.AdvertiseTargets, target)
+}
+
+func remoteSessionSummary(record defs.Session, running bool) RemoteSessionSummary {
+	// 1. 提取远程会话列表需要的字段。
+	return RemoteSessionSummary{
+		SessionID: record.ID, ParentSessionID: record.ParentSessionID, AgentName: record.AgentName,
+		TaskName: record.TaskName, Model: record.Model, Running: running,
+	}
 }

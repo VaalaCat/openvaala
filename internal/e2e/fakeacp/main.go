@@ -43,6 +43,7 @@ func main() {
 	exitPromptFile := flag.String("exit-prompt-file", "", "文件存在时在处理 prompt 时退出")
 	stall := flag.String("stall", "", "暂停指定方法")
 	configMode := flag.Bool("config-mode", false, "用配置项报告模式")
+	noModelOptions := flag.Bool("no-model-options", false, "不报告模型配置项")
 	legacyMode := flag.Bool("legacy-mode", false, "同时报告旧模式字段")
 	number := flag.Int("sessions", 5, "可列举的会话数")
 	exerciseMCP := flag.Bool("exercise-mcp", false, "每轮调用本地 MCP 工具")
@@ -80,6 +81,9 @@ func main() {
 	configs := func() []object {
 		groups := []object{}
 		for _, g := range [][4]string{{"backend-model", "model", model, "large"}, {"effort", "thought_level", thought, "high"}, {"secondary", "model", "small", "large"}} {
+			if *noModelOptions && g[1] == "model" {
+				continue
+			}
 			groups = append(groups, object{"id": g[0], "name": g[0], "type": "select", "category": g[1], "currentValue": g[2], "options": []object{{"name": g[2], "value": g[2]}, {"name": g[3], "value": g[3]}}})
 		}
 		if *configMode {
