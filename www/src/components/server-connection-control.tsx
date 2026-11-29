@@ -139,11 +139,18 @@ export function ServerConnectionControl({
               </span>
             </TooltipTrigger>
             <TooltipContent className="text-caption">
-              {reason && connection.entry.worldTarget
-                ? t("connection.servers.offline", { name: activeName })
-                : route
-                  ? `${activeName} · ${formatWorldConnectionRoute(route, t, true)}`
-                  : reason || tooltipLabel}
+              {route ? (
+                <span className="flex min-w-0 flex-col">
+                  <span>{tooltipLabel}</span>
+                  <span className="wrap-anywhere">
+                    {formatWorldConnectionRoute(route, t)}
+                  </span>
+                </span>
+              ) : reason && connection.entry.worldTarget ? (
+                t("connection.servers.offline", { name: activeName })
+              ) : (
+                reason || tooltipLabel
+              )}
             </TooltipContent>
           </Tooltip>
 

@@ -29,15 +29,14 @@ export function getWorldRouteHost(url: string): string {
 
 export function formatWorldConnectionRoute(
   route: WorldConnectionRoute,
-  t: TFunction,
-  full = false
+  t: TFunction
 ): string {
   if (route.kind === "direct")
     return t("connection.route.direct", { host: getWorldRouteHost(route.url) })
 
   const instance = getWorldRouteHost(route.instance)
   const entry = getWorldRouteHost(route.entry)
-  return full && instance !== entry
+  return instance !== entry
     ? t("connection.route.relayInstance", { instance, entry })
     : t("connection.route.relay", { host: instance })
 }

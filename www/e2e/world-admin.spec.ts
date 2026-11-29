@@ -780,7 +780,7 @@ test("imports a World link and manages peer domains", async ({
     await manager.getByLabel("Token", { exact: true }).fill(fixture.state.token)
     await manager.getByRole("button", { name: "保存并切换" }).click()
     await page.getByRole("button", { name: "测试服务器 · 已连接" }).click()
-    await page.getByRole("menuitemradio", { name: "studio b@home.test" }).click()
+    await page.getByRole("menuitemradio", { name: /studio b@home\.test/ }).click()
     await expect(
       page.getByText("远程工作记录", { exact: true }).first()
     ).toBeVisible()
@@ -997,18 +997,26 @@ test("a World link with one entry opens remote conversations through a relay ins
     await connection.hover()
     const tooltip = page.locator('[data-slot="tooltip-content"]')
     await expect(tooltip).toBeVisible()
-    await expect(tooltip).toHaveText(
-      `studio · 经 ${instanceHost}（${entryHost}）`
-    )
+    await expect(tooltip.getByText("studio · 已连接", { exact: true })).toBeVisible()
+    await expect(
+      tooltip.getByText(`中继：${instanceHost}（${entryHost}）`, { exact: true })
+    ).toBeVisible()
     await connection.click()
-    await expect(page.getByRole("menuitemradio", { checked: true })).toContainText(
-      `· 经 ${instanceHost}`
+    const selected = page.getByRole("menuitemradio", { checked: true })
+    const domain = selected.getByText("@home.test", { exact: true })
+    const instance = selected.getByText(instanceHost, { exact: true })
+    await expect(domain.locator("..")).toHaveText("studio@home.test")
+    await expect(instance.locator("..")).toHaveText(instanceHost)
+    expect(await domain.evaluate((el) => getComputedStyle(el).color)).not.toBe(
+      await selected.getByText("studio", { exact: true }).evaluate((el) => getComputedStyle(el).color)
     )
+    expect((await instance.boundingBox())!.y).toBeGreaterThan((await domain.boundingBox())!.y)
     await page.getByRole("menuitem", { name: "管理服务器…" }).click()
     const manager = page.getByRole("dialog", { name: "管理服务器" })
-    await expect(
-      manager.getByRole("button").filter({ hasText: `· 经 ${instanceHost}` })
-    ).toContainText("当前")
+    const currentServer = manager.getByRole("button").filter({
+      has: page.getByText("当前", { exact: true }),
+    })
+    await expect(currentServer.getByText(instanceHost, { exact: true })).toBeVisible()
     await manager.getByRole("button", { name: "关闭", exact: true }).last().click()
     await page.getByRole("link", { name: "设置", exact: true }).click()
     await page.getByRole("tab", { name: "World", exact: true }).click()
@@ -1017,7 +1025,7 @@ test("a World link with one entry opens remote conversations through a relay ins
     await expect(
       relays.getByText("当前连接", { exact: true })
     ).toHaveAttribute("title", instanceHost)
-  }, { multiInstance: true })
+  }, { multiInstance: true, nodeName: "studio" })
 })
 
 test("world link reconnects with token and terminal cursor", async ({
@@ -1552,21 +1560,28 @@ test("relay onboarding saves one server, reconnects from home and replaces a rev
     await edit.getByLabel("名称").fill("我的工作站")
     await edit.getByLabel("地址", { exact: true }).fill(world.link)
     await expect(edit.getByLabel("名称")).toHaveValue("我的工作站")
-    await edit.getByRole("button", { name: "返回", exact: true }).click()
+    await edit.getByRole("button", { name: "保存", exact: true }).click()
     await manager.getByRole("button", { name: "关闭", exact: true }).click()
-    await page.getByRole("button", { name: /studio.*home.test/ }).click()
-    const connected = page.getByRole("button", { name: "studio · 已连接" })
+    const studio = page.getByRole("button", { name: /我的工作站.*b@home\.test/ })
+    const identity = studio.getByText("b@home.test", { exact: true })
+    const configuredHost = new URL(parseWorldLink(world.link).target.entries.relays![0]).host
+    await expect(identity.locator("..")).toHaveText(/我的工作站\s*b@home\.test/)
+    await expect(studio.getByText(configuredHost, { exact: true })).toBeVisible()
+    expect(await identity.evaluate((el) => getComputedStyle(el).color)).not.toBe(
+      await studio.getByText("我的工作站", { exact: true }).evaluate((el) => getComputedStyle(el).color)
+    )
+    await studio.click()
+    const connected = page.getByRole("button", { name: "我的工作站 · 已连接" })
     await expect(connected).toBeVisible()
     await expect(page).toHaveURL(/\/s\/[^/#]+$/)
     await connected.click()
     await expect(page.getByRole("menuitemradio")).toHaveCount(1)
     await expect(
-      page.getByRole("menuitemradio", { name: "studio b@home.test" })
+      page.getByRole("menuitemradio", { name: /我的工作站.*b@home\.test/ })
     ).toBeChecked()
     await expect(page.getByRole("menuitem", { name: "管理服务器…" })).toBeVisible()
     await page.keyboard.press("Escape")
     await page.goto(home)
-    const studio = page.getByRole("button", { name: "studio b@home.test" })
     await expect(studio).toBeVisible()
     await captureWorldReview(page, "relay-saved", undefined, "REMOTE_ACCESS_SHOTS")
     await studio.click()
@@ -1761,9 +1776,8 @@ test("remote access reconnects after replacing its only relay in World settings"
     expect(origins()).toEqual([oldRelay])
     expect(await savedRelayEntries(page)).toEqual([oldRelay])
     await connected.click()
-    await expect(page.getByRole("menuitemradio", { checked: true })).toContainText(
-      `· 经 ${new URL(oldRelay).host}`
-    )
+    const selected = page.getByRole("menuitemradio", { checked: true })
+    await expect(selected.getByText(new URL(oldRelay).host, { exact: true })).toBeVisible()
     await page.keyboard.press("Escape")
 
     await page.goto(page.url() + "/settings/world-admin")
@@ -1800,9 +1814,7 @@ test("remote access reconnects after replacing its only relay in World settings"
       relays.getByRole("listitem").filter({ hasText: newRelay }).getByText("当前连接", { exact: true })
     ).toBeVisible()
     await connected.click()
-    await expect(page.getByRole("menuitemradio", { checked: true })).toContainText(
-      `· 经 ${new URL(newRelay).host}`
-    )
+    await expect(selected.getByText(new URL(newRelay).host, { exact: true })).toBeVisible()
     const reconnects = origins().slice(2)
     expect(reconnects.length).toBeGreaterThan(0)
     expect(new Set(reconnects)).toEqual(new Set([newSocketOrigin]))

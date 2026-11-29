@@ -33,6 +33,88 @@ test("takeTokenFromHash reads the token written by openvaala web", () => {
     assert.equal(takeTokenFromHash(hash), want, name)
 })
 
+test("server displays keep node identity separate from the connection host", () => {
+  const link = (target: Record<string, unknown>) =>
+    "https://web.example/web/v1/#world=" +
+    Buffer.from(
+      JSON.stringify({
+        public_key: Buffer.alloc(32).toString("base64"),
+        ...target,
+      })
+    ).toString("base64url")
+  const url = link({
+    node: "studio",
+    domain: "team.internal",
+    entries: {
+      direct_urls: ["wss://direct.example:8790/prefix"],
+      relays: ["wss://relay.example"],
+    },
+  })
+  for (const { profile, route, expected } of [
+    {
+      profile: { url },
+      route: undefined,
+      expected: {
+        name: "studio",
+        nodeAddr: "studio@team.internal",
+        host: "direct.example:8790",
+        isWorld: true,
+      },
+    },
+    {
+      profile: { url, name: "公司台式机", nodeAddr: "studio@new.internal" },
+      route: {
+        kind: "relay",
+        entry: "wss://relay.example",
+        instance: "wss://relay-2.example/prefix",
+      },
+      expected: {
+        name: "公司台式机",
+        nodeAddr: "studio@new.internal",
+        host: "relay-2.example",
+        isWorld: true,
+      },
+    },
+    {
+      profile: { url },
+      route: { kind: "direct", url: "wss://actual.example:9000/path" },
+      expected: {
+        name: "studio",
+        nodeAddr: "studio@team.internal",
+        host: "actual.example:9000",
+        isWorld: true,
+      },
+    },
+    {
+      profile: {
+        url: link({
+          name: "工作站",
+          entries: { relays: ["wss://relay.example"] },
+        }),
+      },
+      route: undefined,
+      expected: {
+        name: "工作站",
+        nodeAddr: undefined,
+        host: "relay.example",
+        isWorld: true,
+      },
+    },
+    {
+      profile: { url: "ws://localhost:8790/api/v1/openvaala" },
+      route: undefined,
+      expected: {
+        name: "localhost",
+        nodeAddr: undefined,
+        host: "localhost:8790",
+        isWorld: false,
+      },
+    },
+  ] as const) {
+    assert.deepEqual(getServerDisplay(profile, route), expected)
+  }
+})
+
 test("World imports keep known fallback entries until the node publishes its routes", (t) => {
   const origin = "https://browser.example"
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window")

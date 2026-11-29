@@ -221,12 +221,11 @@ test("World connection labels show hosts and distinguish a relay instance from i
     lng: "en",
     resources: { en: { translation: en }, "zh-CN": { translation: zhCN } },
   })
-  for (const { route, short, full, zh } of [
+  for (const { route, english, chinese } of [
     {
       route: { kind: "direct", url: "wss://direct.test:8790/prefix" },
-      short: "direct direct.test:8790",
-      full: "direct direct.test:8790",
-      zh: "直连 direct.test:8790",
+      english: "Direct: direct.test:8790",
+      chinese: "直连：direct.test:8790",
     },
     {
       route: {
@@ -234,9 +233,8 @@ test("World connection labels show hosts and distinguish a relay instance from i
         entry: "https://entry.test",
         instance: "wss://entry.test/",
       },
-      short: "via entry.test",
-      full: "via entry.test",
-      zh: "经 entry.test",
+      english: "Relay: entry.test",
+      chinese: "中继：entry.test",
     },
     {
       route: {
@@ -244,25 +242,22 @@ test("World connection labels show hosts and distinguish a relay instance from i
         entry: "https://entry.test",
         instance: "wss://relay.test/prefix",
       },
-      short: "via relay.test",
-      full: "via relay.test (entry.test)",
-      zh: "经 relay.test（entry.test）",
+      english: "Relay: relay.test (entry.test)",
+      chinese: "中继：relay.test（entry.test）",
     },
     {
       route: { kind: "direct", url: "unparseable" },
-      short: "direct unparseable",
-      full: "direct unparseable",
-      zh: "直连 unparseable",
+      english: "Direct: unparseable",
+      chinese: "直连：unparseable",
     },
   ] as const) {
-    assert.equal(formatWorldConnectionRoute(route, i18n.getFixedT("en")), short)
     assert.equal(
-      formatWorldConnectionRoute(route, i18n.getFixedT("en"), true),
-      full
+      formatWorldConnectionRoute(route, i18n.getFixedT("en")),
+      english
     )
     assert.equal(
-      formatWorldConnectionRoute(route, i18n.getFixedT("zh-CN"), true),
-      zh
+      formatWorldConnectionRoute(route, i18n.getFixedT("zh-CN")),
+      chinese
     )
   }
 })

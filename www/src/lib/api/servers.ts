@@ -1,6 +1,8 @@
 import {
   parseWorldLink,
   connectionBudget,
+  getWorldRouteHost,
+  type WorldConnectionRoute,
   type WorldTarget,
 } from "./world-transport"
 import { persistentAtom } from "@nanostores/persistent"
@@ -172,22 +174,32 @@ export function parseServerInput(
   }
 }
 
-// 连接档案分别展示服务器名字与地址；还未连接过时使用链接公布的入口。
+// 节点地址用于标识服务器，连接地址优先取本次拨号命中的入口。
 export function getServerDisplay(
-  server: Pick<ServerEntry, "url" | "name" | "nodeAddr">
+  server: Pick<ServerEntry, "url" | "name" | "nodeAddr">,
+  route?: WorldConnectionRoute
 ) {
+  const isWorld = server.url.includes("#world=")
   let endpointURL = server.url
   let name = server.name
-  let address = server.nodeAddr
-  if (server.url.includes("#world=")) {
+  let nodeAddr = server.nodeAddr || undefined
+  if (isWorld) {
     const { target } = parseWorldLink(server.url)
     endpointURL = target.entries.direct_urls?.[0] ?? target.entries.relays![0]
     name ||= target.name
-    if (address === undefined && target.node && target.domain)
-      address = target.node + "@" + target.domain
+    if (!nodeAddr && target.node && target.domain)
+      nodeAddr = target.node + "@" + target.domain
   }
   const endpoint = new URL(endpointURL)
-  return { name: name || endpoint.hostname, address: address || endpoint.host }
+  const host = route
+    ? getWorldRouteHost(route.kind === "direct" ? route.url : route.instance)
+    : endpoint.host
+  return {
+    name: name || nodeAddr?.split("@", 1)[0] || endpoint.hostname,
+    nodeAddr,
+    host,
+    isWorld,
+  }
 }
 
 // 保存某个 serve 的 token；已有这一项就只换 token

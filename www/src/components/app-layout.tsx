@@ -364,7 +364,7 @@ function AppSidebar({
             </AnimatePresence>
           </div>
           <SidebarMenuButton
-            className="min-w-0 flex-1 pl-0 text-ui group-data-[collapsible=icon]:hidden"
+            className="min-w-0 flex-1 rounded-md px-2 text-ui group-data-[collapsible=icon]:hidden"
             render={
               <NavigationButton to={getServerPath(connection.getServerID())} />
             }

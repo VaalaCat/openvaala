@@ -373,9 +373,9 @@
       "incompatible": "Version mismatch"
     },
     "route": {
-      "direct": "direct {{host}}",
-      "relay": "via {{host}}",
-      "relayInstance": "via {{instance}} ({{entry}})"
+      "direct": "Direct: {{host}}",
+      "relay": "Relay: {{host}}",
+      "relayInstance": "Relay: {{instance}} ({{entry}})"
     },
     "servers": {
       "current": "Current",

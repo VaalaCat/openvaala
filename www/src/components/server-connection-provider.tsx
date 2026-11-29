@@ -464,11 +464,11 @@ function ConnectionGate({
       </StandalonePage>
     )
   if (serverID === undefined) {
-    const host = getServerDisplay(connection.entry).address
+    const { nodeAddr, host } = getServerDisplay(connection.entry)
     if (connection.entry.worldTarget && reason)
       return (
         <StandalonePage
-          title={t("connection.servers.offline", { name: serverLabel || host })}
+          title={t("connection.servers.offline", { name: serverLabel || nodeAddr || host })}
         >
           {fallbackActions}
         </StandalonePage>
@@ -482,7 +482,7 @@ function ConnectionGate({
         }
         description={
           state === "reconnecting" && !connection.entry.worldTarget
-            ? reason || t("connection.connecting.retrying", { host })
+            ? reason || t("connection.connecting.retrying", { host: nodeAddr || host })
             : undefined
         }
       >

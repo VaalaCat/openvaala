@@ -95,13 +95,14 @@ for (const scenario of ["standalone", "joined", "remote"] as const) {
     fixture,
   }) => {
     const directory = process.env.SIDEBAR_NAME_SHOTS
-    async function check(name: string, address: string) {
+    async function check(name: string, address: string, nodeAddr?: string) {
       for (const width of [1280, 390]) {
         await page.setViewportSize({ width, height: 844 })
         if (width === 390)
           await page.getByRole("button", { name: "切换侧栏" }).click()
         const header = page.locator("[data-server-connection-header]:visible")
-        await expect(header.getByRole("link")).toHaveText(name)
+        const serverName = header.getByRole("link")
+        await expect(serverName).toHaveText(name)
         const trigger = header.getByRole("button", { name: name + " · 已连接" })
         async function capture(state: string) {
           if (!directory) return
@@ -117,14 +118,29 @@ for (const scenario of ["standalone", "joined", "remote"] as const) {
         await expect
           .poll(async () => {
             const icon = await trigger.boundingBox()
-            const label = await header.getByRole("link").boundingBox()
+            const label = await serverName.boundingBox()
             return !!icon && !!label && icon.x + icon.width <= label.x + 0.5
           })
           .toBe(true)
         await capture("closed")
+        const defaultBackground = await serverName.evaluate(
+          (element) => getComputedStyle(element).backgroundColor
+        )
+        const text = serverName.getByText(name, { exact: true })
+        const defaultTextX = (await text.boundingBox())!.x
+        await serverName.hover()
+        await expect(serverName).not.toHaveCSS(
+          "background-color",
+          defaultBackground
+        )
+        await expect(serverName).toHaveCSS("padding-left", "8px")
+        await expect(serverName).toHaveCSS("padding-right", "8px")
+        const hoverTextX = (await text.boundingBox())!.x
+        expect(hoverTextX - (await serverName.boundingBox())!.x).toBeCloseTo(8)
+        expect(hoverTextX).toBeCloseTo(defaultTextX)
         await trigger.click()
         const row = page.getByRole("menuitemradio", {
-          name: name + " " + address,
+          name: [name, nodeAddr, address].filter(Boolean).join(" "),
           exact: true,
         })
         await expect(row).toBeChecked()
@@ -207,7 +223,8 @@ for (const scenario of ["standalone", "joined", "remote"] as const) {
             "studio",
             scenario === "remote"
               ? new URL(world.relay).host
-              : "bob@partner.test"
+              : new URL(world.url).host,
+            scenario === "joined" ? "bob@partner.test" : undefined
           )
           if (scenario === "remote") {
             await page.goto(new URL(world.link).origin)

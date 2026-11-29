@@ -362,9 +362,9 @@
       "incompatible": "版本不一致"
     },
     "route": {
-      "direct": "直连 {{host}}",
-      "relay": "经 {{host}}",
-      "relayInstance": "经 {{instance}}（{{entry}}）"
+      "direct": "直连：{{host}}",
+      "relay": "中继：{{host}}",
+      "relayInstance": "中继：{{instance}}（{{entry}}）"
     },
     "servers": {
       "current": "当前",
