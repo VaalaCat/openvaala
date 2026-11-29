@@ -48,7 +48,7 @@ export function ListSearch({
     <InputGroup>
       <InputGroupInput
         name="keyword"
-        className="px-2 text-ui"
+        className="pr-2 pl-[7px] text-ui"
         {...props}
         value={draft.value}
         onChange={(event) => {

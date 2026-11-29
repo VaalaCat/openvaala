@@ -351,12 +351,13 @@ function AppSidebar({
         data-server-connection-header=""
         className="h-10 justify-center px-2 py-0"
       >
-        <div className="flex min-w-0 items-center">
+        <div className="flex min-w-0 items-center rounded-md hover:bg-sidebar-accent">
           <div className="relative size-8 shrink-0">
             <AnimatePresence initial={false} mode="popLayout">
               {(!isMobile || openMobile) && (
                 <ServerConnectionControl
                   key="sidebar-server"
+                  className="hover:bg-transparent aria-expanded:bg-transparent dark:hover:bg-transparent"
                   layoutId={isMobile ? "server-connection" : undefined}
                   showTooltip={!isMobile}
                 />
@@ -364,7 +365,7 @@ function AppSidebar({
             </AnimatePresence>
           </div>
           <SidebarMenuButton
-            className="min-w-0 flex-1 rounded-md px-2 text-ui group-data-[collapsible=icon]:hidden"
+            className="min-w-0 flex-1 pl-0 text-ui hover:bg-transparent active:bg-transparent group-data-[collapsible=icon]:hidden"
             render={
               <NavigationButton to={getServerPath(connection.getServerID())} />
             }

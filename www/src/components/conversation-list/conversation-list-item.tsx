@@ -109,7 +109,7 @@ export function ConversationListItem({
           >
             {name}
           </OverflowTooltip>
-          <span className="flex min-h-4 items-center gap-2 pl-2">
+          <span className="flex min-h-4 items-center gap-2">
             <Tooltip>
               <TooltipTrigger
                 delay={600}

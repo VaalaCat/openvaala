@@ -1,7 +1,8 @@
 import { mkdir } from "node:fs/promises"
 import { hostname } from "node:os"
 import path from "node:path"
-import { expect, test } from "./fixture"
+import type { Locator } from "@playwright/test"
+import { expect, startConversation, test } from "./fixture"
 
 for (const health of ["available", "unreachable"] as const) {
   test(`same-origin Runtime shows token entry when health is ${health}`, async ({
@@ -96,6 +97,8 @@ for (const scenario of ["standalone", "joined", "remote"] as const) {
   }) => {
     const directory = process.env.SIDEBAR_NAME_SHOTS
     async function check(name: string, address: string, nodeAddr?: string) {
+      const conversation = "侧栏对齐验证"
+      await startConversation(page, conversation)
       for (const width of [1280, 390]) {
         await page.setViewportSize({ width, height: 844 })
         if (width === 390)
@@ -104,6 +107,21 @@ for (const scenario of ["standalone", "joined", "remote"] as const) {
         const serverName = header.getByRole("link")
         await expect(serverName).toHaveText(name)
         const trigger = header.getByRole("button", { name: name + " · 已连接" })
+        const sidebar = page.locator('[data-sidebar="sidebar"]:visible')
+        const serverRow = header.locator(":scope > div")
+        const newConversation = sidebar.getByRole("link", { name: "新对话" })
+        const contacts = sidebar.getByRole("link", { name: "联系人" })
+        const search = sidebar.getByRole("textbox", { name: "搜索对话" })
+        const searchBox = sidebar.locator('[data-slot="input-group"]')
+        const conversationRow = sidebar.getByRole("link", { name: conversation })
+        const settings = sidebar.getByRole("link", { name: "设置" })
+        async function expectX(element: Locator, x: number) {
+          await expect(element).toBeVisible()
+          const origin = (await sidebar.boundingBox())!.x
+          expect(
+            Math.abs((await element.boundingBox())!.x - origin - x)
+          ).toBeLessThanOrEqual(0.5)
+        }
         async function capture(state: string) {
           if (!directory) return
           await mkdir(directory, { recursive: true })
@@ -122,22 +140,63 @@ for (const scenario of ["standalone", "joined", "remote"] as const) {
             return !!icon && !!label && icon.x + icon.width <= label.x + 0.5
           })
           .toBe(true)
+        await page.mouse.move(width - 1, 0)
         await capture("closed")
-        const defaultBackground = await serverName.evaluate(
+        const defaultBackground = await serverRow.evaluate(
           (element) => getComputedStyle(element).backgroundColor
         )
         const text = serverName.getByText(name, { exact: true })
-        const defaultTextX = (await text.boundingBox())!.x
+        await expectX(text, 40)
         await serverName.hover()
-        await expect(serverName).not.toHaveCSS(
+        await expect(serverRow).not.toHaveCSS(
           "background-color",
           defaultBackground
         )
-        await expect(serverName).toHaveCSS("padding-left", "8px")
-        await expect(serverName).toHaveCSS("padding-right", "8px")
-        const hoverTextX = (await text.boundingBox())!.x
-        expect(hoverTextX - (await serverName.boundingBox())!.x).toBeCloseTo(8)
-        expect(hoverTextX).toBeCloseTo(defaultTextX)
+        await expectX(text, 40)
+        await expect(serverName).toHaveCSS(
+          "background-color",
+          "rgba(0, 0, 0, 0)"
+        )
+        await trigger.hover()
+        await expect(serverRow).not.toHaveCSS(
+          "background-color",
+          defaultBackground
+        )
+        await expect(trigger).toHaveCSS(
+          "background-color",
+          "rgba(0, 0, 0, 0)"
+        )
+        for (const frame of [
+          serverRow,
+          newConversation,
+          searchBox,
+          conversationRow,
+          settings,
+        ])
+          await expectX(frame, 8)
+        for (const content of [
+          trigger.locator("svg").first(),
+          newConversation.locator("svg"),
+          conversationRow.getByText(conversation, { exact: true }),
+          conversationRow.locator('[data-slot="status-dot"]'),
+          settings.locator("svg"),
+        ])
+          await expectX(content, 16)
+        const searchInset = await search.evaluate((input) => {
+          const style = getComputedStyle(input)
+          return parseFloat(style.paddingLeft) + parseFloat(style.borderLeftWidth)
+        })
+        const searchTextX = (await search.boundingBox())!.x + searchInset
+        expect(
+          Math.abs(searchTextX - (await sidebar.boundingBox())!.x - 16)
+        ).toBeLessThanOrEqual(0.5)
+        await expectX(newConversation.getByText("新对话", { exact: true }), 40)
+        await expectX(settings.getByText("设置", { exact: true }), 40)
+        if (await contacts.count()) {
+          await expectX(contacts, 8)
+          await expectX(contacts.locator("svg"), 16)
+          await expectX(contacts.getByText("联系人", { exact: true }), 40)
+        }
         await trigger.click()
         const row = page.getByRole("menuitemradio", {
           name: [name, nodeAddr, address].filter(Boolean).join(" "),
