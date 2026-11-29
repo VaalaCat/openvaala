@@ -1,0 +1,1 @@
+import{r as e}from"./clsx-C5NLMtLp.js";import{Ra as t,c as n,h as r}from"./paths-CWGcOiH2.js";var i=e();function a(){let e=r();return(0,i.jsx)(t,{to:n(e.getServerID()),replace:!0})}export{a as IndexPage};

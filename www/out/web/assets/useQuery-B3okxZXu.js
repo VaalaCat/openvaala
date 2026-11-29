@@ -1,0 +1,1 @@
+import{i as e,r as t}from"./request-error-C4aOwS5J.js";function n(n,r){return t(n,e,r)}export{n as t};
