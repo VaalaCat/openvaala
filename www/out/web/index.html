@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN" data-page-role="runtime">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OpenVaala</title>
+    <script>
+      // 白屏时等同源页面重新可达，再为这个历史条目刷新一次。
+      async function recoverPageModules() {
+        if (document.querySelector("#root main") || history.state?.retriedModules) return
+        history.replaceState({ ...history.state, retriedModules: true }, "")
+        for (let delay = 1000; ; delay = Math.min(delay * 2, 10000)) {
+          await new Promise((resolve) => setTimeout(resolve, delay))
+          if (document.querySelector("#root main")) return
+          const reachable = await fetch(location.pathname, {
+            cache: "no-store",
+          }).then((response) => response.ok, () => false)
+          if (reachable) {
+            if (!document.querySelector("#root main")) location.reload()
+            return
+          }
+        }
+      }
+      addEventListener("error", (event) => {
+        if (event.target instanceof HTMLScriptElement && event.target.type === "module")
+          recoverPageModules()
+      }, true)
+    </script>
+    <script type="module" crossorigin src="/web/v1/assets/index-D0fN93H7.js"></script>
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/clsx-C5NLMtLp.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/paths-Bgw361Nj.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/notify-5ASNJhCg.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/request-error-CYInr6cM.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/useInfiniteQuery-DjozGdpr.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/useQuery-BEa2bDTW.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/work-location-BNxS74a1.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/infiniteQueryOptions-Dfvzj6n2.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/mutationOptions-Dfvzj6n2.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/conversation-wGAwFDbW.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/terminal-session-DZT_0cdh.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/relative-time-Dla2aF2Z.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/ellipsis-Q7ngub7a.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/pencil-xOL-HCb5.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/alert-dialog-BdFQqz17.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/configuration-change-dialog-DmCshY85.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/conversation-actions-DgOQlgE2.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/chevron-right-RxOGyJHP.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/list-search-BUf7XQzl.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/users-C6SCeGmZ.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/LayoutGroup-BbSOqObg.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/AnimatePresence-o30L-2iS.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/use-mobile-BgbWdksh.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/skeleton-DLEREcHd.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/page-layout-DKkF81mP.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/infinite-list-Decmk-zA.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/list-empty-FstU4n0s.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/message-bubble-helpers-DIbwW-9N.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/world-67Gqzpj2.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/region-BjECuWZR-wEKcg1Cv.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/preload-helper-SuSd5vB7.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/react-D8tiUBUl.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/bot-B3uiqrwS.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/contact-list-D09cAtU5.js">
+    <link rel="stylesheet" crossorigin href="/web/v1/assets/index-DxMkauCG.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>
