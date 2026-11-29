@@ -11,11 +11,13 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/VaalaCat/openvaala/pkg/agent"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/mcpclient"
+	"github.com/VaalaCat/openvaala/pkg/prompt"
 )
 
 // TestLogConversationStopped 检查正常停止、ctx 取消和其他错误对应的日志级别和消息。
@@ -387,6 +389,45 @@ func TestValidateConversationConfigCandidateTools(t *testing.T) {
 				}
 			} else if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("validateConversationConfig() = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestRenderChatHistorySummaryLimit 检查摘要长度、正文保留顺序和外层标签。
+func TestRenderChatHistorySummaryLimit(t *testing.T) {
+	// 1. 列出丢弃旧条目、截取最新条目末尾两种情况。
+	for _, tt := range []struct {
+		name       string
+		latestText string
+		wantBody   string
+	}{
+		{name: "drop_earliest_entry", latestText: "最近的回复", wantBody: "[Assistant] 最近的回复"},
+		{
+			name:       "keep_suffix_of_oversized_latest_entry",
+			latestText: "截掉开头" + strings.Repeat("新", 100_000) + "末",
+			wantBody:   strings.Repeat("新", 99_999-utf8.RuneCountInString(prompt.FormatChatHistorySummary(""))) + "末",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// 2. 渲染历史并按外部 Agent 首条输入的格式检查完整输出。
+			var items []*defs.Item
+			for _, text := range []string{strings.Repeat("旧", 100_000), tt.latestText} {
+				items = append(items, &defs.Item{
+					Kind:        defs.ItemMessage,
+					ModelCallID: "reply",
+					Message: &defs.Message{Content: []*defs.Content{{
+						Kind: defs.ContentText,
+						Text: &defs.TextContent{Text: text},
+					}}},
+				})
+			}
+			body := renderChatHistorySummary(items)
+			summary := prompt.FormatChatHistorySummary(body)
+			if body != tt.wantBody || utf8.RuneCountInString(summary) > 100_000 ||
+				!strings.HasPrefix(summary, "<openvaala-chat-history-summary>") ||
+				!strings.HasSuffix(summary, "</openvaala-chat-history-summary>") {
+				t.Fatalf("summary has %d runes, want a complete block with %d body runes", utf8.RuneCountInString(summary), utf8.RuneCountInString(tt.wantBody))
 			}
 		})
 	}

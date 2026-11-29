@@ -167,11 +167,11 @@ test.describe("desktop", () => {
     const agents = page.getByRole("tabpanel", { name: "Agent", exact: true })
     await expect(agents.getByText("side-helper").first()).toBeVisible()
     await expect(agents.getByRole("link")).toHaveCount(0)
+    const messages = getPanelMessages(side)
+    await messages.getByRole("button", { name: "展开 1 条 Agent 消息", exact: true }).first().click()
+    await expect(messages.getByText("side-helper").first()).toBeVisible()
     await expect(
-      getPanelMessages(side).getByText("side-helper").first()
-    ).toBeVisible()
-    await expect(
-      getPanelMessages(side).getByRole("link", { name: /side-helper/ })
+      messages.getByRole("link", { name: /side-helper/ })
     ).toHaveCount(0)
     // 3. 来源对话里没有这个子 Agent，右栏的「主 Agent」又是链接。
     await side.getByRole("button", { name: /^从『.+』分出的旁支$/ }).click()

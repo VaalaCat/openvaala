@@ -1,13 +1,38 @@
 import { map } from "nanostores"
-import type { Content, ConversationID } from "./api/protocol.gen"
+import type {
+  Content,
+  ConversationID,
+  ExecutorSettings,
+  ExternalOptionSelection,
+  ModelSelection,
+  TurnID,
+} from "./api/protocol.gen"
+import { attachmentStatus } from "./attachments"
+import type { WorkLocationEdits } from "./work-location"
 
-// 新对话页的草稿身份，每个服务器一份；空 ID 不会和真实对话相同。
+// 每个服务器的普通新对话使用空 ID。
 export const newConversationDraftID: ConversationID = ""
-export type ConversationDraft = { content: Content[] }
+export type ConversationDraft = {
+  content: Content[]
+  model?: ModelSelection
+  externalOptions?: ExternalOptionSelection[]
+  workLocation?: WorkLocationEdits
+  workLocationPreset?: ExecutorSettings
+}
 const emptyDraft: ConversationDraft = { content: [] }
 
 // 每个对话未发送的完整内容；切换对话保留，刷新后清空。
 export const $drafts = map<Record<string, ConversationDraft>>({})
+
+// Fork 草稿以来源对话和截取轮区分，普通新对话仍用空 ID。
+export function getNewConversationDraftID(
+  forkFrom: ConversationID | null,
+  forkBefore: TurnID | null
+): ConversationID {
+  return forkFrom
+    ? JSON.stringify([forkFrom, forkBefore])
+    : newConversationDraftID
+}
 
 // 返回服务器和对话共同组成的草稿身份。
 export function getDraftKey(
@@ -18,14 +43,40 @@ export function getDraftKey(
   return JSON.stringify([serverID, conversationID])
 }
 
-// 写入对话草稿。
+// 更新对话草稿的指定字段。
 export function setDraft(
   serverID: string,
   conversationID: ConversationID,
-  draft: ConversationDraft
+  draft: Partial<ConversationDraft>
 ): void {
-  // 1. 替换这一份草稿。
-  $drafts.setKey(getDraftKey(serverID, conversationID), draft)
+  $drafts.setKey(getDraftKey(serverID, conversationID), {
+    ...getDraft(serverID, conversationID),
+    ...draft,
+  })
+}
+
+// 清除这一份草稿。
+export function clearDraft(
+  serverID: string,
+  conversationID: ConversationID
+): void {
+  $drafts.setKey(getDraftKey(serverID, conversationID), undefined)
+}
+
+// 转移整份草稿，并记下正在读取的内容之后写入的草稿身份。
+export function moveDraft(
+  serverID: string,
+  draftID: ConversationID,
+  targetID: ConversationID,
+  edits: Omit<ConversationDraft, "content">
+): void {
+  const draft = getDraft(serverID, draftID)
+  for (const item of draft.content) {
+    const attachment = attachmentStatus.get(item)
+    if (attachment?.loading) attachment.draftID = targetID
+  }
+  setDraft(serverID, targetID, { ...draft, ...edits })
+  clearDraft(serverID, draftID)
 }
 
 // 读取对话草稿。

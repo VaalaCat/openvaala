@@ -1033,7 +1033,7 @@ func TestOpenVaalaConversationManagement(t *testing.T) {
 					Conversation defs.Conversation `json:"conversation"`
 				}
 				client.callResult(t, "conversation/fork", map[string]any{"conversation_id": source.ID, "executor_settings": settings}, &forked)
-				if forked.Conversation.ID == "" || forked.Conversation.ID == source.ID || forked.Conversation.ForkedFromID != "" ||
+				if forked.Conversation.ID == "" || forked.Conversation.ID == source.ID || forked.Conversation.ForkedFromID != source.ID ||
 					!reflect.DeepEqual(forked.Conversation.ExecutorSettings, settings) {
 					t.Fatalf("forked = %+v, want a new conversation created with %+v", forked.Conversation, settings)
 				}

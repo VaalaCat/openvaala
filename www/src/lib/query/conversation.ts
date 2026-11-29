@@ -3,17 +3,19 @@ import {
   mutationOptions,
   queryOptions,
 } from "@tanstack/react-query"
-import type { QueryClient } from "@tanstack/react-query"
+import type { InfiniteData, QueryClient } from "@tanstack/react-query"
 import type { ServerConnection } from "../api/server-connection"
 import type {
-  Conversation,
   ConversationID,
   CreateConversationParams,
   ExecutorSettings,
+  ForkConversationParams,
   ListConversationsParams,
+  ListConversationsResult,
+  ModelSelection,
   RecordCursor,
+  Session,
   SubmitInputParams,
-  TurnID,
 } from "../api/protocol.gen"
 
 // 新对话固定用的 Agent，和 TUI 缺省的 run.agent_name 一致
@@ -68,6 +70,31 @@ export function recentConversationsOptions(connection: ServerConnection) {
   })
 }
 
+// 从分页对话列表或最近对话列表的缓存取一条记录。
+export function getCachedConversationListEntry(
+  client: QueryClient,
+  serverID: string,
+  conversationID: ConversationID
+) {
+  const entries = client.getQueriesData<
+    InfiniteData<ListConversationsResult> | ListConversationsResult
+  >({
+    queryKey: [serverID, "conversations"],
+    predicate: ({ queryKey }) =>
+      typeof queryKey[2] === "object" || queryKey[2] === "recent",
+  })
+  for (const [, list] of entries) {
+    if (!list) continue
+    const pages = "pages" in list ? list.pages : [list]
+    for (const page of pages) {
+      const entry = page.conversations?.find(
+        ({ conversation }) => conversation.id === conversationID
+      )
+      if (entry) return entry
+    }
+  }
+}
+
 // 新对话提交第一条输入、分叉、归档、删除、改标题、改 Executor 设置之后，所有条件下的对话列表和对话记录都过期
 function invalidateConversations(
   queryClient: QueryClient,
@@ -111,23 +138,29 @@ export function renameConversationOptions(connection: ServerConnection) {
   })
 }
 
-// 分叉带上来源对话的 Executor 设置；beforeTurnID 和 lastTurnID 最多给一个，都不给时复制到最后一条已保存的内容，包括还在运行的轮次已保存的部分
+// 分叉按草稿选好的工作位置建对话，截取位置和模型由草稿指定。
 export function forkConversationOptions(connection: ServerConnection) {
   return mutationOptions({
-    mutationFn: (variables: {
-      conversation: Conversation
-      beforeTurnID?: TurnID
-      lastTurnID?: TurnID
-    }) =>
-      connection.call("conversation/fork", {
-        conversation_id: variables.conversation.id,
-        before_turn_id: variables.beforeTurnID,
-        last_turn_id: variables.lastTurnID,
-        executor_settings: variables.conversation.executor_settings,
-      }),
+    mutationFn: (params: ForkConversationParams) =>
+      connection.call("conversation/fork", params),
     onSuccess: (_result, _variables, _onMutateResult, context) =>
       invalidateConversations(context.client, connection),
   })
+}
+
+// 原生会话使用保存的模型，外部会话用 Agent 名作为 Provider。
+export function getForkSourceModel(
+  session?: Session,
+  externalModel?: string
+): ModelSelection | undefined {
+  return session?.external
+    ? {
+        ref: {
+          provider_id: session.agent_name,
+          model_id: externalModel || "default",
+        },
+      }
+    : session?.model
 }
 
 export function archiveConversationOptions(connection: ServerConnection) {

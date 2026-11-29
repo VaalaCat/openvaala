@@ -2,10 +2,46 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { Conversation, ExecutorSettings } from "./api/protocol.gen"
 import {
+  formatConversationWorkLocationLabel,
   getConversationWorkLocation,
   getRecentDirectories,
   getWorkLocationSettings,
 } from "./work-location"
+
+test("conversation work location shows the last two directories and the full path", () => {
+  const cases = [
+    [
+      "local",
+      "/home/coder/code/openvaala-oss",
+      "code/openvaala-oss",
+      "/home/coder/code/openvaala-oss",
+    ],
+    [
+      "devbox",
+      "C:\\repos\\tools\\app\\",
+      "devbox:tools/app",
+      "devbox:C:\\repos\\tools\\app\\",
+    ],
+    ["", "app", "app", "app"],
+    ["local", "/", "/", "/"],
+  ] as const
+  for (const [executorID, directory, label, fullPath] of cases) {
+    assert.deepEqual(
+      formatConversationWorkLocationLabel({ executorID, directory }),
+      {
+        label,
+        fullPath,
+      }
+    )
+  }
+  assert.equal(
+    formatConversationWorkLocationLabel({
+      executorID: "devbox",
+      directory: "",
+    }),
+    undefined
+  )
+})
 
 function createConversation(executorSettings: ExecutorSettings): Conversation {
   return {

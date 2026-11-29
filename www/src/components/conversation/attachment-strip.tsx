@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react"
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { AnimatePresence, motion } from "motion/react"
 import {
   FileIcon,
@@ -6,6 +6,7 @@ import {
   FileCode,
   FileSpreadsheet,
   FileArchive,
+  GitForkIcon,
   XIcon,
 } from "lucide-react"
 import { useTranslation } from "react-i18next"
@@ -22,6 +23,12 @@ import { cn, formatByteSize } from "@/lib/utils"
 
 import { attachmentStatus } from "@/lib/attachments"
 
+export type ForkOrigin = {
+  title: string
+  rewind: boolean
+  onRemove(): void
+}
+
 function fileIcon(mime: string) {
   if (/csv|spreadsheet|excel/.test(mime)) return FileSpreadsheet
   if (/zip|gzip|tar|compressed|archive|7z/.test(mime)) return FileArchive
@@ -34,9 +41,11 @@ function fileIcon(mime: string) {
 export function AttachmentStrip({
   contents,
   onRemove,
+  forkOrigin,
 }: {
   contents: Content[]
   onRemove?: (item: Content) => void
+  forkOrigin?: ForkOrigin
 }) {
   const { t, i18n } = useTranslation()
   const ref = useRef<HTMLDivElement>(null)
@@ -49,6 +58,7 @@ export function AttachmentStrip({
     (attachmentStatus.get(last)?.id ?? last.file?.path ?? last.image?.data_url)
   const editable = !!onRemove
   const count = files.length
+  const hasForkOrigin = !!forkOrigin
   const previousCount = useRef(count)
   useLayoutEffect(() => {
     const node = ref.current
@@ -82,7 +92,7 @@ export function AttachmentStrip({
       node.removeEventListener("scroll", measure)
       node.removeEventListener("wheel", wheel)
     }
-  }, [count, lastKey, editable])
+  }, [count, lastKey, editable, hasForkOrigin])
   const mask = overflow
     ? `linear-gradient(to right, ${overflow === "left" || overflow === "both" ? "transparent,black 16px" : "black"}, ${overflow === "right" || overflow === "both" ? "black calc(100% - 16px), transparent" : "black"})`
     : undefined
@@ -97,38 +107,41 @@ export function AttachmentStrip({
         onRemove && "mx-3"
       )}
     >
+      {forkOrigin && (
+        <div className="group/attachment relative shrink-0">
+          <Tooltip>
+            <TooltipTrigger
+              delay={600}
+              closeOnClick
+              render={<span className="block" />}
+            >
+              <AttachmentCard
+                icon={<GitForkIcon className="size-4 shrink-0" />}
+                name={forkOrigin.title}
+                detail={t(
+                  forkOrigin.rewind
+                    ? "composer.rewindHistory"
+                    : "composer.forkHistory"
+                )}
+              />
+            </TooltipTrigger>
+            <TooltipContent className="text-caption wrap-anywhere">
+              {t("conversation.notice.forkedFrom", { title: forkOrigin.title })}
+            </TooltipContent>
+          </Tooltip>
+          <RemoveAttachmentButton
+            label={t("composer.removeForkHistory")}
+            onRemove={forkOrigin.onRemove}
+            showTooltip
+          />
+        </div>
+      )}
       <AnimatePresence initial={false}>
         {files.map((item, index) => {
           const status = attachmentStatus.get(item)
           const name = item.file?.name || item.image?.alt || t("composer.image")
           const size = item.file?.size ?? 0
           const Icon = fileIcon(item.file?.mime ?? "")
-          const card = (
-            <span
-              className={cn(
-                "flex h-10 max-w-50 items-center gap-2 rounded-sm bg-muted px-2",
-                !editable && "bg-background",
-                status?.error && "border border-destructive color-destructive"
-              )}
-            >
-              {status?.loading ? (
-                <LatticeLoader />
-              ) : (
-                <Icon className="size-4 shrink-0" />
-              )}
-              <span className="min-w-0">
-                <span className="block truncate text-caption">{name}</span>
-                <span
-                  className={cn(
-                    "block truncate text-caption",
-                    !status?.error && "color-muted"
-                  )}
-                >
-                  {status?.error || formatByteSize(size, i18n.language)}
-                </span>
-              </span>
-            </span>
-          )
           return (
             <motion.div
               key={status?.id ?? item.file?.path ?? index}
@@ -145,7 +158,10 @@ export function AttachmentStrip({
               }}
             >
               <div
-                className={cn("group/attachment relative", index > 0 && "ml-2")}
+                className={cn(
+                  "group/attachment relative",
+                  (index > 0 || hasForkOrigin) && "ml-2"
+                )}
               >
                 {item.image ? (
                   <ImagePreview
@@ -156,7 +172,21 @@ export function AttachmentStrip({
                 ) : (
                   <Tooltip disabled={!status?.error && !item.file?.path}>
                     <TooltipTrigger render={<span className="block" />}>
-                      {card}
+                      <AttachmentCard
+                        icon={
+                          status?.loading ? (
+                            <LatticeLoader />
+                          ) : (
+                            <Icon className="size-4 shrink-0" />
+                          )
+                        }
+                        name={name}
+                        detail={
+                          status?.error || formatByteSize(size, i18n.language)
+                        }
+                        editable={editable}
+                        failed={!!status?.error}
+                      />
                     </TooltipTrigger>
                     <TooltipContent className="text-caption wrap-anywhere">
                       {status?.error || item.file?.path}
@@ -164,20 +194,14 @@ export function AttachmentStrip({
                   </Tooltip>
                 )}
                 {onRemove && (
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="icon-xs"
-                    className="absolute top-0 right-0 size-4 p-0 opacity-0 group-hover/attachment:opacity-100 focus-visible:opacity-100"
-                    aria-label={
+                  <RemoveAttachmentButton
+                    label={
                       item.image
                         ? t("composer.removeImage", { name })
                         : t("externalSession.remove", { name })
                     }
-                    onClick={() => onRemove(item)}
-                  >
-                    <XIcon />
-                  </Button>
+                    onRemove={() => onRemove(item)}
+                  />
                 )}
               </div>
             </motion.div>
@@ -185,5 +209,72 @@ export function AttachmentStrip({
         })}
       </AnimatePresence>
     </div>
+  )
+}
+
+function AttachmentCard({
+  icon,
+  name,
+  detail,
+  editable = true,
+  failed = false,
+}: {
+  icon: ReactNode
+  name: string
+  detail: string
+  editable?: boolean
+  failed?: boolean
+}) {
+  return (
+    <span
+      className={cn(
+        "flex h-10 max-w-50 items-center gap-2 rounded-sm bg-muted px-2",
+        !editable && "bg-background",
+        failed && "border border-destructive color-destructive"
+      )}
+    >
+      {icon}
+      <span className="min-w-0">
+        <span className="block truncate text-caption">{name}</span>
+        <span
+          className={cn(
+            "block truncate text-caption",
+            !failed && "color-muted"
+          )}
+        >
+          {detail}
+        </span>
+      </span>
+    </span>
+  )
+}
+
+function RemoveAttachmentButton({
+  label,
+  onRemove,
+  showTooltip,
+}: {
+  label: string
+  onRemove(): void
+  showTooltip?: boolean
+}) {
+  const button = (
+    <Button
+      type="button"
+      variant="secondary"
+      size="icon-xs"
+      className="absolute top-0 right-0 size-4 p-0 opacity-0 group-hover/attachment:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
+      aria-label={label}
+      onClick={onRemove}
+    >
+      <XIcon />
+    </Button>
+  )
+  if (!showTooltip) return button
+  return (
+    <Tooltip>
+      <TooltipTrigger delay={600} render={button} />
+      <TooltipContent className="text-caption">{label}</TooltipContent>
+    </Tooltip>
   )
 }

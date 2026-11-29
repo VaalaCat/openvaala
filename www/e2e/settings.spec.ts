@@ -3,11 +3,13 @@ import { ServerConnection } from "../src/lib/api/server-connection"
 import { defaultAppearance } from "../src/lib/appearance/preferences"
 import {
   expect,
+  expandTurnProcess,
   getComposer,
   getNewConversationLink,
   getMessages,
   openTurnRaw,
   startConversation,
+  startConversationAtCurrentLocation,
   test,
 } from "./fixture"
 
@@ -123,14 +125,26 @@ test(
     const renamedRow = archive
       .getByRole("listitem")
       .filter({ hasText: "归档已改名" })
+    const archivedURL = page.url()
     await renamedRow.getByRole("button", { name: /的更多操作/ }).click()
     await page.getByRole("menuitem", { name: "分叉", exact: true }).click()
+    await expect(page).toHaveURL(/\/s\/[^/?]+\?q=.*&fork_from=/)
+    const forkSearch = new URL(page.url()).searchParams
+    expect(forkSearch.get("fork_from")).toBe(conversationID)
+    expect(forkSearch.has("archived_q")).toBe(false)
+    await expect(page.getByText("分叉历史", { exact: true })).toBeVisible()
+    await getComposer(page).fill("发送归档对话的分叉草稿")
+    await getComposer(page).press("Enter")
     await expect(page).toHaveURL(/\/c\/[^/?]+\?q=/)
     expect(new URL(page.url()).pathname).not.toBe(
       new URL(conversationURL).pathname
     )
-    expect(new URL(page.url()).searchParams.has("archived_q")).toBe(false)
+    expect([...new URL(page.url()).searchParams]).toEqual([
+      ["q", "侧栏保留验证"],
+    ])
     await page.goBack()
+    await page.goBack()
+    await expect(page).toHaveURL(archivedURL)
 
     // 4. 恢复不弹确认，立即回到侧栏；再次归档后删除复用同一确认框。
     await renamedRow.getByRole("button", { name: /的更多操作/ }).click()
@@ -169,7 +183,7 @@ test("fork_running_conversation_shows_the_running_turn_as_interrupted", async ({
   page,
   fixture,
 }) => {
-  // 1. 主对话停在受控命令上，从侧栏菜单分叉：新对话带着这一轮已保存的部分，这一轮显示已中断。
+  // 1. 主对话停在受控命令上，从侧栏打开草稿并发送：新对话带着这一轮已保存的部分，这一轮显示已中断。
   const gate = fixture.createCommandGate("fork-running")
   await fixture.replies(
     {
@@ -177,30 +191,40 @@ test("fork_running_conversation_shows_the_running_turn_as_interrupted", async ({
       tool: "bash",
       arguments: JSON.stringify({ command: `${gate.wait}; printf fork-done` }),
     },
+    { text: "分叉对话继续完成" },
     { text: "原对话继续完成" }
   )
   await fixture.openApp(page)
   await startConversation(page, "运行中分叉")
   const sourceURL = page.url()
   const sourceID = sourceURL.split("/c/")[1]
-  await expect(getMessages(page).getByText("分叉前已保存的回复")).toBeVisible()
+  const messages = getMessages(page)
+  await expect(
+    messages.getByRole("button", { name: /执行 1 次工具/ })
+  ).toBeVisible()
+  await expandTurnProcess(messages.locator("[data-turn-id]").first())
+  await expect(messages.getByText("分叉前已保存的回复")).toBeVisible()
   await expect(
     page.getByRole("button", { name: "中断", exact: true })
   ).toBeVisible()
   const sourceRow = page.locator(`[data-conversation-id="${sourceID}"]`)
   await sourceRow.getByRole("button", { name: /的更多操作/ }).click()
   await page.getByRole("menuitem", { name: "分叉", exact: true }).click()
-  await expect(page).not.toHaveURL(sourceURL)
-  await expect(page).toHaveURL(/\/c\/[^/?]+/)
+  await expect(page.getByText("分叉历史", { exact: true })).toBeVisible()
+  await startConversationAtCurrentLocation(page, "接着处理分叉对话")
   const forkID = new URL(page.url()).pathname.split("/c/")[1]
   expect(forkID).not.toBe(sourceID)
-  const messages = getMessages(page)
   await expect(messages.getByText("运行中分叉", { exact: true })).toBeVisible()
-  await expect(messages.getByText("分叉前已保存的回复")).toBeVisible()
+  await expect(messages.getByText("分叉对话继续完成")).toBeVisible()
   await expect(
     messages.locator('[data-turn-status="interrupted"]')
   ).toHaveCount(1)
+  await expect(messages.locator('[data-turn-status="completed"]')).toHaveCount(
+    1
+  )
   await expect(messages.locator('[data-turn-status="running"]')).toHaveCount(0)
+  await expandTurnProcess(messages.locator("[data-turn-id]").first())
+  await expect(messages.getByText("分叉前已保存的回复")).toBeVisible()
   await expect(
     page.getByRole("button", { name: "中断", exact: true })
   ).toHaveCount(0)

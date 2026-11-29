@@ -14,7 +14,6 @@ import {
   getArrayField,
   getNumberField,
   getStringField,
-  isCommandFailed,
   parseCommandResult,
   parseCommandState,
   stripAnsi,
@@ -42,7 +41,7 @@ const stopReasonKeys: Record<string, ParseKeys> = {
 // bash：详情显示「$ 命令」和带颜色的输出，执行中跟随 item/toolProgress，
 // 底部是退出码、停止原因和后台状态。命令非零退出时卡片按失败显示
 export function BashTool(props: ToolRendererProps) {
-  const { call, result, state, sync } = props
+  const { call, result, sync } = props
   const progress = useStore(sync.$toolProgress, { keys: [call.call_id] })[
     call.call_id
   ]
@@ -55,7 +54,6 @@ export function BashTool(props: ToolRendererProps) {
   return (
     <ToolCard
       {...props}
-      state={commandResult && isCommandFailed(commandResult) ? "failed" : state}
       argumentSummary={
         command && <span className="text-code">{getFirstLine(command)}</span>
       }
@@ -83,9 +81,6 @@ export function ReadCommandOutputTool(props: ToolRendererProps) {
   return (
     <ToolCard
       {...props}
-      state={
-        commandResult && isCommandFailed(commandResult) ? "failed" : props.state
-      }
       argumentSummary={
         commandID && <span className="text-code">{commandID}</span>
       }
@@ -143,9 +138,6 @@ export function StopCommandTool(props: ToolRendererProps) {
   return (
     <ToolCard
       {...props}
-      state={
-        commandState && isCommandFailed(commandState) ? "failed" : props.state
-      }
       argumentSummary={
         commandID && <span className="text-code">{commandID}</span>
       }

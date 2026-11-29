@@ -24,14 +24,19 @@ import {
   useSidebar,
 } from "@/components/ui/sidebar"
 import type { Conversation } from "@/lib/api/protocol.gen"
-import { getWorldSenderLabel, type WorldThreadBinding } from "@/lib/api/world"
+import type { WorldThreadBinding } from "@/lib/api/world"
 import { getConversationListSearch, getConversationPath } from "@/lib/paths"
 import { formatRelativeTime } from "@/lib/relative-time"
+import { cn } from "@/lib/utils"
 import {
   $conversationResults,
   getConversationResultKey,
   getConversationStatus,
 } from "@/lib/conversation-results"
+import {
+  formatConversationWorkLocationLabel,
+  getConversationWorkLocation,
+} from "@/lib/work-location"
 
 const conversationStatuses = {
   unknown: { tone: "neutral", labelKey: "conversationList.status.unknown" },
@@ -45,15 +50,13 @@ const conversationStatuses = {
   idle: { tone: "neutral", labelKey: "conversationList.status.idle" },
 } as const
 
-// 对话列表的一行显示标题和更新时间，点击打开对话。
+// 对话列表的一行显示标题、工作目录和更新时间，点击打开对话。
 export function ConversationListItem({
   conversation,
   threadBinding,
-  localDomain,
 }: {
   conversation: Conversation
   threadBinding?: WorldThreadBinding
-  localDomain?: string
 }) {
   const { t, i18n } = useTranslation()
   const connection = useServerConnection()
@@ -80,11 +83,14 @@ export function ConversationListItem({
     useMatch("/s/:serverID/c/:conversationID/*")?.params.conversationID ===
     conversation.id
   const name = conversation.title || t("conversationList.untitled")
+  const workLocation = formatConversationWorkLocationLabel(
+    getConversationWorkLocation(conversation)
+  )
   return (
     <SidebarMenuItem data-conversation-id={conversation.id}>
       <SidebarMenuButton
         isActive={isOpened}
-        className="conversation-list-button h-auto py-1 text-ui group-has-data-[sidebar=menu-action]/menu-item:pr-10"
+        className="conversation-list-button h-auto py-1 text-ui group-has-data-[sidebar=menu-action]/menu-item:pr-10 [&>span:last-child]:overflow-visible"
         render={
           <NavigationButton
             to={{
@@ -101,20 +107,45 @@ export function ConversationListItem({
         }
         onClick={() => setOpenMobile(false)}
       >
-        <span className="flex min-w-0 flex-col">
-          <OverflowTooltip
-            render={
-              <span className="conversation-list-title truncate text-table color-subtle" />
-            }
-          >
-            {name}
-          </OverflowTooltip>
-          <span className="flex min-h-4 items-center gap-2">
+        <span className="flex min-w-0 flex-1 flex-col">
+          <span className="flex min-w-0 items-center gap-1">
+            {threadBinding && (
+              <Tooltip>
+                <TooltipTrigger
+                  delay={600}
+                  closeOnClick
+                  render={
+                    <span
+                      className="inline-flex shrink-0 color-subtle"
+                      role="img"
+                      tabIndex={0}
+                      aria-label={t("conversationList.worldSource", {
+                        address: threadBinding.peer_addr,
+                      })}
+                    />
+                  }
+                >
+                  <MailIcon className="size-3.5 shrink-0" aria-hidden />
+                </TooltipTrigger>
+                <TooltipContent className="text-caption wrap-anywhere">
+                  {threadBinding.peer_addr}
+                </TooltipContent>
+              </Tooltip>
+            )}
+            <OverflowTooltip
+              render={
+                <span className="conversation-list-title min-w-0 flex-1 truncate text-table color-subtle" />
+              }
+            >
+              {name}
+            </OverflowTooltip>
+          </span>
+          <span className="flex min-h-4 min-w-0 items-center gap-1">
             <Tooltip>
               <TooltipTrigger
                 delay={600}
                 closeOnClick
-                render={<span className="inline-flex" />}
+                render={<span className="inline-flex shrink-0" />}
               >
                 <StatusDot
                   tone={tone}
@@ -126,24 +157,12 @@ export function ConversationListItem({
                 {statusLabel}
               </TooltipContent>
             </Tooltip>
-            {threadBinding && (
-              <Tooltip>
-                <TooltipTrigger
-                  delay={600}
-                  closeOnClick
-                  render={
-                    <span className="inline-flex min-w-0 items-center gap-1 text-caption color-subtle" />
-                  }
-                >
-                  <MailIcon className="size-3 shrink-0" aria-hidden />
-                  <span className="truncate">
-                    {getWorldSenderLabel(threadBinding.peer_addr, localDomain)}
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent className="text-caption wrap-anywhere">
-                  {threadBinding.peer_addr}
-                </TooltipContent>
-              </Tooltip>
+            {workLocation && (
+              <ConversationMetadataLabel
+                className="flex-1 color-muted"
+                label={workLocation.label}
+                fullText={workLocation.fullPath}
+              />
             )}
             {conversation.updated_at !== undefined && (
               <Tooltip>
@@ -151,7 +170,7 @@ export function ConversationListItem({
                   delay={600}
                   closeOnClick
                   render={
-                    <span className="max-w-full shrink-0 self-start truncate text-caption color-muted" />
+                    <span className="ml-auto max-w-[40%] min-w-0 shrink-0 truncate text-caption color-muted" />
                   }
                 >
                   {formatRelativeTime(conversation.updated_at, i18n.language)}
@@ -177,5 +196,44 @@ export function ConversationListItem({
         }
       />
     </SidebarMenuItem>
+  )
+}
+
+// 对话列表的路径单行显示，缩写或截断时显示完整文本。
+function ConversationMetadataLabel({
+  label,
+  fullText,
+  className,
+}: {
+  label: string
+  fullText: string
+  className?: string
+}) {
+  // 1. 缩写直接提示完整文本；没有缩写时只在实际截断时提示。
+  const labelClassName = cn("min-w-0 truncate text-caption", className)
+  if (label === fullText)
+    return (
+      <OverflowTooltip
+        delay={600}
+        closeOnClick
+        render={<span className={labelClassName} />}
+      >
+        {label}
+      </OverflowTooltip>
+    )
+
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        delay={600}
+        closeOnClick
+        render={<span className={labelClassName} tabIndex={0} />}
+      >
+        {label}
+      </TooltipTrigger>
+      <TooltipContent className="text-caption wrap-anywhere">
+        {fullText}
+      </TooltipContent>
+    </Tooltip>
   )
 }

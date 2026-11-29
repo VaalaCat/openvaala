@@ -29,11 +29,20 @@ import {
 import {
   useItemDisclosure,
   getToolActionLabel,
+  getToolCallState,
   getToolRenderer,
   type ToolCallState,
   type ToolRendererProps,
 } from "@/lib/item-renderers"
-import { getStringField } from "@/lib/tool-arguments"
+import {
+  getArrayField,
+  getStringField,
+  getToolArgumentPreview,
+  isTextResultTool,
+  normalizeToolName,
+  toolActionKeys,
+  unpackMCPToolContent,
+} from "@/lib/tool-arguments"
 
 // 工具真实状态的颜色和文案。
 const toolCallStates = {
@@ -54,9 +63,39 @@ const toolCallStates = {
 >
 
 // 工具卡：按工具名查 toolRenderers，交给对应工具的显示组件
-export function ToolCallView(props: ToolRendererProps) {
-  // 表里是模块级的组件，每次查到的是同一个，不会重建
-  return createElement(getToolRenderer(props.call.name), props)
+export function ToolCallView({
+  isStreaming,
+  isTurnRunning,
+  ...props
+}: Omit<ToolRendererProps, "state"> & {
+  isStreaming: boolean
+  isTurnRunning: boolean
+}) {
+  // 1. 解包 MCP 结果，用同一份内容判断状态并渲染卡片。
+  const { call, result } = props
+  const name = normalizeToolName(call.name)
+  const content = unpackMCPToolContent(name, result?.content)
+  const state = getToolCallState(
+    call,
+    result,
+    isStreaming,
+    isTurnRunning,
+    content
+  )
+  const blocks = Array.isArray(content)
+    ? content
+    : getArrayField(content, "content")
+  const showRawResult =
+    Object.hasOwn(toolActionKeys, name) &&
+    !isTextResultTool(name) &&
+    (typeof content === "string" ||
+      getStringField(blocks[0], "type") !== undefined)
+  return createElement(showRawResult ? ToolCard : getToolRenderer(name), {
+    ...props,
+    result:
+      result && content !== result.content ? { ...result, content } : result,
+    state,
+  })
 }
 
 // 工具 Item 在标题显示参数摘要，展开后显示完整参数、结果和来源。
@@ -104,14 +143,30 @@ export function ToolCard({
     interrupt_agent: CircleSlash,
     list_agents: Bot,
     read_session_history: History,
+    glob: Search,
+    grep: Search,
+    list_executors: Terminal,
+    list_agent_definitions: Bot,
+    get_agent_options: Bot,
+    set_agent_option: Bot,
+    reload_agent: Bot,
+    terminal_list: Terminal,
+    terminal_open: Terminal,
+    terminal_close: Terminal,
+    terminal_send_keys: Terminal,
+    terminal_capture: Terminal,
+    list_skills: FileText,
+    search_skills: Search,
+    get_skill: FileText,
   }
-  // 2. 完整参数排除专用详情已经展示的字段，结果按专用内容或 JSON 显示。
+  // 2. 完整参数排除专用详情已经展示的字段，结果按专用内容、原文或 JSON 显示。
   const value = parsedArguments.value
   const argumentDetails =
     value && typeof value === "object" && !Array.isArray(value)
       ? Object.fromEntries(
           Object.entries(value).filter(
-            ([field]) => !displayedArguments.includes(field)
+            ([field]) =>
+              field !== "toolSummary" && !displayedArguments.includes(field)
           )
         )
       : value
@@ -120,41 +175,44 @@ export function ToolCard({
     argumentDetails !== null &&
     (typeof argumentDetails !== "object" ||
       Object.keys(argumentDetails).length > 0)
-  const hasResult = result?.content !== undefined && result.content !== null
-  const details = parsedArguments.ok ? (
-    hasArguments || children || hasResult ? (
-      <>
-        {hasArguments && (
-          <DetailSection label={t("conversation.tool.arguments")}>
-            <JsonView
-              value={argumentDetails}
-              viewStateKey={viewKey + ":arguments"}
-            />
-          </DetailSection>
+  const argumentSection = parsedArguments.ok
+    ? hasArguments && (
+        <DetailSection label={t("conversation.tool.arguments")}>
+          <JsonView
+            value={argumentDetails}
+            viewStateKey={viewKey + ":arguments"}
+          />
+        </DetailSection>
+      )
+    : parsedArguments.raw && (
+        <RawArguments
+          text={parsedArguments.raw}
+          viewStateKey={viewKey + ":arguments"}
+        />
+      )
+  const content = result?.content
+  const resultSection =
+    children ??
+    (content != null && (
+      <DetailSection label={t("conversation.tool.result")}>
+        {typeof content === "string" ? (
+          <OutputBlock copyValue={content} viewStateKey={viewKey + ":result"}>
+            <pre className="code-padding text-code-reading whitespace-pre">
+              {content}
+            </pre>
+          </OutputBlock>
+        ) : (
+          <JsonView value={content} viewStateKey={viewKey + ":result"} />
         )}
-        {children ??
-          (result?.content !== undefined && result.content !== null && (
-            <DetailSection label={t("conversation.tool.result")}>
-              <JsonView
-                value={result.content}
-                viewStateKey={viewKey + ":result"}
-              />
-            </DetailSection>
-          ))}
-      </>
-    ) : undefined
-  ) : parsedArguments.raw ? (
-    <RawArguments
-      text={parsedArguments.raw}
-      viewStateKey={viewKey + ":arguments"}
-    />
-  ) : undefined
+      </DetailSection>
+    ))
   const error = result?.error
   const images = (result?.images ?? []).flatMap((image) =>
     image ? [image] : []
   )
   const hasDetails =
-    !!details ||
+    !!argumentSection ||
+    !!resultSection ||
     !!resultSummary ||
     !!target ||
     !!executor ||
@@ -167,9 +225,9 @@ export function ToolCard({
       data-tool-state={state}
     >
       <ItemHeader
-        icon={icons[call.name] ?? Wrench}
+        icon={icons[normalizeToolName(call.name)] ?? Wrench}
         title={getToolActionLabel(call.name, t)}
-        summary={argumentSummary}
+        summary={argumentSummary || getToolArgumentPreview(call.name, value, t)}
         status={
           state !== "succeeded" && labelKey ? (
             <ItemStatus state={state} label={t(labelKey)} />
@@ -202,7 +260,8 @@ export function ToolCard({
                 )}
               </div>
             )}
-            {details}
+            {argumentSection}
+            {resultSection}
             <ImagePreviewStrip
               images={images.map((image, index) => ({
                 key: String(index),

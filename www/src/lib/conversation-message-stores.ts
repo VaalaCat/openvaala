@@ -1,6 +1,10 @@
 import { computed, type ReadableAtom } from "nanostores"
 import type { ConversationSync } from "./api/conversation-sync"
 import { $rightPanelTab } from "./appearance/preferences"
+import {
+  $processAggregation,
+  defaultProcessAggregation,
+} from "./conversation-display"
 import { getMessageRows, type MessageRow } from "./item-renderers"
 
 // ConversationMessageStores 是一个 Sync 的消息展示行：阅读区和右栏调试页签共用
@@ -24,21 +28,25 @@ export function getConversationMessageStores(
   if (existing) return existing
   // 2. 从唯一消息源派生展示行，保留前一次行引用和历史页接缝。
   let firstKey: string | undefined
-  let previous: { rows: MessageRow[]; pageSeams: ReadonlySet<string> } = {
-    rows: [],
-    pageSeams: new Set(),
+  let previous = {
+    rows: emptyMessageRows,
+    pageSeams: new Set<string>(),
+    aggregation: defaultProcessAggregation,
   }
-  const $messageRows = computed(sync.$items, (items) => {
-    let pageSeams = previous.pageSeams
-    if (firstKey !== items[0]?.key) {
-      if (firstKey && items.some((view) => view.key === firstKey))
-        pageSeams = new Set([...pageSeams, firstKey])
-      firstKey = items[0]?.key
+  const $messageRows = computed(
+    [sync.$items, $processAggregation],
+    (items, aggregation) => {
+      let pageSeams = previous.pageSeams
+      if (firstKey !== items[0]?.key) {
+        if (firstKey && items.some((view) => view.key === firstKey))
+          pageSeams = new Set([...pageSeams, firstKey])
+        firstKey = items[0]?.key
+      }
+      const rows = getMessageRows(items, pageSeams, previous, aggregation)
+      previous = { rows, pageSeams, aggregation }
+      return rows
     }
-    const rows = getMessageRows(items, pageSeams, previous)
-    previous = { rows, pageSeams }
-    return rows
-  })
+  )
   // 3. 非调试页签不随消息正文更新。
   const $debugRows = computed([$messageRows, $rightPanelTab], (rows, tab) =>
     tab === "debug" ? rows : emptyMessageRows

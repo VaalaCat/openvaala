@@ -77,7 +77,7 @@ type Runtime interface {
 	ListConversations(ctx context.Context, request *dao.ListConversationsRequest) (storage.Page[dao.ConversationListEntry, dao.RecordCursor[defs.ConversationID]], error)
 	// SetConversationTitle 保存标题的前 256 个字符，已打开对话的订阅者会收到标题变化。
 	SetConversationTitle(ctx context.Context, request *SetConversationTitleRequest) error
-	// ForkConversation 复制已保存对话到指定轮次并打开分叉；没有可复制轮次时新建未保存对话，临时和未保存来源返回 ErrConversationNotFound；Ephemeral 时分叉写进内存库、不进对话列表。
+	// ForkConversation 按截取点给目标 Agent 继承历史并打开分叉；Ephemeral 时分叉写进内存库、不进对话列表。
 	ForkConversation(ctx context.Context, request *ForkConversationRequest) (defs.Conversation, error)
 	// SetConversationArchived 更新归档时间并返回记录，状态相同时不写入；临时和未保存对话返回 ErrConversationNotFound。
 	SetConversationArchived(ctx context.Context, request *SetConversationArchivedRequest) (defs.Conversation, error)
@@ -381,52 +381,66 @@ func (r *runtimeImpl) Run(ctx context.Context) error {
 
 // CreateConversation 创建并启动新对话。
 func (r *runtimeImpl) CreateConversation(ctx context.Context, request *CreateConversationRequest) (defs.Conversation, error) {
-	// 1. 新对话没有已存的 Executor 设置，传零值创建。
-	return r.createConversation(ctx, request, defs.ExecutorSettings{})
+	// 1. 解析外部模型引用。
+	definitions := r.definitions.Load().conversationDefinitions
+	resolved := resolveCreateModel(*request, definitions.Agents)
+	// 2. 创建对话，已保存的 Executor 设置传零值。
+	return r.createConversation(ctx, &resolved, defs.ExecutorSettings{}, definitions)
 }
 
-// createConversation 打开内存库，装配新对话并登记运行实例；storedSettings 是校验用的原设置，分叉时传来源的设置，新建时为零值。
-func (r *runtimeImpl) createConversation(ctx context.Context, request *CreateConversationRequest, storedSettings defs.ExecutorSettings) (defs.Conversation, error) {
-	// 1. 读取当前定义并打开新对话的内存库。
-	definitions := r.definitions.Load()
-	resolved := resolveCreateModel(*request, definitions.conversationDefinitions.Agents)
-	store, err := r.openUnsavedConversationStore(request.Ephemeral)
-	if err != nil {
-		return defs.Conversation{}, err
+// createConversation 选择存储、装配并启动新对话。
+func (r *runtimeImpl) createConversation(ctx context.Context, request *CreateConversationRequest, storedSettings defs.ExecutorSettings, definitions *conversation.ConversationDefinitions) (defs.Conversation, error) {
+	// 1. 原生历史摘要写入共享库，临时对话及待保存对话使用内存库。
+	isExternal := slices.ContainsFunc(definitions.Agents, func(agentDef *agent.AgentDefinition) bool {
+		return agentDef.Name == request.AgentName && agentDef.Type.IsExternal()
+	})
+	query, mutation := r.query, r.mutation
+	var store *unsavedConversationStore
+	if request.Ephemeral || isExternal || request.forkSummary == "" {
+		var err error
+		store, err = r.openUnsavedConversationStore(request.Ephemeral)
+		if err != nil {
+			return defs.Conversation{}, err
+		}
+		query, mutation = store.query, store.mutation
 	}
-	// 2. 按环境变量、Executor 设置和原设置装配对话；装配失败时关闭内存库。
+	// 2. 按目标 Agent、模型和 Executor 设置装配对话。
 	opt := &conversation.ConversationOpt{
 		DetachedConversations: r.query,
 		SessionTokenSecret:    r.opt.SessionTokenSecret,
 		ServerURL:             r.opt.ServerURL,
 		DataDirectory:         r.opt.DataDirectory,
-		InitialOptions:        resolved.InitialOptions,
+		InitialOptions:        request.InitialOptions,
 		Ephemeral:             request.Ephemeral,
 		ForkSummary:           request.forkSummary,
 		ForkedFromID:          request.forkedFromID,
 		Source:                request.Source,
 		ModelClient:           r.opt.ModelClient,
-		Query:                 store.query,
-		Mutation:              store.mutation,
-		Definitions:           definitions.conversationDefinitions,
+		Query:                 query,
+		Mutation:              mutation,
+		Definitions:           definitions,
 		Environment:           request.Environment,
 		MaxImageBytes:         r.opt.MaxImageBytes,
 		WithoutExecutors:      request.WithoutExecutors,
 	}
-	instance, err := conversation.CreateConversation(ctx, cmp.Or(request.ConversationID, defs.NewConversationID()), resolved.AgentName, resolved.Model, request.ExecutorSettings, storedSettings, opt)
+	instance, err := conversation.CreateConversation(ctx, cmp.Or(request.ConversationID, defs.NewConversationID()), request.AgentName, request.Model, request.ExecutorSettings, storedSettings, opt)
 	if err != nil {
-		return defs.Conversation{}, errors.Join(err, store.database.Close())
+		if store != nil {
+			err = errors.Join(err, store.database.Close())
+		}
+		return defs.Conversation{}, err
 	}
-	// 3. 只有新建外部根会话需要等首次绑定持久化；冷开订阅仍能立即取得恢复中快照。
+	// 3. 启动对话；外部根会话等待首次绑定。
 	var rootCreated chan error
-	if slices.ContainsFunc(definitions.conversationDefinitions.Agents, func(d *agent.AgentDefinition) bool {
-		return d.Name == resolved.AgentName && d.Type.IsExternal()
-	}) {
+	if isExternal {
 		rootCreated = make(chan error, 1)
 	}
 	result := r.startConversation(ctx, instance, store, nil, rootCreated)
 	if result.err != nil {
-		return defs.Conversation{}, errors.Join(result.err, store.database.Close())
+		if store != nil {
+			result.err = errors.Join(result.err, store.database.Close())
+		}
+		return defs.Conversation{}, result.err
 	}
 	if rootCreated != nil {
 		select {
@@ -817,68 +831,125 @@ func (r *runtimeImpl) handleConversationTitleChangeRequested(change *conversatio
 	change.reply <- err
 }
 
-// ForkConversation 按指定轮次复制已保存对话并打开分叉；临时分叉写进它自己的内存库。
+// ForkConversation 按指定轮次为目标 Agent 继承已保存的历史并打开分叉。
 func (r *runtimeImpl) ForkConversation(ctx context.Context, request *ForkConversationRequest) (defs.Conversation, error) {
-	// 1. 从共享库读取来源，读取当前定义并检查模型目录。
-	source, err := r.getSavedConversation(ctx, request.ConversationID)
+	// 1. 读取已保存的来源对话和选中的 Session。
+	sourceConversation, err := r.getSavedConversation(ctx, request.ConversationID)
 	if err != nil {
 		return defs.Conversation{}, err
 	}
-	definitions := r.definitions.Load()
-	sourceSession, err := r.GetSession(ctx, source.ID, cmp.Or(request.SourceSessionID, source.RootSessionID))
+	sourceSession, err := r.GetSession(ctx, sourceConversation.ID, cmp.Or(request.SourceSessionID, sourceConversation.RootSessionID))
 	if err != nil {
 		return defs.Conversation{}, err
 	}
+
+	// 2. 解析目标 Agent、模型和初始选项，临时分叉按目标定义检查。
+	runtimeDefs := r.definitions.Load()
+	definitions := runtimeDefs.conversationDefinitions
+	createRequest := CreateConversationRequest{
+		AgentName:        request.AgentName,
+		Model:            request.Model,
+		InitialOptions:   request.InitialOptions,
+		ConversationID:   request.ForkedConversationID,
+		ExecutorSettings: request.ExecutorSettings,
+		Environment:      request.Environment,
+		Ephemeral:        request.Ephemeral,
+		forkedFromID:     sourceConversation.ID,
+	}
+	if request.AgentName == "" || request.AgentName == request.Model.Ref.ProviderID {
+		createRequest = resolveCreateModel(createRequest, definitions.Agents)
+	}
+	_, isNativeModel := runtimeDefs.modelsByRef[createRequest.Model.Ref]
+	var usesDefaultAgent, inheritsSourceAgent bool
+	switch {
+	case createRequest.AgentName != "":
+	case sourceSession.External != nil && isNativeModel:
+		createRequest.AgentName = runtimeDefs.defaultAgentName
+		usesDefaultAgent = true
+	default:
+		createRequest.AgentName = sourceSession.AgentName
+		inheritsSourceAgent = true
+	}
+	index := slices.IndexFunc(definitions.Agents, func(agentDef *agent.AgentDefinition) bool {
+		return agentDef.Name == createRequest.AgentName
+	})
+	if index < 0 {
+		return defs.Conversation{}, fmt.Errorf("unknown agent %q", createRequest.AgentName)
+	}
+	targetAgentDef := definitions.Agents[index]
+	isTargetExternal := targetAgentDef.Type.IsExternal()
+	if usesDefaultAgent && isTargetExternal {
+		return defs.Conversation{}, fmt.Errorf("default agent %q is external, specify agent_name to select a native agent", targetAgentDef.Name)
+	}
+	if inheritsSourceAgent && sourceSession.External == nil && isTargetExternal {
+		return defs.Conversation{}, fmt.Errorf("agent %s type changed from %s to %s", sourceSession.AgentName, defs.AgentTypeNative, targetAgentDef.Type)
+	}
+	if isTargetExternal && request.Ephemeral && len(targetAgentDef.ACP.EphemeralParamOverwrite) == 0 {
+		return defs.Conversation{}, fmt.Errorf("agent %s does not support temporary sessions", targetAgentDef.Name)
+	}
+	if isTargetExternal && createRequest.Model.Ref != (defs.ModelRef{}) {
+		return defs.Conversation{}, fmt.Errorf("model %s belongs to a different agent than %s", createRequest.Model.Ref, targetAgentDef.Name)
+	}
+	if !isTargetExternal && createRequest.Model == (defs.ModelSelection{}) && targetAgentDef.Name == sourceSession.AgentName {
+		createRequest.Model = sourceSession.Model
+	}
+
+	// 3. 原生历史直接读对话库；外部历史打开来源并等待回放。跨后端或外部目标使用历史正文。
+	sourceQuery := r.query
 	if sourceSession.External != nil {
-		if request.Ephemeral && !slices.ContainsFunc(definitions.conversationDefinitions.Agents, func(d *agent.AgentDefinition) bool {
-			return d.Name == sourceSession.AgentName && d.ACP != nil && len(d.ACP.EphemeralParamOverwrite) > 0
-		}) {
-			return defs.Conversation{}, fmt.Errorf("agent %s does not support temporary sessions", sourceSession.AgentName)
-		}
-		if ref := request.Model.Ref; ref != (defs.ModelRef{}) && ref.ProviderID != sourceSession.AgentName {
-			return defs.Conversation{}, errors.New("cannot switch agent in an existing session")
-		}
-		running, err := r.getOrOpenConversation(ctx, &OpenConversationRequest{ConversationID: source.ID})
+		running, err := r.getOrOpenConversation(ctx, &OpenConversationRequest{ConversationID: sourceConversation.ID})
 		if err != nil {
 			return defs.Conversation{}, err
 		}
-		query, _, err := running.conversation.GetSessionHistoryDAO(ctx, sourceSession.ID, true)
+		sourceQuery, _, err = running.conversation.GetSessionHistoryDAO(ctx, sourceSession.ID, true)
 		if err != nil {
 			return defs.Conversation{}, err
 		}
-		model := request.Model
-		if model.Ref == (defs.ModelRef{}) {
+		if isTargetExternal && targetAgentDef.Name == sourceSession.AgentName && request.Model == (defs.ModelSelection{}) &&
+			!slices.ContainsFunc(createRequest.InitialOptions, func(option defs.ExternalOptionSelection) bool { return option.Kind == "model" }) {
 			options, _ := running.conversation.GetLiveExternalOptions(sourceSession.ID)
-			if options.Model != nil {
-				model.Ref = defs.ModelRef{ProviderID: sourceSession.AgentName, ModelID: options.Model.CurrentValue}
+			if options.Model != nil && options.Model.CurrentValue != "" && options.Model.CurrentValue != "default" {
+				createRequest.InitialOptions = append(slices.Clone(createRequest.InitialOptions), defs.ExternalOptionSelection{
+					Kind:  "model",
+					Value: options.Model.CurrentValue,
+				})
 			}
 		}
-		summary, err := conversation.GetForkHistorySummary(ctx, query, sourceSession, request.BeforeTurnID, request.LastTurnID)
+	}
+
+	// 4. 涉及外部 Agent 的分叉用历史正文创建，外部目标继承来源绑定的工作位置。
+	if sourceSession.External != nil || isTargetExternal {
+		createRequest.forkSummary, err = conversation.GetForkHistorySummary(ctx, sourceQuery, sourceSession, request.BeforeTurnID, request.LastTurnID)
 		if err != nil && !errors.Is(err, conversation.ErrNothingToFork) {
 			return defs.Conversation{}, err
 		}
-		settings := request.ExecutorSettings
-		if settings.DefaultExecutorID == "" {
-			settings.DefaultExecutorID = sourceSession.External.ExecutorID
-			settings.WorkspaceDirectories = maps.Clone(settings.WorkspaceDirectories)
-			if settings.WorkspaceDirectories == nil {
-				settings.WorkspaceDirectories = map[string]string{}
-			}
-			if settings.WorkspaceDirectories[sourceSession.External.ExecutorID] == "" {
-				settings.WorkspaceDirectories[sourceSession.External.ExecutorID] = sourceSession.External.Cwd
+		if external := sourceSession.External; isTargetExternal && external != nil && createRequest.ExecutorSettings.DefaultExecutorID == "" {
+			settings := &createRequest.ExecutorSettings
+			settings.DefaultExecutorID = external.ExecutorID
+			if settings.WorkspaceDirectories[external.ExecutorID] == "" {
+				settings.WorkspaceDirectories = maps.Clone(settings.WorkspaceDirectories)
+				if settings.WorkspaceDirectories == nil {
+					settings.WorkspaceDirectories = make(map[string]string)
+				}
+				settings.WorkspaceDirectories[external.ExecutorID] = external.Cwd
 			}
 		}
-		return r.createConversation(ctx, &CreateConversationRequest{
-			ConversationID: request.ForkedConversationID, AgentName: sourceSession.AgentName, Model: model, Environment: request.Environment,
-			ExecutorSettings: settings, Ephemeral: request.Ephemeral, forkSummary: summary, forkedFromID: source.ID,
-		}, source.ExecutorSettings)
+		return r.createConversation(ctx, &createRequest, sourceConversation.ExecutorSettings, definitions)
 	}
-	// 2. 选择分叉写到哪里：临时分叉打开独立内存库，普通分叉写共享库。
+
+	// 5. 原生分叉复制 Item 和 Turn，临时分叉使用自己的内存库。
 	target := &conversation.ConversationOpt{
+		Ephemeral:             request.Ephemeral,
 		DetachedConversations: r.query,
+		SessionTokenSecret:    r.opt.SessionTokenSecret,
+		ServerURL:             r.opt.ServerURL,
+		DataDirectory:         r.opt.DataDirectory,
+		ModelClient:           r.opt.ModelClient,
 		Query:                 r.query,
 		Mutation:              r.mutation,
-		Definitions:           definitions.conversationDefinitions,
+		Definitions:           definitions,
+		Environment:           request.Environment,
+		MaxImageBytes:         r.opt.MaxImageBytes,
 	}
 	var store *unsavedConversationStore
 	if request.Ephemeral {
@@ -887,54 +958,32 @@ func (r *runtimeImpl) ForkConversation(ctx context.Context, request *ForkConvers
 		}
 		target.Query, target.Mutation = store.query, store.mutation
 	}
-	// 3. 按请求截取点复制来源 Session，来源固定从共享库读；失败时关闭临时分叉的内存库。
+
 	forked, err := conversation.ForkConversation(ctx, &conversation.ForkConversationRequest{
-		Source:               source,
-		SourceQuery:          r.query,
+		Source:               sourceConversation,
+		SourceQuery:          sourceQuery,
 		SourceSession:        sourceSession,
 		ForkedConversationID: request.ForkedConversationID,
 		BeforeTurnID:         request.BeforeTurnID,
 		LastTurnID:           request.LastTurnID,
-		Model:                request.Model,
+		AgentName:            targetAgentDef.Name,
+		Model:                createRequest.Model,
 		ExecutorSettings:     request.ExecutorSettings,
 	}, target)
 	if err != nil && store != nil {
 		err = errors.Join(err, store.database.Close())
 	}
-	// 4. 截取点之前没有轮次时，沿用来源 Agent 和模型创建未保存对话；新对话是否临时跟着请求走。
+	// 6. 截取点之前没有历史时创建未保存的对话。
 	if errors.Is(err, conversation.ErrNothingToFork) {
-		model := request.Model
-		if model == (defs.ModelSelection{}) {
-			model = sourceSession.Model
-		}
-		return r.createConversation(ctx, &CreateConversationRequest{
-			ConversationID:   request.ForkedConversationID,
-			AgentName:        sourceSession.AgentName,
-			Model:            model,
-			ExecutorSettings: request.ExecutorSettings,
-			Environment:      request.Environment,
-			Ephemeral:        request.Ephemeral,
-		}, source.ExecutorSettings)
+		return r.createConversation(ctx, &createRequest, sourceConversation.ExecutorSettings, definitions)
 	}
 	if err != nil {
 		return defs.Conversation{}, err
 	}
-	// 5. 临时分叉用自己的内存库装配并登记，写入补齐的设置；任一步失败都关闭内存库。
-	if request.Ephemeral {
-		opt := &conversation.ConversationOpt{
-			Ephemeral:             true,
-			DetachedConversations: r.query,
-			SessionTokenSecret:    r.opt.SessionTokenSecret,
-			ServerURL:             r.opt.ServerURL,
-			DataDirectory:         r.opt.DataDirectory,
-			ModelClient:           r.opt.ModelClient,
-			Query:                 store.query,
-			Mutation:              store.mutation,
-			Definitions:           definitions.conversationDefinitions,
-			Environment:           request.Environment,
-			MaxImageBytes:         r.opt.MaxImageBytes,
-		}
-		instance, err := conversation.GetConversation(ctx, forked, source.ExecutorSettings, opt)
+
+	// 7. 装配并登记复制出的分叉，同时保存补齐后的 Executor 设置。
+	if store != nil {
+		instance, err := conversation.GetConversation(ctx, forked, sourceConversation.ExecutorSettings, target)
 		if err != nil {
 			return defs.Conversation{}, errors.Join(err, store.database.Close())
 		}
@@ -945,12 +994,11 @@ func (r *runtimeImpl) ForkConversation(ctx context.Context, request *ForkConvers
 		}
 		return result.record, nil
 	}
-	// 6. 按请求设置打开分叉，登记时写入补齐的设置；已被别人打开时返回运行实例的记录，不删除分叉。
-	result := r.openConversation(ctx, forked, source.ExecutorSettings, request.Environment, true)
+	result := r.openConversation(ctx, forked, sourceConversation.ExecutorSettings, request.Environment, true)
 	if errors.Is(result.err, errConversationAlreadyOpen) {
 		return result.runningConversation.getRecord(ctx)
 	}
-	// 7. 其余打开错误时删除复制出的记录与历史，删除失败只记日志。
+	// 8. 其余打开错误时删除复制出的记录与历史，删除失败只记日志。
 	if result.err != nil {
 		if err := r.mutation.DeleteConversation(context.WithoutCancel(ctx), forked.ID); err != nil {
 			telemetry.GetLogger(ctx).Warn("delete forked conversation failed", "error", err)

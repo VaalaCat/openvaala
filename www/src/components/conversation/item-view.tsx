@@ -3,34 +3,32 @@ import {
   TooltipTrigger,
   TooltipContent,
 } from "@/components/ui/tooltip"
-import { createElement, memo, useState } from "react"
+import { createElement, memo } from "react"
 import { RotateCcwIcon } from "lucide-react"
-import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { useTranslation } from "react-i18next"
 import { useNavigate } from "react-router"
 import { CopyButton } from "@/components/base/copy-button"
-import { useServerConnection } from "@/components/server-connection-provider"
 import { Button } from "@/components/ui/button"
 import { getContentText } from "@/lib/api/conversation-items"
 import { cn } from "@/lib/utils"
-import { setDraft } from "@/lib/drafts"
+import {
+  $drafts,
+  getDraftKey,
+  getNewConversationDraftID,
+  setDraft,
+} from "@/lib/drafts"
 import {
   getItemRenderer,
   getMessageSource,
   type ItemRendererProps,
 } from "@/lib/item-renderers"
-import { notifyFailure, notifySuccess } from "@/lib/notify"
-import { getConversationPath } from "@/lib/paths"
-import {
-  conversationOptions,
-  forkConversationOptions,
-} from "@/lib/query/conversation"
+import { getServerPath } from "@/lib/paths"
+import { getForkSourceModel } from "@/lib/query/conversation"
 
 // 一条 Item 按 kind 显示；用户正文和各轮最后有文字的已保存模型回复可复制，主 Session 用户消息可重来。
 export const ItemView = memo(function ItemView({
   view,
   toolResult,
-  isProgressMessage,
   sync,
   isSubSession,
   copyReply = false,
@@ -53,7 +51,6 @@ export const ItemView = memo(function ItemView({
       {createElement(getItemRenderer(view.item.kind), {
         view,
         toolResult,
-        isProgressMessage,
         sync,
       })}
       {(copyValue || canRewind) && (
@@ -77,45 +74,38 @@ export const ItemView = memo(function ItemView({
   )
 })
 
-// 「从这里重来」：分叉出一个只有这条输入之前各轮的新对话，跳过去，并把这条输入的文字放进新对话的输入框
+// 「从这里重来」：在新对话草稿里预填原输入，把截取位置记在地址里。
 function RewindButton({
   view,
   sync,
 }: Pick<ItemRendererProps, "view" | "sync">) {
   const { t } = useTranslation()
-  const connection = useServerConnection()
   const navigate = useNavigate()
-  const queryClient = useQueryClient()
-  const fork = useMutation(forkConversationOptions(connection))
-  const [isRewinding, setIsRewinding] = useState(false)
-  async function handleRewind() {
-    setIsRewinding(true)
-    try {
-      // 1. 分叉要带上来源对话的 Executor 设置，先读对话记录。
-      const { conversation } = await queryClient.fetchQuery(
-        conversationOptions(connection, sync.conversationID)
-      )
-      const forked = await fork.mutateAsync({
-        conversation,
-        beforeTurnID: view.turnID,
-      })
-      // 2. 输入的文字写进新对话的草稿，再跳过去。
-      const contents = (view.item.message?.content ?? []).flatMap((each) =>
+  function handleRewind() {
+    const draftID = getNewConversationDraftID(sync.conversationID, view.turnID)
+    if (!$drafts.get()[getDraftKey(sync.serverID, draftID)]) {
+      const content = (view.item.message?.content ?? []).flatMap((each) =>
         each ? [each] : []
       )
-      setDraft(sync.serverID, forked.conversation.id, { content: contents })
-      notifySuccess(t("conversation.rewind.success"))
-      void navigate({
-        pathname: getConversationPath(
-          connection.getServerID(),
-          forked.conversation.id
-        ),
-      })
-    } catch (error) {
-      notifyFailure(error, t)
-    } finally {
-      setIsRewinding(false)
+      setDraft(sync.serverID, draftID, { content })
     }
+    void navigate(
+      {
+        pathname: getServerPath(sync.serverID),
+        search: new URLSearchParams({
+          fork_from: sync.conversationID,
+          fork_before: view.turnID,
+        }).toString(),
+      },
+      {
+        state: {
+          forkModel: getForkSourceModel(
+            sync.$sessions.get()[sync.getFollowedSessionID()]?.session,
+            sync.$externalState.get().options?.model?.current_value
+          ),
+        },
+      }
+    )
   }
   return (
     <Tooltip>
@@ -125,10 +115,8 @@ function RewindButton({
             variant="ghost"
             size="icon"
             className="color-muted"
-            disabled={isRewinding}
             aria-label={t("conversation.rewind.action")}
-            onClick={() => void handleRewind()}
-            focusableWhenDisabled
+            onClick={handleRewind}
           />
         }
       >

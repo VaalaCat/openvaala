@@ -317,7 +317,11 @@
       "sessionCount_other": "{{count}} sessions",
       "itemCount_one": "{{count}} history item",
       "itemCount_other": "{{count}} history items",
-      "moreHistory": "More history available"
+      "moreHistory": "More history available",
+      "defaultDirectory": "Default directory",
+      "recentConversations": "Recent conversations",
+      "nextCursor": "Next cursor: {{cursor}}",
+      "turnID": "Turn ID"
     },
     "errors": {
       "noModel": "Delivered. The Agent did not run because no model is configured.",
@@ -601,7 +605,9 @@
           "userSteer": "User added input",
           "subagentResult": "Sub-agent has a result",
           "agentMessage": "Agent message arrived",
-          "timeout": "Wait timed out"
+          "timeout": "Wait timed out",
+          "noRunningSubagents": "No sub-agents are running",
+          "noActiveTurn": "No active turn"
         },
         "interrupt": {
           "cancelRequested": "Cancel requested",
@@ -618,7 +624,42 @@
           "stopped": "stopped"
         },
         "pendingInputs_one": "{{count}} queued input",
-        "pendingInputs_other": "{{count}} queued inputs"
+        "pendingInputs_other": "{{count}} queued inputs",
+        "truncated": "Partial results; {{total}} matched",
+        "cacheWrite": "Cache write",
+        "reasoningTokens": "Reasoning"
+      },
+      "completed": "Completed",
+      "executor": {
+        "refreshTools": "Refresh tools",
+        "count_one": "{{count}} executor",
+        "count_other": "{{count}} executors",
+        "defaultID": "Default: {{id}}",
+        "dynamic": "Dynamically registered"
+      },
+      "search": {
+        "paths_one": "{{count}} path",
+        "paths_other": "{{count}} paths",
+        "matches_one": "{{count}} match",
+        "matches_other": "{{count}} matches",
+        "truncated": "Results truncated",
+        "empty": "No matches"
+      },
+      "options": {
+        "groups_one": "{{count}} option group",
+        "groups_other": "{{count}} option groups",
+        "selected": "Selected"
+      },
+      "terminal": {
+        "count_one": "{{count}} terminal",
+        "count_other": "{{count}} terminals",
+        "lines_one": "Last {{count}} line",
+        "lines_other": "Last {{count}} lines",
+        "keys": "Keys"
+      },
+      "skill": {
+        "count_one": "{{count}} skill",
+        "count_other": "{{count}} skills"
       }
     },
     "panel": {
@@ -686,14 +727,28 @@
         "wait_agent": "Wait for message",
         "interrupt_agent": "Interrupt task",
         "list_agents": "List agents",
-        "read_session_history": "Read history"
+        "read_session_history": "Read history",
+        "list_executors": "List executors",
+        "list_agent_definitions": "List agent definitions",
+        "get_agent_options": "Get agent options",
+        "set_agent_option": "Set agent option",
+        "reload_agent": "Reload agent",
+        "terminal_list": "List terminals",
+        "terminal_open": "Open terminal",
+        "terminal_close": "Close terminal",
+        "terminal_send_keys": "Send terminal keys",
+        "terminal_capture": "Read terminal output",
+        "list_skills": "List skills",
+        "search_skills": "Search skills",
+        "get_skill": "Read skill"
       },
       "earlierFailure": "A tool call in this group failed",
-      "updates": "Progress replies",
       "tools_one": "{{count}} tool call",
       "tools_other": "{{count}} tool calls",
       "reasoning_one": "{{count}} reasoning step",
       "reasoning_other": "{{count}} reasoning steps",
+      "agentMessages_one": "{{count}} agent message",
+      "agentMessages_other": "{{count}} agent messages",
       "countsSeparator": ", ",
       "preview": "{{action}} {{detail}}",
       "preparing": "Preparing: {{action}}",
@@ -720,6 +775,7 @@
     "newConversation": "New conversation",
     "untitled": "New conversation",
     "search": "Search conversations",
+    "worldSource": "World source: {{address}}",
     "sourceFilter": {
       "label": "Filter conversations by source",
       "local": "Local conversations",
@@ -788,6 +844,9 @@
     "send": "Send",
     "interrupt": "Stop",
     "removeImage": "Remove image “{{name}}”",
+    "forkHistory": "Forked history",
+    "rewindHistory": "Rewind before this turn",
+    "removeForkHistory": "Remove forked history",
     "attachmentsTooLarge": "Attachments can't exceed 10MB in total",
     "disconnected": "Disconnected, reconnecting",
     "skills": "Skills",
@@ -871,6 +930,12 @@
   },
   "settings": {
     "title": "Settings",
+    "processAggregation": {
+      "title": "Process aggregation",
+      "description": "Selected items are grouped into the turn process block; unchecked items are shown on their own.",
+      "tools": "Tool calls",
+      "agentMessages": "Agent messages"
+    },
     "appearance": {
       "color": "Theme color",
       "stone": "Stone",

@@ -181,7 +181,7 @@ type conversationImpl struct {
 // ConversationOpt 是对话整个生命周期都不变的依赖，加上建对话时的定义。
 type ConversationOpt struct {
 	Ephemeral bool
-	// ForkSummary 只移交给外部根会话的第一个运行实例。
+	// ForkSummary 是继承的历史正文：原生根会话存入日志，外部根会话随首次输入发送。
 	ForkSummary  string
 	ForkedFromID defs.ConversationID
 	Source       defs.ConversationSource
@@ -257,7 +257,7 @@ func CreateConversation(ctx context.Context, conversationID defs.ConversationID,
 		closeWorkspaces(ctx, config.workspaces)
 		return nil, err
 	}
-	// 3. 保存根 Session 并读回存储分配的更新时间，再登记对话。
+	// 3. 保存根 Session，读回存储分配的更新时间。
 	if err := opt.Mutation.SetSession(ctx, root); err != nil {
 		closeWorkspaces(ctx, config.workspaces)
 		return nil, fmt.Errorf("create Conversation %s root %s: %w", record.ID, root.ID, err)
@@ -268,6 +268,19 @@ func CreateConversation(ctx context.Context, conversationID defs.ConversationID,
 		return nil, fmt.Errorf("read saved root Session %s: %w", record.RootSessionID, err)
 	}
 	c.sessionRecords.Store(root.ID, root)
+	// 4. 保存原生根会话的首条历史摘要，或设置外部根会话首次输入的摘要，再保存对话记录。
+	if opt.ForkSummary != "" {
+		if root.External != nil {
+			c.forkSummary = prompt.FormatChatHistorySummary(opt.ForkSummary)
+		} else if _, err := opt.Mutation.AppendItems(ctx, record.ID, root.ID, &defs.Item{
+			ID:             defs.NewItemID(),
+			Kind:           defs.ItemContextSummary,
+			ContextSummary: &defs.ContextSummary{Text: opt.ForkSummary},
+		}); err != nil {
+			closeWorkspaces(ctx, config.workspaces)
+			return nil, fmt.Errorf("save fork history of Session %s: %w", root.ID, err)
+		}
+	}
 	if err := opt.Mutation.SetConversation(ctx, record); err != nil {
 		closeWorkspaces(ctx, config.workspaces)
 		return nil, fmt.Errorf("create Conversation %s; root %s saved: %w", record.ID, root.ID, err)
@@ -322,7 +335,6 @@ func newConversation(record defs.Conversation, records []defs.Session, opt *Conv
 		return nil, err
 	}
 	c := &conversationImpl{
-		forkSummary:         opt.ForkSummary,
 		opt:                 *opt,
 		id:                  record.ID,
 		rootSessionID:       record.RootSessionID,

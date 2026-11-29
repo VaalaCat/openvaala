@@ -24,18 +24,15 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
+import { useSidebar } from "@/components/ui/sidebar"
 import type { Conversation } from "@/lib/api/protocol.gen"
 import { notifyFailure, notifySuccess } from "@/lib/notify"
 import {
   archiveConversationOptions,
   deleteConversationOptions,
-  forkConversationOptions,
+  getForkSourceModel,
 } from "@/lib/query/conversation"
-import {
-  getConversationListSearch,
-  getConversationPath,
-  getServerPath,
-} from "@/lib/paths"
+import { getConversationListSearch, getServerPath } from "@/lib/paths"
 
 // 对话行的「⋯」菜单：改名、分叉、归档或取消归档、删除；改名和删除的对话框跟着菜单一起挂载
 export function ConversationActions({
@@ -53,24 +50,28 @@ export function ConversationActions({
   const connected = useStore(connection.$state) === "connected"
   const navigate = useNavigate()
   const { search } = useLocation()
+  const { setOpenMobile } = useSidebar()
+  const workspaces = useConversationWorkspaces()
   const [dialog, setDialog] = useState<"rename" | "delete">()
-  const fork = useMutation(forkConversationOptions(connection))
   const archive = useMutation(archiveConversationOptions(connection))
   const isArchived = !!conversation.archived_at
-  async function handleFork() {
-    try {
-      const forked = await fork.mutateAsync({ conversation })
-      notifySuccess(t("conversationList.fork.success", { name }))
-      void navigate({
-        pathname: getConversationPath(
-          connection.getServerID(),
-          forked.conversation.id
-        ),
-        search: getConversationListSearch(search),
-      })
-    } catch (error) {
-      notifyFailure(error, t)
-    }
+  function handleFork() {
+    const serverID = connection.getServerID()
+    const sync = workspaces.getWorkspace(conversation.id)?.getRootSync()
+    const params = new URLSearchParams(getConversationListSearch(search))
+    params.set("fork_from", conversation.id)
+    setOpenMobile(false)
+    void navigate(
+      { pathname: getServerPath(serverID), search: params.toString() },
+      {
+        state: {
+          forkModel: getForkSourceModel(
+            sync?.$sessions.get()[conversation.root_session_id]?.session,
+            sync?.$externalState.get().options?.model?.current_value
+          ),
+        },
+      }
+    )
   }
   async function handleArchive() {
     try {
@@ -108,11 +109,7 @@ export function ConversationActions({
               <PencilIcon />
               {t("common.actions.rename")}
             </DropdownMenuItem>
-            <DropdownMenuItem
-              className="text-ui"
-              disabled={fork.isPending || !connected}
-              onClick={() => void handleFork()}
-            >
+            <DropdownMenuItem className="text-ui" onClick={handleFork}>
               <GitForkIcon />
               {t("conversationList.actions.fork")}
             </DropdownMenuItem>

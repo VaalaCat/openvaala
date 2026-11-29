@@ -1,4 +1,4 @@
-import type { Content } from "./api/protocol.gen"
+import type { Content, ConversationID } from "./api/protocol.gen"
 import type { ServerConnection } from "./api/server-connection"
 
 // 单条消息的附件合计上限：base64 会膨胀约三分之一，10MB 的图片编码后仍在 serve 16MB 的单帧上限以内
@@ -88,6 +88,8 @@ export async function uploadAttachment(
 export type DraftAttachment = {
   id: string
   loading?: boolean
+  // 附件仍在读取时转入的草稿。
+  draftID?: ConversationID
   error?: string
   // 新建页保留浏览器 File，发送后再关联这个对话的上传结果。
   file?: File

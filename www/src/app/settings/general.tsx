@@ -1,13 +1,30 @@
+import { useStore } from "@nanostores/react"
 import { useTranslation } from "react-i18next"
 import { LanguageSwitcher } from "@/components/base/language-switcher"
 import { SettingsLayout } from "@/components/settings/settings-layout"
 import { Button } from "@/components/ui/button"
-import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
+import { Checkbox } from "@/components/ui/checkbox"
+import {
+  Field,
+  FieldDescription,
+  FieldGroup,
+  FieldLabel,
+  FieldLegend,
+  FieldSet,
+} from "@/components/ui/field"
+import { $processAggregation } from "@/lib/conversation-display"
 
-// 通用设置即时应用本机语言。
+// 通用设置即时应用本机语言和过程聚合选项。
 export function GeneralSettingsPage() {
-  // 1. 语言保留在通用页，外观单独设置。
+  // 1. 读取界面语言和已有的过程聚合选项。
   const { t } = useTranslation()
+  const aggregation = useStore($processAggregation)
+  const aggregationOptions = [
+    ["reasoning", "conversation.reasoning.title"],
+    ["tools", "settings.processAggregation.tools"],
+    ["agentMessages", "settings.processAggregation.agentMessages"],
+  ] as const
+  // 2. 按表单顺序显示语言和三项过程聚合开关。
   return (
     <SettingsLayout section="general">
       <FieldGroup className="max-w-lg gap-4">
@@ -25,6 +42,46 @@ export function GeneralSettingsPage() {
             }
           />
         </Field>
+        <FieldSet
+          aria-describedby="process-aggregation-description"
+          className="gap-2"
+        >
+          <FieldLegend className="mb-0 text-section">
+            {t("settings.processAggregation.title")}
+          </FieldLegend>
+          <FieldDescription
+            id="process-aggregation-description"
+            className="text-caption"
+          >
+            {t("settings.processAggregation.description")}
+          </FieldDescription>
+          <FieldGroup className="gap-2">
+            {aggregationOptions.map(([option, labelKey]) => (
+              <Field
+                key={option}
+                orientation="horizontal"
+                className="min-h-8 gap-2"
+              >
+                <Checkbox
+                  id={`process-aggregation-${option}`}
+                  checked={aggregation[option]}
+                  onCheckedChange={(checked) =>
+                    $processAggregation.set({
+                      ...$processAggregation.get(),
+                      [option]: checked,
+                    })
+                  }
+                />
+                <FieldLabel
+                  htmlFor={`process-aggregation-${option}`}
+                  className="text-ui"
+                >
+                  {t(labelKey)}
+                </FieldLabel>
+              </Field>
+            ))}
+          </FieldGroup>
+        </FieldSet>
       </FieldGroup>
     </SettingsLayout>
   )

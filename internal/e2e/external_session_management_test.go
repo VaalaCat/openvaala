@@ -202,7 +202,7 @@ func TestExternalImportPreview(t *testing.T) {
 
 }
 
-// TestExternalForkModel 检查显式模型经过 fork 请求应用到新根的 ACP 会话。
+// TestExternalForkModel 检查显式模型决定分叉根会话的 Agent 和模型。
 func TestExternalForkModel(t *testing.T) {
 	f := newExternalFixture(t, "-history-count", "1")
 	source := f.create(t, "default")
@@ -211,12 +211,13 @@ func TestExternalForkModel(t *testing.T) {
 	wire := openExternalWire(t, f.config)
 	for _, tc := range []struct {
 		name, provider, model string
-		wantModel, wantError  string
+		wantModel             string
 		wantModelSet          bool
+		wantNative            bool
 	}{
 		{name: "explicit model", provider: "codex-acp", model: "large", wantModel: "large", wantModelSet: true},
 		{name: "backend default", provider: "codex-acp", model: "default", wantModel: "small"},
-		{name: "other provider", provider: "local", model: "default", wantError: "cannot switch agent in an existing session"},
+		{name: "native provider", provider: "local", model: "default", wantNative: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before, err := os.ReadFile(f.audit)
@@ -228,15 +229,16 @@ func TestExternalForkModel(t *testing.T) {
 				Model:          defs.ModelSelection{Ref: defs.ModelRef{ProviderID: tc.provider, ModelID: tc.model}},
 			}
 			response := wire.response(t, wire.request(t, "conversation/fork", params))
-			if tc.wantError != "" {
-				if response.Error == nil || response.Error.Message != tc.wantError {
-					t.Fatalf("fork error = %+v, want %q", response.Error, tc.wantError)
-				}
-				return
-			}
 			var fork runtimeprotocol.ConversationResult
 			if err := json.Unmarshal(response.Result, &fork); response.Error != nil || err != nil {
 				t.Fatalf("fork response = %+v, decode %v", response.Error, err)
+			}
+			if tc.wantNative {
+				root, err := f.control.GetSessionByID(t.Context(), fork.Conversation.RootSessionID)
+				if err != nil || root.AgentName != "assistant" || root.External != nil || root.Model.Ref != params.Model.Ref {
+					t.Fatalf("fork root = %+v, %v; want configured native agent assistant using %s", root, err, params.Model.Ref)
+				}
+				return
 			}
 			var snapshot runtimeprotocol.SubscribeSessionResult
 			wire.call(t, "session/subscribe", runtimeprotocol.SessionParams{

@@ -551,7 +551,7 @@ test("disclosure_lines_follow_icon_centers_and_preserve_reading", async ({
   page,
   fixture,
 }) => {
-  // 1. 真实推理、中途回复与两种工具生成独立详情和嵌套过程组。
+  // 1. 过程组直接显示中途回复，推理和两种工具各有独立详情。
   await page.setViewportSize({ width: 1280, height: 844 })
   await fixture.replies(
     {
@@ -580,14 +580,17 @@ test("disclosure_lines_follow_icon_centers_and_preserve_reading", async ({
   const turn = messages.locator("[data-turn-id]").last()
   await expect(turn.locator('[data-turn-status="completed"]')).toBeVisible()
   await readFromTop(page)
+  const progress = turn.getByText("中途正文起点保持原位", { exact: true })
+  await expect(progress).toBeHidden()
   await expandTurnProcess(turn)
+  await expect(progress).toBeVisible()
   const toggleSelector =
     'button[aria-expanded]:has([data-item-title]):not([tabindex="-1"]):visible'
   const itemHeaders = turn.locator("[data-item-key] [data-item-header]:visible")
   const groupHeaders = turn.locator(
     '[data-anchor-key^="group:"] > [data-item-header]'
   )
-  await expect(itemHeaders).toHaveCount(4)
+  await expect(itemHeaders).toHaveCount(3)
   for (const header of await itemHeaders.all())
     await header.locator(toggleSelector).click()
 
@@ -817,7 +820,7 @@ test("draft_message_and_markdown_images_open_full_preview", async ({
   }
 })
 
-test("completed_turn_collapses_each_progress_item_and_copies_only_final_result", async ({
+test("completed_turn_collapses_process_and_copies_only_final_result", async ({
   page,
   fixture,
 }) => {
@@ -835,55 +838,43 @@ test("completed_turn_collapses_each_progress_item_and_copies_only_final_result",
   await startConversation(page, "核对结果优先")
   const messages = getMessages(page)
   const turn = messages.locator("[data-turn-id]").last()
+  const copyResult = turn.getByRole("button", { name: "复制结果", exact: true })
+  const progress = turn.getByText("这是中途进度，不是最终结果", { exact: true })
+  const toggleSelector =
+    'button[aria-expanded]:has([data-item-title]):not([tabindex="-1"]):visible'
+  const groupToggle = turn
+    .locator('[data-anchor-key^="group:"]')
+    .locator(toggleSelector)
   await expect(turn.locator('[data-turn-status="completed"]')).toBeVisible()
-  await expect(
-    turn.getByRole("button", { name: "复制结果", exact: true })
-  ).toBeVisible()
-  await expect(
-    turn.getByText("这是中途进度，不是最终结果", { exact: true })
-  ).toBeHidden()
+  await expect(copyResult).toBeVisible()
+  await expect(groupToggle).toHaveAttribute("aria-expanded", "false")
+  await expect(progress).toBeHidden()
   await expect(turn.getByText("核对结果优先", { exact: true })).toBeVisible()
   await expect(
     turn.locator("[data-item-key]").getByRole("button", { name: /原始数据/ })
   ).toHaveCount(0)
-  await turn.getByRole("button", { name: "复制结果", exact: true }).click()
+  await copyResult.click()
   await expect
     .poll(() => page.evaluate(() => navigator.clipboard.readText()))
     .toBe("最终结果只复制这一段")
   await expect(turn.locator('[data-anchor-key^="turn:"]')).toHaveCount(0)
-  const progress = turn.locator("[data-item-key]").filter({
-    has: page.getByText("中途回复", { exact: true }),
-  })
-  const progressToggle = progress.locator(
-    'button[aria-expanded]:has([data-item-title]):not([tabindex="-1"]):visible'
-  )
-  const itemToggles = turn
-    .locator("[data-item-key]")
-    .locator(
-      'button[aria-expanded]:has([data-item-title]):not([tabindex="-1"]):visible'
-    )
-  await expandTurnProcess(turn)
-  await expect(itemToggles).toHaveCount(3)
+  const itemToggles = turn.locator("[data-item-key]").locator(toggleSelector)
+  await groupToggle.click()
+  await expect(groupToggle).toHaveAttribute("aria-expanded", "true")
+  await expect(progress).toBeVisible()
+  await expect(itemToggles).toHaveCount(2)
   for (const toggle of await itemToggles.all())
     await expect(toggle).toHaveAttribute("aria-expanded", "false")
-  await expect(progressToggle).toHaveAttribute("aria-expanded", "false")
-  await progressToggle.click()
-  await expect(
-    turn.getByText("这是中途进度，不是最终结果", { exact: true })
-  ).toBeVisible()
+  await expect(copyResult).toHaveCount(1)
   await expect(
     turn
       .locator("[data-turn-status]")
       .getByRole("button", { name: "调试信息", exact: true })
   ).toHaveCount(1)
-  await expect(progressToggle).toHaveAttribute("aria-expanded", "true")
-  await expect(
-    turn
-      .locator("[data-item-key]")
-      .locator(
-        'button[aria-expanded="false"]:has([data-item-title]):not([tabindex="-1"]):visible'
-      )
-  ).toHaveCount(2)
+  await groupToggle.click()
+  await expect(groupToggle).toHaveAttribute("aria-expanded", "false")
+  await expect(progress).toBeHidden()
+  await expect(copyResult).toBeVisible()
 })
 
 test("single_reasoning_always_has_a_group", async ({ page, fixture }) => {
@@ -1152,7 +1143,7 @@ test("expanded_single_reasoning_retains_markdown_when_tools_append_and_turn_fini
   }
 })
 
-test("auto_collapsing_a_scrolled_progress_item_places_its_summary_in_view", async ({
+test("collapsing_a_scrolled_process_group_places_its_summary_in_view", async ({
   page,
   fixture,
 }) => {
@@ -1180,6 +1171,13 @@ test("auto_collapsing_a_scrolled_progress_item_places_its_summary_in_view", asyn
     const messages = getMessages(page)
     const scroller = getMessageScroller(page)
     const turn = messages.locator("[data-turn-id]").last()
+    const summary = turn.locator(
+      '[data-anchor-key^="group:"] > [data-item-header]'
+    )
+    const toggle = summary.locator(
+      'button[aria-expanded]:has([data-item-title]):not([tabindex="-1"]):visible'
+    )
+    await toggle.click()
     const progressRow = turn
       .locator("[data-item-key]")
       .filter({ has: page.getByText("中途段落 0。", { exact: true }) })
@@ -1188,7 +1186,12 @@ test("auto_collapsing_a_scrolled_progress_item_places_its_summary_in_view", asyn
       `[data-item-key="${await progressRow.getAttribute("data-item-key")}"]`
     )
 
-    // 2. 读到中途回复深处后放行工具，轮次结束，中途回复自动折叠。
+    // 2. 等长篇最终回复撑开消息区，再回到过程组内阅读。
+    await gate.release()
+    await expect(
+      turn.getByRole("button", { name: "复制结果", exact: true })
+    ).toBeAttached()
+    await expect(turn.getByText("最终段落 99。", { exact: true })).toBeVisible()
     await scroller.evaluate(
       (scroller, itemID) => {
         const item = [
@@ -1208,16 +1211,15 @@ test("auto_collapsing_a_scrolled_progress_item_places_its_summary_in_view", asyn
           (await scroller.boundingBox())!.y
       )
       .toBeLessThan(-400)
-    await gate.release()
-    await expect(
-      turn.getByRole("button", { name: "复制结果", exact: true })
-    ).toBeAttached()
+    await expect(toggle).toHaveAttribute("aria-expanded", "true")
+    // 直接触发展开按钮，点击前保持阅读位置。
+    await toggle.evaluate((button: HTMLButtonElement) => button.click())
+    await expect(toggle).toHaveAttribute("aria-expanded", "false")
     await expect(
       progressItem.getByText("中途段落 0。", { exact: true })
     ).toBeHidden()
 
     // 3. 折叠后的摘要行落在可视区顶部。
-    const summary = progressItem.locator("[data-item-header]")
     await expect
       .poll(async () =>
         Math.abs(
@@ -1992,9 +1994,12 @@ for (const scenario of [
         await getComposer(page).press("Enter")
         const runningTurn = messages.locator("[data-turn-id]").last()
         await expect(
-          runningTurn.getByText(`第 ${round} 轮中途文字`, { exact: true })
+          runningTurn.locator('[data-anchor-key^="group:"]')
         ).toBeVisible()
         await expandTurnProcess(runningTurn)
+        await expect(
+          runningTurn.getByText(`第 ${round} 轮中途文字`, { exact: true })
+        ).toBeVisible()
         await expect(
           runningTurn.locator('[data-tool-state="running"]')
         ).toBeVisible()

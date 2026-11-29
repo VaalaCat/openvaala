@@ -104,8 +104,9 @@ type SetClientExecutorRequest struct {
 
 // Definitions 是从配置加载出的整份定义，reload 时整份换掉；构造后只读。
 type Definitions struct {
-	Agents []*agent.AgentDefinition
-	Models []*defs.ModelDefinition
+	defaultAgentName string
+	Agents           []*agent.AgentDefinition
+	Models           []*defs.ModelDefinition
 	// MCPServers 是全部 MCP server 定义，含插件带来的。
 	MCPServers []*mcpclient.ServerDefinition
 	// Hooks 是全部 hook 定义（含插件带来的），已按配置顺序排列；为空时对话也有一个不含任何 hook 的 hook.Hooks。
@@ -116,6 +117,13 @@ type Definitions struct {
 	ExtraTools executor.ToolProvider
 	// Skills 是所有对话共用的 skill：skills.directory、builtin、各插件，按这个顺序去重。
 	Skills []*skill.Skill
+}
+
+// WithDefaultAgentName 设置配置指定的默认 Agent 名。
+func (definitions *Definitions) WithDefaultAgentName(agentName string) *Definitions {
+	// 1. 保存默认 Agent 名并返回定义。
+	definitions.defaultAgentName = agentName
+	return definitions
 }
 
 // ListModelsRequest 查询模型目录；AgentName 为空时不返回 Agent 默认模型。
@@ -203,7 +211,11 @@ type ForkConversationRequest struct {
 	// 两个最多填一个；都不填时复制到最后一条已保存的 Item，包括还在运行的轮次已保存的部分。
 	BeforeTurnID defs.TurnID
 	LastTurnID   defs.TurnID
-	// Model 是新根 Session 的模型；零值时照抄来源根 Session 的模型。
+	// AgentName 是目标 Agent，省略时按模型和来源 Session 选择。
+	AgentName string `json:"agent_name,omitempty"`
+	// InitialOptions 是目标外部 Agent 的初始选项。
+	InitialOptions []defs.ExternalOptionSelection `json:"initial_options,omitempty"`
+	// Model 是新根 Session 的模型；零值时同 Agent 沿用来源模型，跨 Agent 使用目标默认模型。
 	Model defs.ModelSelection
 	// ExecutorSettings、Environment 和 CreateConversationRequest 一样；调用方一般传来源对话的设置。来源记录里就有、
 	// 配置中已不存在的 Executor 只记 Warn。
@@ -499,6 +511,8 @@ func (*terminalsUnsubscribeRequested) isRuntimeRequest() {}
 
 // runtimeDefinitions 是 Runtime 当前的定义和两个索引，构造后只读，reload 时整份替换。
 type runtimeDefinitions struct {
+	// defaultAgentName 是当前配置指定的默认 Agent 名。
+	defaultAgentName string
 	// 外部驱动持有定义级选项缓存，随这套定义一同替换。
 	externalProviders syncmap.SyncMap[string, externalagent.ExternalAgentProvider]
 	optionProbes      syncmap.SyncMap[string, *optionsProbeResult]

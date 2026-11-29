@@ -1,7 +1,13 @@
 import { useMemo, useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useStore } from "@nanostores/react"
 import { useTranslation } from "react-i18next"
-import { useLocation, useNavigate, useNavigationType } from "react-router"
+import {
+  useLocation,
+  useNavigate,
+  useNavigationType,
+  useSearchParams,
+} from "react-router"
 import { RequestError } from "@/components/base/request-error"
 import { ImportSessionDialog } from "@/components/conversation/import-session-dialog"
 import { agentCatalogOptions } from "@/lib/query/agent-settings"
@@ -12,25 +18,33 @@ import { SessionControls } from "@/components/conversation/session-controls"
 import { WorkLocationFields } from "@/components/conversation/work-location-fields"
 import { useServerConnection } from "@/components/server-connection-provider"
 import { usePageNavigation } from "@/hooks/use-page-navigation"
-import { useWorkLocation } from "@/hooks/use-work-location"
+import { isExecutorAvailable, useWorkLocation } from "@/hooks/use-work-location"
 import type {
   Content,
   Conversation,
-  ExternalOptionSelection,
   ExecutorSettings,
   ModelSelection,
 } from "@/lib/api/protocol.gen"
 import {
+  $drafts,
+  clearDraft,
   getDraft,
+  getDraftKey,
+  getNewConversationDraftID,
+  moveDraft,
   newConversationDraftID,
   removeSentContent,
   setDraft,
 } from "@/lib/drafts"
 import { shouldShowLoadError } from "@/lib/rpc-error"
-import { notifyFailure } from "@/lib/notify"
-import { getConversationPath } from "@/lib/paths"
+import { notifyFailure, notifyInfo, notifySuccess } from "@/lib/notify"
+import { getConversationListSearch, getConversationPath } from "@/lib/paths"
 import {
+  conversationOptions,
   createConversationOptions,
+  forkConversationOptions,
+  getCachedConversationListEntry,
+  getForkSourceModel,
   newConversationAgentName,
   recentConversationsOptions,
   submitFirstInputOptions,
@@ -43,35 +57,103 @@ import {
 
 // 新对话页：输入框上方选模型和推理强度、Executor、工作目录（预填的和点选「最近用过」的目录视为已解析，手填的在发送时用 executor/resolveDirectory 校验并换成绝对路径）；
 // 工作位置预填：侧栏带来的正在看的对话，否则是最近更新的对话，再否则是 Executor 的默认根目录；
-// 首次发送时创建对话、上传草稿文件，提交输入后跳到对话。草稿每个服务器一份
+// 首次发送时创建或分叉对话、上传草稿文件，提交输入后跳到对话。
 export function NewConversationPage() {
+  const [search] = useSearchParams()
+  const forkFrom = search.get("fork_from")
+  const forkBefore = search.get("fork_before")
+  const draftID = getNewConversationDraftID(forkFrom, forkBefore)
+  return (
+    <NewConversationDraft
+      key={draftID}
+      draftID={draftID}
+      forkFrom={forkFrom}
+      forkBefore={forkBefore}
+    />
+  )
+}
+
+// 草稿身份也区分编辑器、目录校验和首次发送的状态。
+function NewConversationDraft({
+  draftID,
+  forkFrom,
+  forkBefore,
+}: {
+  draftID: string
+  forkFrom: string | null
+  forkBefore: string | null
+}) {
   const { t } = useTranslation()
   const connection = useServerConnection()
+  const serverID = connection.getServerID()
   const navigate = useNavigate()
   const routeLocation = useLocation()
   const navigationType = useNavigationType()
+  const routeState = routeLocation.state as
+    (NewConversationLocationState & { forkModel?: ModelSelection }) | null
+  const draftKey = getDraftKey(serverID, draftID)
+  const draft =
+    useStore($drafts, { keys: [draftKey] })[draftKey] ??
+    getDraft(serverID, draftID)
   usePageNavigation(t("conversationList.newConversation"))
   const executors = useQuery(executorListOptions(connection))
   const createConversation = useMutation(createConversationOptions(connection))
+  const forkConversation = useMutation(forkConversationOptions(connection))
   const submitFirstInput = useMutation(submitFirstInputOptions(connection))
-  const [chosenModel, setModel] = useState<ModelSelection>()
+  const chosenModel = draft.model
   const recentConversations = useQuery(recentConversationsOptions(connection))
-  const executorList = executors.data?.executors ?? []
+  const client = useQueryClient()
+  const forkSource = forkFrom
+    ? getCachedConversationListEntry(client, serverID, forkFrom)
+    : undefined
+  const forkTitle =
+    forkSource?.conversation.title || t("conversationList.untitled")
+  // 列表没找到时只补读对话和根 Session 的记录。
+  const forkRecord = useQuery({
+    ...conversationOptions(connection, forkFrom ?? ""),
+    enabled: !!forkFrom && !forkSource && recentConversations.isFetched,
+  })
+  const sourceConversation =
+    forkSource?.conversation ?? forkRecord.data?.conversation
+  const isReady = !forkFrom || !!sourceConversation
+  const sourceSettings = sourceConversation?.executor_settings
+  const executorList = (executors.data?.executors ?? []).filter((executor) =>
+    isExecutorAvailable(sourceSettings, executor.id)
+  )
+  const prefilledModel = forkFrom
+    ? (routeState?.forkModel ?? getForkSourceModel(forkSource?.root_session))
+    : undefined
+  const sourceSessionID = sourceConversation?.root_session_id
+  const sourceSession = useQuery({
+    queryKey: [serverID, "session", sourceSessionID],
+    enabled: !!sourceSessionID && !prefilledModel,
+    queryFn: () =>
+      connection.call("session/get", { session_id: sourceSessionID! }),
+  })
+  const forkModel =
+    prefilledModel ?? getForkSourceModel(sourceSession.data?.session)
   // 预填的工作位置：从侧栏点进来时用它带来的，刷新和前进后退时用最近更新的对话；
   // 最近对话是弱依赖，读不到时退回 Executor 的默认根目录
   const [routePreset] = useState(() =>
-    navigationType === "PUSH"
-      ? (routeLocation.state as NewConversationLocationState | null)?.preset
-      : undefined
+    navigationType === "PUSH" ? routeState?.preset : undefined
   )
   const latestConversation =
     recentConversations.data?.conversations?.[0]?.conversation
-  const preset =
-    routePreset ??
-    (latestConversation
-      ? getWorkLocationSettings(latestConversation)
-      : undefined)
-  const location = useWorkLocation(executorList, preset)
+  const preset = forkFrom
+    ? sourceSettings
+    : (draft.workLocationPreset ??
+      routePreset ??
+      (latestConversation
+        ? getWorkLocationSettings(latestConversation)
+        : undefined))
+  const location = useWorkLocation(executorList, preset, {
+    edits: draft.workLocation,
+    setEdits(update) {
+      setDraft(serverID, draftID, {
+        workLocation: update(getDraft(serverID, draftID).workLocation ?? {}),
+      })
+    },
+  })
   const { chosenExecutorID, executorID, resolvedDirectory } = location
   // 预填了 Executor 就记为默认，否则只在用户选过时记
   const defaultExecutorID = chosenExecutorID ?? preset?.default_executor_id
@@ -80,7 +162,6 @@ export function NewConversationPage() {
     [defaultExecutorID, executorID, resolvedDirectory]
   )
 
-  const client = useQueryClient()
   const scope = {
     executor_id: executorID,
     cwd: resolvedDirectory ?? (location.directory.trim() || undefined),
@@ -89,18 +170,19 @@ export function NewConversationPage() {
   const modelCatalog = useQuery(
     modelListOptions(connection, newConversationAgentName, scope)
   )
+  const selectedModel = chosenModel ?? forkModel
   const agent = agents.data?.agents?.find(
     (a) =>
-      a.name === (chosenModel?.ref.provider_id ?? newConversationAgentName) &&
+      a.name === (selectedModel?.ref.provider_id ?? newConversationAgentName) &&
       a.type !== "native"
   )
   // 外部 Agent 的 default 入口跟随后端当前模型，探测后目录可能只包含具体模型。
   const defaultEntry =
-    !chosenModel &&
+    !selectedModel &&
     agent &&
     modelCatalog.data?.models.find((m) => m?.ref.provider_id === agent.name)
   const model =
-    chosenModel ??
+    selectedModel ??
     (defaultEntry
       ? {
           ref: {
@@ -109,7 +191,22 @@ export function NewConversationPage() {
           },
         }
       : undefined)
-  const [choices, setChoices] = useState<ExternalOptionSelection[]>([])
+  const choices = draft.externalOptions ?? []
+  function handleRemoveFork() {
+    moveDraft(serverID, draftID, newConversationDraftID, {
+      model,
+      externalOptions: choices,
+      workLocation: draft.workLocation,
+      workLocationPreset: preset && {
+        ...preset,
+        default_executor_id: executorID,
+      },
+    })
+    const params = new URLSearchParams(routeLocation.search)
+    params.delete("fork_from")
+    params.delete("fork_before")
+    void navigate({ search: params.toString() }, { replace: true })
+  }
   const selections =
     model && model.ref.model_id !== "default"
       ? [{ kind: "model", value: model.ref.model_id }, ...choices]
@@ -165,22 +262,48 @@ export function NewConversationPage() {
     { key: string; request: Promise<Conversation> } | undefined
   >(undefined)
   async function getConversation(workDirectory: string | undefined) {
-    const params = {
+    const executorSettings = getExecutorSettings(
+      defaultExecutorID,
+      executorID,
+      workDirectory
+    )
+    const forkSettings = { ...sourceSettings }
+    if (sourceSettings && chosenExecutorID)
+      forkSettings.default_executor_id = chosenExecutorID
+    if (
+      sourceSettings &&
+      executorID &&
+      draft.workLocation?.editedDirectories?.[executorID] !== undefined
+    ) {
+      const directories = { ...sourceSettings.workspace_directories }
+      if (workDirectory) directories[executorID] = workDirectory
+      else delete directories[executorID]
+      forkSettings.workspace_directories = directories
+    }
+    const forkParams = forkFrom
+      ? {
+          conversation_id: forkFrom,
+          before_turn_id: forkBefore || undefined,
+          executor_settings: forkSettings,
+          ...(chosenModel || choices.length
+            ? { model, initial_options: initialOptions }
+            : {}),
+        }
+      : undefined
+    const createParams = {
       agent_name: newConversationAgentName,
       model,
       initial_options: initialOptions,
-      executor_settings: getExecutorSettings(
-        defaultExecutorID,
-        executorID,
-        workDirectory
-      ),
+      executor_settings: executorSettings,
     }
-    const key = JSON.stringify(params)
+    const key = JSON.stringify(forkParams ?? createParams)
     if (pendingConversation.current?.key === key)
       return pendingConversation.current.request
-    const request = createConversation
-      .mutateAsync(params)
-      .then((result) => result.conversation)
+    const request = (
+      forkParams
+        ? forkConversation.mutateAsync(forkParams)
+        : createConversation.mutateAsync(createParams)
+    ).then((result) => result.conversation)
     pendingConversation.current = { key, request }
     try {
       return await request
@@ -218,18 +341,24 @@ export function NewConversationPage() {
       notifyFailure(error, t)
     }
     // 3. 迁移完整剩余草稿，再跳到新对话。
-    const draft = getDraft(connection.getServerID(), newConversationDraftID)
+    const draft = getDraft(serverID, draftID)
     const sentItems = new Map(
       content.map((item, index) => [item, outgoing[index]])
     )
     const nextDraft = submitted
       ? removeSentContent(draft, content)
       : { content: draft.content.map((item) => sentItems.get(item) ?? item) }
-    setDraft(connection.getServerID(), conversation.id, nextDraft)
-    setDraft(connection.getServerID(), newConversationDraftID, { content: [] })
-    void navigate(
-      getConversationPath(connection.getServerID(), conversation.id)
-    )
+    setDraft(serverID, conversation.id, nextDraft)
+    clearDraft(serverID, draftID)
+    if (forkFrom && submitted)
+      notifySuccess(t("conversationList.fork.success", { name: forkTitle }))
+    if (forkBefore && !submitted) notifyInfo(t("conversation.rewind.success"))
+    void navigate({
+      pathname: getConversationPath(serverID, conversation.id),
+      search: forkFrom
+        ? getConversationListSearch(routeLocation.search)
+        : undefined,
+    })
     return true
   }
 
@@ -245,8 +374,18 @@ export function NewConversationPage() {
               onRetry={() => void executors.refetch()}
             />
           )}
+          {!isReady &&
+            forkRecord.isError &&
+            shouldShowLoadError(forkRecord.error) && (
+              <RequestError
+                error={forkRecord.error}
+                onRetry={() => void forkRecord.refetch()}
+              />
+            )}
           {/* 没有侧栏带来的位置时，等最近对话读完（成功或失败）再显示工作位置，不先显示默认值再跳成预填值 */}
-          {(routePreset || recentConversations.isFetched) && (
+          {(forkFrom
+            ? isReady
+            : routePreset || recentConversations.isFetched) && (
             <div className="flex items-start gap-2">
               <div className="min-w-0 flex-1">
                 <WorkLocationFields
@@ -265,8 +404,19 @@ export function NewConversationPage() {
             </div>
           )}
           <Composer
-            serverID={connection.getServerID()}
+            serverID={serverID}
+            draftID={draftID}
+            isReady={isReady}
             externalAgent={agent}
+            forkOrigin={
+              forkFrom
+                ? {
+                    title: forkTitle,
+                    rewind: !!forkBefore,
+                    onRemove: handleRemoveFork,
+                  }
+                : undefined
+            }
             onCreateAndSubmit={handleCreateAndSubmit}
             sessionControls={
               <SessionControls
@@ -278,8 +428,11 @@ export function NewConversationPage() {
                     next.ref.provider_id !== model?.ref.provider_id ||
                     next.ref.model_id !== model.ref.model_id
                   )
-                    setChoices([])
-                  setModel(next)
+                    setDraft(serverID, draftID, {
+                      model: next,
+                      externalOptions: [],
+                    })
+                  else setDraft(serverID, draftID, { model: next })
                 }}
                 externalOptions={agent ? probe.data : undefined}
                 onRefreshOptions={
@@ -295,12 +448,14 @@ export function NewConversationPage() {
                     : undefined
                 }
                 onOption={(next) =>
-                  setChoices((old) => [
-                    ...old.filter(
-                      (o) => o.id !== next.id || o.kind !== next.kind
-                    ),
-                    next,
-                  ])
+                  setDraft(serverID, draftID, {
+                    externalOptions: [
+                      ...choices.filter(
+                        (o) => o.id !== next.id || o.kind !== next.kind
+                      ),
+                      next,
+                    ],
+                  })
                 }
               />
             }

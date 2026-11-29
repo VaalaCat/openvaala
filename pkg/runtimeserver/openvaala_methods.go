@@ -302,12 +302,14 @@ func handleConversationSetTitle(ctx context.Context, connection *serverConnectio
 
 // handleConversationFork 复制对话到指定轮次，打开并返回分叉记录。
 func handleConversationFork(ctx context.Context, connection *serverConnection, params *runtimeprotocol.ForkConversationParams) (*runtimeprotocol.ConversationResult, error) {
-	// 1. 提交截取点、模型、Executor 设置、环境和是否临时；截取点之前没有轮次时新建未保存的对话，截取点或新增 Executor ID 无效时返回 -32602，来源已删除的 Executor 只记 Warn。
+	// 1. 提交截取点、目标 Agent、模型、初始选项和对话设置。
 	record, err := connection.runtime.ForkConversation(ctx, &runtime.ForkConversationRequest{
 		SourceSessionID:  params.SourceSessionID,
 		ConversationID:   params.ConversationID,
 		BeforeTurnID:     params.BeforeTurnID,
 		LastTurnID:       params.LastTurnID,
+		AgentName:        params.AgentName,
+		InitialOptions:   params.InitialOptions,
 		Model:            params.Model,
 		ExecutorSettings: params.ExecutorSettings,
 		Environment:      params.Environment,

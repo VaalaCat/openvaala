@@ -11,11 +11,15 @@ import {
   getStringArrayField,
   getStringField,
   getToolArgumentPreview,
+  normalizeToolName,
+  unpackMCPToolContent,
   shortenToolPath,
   isCommandFailed,
   parseCommandResult,
   parseCommandState,
   parseToolArguments,
+  parseAgentOptionGroups,
+  parseSkillListResult,
   stripAnsi,
   type CommandState,
 } from "./tool-arguments"
@@ -133,7 +137,7 @@ test("getToolArgumentPreview uses only meaningful built-in arguments", () => {
   const cases = [
     {
       name: "read_file",
-      value: { path: "/repo/www/src/lib/a.ts" },
+      value: { path: "/repo/www/src/lib/a.ts", toolSummary: "Read file" },
       want: ".../src/lib/a.ts",
     },
     {
@@ -165,11 +169,16 @@ test("getToolArgumentPreview uses only meaningful built-in arguments", () => {
       value: { command_id: "cmd1", chars: "y\n" },
       want: 'cmd1 ← "y\\n"',
     },
-    ...["glob", "grep"].map((name) => ({
-      name,
+    {
+      name: "glob",
+      value: { pattern: "**/*.go\nignored", path: "src" },
+      want: "**/*.go · src",
+    },
+    {
+      name: "grep",
       value: { pattern: "**/*.go\nignored", path: "src" },
       want: "**/*.go",
-    })),
+    },
     ...["read_command_output", "stop_command"].map((name) => ({
       name,
       value: { command_id: "cmd1" },
@@ -189,6 +198,18 @@ test("getToolArgumentPreview uses only meaningful built-in arguments", () => {
     ].map((name) => ({ name, value: { query: "must not preview" }, want: "" })),
     { name: "read_file", value: { path: 123 }, want: "" },
     { name: "bash", value: undefined, want: "" },
+    ...[
+      "Run mcp_openvaala_list_agents",
+      "list_executors",
+      "wait_agent",
+      "list_skills",
+      "Run schedule",
+      "Run update_steps",
+    ].map((name) => ({
+      name,
+      value: { toolSummary: "First line\r\nSecond line" },
+      want: "First line",
+    })),
   ]
   for (const { name, value, want } of cases) {
     const original = structuredClone(value)
@@ -394,4 +415,132 @@ test("getFileLanguage uses the extension or the file name", () => {
   ]
   for (const { path, want } of cases)
     assert.equal(getFileLanguage(path), want, path)
+})
+
+test("normalizeToolName recognizes only registered tools from OpenVaala", () => {
+  const cases = [
+    ["mcp__openvaala__list_executors", "list_executors"],
+    ["mcp_openvaala_terminal_open", "terminal_open"],
+    ["Run mcp_openvaala_list_agents", "list_agents"],
+    ...[
+      "Run schedule",
+      "Run update_steps",
+      "Run mcp_other_foo",
+      "Run mcp_openvaala_future_tool",
+    ].map((name) => [name, name]),
+    ["openvaala/get_skill", "get_skill"],
+    ["mcp__openvaala__future_tool", "mcp__openvaala__future_tool"],
+    ["mcp__third_party__get_skill", "mcp__third_party__get_skill"],
+    ["third_party/get_skill", "third_party/get_skill"],
+  ]
+  for (const [name, want] of cases)
+    assert.equal(normalizeToolName(name), want, name)
+})
+
+test("unpackMCPToolContent decodes first-party ACP text without changing third-party or mixed results", () => {
+  const text = (value: string) => ({ type: "text", text: value })
+  const list = [text('{"executors":[]}')]
+  const mixed = [text("result"), { type: "image", data: "abc" }]
+  const cases = [
+    {
+      name: "mcp__openvaala__list_executors",
+      content: list,
+      want: { executors: [] },
+    },
+    { name: "list_executors", content: list, want: { executors: [] } },
+    {
+      name: "Run mcp_openvaala_list_agents",
+      content: '{"agents":[{"session":{"id":"agent-1"}}]}',
+      want: { agents: [{ session: { id: "agent-1" } }] },
+    },
+    { name: "Run mcp_openvaala_list_skills", content: "[]", want: [] },
+    {
+      name: "Run mcp_openvaala_list_agents",
+      content: "{ failure",
+      want: "{ failure",
+    },
+    ...["terminal_capture", "get_skill"].map((tool) => ({
+      name: `Run mcp_openvaala_${tool}`,
+      content: '{ "log": true }',
+      want: '{ "log": true }',
+    })),
+    { name: "Run schedule", content: "[]", want: "[]" },
+    {
+      name: "mcp_openvaala_search_skills",
+      content: { content: [text("["), text("]")] },
+      want: [],
+    },
+    {
+      name: "openvaala/list_executors",
+      content: [{ type: "content", content: list[0] }],
+      want: { executors: [] },
+    },
+    {
+      name: "openvaala/terminal_capture",
+      content: [text('{ "log": true }')],
+      want: '{ "log": true }',
+    },
+    {
+      name: "openvaala/get_skill",
+      content: [text("# Title"), text("body")],
+      want: "# Title\nbody",
+    },
+    {
+      name: "openvaala/list_executors",
+      content: [text("{ failure")],
+      want: "{ failure",
+    },
+    { name: "mcp__other__list_executors", content: list, want: list },
+    { name: "openvaala/read_file", content: mixed, want: mixed },
+  ]
+  for (const { name, content, want } of cases)
+    assert.deepEqual(unpackMCPToolContent(name, content), want, name)
+})
+
+test("parseSkillListResult distinguishes a skill list from other result shapes", () => {
+  const skill = {
+    name: "review",
+    path: "/skills/review/SKILL.md",
+    executor: "local",
+    description: "Review code",
+  }
+  const cases = [
+    { content: [], want: [] },
+    { content: [skill], want: [skill] },
+    { content: { skills: [skill] }, want: undefined },
+    {
+      content: [
+        { type: "text", text: "[]" },
+        { type: "image", data: "abc" },
+      ],
+      want: undefined,
+    },
+  ]
+  for (const { content, want } of cases)
+    assert.deepEqual(parseSkillListResult(content), want)
+})
+
+test("parseAgentOptionGroups reads known option groups from the result", () => {
+  const group = {
+    kind: "mode",
+    id: "mode",
+    label: "Mode",
+    current_value: "plan",
+    options: [{ value: "plan", label: "Plan" }],
+  }
+  const noChoices = { ...group, options: null }
+  const mixed = [
+    { type: "text", text: "{}" },
+    { type: "image", data: "abc" },
+  ]
+  const cases = [
+    { content: {}, want: [] },
+    { content: { mode: group, others: [noChoices] }, want: [group, noChoices] },
+    { content: { content: mixed }, want: undefined },
+    { content: mixed, want: undefined },
+    { content: { mode: group, extra: true }, want: [group] },
+    { content: { others: { mode: group } }, want: undefined },
+  ]
+  for (const { content, want } of cases)
+    assert.deepEqual(parseAgentOptionGroups(content), want)
 })

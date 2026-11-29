@@ -478,8 +478,7 @@ func SelectContextHistoryItems(items []*Item) ([]*Item, error) {
 			summaryIndex = i
 		}
 	}
-	// 2. 往前找摘要覆盖到的最后一条 Item，从它之后开始取；分叉标记之前继承来的摘要找不到时从摘要之后开始取，
-	// 本 Session 的摘要找不到时返回错误。
+	// 2. 外部历史作为首条摘要，从它之后开始取；本地压缩摘要按覆盖范围选正文，找不到覆盖位置时只接受继承的摘要。
 	start := 0
 	var result []*Item
 	if summaryIndex >= 0 {
@@ -492,7 +491,7 @@ func SelectContextHistoryItems(items []*Item) ([]*Item, error) {
 			}
 		}
 		if boundary < 0 {
-			if forkIndex < summaryIndex {
+			if forkIndex < summaryIndex && !(summaryIndex == 0 && summary.IsImportedContextSummary()) {
 				return nil, fmt.Errorf("context summary %q has missing boundary %q", summary.ID, summary.ContextSummary.CoveredThroughItemID)
 			}
 			start = summaryIndex + 1

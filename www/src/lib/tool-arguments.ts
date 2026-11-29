@@ -1,3 +1,126 @@
+import type { ParseKeys, TFunction } from "i18next"
+import type {
+  ExternalOptionGroup,
+  ExternalOptions,
+  SkillInfo,
+} from "./api/protocol.gen"
+
+export const toolActionKeys: Record<string, ParseKeys> = {
+  bash: "conversation.process.actions.bash",
+  read_command_output: "conversation.process.actions.read_command_output",
+  write_stdin: "conversation.process.actions.write_stdin",
+  stop_command: "conversation.process.actions.stop_command",
+  list_commands: "conversation.process.actions.list_commands",
+  apply_patch: "conversation.process.actions.apply_patch",
+  read_file: "conversation.process.actions.read_file",
+  glob: "conversation.process.actions.glob",
+  grep: "conversation.process.actions.grep",
+  spawn_agent: "conversation.process.actions.spawn_agent",
+  send_message: "conversation.process.actions.send_message",
+  send_world_message: "conversation.process.actions.send_world_message",
+  list_world_peers: "conversation.process.actions.list_world_peers",
+  get_world_message: "conversation.process.actions.get_world_message",
+  inspect_world_peer: "conversation.process.actions.inspect_world_peer",
+  read_world_conversation:
+    "conversation.process.actions.read_world_conversation",
+  interrupt_world_session:
+    "conversation.process.actions.interrupt_world_session",
+  wait_agent: "conversation.process.actions.wait_agent",
+  interrupt_agent: "conversation.process.actions.interrupt_agent",
+  list_agents: "conversation.process.actions.list_agents",
+  read_session_history: "conversation.process.actions.read_session_history",
+  list_executors: "conversation.process.actions.list_executors",
+  list_agent_definitions: "conversation.process.actions.list_agent_definitions",
+  get_agent_options: "conversation.process.actions.get_agent_options",
+  set_agent_option: "conversation.process.actions.set_agent_option",
+  reload_agent: "conversation.process.actions.reload_agent",
+  terminal_list: "conversation.process.actions.terminal_list",
+  terminal_open: "conversation.process.actions.terminal_open",
+  terminal_close: "conversation.process.actions.terminal_close",
+  terminal_send_keys: "conversation.process.actions.terminal_send_keys",
+  terminal_capture: "conversation.process.actions.terminal_capture",
+  list_skills: "conversation.process.actions.list_skills",
+  search_skills: "conversation.process.actions.search_skills",
+  get_skill: "conversation.process.actions.get_skill",
+}
+
+// 将已登记的 OpenVaala MCP 工具名转为第一方工具名。
+export function normalizeToolName(name: string): string {
+  // 1. 只识别 OpenVaala 的命名格式，并核对登记表。
+  const tool =
+    /^(?:Run\s+)?(?:mcp__openvaala__|mcp_openvaala_|openvaala\/)(.+)$/.exec(
+      name
+    )?.[1]
+  return tool && Object.hasOwn(toolActionKeys, tool) ? tool : name
+}
+
+// 解包已登记的 OpenVaala MCP 工具的文本结果。
+export function unpackMCPToolContent(name: string, content: unknown): unknown {
+  // 1. 从 MCP 结果或 ACP 文本块读取纯文本；混合内容原样保留。
+  const tool = normalizeToolName(name)
+  if (!Object.hasOwn(toolActionKeys, tool)) return content
+  let text: string
+  if (typeof content === "string") {
+    text = content
+  } else {
+    const blocks = Array.isArray(content)
+      ? content
+      : getFields(content)?.content
+    if (!Array.isArray(blocks) || !blocks.length) return content
+    const texts: string[] = []
+    for (const block of blocks) {
+      const value =
+        getStringField(block, "type") === "content"
+          ? getFields(block)?.content
+          : block
+      const blockText = getStringField(value, "text")
+      if (getStringField(value, "type") !== "text" || blockText === undefined)
+        return content
+      texts.push(blockText)
+    }
+    text = texts.join("\n")
+  }
+
+  // 2. 结构化工具的纯文本结果尝试解析成 JSON 对象或数组。
+  if (isTextResultTool(tool) || !/^\s*[[{]/.test(text)) return text
+  try {
+    return JSON.parse(text)
+  } catch {
+    return text
+  }
+}
+
+// 这个工具的结果约定为纯文本？
+export function isTextResultTool(tool: string): boolean {
+  return tool === "terminal_capture" || tool === "get_skill"
+}
+
+// 读取 Skill 列表，未识别的结果交回默认结果展示。
+export function parseSkillListResult(
+  content: unknown
+): SkillInfo[] | undefined {
+  // 1. 识别空列表或以 Skill 条目开头的列表。
+  if (!Array.isArray(content)) return undefined
+  return !content.length || getStringField(content[0], "name") !== undefined
+    ? content
+    : undefined
+}
+
+// 读取 Agent 选项组，未识别的结果交回默认结果展示。
+export function parseAgentOptionGroups(
+  content: unknown
+): ExternalOptionGroup[] | undefined {
+  // 1. 收集已知选项组，空对象表示没有选项。
+  const fields = getFields(content)
+  if (!fields) return undefined
+  const { mode, model, thought, others } = fields as ExternalOptions
+  const groups = [mode, model, thought].filter(
+    (group): group is ExternalOptionGroup => getFields(group) !== undefined
+  )
+  if (Array.isArray(others)) return [...groups, ...others]
+  return groups.length || Object.keys(fields).length === 0 ? groups : undefined
+}
+
 // 工具参数解析的结果：参数还在生成或模型写坏了时保留原文，value 为空
 export type ParsedToolArguments =
   { ok: true; value: unknown } | { ok: false; raw: string; value?: undefined }
@@ -78,12 +201,32 @@ export function shortenToolPath(path: string): string {
   return segments.length > 3 ? ".../" + segments.slice(-3).join("/") : path
 }
 
-// 内置工具只预览明确的输入字段，未知工具不推测参数含义。
-export function getToolArgumentPreview(name: string, value: unknown): string {
+// 优先预览已登记工具的主参数，其次预览 ACP 工具摘要。
+export function getToolArgumentPreview(
+  name: string,
+  value: unknown,
+  t?: TFunction
+): string {
+  // 1. 读取主参数，没有时取工具摘要首行。
+  return (
+    getToolPrimaryArgumentPreview(name, value, t) ||
+    (getStringField(value, "toolSummary")?.split(/\r?\n/, 1)[0].trim() ?? "")
+  )
+}
+
+// 按工具整理主参数，路径缩短显示。
+function getToolPrimaryArgumentPreview(
+  name: string,
+  value: unknown,
+  t?: TFunction
+): string {
   // 1. 路径缩短显示，其余参数保留第一行。
   const firstLine = (text: string | undefined) =>
     text?.split(/\r?\n/, 1)[0].trim() ?? ""
-  switch (name) {
+  const field = (key: string) => firstLine(getStringField(value, key))
+  const path = (key: string) => shortenToolPath(field(key))
+  const join = (...items: string[]) => items.filter(Boolean).join(" · ")
+  switch (normalizeToolName(name)) {
     case "read_file":
       return firstLine(shortenToolPath(getStringField(value, "path") ?? ""))
     case "apply_patch":
@@ -93,6 +236,7 @@ export function getToolArgumentPreview(name: string, value: unknown): string {
     case "bash":
       return firstLine(getStringField(value, "command"))
     case "glob":
+      return join(field("pattern"), path("path"))
     case "grep":
       return firstLine(getStringField(value, "pattern"))
     case "read_command_output":
@@ -112,9 +256,58 @@ export function getToolArgumentPreview(name: string, value: unknown): string {
       )
     case "send_message":
       return firstLine(getStringField(value, "message"))
+    case "send_world_message":
+    case "inspect_world_peer":
+      return field("to")
+    case "get_world_message":
+      return field("message_id") || field("thread_id")
+    case "read_world_conversation":
+      return field("conversation_id") || field("thread_id")
+    case "interrupt_world_session":
+      return field("session_id") || field("conversation_id") || field("thread_id")
     case "interrupt_agent":
     case "read_session_history":
       return firstLine(getStringField(value, "session_id"))
+    case "list_executors":
+      return getBooleanField(value, "refresh_tools")
+        ? (t?.("conversation.tool.executor.refreshTools") ?? "")
+        : ""
+    case "get_agent_options":
+      return field("agent_name") || field("session_id")
+    case "set_agent_option": {
+      const option = field("id") || field("kind")
+      const selection = field("value")
+      return join(
+        field("session_id"),
+        [option, selection].filter(Boolean).join(" = ")
+      )
+    }
+    case "reload_agent":
+      return field("session_id")
+    case "terminal_close":
+      return field("terminal_id")
+    case "terminal_open":
+      return join(path("directory"), field("executor_id"))
+    case "terminal_send_keys": {
+      const keys = getStringField(value, "keys")
+      return join(
+        field("terminal_id"),
+        keys === undefined ? "" : JSON.stringify(keys)
+      )
+    }
+    case "terminal_capture": {
+      const lines = getNumberField(value, "lines")
+      return join(
+        field("terminal_id"),
+        lines
+          ? (t?.("conversation.tool.terminal.lines", { count: lines }) ?? "")
+          : ""
+      )
+    }
+    case "search_skills":
+      return field("query")
+    case "get_skill":
+      return join(field("name"), path("file"))
     default:
       return ""
   }

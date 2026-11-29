@@ -1,9 +1,13 @@
 import { useQuery } from "@tanstack/react-query"
 import { WorldErrorHint } from "@/components/world/message-bubble"
 import { getWorldErrorHint } from "@/components/world/message-bubble-helpers"
+import { JsonView } from "@/components/base/json-view"
+import { OverflowTooltip } from "@/components/base/overflow-tooltip"
 import { NavigationButton } from "@/components/base/navigation-button"
 import { useTranslation } from "react-i18next"
 import { StatusDot } from "@/components/base/status-dot"
+import { DetailSection } from "@/components/conversation/item-notice"
+import { AgentDefinitionList } from "@/components/conversation/tools/agent-options"
 import { MarkdownView } from "@/components/conversation/markdown-view"
 import {
   KnownValueLabel,
@@ -16,14 +20,23 @@ import {
   WorldDeliveryStatus,
   getVisibleTargets,
 } from "@/components/world/contact-list"
-import type { ToolRendererProps } from "@/lib/item-renderers"
+import { getContentText } from "@/lib/api/conversation-items"
+import type {
+  InspectNodeResult,
+  ReadConversationResult,
+} from "@/lib/api/protocol.gen"
+import {
+  getToolActionLabel,
+  type ToolRendererProps,
+} from "@/lib/item-renderers"
+import { formatModelRef } from "@/lib/utils"
 import { getWorldContactAddress, parseWorldAddress } from "@/lib/api/world"
 import { getContactsPath } from "@/lib/paths"
 import { useWorldStatus, worldMessagesOptions } from "@/lib/query/world"
 import {
-  getArrayField,
-  getNumberField,
+  getFirstStringField,
   getStringField,
+  getToolArgumentPreview,
 } from "@/lib/tool-arguments"
 import {
   readWorldToolMessages,
@@ -63,11 +76,7 @@ export function SendWorldMessageTool(props: ToolRendererProps) {
   const hint = getWorldErrorHint(live?.error_code ?? snapshot?.errorCode)
 
   return (
-    <ToolCard
-      {...props}
-      argumentSummary={to}
-      displayedArguments={["to", "message"]}
-    >
+    <ToolCard {...props} displayedArguments={["to", "message"]}>
       {request && <MarkdownView text={request} />}
       <ToolMeta items={[snapshot?.messageID]} />
       <WorldToolReply
@@ -104,7 +113,7 @@ export function ListWorldPeersTool(props: ToolRendererProps) {
       ? t("world.peerCount", { count: peers.length })
       : undefined
   return (
-    <ToolCard {...props} argumentSummary={count}>
+    <ToolCard {...props} resultSummary={count}>
       {peers.length > 0 && (
         <ul className="min-w-0 divide-y">
           {peers.map((peer) => (
@@ -135,8 +144,7 @@ export function GetWorldMessageTool(props: ToolRendererProps) {
   const { t } = useTranslation()
   const messages = readWorldToolMessages(props.result?.content)
   const { value } = props.arguments
-  const id =
-    getStringField(value, "message_id") || getStringField(value, "thread_id")
+  const preview = getToolArgumentPreview(props.call.name, value)
   const statuses = [
     ...new Set(
       messages
@@ -149,9 +157,9 @@ export function GetWorldMessageTool(props: ToolRendererProps) {
     <ToolCard
       {...props}
       argumentSummary={
-        (id || statuses.length > 0) && (
+        (preview || statuses.length > 0) && (
           <span className="inline-flex max-w-full gap-2">
-            {id && <span className="min-w-0 truncate">{id}</span>}
+            {preview && <span className="min-w-0 truncate">{preview}</span>}
             {statuses.map(
               (status) =>
                 status && <WorldDeliveryStatus key={status} status={status} />
@@ -215,64 +223,278 @@ function WorldToolReply({ reply, error }: { reply?: string; error?: string }) {
   )
 }
 
+// inspect_world_peer：显示远端默认目录、Agent 定义和最近对话。
 export function InspectWorldPeerTool(props: ToolRendererProps) {
+  // 1. 读取远端定义和对话列表。
   const { t } = useTranslation()
-  const content = props.result?.content
+  const content = props.result?.content as InspectNodeResult | undefined
+  const hasResults =
+    content != null &&
+    typeof content === "object" &&
+    Object.hasOwn(content, "agents")
+  const agents = content?.agents ?? []
+  const models = (content?.models ?? []).filter((model) => model != null)
+  const conversations = content?.conversations ?? []
+
+  // 2. 按目录、Agent 与对话分别展示。
   return (
     <ToolCard
       {...props}
-      argumentSummary={getStringField(props.arguments.value, "to")}
       resultSummary={
-        content != null && (
+        hasResults && (
           <ToolMeta
             items={[
-              t("world.tools.agentCount", {
-                count: getArrayField(content, "agents").length,
-              }),
+              t("world.tools.agentCount", { count: agents.length }),
               t("world.tools.modelCount", {
-                count: getArrayField(content, "models").length,
+                count: models.length,
               }),
               t("world.tools.conversationCount", {
-                count: getArrayField(content, "conversations").length,
+                count: conversations.length,
               }),
-              getStringField(content, "default_cwd"),
             ]}
           />
         )
       }
-    />
+    >
+      {hasResults ? (
+        <>
+          {content.default_cwd && (
+            <DetailSection label={t("world.tools.defaultDirectory")}>
+              <OverflowTooltip className="truncate text-code">
+                {content.default_cwd}
+              </OverflowTooltip>
+            </DetailSection>
+          )}
+          {agents.length > 0 && (
+            <DetailSection
+              label={t("world.tools.agentCount", { count: agents.length })}
+            >
+              <AgentDefinitionList agents={agents} />
+            </DetailSection>
+          )}
+          {models.length > 0 && (
+            <DetailSection
+              label={t("world.tools.modelCount", { count: models.length })}
+            >
+              <ul className="min-w-0 divide-y">
+                {models.map((model) => {
+                  const modelRef = formatModelRef(model.ref)
+                  return (
+                    <li key={modelRef} className="min-w-0 py-2">
+                      <OverflowTooltip className="block truncate text-table">
+                        {model.display_name || modelRef}
+                      </OverflowTooltip>
+                    </li>
+                  )
+                })}
+              </ul>
+            </DetailSection>
+          )}
+          {conversations.length > 0 && (
+            <DetailSection label={t("world.tools.recentConversations")}>
+              <ul className="min-w-0 divide-y">
+                {conversations.map((conversation) => (
+                  <li
+                    key={conversation.conversation_id}
+                    className="flex min-w-0 flex-col gap-1 py-2"
+                  >
+                    <OverflowTooltip className="truncate text-table">
+                      {conversation.title || conversation.conversation_id}
+                    </OverflowTooltip>
+                    {conversation.title && (
+                      <OverflowTooltip className="truncate text-code color-muted">
+                        {conversation.conversation_id}
+                      </OverflowTooltip>
+                    )}
+                    <OverflowTooltip className="truncate text-code color-muted">
+                      {conversation.cwd}
+                    </OverflowTooltip>
+                    {conversation.running && (
+                      <ToolMeta
+                        items={[t("conversation.tool.state.running")]}
+                      />
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </DetailSection>
+          )}
+          <WorldRawResult content={content} viewKey={props.viewKey} />
+        </>
+      ) : undefined}
+    </ToolCard>
   )
 }
 
+// read_world_conversation：列出远端会话与这一页历史的单行预览。
 export function ReadWorldConversationTool(props: ToolRendererProps) {
+  // 1. 取出会话、历史及分页位置。
   const { t } = useTranslation()
-  const { value } = props.arguments
-  const content = props.result?.content
+  const content = props.result?.content as ReadConversationResult | undefined
+  const hasResults =
+    content != null &&
+    typeof content === "object" &&
+    Object.hasOwn(content, "items")
+  const sessions = content?.sessions ?? []
+  const items = content?.items ?? []
+  const nextCursor = content?.next_cursor
+  const toolNames = new Map(
+    items.flatMap(({ item }) =>
+      item?.tool_call
+        ? [[item.tool_call.call_id, item.tool_call.name] as const]
+        : []
+    )
+  )
+
+  // 2. 显示会话目录和简洁历史预览。
   return (
     <ToolCard
       {...props}
-      argumentSummary={
-        getStringField(content, "title") ||
-        getStringField(value, "conversation_id") ||
-        getStringField(value, "thread_id")
-      }
       resultSummary={
-        content != null && (
+        hasResults && (
           <ToolMeta
             items={[
-              t("world.tools.sessionCount", {
-                count: getArrayField(content, "sessions").length,
-              }),
-              t("world.tools.itemCount", {
-                count: getArrayField(content, "items").length,
-              }),
-              !!getNumberField(content, "next_cursor") &&
-                t("world.tools.moreHistory"),
+              content?.title,
+              t("world.tools.sessionCount", { count: sessions.length }),
+              t("world.tools.itemCount", { count: items.length }),
+              !!nextCursor && t("world.tools.moreHistory"),
             ]}
           />
         )
       }
-    />
+    >
+      {hasResults ? (
+        <>
+          {sessions.length > 0 && (
+            <DetailSection
+              label={t("world.tools.sessionCount", { count: sessions.length })}
+            >
+              <ul className="min-w-0 divide-y">
+                {sessions.map((session) => (
+                  <li
+                    key={session.session_id}
+                    className="flex min-w-0 flex-col gap-1 py-2"
+                  >
+                    <OverflowTooltip className="truncate text-table">
+                      {session.task_name ||
+                        session.agent_name ||
+                        session.session_id}
+                    </OverflowTooltip>
+                    <OverflowTooltip className="truncate text-code color-muted">
+                      {session.session_id}
+                    </OverflowTooltip>
+                    <ToolMeta
+                      items={[
+                        session.task_name && session.agent_name,
+                        session.model?.ref && (
+                          <OverflowTooltip className="block max-w-48 truncate">
+                            {formatModelRef(session.model.ref)}
+                          </OverflowTooltip>
+                        ),
+                        session.running && t("conversation.tool.state.running"),
+                      ]}
+                    />
+                  </li>
+                ))}
+              </ul>
+            </DetailSection>
+          )}
+          {items.length > 0 && (
+            <DetailSection
+              label={t("world.tools.itemCount", { count: items.length })}
+            >
+              <ul className="max-h-96 min-w-0 divide-y overflow-y-auto">
+                {items.map(({ ordinal, item }) => {
+                  if (!item) return null
+                  const message =
+                    item.message &&
+                    getContentText(
+                      (item.message.content ?? []).filter(
+                        (part) => part != null
+                      )
+                    )
+                  const toolName = item.tool_call?.name
+                  const action = toolName && getToolActionLabel(toolName, t)
+                  const toolCallPreview =
+                    action === toolName
+                      ? toolName
+                      : [action, toolName].filter(Boolean).join(" · ")
+                  const toolResult = item.tool_result
+                  const resultContent = toolResult?.content
+                  const resultText =
+                    typeof resultContent === "string"
+                      ? resultContent
+                      : getStringField(resultContent, "text") ||
+                        getStringField(resultContent, "output") ||
+                        getFirstStringField(resultContent)
+                  const resultPreview =
+                    toolResult &&
+                    [
+                      t(
+                        toolResult.error
+                          ? "conversation.tool.state.failed"
+                          : "conversation.tool.result"
+                      ),
+                      toolResult.call_id && toolNames.get(toolResult.call_id),
+                      toolResult.error?.message ||
+                        toolResult.error?.code ||
+                        resultText,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")
+                  const preview =
+                    message ||
+                    toolCallPreview ||
+                    resultPreview ||
+                    item.reasoning?.summary?.join("") ||
+                    item.reasoning?.content?.join("")
+                  return (
+                    <li
+                      key={ordinal}
+                      className="flex min-w-0 items-baseline gap-2 py-2"
+                    >
+                      <span className="shrink-0 text-caption color-muted">
+                        #{ordinal}
+                      </span>
+                      <OverflowTooltip className="truncate text-table">
+                        {preview || item.kind}
+                      </OverflowTooltip>
+                    </li>
+                  )
+                })}
+              </ul>
+              {!!nextCursor && (
+                <ToolMeta
+                  items={[t("world.tools.nextCursor", { cursor: nextCursor })]}
+                />
+              )}
+            </DetailSection>
+          )}
+          <WorldRawResult content={content} viewKey={props.viewKey} />
+        </>
+      ) : undefined}
+    </ToolCard>
+  )
+}
+
+// 远端工具卡在结构化预览后保留完整结果。
+function WorldRawResult({
+  content,
+  viewKey,
+}: {
+  content: unknown
+  viewKey: string
+}) {
+  // 1. 显示可逐项展开的原始数据。
+  const { t } = useTranslation()
+  return (
+    <DetailSection label={t("conversation.panel.rawData")}>
+      <JsonView
+        value={content}
+        defaultExpandDepth={0}
+        viewStateKey={viewKey + ":result"}
+      />
+    </DetailSection>
   )
 }
 
@@ -281,24 +503,41 @@ const interruptStatusKeys = {
   no_active_turn: "conversation.tool.agent.interrupt.noActiveTurn",
 } as const
 
+// interrupt_world_session：显示中断请求的目标、状态与轮次 ID。
 export function InterruptWorldSessionTool(props: ToolRendererProps) {
-  const { value } = props.arguments
+  // 1. 用结果中解析出的目标和状态显示中断请求。
+  const { t } = useTranslation()
   const content = props.result?.content
+  const target = getStringField(content, "session_id")
   const status = getStringField(content, "status")
+  const turnID = getStringField(content, "turn_id")
   return (
     <ToolCard
       {...props}
-      argumentSummary={
-        getStringField(content, "session_id") ||
-        getStringField(value, "session_id") ||
-        getStringField(value, "conversation_id") ||
-        getStringField(value, "thread_id")
-      }
       resultSummary={
         status && (
           <KnownValueLabel labelKeys={interruptStatusKeys} value={status} />
         )
       }
-    />
+      target={
+        target && (
+          <OverflowTooltip className="truncate text-code">
+            {target}
+          </OverflowTooltip>
+        )
+      }
+    >
+      {status ? (
+        turnID ? (
+          <DetailSection label={t("world.tools.turnID")}>
+            <OverflowTooltip className="truncate text-code">
+              {turnID}
+            </OverflowTooltip>
+          </DetailSection>
+        ) : (
+          false
+        )
+      ) : undefined}
+    </ToolCard>
   )
 }

@@ -767,19 +767,20 @@ func (cfg *Config) GetRuntimeDefinitions(ctx context.Context) (*runtime.Definiti
 	for _, executorConfig := range cfg.GetExecutors() {
 		executors = append(executors, newConfiguredExecutor(executorConfig))
 	}
-	// 2. 加载共用 skill，和 Agent、模型、MCP server、hook、Executor 一起返回。
+	// 2. 加载共用 skill，和 Agent、默认 Agent 名、模型、MCP server、hook、Executor 一起返回。
 	skills, err := cfg.loadSharedSkills(ctx, localExecutor, builtinExecutor)
 	if err != nil {
 		return nil, err
 	}
-	return &runtime.Definitions{
+	definitions := &runtime.Definitions{
 		Agents:     cfg.GetAgentDefinitions(),
 		Models:     cfg.GetModels(),
 		MCPServers: cfg.GetMCPServers(),
 		Hooks:      cfg.GetHooks(),
 		Executors:  executor.NewConfigExecutorProvider(executors),
 		Skills:     skills,
-	}, nil
+	}
+	return definitions.WithDefaultAgentName(cfg.Run.AgentName), nil
 }
 
 // newLocalExecutor 创建 local Executor。

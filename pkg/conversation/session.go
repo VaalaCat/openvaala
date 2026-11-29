@@ -11,6 +11,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/agent"
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/prompt"
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 )
@@ -86,7 +87,7 @@ func (c *conversationImpl) spawnAgent(ctx context.Context, source defs.Session, 
 		batch = selectForkHistory(history, limit)
 		if source.External != nil || definition.Type.IsExternal() {
 			if summary := renderChatHistorySummary(batch); summary != "" {
-				message.Message.Content = append([]*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: summary, IsContext: true}}}, message.Message.Content...)
+				message.Message.Content = append([]*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: prompt.FormatChatHistorySummary(summary), IsContext: true}}}, message.Message.Content...)
 			}
 			batch = nil
 		}

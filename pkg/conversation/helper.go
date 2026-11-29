@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/VaalaCat/openvaala/pkg/agent"
 	"github.com/VaalaCat/openvaala/pkg/dao"
@@ -631,7 +632,7 @@ func forkTurnLimit(value string) (int, error) {
 	return count, nil
 }
 
-// selectForkHistory 从最近的轮次往前选出要继承的历史，返回按时间正序排列的 Item 副本。
+// selectForkHistory 从模型上下文选出要继承的最近轮次，返回按上下文顺序排列的 Item 副本。
 func selectForkHistory(history []*defs.Item, limit int) []*defs.Item {
 	// 1. 从新到旧选择轮次，limit 为 0 表示不限；遇到摘要时停止，还没到轮数上限就带上这份摘要。
 	seen := make(map[defs.TurnID]bool)
@@ -786,8 +787,11 @@ func hasSessionLabels(labels, required map[string]string) bool {
 	return true
 }
 
-// renderChatHistorySummary 将选中轮次的消息及工具结果转换成另一后端可读的文本。
+const maxForkHistorySummaryRunes = 100_000
+
+// renderChatHistorySummary 将历史消息及工具结果转换成有长度上限的正文。
 func renderChatHistorySummary(items []*defs.Item) string {
+	// 1. 按时间正序渲染消息、摘要和工具记录。
 	var lines []string
 	names := make(map[string]string)
 	for _, item := range items {
@@ -819,10 +823,36 @@ func renderChatHistorySummary(items []*defs.Item) string {
 			lines = append(lines, "["+cmp.Or(names[result.CallID], "Tool")+"] "+text)
 		}
 	}
-	if len(lines) == 0 {
-		return ""
+	// 2. 从最新一行起保留完整行；最新一行超限时只保留它的末尾。
+	wrapperRunes := utf8.RuneCountInString(prompt.FormatChatHistorySummary(""))
+	remaining, start := maxForkHistorySummaryRunes-wrapperRunes, len(lines)
+	for start > 0 {
+		line := lines[start-1]
+		if start < len(lines) {
+			remaining--
+		}
+		length := utf8.RuneCountInString(prompt.FormatChatHistorySummary(line)) - wrapperRunes
+		if length > remaining {
+			if start == len(lines) {
+				cut := len(line)
+				for range remaining {
+					_, size := utf8.DecodeLastRuneInString(line[:cut])
+					cut -= size
+				}
+				// 3. 计入正文中转义后的结束标签。
+				excess := utf8.RuneCountInString(prompt.FormatChatHistorySummary(line[cut:])) - maxForkHistorySummaryRunes
+				for range excess {
+					_, size := utf8.DecodeRuneInString(line[cut:])
+					cut += size
+				}
+				return line[cut:]
+			}
+			break
+		}
+		remaining -= length
+		start--
 	}
-	return prompt.FormatChatHistorySummary(strings.Join(lines, "\n"))
+	return strings.TrimSpace(strings.Join(lines[start:], "\n"))
 }
 
 // NewSessionDetachedError 告知调用方转出后的对话和新根会话 ID。

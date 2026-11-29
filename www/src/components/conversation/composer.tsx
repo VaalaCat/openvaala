@@ -24,7 +24,7 @@ import { useMutation, useQuery } from "@tanstack/react-query"
 import { useTranslation } from "react-i18next"
 import { useServerConnection } from "@/components/server-connection-provider"
 import { BrandIcon } from "@/components/base/brand-icon"
-import { AttachmentStrip } from "./attachment-strip"
+import { AttachmentStrip, type ForkOrigin } from "./attachment-strip"
 import { Button } from "@/components/ui/button"
 import {
   InputGroup,
@@ -71,7 +71,6 @@ import {
   $drafts,
   getDraft,
   getDraftKey,
-  newConversationDraftID,
   removeSentContent,
   removeSentText,
   getDraftText,
@@ -84,7 +83,9 @@ import { getRpcErrorMessage } from "@/lib/rpc-error"
 import { cn } from "@/lib/utils"
 
 export type ComposerProps = {
+  isReady: boolean
   externalAgent?: AgentInfo
+  forkOrigin?: ForkOrigin
   commands?: ExternalCommand[]
   supportsSteer?: boolean
 } &
@@ -96,7 +97,6 @@ export type ComposerProps = {
         conversationID: ConversationID
         sync: ConversationSync
         uploadFile(file: File): Promise<Content>
-        isReady: boolean
         isRunning: boolean
         sessionControls: ReactNode
         contextUsage: ReactNode
@@ -108,6 +108,7 @@ export type ComposerProps = {
     // 斜杠补全按还没建的对话的 Agent 和 Executor 设置查 skill
     | {
         serverID: string
+        draftID: ConversationID
         onCreateAndSubmit(content: Content[]): Promise<boolean>
         sessionControls: ReactNode
         skillTarget: SkillTarget
@@ -124,9 +125,9 @@ export function Composer(props: ComposerProps) {
   const isRunning = "sync" in props && props.isRunning
   const serverID = props.serverID
   const draftID =
-    "conversationID" in props ? props.conversationID : newConversationDraftID
+    "conversationID" in props ? props.conversationID : props.draftID
   const draftKey = getDraftKey(serverID, draftID)
-  const isReady = !("sync" in props) || props.isReady
+  const { isReady } = props
   const draft =
     useStore($drafts, { keys: [draftKey] })[draftKey] ??
     getDraft(serverID, draftID)
@@ -299,7 +300,7 @@ export function Composer(props: ComposerProps) {
       notifyFailure(error, t)
       return
     }
-    if (!isSubmitted) return
+    if (!isSubmitted || "onCreateAndSubmit" in props) return
     // 3. 发送期间又追加的文字和新加的图片留着，只去掉已发出的部分；/btw 只用了文字，图片和材料都留着。
     const latest = getDraft(serverID, draftID)
     setDraft(
@@ -381,9 +382,10 @@ export function Composer(props: ComposerProps) {
             error: getRpcErrorMessage(error, t),
           })
         }
-        const draft = getDraft(serverID, draftID)
+        const targetDraftID = status.draftID ?? draftID
+        const draft = getDraft(serverID, targetDraftID)
         if (draft.content.includes(item))
-          setDraft(serverID, draftID, {
+          setDraft(serverID, targetDraftID, {
             content: draft.content.map((c) => (c === item ? result : c)),
           })
       })
@@ -511,11 +513,12 @@ export function Composer(props: ComposerProps) {
         <div
           className={cn(
             "order-first w-full min-w-0",
-            attachments.length > 0 && "pt-2"
+            (attachments.length > 0 || props.forkOrigin) && "pt-2"
           )}
         >
           <AttachmentStrip
             contents={attachments}
+            forkOrigin={props.forkOrigin}
             onRemove={(item) => {
               const latest = getDraft(serverID, draftID)
               setDraft(serverID, draftID, {
@@ -632,7 +635,7 @@ export function Composer(props: ComposerProps) {
             <SendControls
               conversationID={sync?.conversationID}
               isRunning={isRunning}
-              isConnected={isConnected && isReady}
+              isConnected={isConnected && (!sync || isReady)}
               canSubmit={canSubmit}
               isSubmitting={isSubmitting}
               hasContent={hasContent}

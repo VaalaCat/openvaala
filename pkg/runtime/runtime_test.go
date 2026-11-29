@@ -5986,7 +5986,7 @@ func TestRuntimeEphemeralFork(t *testing.T) {
 					BeforeTurnID:   first,
 					Ephemeral:      true,
 				})
-				if err != nil || forked.ID == source.ID || forked.ForkedFromID != "" {
+				if err != nil || forked.ID == source.ID || forked.ForkedFromID != source.ID {
 					t.Fatalf("ForkConversation() = %+v, %v; want a new conversation", forked, err)
 				}
 				details, err := h.rt.GetSessionDetails(t.Context(), &runtime.GetSessionDetailsRequest{
@@ -6152,7 +6152,7 @@ func TestRuntimeConversationManagement(t *testing.T) {
 					ConversationID: conv.ID,
 					BeforeTurnID:   first,
 				})
-				if err != nil || forked.ID == conv.ID || forked.ForkedFromID != "" {
+				if err != nil || forked.ID == conv.ID || forked.ForkedFromID != conv.ID {
 					t.Fatalf("ForkConversation() = %+v, %v; want a new conversation", forked, err)
 				}
 				if isOpen, err := h.rt.IsConversationOpen(t.Context(), &runtime.GetConversationRequest{ConversationID: forked.ID}); err != nil || !isOpen {
@@ -6404,6 +6404,44 @@ func TestRuntimeConversationManagement(t *testing.T) {
 				collectUntil(t, forkedWatcher.Events, isTurnFinished)
 			},
 		},
+		{
+			name: "fork_before_first_child_turn",
+			run: func(t *testing.T, h *runtimeHarness) {
+				ctx := t.Context()
+				source := h.create(t)
+				watcher := h.subscribeSession(t, source.ID, source.RootSessionID)
+				parentTurnID := h.runRootTurn(t, source, watcher, "父会话", runtimeModelResponse{chunks: []string{"回复"}})
+				childSessionID, childTurnID := defs.NewSessionID(), defs.NewTurnID()
+				if err := h.store.mutation.SetSession(ctx, defs.Session{
+					ID: childSessionID, ConversationID: source.ID, AgentName: "assistant",
+					ParentSessionID: source.RootSessionID, ParentTurnID: parentTurnID, ParentCallID: "spawn",
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := h.store.mutation.AppendItems(ctx, source.ID, childSessionID,
+					&defs.Item{ID: defs.NewItemID(), Kind: defs.ItemSessionFork, SessionFork: &defs.SessionFork{SourceSessionID: source.RootSessionID}},
+					&defs.Item{ID: defs.NewItemID(), Kind: defs.ItemMessage, TurnID: childTurnID, Message: &defs.Message{}},
+				); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.store.mutation.SetTurn(ctx, defs.Turn{
+					ID: childTurnID, ConversationID: source.ID, SessionID: childSessionID,
+					Status: defs.TurnStatusCompleted, ItemsRange: defs.TurnItemRange{FirstOrdinal: 2, LastOrdinal: 2},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				forked, err := h.rt.ForkConversation(ctx, &runtime.ForkConversationRequest{
+					ConversationID: source.ID, SourceSessionID: childSessionID, BeforeTurnID: childTurnID,
+				})
+				if err != nil || forked.ForkedFromID != source.ID {
+					t.Fatalf("ForkConversation() = %+v, %v", forked, err)
+				}
+				if items := h.listRootItems(t, forked); len(items) != 0 || h.isConversationListed(t, forked.ID, false) {
+					t.Fatalf("forked Items = %+v; want an unsaved conversation without history", items)
+				}
+			},
+		},
+
 		{
 			// 还没保存的新对话和临时对话不在共用库里，分叉、归档、删除都按对话不存在处理，实例不受影响。
 			name: "unsaved_conversations_rejected",
@@ -7398,6 +7436,220 @@ func TestRuntimeReopenRootOnly(t *testing.T) {
 			}
 			next.reply <- runtimeModelResponse{chunks: []string{"done"}}
 			h.waitTurnStatus(t, childID, original.ID, defs.TurnStatusCompleted)
+		})
+	}
+}
+
+// TestRuntimeForkAcrossAgents 检查原生和 ACP Agent 间分叉的历史、模型和初始选项。
+func TestRuntimeForkAcrossAgents(t *testing.T) {
+	// 1. 准备一个原生模型目录和两个用真实 stdio 连接的 ACP Agent 定义。
+	externalDefinitions := externalRuntimeDefinitions(t)
+	for _, tt := range []struct {
+		name             string
+		sourceExternal   bool
+		targetExternal   bool
+		inferTarget      bool
+		ephemeral        bool
+		beforeFirst      bool
+		compacted        bool
+		defaultAgentName string
+		wantError        string
+	}{
+		{name: "native_to_native"},
+		{name: "native_to_native_before_first", beforeFirst: true},
+		{name: "native_to_acp", targetExternal: true, inferTarget: true, compacted: true},
+		{name: "acp_to_native", sourceExternal: true},
+		{name: "acp_with_native_model", sourceExternal: true, inferTarget: true, defaultAgentName: "assistant"},
+		{name: "acp_with_native_model_and_external_default", sourceExternal: true, inferTarget: true, defaultAgentName: "codex-acp",
+			wantError: `default agent "codex-acp" is external, specify agent_name to select a native agent`},
+		{name: "acp_to_ephemeral_native", sourceExternal: true, ephemeral: true},
+		{name: "acp_to_acp", sourceExternal: true, targetExternal: true},
+		{name: "native_to_ephemeral_acp", targetExternal: true, ephemeral: true, wantError: "agent acp-target does not support temporary sessions"},
+		{name: "unknown_agent", wantError: `unknown agent "missing"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			store, model := openRuntimeStore(t), newRuntimeModel(t)
+			opt := newTestRuntimeOpt(store, model)
+			opt.DataDirectory = t.TempDir()
+			opt.Definitions.Executors = externalDefinitions.Executors
+			promptFile := filepath.Join(t.TempDir(), "prompt.json")
+			auditFile := filepath.Join(t.TempDir(), "acp.jsonl")
+			sourceACP := externalDefinitions.Agents[1]
+			opt.Definitions.WithDefaultAgentName(tt.defaultAgentName)
+			targetModel := opt.Definitions.Models[1].Ref
+			opt.Definitions.Agents = append(opt.Definitions.Agents, sourceACP, &agent.AgentDefinition{
+				Name:  "native-target",
+				Model: targetModel,
+			}, &agent.AgentDefinition{
+				Name: "acp-target",
+				Type: defs.AgentTypeACP,
+				ACP: &defs.ACPCommand{
+					Command: sourceACP.ACP.Command,
+					Args:    []string{"--history-file", promptFile, "--config-mode", "--record", auditFile},
+				},
+			})
+			h := startTestRuntimeWithOpt(t, store, model, opt)
+
+			// 2. 创建并关闭来源会话；原生来源保存一轮，ACP 来源冷开时回放内置示例历史。
+			sourceName, inheritedText := "assistant", "分叉前的问题"
+			if tt.sourceExternal {
+				sourceName, inheritedText = sourceACP.Name, "hello world"
+			}
+			source, err := h.rt.CreateConversation(ctx, &runtime.CreateConversationRequest{AgentName: sourceName})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var firstTurnID defs.TurnID
+			if !tt.sourceExternal {
+				watcher := h.subscribeSession(t, source.ID, source.RootSessionID)
+				firstTurnID = h.runRootTurn(t, source, watcher, inheritedText, runtimeModelResponse{chunks: []string{"分叉前的回复"}})
+			}
+			if err := h.rt.CloseConversation(ctx, &runtime.CloseConversationRequest{ConversationID: source.ID}); err != nil {
+				t.Fatal(err)
+			}
+
+			if tt.compacted {
+				coveredItemID := h.listRootItems(t, source)[0].Item.ID
+				inheritedText = "压缩摘要"
+				if _, err := store.mutation.AppendItems(ctx, source.ID, source.RootSessionID, &defs.Item{
+					ID: defs.NewItemID(), Kind: defs.ItemContextSummary, TurnID: firstTurnID, ModelCallID: defs.NewModelCallID(),
+					ContextSummary: &defs.ContextSummary{CoveredThroughItemID: coveredItemID, Text: inheritedText},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// 3. 分叉并检查目标根 Session；原生来源维持关闭。
+			targetName := "native-target"
+			request := &runtime.ForkConversationRequest{
+				ConversationID: source.ID,
+				AgentName:      targetName,
+				Ephemeral:      tt.ephemeral,
+			}
+			if tt.targetExternal {
+				targetName = "acp-target"
+				request.AgentName = targetName
+				if tt.inferTarget {
+					request.AgentName = ""
+				}
+				request.Model = defs.ModelSelection{Ref: defs.ModelRef{
+					ProviderID: targetName,
+					ModelID:    "large",
+				}}
+				request.InitialOptions = []defs.ExternalOptionSelection{{
+					Kind:  "mode",
+					ID:    "workflow",
+					Value: "code",
+				}}
+			} else if tt.inferTarget {
+				targetName = tt.defaultAgentName
+				request.AgentName = ""
+				request.Model.Ref = targetModel
+				if _, err := h.rt.CreateConversation(ctx, &runtime.CreateConversationRequest{Model: request.Model}); err == nil ||
+					!strings.HasPrefix(err.Error(), `agent "" is not configured.`) {
+					t.Fatalf("CreateConversation() without an agent = %v; want the missing agent error", err)
+				}
+			}
+			if tt.beforeFirst {
+				request.BeforeTurnID = firstTurnID
+			}
+			if tt.name == "unknown_agent" {
+				request.AgentName = "missing"
+			}
+			forked, err := h.rt.ForkConversation(ctx, request)
+			if tt.wantError != "" {
+				if err == nil || err.Error() != tt.wantError {
+					t.Fatalf("ForkConversation() error = %v; want %q", err, tt.wantError)
+				}
+				return
+			}
+			if err != nil || forked.ForkedFromID != source.ID {
+				t.Fatalf("ForkConversation() = %+v, %v", forked, err)
+			}
+			root, err := h.rt.GetSession(ctx, forked.ID, forked.RootSessionID)
+			if err != nil || root.AgentName != targetName || (root.External != nil) != tt.targetExternal {
+				t.Fatalf("fork root = %+v, %v; want %s", root, err, targetName)
+			}
+			if !tt.sourceExternal {
+				if open, err := h.rt.IsConversationOpen(ctx, &runtime.GetConversationRequest{ConversationID: source.ID}); err != nil || open {
+					t.Fatalf("native source open = %v, %v; want false", open, err)
+				}
+			}
+
+			// 4. 检查 ACP 初始选项及首轮摘要，或原生目标的模型和保存历史。
+			if tt.targetExternal {
+				instance, err := h.rt.GetCollaborationConversation(ctx, forked.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				options, err := instance.GetExternalOptions(ctx, root.ID)
+				if err != nil || options.Mode == nil || options.Mode.CurrentValue != "code" || options.Model == nil || options.Model.CurrentValue != "large" {
+					t.Fatalf("fork ACP options = %+v, %v; want mode code and model large", options, err)
+				}
+				audit, err := os.ReadFile(auditFile)
+				if err != nil || !strings.Contains(string(audit), `"method":"session/set_config_option","params":{"configId":"workflow"`) {
+					t.Fatalf("ACP audit = %s, %v; want session/set_config_option for workflow", audit, err)
+				}
+				watcher := h.subscribeSession(t, forked.ID, root.ID)
+				h.submit(t, forked.ID, "分叉后继续", "")
+				collectUntil(t, watcher.Events, isTurnFinished)
+				data, err := os.ReadFile(promptFile)
+				var blocks []struct{ Text string }
+				if err != nil || json.Unmarshal(data, &blocks) != nil || len(blocks) == 0 ||
+					!strings.HasPrefix(blocks[0].Text, "<openvaala-chat-history-summary>") ||
+					!strings.HasSuffix(blocks[0].Text, "</openvaala-chat-history-summary>") || !strings.Contains(blocks[0].Text, inheritedText) {
+					t.Fatalf("ACP prompt = %s, %v; want wrapped history containing %q", data, err, inheritedText)
+				}
+				if tt.compacted && !strings.Contains(blocks[0].Text, "分叉前的回复") {
+					t.Fatalf("ACP prompt = %q; want the reply outside the compaction boundary", blocks[0].Text)
+				}
+				return
+			}
+			if root.Model.Ref != targetModel {
+				t.Fatalf("fork model = %s; want %s", root.Model.Ref, targetModel)
+			}
+			items := h.listRootItems(t, forked)
+			if tt.beforeFirst {
+				if len(items) != 0 || len(h.listRootTurnIDs(t, forked)) != 0 || h.isConversationListed(t, forked.ID, false) {
+					t.Fatalf("fork before the first Turn = %+v; want an unsaved conversation without history", items)
+				}
+				return
+			}
+			if !tt.sourceExternal {
+				sourceItems := h.listRootItems(t, source)
+				if !slices.EqualFunc(sourceItems, items, func(a, b dao.LoggedItem) bool { return a.Item.ID == b.Item.ID }) ||
+					!slices.Equal(h.listRootTurnIDs(t, source), h.listRootTurnIDs(t, forked)) {
+					t.Fatal("native fork did not copy the source Items and Turns")
+				}
+				return
+			}
+			if len(items) == 0 || items[0].Item.Kind != defs.ItemContextSummary ||
+				!strings.Contains(items[0].Item.ContextSummary.Text, inheritedText) || strings.Contains(items[0].Item.ContextSummary.Text, "<openvaala-chat-history-summary>") {
+				t.Fatalf("fork history = %+v; want one plain-text context summary", items)
+			}
+			_, saved, err := store.query.GetConversation(ctx, forked.ID)
+			if err != nil || saved == tt.ephemeral {
+				t.Fatalf("fork in shared storage = %v, %v; ephemeral = %v", saved, err, tt.ephemeral)
+			}
+
+			// 5. 持久分叉重启 Runtime 后重开；两种存储中的摘要均进入首轮模型请求。
+			if !tt.ephemeral {
+				if err := h.stop(t); err != nil && !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+				h = startTestRuntimeWithOpt(t, store, model, opt)
+				if _, err := h.rt.OpenConversation(ctx, &runtime.OpenConversationRequest{ConversationID: forked.ID}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.submit(t, forked.ID, "分叉后继续", "")
+			modelRequest := model.receive(t)
+			messages, _ := json.Marshal(modelRequest.body["messages"])
+			modelRequest.reply <- runtimeModelResponse{chunks: []string{"分叉后的回复"}}
+			if !strings.Contains(string(messages), inheritedText) {
+				t.Fatalf("native model messages lack fork history %q: %s", inheritedText, messages)
+			}
 		})
 	}
 }

@@ -306,7 +306,11 @@
       "conversationCount_other": "{{count}} 个对话",
       "sessionCount_other": "{{count}} 个会话",
       "itemCount_other": "{{count}} 条记录",
-      "moreHistory": "还有更多历史"
+      "moreHistory": "还有更多历史",
+      "defaultDirectory": "默认目录",
+      "recentConversations": "最近对话",
+      "nextCursor": "下一页游标：{{cursor}}",
+      "turnID": "轮次 ID"
     },
     "errors": {
       "noModel": "已送达，Agent 未运行：还没有配置模型",
@@ -587,7 +591,9 @@
           "userSteer": "收到用户补充",
           "subagentResult": "子 Agent 有结果",
           "agentMessage": "收到 Agent 消息",
-          "timeout": "等待超时"
+          "timeout": "等待超时",
+          "noRunningSubagents": "没有正在运行的子 Agent",
+          "noActiveTurn": "当前没有活动轮次"
         },
         "interrupt": {
           "cancelRequested": "已请求取消",
@@ -601,7 +607,42 @@
           "stopping": "停止中",
           "stopped": "已停止"
         },
-        "pendingInputs_other": "排队 {{count}} 条"
+        "pendingInputs_other": "排队 {{count}} 条",
+        "truncated": "只显示部分结果，共匹配 {{total}} 个",
+        "cacheWrite": "缓存写入",
+        "reasoningTokens": "推理"
+      },
+      "completed": "已完成",
+      "executor": {
+        "refreshTools": "刷新工具",
+        "count_one": "{{count}} 个执行器",
+        "count_other": "{{count}} 个执行器",
+        "defaultID": "默认：{{id}}",
+        "dynamic": "动态注册"
+      },
+      "search": {
+        "paths_one": "{{count}} 条路径",
+        "paths_other": "{{count}} 条路径",
+        "matches_one": "{{count}} 处匹配",
+        "matches_other": "{{count}} 处匹配",
+        "truncated": "结果已截断",
+        "empty": "没有匹配结果"
+      },
+      "options": {
+        "groups_one": "{{count}} 组选项",
+        "groups_other": "{{count}} 组选项",
+        "selected": "当前值"
+      },
+      "terminal": {
+        "count_one": "{{count}} 个终端",
+        "count_other": "{{count}} 个终端",
+        "lines_one": "最近 {{count}} 行",
+        "lines_other": "最近 {{count}} 行",
+        "keys": "按键"
+      },
+      "skill": {
+        "count_one": "{{count}} 个 Skill",
+        "count_other": "{{count}} 个 Skill"
       }
     },
     "panel": {
@@ -667,12 +708,26 @@
         "wait_agent": "等待消息",
         "interrupt_agent": "中断任务",
         "list_agents": "查看子 Agent",
-        "read_session_history": "读取历史"
+        "read_session_history": "读取历史",
+        "list_executors": "列出执行器",
+        "list_agent_definitions": "列出 Agent 定义",
+        "get_agent_options": "查看 Agent 选项",
+        "set_agent_option": "设置 Agent 选项",
+        "reload_agent": "重新加载 Agent",
+        "terminal_list": "列出终端",
+        "terminal_open": "打开终端",
+        "terminal_close": "关闭终端",
+        "terminal_send_keys": "向终端发送按键",
+        "terminal_capture": "读取终端输出",
+        "list_skills": "列出 Skill",
+        "search_skills": "搜索 Skill",
+        "get_skill": "读取 Skill"
       },
       "earlierFailure": "此组中有工具调用失败",
-      "updates": "中途回复",
       "tools_other": "执行 {{count}} 次工具",
       "reasoning_other": "思考 {{count}} 次",
+      "agentMessages_one": "{{count}} 条 Agent 消息",
+      "agentMessages_other": "{{count}} 条 Agent 消息",
       "countsSeparator": "，",
       "preview": "{{action}} {{detail}}",
       "preparing": "准备{{action}}",
@@ -699,6 +754,7 @@
     "newConversation": "新对话",
     "untitled": "新对话",
     "search": "搜索对话",
+    "worldSource": "World 来源：{{address}}",
     "sourceFilter": {
       "label": "按对话来源筛选",
       "local": "本地对话",
@@ -767,6 +823,9 @@
     "send": "发送",
     "interrupt": "中断",
     "removeImage": "移除图片「{{name}}」",
+    "forkHistory": "分叉历史",
+    "rewindHistory": "回退到此轮前",
+    "removeForkHistory": "移除分叉历史",
     "attachmentsTooLarge": "附件合计不能超过 10MB",
     "disconnected": "已断开，正在重连",
     "skills": "Skill",
@@ -849,6 +908,12 @@
   },
   "settings": {
     "title": "设置",
+    "processAggregation": {
+      "title": "过程聚合",
+      "description": "选中的内容会在同一轮内合并进过程块，取消选中则单独显示",
+      "tools": "工具调用",
+      "agentMessages": "Agent 消息"
+    },
     "appearance": {
       "color": "主题配色",
       "stone": "石色",

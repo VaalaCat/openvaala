@@ -2,6 +2,9 @@ import { useCallback, useSyncExternalStore } from "react"
 import type { ParseKeys } from "i18next"
 import { useTranslation } from "react-i18next"
 import { JsonView } from "@/components/base/json-view"
+import { NavigationButton } from "@/components/base/navigation-button"
+import { OverflowTooltip } from "@/components/base/overflow-tooltip"
+import { TokenNumberValue } from "@/components/base/token-number-value"
 import { SessionStateLabel } from "@/components/conversation/agents-tree"
 import { MarkdownView } from "@/components/conversation/markdown-view"
 import { SessionLink } from "@/components/conversation/session-link"
@@ -10,9 +13,13 @@ import {
   ToolCard,
   ToolMeta,
 } from "@/components/conversation/tool-call-view"
+import { useServerConnection } from "@/components/server-connection-provider"
+import type { Session, SessionState, TokenUsage } from "@/lib/api/protocol.gen"
 import type { ToolRendererProps } from "@/lib/item-renderers"
+import { getConversationPath } from "@/lib/paths"
 import {
   getArrayField,
+  getBooleanField,
   getNumberField,
   getStringArrayField,
   getStringField,
@@ -24,6 +31,8 @@ const waitReasonKeys: Record<string, ParseKeys> = {
   subagent_result: "conversation.tool.agent.waitReason.subagentResult",
   agent_message: "conversation.tool.agent.waitReason.agentMessage",
   timeout: "conversation.tool.agent.waitReason.timeout",
+  no_running_subagents: "conversation.tool.agent.waitReason.noRunningSubagents",
+  no_active_turn: "conversation.tool.agent.waitReason.noActiveTurn",
 }
 const interruptStatusKeys: Record<string, ParseKeys> = {
   cancel_requested: "conversation.tool.agent.interrupt.cancelRequested",
@@ -111,12 +120,27 @@ export function SendMessageTool(props: ToolRendererProps) {
   )
 }
 
-// wait_agent：详情显示唤醒原因，并链接到发来消息的 Agent。
+// wait_agent：显示唤醒原因、发来消息的 Agent 和等待结果。
 export function WaitAgentTool(props: ToolRendererProps) {
+  // 1. 读取正文、提示及相关会话。
+  const connection = useServerConnection()
   const { result, sync } = props
   const reason = getStringField(result?.content, "reason")
-  // from 没有发送方时省略
-  const from = getStringArrayField(result?.content, "from")
+  const text = getStringField(result?.content, "text")
+  const hint = getStringField(result?.content, "hint")
+  const detachedSessionID = getStringField(
+    result?.content,
+    "detached_session_id"
+  )
+  const detachedConversationID = getStringField(
+    result?.content,
+    "detached_conversation_id"
+  )
+  const from = [
+    ...new Set(getStringArrayField(result?.content, "from")),
+  ].filter((sessionID) => sessionID !== detachedSessionID)
+
+  // 2. 在详情显示会话链接、结果正文和提示。
   return (
     <ToolCard
       {...props}
@@ -124,12 +148,39 @@ export function WaitAgentTool(props: ToolRendererProps) {
         reason && <KnownValueLabel labelKeys={waitReasonKeys} value={reason} />
       }
       target={
-        from.length > 0 &&
-        from.map((sessionID) => (
-          <SessionLink key={sessionID} sync={sync} sessionID={sessionID} />
-        ))
+        (from.length > 0 || detachedConversationID) && (
+          <>
+            {from.map((sessionID) => (
+              <SessionLink key={sessionID} sync={sync} sessionID={sessionID} />
+            ))}
+            {detachedConversationID && (
+              <OverflowTooltip
+                render={
+                  <NavigationButton
+                    to={getConversationPath(
+                      connection.getServerID(),
+                      detachedConversationID
+                    )}
+                    className="max-w-48 min-w-0 truncate text-link"
+                  />
+                }
+              >
+                {detachedSessionID || detachedConversationID}
+              </OverflowTooltip>
+            )}
+          </>
+        )
       }
-    />
+    >
+      {reason ? (
+        <>
+          {text && <MarkdownView text={text} />}
+          {hint && (
+            <p className="text-caption wrap-anywhere color-muted">{hint}</p>
+          )}
+        </>
+      ) : undefined}
+    </ToolCard>
   )
 }
 
@@ -154,65 +205,107 @@ export function InterruptAgentTool(props: ToolRendererProps) {
   )
 }
 
-// list_agents：详情列出每个子 Agent 的链接、查询时的状态和排队的输入数。
-// 结果正文同 pkg/conversation 的 listAgentsResult：sessions 没有后代时是 null；
-// 每项的 status 是 session.SessionStatus 对象（state、pending_input_count 等）
+// list_agents：列出子 Agent 的会话、状态、排队数和已保存用量。
 export function ListAgentsTool(props: ToolRendererProps) {
+  // 1. 读取 agents 结果及截断信息。
   const { t } = useTranslation()
   const { result, sync } = props
-  const sessions = getArrayField(result?.content, "sessions").flatMap(
-    (info) => {
-      const sessionID = getStringField(
-        (info as { session?: unknown } | null)?.session,
-        "id"
-      )
-      const status = (info as { status?: unknown } | null)?.status
-      return sessionID
-        ? [
-            {
-              sessionID,
-              state: getStringField(status, "state"),
-              pendingInputCount: getNumberField(status, "pending_input_count"),
-            },
-          ]
-        : []
-    }
-  )
+  const content = result?.content
+  const hasResults =
+    content != null &&
+    typeof content === "object" &&
+    Object.hasOwn(content, "agents")
+  const agents = getArrayField(content, "agents") as {
+    session: Session
+    status: { state: SessionState; pending_input_count: number }
+    usage: TokenUsage
+    context_window: number
+  }[]
+  const hint = getStringField(content, "hint")
+  const truncated = getBooleanField(content, "truncated")
+  const matched = getNumberField(content, "total_matched") ?? agents.length
+
+  // 2. 链接每个会话并列出排队和用量信息。
   return (
     <ToolCard
       {...props}
       resultSummary={
-        result &&
-        !result.error &&
-        t("conversation.tool.agent.listed", { count: sessions.length })
+        hasResults && (
+          <ToolMeta
+            items={[
+              t("conversation.tool.agent.listed", { count: agents.length }),
+              truncated &&
+                t("conversation.tool.agent.truncated", { total: matched }),
+            ]}
+          />
+        )
       }
     >
-      {sessions.length > 0 && (
-        <ul className="flex flex-col gap-1 text-ui">
-          {sessions.map(({ sessionID, state, pendingInputCount }) => (
-            <li
-              key={sessionID}
-              className="flex min-w-0 flex-wrap items-center gap-2"
-            >
-              <span className="min-w-0 text-table">
-                <SessionLink sync={sync} sessionID={sessionID} />
-              </span>
-              {state && (
-                <span className="color-muted">
-                  <SessionStateLabel state={state} />
-                </span>
-              )}
-              {!!pendingInputCount && (
-                <span className="color-muted">
-                  {t("conversation.tool.agent.pendingInputs", {
-                    count: pendingInputCount,
-                  })}
-                </span>
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
+      {hasResults ? (
+        <>
+          {agents.length > 0 && (
+            <ul className="min-w-0 divide-y">
+              {agents.map(({ session, status, usage, context_window }) => (
+                <li
+                  key={session.id}
+                  className="flex min-w-0 flex-col gap-1 py-2"
+                >
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 text-table">
+                    <SessionLink sync={sync} sessionID={session.id} />
+                    <ToolMeta
+                      items={[
+                        <SessionStateLabel state={status.state} />,
+                        t("conversation.tool.agent.pendingInputs", {
+                          count: status.pending_input_count,
+                        }),
+                      ]}
+                    />
+                  </div>
+                  <ToolMeta
+                    items={[
+                      <>
+                        {t("conversation.panel.context.input")}{" "}
+                        <TokenNumberValue value={usage.input} />
+                      </>,
+                      <>
+                        {t("conversation.panel.context.output")}{" "}
+                        <TokenNumberValue value={usage.output} />
+                      </>,
+                      usage.cache_read > 0 && (
+                        <>
+                          {t("conversation.panel.context.cacheRead")}{" "}
+                          <TokenNumberValue value={usage.cache_read} />
+                        </>
+                      ),
+                      usage.cache_write > 0 && (
+                        <>
+                          {t("conversation.tool.agent.cacheWrite")}{" "}
+                          <TokenNumberValue value={usage.cache_write} />
+                        </>
+                      ),
+                      usage.reasoning > 0 && (
+                        <>
+                          {t("conversation.tool.agent.reasoningTokens")}{" "}
+                          <TokenNumberValue value={usage.reasoning} />
+                        </>
+                      ),
+                      context_window > 0 && (
+                        <>
+                          {t("settings.providerEditor.contextWindow")}{" "}
+                          <TokenNumberValue value={context_window} />
+                        </>
+                      ),
+                    ]}
+                  />
+                </li>
+              ))}
+            </ul>
+          )}
+          {hint && (
+            <p className="text-caption wrap-anywhere color-muted">{hint}</p>
+          )}
+        </>
+      ) : undefined}
     </ToolCard>
   )
 }

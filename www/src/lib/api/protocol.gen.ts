@@ -897,7 +897,15 @@ export interface ForkConversationParams {
     before_turn_id?: TurnID;
     last_turn_id?: TurnID;
     /**
-     * Model 省略时照抄来源根 Session 的模型。
+     * AgentName 是目标 Agent，省略时按模型和来源 Session 选择。
+     */
+    agent_name?: string;
+    /**
+     * InitialOptions 是目标外部 Agent 的初始选项。
+     */
+    initial_options?: ExternalOptionSelection[];
+    /**
+     * Model 省略时同 Agent 沿用来源模型，跨 Agent 使用目标的默认模型。
      */
     model?: ModelSelection;
     /**

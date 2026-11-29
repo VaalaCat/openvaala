@@ -26,7 +26,9 @@ type ForkConversationRequest struct {
 	BeforeTurnID defs.TurnID
 	// LastTurnID 非空时复制到这一轮，含这一轮；这一轮还在运行时只复制已保存的部分。
 	LastTurnID defs.TurnID
-	// Model 是新根 Session 的模型；零值时照抄来源 Session 的模型。
+	// AgentName 是新根 Session 的 Agent；空值时沿用来源 Agent。
+	AgentName string
+	// Model 是新根 Session 的模型；零值时使用目标 Agent 的默认模型。
 	Model defs.ModelSelection
 	// ExecutorSettings 原样存进新对话。
 	ExecutorSettings defs.ExecutorSettings
@@ -37,7 +39,7 @@ const forkPageSize = 256
 
 // ForkConversation 复制来源 Session 选中轮次的历史和 Turn 记录，保存成新的分叉对话，返回新对话记录。
 func ForkConversation(ctx context.Context, request *ForkConversationRequest, opt *ConversationOpt) (defs.Conversation, error) {
-	// 1. 校验定义，从来源 Session 选出新根 Session 的模型；请求没给模型时照抄来源 Session 的。
+	// 1. 校验定义，选择新根 Session 的 Agent 和模型。
 	if err := validateConversationDependencies(opt); err != nil {
 		return defs.Conversation{}, err
 	}
@@ -50,18 +52,15 @@ func ForkConversation(ctx context.Context, request *ForkConversationRequest, opt
 	}
 	source := request.Source
 	sourceSession := request.SourceSession
-	definition, found := agentDefinitions[sourceSession.AgentName]
+	agentName := cmp.Or(request.AgentName, sourceSession.AgentName)
+	definition, found := agentDefinitions[agentName]
 	if !found {
-		return defs.Conversation{}, fmt.Errorf("root agent %q is not configured", sourceSession.AgentName)
+		return defs.Conversation{}, fmt.Errorf("unknown agent %q", agentName)
 	}
-	if err := validateSessionAgentType(sourceSession, definition); err != nil {
-		return defs.Conversation{}, err
+	if definition.Type.IsExternal() {
+		return defs.Conversation{}, fmt.Errorf("root agent %q is not native", agentName)
 	}
-	model := request.Model
-	if model == (defs.ModelSelection{}) {
-		model = sourceSession.Model
-	}
-	selection, err := getRequestedModelSelection(models, model, definition)
+	selection, err := getRequestedModelSelection(models, request.Model, definition)
 	if err != nil {
 		return defs.Conversation{}, err
 	}
@@ -110,7 +109,7 @@ func ForkConversation(ctx context.Context, request *ForkConversationRequest, opt
 	root := defs.Session{
 		ID:             record.RootSessionID,
 		ConversationID: record.ID,
-		AgentName:      sourceSession.AgentName,
+		AgentName:      agentName,
 		Model:          selection,
 	}
 	if err := opt.Mutation.SetSession(ctx, root); err != nil {
@@ -165,15 +164,12 @@ func selectForkTurns(turns []defs.Turn, beforeTurnID, lastTurnID defs.TurnID) ([
 	default:
 		end = len(turns)
 	}
-	// 2. 截取点之前没有轮次时返回 ErrNothingToFork，否则返回截取点之前的轮次。
-	if end == 0 {
-		return nil, ErrNothingToFork
-	}
 	return turns[:end], nil
 }
 
 // loadForkHistory 从来源会话自己的历史库选出截止轮及其日志，供原生复制和外部文本摘要共用。
 func loadForkHistory(ctx context.Context, query dao.Query, record defs.Session, before, last defs.TurnID) ([]defs.Turn, []dao.LoggedItem, error) {
+	// 1. 检查请求是否同时给出两个截取点。
 	if before != "" && last != "" {
 		return nil, nil, ErrForkBoundaryConflict
 	}
@@ -229,7 +225,14 @@ func loadForkHistory(ctx context.Context, query dao.Query, record defs.Session, 
 		itemRequest.Cursor = page.Next
 	}
 
-	// 4. 校验 Item 序号从 1 起连续，且每个保留轮次的 Item 都读全了。
+	// 4. 截取点之前没有 Turn 且没有分叉标记之外的 Item 时返回 ErrNothingToFork。
+	if len(keptTurns) == 0 && !slices.ContainsFunc(items, func(logged dao.LoggedItem) bool {
+		return logged.Item.Kind != defs.ItemSessionFork
+	}) {
+		return nil, nil, ErrNothingToFork
+	}
+
+	// 5. 校验 Item 序号从 1 起连续，且每个保留轮次的 Item 都读全了。
 	for index, logged := range items {
 		if logged.Ordinal != storage.Ordinal(index+1) {
 			return nil, nil, fmt.Errorf("fork Conversation %s: source history is incomplete at ordinal %d", record.ConversationID, index+1)
@@ -244,8 +247,9 @@ func loadForkHistory(ctx context.Context, query dao.Query, record defs.Session, 
 	return keptTurns, items, nil
 }
 
-// GetForkHistorySummary 在来源历史仍可读时选轮，摘要随新会话首次输入发送。
+// GetForkHistorySummary 读取来源会话的选中轮次并返回历史正文。
 func GetForkHistorySummary(ctx context.Context, query dao.Query, record defs.Session, before, last defs.TurnID) (string, error) {
+	// 1. 读出截止轮次的 Item。
 	_, rows, err := loadForkHistory(ctx, query, record, before, last)
 	if err != nil {
 		return "", err
@@ -254,5 +258,12 @@ func GetForkHistorySummary(ctx context.Context, query dao.Query, record defs.Ses
 	for _, row := range rows {
 		items = append(items, row.Item)
 	}
-	return renderChatHistorySummary(selectForkHistory(items, 0)), nil
+	// 2. 按模型上下文规则选择原生历史，再渲染正文。
+	if record.External == nil {
+		items, err = defs.SelectContextHistoryItems(items)
+		if err != nil {
+			return "", err
+		}
+	}
+	return renderChatHistorySummary(items), nil
 }

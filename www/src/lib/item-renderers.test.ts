@@ -13,17 +13,16 @@ import {
   ReadWorldConversationTool,
 } from "../components/conversation/tools/world"
 import type { ViewItem } from "./api/conversation-items"
-import type { Item, ToolCall, ToolResult, Turn } from "./api/protocol.gen"
+import type { Item, ToolCall, ToolResult } from "./api/protocol.gen"
+import { defaultProcessAggregation } from "./conversation-display"
 import {
   getItemRenderer,
   getMessageRows,
   getMessageSource,
-  getTurnResult,
   getReplyKeysToCopy,
   getProcessFacts,
   getProcessActionText,
   type ProcessAction,
-  isTurnRangeLoaded,
   getToolCallState,
   getToolDisplayName,
   getToolRenderer,
@@ -55,6 +54,8 @@ test("getToolRenderer selects registered cards and falls back to JSON", () => {
     { name: "read_world_conversation", want: ReadWorldConversationTool },
     { name: "interrupt_world_session", want: InterruptWorldSessionTool },
     { name: "mcp__serena__find", want: DefaultTool },
+    { name: "mcp__openvaala__bash", want: BashTool },
+    { name: "mcp__other__bash", want: DefaultTool },
     { name: "unknown", want: DefaultTool },
   ]
   for (const { name, want } of cases)
@@ -193,6 +194,7 @@ test("getMessageRows retains Item references, order, CallID pairing and stable p
   }
   const change = view("change", "t1", "model_change")
   const user2 = view("user2", "t2", "message")
+  user2.item.message = user.item.message
   const orphan = view("orphan", "t0", "tool_result", "c0")
   const fork = view("fork", "", "session_fork")
   const cases = [
@@ -202,9 +204,7 @@ test("getMessageRows retains Item references, order, CallID pairing and stable p
       want: ["t1:[reasoning,call+result,call2]|reply"],
     },
     ...[
-      reply,
       user,
-      letter,
       view("hook", "t1", "hook_run"),
       view("skill", "t1", "skill_instruction"),
       view("agents", "t1", "agents_instruction"),
@@ -214,6 +214,11 @@ test("getMessageRows retains Item references, order, CallID pairing and stable p
       items: [reasoning, call, separator, call2],
       want: ["t1:[reasoning,call]|" + separator.key + "|[call2]"],
     })),
+    {
+      name: "progress_replies_and_agent_messages_join_the_process",
+      items: [reasoning, call, reply, letter, call2],
+      want: ["t1:[reasoning,call,reply,letter,call2]"],
+    },
     {
       name: "change_breaks_group",
       items: [call, change, call2],
@@ -242,7 +247,7 @@ test("getMessageRows retains Item references, order, CallID pairing and stable p
     {
       name: "interleaved_turns_keep_order",
       items: [reply, user2, call],
-      want: ["t1:reply", "t2:user2", "t1:[call]"],
+      want: ["t1:[reply]", "t2:user2", "t1:[call]"],
     },
   ]
   for (const { name, items, seams, want } of cases) {
@@ -279,12 +284,152 @@ test("getMessageRows retains Item references, order, CallID pairing and stable p
   }
 })
 
+test("getMessageRows applies each process aggregation setting without reordering items", () => {
+  const progress = view("progress", "t", "message")
+  progress.item.model_call_id = "working"
+  const reply = view("reply", "t", "message")
+  reply.item.model_call_id = "final"
+  const child = view("child", "t", "message")
+  child.item.message = {
+    from: { kind: "agent", id: "child-session" },
+    to: { kind: "agent", id: "parent-session" },
+    content: [{ kind: "text", text: { text: "正在检查" } }],
+    agent_sender: { relation: "child" },
+  }
+  const notification = view("notification", "t", "message")
+  notification.item.message = {
+    from: { kind: "agent", id: "child-session" },
+    to: { kind: "agent", id: "parent-session" },
+    content: [{ kind: "text", text: { text: "检查完成" } }],
+    agent_sender: { relation: "child", task_name: "check" },
+    subagent_notification: {
+      source_turn_id: "child-turn",
+      status: "completed",
+    },
+  }
+  const parent = view("parent", "t", "message")
+  parent.item.message = {
+    from: { kind: "agent", id: "parent-session" },
+    to: { kind: "agent", id: "child-session" },
+    content: [{ kind: "text", text: { text: "请检查结果" } }],
+    agent_sender: { relation: "ancestor" },
+  }
+  const thinking = view("thinking", "t", "reasoning")
+  const call = view("call", "t", "tool_call", "call-id")
+  const orphan = view("orphan", "t", "tool_result", "orphan-id")
+  const cases = [
+    {
+      disabled: undefined,
+      rows: [
+        "parent",
+        ["thinking", "progress", "call", "orphan", "child", "notification"],
+        "reply",
+      ],
+      counts: [[1, 1, 3]],
+    },
+    {
+      disabled: "reasoning",
+      rows: [
+        "parent",
+        "thinking",
+        ["progress", "call", "orphan", "child", "notification"],
+        "reply",
+      ],
+      counts: [[1, 0, 3]],
+    },
+    {
+      disabled: "tools",
+      rows: [
+        "parent",
+        ["thinking", "progress"],
+        "call",
+        "orphan",
+        ["child", "notification"],
+        "reply",
+      ],
+      counts: [[0, 1, 1], [0, 0, 2]],
+    },
+    {
+      disabled: "agentMessages",
+      rows: [
+        "parent",
+        ["thinking"],
+        "progress",
+        ["call", "orphan"],
+        "child",
+        "notification",
+        "reply",
+      ],
+      counts: [[0, 1, 0], [1, 0, 0]],
+    },
+  ] as const
+  const items = [parent, thinking, progress, call, orphan, child, notification, reply]
+  const pageSeams = new Set<string>()
+  const previous = { rows: getMessageRows(items, pageSeams), pageSeams }
+  for (const { disabled, rows, counts } of cases) {
+    const aggregation = disabled
+      ? { ...defaultProcessAggregation, [disabled]: false }
+      : defaultProcessAggregation
+    const [turn] = getMessageRows(items, pageSeams, previous, aggregation)
+    assert.equal(turn.kind, "turn")
+    assert.deepEqual(
+      turn.rows.map((row) =>
+        row.kind === "group"
+          ? row.rows.map(({ view }) => view.key)
+          : row.view.key
+      ),
+      rows,
+      disabled
+    )
+    assert.deepEqual(
+      turn.rows
+        .filter((row) => row.kind === "group")
+        .map((row) => {
+          assert.equal(row.groupKind, "process")
+          const { toolCount, reasoningCount, agentMessageCount } =
+            getProcessFacts(row.rows, false, false)
+          return [toolCount, reasoningCount, agentMessageCount]
+        }),
+      counts,
+      disabled
+    )
+  }
+})
+
+test("getMessageRows groups a streaming progress reply when the same turn continues", () => {
+  const progress = view("progress", "t", "message")
+  progress.item.model_call_id = "step-1"
+  progress.isStreaming = true
+  const newerReply = view("newer", "t", "message")
+  newerReply.item.model_call_id = "step-2"
+  for (const [later, groupsProgress] of [
+    [undefined, false],
+    [view("tool", "t", "tool_call", "c"), true],
+    [view("thinking", "t", "reasoning"), true],
+    [newerReply, true],
+    [view("other-turn", "other", "reasoning"), false],
+  ] as const) {
+    const [turn] = getMessageRows(later ? [progress, later] : [progress])
+    assert.equal(turn.kind, "turn")
+    assert.equal(
+      turn.rows[0].kind,
+      groupsProgress ? "group" : "item",
+      later?.key
+    )
+  }
+})
+
 test("getMessageRows reuses unchanged rows and invalidates changed members and page seams", () => {
   const fork = view("fork", "", "session_fork")
   const history = view("history", "history", "message")
   const reasoning = view("reasoning", "t1", "reasoning")
   const call = view("call", "t1", "tool_call", "c1")
   const reply = view("reply", "t1", "message")
+  reply.item.message = {
+    from: { kind: "user", id: "user" },
+    to: null,
+    content: [],
+  }
   const tail = view("tail", "t1", "reasoning")
   const result = view("result", "t1", "tool_result", "c1")
   const error = view("error", "errors", "model_error")
@@ -664,125 +809,6 @@ test("getReplyKeysToCopy selects the last text of each turn without requiring fu
     assert.deepEqual(Object.fromEntries(getReplyKeysToCopy(items)), want, name)
 })
 
-test("getTurnResult only exposes all messages from a complete successful final call", () => {
-  const progress = view("progress", "t1", "message")
-  progress.item = {
-    ...progress.item,
-    model_call_id: "progress",
-    message: {
-      from: { kind: "agent", id: "s" },
-      to: null,
-      content: [{ kind: "text", text: { text: "progress" } }],
-    },
-  }
-  const first = view("first", "t1", "message")
-  first.item = {
-    ...first.item,
-    model_call_id: "final",
-    message: {
-      from: { kind: "agent", id: "s" },
-      to: null,
-      content: [{ kind: "text", text: { text: "first" } }],
-    },
-  }
-  const second = view("second", "t1", "message")
-  second.item = {
-    ...second.item,
-    model_call_id: "final",
-    message: {
-      from: { kind: "agent", id: "s" },
-      to: null,
-      content: [{ kind: "text", text: { text: "second" } }],
-    },
-  }
-  progress.ordinal = 10
-  first.ordinal = 11
-  second.ordinal = 12
-  const items = [progress, first, second]
-  const turn: Turn = {
-    id: "t1",
-    conversation_id: "c",
-    session_id: "s",
-    status: "completed",
-    final_model_call_id: "final",
-    items_range: { first_ordinal: 10, last_ordinal: 12 },
-  }
-  const cases: {
-    name: string
-    items: ViewItem[]
-    turn?: Turn
-    want: string[]
-  }[] = [
-    { name: "all_final_messages", items, turn, want: ["first", "second"] },
-    { name: "metadata_not_loaded", items, want: [] },
-    {
-      name: "old_record",
-      items,
-      turn: { ...turn, final_model_call_id: undefined },
-      want: [],
-    },
-    { name: "failed", items, turn: { ...turn, status: "failed" }, want: [] },
-    {
-      name: "interrupted",
-      items,
-      turn: { ...turn, status: "interrupted" },
-      want: [],
-    },
-    { name: "range_partially_loaded", items: items.slice(1), turn, want: [] },
-    { name: "range_has_gap", items: [progress, second], turn, want: [] },
-    {
-      name: "unfinished_member",
-      items: [progress, { ...first, isStreaming: true }, second],
-      turn,
-      want: [],
-    },
-    {
-      name: "unsaved_member",
-      items: [progress, first, { ...second, ordinal: undefined }],
-      turn,
-      want: [],
-    },
-    {
-      name: "empty_final_does_not_fall_back_to_progress",
-      items,
-      turn: { ...turn, final_model_call_id: "empty" },
-      want: [],
-    },
-    {
-      name: "final_with_tool_call",
-      items: [
-        progress,
-        first,
-        {
-          ...second,
-          item: {
-            ...second.item,
-            kind: "tool_call",
-            tool_call: { call_id: "c", name: "bash", arguments: "{}" },
-          },
-        },
-      ],
-      turn,
-      want: [],
-    },
-  ]
-  for (const { name, items, turn, want } of cases)
-    assert.deepEqual(
-      getTurnResult(items, turn).map((view) => view.key),
-      want,
-      name
-    )
-  assert.equal(isTurnRangeLoaded(items, turn), true)
-  assert.deepEqual(getTurnResult(items, turn, { status: "running" }), [])
-  assert.deepEqual(
-    getTurnResult(items, turn, {
-      status: "completed",
-      finalModelCallID: "final",
-    }),
-    [first, second]
-  )
-})
-
 test("model errors group only across adjacent records in one loaded turn segment", () => {
   const error = (key: string, ordinal: number, turnID = "t1"): ViewItem => ({
     ...view(key, turnID, "model_error"),
@@ -921,6 +947,7 @@ test("process facts separate group phase from the last actual action", () => {
   ): ReturnType<typeof getProcessFacts> => ({
     toolCount,
     reasoningCount,
+    agentMessageCount: 0,
     state,
     action,
     hasFailures,
@@ -1265,6 +1292,30 @@ test("process action previews follow real phases and explicit arguments", async 
       name: "mcp_does_not_guess",
       action: tool("mcp__server__search", { query: "secret" }),
       want: "server/search",
+    },
+    {
+      name: "openvaala_mcp_uses_localized_action_and_argument",
+      action: tool("mcp__openvaala__search_skills", { query: "review" }),
+      want: "搜索 Skill review",
+    },
+    {
+      name: "openvaala_list_executors_describes_refresh",
+      action: tool("openvaala/list_executors", { refresh_tools: true }),
+      language: "en",
+      want: "List executors Refresh tools",
+    },
+    {
+      name: "third_party_tool_with_same_name_stays_generic",
+      action: tool("mcp__other__search_skills", { query: "review" }),
+      want: "other/search_skills",
+    },
+    {
+      name: "glob_keeps_pattern_and_shortens_search_directory",
+      action: tool("glob", {
+        pattern: "**/*.tsx",
+        path: "/home/coder/project/www/src",
+      }),
+      want: "查找文件 **/*.tsx · .../project/www/src",
     },
     {
       name: "mcp_preparing",

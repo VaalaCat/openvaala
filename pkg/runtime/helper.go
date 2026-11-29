@@ -42,6 +42,7 @@ func newRuntimeDefinitions(source *Definitions) *runtimeDefinitions {
 	}
 	// 2. 复制各类定义，并创建空的模型索引。
 	definitions := &runtimeDefinitions{
+		defaultAgentName: source.defaultAgentName,
 		conversationDefinitions: &conversation.ConversationDefinitions{
 			Agents:     slices.Clone(source.Agents),
 			Models:     slices.Clone(source.Models),

@@ -12,11 +12,7 @@ import {
   PanelRightOpenIcon,
 } from "lucide-react"
 import { useStore } from "@nanostores/react"
-import {
-  useQuery,
-  useQueryClient,
-  type InfiniteData,
-} from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useTranslation } from "react-i18next"
 import { PageActions } from "@/components/base/page-layout"
 import { RenameConversationDialog } from "@/components/conversation-list/rename-conversation-dialog"
@@ -32,17 +28,14 @@ import {
   getWorldSenderLabel,
   parseWorldAddress,
 } from "@/lib/api/world"
-import type {
-  SessionRuntimeInfo,
-  SessionID,
-  ListConversationsResult,
-} from "@/lib/api/protocol.gen"
+import type { SessionRuntimeInfo, SessionID } from "@/lib/api/protocol.gen"
 import { notifySuccess } from "@/lib/notify"
 import {
   getContactsPath,
   getConversationPath,
   getSessionPath,
 } from "@/lib/paths"
+import { getCachedConversationListEntry } from "@/lib/query/conversation"
 import { useWorldStatus, worldThreadsOptions } from "@/lib/query/world"
 import { getSessionAncestors, getSessionName } from "@/lib/session-tree"
 import type { TabWorkspace } from "@/lib/workspace/tab-workspace"
@@ -207,14 +200,11 @@ function ConversationTabTitle({
   const conversationTitle = useStore(sync.$title)
   const sessions = useStore(sync.$sessions)
   const queryClient = useQueryClient()
-  const cachedTitle = queryClient
-    .getQueriesData<InfiniteData<ListConversationsResult>>({
-      queryKey: [sync.serverID, "conversations"],
-    })
-    .flatMap(([, data]) => data?.pages ?? [])
-    .flatMap((page) => page.conversations ?? [])
-    .find((entry) => entry.conversation.id === sync.conversationID)
-    ?.conversation.title
+  const cachedTitle = getCachedConversationListEntry(
+    queryClient,
+    sync.serverID,
+    sync.conversationID
+  )?.conversation.title
   const title =
     conversationTitle ||
     cachedTitle ||

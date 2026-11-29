@@ -48,11 +48,7 @@ const subagentStatuses = {
 
 // message：用户输入是靠右的气泡（原文，不按 Markdown 排版，附带材料折叠）；模型回复按 Markdown 显示，生成中逐字补齐；
 // 其他 Agent 转来的消息写明来源，子 Agent 的结束通知带上它那一轮的终态
-export function MessageItem({
-  view,
-  sync,
-  isProgressMessage = false,
-}: ItemRendererProps) {
+export function MessageItem({ view, sync }: ItemRendererProps) {
   // 1. 用户和模型正文直接显示，其他来源显示来信预览。
   const { t } = useTranslation()
   const disclosure = useItemDisclosure()
@@ -68,46 +64,14 @@ export function MessageItem({
   const text = getContentText(contents)
   if (source === "reply")
     return (
-      <Collapsible
-        open={!isProgressMessage || (disclosure?.open ?? false)}
-        onOpenChange={disclosure?.onOpenChange}
-        data-fold-anchor={"summary:" + view.key}
-      >
-        <div
-          hidden={!isProgressMessage}
-          data-anchor-key={"summary:" + view.key}
-        >
-          <ItemHeader
-            icon={MessageSquare}
-            title={t("conversation.process.updates")}
-            open={disclosure?.open}
-            onOpenChange={disclosure?.onOpenChange}
-          />
-        </div>
-        <CollapsibleContent
-          keepMounted
-          data-anchor-key={"item:" + view.key}
-          className={cn(
-            "min-w-0 [&[hidden]]:hidden",
-            isProgressMessage && "process-disclosure-panel"
-          )}
-        >
-          <div
-            className={cn(
-              "flex min-w-0 flex-col gap-2",
-              isProgressMessage &&
-                "process-disclosure-content ml-2 border-l py-2 pr-2 pl-6"
-            )}
-          >
-            <MarkdownView
-              text={text}
-              isStreaming={view.isStreaming}
-              viewStateKey={view.key}
-            />
-            <MessageImages contents={contents} />
-          </div>
-        </CollapsibleContent>
-      </Collapsible>
+      <div className="flex min-w-0 flex-col gap-2">
+        <MarkdownView
+          text={text}
+          isStreaming={view.isStreaming}
+          viewStateKey={view.key}
+        />
+        <MessageImages contents={contents} />
+      </div>
     )
   // 2. 其他 Agent 的来源、状态与展开入口放在公共标题。
   const status = message.subagent_notification?.status

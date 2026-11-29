@@ -41,7 +41,6 @@ import {
   ItemDisclosureContext,
   getProcessFacts,
   getProcessActionText,
-  getTurnResult,
   getReplyKeysToCopy,
   getMessageSource,
   getMessageRowKey,
@@ -181,7 +180,6 @@ export function MessageScroller({
           <TurnTimeline
             turnID={row.turnID}
             rows={row.rows}
-            items={row.items}
             replyKeyToCopy={replyKeysToCopy.get(row.turnID)}
             turn={turns.data?.[row.turnID]}
             turnView={turnViews[row.turnID]}
@@ -272,7 +270,6 @@ interface TimelineChoices {
 const TurnTimeline = memo(function TurnTimeline({
   turnID,
   rows,
-  items,
   replyKeyToCopy,
   turn,
   turnView,
@@ -291,7 +288,6 @@ const TurnTimeline = memo(function TurnTimeline({
   ) => void
   turnID: string
   rows: TurnContentRow[]
-  items: ViewItem[]
   replyKeyToCopy?: string
   turn?: Turn
   turnView?: TurnView
@@ -307,10 +303,9 @@ const TurnTimeline = memo(function TurnTimeline({
       chooseTurnOpen(turnID, key, open),
     [chooseTurnOpen, turnID]
   )
-  // 2. 完整成功轮次确认最终回复，其他模型回复各自显示中途回复入口。
-  const result = getTurnResult(items, turn, turnView)
-  const resultKeys = new Set(result.map((view) => view.key))
+  // 2. 读取本轮运行状态，提供 Turn 调试入口。
   const isRunning = (turnView?.status ?? turn?.status) === "running"
+  const copyReplyKey = isRunning ? undefined : replyKeyToCopy
   const rawAction = useMemo(
     () => (
       <Tooltip>
@@ -334,7 +329,7 @@ const TurnTimeline = memo(function TurnTimeline({
     ),
     [t, onInspect, turnID]
   )
-  // 3. 相邻分组只保留一个标题，Hook 与消息按原顺序独立显示。
+  // 3. 相邻分组只保留一个标题，未合并的记录在原位置显示。
   const content = rows.map((row) => {
     if (row.kind === "item")
       return (
@@ -346,13 +341,7 @@ const TurnTimeline = memo(function TurnTimeline({
           choices={choices}
           chooseOpen={chooseOpen}
           onInspect={onInspect}
-          copyReply={!isRunning && row.view.key === replyKeyToCopy}
-          isProgressMessage={
-            result.length > 0 &&
-            row.view.item.kind === "message" &&
-            getMessageSource(row.view.item) === "reply" &&
-            !resultKeys.has(row.view.key)
-          }
+          copyReply={row.view.key === copyReplyKey}
         />
       )
     const key = row.key
@@ -436,6 +425,7 @@ const TurnTimeline = memo(function TurnTimeline({
                   choices={choices}
                   chooseOpen={chooseOpen}
                   onInspect={onInspect}
+                  copyReply={itemRow.view.key === copyReplyKey}
                 />
               ))}
           </div>
@@ -473,14 +463,12 @@ const TimelineItem = memo(function TimelineItem({
   choices,
   chooseOpen,
   onInspect,
-  isProgressMessage = false,
   copyReply = false,
   suppressEntrance = false,
 }: TimelineChoices & {
   row: ItemRow
   sync: ConversationSync
   isSubSession: boolean
-  isProgressMessage?: boolean
   copyReply?: boolean
   suppressEntrance?: boolean
 }) {
@@ -508,12 +496,7 @@ const TimelineItem = memo(function TimelineItem({
       animate={{ opacity: 1 }}
       transition={{ duration: 0.16, ease: "easeOut" }}
       data-item-key={row.view.key}
-      data-anchor-key={
-        row.view.item.kind === "message" &&
-        getMessageSource(row.view.item) === "reply"
-          ? undefined
-          : key
-      }
+      data-anchor-key={key}
     >
       <ItemDisclosureContext value={disclosure}>
         <MessageRowBoundary
@@ -525,7 +508,6 @@ const TimelineItem = memo(function TimelineItem({
             toolResult={row.toolResult}
             sync={sync}
             isSubSession={isSubSession}
-            isProgressMessage={isProgressMessage}
             copyReply={copyReply}
           />
         </MessageRowBoundary>
@@ -544,7 +526,7 @@ function hasItemPresentation(view: ViewItem): boolean {
   )
 }
 
-// 聚合标题显示工具和思考次数，当前动作与参数紧跟计数滚动切换。
+// 聚合标题显示工具、思考和 Agent 消息数，当前动作与参数紧跟计数滚动切换。
 function SummaryButton({
   sync,
   rows,
@@ -594,6 +576,11 @@ function SummaryButton({
           : "",
         facts.reasoningCount > 0
           ? t("conversation.process.reasoning", { count: facts.reasoningCount })
+          : "",
+        facts.agentMessageCount > 0
+          ? t("conversation.process.agentMessages", {
+              count: facts.agentMessageCount,
+            })
           : "",
       ]
         .filter(Boolean)

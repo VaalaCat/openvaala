@@ -252,7 +252,11 @@ type ForkConversationParams struct {
 	// BeforeTurnID 复制到这一轮之前（不含），LastTurnID 复制到这一轮（含）；最多给一个，都不给时复制到最后一条已保存的 Item，包括还在运行的轮次已保存的部分。
 	BeforeTurnID defs.TurnID `json:"before_turn_id,omitempty"`
 	LastTurnID   defs.TurnID `json:"last_turn_id,omitempty"`
-	// Model 省略时照抄来源根 Session 的模型。
+	// AgentName 是目标 Agent，省略时按模型和来源 Session 选择。
+	AgentName string `json:"agent_name,omitempty"`
+	// InitialOptions 是目标外部 Agent 的初始选项。
+	InitialOptions []defs.ExternalOptionSelection `json:"initial_options,omitempty"`
+	// Model 省略时同 Agent 沿用来源模型，跨 Agent 使用目标的默认模型。
 	Model defs.ModelSelection `json:"model,omitzero"`
 	// ExecutorSettings 是新对话的完整设置，和 Environment 一起按 conversation/create 的规则装配。
 	ExecutorSettings defs.ExecutorSettings `json:"executor_settings"`

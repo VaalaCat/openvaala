@@ -11,9 +11,11 @@ import { DataGlyph } from "@/components/base/data-glyph"
 import { InfiniteList } from "@/components/base/infinite-list"
 import { JsonView } from "@/components/base/json-view"
 import { ListEmpty } from "@/components/base/list-empty"
-import { TokenNumberValue } from "@/components/base/token-number-value"
 import { DisclosureChevron } from "@/components/conversation/item-notice"
-import { TurnStatusLabel } from "@/components/conversation/turn-divider"
+import {
+  TurnStatusLabel,
+  TurnTokenUsage,
+} from "@/components/conversation/turn-divider"
 import { useServerConnection } from "@/components/server-connection-provider"
 import {
   Collapsible,
@@ -71,8 +73,8 @@ function TurnRow({ turn, maxInput }: { turn: Turn; maxInput: number }) {
   return (
     <li className="flex min-w-0 flex-col border-b">
       <Collapsible>
-        <div className="flex min-h-8 min-w-0 flex-wrap items-center gap-2 text-ui">
-          <CollapsibleTrigger className="group flex h-8 shrink-0 items-center gap-2 text-left text-ui outline-none hover:bg-muted focus-visible:bg-muted">
+        <div className="flex min-h-8 min-w-0 items-center gap-1 text-ui">
+          <CollapsibleTrigger className="group flex h-8 min-w-0 items-center gap-1 text-left text-ui outline-none hover:bg-muted focus-visible:bg-muted">
             <DisclosureChevron className="color-muted" />
             <TurnStatusLabel status={turn.status} />
           </CollapsibleTrigger>
@@ -86,23 +88,14 @@ function TurnRow({ turn, maxInput }: { turn: Turn; maxInput: number }) {
                 })}
                 className="shrink-0 text-section color-muted"
               />
-              <span className="inline-flex min-w-0 flex-wrap items-center gap-2 text-caption color-muted tabular-nums">
-                <span className="inline-flex items-center gap-1">
-                  {t("conversation.panel.context.input")}
-                  <TokenNumberValue value={usage.input} />
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  {t("conversation.panel.context.output")}
-                  <TokenNumberValue value={usage.output} />
-                </span>
-              </span>
+              <TurnTokenUsage input={usage.input} output={usage.output} />
             </>
           )}
           {turn.updated_at !== undefined && (
             <Tooltip>
               <TooltipTrigger
                 render={
-                  <span className="ml-auto shrink-0 text-caption color-muted" />
+                  <span className="ml-auto min-w-0 truncate text-caption color-muted" />
                 }
               >
                 {formatRelativeTime(turn.updated_at, i18n.language)}

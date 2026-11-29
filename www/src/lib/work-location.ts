@@ -12,6 +12,14 @@ export interface NewConversationLocationState {
   preset?: ExecutorSettings
 }
 
+// 每个 Executor 的目录编辑和已解析值。
+export interface WorkLocationEdits {
+  chosenExecutorID?: string
+  editedDirectories?: Record<string, string>
+  resolvedDirectories?: Record<string, string>
+  isDirectoryTyped?: boolean
+}
+
 // 对话的工作位置：默认 Executor（为空时是 local）和它在这个对话里的目录；没有保存目录时目录为空
 export function getConversationWorkLocation(conversation: Conversation): {
   executorID: string
@@ -24,6 +32,25 @@ export function getConversationWorkLocation(conversation: Conversation): {
     executorID,
     directory: settings.workspace_directories?.[executorID] ?? "",
   }
+}
+
+// 对话列表的工作目录：返回缩写和完整路径，无目录时不显示。
+export function formatConversationWorkLocationLabel({
+  executorID,
+  directory,
+}: {
+  executorID: string
+  directory: string
+}): { label: string; fullPath: string } | undefined {
+  if (!directory) return undefined
+
+  // 1. 取目录末尾两段，根目录保留原样。
+  const tail = directory.split(/[/\\]/).filter(Boolean).slice(-2).join("/")
+
+  // 2. 给远端工作目录加 Executor 前缀。
+  const prefix =
+    executorID && executorID !== fallbackExecutorID ? `${executorID}:` : ""
+  return { label: prefix + (tail || directory), fullPath: prefix + directory }
 }
 
 // 新对话照抄这个对话的工作位置：只含默认 Executor 和它的目录，不带可用 Executor 列表和其他 Executor 的目录

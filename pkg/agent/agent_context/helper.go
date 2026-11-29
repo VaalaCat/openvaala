@@ -506,7 +506,7 @@ func validateContextItem(item *defs.Item) error {
 	if item == nil {
 		return errors.New("item is nil")
 	}
-	if item.TurnID == "" {
+	if item.TurnID == "" && !item.IsImportedContextSummary() {
 		return errors.New("item has no turn ID")
 	}
 	if err := item.ValidateContextSummary(); err != nil {

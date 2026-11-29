@@ -169,6 +169,12 @@ func (item *Item) ValidateContextItem() error {
 	return nil
 }
 
+// IsImportedContextSummary 是否是首条导入摘要的形态？
+func (item *Item) IsImportedContextSummary() bool {
+	return item.Kind == ItemContextSummary && item.ContextSummary != nil &&
+		item.TurnID == "" && item.ModelCallID == "" && item.ContextSummary.CoveredThroughItemID == ""
+}
+
 // ValidateContextSummary 检查摘要 Item 的类型、ID 和载荷。
 func (item *Item) ValidateContextSummary() error {
 	// 1. 非摘要 Item 不得带摘要载荷。
@@ -178,12 +184,16 @@ func (item *Item) ValidateContextSummary() error {
 		}
 		return nil
 	}
-	// 2. 摘要要有 Item、Turn、模型调用 ID，正文不能为空白，还要有覆盖到的最后一条 Item 的 ID。
-	if item.ID == "" || item.TurnID == "" || item.ModelCallID == "" {
-		return fmt.Errorf("context summary requires item, turn and model call IDs")
+	// 2. 检查摘要的 Item ID 和正文，识别首条导入摘要。
+	if item.ID == "" || item.ContextSummary == nil || strings.TrimSpace(item.ContextSummary.Text) == "" {
+		return fmt.Errorf("context summary requires an item ID and text")
 	}
-	if item.ContextSummary == nil || strings.TrimSpace(item.ContextSummary.Text) == "" || item.ContextSummary.CoveredThroughItemID == "" {
-		return fmt.Errorf("context summary requires text and a covered item ID")
+	if item.IsImportedContextSummary() {
+		return nil
+	}
+	// 3. 本地压缩摘要需要 Turn ID、模型调用 ID 和覆盖的最后一条 Item ID。
+	if item.TurnID == "" || item.ModelCallID == "" || item.ContextSummary.CoveredThroughItemID == "" {
+		return fmt.Errorf("compacted context summary requires turn, model call and covered item IDs")
 	}
 	return nil
 }

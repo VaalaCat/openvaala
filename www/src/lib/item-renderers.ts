@@ -1,5 +1,9 @@
 import { createContext, useContext, type ComponentType } from "react"
-import type { ParseKeys, TFunction } from "i18next"
+import type { TFunction } from "i18next"
+import {
+  defaultProcessAggregation,
+  type ProcessAggregationSettings,
+} from "./conversation-display"
 import { AgentsInstructionItem } from "../components/conversation/items/agents-instruction"
 import { ClientInstructionItem } from "../components/conversation/items/client-instruction"
 import { ContextSummaryItem } from "../components/conversation/items/context-summary"
@@ -33,6 +37,21 @@ import {
   WaitAgentTool,
 } from "../components/conversation/tools/collaboration"
 import { DefaultTool } from "../components/conversation/tools/default"
+import {
+  GetAgentOptionsTool,
+  ChangeAgentTool,
+  ListAgentDefinitionsTool,
+} from "../components/conversation/tools/agent-options"
+import { ListExecutorsTool } from "../components/conversation/tools/executors"
+import { FileSearchTool } from "../components/conversation/tools/search"
+import {
+  ListSkillsTool,
+  GetSkillTool,
+} from "../components/conversation/tools/skills"
+import {
+  ListTerminalsTool,
+  TerminalOperationTool,
+} from "../components/conversation/tools/terminal"
 import { ReadFileTool } from "../components/conversation/tools/read-file"
 import {
   GetWorldMessageTool,
@@ -45,7 +64,6 @@ import {
 import {
   getContentText,
   getToolResultsByCallID,
-  type TurnView,
   type ViewItem,
 } from "./api/conversation-items"
 import type { ConversationSync } from "./api/conversation-sync"
@@ -60,9 +78,12 @@ import type {
 import {
   getStringField,
   getToolArgumentPreview,
+  normalizeToolName,
+  toolActionKeys,
   isCommandFailed,
   parseCommandState,
   parseToolArguments,
+  unpackMCPToolContent,
   type ParsedToolArguments,
 } from "./tool-arguments"
 
@@ -87,7 +108,6 @@ export interface ItemRendererProps {
   // tool_call 和它的 tool_result 合成一张工具卡；其他 kind 为空
   toolResult?: ViewItem
   // 已确认最终回复后，其他模型回复以单条中途回复展开
-  isProgressMessage?: boolean
   sync: ConversationSync
 }
 
@@ -191,6 +211,21 @@ const toolRenderers: Record<string, ToolRenderer> = {
   interrupt_agent: InterruptAgentTool,
   list_agents: ListAgentsTool,
   read_session_history: ReadSessionHistoryTool,
+  glob: FileSearchTool,
+  grep: FileSearchTool,
+  list_executors: ListExecutorsTool,
+  list_agent_definitions: ListAgentDefinitionsTool,
+  get_agent_options: GetAgentOptionsTool,
+  set_agent_option: ChangeAgentTool,
+  reload_agent: ChangeAgentTool,
+  terminal_list: ListTerminalsTool,
+  terminal_open: TerminalOperationTool,
+  terminal_close: TerminalOperationTool,
+  terminal_send_keys: TerminalOperationTool,
+  terminal_capture: TerminalOperationTool,
+  list_skills: ListSkillsTool,
+  search_skills: ListSkillsTool,
+  get_skill: GetSkillTool,
 }
 
 // kind 的显示组件；表里没有的 kind 显示折叠的 JsonView
@@ -200,9 +235,13 @@ export function getItemRenderer(kind: string): ItemRenderer {
     : FallbackItem
 }
 
-// 工具的显示组件；MCP 工具（mcp__ 开头）和表里没有的工具用 JsonView 显示参数和结果
+// 已登记的工具使用专属卡片，其他工具使用默认卡片。
 export function getToolRenderer(name: string): ToolRenderer {
-  return Object.hasOwn(toolRenderers, name) ? toolRenderers[name] : DefaultTool
+  // 1. 识别工具名称并查找卡片。
+  const normalized = normalizeToolName(name)
+  return Object.hasOwn(toolRenderers, normalized)
+    ? toolRenderers[normalized]
+    : DefaultTool
 }
 
 // 工具的显示名：MCP 工具写成「server/工具名」，其他原样
@@ -217,31 +256,9 @@ export function getToolDisplayName(name: string): string {
 // 内置工具使用简短动作，其他工具保留实际名称。
 export function getToolActionLabel(name: string, t: TFunction): string {
   // 1. 按实际工具身份读取动作文案。
-  const labelKeys: Record<string, ParseKeys> = {
-    bash: "conversation.process.actions.bash",
-    read_command_output: "conversation.process.actions.read_command_output",
-    write_stdin: "conversation.process.actions.write_stdin",
-    stop_command: "conversation.process.actions.stop_command",
-    list_commands: "conversation.process.actions.list_commands",
-    apply_patch: "conversation.process.actions.apply_patch",
-    read_file: "conversation.process.actions.read_file",
-    glob: "conversation.process.actions.glob",
-    grep: "conversation.process.actions.grep",
-    spawn_agent: "conversation.process.actions.spawn_agent",
-    send_message: "conversation.process.actions.send_message",
-    send_world_message: "conversation.process.actions.send_world_message",
-    list_world_peers: "conversation.process.actions.list_world_peers",
-    get_world_message: "conversation.process.actions.get_world_message",
-    inspect_world_peer: "conversation.process.actions.inspect_world_peer",
-    read_world_conversation: "conversation.process.actions.read_world_conversation",
-    interrupt_world_session: "conversation.process.actions.interrupt_world_session",
-    wait_agent: "conversation.process.actions.wait_agent",
-    interrupt_agent: "conversation.process.actions.interrupt_agent",
-    list_agents: "conversation.process.actions.list_agents",
-    read_session_history: "conversation.process.actions.read_session_history",
-  }
-  return Object.hasOwn(labelKeys, name)
-    ? t(labelKeys[name])
+  const normalized = normalizeToolName(name)
+  return Object.hasOwn(toolActionKeys, normalized)
+    ? t(toolActionKeys[normalized])
     : getToolDisplayName(name)
 }
 
@@ -277,26 +294,27 @@ export function getProcessActionText(
       ? t("conversation.process.preview", { action: label, detail })
       : label
   }
-  // 2. 只有完整 JSON 参数参与预览，MCP 和未知工具仅显示名称。
+  // 2. 已登记的工具预览完整 JSON 参数，其他工具只显示名称。
   const call = action.view.item.tool_call
   if (!call?.name) return t("conversation.process.preparingTool")
   const { value } = parseToolArguments(call.arguments)
   let label = getToolActionLabel(call.name, t)
-  if (call.name === "send_message") {
+  const name = normalizeToolName(call.name)
+  if (name === "send_message") {
     const recipient =
       options.recipientName || getStringField(value, "session_id")
     if (recipient)
       label = t("conversation.process.sendTo", {
         recipient: recipient.replace(/[\r\n]+/g, " "),
       })
-  } else if (call.name === "spawn_agent") {
+  } else if (name === "spawn_agent") {
     const agent = getStringField(value, "agent_name") || options.agentName
     if (agent)
       label = t("conversation.process.delegateTo", {
         agent: agent.replace(/[\r\n]+/g, " "),
       })
   }
-  const detail = getToolArgumentPreview(call.name, value)
+  const detail = getToolArgumentPreview(call.name, value, t)
   const text = detail
     ? t("conversation.process.preview", { action: label, detail })
     : label
@@ -306,13 +324,25 @@ export function getProcessActionText(
     : text
 }
 
-// 工具卡的状态：先看中断和结果；没有结果时，参数还在生成是 generating，这一轮已结束是 interrupted，否则在执行
+// 工具调用状态：命令退出结果、调用中断、工具错误、参数生成或执行中。
 export function getToolCallState(
   call: ToolCall,
   result: ToolResult | undefined,
   isStreaming: boolean,
-  isTurnRunning: boolean
+  isTurnRunning: boolean,
+  unpackedContent?: unknown
 ): ToolCallState {
+  // 1. 读取已结束命令的退出结果。
+  if (result?.content != null) {
+    const name = normalizeToolName(call.name)
+    if (["bash", "read_command_output", "stop_command"].includes(name)) {
+      const command = parseCommandState(
+        unpackedContent ?? unpackMCPToolContent(name, result.content)
+      )
+      if (command && isCommandFailed(command)) return "failed"
+    }
+  }
+  // 2. 根据调用、工具结果和轮次状态判断其余情况。
   if (call.status === "interrupted") return "interrupted"
   if (result) return result.error ? "failed" : "succeeded"
   if (!call.status && isStreaming) return "generating"
@@ -329,18 +359,37 @@ export function getMessageSource(item: Item): "user" | "reply" | "agent" {
 export function getMessageRows(
   items: ViewItem[],
   pageSeams: ReadonlySet<string> = new Set(),
-  previous?: { rows: MessageRow[]; pageSeams: ReadonlySet<string> }
+  previous?: {
+    rows: MessageRow[]
+    pageSeams: ReadonlySet<string>
+    aggregation?: ProcessAggregationSettings
+  },
+  aggregation: ProcessAggregationSettings = defaultProcessAggregation
 ): MessageRow[] {
-  // 1. 配对工具调用和结果，保留尚未加载调用的结果。
+  // 1. 配对工具调用和结果，记录各轮最后一次思考、调用或回复的位置。
   const resultsByCallID = getToolResultsByCallID(items)
-  const callIDs = new Set(
-    items.flatMap((view) =>
-      view.item.tool_call ? [view.item.tool_call.call_id] : []
+  const callIDs = new Set<string>()
+  const lastProcessStepByTurn = new Map<TurnID, number>()
+  for (const [index, { item, turnID }] of items.entries()) {
+    if (item.tool_call) callIDs.add(item.tool_call.call_id)
+    if (
+      aggregation.agentMessages &&
+      turnID &&
+      (item.kind === "tool_call" ||
+        item.kind === "reasoning" ||
+        (item.kind === "message" && getMessageSource(item) === "reply"))
     )
-  )
+      lastProcessStepByTurn.set(turnID, index)
+  }
   // 2. 按已有行的标识索引成员、组和 Turn。
+  const previousAggregation = previous?.aggregation ?? defaultProcessAggregation
+  const sameAggregation =
+    aggregation.reasoning === previousAggregation.reasoning &&
+    aggregation.tools === previousAggregation.tools &&
+    aggregation.agentMessages === previousAggregation.agentMessages
   const previousItems = new Map<string, ItemRow>()
   const previousGroups = new Map<string, ProcessGroupRow>()
+  const previousGroupedMessages = new Set<string>()
   const previousTurns = new Map<string, Extract<MessageRow, { kind: "turn" }>>()
   for (const row of previous?.rows ?? []) {
     if (row.kind === "item") previousItems.set(row.view.key, row)
@@ -351,8 +400,11 @@ export function getMessageRows(
           previousItems.set(content.view.key, content)
         else {
           previousGroups.set(content.key, content)
-          for (const member of content.rows)
+          for (const member of content.rows) {
             previousItems.set(member.view.key, member)
+            if (member.view.item.kind === "message")
+              previousGroupedMessages.add(member.view.key)
+          }
         }
       }
     }
@@ -376,14 +428,26 @@ export function getMessageRows(
         items[segmentEnd].turnID === view.turnID
       )
         segmentEnd++
-      // 3. 连续段的成员、结果配对与分页接缝未变时，直接保留整轮。
+      // 3. 聚合选项、成员、结果配对与分页接缝未变时，直接保留整轮。
       if (
         previousTurn &&
+        sameAggregation &&
         (segmentEnd === items.length || !!items[segmentEnd].turnID) &&
         previousTurn.items.length === segmentEnd - index &&
         previousTurn.items.every((member, offset) => {
           if (member !== items[index + offset]) return false
           if (pageSeams.has(member.key) !== previous!.pageSeams.has(member.key))
+            return false
+          if (
+            member.item.kind === "message" &&
+            previousGroupedMessages.has(member.key) !==
+              shouldAggregateItem(
+                member.item,
+                (lastProcessStepByTurn.get(member.turnID) ?? -1) >
+                  index + offset,
+                aggregation
+              )
+          )
             return false
           const callID = member.item.tool_call?.call_id
           if (callID)
@@ -430,7 +494,11 @@ export function getMessageRows(
     const groupKind =
       view.item.kind === "model_error"
         ? "model_errors"
-        : ["reasoning", "tool_call", "tool_result"].includes(view.item.kind)
+        : shouldAggregateItem(
+              view.item,
+              (lastProcessStepByTurn.get(view.turnID) ?? -1) > index,
+              aggregation
+            )
           ? "process"
           : undefined
     if (groupKind) {
@@ -481,6 +549,32 @@ export function getMessageRows(
       rows[index] = previousTurn
   }
   return previous && hasSameMembers(previous.rows, rows) ? previous.rows : rows
+}
+
+// 这一条记录是否并入所在轮的过程组？
+function shouldAggregateItem(
+  item: Item,
+  hasLaterProcessStep: boolean,
+  aggregation: ProcessAggregationSettings
+): boolean {
+  // 1. 按类别读取开关；中途回复后已有新动作，父 Agent 的来信始终独立。
+  switch (item.kind) {
+    case "reasoning":
+      return aggregation.reasoning
+    case "tool_call":
+    case "tool_result":
+      return aggregation.tools
+    case "message": {
+      if (!aggregation.agentMessages) return false
+      const source = getMessageSource(item)
+      return source === "reply"
+        ? hasLaterProcessStep
+        : source === "agent" &&
+            item.message?.agent_sender?.relation !== "ancestor"
+    }
+    default:
+      return false
+  }
 }
 
 // 比较两批成员的顺序和引用是否相同？
@@ -541,36 +635,7 @@ export function getReplyKeysToCopy(items: ViewItem[]): Map<TurnID, string> {
   return keys
 }
 
-// 只有成功、完整且不含工具的最终调用才产出结果；返回该调用的全部正文。
-export function getTurnResult(
-  items: ViewItem[],
-  turn?: Turn,
-  turnView?: TurnView
-): ViewItem[] {
-  // 1. 检查成功终态、最终调用和完整保存范围。
-  const status = turnView?.status ?? turn?.status
-  const finalID = turnView?.finalModelCallID ?? turn?.final_model_call_id
-  if (status !== "completed" || !finalID || !isTurnRangeLoaded(items, turn))
-    return []
-  const finalItems = items.filter((view) => view.item.model_call_id === finalID)
-  if (finalItems.some((view) => view.item.kind === "tool_call")) return []
-  // 2. 该调用有可展示正文时，按原序保留全部 message，不回溯中途正文。
-  const messages = finalItems.filter(
-    (view) =>
-      view.item.kind === "message" && getMessageSource(view.item) === "reply"
-  )
-  const hasVisibleMessage = messages.some(
-    (view) =>
-      getContentText(
-        (view.item.message?.content ?? []).flatMap((content) =>
-          content ? [content] : []
-        )
-      ).trim() || view.item.message?.content?.some((content) => content?.image)
-  )
-  return hasVisibleMessage ? messages : []
-}
-
-// 汇总相邻思考和工具的数量、阶段状态及仍在执行的最后一个动作。
+// 汇总过程组的工具、思考和 Agent 消息数量，以及执行状态。
 export function getProcessFacts(
   rows: ItemRow[],
   isTurnRunning: boolean,
@@ -578,6 +643,7 @@ export function getProcessFacts(
 ): {
   toolCount: number
   reasoningCount: number
+  agentMessageCount: number
   state: "running" | "succeeded" | "failed" | "interrupted"
   action?: ProcessAction
   hasFailures: boolean
@@ -586,11 +652,16 @@ export function getProcessFacts(
   // 1. 按成员自己的结果累计终态，按原序选择最后一个实际动作。
   let toolCount = 0
   let reasoningCount = 0
+  let agentMessageCount = 0
   let hasFailures = false
   let hasInterruptions = false
   let action: ProcessAction | undefined
   for (const row of rows) {
     const item = row.view.item
+    if (item.kind === "message") {
+      agentMessageCount++
+      continue
+    }
     if (item.kind === "reasoning") {
       reasoningCount++
       hasInterruptions ||= item.reasoning?.status === "interrupted"
@@ -611,22 +682,12 @@ export function getProcessFacts(
     if (item.kind !== "tool_call" || !call) continue
     toolCount++
     const result = row.toolResult?.item.tool_result
-    const commandState = [
-      "bash",
-      "read_command_output",
-      "stop_command",
-    ].includes(call.name)
-      ? parseCommandState(result?.content)
-      : undefined
-    const state =
-      commandState && isCommandFailed(commandState)
-        ? "failed"
-        : getToolCallState(
-            call,
-            result,
-            row.view.isStreaming && isTurnRunning,
-            isTurnRunning
-          )
+    const state = getToolCallState(
+      call,
+      result,
+      row.view.isStreaming && isTurnRunning,
+      isTurnRunning
+    )
     hasFailures ||= state === "failed"
     hasInterruptions ||= state === "interrupted"
     if (state === "running" || state === "generating") {
@@ -638,6 +699,7 @@ export function getProcessFacts(
   return {
     toolCount,
     reasoningCount,
+    agentMessageCount,
     state: isRunning
       ? "running"
       : hasFailures

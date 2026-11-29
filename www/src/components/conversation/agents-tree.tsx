@@ -185,8 +185,8 @@ function SessionTreeItem({
         {session.external && (
           <BrandIcon icon={icons.get(session.agent_name) ?? ""} />
         )}
-        <span className="grid min-w-0 flex-1 grid-cols-[minmax(0,max-content)_minmax(0,1fr)] items-center text-left">
-          <span className="flex min-w-0 items-center gap-1">
+        <span className="flex min-w-0 flex-1 items-center gap-2 text-left">
+          <span className="flex min-w-0 flex-1 items-center gap-1">
             <OverflowTooltip
               render={<span className="min-w-0 truncate text-table" />}
             >
@@ -197,14 +197,14 @@ function SessionTreeItem({
           {!isRoot && session.task_name && !detached && (
             <OverflowTooltip
               render={
-                <span className="max-w-20 min-w-0 justify-self-end truncate pl-2 text-caption color-muted" />
+                <span className="max-w-[min(5rem,35%)] min-w-0 shrink-0 truncate text-caption color-muted" />
               }
             >
               {session.agent_name}
             </OverflowTooltip>
           )}
         </span>
-        <span className="ml-auto shrink-0 text-caption color-muted">
+        <span className="shrink-0 text-caption whitespace-nowrap color-muted">
           {state && <SessionStateLabel state={state} />}
         </span>
       </span>
@@ -248,7 +248,7 @@ function SessionTreeItem({
                   "h-auto min-h-8 w-full min-w-0 flex-col items-stretch justify-center gap-0 border-0 text-ui aria-[current=page]:bg-muted"
                 )}
                 style={rowStyle}
-               />
+              />
             ) : (
               <div
                 aria-current={isFollowed ? "page" : undefined}

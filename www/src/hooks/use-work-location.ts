@@ -2,6 +2,7 @@ import { useState } from "react"
 import { useMutation } from "@tanstack/react-query"
 import { useServerConnection } from "@/components/server-connection-provider"
 import type { ExecutorDetails, ExecutorSettings } from "@/lib/api/protocol.gen"
+import type { WorkLocationEdits } from "@/lib/work-location"
 
 // WorkLocation 是正在编辑的工作位置：用哪个 Executor、在它的哪个目录；新对话页和对话设置共用
 export interface WorkLocation {
@@ -33,18 +34,21 @@ export interface WorkLocation {
 // 解析用 executor/resolveDirectory，以这个 Executor 已保存的目录为相对路径的起点
 export function useWorkLocation(
   executors: ExecutorDetails[],
-  saved?: ExecutorSettings
+  saved?: ExecutorSettings,
+  draft?: {
+    edits?: WorkLocationEdits
+    setEdits(update: (previous: WorkLocationEdits) => WorkLocationEdits): void
+  }
 ): WorkLocation {
   const connection = useServerConnection()
-  const [chosenExecutorID, setChosenExecutorID] = useState<string>()
-  // 用户改过的目录文字和解析结果，key 是 Executor ID
-  const [editedDirectories, setEditedDirectories] = useState<
-    Record<string, string>
-  >({})
-  const [resolvedDirectories, setResolvedDirectories] = useState<
-    Record<string, string>
-  >({})
-  const [isDirectoryTyped, setIsDirectoryTyped] = useState(false)
+  const [localEdits, setLocalEdits] = useState<WorkLocationEdits>({})
+  const {
+    chosenExecutorID,
+    editedDirectories,
+    resolvedDirectories,
+    isDirectoryTyped,
+  } = draft ? (draft.edits ?? {}) : localEdits
+  const setEdits = draft?.setEdits ?? setLocalEdits
   const resolve = useMutation({
     mutationFn: (variables: { executorID: string; directory: string }) =>
       connection.call("executor/resolveDirectory", {
@@ -64,10 +68,10 @@ export function useWorkLocation(
     ? saved?.workspace_directories?.[executorID]
     : undefined
   const directory = executorID
-    ? (editedDirectories[executorID] ?? savedDirectory ?? "")
+    ? (editedDirectories?.[executorID] ?? savedDirectory ?? "")
     : ""
   const knownDirectory = executorID
-    ? (resolvedDirectories[executorID] ?? savedDirectory)
+    ? (resolvedDirectories?.[executorID] ?? savedDirectory)
     : undefined
   const resolvedDirectory =
     directory.trim() && knownDirectory === directory.trim()
@@ -80,8 +84,17 @@ export function useWorkLocation(
     if (resolvedDirectory) return resolvedDirectory
     const result = await resolve.mutateAsync({ executorID, directory: input })
     const resolved = result.workspace_directory
-    setEditedDirectories((edited) => ({ ...edited, [executorID]: resolved }))
-    setResolvedDirectories((known) => ({ ...known, [executorID]: resolved }))
+    setEdits((previous) => ({
+      ...previous,
+      editedDirectories: {
+        ...previous.editedDirectories,
+        [executorID]: resolved,
+      },
+      resolvedDirectories: {
+        ...previous.resolvedDirectories,
+        [executorID]: resolved,
+      },
+    }))
     return resolved
   }
 
@@ -94,23 +107,41 @@ export function useWorkLocation(
     resolvedDirectory,
     directoryError: resolve.error,
     isResolvingDirectory: resolve.isPending,
-    isDirectoryTyped,
+    isDirectoryTyped: !!isDirectoryTyped,
     chooseExecutor(next) {
-      setChosenExecutorID(next)
-      setIsDirectoryTyped(false)
+      setEdits((previous) => ({
+        ...previous,
+        chosenExecutorID: next,
+        isDirectoryTyped: false,
+      }))
       resolve.reset()
     },
     setDirectory(next) {
       if (!executorID) return
-      setEditedDirectories((edited) => ({ ...edited, [executorID]: next }))
-      setIsDirectoryTyped(true)
+      setEdits((previous) => ({
+        ...previous,
+        editedDirectories: {
+          ...previous.editedDirectories,
+          [executorID]: next,
+        },
+        isDirectoryTyped: true,
+      }))
       resolve.reset()
     },
     chooseDirectory(next) {
       if (!executorID) return
-      setEditedDirectories((edited) => ({ ...edited, [executorID]: next }))
-      setResolvedDirectories((known) => ({ ...known, [executorID]: next }))
-      setIsDirectoryTyped(false)
+      setEdits((previous) => ({
+        ...previous,
+        editedDirectories: {
+          ...previous.editedDirectories,
+          [executorID]: next,
+        },
+        resolvedDirectories: {
+          ...previous.resolvedDirectories,
+          [executorID]: next,
+        },
+        isDirectoryTyped: false,
+      }))
       resolve.reset()
     },
     resolveDirectory,

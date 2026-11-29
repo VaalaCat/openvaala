@@ -18,11 +18,7 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { SidebarGroup } from "@/components/ui/sidebar"
 import type { Order } from "@/lib/api/protocol.gen"
-import {
-  getInboundThreadBindings,
-  parseWorldAddress,
-  type WorldStatus,
-} from "@/lib/api/world"
+import { getInboundThreadBindings, type WorldStatus } from "@/lib/api/world"
 import { conversationListOptions } from "@/lib/query/conversation"
 import { worldThreadsOptions } from "@/lib/query/world"
 import { shouldShowLoadError } from "@/lib/rpc-error"
@@ -47,9 +43,6 @@ export function ConversationList({
   })
   const inboundThreads =
     worldStatus?.enabled && threads.isSuccess ? threads.data : undefined
-  const localDomain = worldStatus?.enabled
-    ? parseWorldAddress(worldStatus.node_addr)?.domain
-    : undefined
   const [searchParams, setSearchParams] = useSearchParams()
   const keyword = searchParams.get("q") ?? ""
   const searchTerm = keyword.trim()
@@ -164,7 +157,6 @@ export function ConversationList({
               key={entry.conversation.id}
               conversation={entry.conversation}
               threadBinding={inboundThreads?.get(entry.conversation.id)}
-              localDomain={localDomain}
             />
           )}
           emptyState={

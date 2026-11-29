@@ -4,6 +4,7 @@ import { useStore } from "@nanostores/react"
 import { useTranslation } from "react-i18next"
 import { TokenNumberValue } from "@/components/base/token-number-value"
 import { LatticeLoader } from "@/components/base/lattice-loader"
+import { OverflowTooltip } from "@/components/base/overflow-tooltip"
 import { Separator } from "@/components/ui/separator"
 import {
   Tooltip,
@@ -49,7 +50,7 @@ export const TurnDivider = memo(function TurnDivider({
   sync: ConversationSync
   rawDataAction?: ReactNode
 }) {
-  const { t, i18n } = useTranslation()
+  const { i18n } = useTranslation()
   const turnView = useStore(sync.$turns, { keys: [turnID] })[turnID]
   const status = turnView?.status ?? turn?.status
   // 记录读到之前只画分隔线占位，读到后这一行高度不变，上方插入时正在看的位置不跳
@@ -66,60 +67,24 @@ export const TurnDivider = memo(function TurnDivider({
     status !== "running" && !!usage && (usage.input > 0 || usage.output > 0)
   return (
     <div className="flex flex-col gap-2" data-turn-status={status}>
-      <div className="flex min-h-8 items-center gap-2 text-caption color-muted">
+      <div className="flex min-h-8 min-w-0 items-center gap-1 text-caption color-muted">
         <Separator
           aria-hidden
           className="min-w-6 flex-1 data-horizontal:w-auto"
         />
-        <div className="flex min-w-0 flex-wrap items-center justify-center gap-x-2 gap-y-1">
+        <div className="flex min-w-0 items-center gap-1 whitespace-nowrap">
           <TurnStatusLabel
             status={status}
             isIconOnlyWhenCompleted
             iconContainerClassName="size-4"
           />
           {hasDuration && (
-            <span className="shrink-0 text-caption whitespace-nowrap">
+            <OverflowTooltip render={<span className="min-w-0 truncate" />}>
               {formatDuration(savedDurationMs, i18n.language)}
-            </span>
+            </OverflowTooltip>
           )}
           {hasUsage && (
-            <span className="inline-flex flex-wrap items-center justify-center gap-2">
-              {[
-                {
-                  value: usage.input,
-                  arrow: "↑",
-                  label: t("conversation.panel.context.input"),
-                },
-                {
-                  value: usage.output,
-                  arrow: "↓",
-                  label: t("conversation.panel.context.output"),
-                },
-              ].map(({ value, arrow, label }) => (
-                <span
-                  key={arrow}
-                  className="inline-flex shrink-0 items-center gap-1"
-                >
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={<span />}
-                      role="img"
-                      aria-label={label}
-                      tabIndex={0}
-                      delay={600}
-                      closeOnClick
-                      className="inline-flex h-5 items-center rounded-sm outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                    >
-                      <span aria-hidden>{arrow}</span>
-                    </TooltipTrigger>
-                    <TooltipContent className="text-caption">
-                      {label}
-                    </TooltipContent>
-                  </Tooltip>
-                  <TokenNumberValue value={value} />
-                </span>
-              ))}
-            </span>
+            <TurnTokenUsage input={usage.input} output={usage.output} />
           )}
           {rawDataAction}
         </div>
@@ -138,6 +103,52 @@ export const TurnDivider = memo(function TurnDivider({
   )
 })
 
+// 单行显示 Turn 的输入和输出用量，箭头提示各自的方向。
+export function TurnTokenUsage({
+  input,
+  output,
+}: {
+  input: number
+  output: number
+}) {
+  const { t } = useTranslation()
+  // 1. 输入、输出各用一个方向箭头和一个紧凑用量值。
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1 text-caption whitespace-nowrap color-muted">
+      {[
+        {
+          value: input,
+          arrow: "↑",
+          label: t("conversation.panel.context.input"),
+        },
+        {
+          value: output,
+          arrow: "↓",
+          label: t("conversation.panel.context.output"),
+        },
+      ].map(({ value, arrow, label }) => (
+        <span key={arrow} className="inline-flex items-center gap-1">
+          <Tooltip>
+            <TooltipTrigger
+              render={<span />}
+              role="img"
+              aria-label={label}
+              tabIndex={0}
+              delay={600}
+              closeOnClick
+              className="inline-flex h-5 items-center rounded-sm outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <span aria-hidden>{arrow}</span>
+            </TooltipTrigger>
+            <TooltipContent className="text-caption">{label}</TooltipContent>
+          </Tooltip>
+          <TokenNumberValue value={value} />
+        </span>
+      ))}
+    </span>
+  )
+}
+
 // Turn 状态：运行中显示加载格点，结束后是带颜色的点和文字，serve 新增的状态用中性色、原样显示；分隔行和右栏 Turn 列表共用
 export function TurnStatusLabel({
   status,
@@ -152,8 +163,9 @@ export function TurnStatusLabel({
   const { t } = useTranslation()
   const known = turnStatuses[status]
   const tone = known?.tone ?? "neutral"
+  const label = known ? t(known.labelKey) : status
   return (
-    <span className="flex shrink-0 items-center gap-2">
+    <span className="flex min-w-0 items-center gap-2">
       <span
         className={cn(
           "inline-flex shrink-0 items-center justify-center",
@@ -170,14 +182,20 @@ export function TurnStatusLabel({
           />
         )}
       </span>
-      <span
-        data-status-tone={status === "running" ? undefined : tone}
-        className={cn(
-          isIconOnlyWhenCompleted && status === "completed" && "sr-only"
-        )}
-      >
-        {known ? t(known.labelKey) : status}
-      </span>
+      {isIconOnlyWhenCompleted && status === "completed" ? (
+        <span className="sr-only">{label}</span>
+      ) : (
+        <OverflowTooltip
+          render={
+            <span
+              data-status-tone={status === "running" ? undefined : tone}
+              className="min-w-0 truncate"
+            />
+          }
+        >
+          {label}
+        </OverflowTooltip>
+      )}
     </span>
   )
 }
