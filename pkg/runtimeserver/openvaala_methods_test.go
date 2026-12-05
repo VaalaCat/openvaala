@@ -336,17 +336,28 @@ func TestOpenVaalaMethods(t *testing.T) {
 			},
 		},
 		{
-			// 每条输入约 1.5 MiB：一页的 JSON 累计超过 4 MiB 就在那条 Item 之后截断，next_cursor 指向它，沿它翻完每条恰好出现一次。
+			// 每条输入约 1 MiB：一页的 JSON 累计超过 4 MiB 就在那条 Item 之后截断，next_cursor 指向它，沿它翻完每条恰好出现一次。
 			name: "items_page_truncated_by_bytes",
 			run: func(t *testing.T, h *serverHarness, client *testClient) {
 				conversation := client.createConversation(t)
-				client.callResult(t, "session/subscribe", sessionTarget(conversation, conversation.RootSessionID), nil)
+				var items []*defs.Item
+				largeText := strings.Repeat("x", 1<<20)
 				for range 5 {
-					submitText(t, client, conversation, strings.Repeat("x", 3<<19))
-					h.model.receive(t).reply <- serverModelResponse{chunks: []string{"收到"}}
-					client.collectNotifications(t, isMethod("turn/finished"))
+					items = append(items,
+						&defs.Item{ID: defs.NewItemID(), Kind: defs.ItemMessage, Message: &defs.Message{
+							From:    &defs.Address{Kind: defs.IdentityUser},
+							Content: []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: largeText}}},
+						}},
+						&defs.Item{ID: defs.NewItemID(), Kind: defs.ItemMessage, Message: &defs.Message{
+							From:    &defs.Address{Kind: defs.IdentityAgent, ID: string(conversation.RootSessionID)},
+							Content: []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: "收到"}}},
+						}},
+					)
 				}
-				const totalItems = 10 // 5 轮，每轮一条用户输入加一条回复
+				if _, err := h.store.mutation.AppendItems(t.Context(), conversation.ID, conversation.RootSessionID, items...); err != nil {
+					t.Fatal(err)
+				}
+				const totalItems = 10
 				first, ordinals := client.listItemsPage(t, conversation, 0)
 				if len(first.Items) == 0 || len(first.Items) >= totalItems {
 					t.Fatalf("first page has %d items, want a truncated page of fewer than %d", len(first.Items), totalItems)
@@ -4705,5 +4716,122 @@ func TestWorldSettingsRPC(t *testing.T) {
 				t.Fatal(got, err)
 			}
 		})
+	}
+}
+
+// TestProjectMethods 通过 Runtime WebSocket 检查项目方法和对话的项目筛选。
+func TestProjectMethods(t *testing.T) {
+	h := startTestServer(t)
+	client := h.dial(t)
+	client.initialize(t)
+	ctx := t.Context()
+	location := runtimeprotocol.ProjectParams{ExecutorID: "remote", Directory: "/projects/main"}
+	empty := runtimeprotocol.ProjectParams{ExecutorID: "local", Directory: "/projects/empty"}
+	for _, project := range []runtimeprotocol.ProjectParams{location, empty} {
+		if _, err := h.store.mutation.GetOrCreateProject(ctx, defs.WorkLocation(project)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, row := range []struct {
+		id                    defs.ConversationID
+		executorID, directory string
+	}{
+		{id: "a-remote", executorID: location.ExecutorID, directory: location.Directory},
+		{id: "b-local", executorID: "local", directory: location.Directory},
+		{id: "c-remote", executorID: location.ExecutorID, directory: location.Directory},
+		{id: "d-unassigned", executorID: "local"},
+	} {
+		record := defs.Conversation{
+			ID:            row.id,
+			RootSessionID: defs.NewSessionID(),
+			ExecutorSettings: defs.ExecutorSettings{
+				DefaultExecutorID:    row.executorID,
+				WorkspaceDirectories: map[string]string{row.executorID: row.directory},
+			},
+		}
+		if err := h.store.mutation.SetSession(ctx, defs.Session{
+			ID:             record.RootSessionID,
+			ConversationID: row.id,
+			AgentName:      "assistant",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.store.mutation.SetConversation(ctx, record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tt := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "list", run: func(t *testing.T) {
+			var result runtimeprotocol.ListProjectsResult
+			client.callResult(t, "project/list", &runtimeprotocol.ListProjectsParams{}, &result)
+			if len(result.Projects) != 3 || result.Projects[0].Name != "main" || result.Projects[0].LatestUpdatedAt == 0 || result.Projects[1].Name != "empty" || result.Projects[2].Directory != "" {
+				t.Fatalf("project/list = %+v", result)
+			}
+		}},
+		{name: "rename", run: func(t *testing.T) {
+			params := &runtimeprotocol.SetProjectNameParams{ProjectParams: location}
+			response := client.call(t, "project/setName", params)
+			if response.Error == nil || response.Error.Code != runtimeprotocol.ErrorCodeInvalidParams {
+				t.Fatalf("project/setName with empty name = %+v", response.Error)
+			}
+			params.Name = "Renamed"
+			client.callResult(t, "project/setName", params, nil)
+			var result runtimeprotocol.ListProjectsResult
+			client.callResult(t, "project/list", &runtimeprotocol.ListProjectsParams{}, &result)
+			if !slices.ContainsFunc(result.Projects, func(project runtimeprotocol.Project) bool {
+				return project.Directory == location.Directory && project.Name == params.Name
+			}) {
+				t.Fatalf("project/list after rename = %+v", result)
+			}
+		}},
+		{name: "list_conversations", run: func(t *testing.T) {
+			params := &runtimeprotocol.ListConversationsParams{Project: &location, Limit: 1}
+			for _, want := range []defs.ConversationID{"a-remote", "c-remote"} {
+				var result runtimeprotocol.ListConversationsResult
+				client.callResult(t, "conversation/list", params, &result)
+				if len(result.Conversations) != 1 || result.Conversations[0].Conversation.ID != want {
+					t.Fatalf("conversation/list = %+v, want %s", result, want)
+				}
+				params.Cursor = result.NextCursor
+			}
+			var result runtimeprotocol.ListConversationsResult
+			client.callResult(t, "conversation/list", &runtimeprotocol.ListConversationsParams{Project: &runtimeprotocol.ProjectParams{}}, &result)
+			if len(result.Conversations) != 1 || result.Conversations[0].Conversation.ID != "d-unassigned" {
+				t.Fatalf("conversation/list unassigned = %+v", result)
+			}
+		}},
+		{name: "delete", run: func(t *testing.T) {
+			response := client.call(t, "project/delete", &location)
+			if response.Error == nil || response.Error.Message != dao.ErrProjectHasConversations.Error() {
+				t.Fatalf("project/delete with conversations = %+v", response.Error)
+			}
+			client.callResult(t, "project/delete", &empty, nil)
+			var result runtimeprotocol.ListProjectsResult
+			client.callResult(t, "project/list", &runtimeprotocol.ListProjectsParams{}, &result)
+			if len(result.Projects) != 2 || slices.ContainsFunc(result.Projects, func(project runtimeprotocol.Project) bool { return project.Directory == empty.Directory }) {
+				t.Fatalf("project/list after delete = %+v", result)
+			}
+		}},
+		{name: "create", run: func(t *testing.T) {
+			directory := t.TempDir()
+			params := runtimeprotocol.ProjectParams{ExecutorID: defs.LocalExecutorID, Directory: directory + "/."}
+			var created, repeated runtimeprotocol.Project
+			client.callResult(t, "project/create", &params, &created)
+			params.Directory = directory
+			client.callResult(t, "project/create", &params, &repeated)
+			if created != repeated || created.Directory != directory || created.ExecutorID != defs.LocalExecutorID ||
+				created.Name != filepath.Base(directory) || created.CreatedAt == 0 || created.HasConversations {
+				t.Fatalf("project/create = %+v, repeated = %+v, want project for %s without a conversation", created, repeated, directory)
+			}
+			params.Directory = filepath.Join(directory, "missing")
+			if result := client.call(t, "project/create", &params); result.Error == nil || result.Error.Code != runtimeprotocol.ErrorCodeInvalidParams {
+				t.Fatalf("project/create missing directory = %+v, want invalid params", result)
+			}
+		}},
+	} {
+		t.Run(tt.name, tt.run)
 	}
 }

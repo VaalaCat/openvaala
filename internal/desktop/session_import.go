@@ -118,7 +118,11 @@ func (d *Desktop) importSessionView(c *ui.Context) {
 	opt.HeaderExtra = func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Icon(c, agentBrandIcon(dialog.icon)).Size(16, 16)
-			t.TextRole(ui.Text(c, strings.TrimSpace(dialog.location.ExecutorID+"  "+cmp.Or(dialog.location.Cwd, getDefaultDirectory(d.executors, dialog.location.ExecutorID)))).SingleLine(), kit.TextCaption).TextColor(t.Colors.Muted)
+			label := cmp.Or(dialog.location.Cwd, getDefaultDirectory(d.executors, dialog.location.ExecutorID))
+			if defaultID, _ := d.getWorkLocationExecutor(); defaultID != dialog.location.ExecutorID {
+				label += "@" + dialog.location.ExecutorID
+			}
+			kit.RowDescription(c, label).SingleLine()
 		})
 	}
 	open := true
@@ -140,7 +144,7 @@ func (d *Desktop) importSessionView(c *ui.Context) {
 					}
 					row := kit.ListRow(c.Key(info.SessionID), kit.ListRowOpt{Title: label, Description: info.Cwd, Selected: selected, Trailing: func() {
 						if info.UpdatedAt != 0 {
-							t.TextRole(ui.Text(c, time.UnixMilli(info.UpdatedAt).Local().Format("2006-01-02 15:04")), kit.TextCaption).TextColor(t.Colors.Muted)
+							kit.RowDescription(c, time.UnixMilli(info.UpdatedAt).Local().Format("2006-01-02 15:04"))
 						}
 					}}).FillWidth()
 					kit.Tooltip(c, row, info.Cwd)
@@ -148,15 +152,16 @@ func (d *Desktop) importSessionView(c *ui.Context) {
 						d.previewImportSession(dialog, info)
 					}
 					if selected {
-						ui.Column(c.Key("preview-"+info.SessionID)).Transition(composerTransition).Padding(0, 12, 8, 12).Background(t.Colors.Selected).Children(func() {
-							ui.Column(c).BorderWidth(0, 0, 0, 1).BorderColor(t.Colors.Border).Padding(0, 0, 0, 8).Children(func() {
+						ui.Row(c.Key("preview-"+info.SessionID)).Transition(composerTransition).Padding(0, 12, 8, 12).Background(t.Colors.Selected).Children(func() {
+							kit.ContentDivider(c, kit.DividerVertical)
+							ui.Column(c).Grow(1).MinWidth(0).PaddingStart(9).Children(func() {
 								if dialog.previewError != nil {
 									kit.FieldMessage(c, kit.MessageError, externalErrorText(dialog.previewError))
 									return
 								}
 								for _, msg := range []string{dialog.preview.FirstUserMessage, dialog.preview.LastUserMessage} {
 									if msg != "" {
-										t.TextRole(ui.Text(c, msg), kit.TextCaption).TextColor(t.Colors.Muted)
+										kit.RowDescription(c, msg)
 									}
 								}
 							})
@@ -185,7 +190,7 @@ func (d *Desktop) importSessionView(c *ui.Context) {
 					return
 				}
 				if err == nil {
-					d.loadConversations(true)
+					d.refreshSidebarServer(d.serverConnection, getSidebarWorkLocation(result.Conversation))
 				}
 				if dialog != d.importDialog {
 					return
@@ -193,7 +198,7 @@ func (d *Desktop) importSessionView(c *ui.Context) {
 				dialog.submitError, dialog.importing = err, false
 				if err == nil {
 					d.importDialog = nil
-					d.openConversationFromList(result.Conversation)
+					d.openSidebarConversation(d.serverConnection, result.Conversation)
 				}
 			})
 		})

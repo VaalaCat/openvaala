@@ -28,14 +28,18 @@ func main() {
 	load := flag.Bool("load", true, "声明恢复能力")
 	list := flag.Bool("list", true, "声明列举能力")
 	httpCap := flag.Bool("http", true, "声明 HTTP MCP")
+	embedded := flag.Bool("embedded", false, "声明嵌入选区能力")
 	image := flag.Bool("image", true, "声明图片能力")
 	behavior := flag.String("prompt", "end_turn", "prompt 结束原因或 error、exit、wait-cancel、ignore cancel")
 	historyFile := flag.String("history-file", "", "保存最近一次 prompt 并在 load 时回放")
 	promptChunks := flag.Int("prompt-chunks", 0, "连续发送的实时文字分片数")
+	slashCommand := flag.String("slash-command", "", "额外通告的斜杠命令，不含斜杠")
 	historyCount := flag.Int("history-count", 0, "生成指定条数的回放用户消息")
 	newID := flag.String("new-id", "fake-session", "新建会话返回的 ID")
 	newGate := flag.String("new-gate", "", "等待测试创建文件后再响应新建")
 	promptGate := flag.String("prompt-gate", "", "等待测试创建文件后再结束 prompt")
+	toolResultGate := flag.String("tool-result-gate", "", "等待测试创建文件后再发送委派结果")
+	autonomousTurnGate := flag.String("autonomous-turn-gate", "", "等待测试创建文件后结束自主轮")
 	loadGate := flag.String("load-gate", "", "等待测试创建文件后再回放")
 	failNew := flag.Bool("fail-new", false, "拒绝新建会话，仍可恢复已有会话")
 	failProbe := flag.Bool("fail-probe", false, "拒绝没有宿主会话 ID 的选项探测")
@@ -44,6 +48,7 @@ func main() {
 	stall := flag.String("stall", "", "暂停指定方法")
 	configMode := flag.Bool("config-mode", false, "用配置项报告模式")
 	noModelOptions := flag.Bool("no-model-options", false, "不报告模型配置项")
+	removedModeOnLoad := flag.Bool("removed-mode-on-load", false, "恢复时不再提供 code 模式")
 	legacyMode := flag.Bool("legacy-mode", false, "同时报告旧模式字段")
 	number := flag.Int("sessions", 5, "可列举的会话数")
 	exerciseMCP := flag.Bool("exercise-mcp", false, "每轮调用本地 MCP 工具")
@@ -78,13 +83,14 @@ func main() {
 	mode := "plan"
 	model := "small"
 	thought := "low"
+	loaded := false
 	configs := func() []object {
 		groups := []object{}
-		for _, g := range [][4]string{{"backend-model", "model", model, "large"}, {"effort", "thought_level", thought, "high"}, {"secondary", "model", "small", "large"}} {
+		for _, g := range [][5]string{{"backend-model", "model", model, "small", "large"}, {"effort", "thought_level", thought, "low", "high"}, {"secondary", "model", "small", "small", "large"}} {
 			if *noModelOptions && g[1] == "model" {
 				continue
 			}
-			groups = append(groups, object{"id": g[0], "name": g[0], "type": "select", "category": g[1], "currentValue": g[2], "options": []object{{"name": g[2], "value": g[2]}, {"name": g[3], "value": g[3]}}})
+			groups = append(groups, object{"id": g[0], "name": g[0], "type": "select", "category": g[1], "currentValue": g[2], "options": []object{{"name": g[3], "value": g[3]}, {"name": g[4], "value": g[4]}}})
 		}
 		if *configMode {
 			groups = append(groups, object{"id": "workflow", "name": "Workflow", "type": "select", "category": "mode", "currentValue": mode, "options": []object{{"value": "plan", "name": "Plan"}, {"value": "code", "name": "Code"}}})
@@ -95,7 +101,11 @@ func main() {
 		if *configMode && !*legacyMode {
 			return nil
 		}
-		return object{"currentModeId": mode, "availableModes": []object{{"id": "plan", "name": "Plan"}, {"id": "code", "name": "Code"}}}
+		available := []object{{"id": "plan", "name": "Plan"}}
+		if !loaded || !*removedModeOnLoad {
+			available = append(available, object{"id": "code", "name": "Code"})
+		}
+		return object{"currentModeId": mode, "availableModes": available}
 	}
 	notify := func(kind string, u object) {
 		u["sessionUpdate"] = kind
@@ -136,7 +146,7 @@ func main() {
 			if *list {
 				caps["list"] = object{}
 			}
-			result = object{"protocolVersion": 1, "agentCapabilities": object{"loadSession": *load, "sessionCapabilities": caps, "mcpCapabilities": object{"http": *httpCap}, "promptCapabilities": object{"image": *image}}, "authMethods": []any{}}
+			result = object{"protocolVersion": 1, "agentCapabilities": object{"loadSession": *load, "sessionCapabilities": caps, "mcpCapabilities": object{"http": *httpCap}, "promptCapabilities": object{"image": *image, "embeddedContext": *embedded}}, "authMethods": []any{}}
 		case "session/new", "session/load":
 			openParams = m.Params
 			if m.Method == "session/new" && (*failNew || (*failProbe && os.Getenv("OPENVAALA_SESSION_ID") == "")) {
@@ -149,6 +159,7 @@ func main() {
 			}
 			waitForGate(gate)
 			if m.Method == "session/load" {
+				loaded = true
 				var p struct{ SessionID string }
 				json.Unmarshal(m.Params, &p)
 				id = p.SessionID
@@ -186,7 +197,11 @@ func main() {
 					chunk("user_message_chunk", "two", "latest\n\n"+prompt.FormatSessionInfo(defs.Session{ID: "previous"}))
 				}
 			}
-			notify("available_commands_update", object{"availableCommands": []object{{"name": "status", "description": "fixture command"}}})
+			commands := []object{{"name": "status", "description": "fixture command"}}
+			if *slashCommand != "" {
+				commands = append(commands, object{"name": *slashCommand, "description": "Agent command"})
+			}
+			notify("available_commands_update", object{"availableCommands": commands})
 			result = object{"sessionId": id, "modes": modes(), "configOptions": configs()}
 		case "session/list":
 			var p struct{ Cursor, Cwd string }
@@ -279,6 +294,16 @@ func main() {
 			}
 			notify("usage_update", object{"used": 24, "size": 100})
 			chunk("agent_thought_chunk", "thought", "thinking")
+			if *behavior == "spawn" {
+				meta := object{"claudeCode": object{"toolName": "mcp__openvaala__spawn_agent"}}
+				notify("tool_call", object{"toolCallId": "spawn-1", "title": "openvaala: spawn_agent", "kind": "other", "status": "pending", "rawInput": object{}, "_meta": meta})
+				notify("tool_call_update", object{"toolCallId": "spawn-1", "rawInput": object{"agent_name": "default", "model": "local/default", "task_name": "acp-review", "message": "Review the changes"}})
+				waitForGate(*toolResultGate)
+				notify("tool_call_update", object{"toolCallId": "spawn-1", "status": "completed", "rawOutput": []object{{"type": "text", "text": `{"status":"accepted"}`}}})
+				notify("tool_call", object{"toolCallId": "spawn-2", "title": "openvaala: spawn_agent", "kind": "other", "status": "pending", "rawInput": object{}, "_meta": meta})
+				notify("tool_call_update", object{"toolCallId": "spawn-2", "rawInput": object{"model": "local/default", "task_name": "acp-invalid-model", "message": "Review the changes"}})
+				notify("tool_call_update", object{"toolCallId": "spawn-2", "status": "failed", "rawOutput": []object{{"type": "text", "text": "model local/default does not belong to this agent"}}})
+			}
 			if *behavior == "updates" {
 				notify("tool_call", object{"toolCallId": "tool1", "title": "fixture", "status": "in_progress", "rawInput": object{"file": "sample"}})
 				notify("tool_call_update", object{"toolCallId": "tool1", "rawOutput": "old"})
@@ -312,6 +337,12 @@ func main() {
 				end(*behavior)
 			default:
 				end("end_turn")
+			}
+			if *behavior == "autonomous" {
+				notify("async_task_spawned", object{"asyncTaskId": "autonomous-turn-1", "taskType": "turn", "name": "Claude is working", "showInTranscript": false, "canStop": true})
+				chunk("agent_message_chunk", "autonomous-reply", "Background job completed.")
+				waitForGate(*autonomousTurnGate)
+				notify("async_task_state_update", object{"asyncTaskId": "autonomous-turn-1", "state": "completed"})
 			}
 			continue
 		case "session/cancel":

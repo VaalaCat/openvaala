@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io/fs"
 	"path/filepath"
 	"slices"
@@ -24,7 +25,7 @@ type applyPatchToolImpl struct {
 
 // applyPatchArguments 是 apply_patch 的调用参数。
 type applyPatchArguments struct {
-	Patch string `json:"patch" jsonschema:"description=Begin Patch 格式的文件修改,minLength=1,maxLength=4194304"`
+	Patch string `json:"patch" jsonschema:"description=以 *** Begin Patch 开头、*** End Patch 结尾的补丁文本，仅支持 Add/Update/Delete File,minLength=1,maxLength=4194304"`
 }
 
 // applyPatchResult 是 apply_patch 的结果正文：实际新增、更新、删除的路径；没有完整应用时带 Problem。
@@ -156,36 +157,24 @@ func (t *applyPatchToolImpl) Execute(ctx context.Context, call *defs.Item, _ cha
 	if err := ctx.Err(); err != nil {
 		return encodeContextError(callID, err)
 	}
-	// 2. 准备并提交变更；取消时返回 canceled 或 timeout，准备失败或第一项提交失败时返回 patch_failed。
-	result, err := t.apply(ctx, changes)
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return encodeContextError(callID, err)
+	// 2. 准备并提交全部变更；没有任何成功项时返回准备或提交错误。
+	prepared, err := t.preparePatch(ctx, changes)
+	var result *applyPatchResult
+	if err == nil {
+		result, err = t.commitPatch(ctx, prepared)
 	}
-	if err != nil {
-		return encodeToolResult(callID, nil, &defs.ToolError{
-			Code:    "patch_failed",
-			Message: err.Error(),
-		})
+	if result == nil {
+		return newFileWriteErrorResult(callID, "patch_failed", err)
 	}
-	// 3. 返回实际改动路径；部分成功时附带问题错误码。
+	// 3. 返回实际改动路径；部分成功时附带失败路径和原因。
 	var toolError *defs.ToolError
-	if result.Problem != nil {
+	if err != nil {
 		toolError = &defs.ToolError{
 			Code:    string(result.Problem.Code),
-			Message: "patch did not finish cleanly; see changed paths in result",
+			Message: err.Error(),
 		}
 	}
 	return encodeToolResult(callID, result, toolError)
-}
-
-// apply 准备全部文件变更，再按顺序提交。
-func (t *applyPatchToolImpl) apply(ctx context.Context, changes []*patchChange) (*applyPatchResult, error) {
-	// 1. 读取和校验全部变更，成功后提交。
-	prepared, err := t.preparePatch(ctx, changes)
-	if err != nil {
-		return nil, err
-	}
-	return t.commitPatch(ctx, prepared)
 }
 
 // patchOutcome 是补丁的应用结果：全部应用或只应用了一部分。
@@ -220,9 +209,9 @@ const (
 
 var (
 	// ErrInvalidPatch 表示 apply_patch 输入不是受支持的 Begin/Add/Update/Delete/End patch 格式。
-	ErrInvalidPatch = errors.New("invalid local workspace patch")
+	ErrInvalidPatch = errors.New("invalid patch")
 	// ErrPatchRejected 表示补丁格式有效，但目标状态、文件大小或完整行上下文不符合要求。
-	ErrPatchRejected = errors.New("local workspace patch rejected")
+	ErrPatchRejected = errors.New("patch rejected")
 )
 
 // preparePatch 准备全部文件的变更内容。
@@ -239,7 +228,7 @@ func (t *applyPatchToolImpl) preparePatch(ctx context.Context, changes []*patchC
 			return nil, err
 		}
 		if len(preparedChange.content) > maxPreparedBytes-preparedBytes {
-			return nil, ErrPatchRejected
+			return nil, fmt.Errorf("%w: preparing target %q exceeds the 16 MiB total prepared content limit; split the patch", ErrPatchRejected, change.path)
 		}
 		preparedBytes += len(preparedChange.content)
 		prepared = append(prepared, preparedChange)
@@ -255,8 +244,11 @@ func (t *applyPatchToolImpl) prepareChange(ctx context.Context, change *patchCha
 	switch change.kind {
 	case patchAdd:
 		// 2. 新增要求目标不存在，按补丁内容生成文件正文。
+		if statErr == nil {
+			return nil, fmt.Errorf(`%w: add target %q already exists; use "*** Update File: %s" to modify it`, ErrPatchRejected, change.path, change.path)
+		}
 		if !errors.Is(statErr, fs.ErrNotExist) {
-			return nil, ErrPatchRejected
+			return nil, fmt.Errorf("%w: inspect add target %q: %w", ErrPatchRejected, change.path, statErr)
 		}
 		content := []byte{}
 		if len(change.content) > 0 {
@@ -271,10 +263,19 @@ func (t *applyPatchToolImpl) prepareChange(ctx context.Context, change *patchCha
 		}, nil
 	case patchUpdate, patchDelete:
 		// 3. 更新和删除要求目标为普通文件，不跟随符号链接；读取正文并记录大小、时间和摘要。
-		if statErr != nil || !metadata.IsFile {
-			return nil, ErrPatchRejected
+		if errors.Is(statErr, fs.ErrNotExist) {
+			if change.kind == patchUpdate {
+				return nil, fmt.Errorf(`%w: update target %q does not exist; use "*** Add File: %s" to create it`, ErrPatchRejected, change.path, change.path)
+			}
+			return nil, fmt.Errorf("%w: delete target %q does not exist", ErrPatchRejected, change.path)
 		}
-		content, err := t.readPatchFile(ctx, fullPath, metadata)
+		if statErr != nil {
+			return nil, fmt.Errorf("%w: inspect target %q: %w", ErrPatchRejected, change.path, statErr)
+		}
+		if !metadata.IsFile {
+			return nil, fmt.Errorf("%w: target %q is a %s, not a regular file", ErrPatchRejected, change.path, describeFileType(metadata))
+		}
+		content, err := t.readPatchFile(ctx, change.path, fullPath, metadata)
 		if err != nil {
 			return nil, err
 		}
@@ -291,32 +292,29 @@ func (t *applyPatchToolImpl) prepareChange(ctx context.Context, change *patchCha
 			return prepared, nil
 		}
 		// 4. 更新文件时应用各段补丁，保存新内容和改动起始行号。
-		updated, changeStartLines, err := applySections(string(content), change.sections)
+		updated, changeStartLines, err := applySections(change.path, string(content), change.sections)
 		if err != nil {
 			return nil, err
 		}
 		prepared.content, prepared.changeStartLines = []byte(updated), changeStartLines
 		return prepared, nil
 	default:
-		return nil, ErrInvalidPatch
+		return nil, fmt.Errorf("%w: unsupported operation %q for target %q; use Add/Update/Delete File", ErrInvalidPatch, change.kind, change.path)
 	}
 }
 
 // readPatchFile 读取普通文件全文并校验长度。
-func (t *applyPatchToolImpl) readPatchFile(ctx context.Context, fullPath string, metadata *workspace.FileMetadata) ([]byte, error) {
+func (t *applyPatchToolImpl) readPatchFile(ctx context.Context, relativePath, fullPath string, metadata *workspace.FileMetadata) ([]byte, error) {
 	// 1. 拒绝超限文件，读取全文并检查 EOF 和元数据大小。
 	if metadata.Size > maxPatchedFileBytes {
-		return nil, ErrPatchRejected
+		return nil, fmt.Errorf("%w: target %q exceeds the 16 MiB file size limit", ErrPatchRejected, relativePath)
 	}
 	content, err := t.opt.Workspace.ReadFile(ctx, fullPath, 0, maxPatchedFileBytes+1)
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
-		return nil, ErrPatchRejected
+		return nil, fmt.Errorf("%w: read target %q: %w", ErrPatchRejected, relativePath, err)
 	}
 	if !content.EOF || int64(len(content.Content)) != metadata.Size {
-		return nil, ErrPatchRejected
+		return nil, fmt.Errorf("%w: target %q changed while reading; call read_file and retry", ErrPatchRejected, relativePath)
 	}
 	return content.Content, nil
 }
@@ -332,11 +330,14 @@ func (t *applyPatchToolImpl) commitPatch(ctx context.Context, changes []*prepare
 		}
 		if err != nil {
 			if index == 0 {
-				return nil, err
+				if errors.Is(err, ErrPatchRejected) {
+					return nil, err
+				}
+				return nil, fmt.Errorf("%w: commit %q: %w", ErrPatchRejected, change.path, err)
 			}
 			result.Outcome = patchOutcomePartiallyApplied
 			result.Problem = &applyPatchProblem{Code: patchProblemCommitFailed}
-			return result, nil
+			return result, fmt.Errorf("patch stopped on %q: %v; earlier paths were already applied (see changed paths in result)", change.path, err)
 		}
 		switch change.kind {
 		case patchAdd:
@@ -380,16 +381,19 @@ func (t *applyPatchToolImpl) commitChange(ctx context.Context, change *preparedC
 func (t *applyPatchToolImpl) verifyPreparedChange(ctx context.Context, change *preparedChange) error {
 	// 1. 比较文件类型、大小和修改时间。
 	metadata, err := t.opt.Workspace.GetMetadata(ctx, change.fullPath, false)
-	if err != nil || !metadata.IsFile || metadata.Size != change.size || !metadata.ModifiedAt.Equal(change.modifiedAt) {
-		return ErrPatchRejected
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: inspect target %q before commit: %w", ErrPatchRejected, change.path, err)
+	}
+	if errors.Is(err, fs.ErrNotExist) || !metadata.IsFile || metadata.Size != change.size || !metadata.ModifiedAt.Equal(change.modifiedAt) {
+		return fmt.Errorf("%w: target %q changed before commit; call read_file and retry", ErrPatchRejected, change.path)
 	}
 	// 2. 重新读取内容并比较 SHA-256 摘要。
-	content, err := t.readPatchFile(ctx, change.fullPath, metadata)
+	content, err := t.readPatchFile(ctx, change.path, change.fullPath, metadata)
 	if err != nil {
 		return err
 	}
 	if sha256.Sum256(content) != change.digest {
-		return ErrPatchRejected
+		return fmt.Errorf("%w: target %q changed before commit; call read_file and retry", ErrPatchRejected, change.path)
 	}
 	return nil
 }

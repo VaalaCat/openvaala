@@ -16,6 +16,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/executor/tools"
 	"github.com/VaalaCat/openvaala/pkg/mcpclient"
+	"github.com/VaalaCat/openvaala/pkg/prompt"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/google/uuid"
@@ -177,9 +178,20 @@ func (t *codexItemTranslator) getMessageItem(item *defs.Item) codexThreadItem {
 				})
 				continue
 			}
+			var text string
+			switch part.Kind {
+			case defs.ContentText:
+				text = part.Text.Text
+			case defs.ContentReference:
+				text = part.Reference.ToText()
+			case defs.ContentFile:
+				text = prompt.FormatAttachment(*part.File)
+			default:
+				continue
+			}
 			content = append(content, &codexTextUserInput{
 				Type:         codexUserInputText,
-				Text:         part.Text.Text,
+				Text:         text,
 				TextElements: []struct{}{},
 			})
 		}
@@ -498,6 +510,11 @@ func newCodexRootThread(record defs.Conversation, root defs.Session, pathMapping
 	if root.External != nil && model.Ref == (defs.ModelRef{}) {
 		modelName = ""
 	}
+	var projectID *string
+	if location := record.ExecutorSettings.GetConversationWorkLocation(); location.Directory != "" {
+		id := getCodexProjectID(location)
+		projectID = &id
+	}
 	return codexThread{
 		ID:                   string(record.ID),
 		SessionID:            string(record.ID),
@@ -514,6 +531,7 @@ func newCodexRootThread(record defs.Conversation, root defs.Session, pathMapping
 		CanAcceptDirectInput: true,
 		HistoryMode:          "paginated",
 		CLIVersion:           version,
+		ProjectID:            projectID,
 		ForkedFromID:         forkedFromID,
 		Turns:                []codexTurn{},
 	}

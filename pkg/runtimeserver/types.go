@@ -77,25 +77,37 @@ type connectionSubscription struct {
 
 // ── 本地 MCP 工具参数 ──
 
+type setAgentOptionToolParams struct {
+	SessionID defs.SessionID `json:"session_id" jsonschema:"要修改的后代外部会话 ID；来自 list_agents"`
+	Kind      string         `json:"kind" jsonschema:"选项类型；来自 get_agent_options"`
+	ID        string         `json:"id,omitempty" jsonschema:"后端的选项组 ID；kind 为 model 时可省略"`
+	Value     string         `json:"value" jsonschema:"要设置的值；可选值来自 get_agent_options"`
+}
+
 type terminalOpenToolParams struct {
-	ExecutorID string `json:"executor_id,omitempty"`
-	Directory  string `json:"directory,omitempty"`
-	Rows       uint16 `json:"rows,omitempty"`
-	Cols       uint16 `json:"cols,omitempty"`
+	ExecutorID string `json:"executor_id,omitempty" jsonschema:"终端使用的 Executor ID；省略时使用 local，不支持 virtual 和 memory"`
+	Directory  string `json:"directory,omitempty" jsonschema:"终端工作目录；省略时使用所选 Executor 的默认目录"`
+	Rows       uint16 `json:"rows,omitempty" jsonschema:"终端初始行数；省略时使用默认值"`
+	Cols       uint16 `json:"cols,omitempty" jsonschema:"终端初始列数；省略时使用默认值"`
 }
 
 type terminalSendKeysToolParams struct {
-	TerminalID string `json:"terminal_id"`
-	Keys       string `json:"keys"`
+	TerminalID string `json:"terminal_id" jsonschema:"目标终端 ID；来自 terminal_open 或 terminal_list"`
+	Keys       string `json:"keys" jsonschema:"原样写入终端的按键文本；执行命令请在文本中包含换行"`
+}
+
+type terminalCaptureToolParams struct {
+	TerminalID string `json:"terminal_id" jsonschema:"目标终端 ID；来自 terminal_open 或 terminal_list"`
+	Lines      int    `json:"lines,omitempty" jsonschema:"读取最近的行数；省略或为 0 时读取全部保留输出"`
 }
 
 type searchSkillsToolParams struct {
-	Query string `json:"query"`
+	Query string `json:"query" jsonschema:"按不区分大小写的子串匹配名称和说明；传空字符串时返回全部 Skill"`
 }
 
 type getSkillToolParams struct {
-	Name string `json:"name"`
-	File string `json:"file,omitempty"`
+	Name string `json:"name" jsonschema:"Skill 名称；来自 list_skills 或 search_skills"`
+	File string `json:"file,omitempty" jsonschema:"Skill 目录内的相对文件路径，不能是符号链接；省略时读取 SKILL.md"`
 }
 
 // ServeRestartRequest 由已提交 World 设置的连接在写出响应后通知 serve 重启。

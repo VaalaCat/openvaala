@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -51,7 +52,7 @@ func newExecutorToolCommand() *cobra.Command {
 			params := runtimeprotocol.CallExecutorToolParams{Name: args[0]}
 			if len(args) == 2 {
 				if !json.Valid([]byte(args[1])) {
-					return errors.New("tool arguments must be JSON")
+					return errors.New(`tool arguments must be valid JSON, e.g. openvaala executor tool read_file '{"path":"README.md"}'`)
 				}
 				params.Arguments = json.RawMessage(args[1])
 			}
@@ -62,7 +63,14 @@ func newExecutorToolCommand() *cobra.Command {
 					return err
 				}
 				if result.Error != nil {
-					return errors.New(result.Error.Message)
+					text := result.Error.Message
+					if result.Error.Code != "" {
+						text = "[" + result.Error.Code + "] " + text
+					}
+					if trimmed := bytes.TrimSpace(result.Content); len(trimmed) != 0 && string(trimmed) != "null" {
+						text += "\nPartial result: " + string(trimmed)
+					}
+					return errors.New(text)
 				}
 				if len(result.Images) > 0 {
 					return json.NewEncoder(app.Stdout).Encode(result)

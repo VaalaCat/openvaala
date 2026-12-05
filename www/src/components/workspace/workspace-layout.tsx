@@ -1,9 +1,16 @@
+import { useRef, useState } from "react"
 import {
+  Actions,
   I18nLabelDefaults,
   Layout,
+  PopupMenu,
+  type IPopupMenuProps,
   type ITabRenderValues,
   type TabNode,
 } from "flexlayout-react"
+import { ConfigurationChangeDialog } from "@/components/base/configuration-change-dialog"
+import { FileTab } from "./file-tab"
+import { DiffTab } from "./diff-tab"
 import { SessionMenu } from "@/components/conversation/session-menu"
 import { useStore } from "@nanostores/react"
 import type { ParseKeys } from "i18next"
@@ -16,13 +23,13 @@ import {
   PlusIcon,
   RotateCcwIcon,
   TerminalIcon,
-  XIcon,
 } from "lucide-react"
 import { useTranslation } from "react-i18next"
 import { ConversationTab } from "@/components/workspace/conversation-tab"
 import { TerminalTab } from "@/components/workspace/terminal-tab"
 import {
   WorkspaceTabIcon,
+  WorkspaceTabCloseIcon,
   WorkspaceTabTitle,
 } from "@/components/workspace/workspace-tab-label"
 import { Button } from "@/components/ui/button"
@@ -71,6 +78,8 @@ export function WorkspaceLayout({
   workspace: TabWorkspace
   onInspect: InspectItem
 }) {
+  const [overflowMenu, setOverflowMenu] = useState<IPopupMenuProps>()
+  const pending = useStore(workspace.$pendingClose)
   const selectedTabID = useStore(workspace.$selectedTabID)
   const { t } = useTranslation()
   const labels: Record<string, string> = {
@@ -88,6 +97,13 @@ export function WorkspaceLayout({
       )}
       <Layout
         model={workspace.$layout.get()}
+        onAction={(action) => {
+          if (action.type === Actions.DELETE_TAB) {
+            void workspace.closeTab(action.data.node)
+            return undefined
+          }
+          return action
+        }}
         factory={(node: TabNode) => (
           <WorkspaceTabContent
             workspace={workspace}
@@ -118,6 +134,20 @@ export function WorkspaceLayout({
           const named = values as ITabRenderValues & { name: string }
           named.name = workspace.getTabTitle(tabID)
         }}
+        // 菜单留在工作区的 React 树里；菜单项只显示标题，选中后交回原分栏。
+        onShowOverflowMenu={(tabSet, event, hidden, select) => {
+          setOverflowMenu({
+            anchor: event.currentTarget,
+            container: tabSet.getLayoutRef() ?? undefined,
+            title: t("workspace.hiddenTabs"),
+            items: hidden.map((item) => ({
+              key: item.node.getId(),
+              label: workspace.getTabTitle(item.node.getId()),
+              onSelect: () => select(item),
+            })),
+            onClose: () => setOverflowMenu(undefined),
+          })
+        }}
         onRenderTabSet={(node, values) => {
           // 区域的标签栏右端只有一个「+」按钮，所有区域操作都在它的菜单里；排在溢出按钮的右边
           values.buttons.push(
@@ -129,8 +159,27 @@ export function WorkspaceLayout({
           )
         }}
         icons={{
-          close: <XIcon className="size-4" />,
+          close: (node) => (
+            <WorkspaceTabCloseIcon workspace={workspace} tabID={node.getId()} />
+          ),
           more: <ChevronDownIcon className="size-4" />,
+        }}
+      />
+      {overflowMenu && <PopupMenu {...overflowMenu} />}
+      <ConfigurationChangeDialog
+        open={!!pending}
+        title={t("files.discardTitle", {
+          name: pending ? workspace.getTabTitle(pending) : "",
+        })}
+        description={t("files.discardDescription")}
+        confirmLabel={t("files.discard")}
+        destructive
+        pending={false}
+        onConfirm={() => {
+          if (pending) void workspace.closeTab(pending, true)
+        }}
+        onOpenChange={(open) => {
+          if (!open) workspace.$pendingClose.set(undefined)
         }}
       />
     </div>
@@ -186,11 +235,16 @@ function AreaMenu({
   tabSetID: string
 }) {
   const { t } = useTranslation()
+  const terminalAction = useRef<"open" | "reset" | undefined>(undefined)
   const maximizeAction = workspace.getAreaMaximizeAction(tabSetID)
   const selectedTabID = workspace.getAreaSelectedTabID(tabSetID)
   const isTerminalRunning = useIsTerminalRunning(workspace, selectedTabID)
   return (
-    <DropdownMenu>
+    <DropdownMenu
+      onOpenChange={(open) => {
+        if (open) terminalAction.current = undefined
+      }}
+    >
       <DropdownMenuTrigger
         render={
           <Button
@@ -203,11 +257,25 @@ function AreaMenu({
       >
         <PlusIcon />
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end">
+      <DropdownMenuContent
+        align="end"
+        finalFocus={() => {
+          if (terminalAction.current === "open") return false
+          if (terminalAction.current === "reset" && selectedTabID)
+            return (
+              workspace.getTerminalSession(selectedTabID)?.terminal.textarea ??
+              false
+            )
+          return true
+        }}
+      >
         <DropdownMenuGroup>
           <DropdownMenuItem
             className="text-ui"
-            onClick={() => void workspace.openTerminal(tabSetID)}
+            onClick={() => {
+              terminalAction.current = "open"
+              void workspace.openTerminal(tabSetID)
+            }}
           >
             <TerminalIcon />
             {t("workspace.newTerminal")}
@@ -215,7 +283,10 @@ function AreaMenu({
           {isTerminalRunning && (
             <DropdownMenuItem
               className="text-ui"
-              onClick={() => workspace.resetTerminal(selectedTabID!)}
+              onClick={() => {
+                terminalAction.current = "reset"
+                workspace.resetTerminal(selectedTabID!)
+              }}
             >
               <RotateCcwIcon />
               {t("workspace.terminal.reset")}
@@ -228,7 +299,10 @@ function AreaMenu({
             <DropdownMenuItem
               key={direction}
               className="text-ui"
-              onClick={() => void workspace.split(tabSetID, direction)}
+              onClick={() => {
+                terminalAction.current = "open"
+                void workspace.split(tabSetID, direction)
+              }}
             >
               <Icon />
               {t(labelKey)}
@@ -278,6 +352,22 @@ function WorkspaceTabContent({
           tabID={tabID}
           tab={tab}
           onInspect={onInspect}
+        />
+      )
+    case "file":
+      return (
+        <FileTab
+          workspace={workspace}
+          file={workspace.getFileDocument(tabID)!}
+          onAcceptDeletion={() => void workspace.closeTab(tabID, true)}
+        />
+      )
+    case "diff":
+      return (
+        <DiffTab
+          workspace={workspace}
+          location={tab.location}
+          change={tab.change}
         />
       )
     case "terminal":

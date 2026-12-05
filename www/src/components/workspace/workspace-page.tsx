@@ -15,6 +15,7 @@ import {
   useParams,
 } from "react-router"
 import { usePanelRef } from "react-resizable-panels"
+import type { OpenWorkspaceFile } from "./files-panel"
 import { RightPanel } from "@/components/conversation/right-panel"
 import { SessionLinkContext } from "@/components/conversation/session-link-context"
 import { useServerConnection } from "@/components/server-connection-provider"
@@ -228,6 +229,7 @@ function ConversationWorkspace({ workspace }: { workspace: TabWorkspace }) {
               {/* 尺寸过渡结束后停止隐藏详情的查询与 RPC 重算。 */}
               {(!isRightPanelCollapsed || hasPanelContent) && (
                 <WorkspaceDetails
+                  onOpenFile={(loc, change) => workspace.openFile(loc, change)}
                   sync={lastSync}
                   showBackground={showBackground}
                   setShowBackground={setShowBackground}
@@ -252,6 +254,10 @@ function ConversationWorkspace({ workspace }: { workspace: TabWorkspace }) {
               {t("conversation.panel.title")}
             </DrawerTitle>
             <WorkspaceDetails
+              onOpenFile={(loc, change) => {
+                workspace.openFile(loc, change)
+                setIsDrawerOpen(false)
+              }}
               sync={lastSync}
               showBackground={showBackground}
               setShowBackground={setShowBackground}
@@ -274,12 +280,14 @@ function ConversationWorkspace({ workspace }: { workspace: TabWorkspace }) {
 
 // 右栏内容：只在调试页签订阅消息内容。
 function WorkspaceDetails({
+  onOpenFile,
   sync,
   showBackground,
   setShowBackground,
   debugTarget,
   onClose,
 }: {
+  onOpenFile: OpenWorkspaceFile
   showBackground: boolean
   setShowBackground(value: boolean): void
   sync: ConversationSync
@@ -291,6 +299,7 @@ function WorkspaceDetails({
   const messageRows = useStore(getConversationMessageStores(sync).$debugRows)
   return (
     <RightPanel
+      onOpenFile={onOpenFile}
       sync={sync}
       showBackground={showBackground}
       setShowBackground={setShowBackground}

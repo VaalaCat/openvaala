@@ -13,6 +13,27 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
 )
 
+func TestSessionMissingSourceHints(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"wait", []string{"wait"}, `session wait requires a source session or <session-id>; set OPENVAALA_SESSION_ID or pass a session id from "openvaala session ls"`},
+		{"spawn with fork", []string{"spawn", "task", "--fork-turns=all"}, "--fork-turns and --notify-on-finish require OPENVAALA_SESSION_ID (a source session); omit them to start a standalone conversation"},
+		{"spawn with notification setting", []string{"spawn", "task", "--notify-on-finish=false"}, "--fork-turns and --notify-on-finish require OPENVAALA_SESSION_ID (a source session); omit them to start a standalone conversation"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("OPENVAALA_SESSION_ID", "")
+			t.Setenv("OPENVAALA_URL", newCLICommandRPCServer(t, "", nil, nil))
+			if _, err := runCLI(t, "", append([]string{"session"}, tc.args...)...); err == nil || err.Error() != tc.want {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestFinishSubmittedInput(t *testing.T) {
 	for _, tc := range []struct {
 		name          string

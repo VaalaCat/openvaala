@@ -569,14 +569,14 @@ export function ModelPicker({
           // 顶栏的选择器在右侧，浮层右对齐；表单里的在左侧，左对齐
           align={variant === "ghost" ? "end" : "start"}
           sideOffset={4}
-          className="flex w-72 flex-col *:data-[slot=input-group]:shrink-0"
+          className="flex w-72 flex-col"
         >
           <ComboboxInput
             render={<InputGroupInput className="text-ui" />}
             showTrigger={false}
             aria-label={t("modelPicker.search")}
             placeholder={t("modelPicker.search")}
-            className="[&_input]:pr-8"
+            className="popup-search-field [&_input]:pr-8"
           >
             {models.isFetching && (
               <LatticeLoader
@@ -603,7 +603,7 @@ export function ModelPicker({
                 : t("common.selection.empty")}
             </ComboboxEmpty>
           )}
-          <ComboboxList className="min-h-0 p-1">
+          <ComboboxList className="popup-search-results min-h-0 py-1">
             {(group: ModelGroup) => (
               <ComboboxGroup key={group.value} items={group.items}>
                 <OverflowTooltip
@@ -620,7 +620,7 @@ export function ModelPicker({
                     <ComboboxItem
                       key={model.ref.model_id}
                       value={model}
-                      className="model-selection-option h-8 min-w-0 py-1 text-table"
+                      className="model-selection-option popup-search-option h-8 min-w-0 py-1 text-table"
                     >
                       <OverflowTooltip
                         render={<span className="min-w-0 flex-1 truncate" />}

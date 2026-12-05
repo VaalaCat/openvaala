@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -33,9 +34,43 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	acp "github.com/coder/acp-go-sdk"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"gopkg.in/yaml.v3"
 )
+
+// withCLIUsageHint 在参数错误后附上一行命令用法。
+func withCLIUsageHint(cmd *cobra.Command, err error) error {
+	// 1. 保留原错误并附上当前命令及帮助入口。
+	return fmt.Errorf("%w\nUsage: %s; run %q for details", err, cmd.UseLine(), cmd.CommandPath()+" --help")
+}
+
+// withTerminalLookupHint 为终端查找失败添加列表命令提示。
+func withTerminalLookupHint(err error) error {
+	// 1. 只提示找不到终端或无权操作终端的响应。
+	var responseErr *runtimeclient.ResponseError
+	if errors.As(err, &responseErr) && (responseErr.Code == runtimeprotocol.ErrorCodeTerminalNotFound || responseErr.Message == "permission denied") {
+		return fmt.Errorf(`%w; run "openvaala terminal ls" to list active terminals in this conversation`, err)
+	}
+	return err
+}
+
+// withRuntimeConnectionHint 为首次连接失败添加认证或网络提示。
+func withRuntimeConnectionHint(err error, sessionID defs.SessionID) error {
+	// 1. 认证失败时提示检查令牌。
+	if errors.Is(err, runtimeclient.ErrUnauthorized) {
+		return fmt.Errorf("%w; check OPENVAALA_TOKEN", err)
+	}
+	// 2. 网络失败时按是否有来源会话给出连接提示。
+	var networkErr *net.OpError
+	if errors.As(err, &networkErr) {
+		if sessionID != "" {
+			return fmt.Errorf("%w. If the sandbox cannot connect to OpenVaala, use the openvaala MCP tools provided for this session", err)
+		}
+		return fmt.Errorf(`%w; check OPENVAALA_URL or make sure "openvaala serve" is running`, err)
+	}
+	return err
+}
 
 // writeText 将文本完整写入输出流。
 func writeText(output io.Writer, text string) error {
@@ -171,6 +206,11 @@ func getACPPromptContent(blocks []acp.ContentBlock) ([]*defs.Content, error) {
 			text, isContext = block.ResourceLink.Name+"\n"+block.ResourceLink.Uri, true
 		case block.Resource != nil:
 			resource := block.Resource.Resource
+			ref := new(defs.ReferenceContent)
+			if ref.FromACP("", &acp.EmbeddedResource{Resource: resource}) {
+				content = append(content, &defs.Content{Kind: defs.ContentReference, Reference: ref})
+				continue
+			}
 			isContext = true
 			if resource.TextResourceContents != nil {
 				text = resource.TextResourceContents.Uri + "\n" + resource.TextResourceContents.Text
@@ -268,16 +308,29 @@ func getACPMessageUpdate(content *defs.Content, isUser bool) acp.SessionUpdate {
 func (s *acpSession) getConfigOptions() []acp.SessionConfigOption {
 	// 1. 列出模型选项（没有显示名时用模型引用），找到当前选中的模型。
 	modelOptions := acp.SessionConfigSelectOptionsUngrouped{}
+	groups := acp.SessionConfigSelectOptionsGrouped{}
+	isDraft := s.initialRequest.Method == "session/new" && s.record.RootSessionID == ""
 	var selectedDefinition *defs.ModelDefinition
 	for _, model := range s.models {
 		name := model.DisplayName
 		if name == "" {
 			name = model.Ref.String()
 		}
-		modelOptions = append(modelOptions, acp.SessionConfigSelectOption{
+		option := acp.SessionConfigSelectOption{
 			Name:  name,
 			Value: acp.SessionConfigValueId(model.Ref.String()),
-		})
+		}
+		if isDraft {
+			providerID := acp.SessionConfigGroupId(model.Ref.ProviderID)
+			index := slices.IndexFunc(groups, func(group acp.SessionConfigSelectGroup) bool { return group.Group == providerID })
+			if index < 0 {
+				groups = append(groups, acp.SessionConfigSelectGroup{Group: providerID, Name: model.Ref.ProviderID, Options: []acp.SessionConfigSelectOption{option}})
+			} else {
+				groups[index].Options = append(groups[index].Options, option)
+			}
+		} else {
+			modelOptions = append(modelOptions, option)
+		}
 		if model.Ref == s.selectedModel.Ref {
 			selectedDefinition = model
 		}
@@ -285,8 +338,12 @@ func (s *acpSession) getConfigOptions() []acp.SessionConfigOption {
 	var result []acp.SessionConfigOption
 	if len(s.models) > 0 || s.externalAgent == "" {
 		var currentValue acp.SessionConfigValueId
-		if s.externalAgent == "" || s.selectedModel.Ref != (defs.ModelRef{}) {
+		if s.selectedModel.Ref != (defs.ModelRef{}) {
 			currentValue = acp.SessionConfigValueId(s.selectedModel.Ref.String())
+		}
+		options := acp.SessionConfigSelectOptions{Ungrouped: &modelOptions}
+		if isDraft && len(groups) != 0 {
+			options = acp.SessionConfigSelectOptions{Grouped: &groups}
 		}
 		result = []acp.SessionConfigOption{{Select: &acp.SessionConfigOptionSelect{
 			Id:           "model",
@@ -294,7 +351,7 @@ func (s *acpSession) getConfigOptions() []acp.SessionConfigOption {
 			Type:         "select",
 			Category:     acp.Ptr(acp.SessionConfigOptionCategory("model")),
 			CurrentValue: currentValue,
-			Options:      acp.SessionConfigSelectOptions{Ungrouped: &modelOptions},
+			Options:      options,
 		}}}
 	}
 	// 2. 所选模型支持推理强度时添加对应选项。
@@ -315,7 +372,35 @@ func (s *acpSession) getConfigOptions() []acp.SessionConfigOption {
 			Options:      acp.SessionConfigSelectOptions{Ungrouped: &options},
 		}})
 	}
-	// 3. 存在 Executor 列表时添加选项，第一个 Executor 作为当前默认值；memory 不能当默认 Executor，不列出。
+	// 3. 显示探测或订阅交付的外部选项，草稿优先显示尚未提交的选择。
+	for _, group := range getACPExternalOptionGroups(s.externalOptions) {
+		options := acp.SessionConfigSelectOptionsUngrouped{}
+		for _, choice := range group.Options {
+			option := acp.SessionConfigSelectOption{Name: choice.Label, Value: acp.SessionConfigValueId(choice.Value)}
+			if choice.Description != "" {
+				option.Description = acp.Ptr(choice.Description)
+			}
+			options = append(options, option)
+		}
+		selected := group.CurrentValue
+		if index := slices.IndexFunc(s.draftExternalSelections, func(selection defs.ExternalOptionSelection) bool {
+			return selection.Kind == group.Kind && selection.ID == group.ID
+		}); index >= 0 {
+			selected = s.draftExternalSelections[index].Value
+		}
+		var category *acp.SessionConfigOptionCategory
+		switch group {
+		case s.externalOptions.Mode:
+			category = acp.Ptr(acp.SessionConfigOptionCategoryMode)
+		case s.externalOptions.Thought:
+			category = acp.Ptr(acp.SessionConfigOptionCategoryThoughtLevel)
+		}
+		result = append(result, acp.SessionConfigOption{Select: &acp.SessionConfigOptionSelect{
+			Id: getACPExternalConfigID(group), Name: group.Label, Type: "select", Category: category,
+			CurrentValue: acp.SessionConfigValueId(selected), Options: acp.SessionConfigSelectOptions{Ungrouped: &options},
+		}})
+	}
+	// 4. 列出能设为默认的 Executor，并标出当前选择。
 	if len(s.executors) > 0 {
 		options := acp.SessionConfigSelectOptionsUngrouped{}
 		for _, details := range s.executors {
@@ -331,15 +416,68 @@ func (s *acpSession) getConfigOptions() []acp.SessionConfigOption {
 			}
 			options = append(options, option)
 		}
+		if len(options) == 0 {
+			return result
+		}
+		executorID := options[0].Value
+		if isDraft {
+			executorID = acp.SessionConfigValueId(s.record.ExecutorSettings.DefaultExecutorID)
+		}
 		result = append(result, acp.SessionConfigOption{Select: &acp.SessionConfigOptionSelect{
 			Id:           "executor",
 			Name:         "Executor",
 			Type:         "select",
-			CurrentValue: acp.SessionConfigValueId(s.executors[0].ID),
+			CurrentValue: executorID,
 			Options:      acp.SessionConfigSelectOptions{Ungrouped: &options},
 		}})
 	}
 	return result
+}
+
+// getDraftAgentName 解析草稿选中的 Agent 名。
+func (s *acpSession) getDraftAgentName() string {
+	// 1. 外部模型指定 Agent；显式选择原生模型时不沿用配置的外部 Agent。
+	providerID := s.selectedModel.Ref.ProviderID
+	if s.draftExternalAgents[providerID] {
+		return providerID
+	}
+	if providerID != "" && s.draftExternalAgents[s.draftAgentName] {
+		return "default"
+	}
+	return s.draftAgentName
+}
+
+// getACPExternalOptionGroups 返回除模型之外的外部选项组。
+func getACPExternalOptionGroups(options defs.ExternalOptions) []*defs.ExternalOptionGroup {
+	// 1. 依次收集模式、思考档位和其余选项。
+	var groups []*defs.ExternalOptionGroup
+	for _, group := range []*defs.ExternalOptionGroup{options.Mode, options.Thought} {
+		if group != nil && len(group.Options) != 0 {
+			groups = append(groups, group)
+		}
+	}
+	for i := range options.Others {
+		if len(options.Others[i].Options) != 0 {
+			groups = append(groups, &options.Others[i])
+		}
+	}
+	return groups
+}
+
+// getACPExternalConfigID 生成不会与内置控件冲突的外部选项 ID。
+func getACPExternalConfigID(group *defs.ExternalOptionGroup) acp.SessionConfigId {
+	// 1. 用外部类型和组 ID 标记控件。
+	return acp.SessionConfigId("external:" + group.Kind + ":" + group.ID)
+}
+
+// getACPExternalSelection 将编辑器的外部控件和值还原为同一组 Agent 选项。
+func getACPExternalSelection(options defs.ExternalOptions, id acp.SessionConfigId, value string) (defs.ExternalOptionSelection, error) {
+	for _, group := range getACPExternalOptionGroups(options) {
+		if getACPExternalConfigID(group) == id && slices.ContainsFunc(group.Options, func(choice defs.ExternalOptionChoice) bool { return choice.Value == value }) {
+			return defs.ExternalOptionSelection{Kind: group.Kind, ID: group.ID, Value: value}, nil
+		}
+	}
+	return defs.ExternalOptionSelection{}, &acpError{-32602, "unknown config option"}
 }
 
 // getACPToolTitle 生成编辑器显示的工具标题。
@@ -468,11 +606,11 @@ func newACPEditorHTTPClient(httpHeaders map[string]string, editorHeaders []acp.H
 
 // getACPToolKind 按工具名称返回编辑器显示的工具种类。
 func getACPToolKind(name string) acp.ToolKind {
-	// 1. 文件读取归为 read，补丁归为 edit，命令工具归为 execute，其余归为 other。
+	// 1. 文件读取归为 read，文件修改归为 edit，命令工具归为 execute，其余归为 other。
 	switch {
 	case name == "read_file":
 		return acp.ToolKindRead
-	case name == "apply_patch":
+	case name == "apply_patch" || name == "edit_file" || name == "write_file":
 		return acp.ToolKindEdit
 	case slices.Contains(tools.GetCommandToolNames(), name):
 		return acp.ToolKindExecute
@@ -481,7 +619,7 @@ func getACPToolKind(name string) acp.ToolKind {
 	}
 }
 
-// getACPToolLocations 生成 read_file 和 apply_patch 涉及的文件绝对路径。
+// getACPToolLocations 生成文件工具涉及的文件绝对路径。
 func getACPToolLocations(call *defs.ToolCall, executors []conversation.ExecutorDetails) []acp.ToolCallLocation {
 	// 1. 解析工具参数，选出参数指定的 Executor，没指定时用第一个；参数无效、没有 Executor 或找不到指定的时返回空。
 	var args struct {
@@ -500,10 +638,10 @@ func getACPToolLocations(call *defs.ToolCall, executors []conversation.ExecutorD
 		}
 		selected = executors[index]
 	}
-	// 2. 从 read_file 参数或 apply_patch 变更中收集文件路径。
+	// 2. 从文件工具的 path 参数或 apply_patch 变更中收集文件路径。
 	var paths []string
 	switch call.Name {
-	case "read_file":
+	case "read_file", "edit_file", "write_file":
 		if args.Path != "" {
 			paths = []string{args.Path}
 		}

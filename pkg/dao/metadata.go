@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/storage"
 )
 
-// MetadataStreamID 是每个对话目录里保存 Conversation、Session、Turn 记录的 Stream，文件名为 metadata.jsonl。
+// MetadataStreamID 是对话和项目各自的元数据日志名，对应文件 metadata.jsonl。
 const MetadataStreamID storage.StreamID = "metadata"
 
 // metadataEntryKind 是 metadata.jsonl 中一行记录的种类。
@@ -95,7 +97,14 @@ func (entry metadataEntry) getIndexRecord() (defs.ConversationID, indexRecord, e
 	var value any
 	switch {
 	case entry.Kind == metadataConversationSaved && entry.Conversation != nil:
-		conversationID, value = entry.Conversation.ID, entry.Conversation
+		conversationID = entry.Conversation.ID
+		value = struct {
+			*defs.Conversation
+			ProjectKey storage.RecordKey `json:"project_key"`
+		}{
+			Conversation: entry.Conversation,
+			ProjectKey:   getProjectKey(entry.Conversation.ExecutorSettings.GetConversationWorkLocation()),
+		}
 		index = indexRecord{
 			namespace: getConversationNamespace(entry.Conversation.ArchivedAt != 0),
 			record:    storage.Record{Key: storage.RecordKey(entry.Conversation.ID)},
@@ -142,6 +151,8 @@ func (entry metadataEntry) getFieldCount() int {
 type RebuildMetadataIndexResult struct {
 	// RebuiltConversations 是写入索引的对话数。
 	RebuiltConversations int
+	// CreatedProjects 是为已有对话补建的项目数。
+	CreatedProjects int
 	// SkippedConversations 是因 metadata 不完整或损坏而没有写入索引的对话及原因；没有时为空切片。
 	SkippedConversations []SkippedConversation
 	// DeletedConversations 是 metadata 日志里记了删除、这次重建顺带删掉目录的对话；没有时为空切片。
@@ -156,30 +167,40 @@ type SkippedConversation struct {
 	Reason error
 }
 
-// RebuildMetadataIndex 清空对话、Session、Turn 索引后，逐个重放对话的 metadata 日志重建索引；调用期间不能有其他读写。
+// RebuildMetadataIndex 重放项目与对话 metadata 日志，并为未归档对话补建缺失的项目；调用期间不能有其他读写。
 func RebuildMetadataIndex(ctx context.Context, opt *DAOOpt) (RebuildMetadataIndexResult, error) {
-	// 1. 检查两个存储，列出有 metadata 日志的对话目录；列举失败时直接返回，索引保持原样。
+	// 1. 检查存储，列出有 metadata 日志的对话目录；列举失败时索引保持原样。
 	result := RebuildMetadataIndexResult{
 		SkippedConversations: []SkippedConversation{},
 		DeletedConversations: []defs.ConversationID{},
 	}
-	if opt == nil || opt.Records == nil || opt.Logs == nil {
-		return result, errors.New("rebuild metadata index requires record and log storage")
+	if opt == nil || opt.Records == nil || opt.Logs == nil || opt.ProjectLogs == nil {
+		return result, errors.New("rebuild metadata index requires record, conversation log and project log storage")
 	}
 	paths, err := opt.Logs.GetStreamPaths(ctx, MetadataStreamID)
 	if err != nil {
 		return result, fmt.Errorf("list conversation metadata: %w", err)
 	}
-	// 2. 清空对话、Session 和 Turn 的全部索引。
-	for _, namespace := range RecordNamespaces() {
+	// 2. 先重放项目日志，新建、改名和删除按原顺序应用。
+	projects := projectDAOImpl{
+		records: opt.Records,
+		logs:    opt.ProjectLogs,
+	}
+	if err := projects.rebuildProjectIndex(ctx); err != nil {
+		return result, err
+	}
+	// 3. 清空对话、Session 和 Turn 的全部索引。
+	namespaces := conversationRecordNamespaces()
+	for _, namespace := range namespaces {
 		if err := opt.Records.DeleteRange(ctx, namespace.Name, "", ""); err != nil {
 			return result, fmt.Errorf("clear %s index: %w", namespace.Name, err)
 		}
 	}
-	// 3. 逐个重放对话日志，取消时返回；损坏的对话记入跳过列表，记了删除的对话删掉剩余目录。
+	// 4. 重放对话日志；损坏的对话记入跳过列表，已删除的对话清理剩余目录。
+	locations := map[storage.RecordKey]defs.WorkLocation{}
 	for _, path := range paths {
 		conversationID := defs.ConversationID(path)
-		indexed, isDeleted, err := getConversationIndexRecords(ctx, opt.Logs, conversationID)
+		indexed, location, isDeleted, err := getConversationIndexRecords(ctx, opt.Logs, conversationID)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return result, ctxErr
 		}
@@ -197,13 +218,25 @@ func RebuildMetadataIndex(ctx context.Context, opt *DAOOpt) (RebuildMetadataInde
 			result.DeletedConversations = append(result.DeletedConversations, conversationID)
 			continue
 		}
-		// 4. 写入各实体最后一条记录对应的索引；写入失败时返回错误，可以重新运行。
-		for _, namespace := range RecordNamespaces() {
+		for _, namespace := range namespaces {
 			if err := opt.Records.MSet(ctx, namespace.Name, indexed[namespace.Name]); err != nil {
 				return result, fmt.Errorf("index Conversation %q: %w", conversationID, err)
 			}
 		}
 		result.RebuiltConversations++
+		if len(indexed[ConversationNamespace]) != 0 && location.Directory != "" {
+			locations[getProjectKey(location)] = location
+		}
+	}
+	// 5. 为重放后仍有未归档对话、没有项目的位置补写项目日志和索引。
+	for _, key := range slices.Sorted(maps.Keys(locations)) {
+		_, created, err := projects.getOrCreateProject(ctx, locations[key])
+		if err != nil {
+			return result, err
+		}
+		if created {
+			result.CreatedProjects++
+		}
 	}
 	return result, nil
 }
@@ -218,6 +251,8 @@ type conversationMetadata struct {
 	conversationNamespace string
 	// rootSessionID 是最后一行 conversation_saved 里的根 Session。
 	rootSessionID defs.SessionID
+	// location 是最后一行 conversation_saved 的项目位置。
+	location defs.WorkLocation
 	// isDeleted 读到过 conversation_deleted 吗？读到之后整个对话都不建索引。
 	isDeleted bool
 	// sessions 按 Session ID 保存每个 Session 最后一行的索引记录；session_deleted 会移除对应项。
@@ -226,10 +261,10 @@ type conversationMetadata struct {
 	turns map[defs.SessionID]map[defs.TurnID]storage.Record
 }
 
-// getConversationIndexRecords 重放一个对话的 metadata 日志，返回按记录分组归好的索引记录，以及对话是否已删除。
+// getConversationIndexRecords 重放一个对话的 metadata 日志，返回索引记录、项目位置和删除状态。
 func getConversationIndexRecords(
 	ctx context.Context, logs storage.LogStorage, conversationID defs.ConversationID,
-) (indexed map[string][]storage.Record, isDeleted bool, err error) {
+) (indexed map[string][]storage.Record, location defs.WorkLocation, isDeleted bool, err error) {
 	// 1. 创建对话重放状态，按顺序号升序读取日志。
 	metadata := &conversationMetadata{
 		conversationID: conversationID,
@@ -246,15 +281,16 @@ func getConversationIndexRecords(
 	for {
 		page, err := logs.List(ctx, request)
 		if err != nil {
-			return nil, false, err
+			return nil, defs.WorkLocation{}, false, err
 		}
 		for _, line := range page.Items {
 			if err := metadata.replayLine(line); err != nil {
-				return nil, false, fmt.Errorf("metadata ordinal %d: %w", line.Ordinal, err)
+				return nil, defs.WorkLocation{}, false, fmt.Errorf("metadata ordinal %d: %w", line.Ordinal, err)
 			}
 		}
 		if page.Next == 0 {
-			return metadata.getIndexRecords()
+			indexed, isDeleted, err := metadata.getIndexRecords()
+			return indexed, metadata.location, isDeleted, err
 		}
 		request.Cursor = page.Next
 	}
@@ -299,6 +335,7 @@ func (m *conversationMetadata) replayLine(line storage.LogEntry) error {
 			return errors.New("conversation requires a root session ID")
 		}
 		m.conversation, m.conversationNamespace, m.rootSessionID = &index.record, index.namespace, entry.Conversation.RootSessionID
+		m.location = entry.Conversation.ExecutorSettings.GetConversationWorkLocation()
 	case metadataSessionSaved:
 		if err := validateSession(*entry.Session); err != nil {
 			return err

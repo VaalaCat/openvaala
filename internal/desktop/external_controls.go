@@ -17,11 +17,11 @@ import (
 var composerTransition = ui.ElementTransition{Duration: 150 * time.Millisecond, Position: true, Size: true, Enter: &ui.Motion{Collapse: true}, Exit: &ui.Motion{Collapse: true}}
 
 // getExternalAgent 返回实际阅读的外部会话或草稿选中的外部模型提供方。
-func (d *Desktop) getExternalAgent() *runtime.AgentInfo {
+func (d *Desktop) getExternalAgent(tab *sessionTab) *runtime.AgentInfo {
 	name := d.newAgent
 	var binding *defs.ExternalSession
-	if d.readingTarget.ConversationID != "" {
-		record := d.getSessionInfo().Session
+	if tab.workspace.record.ID != "" {
+		record := tab.getSessionInfo().Session
 		binding = record.External
 		if binding == nil {
 			return nil
@@ -42,19 +42,19 @@ func (d *Desktop) getExternalAgent() *runtime.AgentInfo {
 }
 
 // probeDraftOptions 在位置或选择改变时请求实际选项；过期响应不能覆盖新选择。
-func (d *Desktop) probeDraftOptions(agent *runtime.AgentInfo, refresh bool) {
+func (d *Desktop) probeDraftOptions(tab *sessionTab, agent *runtime.AgentInfo, refresh bool) {
 	if agent == nil {
 		d.draftProbe = nil
 		d.draftOptions = nil
-		d.externalOptions = nil
-		d.externalMoreOpen = false
+		tab.externalOptions = nil
+		tab.composer.externalMoreOpen = false
 		return
 	}
 	location := runtime.ExternalAgentLocation{AgentName: agent.Name, ExecutorID: d.newExecutor, Cwd: d.newDirectory}
 	if d.draftProbe == nil || d.draftProbe.ExternalAgentLocation != location {
-		d.externalOptions = nil
+		tab.externalOptions = nil
 		d.draftOptions = nil
-		d.externalMoreOpen = false
+		tab.composer.externalMoreOpen = false
 	}
 	selections := slices.Clone(d.draftOptions)
 	if ref, err := defs.ParseModelRef(d.newModel); err == nil && ref.ModelID != "default" {
@@ -73,24 +73,24 @@ func (d *Desktop) probeDraftOptions(agent *runtime.AgentInfo, refresh bool) {
 				return
 			}
 			if err != nil {
-				d.externalOptions = nil
-				d.externalMoreOpen = false
+				tab.externalOptions = nil
+				tab.composer.externalMoreOpen = false
 				return
 			}
-			d.externalOptions = &options
-			d.loadModels(d.readingTarget)
+			tab.externalOptions = &options
+			d.loadModels(tab, tab.getReadingTarget())
 		})
 	})
 }
 
-func (d *Desktop) changeExternalOption(choice defs.ExternalOptionSelection) {
-	if d.readingTarget.ConversationID == "" {
+func (d *Desktop) changeExternalOption(tab *sessionTab, choice defs.ExternalOptionSelection) {
+	if tab.workspace.record.ID == "" {
 		d.draftOptions = slices.DeleteFunc(d.draftOptions, func(v defs.ExternalOptionSelection) bool { return v.Kind == choice.Kind && v.ID == choice.ID })
 		d.draftOptions = append(d.draftOptions, choice)
 		return
 	}
 	client := d.client
-	params := runtimeprotocol.SetSessionOptionParams{SessionParams: runtimeprotocol.SessionParams{ConversationID: d.conversation.ID, SessionID: d.readingTarget.SessionID}, ExternalOptionSelection: choice}
+	params := runtimeprotocol.SetSessionOptionParams{SessionParams: runtimeprotocol.SessionParams{ConversationID: tab.workspace.record.ID, SessionID: tab.sessionID}, ExternalOptionSelection: choice}
 	d.tasks.Go(func() {
 		if err := client.SetSessionOption(d.ctx, &params); err != nil {
 			d.window.Update(func() {
@@ -102,47 +102,39 @@ func (d *Desktop) changeExternalOption(choice defs.ExternalOptionSelection) {
 	})
 }
 
-func (d *Desktop) externalOptionSelect(c *ui.Context, key, label string, g *defs.ExternalOptionGroup) {
+func (d *Desktop) externalOptionSelect(tab *sessionTab, c *ui.Context, key, label string, g *defs.ExternalOptionGroup, ready, showLabel bool) {
 	options := make([]kit.SelectOption, 0, len(g.Options))
 	for _, v := range g.Options {
 		options = append(options, kit.SelectOption{Value: v.Value, Label: cmp.Or(v.Label, v.Value)})
 	}
 	value := g.CurrentValue
-	if kit.Select(c.Key(key), &value, kit.SelectOpt{Options: options, Label: label}).Transition(composerTransition).Changed() {
-		d.changeExternalOption(defs.ExternalOptionSelection{Kind: g.Kind, ID: g.ID, Value: value})
+	if kit.Select(c.Key(key), &value, kit.SelectOpt{Options: options, Label: label, ShowLabel: showLabel, Disabled: !ready}).Transition(composerTransition).Changed() {
+		d.changeExternalOption(tab, defs.ExternalOptionSelection{Kind: g.Kind, ID: g.ID, Value: value})
 	}
 }
 
-// externalSessionControls 使用会话订阅或草稿探测的控件，工作位置与导入入口并排。
-func (d *Desktop) externalSessionControls(c *ui.Context, composer ui.Element, agent *runtime.AgentInfo) {
+// externalSessionControls 显示会话订阅或草稿探测返回的思考、模式和额外选项。
+func (d *Desktop) externalSessionControls(tab *sessionTab, c *ui.Context, agent *runtime.AgentInfo, ready bool) {
 	t := kit.GetTheme(c)
-	opts := d.externalOptions
+	opts := tab.externalOptions
 	if opts != nil {
 		if opts.Thought != nil && len(opts.Thought.Options) > 0 {
-			d.externalOptionSelect(c, "reasoning", d.t("reasoning.effort"), opts.Thought)
+			d.externalOptionSelect(tab, c, "reasoning", d.t("reasoning.effort"), opts.Thought, ready, false)
 		}
 		if opts.Mode != nil && len(opts.Mode.Options) > 0 || slices.ContainsFunc(opts.Others, func(g defs.ExternalOptionGroup) bool { return len(g.Options) > 0 }) {
-			// 退场时 MyGo 重绘上一帧的快照；在本帧取按钮颜色，避免回调再访问旧控件。
-			button := kit.ToolButton(c.Key("external-more"), nil, d.t("more"), true).Draw(nil).Transition(composerTransition)
-			if button.Pressed() {
-				button.Background(t.Colors.Active)
-			} else if button.Hovered() {
-				button.Background(t.Colors.Hover)
-			}
+			label := d.t("more")
+			button := kit.IconButtonWith(c.Key("external-more"), kit.IconEllipsis, label, kit.IconButtonOpt{Active: tab.composer.externalMoreOpen, Tooltip: label}).Disabled(!ready)
 			if button.Clicked() {
-				d.externalMoreOpen = !d.externalMoreOpen
+				tab.composer.externalMoreOpen = !tab.composer.externalMoreOpen
 			}
-			ui.PopoverBase(c, button, &d.externalMoreOpen, func(panel ui.Element) {
-				panel.Padding(t.Space(2)).Gap(t.Space(1)).Background(t.Colors.Elevated).Border(1, t.Colors.Border).Radius(t.Metrics.RadiusLarge).MinWidth(176)
+			ui.PopoverBase(c, button, &tab.composer.externalMoreOpen, func(panel ui.Element) {
+				kit.StyleMenuPanel(c, panel).Gap(t.Space(1)).MinWidth(176)
 				panel.Children(func() {
 					render := func(key string, g *defs.ExternalOptionGroup) {
 						if len(g.Options) == 0 {
 							return
 						}
-						ui.Row(c.Key(key)).Gap(t.Space(2)).AlignItems(ui.Center).Children(func() {
-							t.TextRole(ui.Text(c, cmp.Or(g.Label, g.ID)), kit.TextUI).Grow(1)
-							d.externalOptionSelect(c, key, cmp.Or(g.Label, g.ID), g)
-						})
+						d.externalOptionSelect(tab, c, key, cmp.Or(g.Label, g.ID), g, ready, true)
 					}
 					if opts.Mode != nil {
 						render("external-mode", opts.Mode)
@@ -150,24 +142,23 @@ func (d *Desktop) externalSessionControls(c *ui.Context, composer ui.Element, ag
 					for i := range opts.Others {
 						render("external-"+opts.Others[i].ID, &opts.Others[i])
 					}
-					if d.readingTarget.ConversationID == "" && kit.ToolButton(c, kit.IconRefresh, d.t("refresh.options"), false).Clicked() {
-						d.probeDraftOptions(agent, true)
+					if tab.workspace.record.ID == "" && kit.ToolButton(c, kit.IconRefresh, d.t("refresh.options"), false).Clicked() {
+						d.probeDraftOptions(tab, agent, true)
 					}
 				})
 			})
 		}
 	}
-	d.workLocationButton(c, composer)
-	if d.readingTarget.ConversationID == "" && kit.IconButtonTip(c.Key("import-session"), kit.IconDownload, d.t("import.session")).Clicked() {
-		d.openSessionImport(agent)
-	}
 }
 
 // modelSelect 沿用原生模型下拉；含 ACP 分组时用同一 SelectBase 在标题与触发器中绘制品牌图标。
-func (d *Desktop) modelSelect(c *ui.Context, value *string, agent *runtime.AgentInfo, ready bool) ui.Element {
-	options := getModelOptions(d.models.Models, d.t("agent.default"))
+func (d *Desktop) modelSelect(tab *sessionTab, c *ui.Context, value *string, agent *runtime.AgentInfo, ready bool) ui.Element {
+	options := getModelOptions(tab.composer.models.Models, d.t("agent.default"))
+	if agent != nil && tab.workspace.record.ID != "" {
+		options = options[1:]
+	}
 	icons := map[string]*ui.SVG{}
-	for _, m := range d.models.Models {
+	for _, m := range tab.composer.models.Models {
 		if m == nil || icons[m.Ref.ProviderID] != nil {
 			continue
 		}
@@ -180,18 +171,18 @@ func (d *Desktop) modelSelect(c *ui.Context, value *string, agent *runtime.Agent
 	if len(icons) == 0 && agent == nil {
 		return kit.Select(c.Key("model"), value, kit.SelectOpt{Options: options, Label: d.t("model"), Placeholder: d.t("model"), Searchable: true, SearchPlaceholder: d.t("filter.provider.model"), Disabled: !ready})
 	}
-	if agent != nil && d.conversation.ID != "" {
-		options = options[1:]
-	}
 	t := kit.GetTheme(c)
 	parts := ui.SelectBase(c.Key("model"), value)
 	trigger := parts.Trigger.Label(d.t("model")).Disabled(!ready).Height(t.Metrics.ControlHeight).Padding(0, t.Space(2)).Gap(t.Space(1)).AlignItems(ui.Center).Radius(t.Metrics.Radius)
-	if trigger.Hovered() || parts.Open() {
-		trigger.Background(t.Colors.Hover)
-	}
+	kit.StyleSelectTrigger(c, trigger, parts.Open(), false)
 	label := d.t("agent.default")
-	if ref, err := defs.ParseModelRef(*value); err == nil {
-		label = ref.ModelID
+	if *value != "" {
+		label = *value
+		if agent != nil {
+			if ref, err := defs.ParseModelRef(*value); err == nil {
+				label = ref.ModelID
+			}
+		}
 	}
 	for _, option := range options {
 		if !option.Header && option.Value == *value {
@@ -205,47 +196,53 @@ func (d *Desktop) modelSelect(c *ui.Context, value *string, agent *runtime.Agent
 			ui.Icon(c.Key("brand"), agentBrandIcon(agent.Icon)).Size(16, 16).ContentTransition(fade)
 		}
 		t.TextRole(ui.Text(c.Key("model-label"), label).SingleLine().Shrink(1).ContentTransition(fade), kit.TextUI)
-		ui.Icon(c, kit.IconChevronDown).Size(12, 12).TextColor(t.Colors.Muted)
+		ui.Icon(c, kit.IconChevronDown).Size(12, 12)
 	})
 	query := ui.Local(trigger, "model-search", func() string { return "" })
 	if !parts.Open() {
 		*query = ""
 	}
 	parts.Popup(func(panel ui.Element) {
-		panel.Padding(t.Space(1)).Margin(t.Space(1), 0, 0, 0).MinWidth(180).MaxHeight(320).Background(t.Colors.Elevated).Border(1, t.Colors.Border).Radius(t.Metrics.RadiusLarge)
-		search := kit.TextInputWith(c.Key("select-search"), query, kit.InputOpt{Placeholder: d.t("filter.provider.model")}).AutoFocus()
+		// 1. 搜索框留在弹层顶部，列表占用触发器一侧的剩余高度。
+		_, windowHeight := c.Size()
+		anchor := trigger.Bounds()
+		gap := t.Space(1)
+		maxHeight := min(float32(320), max(anchor.Y, windowHeight-anchor.Y-anchor.H)-2*gap)
+		kit.StyleMenuPanel(c, panel).MinWidth(180).MaxHeight(max(0, maxHeight)).Clip()
+		search := kit.TextInputWith(c.Key("select-search"), query, kit.InputOpt{Placeholder: d.t("filter.provider.model")}).AutoFocus().Shrink(0)
 		needle := strings.ToLower(*query)
 		header := ""
 		var visible []string
 		selected := -1
-		for _, option := range options {
-			if option.Header {
-				header = option.Label
-				continue
+		ui.Scroll(c.Key("model-options")).Gap(0).Shrink(1).MinHeight(0).Children(func() {
+			for _, option := range options {
+				if option.Header {
+					header = option.Label
+					continue
+				}
+				if !strings.Contains(strings.ToLower(option.Value+" "+option.Label+" "+option.Description), needle) {
+					continue
+				}
+				if header != "" {
+					ui.Row(c.Key("group-"+header)).Role(ui.RoleListItem).Label(header).AlignItems(ui.Center).Height(24).Gap(8).Padding(0, 8).Children(func() {
+						if icon := icons[header]; icon != nil {
+							ui.Icon(c, icon).Size(16, 16).Label(header)
+						}
+						kit.RowDescription(c, header)
+					})
+					header = ""
+				}
+				row := parts.Item(option.Value).Label(option.Label)
+				if row.Highlighted() {
+					selected = len(visible)
+				}
+				kit.StyleSelectOption(c, row, option.Value == *value, func() { kit.RowTitle(c, option.Label).SingleLine() })
+				visible = append(visible, option.Value)
 			}
-			if !strings.Contains(strings.ToLower(option.Value+" "+option.Label+" "+option.Description), needle) {
-				continue
+			if len(visible) == 0 {
+				kit.InlineHint(c, d.t("no.matching.models"), false)
 			}
-			if header != "" {
-				ui.Row(c.Key("group-"+header)).Role(ui.RoleListItem).Label(header).AlignItems(ui.Center).Height(24).Gap(8).Padding(0, 8).Children(func() {
-					if icon := icons[header]; icon != nil {
-						ui.Icon(c, icon).Size(16, 16).Label(header)
-					}
-					t.TextRole(ui.Text(c, header), kit.TextCaption).TextColor(t.Colors.Muted)
-				})
-				header = ""
-			}
-			row := parts.Item(option.Value).Label(option.Label).Height(t.Metrics.ControlHeight).Padding(0, 8).AlignItems(ui.Center)
-			if option.Value == *value {
-				row.TextColor(t.Colors.Accent)
-			}
-			if row.Highlighted() {
-				row.Background(t.Colors.Hover)
-				selected = len(visible)
-			}
-			row.Children(func() { t.TextRole(ui.Text(c, option.Label).SingleLine(), kit.TextUI) })
-			visible = append(visible, option.Value)
-		}
+		})
 		if len(visible) > 0 {
 			switch {
 			case search.Submitted():
@@ -257,8 +254,6 @@ func (d *Desktop) modelSelect(c *ui.Context, value *string, agent *runtime.Agent
 			case panel.OverlayShortcut(0, ui.KeyUp):
 				parts.Highlight(visible[max(selected-1, 0)])
 			}
-		} else {
-			kit.InlineHint(c, d.t("no.matching.models"), false)
 		}
 	})
 	return trigger

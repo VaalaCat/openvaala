@@ -368,8 +368,8 @@ type itemLogLocation struct {
 func openForkedItemHistory(t *testing.T) forkedItemHistory {
 	t.Helper()
 	// 1. 打开 DAO 并创建来源日志位置。
-	records, logs := openStorage(t)
-	query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs))
+	records, logs, projectLogs := openStorage(t)
+	query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -782,9 +782,9 @@ func TestItemQueryScanItems(t *testing.T) {
 	// 2. 检查返回数量、首项、顺序、去重及底层读取次数。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			records, rawLogs := openStorage(t)
+			records, rawLogs, projectLogs := openStorage(t)
 			logs := &countingLogStorage{LogStorage: rawLogs}
-			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs))
+			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -856,8 +856,8 @@ func TestItemQueryRejectsDamagedStoredItem(t *testing.T) {
 	// 2. 绕过 DAO 写入，检查列表和迭代均返回错误。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			records, logs := openStorage(t)
-			query, _, err := dao.NewDAO(dao.NewDAOOpt(records, logs))
+			records, logs, projectLogs := openStorage(t)
+			query, _, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
 			if err != nil {
 				t.Fatal(err)
 			}

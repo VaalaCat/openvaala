@@ -220,9 +220,10 @@ func getSSHProcessCommand(request *ProcessRequest, pgidPath string) string {
 	directory := QuoteShellWord(request.Directory)
 	command := QuoteShellWord(request.Command)
 	pgidFile := QuoteShellWord(pgidPath)
-	// 2. 非 TTY 命令由 setsid 启动新进程组，记录 $!，读取会话输入；bash 退出后清理整个进程组。
+	// 2. 非 TTY 命令用 Bash 作业控制启动独立进程组，记录 $!，退出后清理进程组。
 	script := "cd -- " + directory + " || exit 1\n" +
-		"setsid bash -c " + command + " <&0 &\n" +
+		"set -m\n" +
+		"bash -c " + command + " <&0 &\n" +
 		"pid=$!\n" +
 		"echo \"$pid\" > " + pgidFile + "\n" +
 		"wait \"$pid\" 2>/dev/null\n" + // 丢弃 wait 输出的作业状态
@@ -230,9 +231,9 @@ func getSSHProcessCommand(request *ProcessRequest, pgidPath string) string {
 		"kill -KILL -- -\"$pid\" 2>/dev/null\n" +
 		"exit \"$code\"\n"
 	if request.TTY {
-		// 3. TTY 命令记录 /proc/$$/stat 第五列的进程组号，再 exec 命令，沿用这个进程组和 PTY。
+		// 3. TTY 命令用 ps 读取并记录当前进程组号，再 exec 命令，沿用这个进程组和 PTY。
 		script = "export COLORTERM=truecolor\n" +
-			"read -r _ _ _ _ pgid _ < /proc/$$/stat\n" +
+			"read -r pgid < <(ps -o pgid= -p \"$$\") || exit 1\n" +
 			"echo \"$pgid\" > " + pgidFile + "\n" +
 			"cd -- " + directory + " || exit 1\n" +
 			"exec bash -c " + command + "\n"

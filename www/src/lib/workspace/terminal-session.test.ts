@@ -189,13 +189,13 @@ test("start opens the terminal and moves to running", async () => {
       name: "with a location",
       executorID: "ssh-a",
       directory: "/srv/app",
-      title: "ssh-a · app",
+      title: "ssh-a app",
     },
     {
       name: "without a location the serve decides",
       executorID: "",
       directory: "",
-      title: "local · default",
+      title: "local default",
     },
   ]
   for (const each of cases) {
@@ -420,7 +420,7 @@ test("resume attaches from the start and resizes xterm to the PTY size", async (
     [created.session.terminal.rows, created.session.terminal.cols],
     [30, 100]
   )
-  assert.equal(created.session.getSnapshot().title, "ssh-a · app")
+  assert.equal(created.session.getSnapshot().title, "ssh-a app")
   // 回放结束后尺寸和 PTY 一样，不用发 resize。
   emitOutput(created.connection, { text: "x", next_cursor: 1 })
   await readFirstLine(created.session)
@@ -794,7 +794,7 @@ test("title follows the shell and falls back to executor and directory", async (
   const titles: string[] = []
   session.subscribe(() => titles.push(session.getSnapshot().title))
   session.start()
-  assert.equal(session.getSnapshot().title, "ssh-a · app")
+  assert.equal(session.getSnapshot().title, "ssh-a app")
   await settle()
   session.terminal.write("\x1b]0;vim main.go\x07")
   await readFirstLine(session)

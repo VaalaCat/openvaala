@@ -45,6 +45,8 @@ type ConversationListEntry struct {
 type ListConversationsRequest struct {
 	// Directories 精确匹配 local 工作目录；为空时不限目录，多个目录命中任意一个。
 	Directories []string
+	// Project 精确匹配项目位置；目录为空时只列未归属的对话。
+	Project *defs.WorkLocation
 	// SearchTerm 按区分大小写的普通子串匹配标题；为空时不筛选标题。
 	SearchTerm string
 	// Source 为空或 local 时只列本地对话，world 只列 World 对话，all 包括两种来源。
@@ -100,21 +102,14 @@ func (d *conversationDAOImpl) GetConversation(ctx context.Context, id defs.Conve
 
 // ListConversations 分页读取匹配的对话及其根 Session。
 func (d *conversationDAOImpl) ListConversations(ctx context.Context, request ListConversationsRequest) (storage.Page[ConversationListEntry, RecordCursor[defs.ConversationID]], error) {
-	// 1. 组合来源、目录和标题筛选条件。
+	// 1. 组合来源、目录、项目和标题筛选条件。
 	var result storage.Page[ConversationListEntry, RecordCursor[defs.ConversationID]]
-	filter := storage.RecordFilter{Logic: storage.RecordFilterAnd}
-	switch request.Source {
-	case "", string(defs.ConversationSourceLocal):
-		filter.Conditions = append(filter.Conditions, storage.RecordFilterCondition{
-			Field: "source", Operator: storage.RecordFilterOperatorNotEqual, Values: []string{string(defs.ConversationSourceWorld)},
-		})
-	case string(defs.ConversationSourceWorld):
-		filter.Conditions = append(filter.Conditions, storage.RecordFilterCondition{
-			Field: "source", Operator: storage.RecordFilterOperatorEqual, Values: []string{string(defs.ConversationSourceWorld)},
-		})
-	case "all":
-	default:
-		return result, errors.New("invalid source filter")
+	filter, err := getConversationSourceFilter(request.Source)
+	if err != nil {
+		return result, err
+	}
+	if request.Project != nil {
+		filter.Conditions = append(filter.Conditions, getProjectKeyCondition(getProjectKey(*request.Project)))
 	}
 	if len(request.Directories) > 0 {
 		filter.Conditions = append(filter.Conditions, storage.RecordFilterCondition{

@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,8 +9,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
-	"github.com/VaalaCat/mygo-kit"
+	"path"
+
+	kit "github.com/VaalaCat/mygo-kit"
+	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/runtime"
 )
 
 // remoteServer 是原生桌面本地保存的一台远端 Runtime Server 档案。
@@ -22,46 +28,88 @@ type remoteServer struct {
 }
 
 type preferences struct {
-	Language  string `json:"language"`
-	Theme     string `json:"theme"`
-	Palette   string `json:"palette"`
-	BodyFont  string `json:"body_font"`
-	TitleFont string `json:"title_font"`
+	Language           string             `json:"language"`
+	Theme              string             `json:"theme"`
+	Palette            string             `json:"palette"`
+	BodyFont           string             `json:"body_font"`
+	TitleFont          string             `json:"title_font"`
+	JSONNoWrap         bool               `json:"json_no_wrap,omitempty"`
+	ProcessAggregation processAggregation `json:"process_aggregation"`
 	// NotifyOnFinish 为真时，窗口不在前台的对话完成后发系统通知。
 	NotifyOnFinish bool               `json:"notify_on_finish"`
 	Width          int                `json:"width"`
 	Height         int                `json:"height"`
 	Workspace      kit.WorkspaceState `json:"workspace"`
 	// ActiveServer 为空或 "local" 表示连接本机 serve，否则为 RemoteServers 中的服务器 ID。
-	ActiveServer  string         `json:"active_server,omitempty"`
-	RemoteServers []remoteServer `json:"remote_servers,omitempty"`
+	ActiveServer        string                                                     `json:"active_server,omitempty"`
+	RemoteServers       []remoteServer                                             `json:"remote_servers,omitempty"`
+	SidebarView         string                                                     `json:"sidebar_view,omitempty"`
+	HiddenServers       []string                                                   `json:"hidden_servers,omitempty"`
+	ProjectExpanded     map[string]bool                                            `json:"project_expanded,omitempty"`
+	ProjectManualOrder  []string                                                   `json:"project_manual_order,omitempty"`
+	ConversationLayouts map[string]map[defs.ConversationID]savedConversationLayout `json:"conversation_layouts,omitempty"`
 }
 
-// 右 Dock 与下 Dock 的面板 ID。
+// savedConversationLayout 只保存分屏树和右栏跟随的会话。
+type savedConversationLayout struct {
+	Root          *savedDesktopPane `json:"root"`
+	DockSessionID defs.SessionID    `json:"dock_session_id"`
+}
+
+// savedDesktopPane 保存分支尺寸或叶子上的标签和选中项。
+type savedDesktopPane struct {
+	Direction        kit.SplitDirection `json:"direction,omitempty"`
+	Ratio            float32            `json:"ratio,omitempty"`
+	First            *savedDesktopPane  `json:"first,omitempty"`
+	Second           *savedDesktopPane  `json:"second,omitempty"`
+	Tabs             []savedDesktopTab  `json:"tabs,omitempty"`
+	SelectedTabIndex int                `json:"selected_tab_index,omitempty"`
+}
+
+// savedDesktopTab 保存主标签身份、子会话身份或原终端的接入信息。
+type savedDesktopTab struct {
+	Location   *defs.FileLocation     `json:"location,omitempty"`
+	Change     *runtime.GitFileChange `json:"change,omitempty"`
+	Kind       string                 `json:"kind"`
+	SessionID  defs.SessionID         `json:"session_id,omitempty"`
+	TerminalID string                 `json:"terminal_id,omitempty"`
+	ExecutorID string                 `json:"executor_id,omitempty"`
+	Directory  string                 `json:"directory,omitempty"`
+}
+
+// processAggregation 保存按类别选择的对话过程聚合开关。
+type processAggregation struct {
+	Reasoning        bool `json:"reasoning"`
+	Tools            bool `json:"tools"`
+	ProgressReplies  bool `json:"progress_replies"`
+	SubagentMessages bool `json:"subagent_messages"`
+}
+
+// 右 Dock 的面板 ID。
 const (
-	panelAgent    = "agent"
-	panelContext  = "context"
-	panelTurns    = "turns"
-	panelRPC      = "rpc"
-	panelDebug    = "debug"
-	panelTerminal = "terminal"
+	panelFiles   = "files"
+	panelAgent   = "agent"
+	panelContext = "context"
+	panelTurns   = "turns"
+	panelRPC     = "rpc"
+	panelDebug   = "debug"
 )
 
-// 两个 Dock 各自的面板 ID，按状态栏按钮顺序排列。
-var (
-	rightPanelIDs  = []string{panelAgent, panelContext, panelTurns, panelRPC, panelDebug}
-	bottomPanelIDs = []string{panelTerminal}
-)
+// 右 Dock 的面板 ID 按状态栏按钮顺序排列。
+var rightPanelIDs = []string{panelAgent, panelContext, panelTurns, panelRPC, panelDebug, panelFiles}
 
 func defaultPreferences() preferences {
-	return preferences{Language: "zh-CN", Theme: "system", Palette: "zed", NotifyOnFinish: true, Width: 1280, Height: 820, Workspace: kit.WorkspaceState{SidebarOpen: true, Right: kit.DockState{Open: true, ActivePanel: panelAgent}, Bottom: kit.DockState{ActivePanel: panelTerminal}}}
+	return preferences{
+		SidebarView: "directory", Language: "zh-CN", Theme: "system", Palette: "zed", NotifyOnFinish: true, Width: 1280, Height: 820,
+		ProcessAggregation: processAggregation{Reasoning: true, Tools: true, SubagentMessages: true},
+		Workspace:          kit.WorkspaceState{SidebarOpen: true, Right: kit.DockState{Open: true, ActivePanel: panelAgent}},
+	}
 }
 
 // isValidWorkspace 已保存的工作台布局是否只引用现有面板且尺寸不为负？
 func isValidWorkspace(state kit.WorkspaceState) bool {
 	return state.SidebarWidth >= 0 && state.Right.Size >= 0 && state.Bottom.Size >= 0 &&
-		slices.Contains(rightPanelIDs, state.Right.ActivePanel) &&
-		(state.Bottom.ActivePanel == "" || slices.Contains(bottomPanelIDs, state.Bottom.ActivePanel))
+		slices.Contains(rightPanelIDs, state.Right.ActivePanel)
 }
 
 // loadPreferences 读取本机偏好；无文件时使用默认值。
@@ -87,9 +135,14 @@ func (d *Desktop) loadPreferences() error {
 		d.preferencesBroken = true
 		return fmt.Errorf("invalid desktop preferences; original file preserved")
 	}
-	// 旧版本保存的下 Dock 没有当前面板；补成唯一的终端面板，⌘J 打开时才会触发自动新开终端。
-	if p.Workspace.Bottom.ActivePanel == "" {
-		p.Workspace.Bottom.ActivePanel = panelTerminal
+	p.Workspace.Bottom = kit.DockState{}
+	for _, layouts := range p.ConversationLayouts {
+		for _, layout := range layouts {
+			if !layout.isValid() {
+				d.preferencesBroken = true
+				return fmt.Errorf("invalid conversation layout; original file preserved")
+			}
+		}
 	}
 	// 2. 远端服务器列表按弱依赖过滤：跳过损坏或重名条目，不因此拒绝整份偏好。
 	if len(p.RemoteServers) > 0 {
@@ -115,6 +168,9 @@ func (d *Desktop) loadPreferences() error {
 	if p.ActiveServer != "" && p.ActiveServer != localServerID && !slices.ContainsFunc(p.RemoteServers, func(s remoteServer) bool { return s.ID == p.ActiveServer }) {
 		p.ActiveServer = ""
 	}
+	if p.SidebarView != "time" {
+		p.SidebarView = "directory"
+	}
 	d.preferences = p
 	return nil
 }
@@ -127,6 +183,19 @@ func (d *Desktop) savePreferences() error {
 	}
 	if d.preferencesBroken {
 		return fmt.Errorf("desktop preferences file could not be loaded; original file preserved")
+	}
+	// 每次保存从实际工作区读取，未进入过的布局沿用磁盘值。
+	for key, workspace := range d.openedConversations {
+		if key.ServerID == "" || key.ConversationID == "" {
+			continue
+		}
+		if d.preferences.ConversationLayouts == nil {
+			d.preferences.ConversationLayouts = make(map[string]map[defs.ConversationID]savedConversationLayout)
+		}
+		if d.preferences.ConversationLayouts[key.ServerID] == nil {
+			d.preferences.ConversationLayouts[key.ServerID] = make(map[defs.ConversationID]savedConversationLayout)
+		}
+		d.preferences.ConversationLayouts[key.ServerID][key.ConversationID] = workspace.getSavedLayout()
 	}
 	// 2. 设置页临时收起的右 Dock、临时显示的侧栏不算用户的选择，按原来的值保存。
 	saved := d.preferences
@@ -158,4 +227,180 @@ func (d *Desktop) savePreferences() error {
 	}
 	// 2. 将已写完的文件替换为偏好文件。
 	return os.Rename(f.Name(), d.preferencesPath)
+}
+
+// queueLayoutSave 合并连续的拖动和选择；到期保存窗口线程上的最新布局。
+func (d *Desktop) queueLayoutSave() {
+	if d.layoutSaveQueued || d.preferencesPath == "" || d.window == nil || d.preferencesBroken {
+		return
+	}
+	d.layoutSaveQueued = true
+	ctx, win := d.ctx, d.window
+	d.tasks.Go(func() {
+		timer := time.NewTimer(180 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+			win.Update(func() {
+				d.layoutSaveQueued = false
+				if !d.closed {
+					d.savePreferencesWithToast()
+				}
+			})
+		}
+	})
+}
+
+// getSavedLayout 只导出可恢复的标签，暂未收到 ID 的终端不占磁盘布局。
+func (c *desktopConversation) getSavedLayout() savedConversationLayout {
+	var save func(*desktopPane) *savedDesktopPane
+	save = func(pane *desktopPane) *savedDesktopPane {
+		if pane.direction != "" {
+			first, second := save(pane.first), save(pane.second)
+			if first == nil || second == nil {
+				return cmp.Or(first, second)
+			}
+			return &savedDesktopPane{Direction: pane.direction, Ratio: pane.ratio, First: first, Second: second}
+		}
+		saved := &savedDesktopPane{}
+		for i, item := range pane.tabs {
+			var desc savedDesktopTab
+			switch tab := item.(type) {
+			case *sessionTab:
+				if tab.sessionID == c.record.RootSessionID {
+					desc.Kind = "conversation"
+				} else {
+					desc.Kind, desc.SessionID = "session", tab.sessionID
+				}
+			case *fileTab:
+				desc.Kind, desc.Location = "file", &tab.location
+			case *diffTab:
+				desc.Kind, desc.Location, desc.Change = "diff", &tab.location, &tab.change
+			case *terminalTab:
+				if tab.terminalID == "" {
+					continue
+				}
+				desc = savedDesktopTab{Kind: "terminal", TerminalID: tab.terminalID, ExecutorID: tab.executorID, Directory: tab.directory}
+			}
+			if i <= pane.selectedTabIndex {
+				saved.SelectedTabIndex = len(saved.Tabs)
+			}
+			saved.Tabs = append(saved.Tabs, desc)
+		}
+		if len(saved.Tabs) == 0 {
+			return nil
+		}
+		return saved
+	}
+	return savedConversationLayout{Root: save(c.layout), DockSessionID: c.lastSessionTab.sessionID}
+}
+
+// restoreLayout 用原主标签和保存的描述重建首次进入时的分屏。
+func (d *Desktop) restoreLayout(conversation *desktopConversation, saved savedConversationLayout) {
+	root := conversation.getRootSessionTab()
+	var restore func(*savedDesktopPane) *desktopPane
+	restore = func(saved *savedDesktopPane) *desktopPane {
+		pane := &desktopPane{direction: saved.Direction, ratio: saved.Ratio, selectedTabIndex: saved.SelectedTabIndex}
+		if saved.Direction != "" {
+			pane.first, pane.second = restore(saved.First), restore(saved.Second)
+			return pane
+		}
+		for _, desc := range saved.Tabs {
+			switch desc.Kind {
+			case "conversation":
+				pane.tabs = append(pane.tabs, root)
+			case "session":
+				pane.tabs = append(pane.tabs, newSessionTab(conversation, desc.SessionID, root.readingRequest))
+			case "file":
+				pane.tabs = append(pane.tabs, &fileTab{workspace: conversation, location: *desc.Location})
+			case "diff":
+				pane.tabs = append(pane.tabs, &diffTab{workspace: conversation, location: *desc.Location, change: *desc.Change})
+			case "terminal":
+				tab := newTerminalTab(conversation, desc.ExecutorID, desc.Directory)
+				tab.terminalID, tab.phase = desc.TerminalID, terminalReconnecting
+				pane.tabs = append(pane.tabs, tab)
+			}
+		}
+		return pane
+	}
+	conversation.layout = restore(saved.Root)
+	conversation.lastSessionTab = cmp.Or(conversation.getSessionTab(conversation.record.ID, saved.DockSessionID), root)
+	conversation.selectedPane, _ = conversation.getSessionPane(conversation.lastSessionTab.sessionID)
+}
+
+// isValid 布局是否包含唯一的根标签和可读取的分割与标签位置？
+func (layout savedConversationLayout) isValid() bool {
+	roots := 0
+	files := map[struct {
+		kind string
+		loc  defs.FileLocation
+	}]bool{}
+	sessions, terminals := map[defs.SessionID]bool{}, map[string]bool{}
+	var valid func(*savedDesktopPane) bool
+	valid = func(pane *savedDesktopPane) bool {
+		if pane == nil {
+			return false
+		}
+		switch pane.Direction {
+		case kit.SplitRow, kit.SplitColumn:
+			return pane.Ratio >= 0 && pane.Ratio <= 100 && len(pane.Tabs) == 0 && valid(pane.First) && valid(pane.Second)
+		case "":
+			if pane.First != nil || pane.Second != nil || pane.SelectedTabIndex < 0 || pane.SelectedTabIndex >= len(pane.Tabs) {
+				return false
+			}
+			for _, tab := range pane.Tabs {
+				switch tab.Kind {
+				case "conversation":
+					roots++
+				case "session":
+					if tab.SessionID == "" || sessions[tab.SessionID] {
+						return false
+					}
+					sessions[tab.SessionID] = true
+				case "file", "diff":
+					loc := tab.Location
+					if loc == nil || loc.ConversationID == "" || loc.SessionID == "" || !validFilePath(loc.Path) {
+						return false
+					}
+					key := struct {
+						kind string
+						loc  defs.FileLocation
+					}{tab.Kind, *loc}
+					if files[key] {
+						return false
+					}
+					files[key] = true
+					if tab.Kind == "diff" {
+						if tab.Change == nil || tab.Change.Path != loc.Path {
+							return false
+						}
+						switch tab.Change.Kind {
+						case "added", "modified", "deleted", "untracked":
+						case "renamed":
+							if !validFilePath(tab.Change.OldPath) {
+								return false
+							}
+						default:
+							return false
+						}
+					}
+				case "terminal":
+					if tab.TerminalID == "" || terminals[tab.TerminalID] {
+						return false
+					}
+					terminals[tab.TerminalID] = true
+				default:
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+	return valid(layout.Root) && roots == 1
+}
+
+func validFilePath(p string) bool {
+	return p != "" && p != "." && p != ".." && !strings.HasPrefix(p, "../") && !path.IsAbs(p) && path.Clean(p) == p
 }

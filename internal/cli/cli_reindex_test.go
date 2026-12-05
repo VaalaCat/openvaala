@@ -9,8 +9,6 @@ import (
 
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
-	storagefile "github.com/VaalaCat/openvaala/pkg/storage/file"
-	storagesqlite "github.com/VaalaCat/openvaala/pkg/storage/sqlite"
 )
 
 // TestReindex 检查索引重建、损坏对话跳过和数据目录锁处理。
@@ -28,7 +26,7 @@ func TestReindex(t *testing.T) {
 		{
 			name:       "empty_data_directory",
 			setup:      func(*testing.T, string) (indexed, skipped []defs.ConversationID) { return nil, nil },
-			wantStdout: "rebuilt 0 conversations\n",
+			wantStdout: "rebuilt 0 conversations\ncreated 0 missing projects\n",
 		},
 		{
 			name: "rebuilds_copied_conversation",
@@ -37,7 +35,7 @@ func TestReindex(t *testing.T) {
 				removeMetadataIndex(t, dataDirectory)
 				return []defs.ConversationID{id}, nil
 			},
-			wantStdout: "rebuilt 1 conversations\n",
+			wantStdout: "rebuilt 1 conversations\ncreated 0 missing projects\n",
 		},
 		{
 			name:                "rebuilds_in_custom_data_directory",
@@ -47,7 +45,7 @@ func TestReindex(t *testing.T) {
 				removeMetadataIndex(t, dataDirectory)
 				return []defs.ConversationID{id}, nil
 			},
-			wantStdout: "rebuilt 1 conversations\n",
+			wantStdout: "rebuilt 1 conversations\ncreated 0 missing projects\n",
 		},
 		{
 			name: "skips_damaged_conversation",
@@ -63,7 +61,7 @@ func TestReindex(t *testing.T) {
 				}
 				return []defs.ConversationID{id}, []defs.ConversationID{damagedID}
 			},
-			wantStdout: "rebuilt 1 conversations\n",
+			wantStdout: "rebuilt 1 conversations\ncreated 0 missing projects\n",
 		},
 		{
 			name: "locked_by_serve",
@@ -138,25 +136,19 @@ func TestReindex(t *testing.T) {
 // openReindexOpt 按 CLI 布局打开测试存储，返回数据库关闭函数。
 func openReindexOpt(t *testing.T, dataDirectory string) (*dao.DAOOpt, func()) {
 	t.Helper()
-	// 1. 创建数据目录，打开 metadata.db 和 conversations 日志目录。
-	if err := os.MkdirAll(dataDirectory, 0700); err != nil {
+	// 1. 用 serve 的存储布局打开索引和日志。
+	if err := ensureDataDirectory(dataDirectory); err != nil {
 		t.Fatal(err)
 	}
-	database, err := storagesqlite.OpenDatabase(storagesqlite.NewDatabaseOpt(filepath.Join(dataDirectory, "metadata.db"), dao.RecordNamespaces()...))
+	opt, closeStorage, err := openStorage(dataDirectory)
 	if err != nil {
 		t.Fatal(err)
 	}
-	closeDatabase := func() {
-		if err := database.Close(); err != nil {
+	return opt, func() {
+		if err := closeStorage(); err != nil {
 			t.Error(err)
 		}
 	}
-	logs, err := storagefile.NewLogStorage(storagefile.NewLogStorageOpt(filepath.Join(dataDirectory, "conversations")))
-	if err != nil {
-		closeDatabase()
-		t.Fatal(err)
-	}
-	return dao.NewDAOOpt(database.Record(), logs), closeDatabase
 }
 
 // openReindexQuery 创建测试数据目录的查询对象。

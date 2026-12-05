@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"path"
@@ -14,8 +15,8 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/mcpclient"
+	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/storage"
-	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -26,74 +27,72 @@ const (
 	recentDirectoryLimit = 5
 )
 
-// loadExecutors 查询只读执行环境列表；失败用通知说明，新对话的 Executor 下拉退回只有 local。
-func (d *Desktop) loadExecutors() {
-	if d.client == nil {
+// loadAgents 为当前需要此列表的连接发起一次读取。
+func (d *Desktop) loadAgents(server *serverConnection) {
+	if server.client == nil || server.agentsRequested || server.agentsRead != nil {
 		return
 	}
-	client := d.client
-	d.executorsLoading = true
+	client, ctx, win := server.client, cmp.Or(server.ctx, d.ctx), d.window
+	result := make(chan serverListResult[[]runtime.AgentInfo], 1)
+	server.agentsRequested, server.agentsRead = true, result
 	d.tasks.Go(func() {
-		executors, err := client.ListExecutors(d.ctx)
-		d.window.Update(func() {
-			if d.closed {
-				return
-			}
-			d.executorsLoading = false
-			if err != nil {
-				d.showFailure(err)
-				return
-			}
-			d.executors = executors
-		})
+		v, err := client.ListAgents(ctx)
+		result <- serverListResult[[]runtime.AgentInfo]{v, err}
+		win.Invalidate()
 	})
 }
 
-// loadAgents 查询配置里的 Agent 列表；失败时新对话的 Agent 改为手填。
-func (d *Desktop) loadAgents() {
-	if d.client == nil {
+// loadExecutors 为当前需要此列表的连接发起一次读取。
+func (d *Desktop) loadExecutors(server *serverConnection) {
+	if server.client == nil || server.executorsRequested || server.executorsRead != nil {
 		return
 	}
-	client := d.client
+	client, ctx, win := server.client, cmp.Or(server.ctx, d.ctx), d.window
+	result := make(chan serverListResult[[]conversation.ExecutorDetails], 1)
+	server.executorsRequested, server.executorsRead = true, result
 	d.tasks.Go(func() {
-		agents, err := client.ListAgents(d.ctx)
-		d.window.Update(func() {
-			if d.closed || d.client != client {
-				return
-			}
-			d.agents, d.agentsError = agents, err
-		})
+		v, err := client.ListExecutors(ctx)
+		result <- serverListResult[[]conversation.ExecutorDetails]{v, err}
+		win.Invalidate()
 	})
 }
 
-// loadRecentConversations 读取最近更新的未归档对话；弱依赖，失败只记 Warn 日志，保持原有的最近对话和新对话表单。
-func (d *Desktop) loadRecentConversations() {
-	// 1. 记录请求序号。
-	if d.client == nil {
+// loadRecentConversations 为当前需要此列表的连接发起一次读取。
+func (d *Desktop) loadRecentConversations(server *serverConnection) {
+	if server.client == nil || server.recentRequested || server.recentRead != nil {
 		return
 	}
-	d.recentConversationsRequest++
-	requestID := d.recentConversationsRequest
-	client := d.client
-	request := runtimeclient.ListConversationsRequest{Limit: recentConversationLimit, Order: storage.Order{By: storage.OrderByUpdatedAt, Direction: storage.DirectionDesc}}
-	// 2. 后台读取，只接受仍是最新的请求结果。
+	client, ctx, win := server.client, cmp.Or(server.ctx, d.ctx), d.window
+	result := make(chan serverListResult[runtimeclient.ListConversationsResult], 1)
+	server.recentRequested, server.recentRead = true, result
 	d.tasks.Go(func() {
-		page, err := client.ListConversations(d.ctx, &request)
-		d.window.Update(func() {
-			if d.closed || requestID != d.recentConversationsRequest {
-				return
-			}
-			if err != nil {
-				telemetry.GetLogger(d.ctx).Warn("load recent conversations failed", "error", err)
-				return
-			}
-			conversations := make([]defs.Conversation, len(page.Conversations))
-			for index, entry := range page.Conversations {
-				conversations[index] = entry.Conversation
-			}
-			d.handleRecentConversationsLoaded(conversations)
-		})
+		v, err := client.ListConversations(ctx, &runtimeclient.ListConversationsRequest{Limit: recentConversationLimit, Order: storage.Order{By: storage.OrderByUpdatedAt, Direction: storage.DirectionDesc}})
+		result <- serverListResult[runtimeclient.ListConversationsResult]{v, err}
+		win.Invalidate()
 	})
+}
+
+// startProjectConversation 切到项目服务器，预填新对话工作位置。
+func (d *Desktop) startProjectConversation(server *serverConnection, location defs.WorkLocation) {
+	// 1. 放弃设置草稿前保留项目目标。
+	if !d.isPooledServer(server) {
+		d.showFailure(runtimeclient.ErrConnectionLost)
+		return
+	}
+	if d.isProviderDirty() || d.isExecutorDirty() || d.isAgentDirty() || d.isWorldDirty() {
+		d.confirm = confirmation{Kind: "navigate-project", Server: server, Location: location}
+		d.confirmOpen = true
+		return
+	}
+	if server != d.serverConnection {
+		d.forceSwitchServer(server.profileID)
+	}
+	// 2. 只预填，本次最近对话响应不覆盖项目目录。
+	d.newLocationPinned = true
+	d.setNewLocation(location.ExecutorID, location.Directory)
+	d.navigate("")
+	d.openConversation("", "")
+	d.closeSidebarDrawer()
 }
 
 // handleRecentConversationsLoaded 保存最近对话；用户还没动过新对话表单、也没打开对话时，用最近一个对话的工作位置预填表单。
@@ -101,7 +100,7 @@ func (d *Desktop) handleRecentConversationsLoaded(conversations []defs.Conversat
 	// 1. 保存最近对话，目录候选用它。
 	d.recentConversations = conversations
 	// 2. 表单还是初始的 local 加空目录、没有打开对话时预填。
-	if len(conversations) == 0 || d.conversation.ID != "" || d.newExecutor != defs.LocalExecutorID || d.newDirectory != "" {
+	if d.newLocationPinned || len(conversations) == 0 || d.workspace.record.ID != "" || d.newExecutor != defs.LocalExecutorID || d.newDirectory != "" {
 		return
 	}
 	d.setNewLocation(getWorkLocation(conversations[0]))
@@ -161,12 +160,13 @@ func (d *Desktop) newConversationFields(c *ui.Context) {
 
 // newAgentField 绘制新对话的 Agent 字段：Agent 下拉的说明是所选 Agent 的描述和默认模型。
 func (d *Desktop) newAgentField(c *ui.Context) {
+	tab := d.getSelectedSessionTab()
 	// 1. agent/list 不可用（旧服务）或为空时退回文本框，仍带标签。
-	if d.agentsError != nil || len(d.agents) == 0 {
+	if len(d.agents) == 0 {
 		kit.Field(c, kit.FieldOpt{Label: d.t("agent")}, func() ui.Element {
 			input := kit.TextInputWith(c.Key("new-agent"), &d.newAgent, kit.InputOpt{Placeholder: "default"})
 			if input.Changed() {
-				d.loadModels(d.readingTarget)
+				d.loadModels(tab, tab.getReadingTarget())
 			}
 			return input
 		})
@@ -175,7 +175,7 @@ func (d *Desktop) newAgentField(c *ui.Context) {
 	// 2. 下拉选项是 Agent 名，说明取所选 Agent。
 	names := make([]string, len(d.agents))
 	selected := d.newAgent
-	if external := d.getExternalAgent(); external != nil {
+	if external := d.getExternalAgent(tab); external != nil {
 		selected = external.Name
 	}
 	description := ""
@@ -184,7 +184,7 @@ func (d *Desktop) newAgentField(c *ui.Context) {
 		if agent.Name == selected {
 			description = agent.Description
 			if agent.DefaultModel != (defs.ModelRef{}) {
-				description += " · " + agent.DefaultModel.String()
+				description += "  " + agent.DefaultModel.String()
 			}
 		}
 	}
@@ -194,7 +194,7 @@ func (d *Desktop) newAgentField(c *ui.Context) {
 			d.newAgent = selected
 			d.newModel, d.newEffort = "", ""
 			d.draftOptions = nil
-			d.loadModels(d.readingTarget)
+			d.loadModels(tab, tab.getReadingTarget())
 		}
 		return agent
 	})
@@ -206,7 +206,7 @@ func (d *Desktop) directoryField(c *ui.Context, key string, isDialog bool, execu
 	// 1. 解析失败显示在字段下方，输入框用危险色边线。
 	field := kit.FieldOpt{Label: d.t("directory")}
 	if d.directoryError != nil {
-		field.Error = d.t("directory.invalid") + "：" + getDirectoryErrorDetail(d.directoryError)
+		field.Error = fmt.Sprintf(d.t("label.detail"), d.t("directory.invalid"), getDirectoryErrorDetail(d.directoryError))
 	}
 	kit.Field(c, field, func() ui.Element {
 		input := kit.TextInputWith(c.Key(key), directory, kit.InputOpt{Placeholder: getDefaultDirectory(d.executors, executorID), Invalid: d.directoryError != nil, Leading: kit.IconFolder})
@@ -314,25 +314,35 @@ func (d *Desktop) resolveDirectory(isDialog bool, executorID, directory string) 
 		return
 	}
 	client := d.client
+	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 	d.tasks.Go(func() {
-		resolved, err := client.ResolveWorkspaceDirectory(d.ctx, &runtimeclient.ResolveWorkspaceDirectoryRequest{ExecutorID: executorID, Directory: directory})
-		d.window.Update(func() {
-			if d.closed {
-				return
-			}
-			d.directoryError = err
-			if err != nil {
-				return
-			}
-			if isDialog {
-				if d.locationDirectories[executorID] == directory {
-					d.locationDirectories[executorID] = resolved
-				}
-			} else if d.newExecutor == executorID && d.newDirectory == directory {
-				d.newDirectory = resolved
-			}
-		})
+		resolved, err := client.ResolveWorkspaceDirectory(ctx, &runtimeclient.ResolveWorkspaceDirectoryRequest{ExecutorID: executorID, Directory: directory})
+		d.window.Update(func() { d.handleDirectoryResolved(server, foreground, isDialog, executorID, directory, resolved, err) })
 	})
+}
+
+// handleDirectoryResolved 回填仍在编辑的同一个目录输入框。
+func (d *Desktop) handleDirectoryResolved(server *serverConnection, foreground uint64, isDialog bool, executorID, directory, resolved string, err error) {
+	// 1. 旧输入的成功或错误都不写回。
+	if !d.isForegroundServerRequest(server, foreground) {
+		return
+	}
+	if isDialog {
+		if !d.locationOpen || d.locationDefault != executorID || d.locationDirectories[executorID] != directory {
+			return
+		}
+	} else if d.newExecutor != executorID || d.newDirectory != directory {
+		return
+	}
+	d.directoryError = err
+	if err != nil {
+		return
+	}
+	if isDialog {
+		d.locationDirectories[executorID] = resolved
+	} else {
+		d.newDirectory = resolved
+	}
 }
 
 // openWorkLocation 复制对话设置到弹窗草稿，并读取这个对话的 MCP 连接。
@@ -341,14 +351,14 @@ func (d *Desktop) openWorkLocation() {
 	d.locationTab = 0
 	d.locationError, d.directoryError = nil, nil
 	d.directoryListing, d.directoryEditing = directoryListing{}, directoryEditing{}
-	d.locationDefault, _ = getWorkLocation(d.conversation)
-	d.locationDirectories = maps.Clone(d.conversation.ExecutorSettings.WorkspaceDirectories)
+	d.locationDefault, _ = getWorkLocation(d.workspace.record)
+	d.locationDirectories = maps.Clone(d.workspace.record.ExecutorSettings.WorkspaceDirectories)
 	if d.locationDirectories == nil {
 		d.locationDirectories = map[string]string{}
 	}
 	d.locationAvailable = map[string]bool{}
 	for _, executor := range d.executors {
-		d.locationAvailable[executor.ID] = d.conversation.ExecutorSettings.IsExecutorAvailable(executor.ID)
+		d.locationAvailable[executor.ID] = d.workspace.record.ExecutorSettings.IsExecutorAvailable(executor.ID)
 	}
 	d.mcpServers, d.mcpError = nil, nil
 	d.loadMCP()
@@ -387,7 +397,7 @@ func (d *Desktop) workLocationDialog(c *ui.Context) {
 func (d *Desktop) workLocationTab(c *ui.Context) {
 	// 1. Agent 创建后不能改，只读显示。
 	kit.Field(c, kit.FieldOpt{Label: d.t("agent")}, func() ui.Element {
-		agent := d.getSessionInfo().Session.AgentName
+		agent := d.getSelectedSessionTab().getSessionInfo().Session.AgentName
 		return kit.TextInputWith(c.Key("location-agent"), &agent, kit.InputOpt{ReadOnly: true})
 	})
 	// 2. 默认 Executor 只能从可用的、不是 memory 的 Executor 里选。
@@ -419,18 +429,18 @@ func (d *Desktop) workLocationTab(c *ui.Context) {
 	// 4. 每个 Executor 一行开关；在 Elevated 弹窗内直接用无外框的细分隔行，与上方表单字段落同一条左右对齐线。
 	t := kit.GetTheme(c)
 	ui.Column(c).Gap(t.Space(1)).Children(func() {
-		t.TextRole(ui.Text(c, d.t("available.executors")), kit.TextUI).TextColor(t.Colors.Muted)
-		ui.Column(c).Gap(0).Dividers(1, t.Colors.BorderSubtle).Children(func() {
+		kit.RowTitle(c, d.t("available.executors"))
+		kit.WithListSeparators(c, ui.Column(c).Gap(0)).Children(func() {
 			for _, executor := range executors {
 				ui.Row(c.Key(executor.ID)).MinHeight(t.Metrics.HeaderHeight).Padding(t.Space(2), 0).Gap(t.Space(3)).AlignItems(ui.Center).Children(func() {
 					ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Children(func() {
-						t.TextRole(ui.Text(c, executor.ID), kit.TextUI)
+						kit.RowTitle(c, executor.ID)
 						if executor.Description != "" {
-							t.TextRole(ui.Text(c, executor.Description), kit.TextCaption).TextColor(t.Colors.Muted)
+							kit.RowDescription(c, executor.Description)
 						}
 					})
 					available := d.locationAvailable[executor.ID] || executor.ID == d.locationDefault
-					if kit.Switch(c, &available, "").Label(executor.ID + " · " + d.t("available")).Disabled(executor.ID == d.locationDefault).Changed() {
+					if kit.Switch(c, &available, "").Label(executor.ID + "  " + d.t("available")).Disabled(executor.ID == d.locationDefault).Changed() {
 						d.locationAvailable[executor.ID] = available
 					}
 				})
@@ -442,7 +452,7 @@ func (d *Desktop) workLocationTab(c *ui.Context) {
 // mcpTab 绘制 MCP 页：每个服务一行，状态点加状态文字，失败时显示原因；标题行有刷新。
 func (d *Desktop) mcpTab(c *ui.Context) {
 	t := kit.GetTheme(c)
-	ui.Row(c).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).Height(t.Metrics.HeaderHeight).AlignItems(ui.Center).Children(func() {
 		t.TextRole(ui.Text(c, "MCP"), kit.TextTitle).Grow(1)
 		if kit.IconButtonTip(c, kit.IconRefresh, d.t("refresh.mcp")).Disabled(d.mcpLoading).Clicked() {
 			d.loadMCP()
@@ -465,13 +475,10 @@ func (d *Desktop) mcpTab(c *ui.Context) {
 		case mcpclient.ConnectionStateFailed:
 			stateLabel, color = d.t("mcp.failed"), t.Colors.Danger
 		}
-		detail := server.ExecutorID + " · " + fmt.Sprintf(d.t("mcp.tools.count"), len(server.Tools))
-		if server.Error != "" {
-			detail = server.ExecutorID + " · " + server.Error
-		}
-		row := kit.ListRow(c.Key(server.ExecutorID+"/"+server.ServerID), kit.ListRowOpt{Icon: kit.IconServerCog, Title: server.ServerID, Description: detail, Trailing: func() {
+		detail := cmp.Or(server.Error, fmt.Sprintf(d.t("mcp.tools.count"), len(server.Tools)))
+		row := kit.ListRow(c.Key(server.ExecutorID+"/"+server.ServerID), kit.ListRowOpt{Icon: kit.IconServerCog, Title: server.ServerID, TitleSuffix: d.workspace.executorSuffix(server.ExecutorID), Description: detail, Trailing: func() {
 			kit.StatusDot(c, color).Label(stateLabel)
-			t.TextRole(ui.Text(c, stateLabel).SingleLine(), kit.TextCaption).TextColor(t.Colors.Muted)
+			kit.RowDescription(c, stateLabel).SingleLine()
 		}})
 		if server.Error != "" {
 			kit.Tooltip(c, row, server.Error)
@@ -481,7 +488,7 @@ func (d *Desktop) mcpTab(c *ui.Context) {
 
 // conversationSkillsTab 绘制 Skill 页：这个对话可用的技能，每行名称加描述。
 func (d *Desktop) conversationSkillsTab(c *ui.Context) {
-	key := getSkillCatalogKey(d.conversation.ID, "", "", "")
+	key := getSkillCatalogKey(d.workspace.record.ID, "", "", "")
 	catalog := d.loadSkillCatalog(key)
 	switch {
 	case catalog.Err != nil:
@@ -501,9 +508,10 @@ func (d *Desktop) conversationSkillsTab(c *ui.Context) {
 
 // saveWorkLocation 先把默认 Executor 的目录解析成绝对路径，再保存默认 Executor、它的目录和各 Executor 的可用设置。
 func (d *Desktop) saveWorkLocation() {
+	tab := d.getSelectedSessionTab()
 	// 1. 非默认 Executor 的目录仍在弹窗内保留，不写入本次请求；openvaala 不在弹窗里，沿用原有可用状态。
-	settings := d.conversation.ExecutorSettings
-	settings.WorkspaceDirectories = maps.Clone(d.conversation.ExecutorSettings.WorkspaceDirectories)
+	settings := d.workspace.record.ExecutorSettings
+	settings.WorkspaceDirectories = maps.Clone(d.workspace.record.ExecutorSettings.WorkspaceDirectories)
 	if settings.WorkspaceDirectories == nil {
 		settings.WorkspaceDirectories = map[string]string{}
 	}
@@ -515,7 +523,8 @@ func (d *Desktop) saveWorkLocation() {
 		}
 	}
 	directory := d.locationDirectories[d.locationDefault]
-	target, client := d.readingTarget, d.client
+	oldLocation := getSidebarWorkLocation(d.workspace.record)
+	server, target, client := d.serverConnection, tab.getReadingTarget(), d.client
 	d.locationSaving = true
 	d.tasks.Go(func() {
 		// 2. 目录无效时不保存；其余错误来自 serve 的校验。
@@ -529,25 +538,21 @@ func (d *Desktop) saveWorkLocation() {
 			saved, err = client.SetConversationExecutorSettings(d.ctx, target.ConversationID, settings)
 		}
 		d.window.Update(func() {
-			if d.closed {
+			if err == nil {
+				d.refreshSidebarServer(server, oldLocation, getSidebarWorkLocation(saved))
+			}
+			if d.closed || d.serverConnection != server || tab.workspace != d.workspace {
 				return
 			}
 			d.locationSaving = false
-			if d.readingTarget.Request != target.Request {
-				if err != nil {
-					d.showFailure(err)
-				}
-				return
-			}
 			// 3. 失败时重新打开弹窗，保留草稿和错误；成功后更新标题栏、侧栏和这个对话的技能目录。
 			if err != nil {
 				d.locationError, d.locationOpen = err, true
 				return
 			}
 			d.locationError = nil
-			d.conversation = saved
+			tab.workspace.record = saved
 			maps.DeleteFunc(d.skillCatalogs, func(key skillCatalogKey, _ *skillCatalog) bool { return key.ConversationID == target.ConversationID })
-			d.loadConversations(true)
 			d.showSuccess(d.t("workspace.saved"), "")
 		})
 	})
@@ -555,7 +560,8 @@ func (d *Desktop) saveWorkLocation() {
 
 // loadMCP 读取本对话的 MCP 连接事实；弹窗里的刷新也走这里。
 func (d *Desktop) loadMCP() {
-	target, client := d.readingTarget, d.client
+	tab := d.getSelectedSessionTab()
+	target, client := tab.getReadingTarget(), d.client
 	if client == nil || target.ConversationID == "" {
 		return
 	}
@@ -563,7 +569,7 @@ func (d *Desktop) loadMCP() {
 	d.tasks.Go(func() {
 		servers, err := client.ListMCPServers(d.ctx, target.ConversationID)
 		d.window.Update(func() {
-			if d.closed || d.readingTarget.Request != target.Request {
+			if d.closed || tab.workspace != d.workspace {
 				return
 			}
 			d.mcpLoading = false

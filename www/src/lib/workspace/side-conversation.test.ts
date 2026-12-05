@@ -43,29 +43,29 @@ test("title keeps first 20 characters", () => {
     {
       name: "short question",
       question: "为什么用 SQLite",
-      want: "旁支 · 为什么用 SQLite",
+      want: "旁支：为什么用 SQLite",
     },
     { name: "empty question", question: "", want: "旁支" },
     { name: "blank question", question: "  \n ", want: "旁支" },
     {
       name: "exactly 20",
       question: "一二三四五六七八九十一二三四五六七八九十",
-      want: "旁支 · 一二三四五六七八九十一二三四五六七八九十",
+      want: "旁支：一二三四五六七八九十一二三四五六七八九十",
     },
     {
       name: "more than 20",
       question: "一二三四五六七八九十一二三四五六七八九十多",
-      want: "旁支 · 一二三四五六七八九十一二三四五六七八九十",
+      want: "旁支：一二三四五六七八九十一二三四五六七八九十",
     },
     {
       name: "multi line question becomes one line",
       question: "  第一行\n\n  第二行  ",
-      want: "旁支 · 第一行 第二行",
+      want: "旁支：第一行 第二行",
     },
     {
       name: "counts characters, not UTF-16 units",
       question: "😀".repeat(25),
-      want: "旁支 · " + "😀".repeat(20),
+      want: "旁支：" + "😀".repeat(20),
     },
   ]
   for (const { name, question, want } of cases)

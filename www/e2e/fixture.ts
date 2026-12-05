@@ -125,6 +125,7 @@ export class WebUIFixture {
       relay: string
       replacementRelay?: string
       stopRelay: () => Promise<void>
+      stopNode: () => Promise<void>
       card: string
       adminToken: string
       joinNode: (
@@ -296,7 +297,7 @@ base_url: ${this.modelBaseURL}
 models: {default: {context_window: 32000}}
 `
         )
-      const proc = await start(home, ["serve"], url + "/world/v1/healthz")
+      let nodeProcess = await start(home, ["serve"], url + "/world/v1/healthz")
       const cli = (...args: string[]) =>
         promisify(execFile)(binary, ["--config-file", config, ...args], {
           env: { ...env(home), OPENVAALA_TOKEN: token },
@@ -314,8 +315,8 @@ models: {default: {context_window: 32000}}
           }),
         }).then((r) => r.json())
         await cli("world", "join", invite.token, "--name", nodeName)
-        await stop(proc)
-        await start(home, ["serve"], url + "/api/v1/healthz")
+        await stop(nodeProcess)
+        nodeProcess = await start(home, ["serve"], url + "/api/v1/healthz")
       }
       let link = ""
       await expect
@@ -396,6 +397,7 @@ models: {default: {context_window: 32000}}
         relay,
         replacementRelay,
         stopRelay: () => stop(relayProcess),
+        stopNode: () => stop(nodeProcess),
         adminToken: admin,
         joinNode: async (...args) => {
           await joinNode(...args)
@@ -468,6 +470,7 @@ models: {default: {context_window: 32000}}
   async seed(request: {
     conversations: number
     longConversationTurns: number
+    directory?: string
   }): Promise<{ longConversationID: string }> {
     return (await this.post("/seed", request)) as {
       longConversationID: string
@@ -900,7 +903,9 @@ export async function routeWorldRPC(
 export async function controlConnection(page: Page) {
   let isHeld = false
   let live: WebSocketRoute | undefined
-  const control = page.getByRole("button", { name: / · (?:已连接|正在连接|已断开)/ })
+  const control = page.getByRole("button", {
+    name: / (?:已连接|正在连接|已断开)/,
+  })
   await page.routeWebSocket(/\/api\/v1\/openvaala/, (socket) => {
     // 断开期间的重连尝试立即失败，页面按退避继续重试。
     if (isHeld) {
@@ -915,23 +920,28 @@ export async function controlConnection(page: Page) {
     async disconnect(): Promise<void> {
       isHeld = true
       await live!.close()
-      await expect(control).toHaveAccessibleName(`${hostname()} · 已断开，正在重连`)
+      await expect(control).toHaveAccessibleName(
+        `${hostname()} 已断开，正在重连`
+      )
     },
     // 允许重连：页面按退避自己连上，不碰页面，键盘焦点留在原处
     async allowReconnect(): Promise<void> {
       isHeld = false
-      await expect(control).toHaveAccessibleName(`${hostname()} · 已连接`, {
+      await expect(control).toHaveAccessibleName(`${hostname()} 已连接`, {
         timeout: 20_000,
       })
     },
     // 点已断开的服务器跳过退避，等页面回到已连接
     async reconnect(): Promise<void> {
       await control.click()
-      const reconnect = page.getByRole("menuitemradio", { name: /已断开/, checked: true })
+      const reconnect = page.getByRole("menuitemradio", {
+        name: /已断开/,
+        checked: true,
+      })
       await expect(reconnect).toBeVisible()
       isHeld = false
       await reconnect.click()
-      await expect(control).toHaveAccessibleName(`${hostname()} · 已连接`)
+      await expect(control).toHaveAccessibleName(`${hostname()} 已连接`)
       await page.keyboard.press("Escape")
     },
   }

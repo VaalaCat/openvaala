@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
@@ -377,6 +378,12 @@ func TestTerminalManager(t *testing.T) {
 	// 2. 逐例创建管理器夹具并核对终端管理行为。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.name == "stuck_terminate_closes_workspace" {
+				synctest.Test(t, func(t *testing.T) {
+					tt.run(t, newTerminalManagerFixture(t, tt.opt))
+				})
+				return
+			}
 			tt.run(t, newTerminalManagerFixture(t, tt.opt))
 		})
 	}

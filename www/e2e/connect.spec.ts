@@ -2,7 +2,7 @@ import { mkdir } from "node:fs/promises"
 import { hostname } from "node:os"
 import path from "node:path"
 import type { Locator } from "@playwright/test"
-import { expect, startConversation, test } from "./fixture"
+import { expect, getMessages, startConversation, test } from "./fixture"
 
 for (const health of ["available", "unreachable"] as const) {
   test(`same-origin Runtime shows token entry when health is ${health}`, async ({
@@ -90,6 +90,76 @@ test("internal navigation supports pointer and keyboard without a hover URL", as
   }
 })
 
+for (const transport of ["relay", "direct"] as const) {
+  test(`reopen a conversation after switching servers over ${transport}`, async ({
+    page,
+    fixture,
+  }) => {
+    await fixture.withWorldRuntime(
+      async (world) => {
+        // 1. 在已保存另一台服务器的浏览器里打开对话，等待本轮完成。
+        const errors: string[] = []
+        page.on("pageerror", (error) => errors.push(error.message))
+        page.on("console", (message) => {
+          if (message.type() === "error") errors.push(message.text())
+        })
+        await page.addInitScript(
+          (entry) => {
+            localStorage.setItem("openvaala.servers", JSON.stringify([entry]))
+            document.addEventListener("animationstart", (event) => {
+              if (
+                event.target instanceof HTMLElement &&
+                event.target.closest(
+                  '[data-server-connection-header] [role="link"]'
+                )
+              )
+                document.documentElement.dataset.serverNameAnimated =
+                  event.target.textContent ?? ""
+            })
+          },
+          { url: fixture.state.url, token: fixture.state.token, name: "另一台" }
+        )
+        await page.goto(
+          transport === "relay"
+            ? world.link
+            : world.url + "/web/v1/#token=" + world.token
+        )
+        const title = "切换前的对话"
+        const reply = "切换后应能读到的回复"
+        await fixture.replies({ text: reply })
+        await startConversation(page, title)
+        const row = page.getByRole("link", { name: title, exact: true })
+        await expect(row).toHaveAccessibleDescription(/已完成/)
+
+        // 2. 从侧栏切走再切回，重新打开原来的对话并读取已保存的回复。
+        const header = page.locator("[data-server-connection-header]:visible")
+        const serverName = header.getByRole("link")
+        const statusDot = header.getByRole("img", { name: "已连接" })
+        const dotBefore = await statusDot.boundingBox()
+        const nameAnimation = () =>
+          page.locator("html").getAttribute("data-server-name-animated")
+        expect(await nameAnimation()).toBeNull()
+        await header.getByRole("button", { name: /已连接/ }).click()
+        await page.getByRole("menuitemradio", { name: /另一台/ }).click()
+        await expect(serverName).toHaveText("另一台")
+        await expect.poll(nameAnimation).toBe("另一台")
+        expect(await statusDot.boundingBox()).toEqual(dotBefore)
+        await page.emulateMedia({ reducedMotion: "reduce" })
+        await header.getByRole("button", { name: /另一台 已连接/ }).click()
+        await page.getByRole("menuitemradio", { name: /studio/ }).click()
+        await expect(serverName).toHaveText(/studio/)
+        await row.click()
+        await expect(
+          getMessages(page).getByText(reply, { exact: true })
+        ).toBeVisible()
+        expect(await nameAnimation()).toBe("另一台")
+        expect(errors).toEqual([])
+      },
+      { joinDomain: false }
+    )
+  })
+}
+
 for (const scenario of ["standalone", "joined", "remote"] as const) {
   test(`server switcher shows name and address for ${scenario}`, async ({
     page,
@@ -106,13 +176,13 @@ for (const scenario of ["standalone", "joined", "remote"] as const) {
         const header = page.locator("[data-server-connection-header]:visible")
         const serverName = header.getByRole("link")
         await expect(serverName).toHaveText(name)
-        const trigger = header.getByRole("button", { name: name + " · 已连接" })
+        const trigger = header.getByRole("button", { name: name + " 已连接" })
         const sidebar = page.locator('[data-sidebar="sidebar"]:visible')
         const serverRow = header.locator(":scope > div")
         const newConversation = sidebar.getByRole("link", { name: "新对话" })
         const contacts = sidebar.getByRole("link", { name: "联系人" })
-        const search = sidebar.getByRole("textbox", { name: "搜索对话" })
-        const searchBox = sidebar.locator('[data-slot="input-group"]')
+        const searchButton = sidebar.getByRole("button", { name: "搜索对话" })
+        const search = page.getByRole("dialog", { name: "搜索对话" }).getByRole("textbox", { name: "搜索对话" })
         const conversationRow = sidebar.getByRole("link", { name: conversation })
         const settings = sidebar.getByRole("link", { name: "设置" })
         async function expectX(element: Locator, x: number) {
@@ -169,7 +239,6 @@ for (const scenario of ["standalone", "joined", "remote"] as const) {
         for (const frame of [
           serverRow,
           newConversation,
-          searchBox,
           conversationRow,
           settings,
         ])
@@ -177,26 +246,28 @@ for (const scenario of ["standalone", "joined", "remote"] as const) {
         for (const content of [
           trigger.locator("svg").first(),
           newConversation.locator("svg"),
-          conversationRow.getByText(conversation, { exact: true }),
-          conversationRow.locator('[data-slot="status-dot"]'),
           settings.locator("svg"),
         ])
           await expectX(content, 16)
-        const searchInset = await search.evaluate((input) => {
-          const style = getComputedStyle(input)
-          return parseFloat(style.paddingLeft) + parseFloat(style.borderLeftWidth)
-        })
-        const searchTextX = (await search.boundingBox())!.x + searchInset
-        expect(
-          Math.abs(searchTextX - (await sidebar.boundingBox())!.x - 16)
-        ).toBeLessThanOrEqual(0.5)
         await expectX(newConversation.getByText("新对话", { exact: true }), 40)
+        await expectX(sidebar.getByRole("heading", { name: "对话", exact: true }), 40)
+        const groupToggle = sidebar
+          .getByRole("listitem")
+          .filter({ has: page.getByRole("link", { name: conversation, exact: true }) })
+          .getByRole("button", { expanded: true })
+        const groupName = (await groupToggle.getAttribute("aria-label"))!
+        await expectX(groupToggle.getByText(groupName, { exact: true }), 40)
+        await expectX(conversationRow.getByText(conversation, { exact: true }), 40)
         await expectX(settings.getByText("设置", { exact: true }), 40)
         if (await contacts.count()) {
           await expectX(contacts, 8)
           await expectX(contacts.locator("svg"), 16)
           await expectX(contacts.getByText("联系人", { exact: true }), 40)
         }
+        await searchButton.click()
+        await expect(search).toBeFocused()
+        await search.press("Escape")
+        await expect(search).toBeHidden()
         await trigger.click()
         const row = page.getByRole("menuitemradio", {
           name: [name, nodeAddr, address].filter(Boolean).join(" "),

@@ -627,7 +627,8 @@ export class ConversationSync {
     invalidateForNotification(
       this.queryClient,
       this.connection.getServerID(),
-      notification.method
+      notification.method,
+      notification.method === "turn/finished" ? notification.params : undefined
     )
   }
 

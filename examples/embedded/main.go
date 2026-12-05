@@ -48,6 +48,11 @@ func run(ctx context.Context, output io.Writer) error {
 		return err
 	}
 	defer database.Close()
+	projectDB, err := storagesqlite.OpenDatabase(storagesqlite.NewMemoryDatabaseOpt())
+	if err != nil {
+		return err
+	}
+	defer projectDB.Close()
 	model := defs.ModelRef{ProviderID: "host", ModelID: "demo"}
 	definitions := &runtime.Definitions{
 		Agents: []*agent.AgentDefinition{{Name: "assistant", Model: model, Instructions: "使用宿主工具回答。"}},
@@ -56,7 +61,7 @@ func run(ctx context.Context, output io.Writer) error {
 			executor.NewLocalExecutor(&defs.ExecutorDefinition{ID: "local", Kind: defs.ExecutorKindLocal, WorkspaceDirectory: directory}),
 		}),
 	}
-	rt, err := runtime.NewRuntime(runtime.NewRuntimeOpt(database.Record(), database.Log(), definitions).WithModelClient(demoModelClient{}))
+	rt, err := runtime.NewRuntime(runtime.NewRuntimeOpt(database.Record(), database.Log(), projectDB.Log(), definitions).WithModelClient(demoModelClient{}))
 	if err != nil {
 		return err
 	}

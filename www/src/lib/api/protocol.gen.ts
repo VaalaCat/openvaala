@@ -441,6 +441,7 @@ export interface ConnectionTool {
  * Content 是消息里的一项内容，Kind 决定哪个字段有值。
  */
 export interface Content {
+    reference?: ReferenceContent;
     kind: ContentKind;
     text?: TextContent;
     image?: ImageContent;
@@ -451,7 +452,7 @@ export interface Content {
 /**
  * ContentKind 区分文本、图片和文件附件。
  */
-export type ContentKind = "file" | "image" | "text";
+export type ContentKind = "file" | "image" | "reference" | "text";
 
 // From defs/item.go
 /**
@@ -575,6 +576,10 @@ export interface ConversationTitleUpdatedParams extends NotificationTarget {
  * CreateConversationParams 是 conversation/create 的参数。
  */
 export interface CreateConversationParams {
+    /**
+     * ConversationID 在调用方预先生成时填写，空时服务端生成；调用方保证不重复。
+     */
+    conversation_id?: ConversationID;
     initial_options?: ExternalOptionSelection[];
     agent_name: string;
     model?: ModelSelection;
@@ -834,6 +839,10 @@ export interface ExternalSession {
     cwd?: string;
     // empty interface{} type, falling back to unknown
     metadata?: Record<string, unknown>;
+    /**
+     * OptionSelections 是用户在这个会话里选定、Agent 已接受的选项。
+     */
+    option_selections?: ExternalOptionSelection[];
 }
 
 // From externalagent/types.go
@@ -871,6 +880,35 @@ export interface ExternalSessionsRequest extends ExternalAgentLocation {
 export interface ExternalSessionsResult {
     sessions: ExternalSessionInfo[];
     next_cursor?: string;
+}
+
+// From runtime/types.go
+/**
+ * FileEntry 是目录内的直接子项。
+ */
+export interface FileEntry {
+    name: string;
+    is_directory: boolean;
+}
+
+// From runtime/types.go
+/**
+ * FileImage 是通过文件头识别出的原始图片字节。
+ */
+export interface FileImage {
+    mime: string;
+    data: string;
+}
+
+// From defs/conversation.go
+/**
+ * FileLocation 定位来源会话的文件，Path 相对该会话在指定 Executor 的工作目录。
+ */
+export interface FileLocation {
+    conversation_id: ConversationID;
+    session_id: SessionID;
+    executor_id?: string;
+    path: string;
 }
 
 // From defs/message.go
@@ -983,6 +1021,42 @@ export interface GetWorldResult {
     settings: WorldSettings;
     running: WorldRunning;
 }
+
+// From runtime/types.go
+/**
+ * GitFileChange 的两个路径均相对会话工作目录；OldPath 仅用于改名。
+ */
+export interface GitFileChange {
+    path: string;
+    old_path?: string;
+    kind: string;
+}
+
+// From runtime/types.go
+/**
+ * GitStatusParams 选择工作目录，Location.Path 必须为空。
+ */
+export interface GitStatusParams {
+    location: FileLocation;
+}
+
+// From runtime/types.go
+/**
+ * GitStatusResult 只列出工作目录内 HEAD 到磁盘的变化，未跟踪文件单列。
+ */
+export interface GitStatusResult {
+    executor_id: string;
+    cwd: string;
+    is_repository: boolean;
+    branch: string;
+    files: GitFileChange[];
+}
+
+// From defs/model.go
+/**
+ * HarnessToolProfile 指定模型使用的内置工具套件。
+ */
+export type HarnessToolProfile = "codex" | "default";
 
 // From defs/hook.go
 /**
@@ -1394,6 +1468,7 @@ export interface ListCatalogProvidersResult {
  */
 export interface ListConversationsParams {
     directories?: string[];
+    project?: ProjectParams;
     search_term?: string;
     source?: string;
     order?: Order;
@@ -1455,6 +1530,24 @@ export interface ListExecutorsParams {
 export interface ListExecutorsResult {
     default_executor_id?: string;
     executors: ExecutorDetails[];
+}
+
+// From runtime/types.go
+/**
+ * ListFilesParams 指定要浏览的一层目录，空路径表示会话工作目录。
+ */
+export interface ListFilesParams {
+    location: FileLocation;
+}
+
+// From runtime/types.go
+/**
+ * ListFilesResult 返回会话的实际位置和目录条目。
+ */
+export interface ListFilesResult {
+    executor_id: string;
+    cwd: string;
+    entries: FileEntry[];
 }
 
 // From runtimeprotocol/types.go
@@ -1522,6 +1615,22 @@ export interface ListModelsParams {
 export interface ListPeersResult {
     recent: RecentContact[];
     peers: WorldPeer[];
+}
+
+// From runtimeprotocol/types.go
+/**
+ * ListProjectsParams 的 Source 为 local、world 或 all，只筛选项目活跃时间。
+ */
+export interface ListProjectsParams {
+    source?: string;
+}
+
+// From runtimeprotocol/types.go
+/**
+ * ListProjectsResult 包含全部项目和可能存在的未归属组。
+ */
+export interface ListProjectsResult {
+    projects: Project[];
 }
 
 // From runtimeprotocol/types.go
@@ -1756,6 +1865,10 @@ export interface ModelDefinition {
      * Description 是给 Agent 选模型时看的用途说明。
      */
     description?: string;
+    /**
+     * HarnessToolProfile 是模型配置解析后使用的内置工具套件。
+     */
+    harness_tool_profile: HarnessToolProfile;
     context_window: number;
     max_output_tokens: number;
     thinking_enabled: boolean;
@@ -1956,6 +2069,28 @@ export interface PendingInput {
     is_steer: boolean;
 }
 
+// From runtimeprotocol/types.go
+/**
+ * Project 是项目列表的一条；Directory 为空表示未归属。
+ */
+export interface Project {
+    executor_id: string;
+    directory: string;
+    name: string;
+    latest_updated_at: number;
+    created_at: number;
+    has_conversations: boolean;
+}
+
+// From runtimeprotocol/types.go
+/**
+ * ProjectParams 用 Executor 和目录指定项目；在 conversation/list 中目录为空匹配未归属对话。
+ */
+export interface ProjectParams {
+    executor_id: string;
+    directory: string;
+}
+
 // From runtimeprotocol/protocol.go
 /**
  * ProtocolVersion 是 OpenVaala 协议版本，initialize 双方必须一致。
@@ -1972,6 +2107,10 @@ export interface ProviderConfig {
      * Protocol 是模型没写 protocol 时用的协议：openai_chat、openai_responses 或 claude；省略为 openai_responses。
      */
     protocol?: string;
+    /**
+     * HarnessToolProfile 是模型未单独配置时继承的套件；省略时按模型名推断。
+     */
+    harness_tool_profile?: string;
     /**
      * BaseURL 带版本前缀，例如 https://api.openai.com/v1；各协议默认在后面拼 /chat/completions、/responses、/messages。
      */
@@ -2015,6 +2154,10 @@ export interface ProviderModelCapabilities {
  * ProviderModelConfig 将本地模型别名映射为上游模型名，给出用途说明和请求参数；省略的请求参数取 config.yaml 的 models.defaults。
  */
 export interface ProviderModelConfig {
+    /**
+     * HarnessToolProfile 覆盖 Provider 的工具套件设置。
+     */
+    harness_tool_profile?: string;
     /**
      * Protocol 省略时用 Provider 的 protocol。
      */
@@ -2086,6 +2229,30 @@ export interface ReadConversationResult {
     next_cursor: number;
 }
 
+// From runtime/types.go
+/**
+ * ReadFileParams 的 Ref 为空时读取磁盘，HEAD 时读取提交。
+ */
+export interface ReadFileParams {
+    location: FileLocation;
+    ref?: string;
+}
+
+// From runtime/types.go
+/**
+ * ReadFileResult 返回实际位置、保存限制和内容；过大或二进制时不传正文。
+ */
+export interface ReadFileResult {
+    image?: FileImage;
+    executor_id: string;
+    cwd: string;
+    read_only: boolean;
+    content: string;
+    is_binary: boolean;
+    too_large: boolean;
+    revision: string;
+}
+
 // From runtimeprotocol/types.go
 /**
  * ReadSessionHistoryParams 指定来源、目标和本地历史游标。
@@ -2133,6 +2300,32 @@ export interface RecordCursor<ID extends string> {
      * UpdatedAt 是上一页最后一条记录的更新时间；按 Key 排序时不用。
      */
     updated_at?: number;
+}
+
+// From defs/reference.go
+/**
+ * ReferenceContent 保存用户选取的摘录和该条引用的评论。
+ */
+export interface ReferenceContent {
+    source: ReferenceSource;
+    excerpt: string;
+    comment: string;
+}
+
+// From defs/reference.go
+/**
+ * ReferenceSource 记录创建时的文件位置或回复身份。
+ */
+export interface ReferenceSource {
+    kind: string;
+    location?: FileLocation;
+    uri?: string;
+    start_line?: number;
+    end_line?: number;
+    ref?: string;
+    conversation_id?: ConversationID;
+    session_id?: SessionID;
+    item_id?: ItemID;
 }
 
 // From world/types.go
@@ -2644,6 +2837,14 @@ export interface SetExecutorParams {
 export interface SetExecutorSettingsParams {
     conversation_id: ConversationID;
     executor_settings: ExecutorSettings;
+}
+
+// From runtimeprotocol/types.go
+/**
+ * SetProjectNameParams 指定要修改的项目和新名字。
+ */
+export interface SetProjectNameParams extends ProjectParams {
+    name: string;
 }
 
 // From runtimeprotocol/types.go
@@ -3295,6 +3496,20 @@ export interface UploadAttachmentParams {
 
 // From conversation/types.go
 /**
+ * WaitAgentMessage 是一条读走的 Agent 消息或子 Agent 完成通知。
+ */
+export interface WaitAgentMessage {
+    from: SessionID;
+    task_name?: string;
+    /**
+     * Status 只有完成通知才有。
+     */
+    status?: TurnStatus;
+    text: string;
+}
+
+// From conversation/types.go
+/**
  * WaitAgentParam 是 wait_agent 的模型参数，等待当前 Turn 收到新的补充输入。
  */
 export interface WaitAgentParam {
@@ -3319,6 +3534,10 @@ export interface WaitAgentResult {
     hint?: string;
     reason: string;
     from?: SessionID[];
+    /**
+     * Messages 是外部 Agent 本次读走的消息，读走后不会再送达。
+     */
+    messages?: WaitAgentMessage[];
 }
 
 // From runtimeprotocol/types.go
@@ -3508,6 +3727,24 @@ export interface WorldUser {
     rule_count: number;
 }
 
+// From runtime/types.go
+/**
+ * WriteFileParams 带回打开时或用户确认覆盖时读到的磁盘 revision。
+ */
+export interface WriteFileParams {
+    location: FileLocation;
+    content: string;
+    base_revision: string;
+}
+
+// From runtime/types.go
+/**
+ * WriteFileResult 返回本次保存内容的 SHA-256。
+ */
+export interface WriteFileResult {
+    revision: string;
+}
+
 /**
  * 每个请求方法的参数类型。
  */
@@ -3552,12 +3789,20 @@ export interface MethodParams {
     "session/wait": WaitSessionParams;
     "session/stop": StopSessionParams;
     "session/update": UpdateSessionParams;
+    "file/list": ListFilesParams;
+    "file/read": ReadFileParams;
+    "file/write": WriteFileParams;
+    "git/status": GitStatusParams;
     "executor/exec": ExecutorExecRequest;
     "initialize": InitializeParams;
     "conversation/create": CreateConversationParams;
     "conversation/open": OpenConversationParams;
     "conversation/read": ConversationParams;
     "conversation/list": ListConversationsParams;
+    "project/list": ListProjectsParams;
+    "project/create": ProjectParams;
+    "project/setName": SetProjectNameParams;
+    "project/delete": ProjectParams;
     "conversation/setTitle": SetConversationTitleParams;
     "conversation/fork": ForkConversationParams;
     "conversation/setArchived": SetConversationArchivedParams;
@@ -3670,12 +3915,20 @@ export interface MethodResult {
     "session/wait": WaitAgentResult;
     "session/stop": StopSessionResult;
     "session/update": SessionResult;
+    "file/list": ListFilesResult;
+    "file/read": ReadFileResult;
+    "file/write": WriteFileResult;
+    "git/status": GitStatusResult;
     "executor/exec": ExecutorExecResult;
     "initialize": InitializeResult;
     "conversation/create": ConversationResult;
     "conversation/open": ConversationResult;
     "conversation/read": ConversationResult;
     "conversation/list": ListConversationsResult;
+    "project/list": ListProjectsResult;
+    "project/create": Project;
+    "project/setName": EmptyResult;
+    "project/delete": EmptyResult;
     "conversation/setTitle": EmptyResult;
     "conversation/fork": ConversationResult;
     "conversation/setArchived": ConversationResult;

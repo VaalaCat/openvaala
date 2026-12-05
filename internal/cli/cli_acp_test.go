@@ -25,6 +25,7 @@ import (
 // 测试结束时执行 serve stop，并确认没有留下 serve 进程。
 type acpProcessTest struct {
 	binary     string
+	home       string
 	configPath string
 	listen     string
 	model      *acpModel
@@ -34,6 +35,7 @@ type acpProcessTest struct {
 
 // TestACPCommandProcess 检查真实 ACP 进程的会话、共享服务、工具和退出行为。
 func TestACPCommandProcess(t *testing.T) {
+	t.Parallel()
 	// 1. 编译程序并列出进程场景。
 	binary := buildTestBinary(t)
 	tests := []struct {
@@ -45,7 +47,7 @@ func TestACPCommandProcess(t *testing.T) {
 			run: func(t *testing.T, test *acpProcessTest) {
 				first, second := t.TempDir(), t.TempDir()
 				writeTestFiles(t, map[string]string{filepath.Join(first, "notes.txt"): "FIRST_MARKER", filepath.Join(second, "notes.txt"): "SECOND_MARKER"})
-				editor := startACPProcess(t, test.binary, test.configPath)
+				editor := test.startACPProcess(t, test.binary)
 				editor.wire.initialize(t)
 				id := editor.wire.newSession(t, first)
 				promptID := editor.wire.prompt(t, id, "read file")
@@ -75,7 +77,7 @@ func TestACPCommandProcess(t *testing.T) {
 				requireACPServeStop(t, test, "stopped\n")
 				// 重启 acp 和 serve，改写已保存目录里的文件，再检查加载后工具读取的是新内容。
 				writeTestFiles(t, map[string]string{filepath.Join(first, "notes.txt"): "RECORDED_DIRECTORY_MARKER"})
-				editor = startACPProcess(t, test.binary, test.configPath)
+				editor = test.startACPProcess(t, test.binary)
 				editor.wire.initialize(t)
 				var listed acp.ListSessionsResponse
 				editor.wire.call(t, "session/list", acp.ListSessionsRequest{}, &listed)
@@ -105,7 +107,7 @@ func TestACPCommandProcess(t *testing.T) {
 		{
 			name: "sdk_client",
 			run: func(t *testing.T, test *acpProcessTest) {
-				editor := startACPRawProcess(t, test.binary, test.configPath)
+				editor := test.startACPRawProcess(t, test.binary)
 				client := &acpSDKClient{updates: make(chan acp.SessionNotification, 256)}
 				connection := acp.NewClientSideConnection(client, editor.input, editor.output)
 				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -149,7 +151,7 @@ func TestACPCommandProcess(t *testing.T) {
 			name: "two_editors_share_runtime",
 			run: func(t *testing.T, test *acpProcessTest) {
 				directory := t.TempDir()
-				first := startACPProcess(t, test.binary, test.configPath)
+				first := test.startACPProcess(t, test.binary)
 				first.wire.initialize(t)
 				id := first.wire.newSession(t, directory)
 				promptID := first.wire.prompt(t, id, "shared turn")
@@ -157,7 +159,7 @@ func TestACPCommandProcess(t *testing.T) {
 				test.model.next(t).reply <- acpModelReply{stream: chunks}
 				chunks <- "BEFORE_LOAD "
 				waitACPAgentChunk(t, first.wire)
-				second := startACPProcess(t, test.binary, test.configPath)
+				second := test.startACPProcess(t, test.binary)
 				second.wire.initialize(t)
 				second.wire.call(t, "session/load", acp.LoadSessionRequest{
 					SessionId: id,
@@ -178,7 +180,7 @@ func TestACPCommandProcess(t *testing.T) {
 			name: "turn_continues_after_editor_closes",
 			run: func(t *testing.T, test *acpProcessTest) {
 				directory := t.TempDir()
-				first := startACPProcess(t, test.binary, test.configPath)
+				first := test.startACPProcess(t, test.binary)
 				first.wire.initialize(t)
 				id := first.wire.newSession(t, directory)
 				first.wire.prompt(t, id, "keep running")
@@ -193,7 +195,7 @@ func TestACPCommandProcess(t *testing.T) {
 				chunks <- "AFTER_CLOSE"
 				close(chunks)
 				requireACPServeReachable(t, test, true)
-				second := startACPProcess(t, test.binary, test.configPath)
+				second := test.startACPProcess(t, test.binary)
 				second.wire.initialize(t)
 				second.wire.call(t, "session/load", acp.LoadSessionRequest{
 					SessionId: id,
@@ -211,13 +213,13 @@ func TestACPCommandProcess(t *testing.T) {
 			run: func(t *testing.T, test *acpProcessTest) {
 				first, second := t.TempDir(), t.TempDir()
 				writeTestFiles(t, map[string]string{filepath.Join(first, "notes.txt"): "FIRST_MARKER", filepath.Join(second, "notes.txt"): "SECOND_MARKER"})
-				editor := startACPProcess(t, test.binary, test.configPath)
+				editor := test.startACPProcess(t, test.binary)
 				editor.wire.initialize(t)
 				id := editor.wire.newSession(t, first)
 				promptID := editor.wire.prompt(t, id, "hello")
 				test.model.next(t).reply <- acpModelReply{text: "hi"}
 				assertACPPromptResult(t, editor.wire.response(t, promptID), acp.StopReasonEndTurn)
-				other := startACPProcess(t, test.binary, test.configPath)
+				other := test.startACPProcess(t, test.binary)
 				other.wire.initialize(t)
 				other.wire.call(t, "session/load", acp.LoadSessionRequest{
 					SessionId: id,
@@ -242,7 +244,7 @@ func TestACPCommandProcess(t *testing.T) {
 		{
 			name: "serve_stop_keeps_process",
 			run: func(t *testing.T, test *acpProcessTest) {
-				editor := startACPProcess(t, test.binary, test.configPath)
+				editor := test.startACPProcess(t, test.binary)
 				editor.wire.initialize(t)
 				id := editor.wire.newSession(t, t.TempDir())
 				editor.wire.prompt(t, id, "hold")
@@ -274,7 +276,7 @@ func TestACPCommandProcess(t *testing.T) {
 				}
 				t.Cleanup(func() { _ = occupied.Close() })
 				started := time.Now()
-				editor := startACPProcess(t, test.binary, test.configPath)
+				editor := test.startACPProcess(t, test.binary)
 				if err := editor.wait(t, 15*time.Second); err == nil {
 					t.Fatal("acp exited with status 0 without a runtime server")
 				}
@@ -291,7 +293,7 @@ func TestACPCommandProcess(t *testing.T) {
 			run: func(t *testing.T, test *acpProcessTest) {
 				directory := t.TempDir()
 				image := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("image"), (6<<20)/4*3/5))
-				editor := startACPProcess(t, test.binary, test.configPath)
+				editor := test.startACPProcess(t, test.binary)
 				editor.wire.initialize(t)
 				id := editor.wire.newSession(t, directory)
 				promptID := editor.wire.send(t, "session/prompt", acp.PromptRequest{
@@ -309,7 +311,7 @@ func TestACPCommandProcess(t *testing.T) {
 					test.model.next(t).reply <- acpModelReply{text: fmt.Sprintf(" REPLY_%d", round)}
 					assertACPPromptResult(t, editor.wire.response(t, promptID), acp.StopReasonEndTurn)
 				}
-				other := startACPProcess(t, test.binary, test.configPath)
+				other := test.startACPProcess(t, test.binary)
 				other.wire.initialize(t)
 				other.wire.call(t, "session/load", acp.LoadSessionRequest{
 					SessionId: id,
@@ -341,13 +343,13 @@ func TestACPCommandProcess(t *testing.T) {
 					assertACPPromptResult(t, editor.wire.response(t, promptID), acp.StopReasonEndTurn)
 					return getACPLastToolOutput(editor.wire)
 				}
-				first := startACPProcess(t, test.binary, test.configPath, "TOOL_ENV_MARK=from_a")
+				first := test.startACPProcess(t, test.binary, "TOOL_ENV_MARK=from_a")
 				first.wire.initialize(t)
 				firstID := first.wire.newSession(t, t.TempDir())
 				if output := runEcho(first, firstID); output != "from_a" {
 					t.Fatalf("first editor tool output = %q, want from_a", output)
 				}
-				second := startACPProcess(t, test.binary, test.configPath, "TOOL_ENV_MARK=from_b")
+				second := test.startACPProcess(t, test.binary, "TOOL_ENV_MARK=from_b")
 				second.wire.initialize(t)
 				secondID := second.wire.newSession(t, t.TempDir())
 				if output := runEcho(second, secondID); output != "from_a" {
@@ -361,13 +363,13 @@ func TestACPCommandProcess(t *testing.T) {
 				original := copyTestBinary(t, test.binary)
 				copied := copyTestBinary(t, test.binary)
 				test.executables = append(test.executables, original, copied)
-				first := startACPProcess(t, original, test.configPath)
+				first := test.startACPProcess(t, original)
 				first.wire.initialize(t)
 				first.wire.newSession(t, t.TempDir())
-				other := startACPProcess(t, copied, test.configPath)
+				other := test.startACPProcess(t, copied)
 				other.wire.initialize(t)
 				other.wire.newSession(t, t.TempDir())
-				same := startACPProcess(t, original, test.configPath)
+				same := test.startACPProcess(t, original)
 				same.wire.initialize(t)
 				for _, editor := range []*acpProcess{first, other, same} {
 					if err := editor.close(t); err != nil {
@@ -389,7 +391,7 @@ func TestACPCommandProcess(t *testing.T) {
 			run: func(t *testing.T, test *acpProcessTest) {
 				first, second := t.TempDir(), t.TempDir()
 				writeTestFiles(t, map[string]string{filepath.Join(filepath.Dir(test.configPath), "executors", "extra.yaml"): "id: extra\ndescription: Second local directory\nkind: local\nworkspace_directory: " + second + "\n"})
-				editor := startACPProcess(t, test.binary, test.configPath)
+				editor := test.startACPProcess(t, test.binary)
 				editor.wire.initialize(t)
 				id := editor.wire.newSession(t, first)
 				promptID := editor.wire.prompt(t, id, "hello")
@@ -426,7 +428,7 @@ func TestACPCommandProcess(t *testing.T) {
 				if err := os.Mkdir(serverDirectory, 0700); err != nil {
 					t.Fatal(err)
 				}
-				editor := startACPProcess(t, test.binary, test.configPath)
+				editor := test.startACPProcess(t, test.binary)
 				editor.wire.initialize(t)
 				id := editor.wire.newSession(t, clientDirectory)
 				promptID := editor.wire.prompt(t, id, "where am I")
@@ -473,7 +475,7 @@ func TestACPCommandProcess(t *testing.T) {
 		{
 			name: "two_acp_start_together",
 			run: func(t *testing.T, test *acpProcessTest) {
-				editors := []*acpProcess{startACPProcess(t, test.binary, test.configPath), startACPProcess(t, test.binary, test.configPath)}
+				editors := []*acpProcess{test.startACPProcess(t, test.binary), test.startACPProcess(t, test.binary)}
 				var ids []acp.SessionId
 				for _, editor := range editors {
 					editor.wire.initialize(t)
@@ -498,24 +500,31 @@ func TestACPCommandProcess(t *testing.T) {
 	// 2. 创建独立 HOME、模型服务和服务配置，执行场景后停止 serve 并检查残留进程。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			t.Parallel()
+			home := t.TempDir()
 			model := newACPModel(t)
-			_, configPath := newACPConfig(t, model.server.URL)
+			configPath := writeACPConfig(t, model.server.URL)
+			// 每个场景有独立的进程名，收尾按可执行文件路径检查残留进程。
+			scenarioBinary := filepath.Join(t.TempDir(), "openvaala")
+			if err := os.Link(binary, scenarioBinary); err != nil {
+				t.Fatal(err)
+			}
 			listen := getFreeServeAddress(t)
 			appendServerConfig(t, configPath, listen, "")
 			test := &acpProcessTest{
-				binary:      binary,
+				binary:      scenarioBinary,
+				home:        home,
 				configPath:  configPath,
 				listen:      listen,
 				model:       model,
-				executables: []string{binary},
+				executables: []string{scenarioBinary},
 			}
 			// 收尾使用独立 context 停止 serve，并检查残留进程。
 			t.Cleanup(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
-				if _, err := runCLIWithContext(ctx, configPath, "serve", "stop"); err != nil {
-					t.Errorf("serve stop: %v", err)
+				if output, err := test.stopServe(ctx); err != nil {
+					t.Errorf("serve stop: %v\n%s", err, output)
 				}
 				requireNoServeProcess(t, test.executables...)
 			})
@@ -537,20 +546,22 @@ type acpProcess struct {
 }
 
 // startACPProcess 启动 ACP 进程并接入测试协议通道。
-func startACPProcess(t *testing.T, binary, configPath string, environment ...string) *acpProcess {
+func (test *acpProcessTest) startACPProcess(t *testing.T, binary string, environment ...string) *acpProcess {
 	t.Helper()
 	// 1. 启动原始进程，再创建读写标准流的协议通道。
-	editor := startACPRawProcess(t, binary, configPath, environment...)
+	editor := test.startACPRawProcess(t, binary, environment...)
 	editor.wire = newACPWire(t, editor.input, editor.output)
 	return editor
 }
 
 // startACPRawProcess 启动独立 ACP 进程，将标准流交给测试读写。
-func startACPRawProcess(t *testing.T, binary, configPath string, environment ...string) *acpProcess {
+func (test *acpProcessTest) startACPRawProcess(t *testing.T, binary string, environment ...string) *acpProcess {
 	t.Helper()
 	// 1. 设置配置路径和叠加环境，建立标准流管道。
-	command := exec.Command(binary, "--config-file", configPath, "acp")
-	command.Env = append(os.Environ(), environment...)
+	command := exec.Command(binary, "--config-file", test.configPath, "acp")
+	command.Dir = test.home
+	command.Env = append(command.Environ(), "HOME="+test.home)
+	command.Env = append(command.Env, environment...)
 	editor := &acpProcess{done: make(chan error, 1)}
 	command.Stderr = &editor.stderr
 	var err error
@@ -614,10 +625,19 @@ func (p *acpProcess) getStderr() string {
 func requireACPServeStop(t *testing.T, test *acpProcessTest, wantStdout string) {
 	t.Helper()
 	// 1. 执行 serve stop，检查命令成功且标准输出匹配。
-	output, err := exec.Command(test.binary, "--config-file", test.configPath, "serve", "stop").Output()
+	output, err := test.stopServe(t.Context())
 	if err != nil || string(output) != wantStdout {
 		t.Fatalf("serve stop = %q, %v; want %q", output, err, wantStdout)
 	}
+}
+
+// stopServe 在独立 HOME 中运行 CLI 的 serve stop。
+func (test *acpProcessTest) stopServe(ctx context.Context) ([]byte, error) {
+	// 1. 在本场景的环境中执行停止命令。
+	command := exec.CommandContext(ctx, test.binary, "--config-file", test.configPath, "serve", "stop")
+	command.Dir = test.home
+	command.Env = append(command.Environ(), "HOME="+test.home)
+	return command.Output()
 }
 
 // requireACPServeReachable 检查配置端口上的 serve 是否符合预期的可访问状态。

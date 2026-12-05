@@ -12,11 +12,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/agent"
 	"github.com/VaalaCat/openvaala/pkg/agent/agent_context"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/externalagent"
+	"github.com/VaalaCat/openvaala/pkg/prompt"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 
 	sdk "github.com/coder/acp-go-sdk"
@@ -30,20 +32,21 @@ type acpAgentSession struct {
 	connection *acpConnection
 	tasks      sync.WaitGroup
 	// protocolMu 串行转换 SDK 通知和 RPC 结果；阻塞的 SDK 调用都在锁外执行。
-	protocolMu     sync.Mutex
-	sessionID      sdk.SessionId
-	modes          *sdk.SessionModeState
-	config         []sdk.SessionConfigOption
-	commands       []defs.ExternalCommand
-	replaying      bool
-	closing        bool
-	promptTurnID   defs.TurnID
-	itemIndex      int
-	chunk          *protocolChunk
-	toolCalls      map[sdk.ToolCallId]*protocolToolCall
-	measurement    *agent_context.ContextMeasurement
-	preview        externalagent.ExternalSessionPreview
-	previewHasUser bool
+	protocolMu      sync.Mutex
+	sessionID       sdk.SessionId
+	modes           *sdk.SessionModeState
+	config          []sdk.SessionConfigOption
+	commands        []defs.ExternalCommand
+	replaying       bool
+	closing         bool
+	turnID          defs.TurnID
+	turnAsyncTaskID string
+	itemIndex       int
+	chunk           *protocolChunk
+	toolCalls       map[sdk.ToolCallId]*protocolToolCall
+	measurement     *agent_context.ContextMeasurement
+	preview         externalagent.ExternalSessionPreview
+	previewHasUser  bool
 }
 
 // Run 与原生 Run 一样等到取消或进程退出，SDK 的轮次任务和 stdio 在本次调用内收尾。
@@ -78,6 +81,7 @@ func (s *acpAgentSession) Run(ctx context.Context, events chan<- externalagent.E
 	if err != nil {
 		return err
 	}
+	var selections []defs.ExternalOptionSelection
 	if s.replaying {
 		if !conn.capabilities.LoadSession {
 			return errors.New("external agent does not support session loading")
@@ -91,6 +95,8 @@ func (s *acpAgentSession) Run(ctx context.Context, events chan<- externalagent.E
 			return rpcError(err)
 		}
 		s.setSessionResponse(sdk.SessionId(req.Binding.SessionID), res.Modes, res.ConfigOptions)
+		selections = req.Binding.OptionSelections
+		s.restoreOptionSelections(ctx, selections)
 	} else {
 		create, err := mergeParamOverwrite(sdk.NewSessionRequest{Cwd: req.Cwd, McpServers: servers}, sdk.AgentMethodSessionNew, s.getParamOverwrites()...)
 		if err != nil {
@@ -105,15 +111,23 @@ func (s *acpAgentSession) Run(ctx context.Context, events chan<- externalagent.E
 		}
 		s.setSessionResponse(res.SessionId, res.Modes, res.ConfigOptions)
 		for _, sel := range req.InitialOptions {
-			if err := s.SetOption(ctx, sel); err != nil {
+			accepted, err := s.SetOption(ctx, sel)
+			if err != nil {
 				return err
 			}
+			selections = externalagent.UpsertOptionSelection(selections, accepted)
 		}
 	}
 	s.protocolMu.Lock()
 	s.flushChunk(defs.ReasoningCompleted)
 	s.replaying = false
-	binding := defs.ExternalSession{AgentType: defs.AgentTypeACP, ExecutorID: req.ExecutorID, Cwd: req.Cwd, SessionID: string(s.sessionID)}
+	binding := defs.ExternalSession{
+		AgentType:        defs.AgentTypeACP,
+		ExecutorID:       req.ExecutorID,
+		Cwd:              req.Cwd,
+		SessionID:        string(s.sessionID),
+		OptionSelections: selections,
+	}
 	if req.Binding != nil {
 		binding.Metadata = req.Binding.Metadata
 	}
@@ -169,7 +183,7 @@ func (s *acpAgentSession) StartTurn(ctx context.Context, id defs.TurnID, items [
 		s.protocolMu.Unlock()
 		return errors.New("ACP session stopped")
 	}
-	if id == "" || s.promptTurnID != "" {
+	if id == "" || s.turnID != "" && s.turnAsyncTaskID == "" {
 		s.protocolMu.Unlock()
 		return errors.New("invalid or active ACP turn")
 	}
@@ -178,20 +192,22 @@ func (s *acpAgentSession) StartTurn(ctx context.Context, id defs.TurnID, items [
 		s.protocolMu.Unlock()
 		return err
 	}
-	s.promptTurnID = id
-	s.itemIndex = 0
-	s.toolCalls = nil
-	s.measurement = nil
-	written := make(chan struct{})
-	s.connection.promptWritten.Store(&written)
+	s.resetTurnOutput(id)
+	s.turnAsyncTaskID = ""
+	promptRPC := &acpPromptRPC{
+		written: make(chan struct{}),
+		handled: make(chan struct{}),
+	}
+	s.connection.prompt.Store(promptRPC)
 	deliveryError := make(chan error, 1)
 	s.tasks.Go(func() {
+		defer close(promptRPC.handled)
 		res, err := s.connection.client.Prompt(s.ctx, req)
 		s.protocolMu.Lock()
 		defer s.protocolMu.Unlock()
-		defer func() { s.promptTurnID = "" }()
+		defer func() { s.turnID = "" }()
 		select {
-		case <-written:
+		case <-promptRPC.written:
 		default:
 			deliveryError <- rpcError(err)
 			return
@@ -230,7 +246,7 @@ func (s *acpAgentSession) StartTurn(ctx context.Context, id defs.TurnID, items [
 	})
 	s.protocolMu.Unlock()
 	select {
-	case <-written:
+	case <-promptRPC.written:
 		return nil
 	case err := <-deliveryError:
 		return err
@@ -253,66 +269,98 @@ func (s *acpAgentSession) InterruptTurn(ctx context.Context) error {
 	return s.connection.client.Cancel(ctx, cancel)
 }
 
-// SetOption 对应原生 SelectModel，也接收后端模式与配置项；通知可能早于 RPC 应答。
-func (s *acpAgentSession) SetOption(ctx context.Context, sel defs.ExternalOptionSelection) error {
+// restoreOptionSelections 先恢复模型，再按每次设置后更新的目录恢复其余选项。
+func (s *acpAgentSession) restoreOptionSelections(ctx context.Context, selections []defs.ExternalOptionSelection) {
+	if len(selections) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	s.protocolMu.Lock()
+	model := externalOptions(s.modes, s.config).Model
+	s.protocolMu.Unlock()
+	for _, modelFirst := range []bool{true, false} {
+		for _, selection := range selections {
+			isModel := model != nil && model.Kind == selection.Kind && model.ID == selection.ID
+			if isModel != modelFirst {
+				continue
+			}
+			s.protocolMu.Lock()
+			options := externalOptions(s.modes, s.config)
+			s.protocolMu.Unlock()
+			if !hasOptionSelection(options, selection) {
+				continue
+			}
+			if _, err := s.SetOption(ctx, selection); err != nil {
+				telemetry.GetLogger(ctx).Warn("restore ACP session option failed", "kind", selection.Kind, "id", selection.ID, "error", err)
+				if ctx.Err() != nil {
+					return
+				}
+			}
+		}
+	}
+}
+
+// SetOption 修改模型、模式或配置项；通知可能早于 RPC 应答。
+func (s *acpAgentSession) SetOption(ctx context.Context, sel defs.ExternalOptionSelection) (defs.ExternalOptionSelection, error) {
+	var rejected defs.ExternalOptionSelection
 	s.protocolMu.Lock()
 	id := s.sessionID
 	options := externalOptions(s.modes, s.config)
-	key := sel.ID
 	switch sel.Kind {
 	case "mode":
 		if options.Mode != nil {
-			sel.Kind, key = options.Mode.Kind, options.Mode.ID
+			sel.Kind, sel.ID = options.Mode.Kind, options.Mode.ID
 		}
 	case "model":
 		if options.Model == nil {
 			s.protocolMu.Unlock()
-			return errors.New("ACP model option unavailable")
+			return rejected, errors.New("ACP model option unavailable")
 		}
-		key = options.Model.ID
+		sel.Kind, sel.ID = options.Model.Kind, options.Model.ID
 	}
-	boolean := slices.ContainsFunc(s.config, func(o sdk.SessionConfigOption) bool { return o.Boolean != nil && string(o.Boolean.Id) == key })
+	boolean := slices.ContainsFunc(s.config, func(o sdk.SessionConfigOption) bool { return o.Boolean != nil && string(o.Boolean.Id) == sel.ID })
 	s.protocolMu.Unlock()
 	if sel.Kind == "mode" {
 		req, err := mergeParamOverwrite(sdk.SetSessionModeRequest{SessionId: id, ModeId: sdk.SessionModeId(sel.Value)}, sdk.AgentMethodSessionSetMode, s.getParamOverwrites()...)
 		if err != nil {
-			return err
+			return rejected, err
 		}
 		_, err = s.connection.client.SetSessionMode(ctx, req)
 		if err != nil {
-			return rpcError(err)
+			return rejected, rpcError(err)
 		}
 		s.protocolMu.Lock()
 		defer s.protocolMu.Unlock()
 		s.updateMode(req.ModeId)
-		return nil
+		return sel, nil
 	}
-	if key == "" || sel.Kind != "config" && sel.Kind != "model" {
-		return errors.New("invalid ACP option")
+	if sel.ID == "" || sel.Kind != "config" {
+		return rejected, errors.New("invalid ACP option")
 	}
 	var req sdk.SetSessionConfigOptionRequest
 	if boolean {
 		v, err := strconv.ParseBool(sel.Value)
 		if err != nil {
-			return err
+			return rejected, err
 		}
-		req.Boolean = &sdk.SetSessionConfigOptionBoolean{Type: "boolean", SessionId: id, ConfigId: sdk.SessionConfigId(key), Value: v}
+		req.Boolean = &sdk.SetSessionConfigOptionBoolean{Type: "boolean", SessionId: id, ConfigId: sdk.SessionConfigId(sel.ID), Value: v}
 	} else {
-		req.ValueId = &sdk.SetSessionConfigOptionValueId{SessionId: id, ConfigId: sdk.SessionConfigId(key), Value: sdk.SessionConfigValueId(sel.Value)}
+		req.ValueId = &sdk.SetSessionConfigOptionValueId{SessionId: id, ConfigId: sdk.SessionConfigId(sel.ID), Value: sdk.SessionConfigValueId(sel.Value)}
 	}
 	req, err := mergeParamOverwrite(req, sdk.AgentMethodSessionSetConfigOption, s.getParamOverwrites()...)
 	if err != nil {
-		return err
+		return rejected, err
 	}
 	res, err := s.connection.client.SetSessionConfigOption(ctx, req)
 	if err != nil {
-		return rpcError(err)
+		return rejected, rpcError(err)
 	}
 	s.protocolMu.Lock()
 	defer s.protocolMu.Unlock()
 	s.config = res.ConfigOptions
 	s.emit(&externalagent.ExternalOptionsUpdatedEvent{Options: externalOptions(s.modes, s.config)})
-	return nil
+	return sel, nil
 }
 
 func (s *acpAgentSession) updateMode(id sdk.SessionModeId) {
@@ -371,19 +419,68 @@ func (s *acpAgentSession) SessionUpdate(ctx context.Context, n sdk.SessionNotifi
 		s.handleChunk("thought", ptrValue(u.AgentThoughtChunk.MessageId), u.AgentThoughtChunk.Content)
 	case u.ToolCall != nil && u.ToolCall.SessionUpdate == "tool_call":
 		c := u.ToolCall
-		s.handleTool(c.ToolCallId, c.Title, c.RawInput, c.RawOutput, c.Content, c.Status)
+		s.handleTool(c.ToolCallId, c.Title, c.Kind, c.Meta, c.RawInput, c.RawOutput, c.Content, c.Status)
 	case u.ToolCallUpdate != nil && u.ToolCallUpdate.SessionUpdate == "tool_call_update":
 		c := u.ToolCallUpdate
-		s.handleTool(c.ToolCallId, ptrValue(c.Title), c.RawInput, c.RawOutput, c.Content, ptrValue(c.Status))
+		s.handleTool(c.ToolCallId, ptrValue(c.Title), ptrValue(c.Kind), c.Meta, c.RawInput, c.RawOutput, c.Content, ptrValue(c.Status))
 	default:
 		telemetry.GetLogger(s.ctx).Debug("ignoring ACP session update", "session_id", n.SessionId)
 	}
 	return nil
 }
 
+// handleAsyncTaskUpdate 开始或结束由 ACP 后端发起的 Turn。
+func (s *acpAgentSession) handleAsyncTaskUpdate(sessionID sdk.SessionId, update asyncTaskUpdate) {
+	s.protocolMu.Lock()
+	defer s.protocolMu.Unlock()
+	if s.closing || s.replaying || s.sessionID != sessionID || update.AsyncTaskID == "" {
+		return
+	}
+
+	// 1. 空闲时给后端自主开的轮分配宿主 Turn ID。
+	if update.SessionUpdate == "async_task_spawned" {
+		if update.TaskType == "turn" && s.turnID == "" {
+			s.resetTurnOutput(defs.NewTurnID())
+			s.turnAsyncTaskID = update.AsyncTaskID
+			s.emit(&externalagent.ExternalTurnStartedEvent{TurnID: s.turnID})
+		}
+		return
+	}
+
+	// 2. 交付该轮剩余输出和终态。
+	if update.AsyncTaskID != s.turnAsyncTaskID {
+		return
+	}
+	end := &externalagent.ExternalTurnFinishedEvent{TurnID: s.turnID}
+	switch update.State {
+	case "completed":
+		end.Status = defs.TurnStatusCompleted
+	case "failed":
+		end.Status = defs.TurnStatusFailed
+	case "cancelled", "stopped":
+		end.Status = defs.TurnStatusInterrupted
+	default:
+		return
+	}
+	reasoningStatus := defs.ReasoningCompleted
+	if end.Status != defs.TurnStatusCompleted {
+		reasoningStatus = defs.ReasoningInterrupted
+	}
+	s.flushChunk(reasoningStatus)
+	s.turnID, s.turnAsyncTaskID = "", ""
+	s.emit(end)
+}
+
+// resetTurnOutput 初始化新轮的输出位置和工具调用。
+func (s *acpAgentSession) resetTurnOutput(id defs.TurnID) {
+	// 1. 清空上一轮的输出草稿和用量。
+	s.turnID, s.itemIndex, s.chunk = id, 0, nil
+	s.toolCalls, s.measurement = nil, nil
+}
+
 // handleChunk 按角色和消息 ID 划分协议消息，实时文字沿用原生增量。
 func (s *acpAgentSession) handleChunk(role, id string, content sdk.ContentBlock) {
-	if !s.replaying && s.promptTurnID == "" {
+	if !s.replaying && s.turnID == "" {
 		return
 	}
 	if s.chunk != nil && (s.chunk.role != role || s.chunk.id != id) {
@@ -413,21 +510,20 @@ func (s *acpAgentSession) handleChunk(role, id string, content sdk.ContentBlock)
 		}
 	}
 	chunk := s.chunk
+	if role == "user" {
+		chunk.userBlocks = append(chunk.userBlocks, content)
+		return
+	}
 	if b := content.Text; b != nil {
 		delta := &agent.AgentItemDelta{Text: b.Text}
 		if role == "thought" {
 			delta = &agent.AgentItemDelta{ReasoningContent: []string{b.Text}}
 		}
-		if role == "user" {
-			chunk.text.WriteString(b.Text)
-			return
-		}
+
 		agent.ApplyItemDelta(chunk.item, delta)
 		s.stream(agent.AgentEventItemDelta, chunk.index, nil, delta)
 	} else if b := content.Image; b != nil && role != "thought" {
-		if role == "user" {
-			chunk.flushUserText()
-		}
+
 		chunk.item.Message.Content = append(chunk.item.Message.Content, &defs.Content{Kind: defs.ContentImage, Image: &defs.ImageContent{DataURL: "data:" + b.MimeType + ";base64," + b.Data}})
 	}
 }
@@ -439,13 +535,30 @@ func (s *acpAgentSession) flushChunk(status defs.ReasoningStatus) {
 	}
 	s.chunk = nil
 	if c.role == "user" {
-		c.flushUserText()
+		c.item.Message.Content = restoreUserBlocks(c.userBlocks)
 		if len(c.item.Message.Content) == 0 {
 			return
 		}
-		parts := restoreUserContent(c.item.Message.Content)
-		c.item.Message.Content = parts
-		if s.events == nil {
+		message := c.item.Message
+		parts := restoreUserContent(message.Content)
+		message.Content = parts
+		if len(parts) > 0 && parts[0].Text != nil {
+			text := parts[0].Text.Text
+			if sender, notification, body, ok := prompt.ParseSubagentNotification(text); ok {
+				message.From = &defs.Address{Kind: defs.IdentityAgent, ID: string(sender)}
+				message.SubagentNotification = &notification
+				message.AgentSender = &defs.AgentSender{Relation: defs.AgentRelationChild}
+				parts[0].Text.Text = body
+			} else if sender, agentSender, body, ok := prompt.ParseAgentMessage(text); ok {
+				message.From = &defs.Address{Kind: defs.IdentityAgent, ID: string(sender)}
+				message.AgentSender = &agentSender
+				parts[0].Text.Text = body
+			}
+			if message.AgentSender != nil && parts[0].Text.Text == "" {
+				message.Content = parts[1:]
+			}
+		}
+		if s.events == nil && message.From.Kind == defs.IdentityUser {
 			var words []string
 			for _, part := range parts {
 				if part.Text != nil {
@@ -471,11 +584,13 @@ func (s *acpAgentSession) flushChunk(status defs.ReasoningStatus) {
 }
 
 func (s *acpAgentSession) stream(kind agent.AgentEventType, index int, item *defs.Item, delta *agent.AgentItemDelta) {
-	s.emit(&externalagent.ExternalAgentStreamEvent{TurnID: s.promptTurnID, Replaying: s.replaying, Event: &agent.AgentEvent{Type: kind, ItemIndex: index, Item: item, Delta: delta}})
+	s.emit(&externalagent.ExternalAgentStreamEvent{TurnID: s.turnID, Replaying: s.replaying, Event: &agent.AgentEvent{Type: kind, ItemIndex: index, Item: item, Delta: delta}})
 }
 
-func (s *acpAgentSession) handleTool(id sdk.ToolCallId, title string, input, output any, content []sdk.ToolCallContent, status sdk.ToolCallStatus) {
-	if id == "" || !s.replaying && s.promptTurnID == "" {
+// handleTool 合并一次工具调用的 ACP 通知，发布调用卡片和最终结果。
+func (s *acpAgentSession) handleTool(id sdk.ToolCallId, title string, kind sdk.ToolKind, meta map[string]any, input, output any, content []sdk.ToolCallContent, status sdk.ToolCallStatus) {
+	// 1. 按调用 ID 累积工具身份、参数和结果。
+	if id == "" || !s.replaying && s.turnID == "" {
 		return
 	}
 	s.flushChunk(defs.ReasoningCompleted)
@@ -483,18 +598,25 @@ func (s *acpAgentSession) handleTool(id sdk.ToolCallId, title string, input, out
 		s.toolCalls = make(map[sdk.ToolCallId]*protocolToolCall)
 	}
 	call := s.toolCalls[id]
-	if call == nil {
-		call = &protocolToolCall{index: s.itemIndex, item: &defs.Item{ID: defs.NewItemID(), Kind: defs.ItemToolCall, ToolCall: &defs.ToolCall{CallID: string(id), Name: title}}}
+	isNewCall := call == nil
+	if isNewCall {
+		call = &protocolToolCall{index: s.itemIndex, item: &defs.Item{ID: defs.NewItemID(), Kind: defs.ItemToolCall, ToolCall: &defs.ToolCall{CallID: string(id)}}}
 		s.itemIndex++
 		s.toolCalls[id] = call
-		s.stream(agent.AgentEventItemStarted, call.index, call.item.Clone(), nil)
 	}
 	if title != "" {
-		call.item.ToolCall.Name = title
+		call.title = title
+	}
+	if kind != "" {
+		call.kind = kind
+	}
+	if claudeCode, ok := meta["claudeCode"].(map[string]any); ok {
+		if name, ok := claudeCode["toolName"].(string); ok && name != "" {
+			call.name = name
+		}
 	}
 	if input != nil {
-		raw, _ := json.Marshal(input)
-		call.item.ToolCall.Arguments = string(raw)
+		call.input = input
 	}
 	if output != nil {
 		call.rawOutput = output
@@ -502,18 +624,41 @@ func (s *acpAgentSession) handleTool(id sdk.ToolCallId, title string, input, out
 	if content != nil {
 		call.content = content
 	}
-	if status != sdk.ToolCallStatusCompleted && status != sdk.ToolCallStatusFailed {
+	// 2. 转换第一次出现和结束时的调用快照。
+	isFinished := status == sdk.ToolCallStatusCompleted || status == sdk.ToolCallStatusFailed
+	if !isNewCall && !isFinished {
 		return
 	}
+	var images []*defs.ImageContent
+	if isFinished {
+		images = takeACPToolResultImages(call)
+	}
+	toolName, arguments, output := normalizeACPToolCall(call, status, images)
+	call.item.ToolCall.Name = toolName
+	if arguments != nil {
+		raw, _ := json.Marshal(arguments)
+		call.item.ToolCall.Arguments = string(raw)
+	}
+	if isNewCall {
+		s.stream(agent.AgentEventItemStarted, call.index, call.item.Clone(), nil)
+	}
+	if !isFinished {
+		return
+	}
+
+	// 3. 保存完整调用和对应的结果。
 	call.item.ToolCall.Status = defs.ToolCallReady
 	s.stream(agent.AgentEventItemCompleted, call.index, call.item, nil)
 	delete(s.toolCalls, id)
-	output = call.rawOutput
-	if output == nil {
-		output = call.content
-	}
 	raw, _ := json.Marshal(output)
-	result := &defs.ToolResult{CallID: string(id), Content: raw}
+	if toolName == "read_file" && len(images) > 0 {
+		fields, _ := arguments.(map[string]any)
+		path, _ := fields["path"].(string)
+		for _, image := range images {
+			image.Alt = path
+		}
+	}
+	result := &defs.ToolResult{CallID: string(id), Content: raw, Images: images}
 	if status == sdk.ToolCallStatusFailed {
 		result.Error = &defs.ToolError{Message: "ACP tool call failed"}
 	}
@@ -530,6 +675,7 @@ func (s *acpAgentSession) promptBlocks(ctx context.Context, items []*defs.Item) 
 		contents = append(contents, item.Message.Content...)
 	}
 	var blocks []sdk.ContentBlock
+	imageNames := map[int]string{}
 	for i, c := range contents {
 		if err := c.Validate(); err != nil {
 			return nil, err
@@ -540,6 +686,14 @@ func (s *acpAgentSession) promptBlocks(ctx context.Context, items []*defs.Item) 
 				text = "\n\n" + text
 			}
 			blocks = append(blocks, sdk.TextBlock(text))
+			continue
+		}
+		if c.Kind == defs.ContentReference {
+			if s.connection.capabilities.PromptCapabilities.EmbeddedContext {
+				blocks = append(blocks, c.Reference.ToACP()...)
+			} else {
+				blocks = append(blocks, sdk.TextBlock(c.Reference.ToText()))
+			}
 			continue
 		}
 		if c.Kind == defs.ContentFile {
@@ -555,6 +709,7 @@ func (s *acpAgentSession) promptBlocks(ctx context.Context, items []*defs.Item) 
 			return nil, fmt.Errorf("decode image: %w", err)
 		}
 		if s.connection.capabilities.PromptCapabilities.Image && len(raw) <= 5<<20 {
+			imageNames[len(blocks)] = c.Image.Alt
 			blocks = append(blocks, sdk.ImageBlock(data, mime))
 		} else {
 			file, err := s.saveImage(ctx, c.Image.Alt, mime, raw)
@@ -590,7 +745,7 @@ func (s *acpAgentSession) promptBlocks(ctx context.Context, items []*defs.Item) 
 			continue
 		}
 		raw, _ := base64.StdEncoding.DecodeString(b.Image.Data)
-		file, err := s.saveImage(ctx, contents[i].Image.Alt, b.Image.MimeType, raw)
+		file, err := s.saveImage(ctx, imageNames[i], b.Image.MimeType, raw)
 		if err != nil {
 			return nil, err
 		}

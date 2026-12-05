@@ -37,7 +37,7 @@ const nearBottomDistance = 70
 const rowOverscan = 4
 // 最后几行一直挂载：支持流式更新和贴底跟随
 const pinnedRecentRowCount = 3
-// 一行都没量过时按这个高度估：约是一条带中等长度回复的消息；量过之后按已量行的平均高度估
+// 首批行测量前的估高：约是一条带中等长度回复的消息。
 const estimatedRowHeight = 600
 
 // 消息区的滚动锚点：视口里第一条露出来的 Item，和滚动位置是 knownScrollTop 时它离滚动区顶部的距离
@@ -66,6 +66,7 @@ interface VirtualMessageListProps<Row> {
     content?(retry: () => void): ReactNode
   }
   resetKey: unknown
+  reveal?: { index: number; onMounted(row: HTMLElement): void }
   scrollToBottomKey?: string
   fadeInRows?: boolean
   alignBottom?: boolean
@@ -81,6 +82,7 @@ export function VirtualMessageList<Row>({
   ariaLabel,
   earlier,
   resetKey,
+  reveal,
   scrollToBottomKey,
   fadeInRows = false,
   alignBottom = false,
@@ -90,12 +92,14 @@ export function VirtualMessageList<Row>({
   const [viewState, setViewState] = useState(() => ({
     resetKey,
     rowGeneration: 0,
+    initialRowHeight: 0,
     keptViewStates: new Map<string, unknown>(),
   }))
   if (!Object.is(viewState.resetKey, resetKey))
     setViewState({
       resetKey,
       rowGeneration: viewState.rowGeneration + 1,
+      initialRowHeight: 0,
       keptViewStates: new Map(),
     })
   const {
@@ -125,8 +129,6 @@ export function VirtualMessageList<Row>({
   )
   const virtualizerRef =
     useRef<Virtualizer<HTMLElement, HTMLDivElement>>(undefined)
-  // 没量过的行按已量行的平均高度估
-  const averageRowHeightRef = useRef(estimatedRowHeight)
   const rangeExtractor = useCallback((): number[] => {
     // 1. 贴底跟随时，视口按列表底部算；隐藏时滚动库会把尺寸归零当成贴底，这时沿用隐藏前的滚动位置。
     const instance = virtualizerRef.current!
@@ -161,7 +163,7 @@ export function VirtualMessageList<Row>({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
     getItemKey: (index) => getRowKey(rows[index]),
-    estimateSize: () => averageRowHeightRef.current,
+    estimateSize: () => viewState.initialRowHeight || estimatedRowHeight,
     overscan: rowOverscan,
     scrollMargin: rowListTop,
     rangeExtractor,
@@ -170,10 +172,39 @@ export function VirtualMessageList<Row>({
     measureElement: measureVisibleRow,
   })
   virtualizerRef.current = virtualizer
-  averageRowHeightRef.current = getAverageRowHeight(virtualizer.itemSizeCache)
   // 滚动补偿只由 keepAnchorInPlace 和 use-stick-to-bottom 做
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = () => false
+  useLayoutEffect(() => {
+    if (!reveal) return
+    stopScroll()
+    virtualizer.scrollToIndex(reveal.index, { align: "center" })
+  }, [reveal, virtualizer, stopScroll])
   const virtualRows = virtualizer.getVirtualItems()
+  useLayoutEffect(() => {
+    if (!reveal) return
+    const row = virtualizer.elementsCache.get(getRowKey(rows[reveal.index]))
+    if (!row) return
+    const frame = requestAnimationFrame(() => reveal.onMounted(row))
+    return () => cancelAnimationFrame(frame)
+  }, [reveal, virtualRows, virtualizer, getRowKey, rows])
+  // 首批可见行量好后确定本列表的未测行估高；后续实测只更新各行自己。
+  useLayoutEffect(() => {
+    if (viewState.initialRowHeight || !scrollRef.current?.clientHeight) return
+    let totalHeight = 0
+    let measuredCount = 0
+    for (const row of virtualRows) {
+      const height = virtualizer.itemSizeCache.get(row.key)
+      if (height) {
+        totalHeight += height
+        measuredCount++
+      }
+    }
+    if (measuredCount)
+      setViewState({
+        ...viewState,
+        initialRowHeight: totalHeight / measuredCount,
+      })
+  }, [viewState, virtualRows, virtualizer, scrollRef])
   // 行列表离滚动区顶部的距离变了才更新；滚动区被隐藏时不更新
   const updateRowListTop = useCallback(() => {
     if (!rowListRef.current || scrollRef.current?.clientHeight === 0) return
@@ -512,7 +543,10 @@ export function VirtualMessageList<Row>({
               </TooltipContent>
             </Tooltip>
           </motion.div>
-          <div className="mx-auto w-full max-w-3xl px-3 pb-3 md:px-6">
+          <div
+            data-message-footer
+            className="mx-auto w-full max-w-3xl px-3 pb-3 md:px-6 [&:has(>[data-docked])>:not([data-docked])]:hidden"
+          >
             {footer}
           </div>
         </div>
@@ -546,14 +580,6 @@ function observeVisibleElementOffset(
     if (instance.scrollElement?.clientHeight !== 0)
       onOffset(offset, isScrolling)
   })
-}
-
-// 已量行的平均高度；一行都没量过时用估计高度
-function getAverageRowHeight(rowHeights: ReadonlyMap<unknown, number>): number {
-  if (rowHeights.size === 0) return estimatedRowHeight
-  let totalHeight = 0
-  for (const rowHeight of rowHeights.values()) totalHeight += rowHeight
-  return totalHeight / rowHeights.size
 }
 
 // 隐藏时沿用这一行已量的高度，不记成 0

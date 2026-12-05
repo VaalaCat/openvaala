@@ -600,7 +600,7 @@ func testExternalDetach(t *testing.T, restart bool) {
 			args map[string]string
 			want string
 		}{
-			{"send_message", map[string]string{"session_id": string(previous), "message": "hello"}, fmt.Sprintf("Session %s is outside the collaboration scope of %s: permission denied", previous, target.RootSessionID)},
+			{"send_message", map[string]string{"session_id": string(previous), "message": "hello"}, fmt.Sprintf("[collaboration_error] Session %s is outside the collaboration scope of %s: permission denied", previous, target.RootSessionID)},
 			{"get_agent_options", map[string]string{"session_id": string(previous)}, "permission denied"},
 			{"set_agent_option", map[string]string{"session_id": string(previous), "kind": "model", "value": "large"}, "permission denied"},
 			{"reload_agent", map[string]string{"session_id": string(previous)}, "permission denied"},
@@ -672,4 +672,72 @@ func callExternalMCP(t *testing.T, f *externalFixture, cid defs.ConversationID, 
 		t.Fatalf("MCP %s: %s %v", resp.Status, result, err)
 	}
 	return string(result)
+}
+
+func TestExternalReferences(t *testing.T) {
+	for _, embedded := range []bool{true, false} {
+		t.Run(fmt.Sprint(embedded), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "prompt")
+			f := newExternalFixture(t, "-history-file", path, fmt.Sprintf("-embedded=%t", embedded))
+			c := f.create(t, "default")
+			o := openRuntimeObserver(t, f.config, c.ID)
+			source := defs.ReferenceSource{Kind: "file", URI: "file:///a.go#L1:2", Location: &defs.FileLocation{ConversationID: c.ID, SessionID: c.RootSessionID, Path: "a.go"}, StartLine: 1, EndLine: 2, Ref: "worktree"}
+			var content []*defs.Content
+			for _, label := range []string{"before", "after"} {
+				content = append(content, &defs.Content{Kind: defs.ContentReference, Reference: &defs.ReferenceContent{Source: source, Excerpt: label, Comment: label + "?"}})
+			}
+			if _, err := o.client.SubmitInput(t.Context(), &runtimeclient.SubmitInputRequest{ConversationID: c.ID, Content: content}); err != nil {
+				t.Fatal(err)
+			}
+			readTurnFinished(t, o, defs.TurnStatusCompleted)
+			data, err := os.ReadFile(path)
+			if err != nil || strings.Contains(string(data), `"type":"resource"`) != embedded {
+				t.Fatalf("prompt %s: %v", data, err)
+			}
+			f.stopServe(t)
+			f.startServe(t)
+			openRuntimeObserver(t, f.config, c.ID)
+			var got []string
+			for _, logged := range f.listItems(t, c.ID, c.RootSessionID) {
+				if m := logged.Item.Message; m != nil {
+					for _, part := range m.Content {
+						if r := part.Reference; r != nil {
+							got = append(got, r.Excerpt+r.Comment)
+						}
+					}
+				}
+			}
+			if strings.Join(got, ",") != "beforebefore?,afterafter?" {
+				t.Fatalf("restored %v", got)
+			}
+			// 独立 ACP 编辑器冷开相同对话；两条同 URI 的引用逐组回显。
+			editor := startACPWire(t, f.binary, f.config)
+			requestID := editor.request(t, "session/load", map[string]any{"sessionId": c.ID, "cwd": t.TempDir(), "mcpServers": []any{}})
+			var chunks []string
+			for {
+				msg := editor.wire.next(t, "reference replay or load response", func(m codexWireMessage) bool { return m.Method == "session/update" || bytes.Equal(m.ID, requestID) })
+				if bytes.Equal(msg.ID, requestID) {
+					if msg.Error != nil {
+						t.Fatal(msg.Error)
+					}
+					break
+				}
+				u := getACPUpdate(t, msg)
+				if b := u.UserMessageChunk; b != nil {
+					if v := b.Content.Resource; v != nil {
+						chunks = append(chunks, v.Resource.TextResourceContents.Text)
+					} else if v := b.Content.Text; v != nil {
+						var ref defs.ReferenceContent
+						if ref.FromACP(v.Text, nil) {
+							chunks = append(chunks, ref.Comment)
+						}
+					}
+				}
+			}
+			if !slices.Equal(chunks, []string{"before", "before?", "after", "after?"}) {
+				t.Fatalf("editor got %v", chunks)
+			}
+
+		})
+	}
 }

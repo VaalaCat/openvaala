@@ -291,6 +291,20 @@ func getMessageText(message *defs.Message) string {
 			text.WriteString(content.Text.Text)
 			continue
 		}
+		if r := content.Reference; r != nil {
+			if text.Len() > 0 {
+				text.WriteByte('\n')
+			}
+			if r.Source.Kind == "file" {
+				fmt.Fprintf(&text, "↳ %s:%s", r.Source.Location.Path, r.Source.LineRange())
+			} else {
+				text.WriteString("↳ 引用回复")
+			}
+			if r.Comment != "" {
+				text.WriteString(" — " + r.Comment)
+			}
+			continue
+		}
 		text.WriteString("[" + string(content.Kind) + "]")
 	}
 	return text.String()

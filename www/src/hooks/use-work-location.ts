@@ -1,5 +1,7 @@
+import { conversationOptions } from "@/lib/query/conversation"
+import { executorListOptions } from "@/lib/query/executor"
 import { useState } from "react"
-import { useMutation } from "@tanstack/react-query"
+import { useMutation, useQuery } from "@tanstack/react-query"
 import { useServerConnection } from "@/components/server-connection-provider"
 import type { ExecutorDetails, ExecutorSettings } from "@/lib/api/protocol.gen"
 import type { WorkLocationEdits } from "@/lib/work-location"
@@ -57,12 +59,7 @@ export function useWorkLocation(
         base_directory: saved?.workspace_directories?.[variables.executorID],
       }),
   })
-  const executorID =
-    chosenExecutorID ??
-    (saved?.default_executor_id ||
-      executors.find(
-        (each) => each.kind !== "memory" && isExecutorAvailable(saved, each.id)
-      )?.id)
+  const executorID = chosenExecutorID ?? getDefaultExecutorID(saved, executors)
   const executor = executors.find((each) => each.id === executorID)
   const savedDirectory = executorID
     ? saved?.workspace_directories?.[executorID]
@@ -155,4 +152,30 @@ export function isExecutorAvailable(
 ): boolean {
   const executorIDs = settings?.executor_ids
   return !executorIDs?.length || executorIDs.includes(executorID)
+}
+
+export function getDefaultExecutorID(
+  settings?: ExecutorSettings,
+  executors?: ExecutorDetails[]
+) {
+  return (
+    settings?.default_executor_id ||
+    executors?.find(
+      (e) => e.kind !== "memory" && isExecutorAvailable(settings, e.id)
+    )?.id
+  )
+}
+
+// 文件标签和右栏按来源对话读取工作位置，不跟随最新获得焦点的标签。
+export function useFileDefaultExecutor(conversationID: string) {
+  const connection = useServerConnection()
+  const conversation = useQuery(conversationOptions(connection, conversationID))
+  const executors = useQuery(executorListOptions(connection))
+  return (
+    conversation.data &&
+    getDefaultExecutorID(
+      conversation.data.conversation.executor_settings,
+      executors.data?.executors
+    )
+  )
 }

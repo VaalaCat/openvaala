@@ -22,6 +22,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/terminal"
 	"github.com/VaalaCat/openvaala/pkg/utils/jsonutil"
+	"github.com/VaalaCat/openvaala/pkg/workspace"
 )
 
 // normalizePath 校验并规范相对路径。
@@ -70,6 +71,82 @@ func resolveReadPath(rootDirectory, value string) (string, error) {
 		return filepath.Clean(value), nil
 	}
 	return filepath.Join(rootDirectory, value), nil
+}
+
+// normalizeWritePath 返回工作区内文件的规范相对路径。
+func normalizeWritePath(rootDirectory, value string) (string, error) {
+	// 1. 拒绝非法路径，将绝对路径转为工作区相对路径。
+	if value == "" || strings.ContainsRune(value, 0) {
+		return "", fmt.Errorf("path %q must not be empty or contain NUL", value)
+	}
+	relative := filepath.Clean(value)
+	if filepath.IsAbs(relative) {
+		var err error
+		relative, err = filepath.Rel(rootDirectory, relative)
+		if err != nil {
+			return "", fmt.Errorf("path %q is not inside the workspace root: %w", value, err)
+		}
+	}
+	// 2. 拒绝工作区根目录及越界路径。
+	if !filepath.IsLocal(relative) {
+		return "", fmt.Errorf("path %q escapes the workspace root or is not a valid file path", value)
+	}
+	if relative == "." {
+		return "", fmt.Errorf("path %q points to the workspace root, not a file", value)
+	}
+	return relative, nil
+}
+
+// maxTextFileBytes 是文件写入和局部替换的单文件字节数上限。
+const maxTextFileBytes = 16 << 20
+
+// getFileLineEnding 读取文件首个换行的格式。
+func getFileLineEnding(content string) string {
+	// 1. 无换行或首个换行不是 CRLF 时使用 LF。
+	if index := strings.IndexByte(content, '\n'); index > 0 && content[index-1] == '\r' {
+		return "\r\n"
+	}
+	return "\n"
+}
+
+// restoreFileLineEnding 将按 LF 处理的文本恢复为目标文件的换行格式。
+func restoreFileLineEnding(content, newline string) string {
+	// 1. CRLF 文件为每个 LF 补上 CR。
+	if newline == "\r\n" {
+		return strings.ReplaceAll(content, "\n", "\r\n")
+	}
+	return content
+}
+
+// getFileLineBytes 计算文本恢复原换行后的字节数。
+func getFileLineBytes(content, newline string) int {
+	// 1. CRLF 文件按每处换行多一个字节计算。
+	if newline == "\r\n" {
+		return len(content) + strings.Count(content, "\n")
+	}
+	return len(content)
+}
+
+// describeFileType 为非普通文件返回可显示的类型。
+func describeFileType(metadata *workspace.FileMetadata) string {
+	// 1. 区分目录、符号链接和其他特殊文件。
+	switch {
+	case metadata.IsSymlink:
+		return "symbolic link"
+	case metadata.IsDirectory:
+		return "directory"
+	default:
+		return "special file"
+	}
+}
+
+// newFileWriteErrorResult 返回文件修改失败或取消的工具结果。
+func newFileWriteErrorResult(callID, code string, err error) *executor.ToolExecutionResult {
+	// 1. 单独返回取消和超时，其余错误使用调用工具的失败码。
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return encodeContextError(callID, err)
+	}
+	return encodeToolResult(callID, nil, &defs.ToolError{Code: code, Message: err.Error()})
 }
 
 // encodeToolResult 编码工具正文并附带调用 ID 和错误。
@@ -297,7 +374,7 @@ func encodeJPEG(source image.Image, width, height int) ([]byte, error) {
 func parsePatchChanges(patch string) ([]*patchChange, error) {
 	// 1. 检查大小，解析补丁并规范变更路径。
 	if len(patch) > maxPatchBytes {
-		return nil, ErrInvalidPatch
+		return nil, fmt.Errorf("%w: patch is %d bytes (limit %d); split it into smaller patches", ErrInvalidPatch, len(patch), maxPatchBytes)
 	}
 	changes, err := parsePatch(patch)
 	if err != nil {
@@ -311,30 +388,27 @@ func parsePatchChanges(patch string) ([]*patchChange, error) {
 
 // parsePatch 解析 Begin Patch 文本中的文件变更。
 func parsePatch(input string) ([]*patchChange, error) {
-	// 1. 统一换行，校验补丁起始标记。
-	input = strings.ReplaceAll(input, "\r\n", "\n")
-	if strings.ContainsRune(input, '\r') {
-		return nil, ErrInvalidPatch
-	}
+	// 1. 统一换行，校验补丁起止标记。
+	input = strings.TrimSuffix(strings.ReplaceAll(input, "\r\n", "\n"), "\n")
 	lines := strings.Split(input, "\n")
-	if len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
+	if lines[0] != "*** Begin Patch" {
+		return nil, fmt.Errorf(`%w: line 1 must be "*** Begin Patch", got %q`, ErrInvalidPatch, lines[0])
 	}
-	if len(lines) < 2 || lines[0] != "*** Begin Patch" {
-		return nil, ErrInvalidPatch
+	if last := lines[len(lines)-1]; last != "*** End Patch" {
+		return nil, fmt.Errorf(`%w: last line must be "*** End Patch", got %q`, ErrInvalidPatch, last)
 	}
-	// 2. 按新增、更新、删除读取文件段，检查文件数、更新段数和结束标记。
+	for index, line := range lines {
+		if strings.ContainsRune(line, '\r') {
+			return nil, fmt.Errorf("%w: line %d contains a bare carriage return: %q; use LF or CRLF line endings", ErrInvalidPatch, index+1, line)
+		}
+	}
+
+	// 2. 按新增、更新、删除读取文件段，检查文件数和更新段总数。
 	var changes []*patchChange
 	sectionCount := 0
-	for index := 1; index < len(lines); {
-		if lines[index] == "*** End Patch" {
-			if index != len(lines)-1 || len(changes) == 0 {
-				return nil, ErrInvalidPatch
-			}
-			return changes, nil
-		}
+	for index := 1; index < len(lines)-1; {
 		if len(changes) >= maxPatchChanges {
-			return nil, ErrInvalidPatch
+			return nil, fmt.Errorf("%w: line %d: too many file changes (%q); split the patch into groups of at most %d files", ErrInvalidPatch, index+1, lines[index], maxPatchChanges)
 		}
 		switch {
 		case strings.HasPrefix(lines[index], "*** Add File: "):
@@ -350,15 +424,18 @@ func parsePatch(input string) ([]*patchChange, error) {
 				return nil, err
 			}
 			if len(change.sections) > maxPatchSections-sectionCount {
-				return nil, ErrInvalidPatch
+				return nil, fmt.Errorf("%w: line %d: update target %q exceeds the limit of %d blocks per patch; split the patch", ErrInvalidPatch, index+1, change.path, maxPatchSections)
 			}
 			sectionCount += len(change.sections)
 			changes = append(changes, change)
 			index = next
 		case strings.HasPrefix(lines[index], "*** Delete File: "):
 			filePath := strings.TrimSpace(strings.TrimPrefix(lines[index], "*** Delete File: "))
-			if filePath == "" || index+1 >= len(lines) || !strings.HasPrefix(lines[index+1], "*** ") {
-				return nil, ErrInvalidPatch
+			if filePath == "" {
+				return nil, fmt.Errorf("%w: line %d: missing path in %q; use \"*** Delete File: <path>\"", ErrInvalidPatch, index+1, lines[index])
+			}
+			if !strings.HasPrefix(lines[index+1], "*** ") {
+				return nil, fmt.Errorf("%w: line %d: delete target %q must not have content, got %q; remove the extra line", ErrInvalidPatch, index+2, filePath, lines[index+1])
 			}
 			changes = append(changes, &patchChange{
 				kind: patchDelete,
@@ -366,10 +443,19 @@ func parsePatch(input string) ([]*patchChange, error) {
 			})
 			index++
 		default:
-			return nil, ErrInvalidPatch
+			return nil, newUnsupportedPatchHeaderError(index+1, lines[index])
 		}
 	}
-	return nil, ErrInvalidPatch
+	if len(changes) == 0 {
+		return nil, fmt.Errorf("%w: line 2: patch has no file changes; add an Add/Update/Delete File header before %q", ErrInvalidPatch, lines[1])
+	}
+	return changes, nil
+}
+
+// newUnsupportedPatchHeaderError 报告不支持的文件操作头。
+func newUnsupportedPatchHeaderError(lineNumber int, line string) error {
+	// 1. 返回实际输入和可用操作。
+	return fmt.Errorf(`%w: line %d: unsupported header %q (expected "*** Add File: <path>", "*** Update File: <path>", or "*** Delete File: <path>"; rename/move is not supported)`, ErrInvalidPatch, lineNumber, line)
 }
 
 // parseAdd 解析一个新增文件段。
@@ -377,22 +463,19 @@ func parseAdd(lines []string, header int) (*patchChange, int, error) {
 	// 1. 读取非空文件路径，收集以加号开头的内容行。
 	filePath := strings.TrimSpace(strings.TrimPrefix(lines[header], "*** Add File: "))
 	if filePath == "" {
-		return nil, 0, ErrInvalidPatch
+		return nil, 0, fmt.Errorf("%w: line %d: missing path in %q; use \"*** Add File: <path>\"", ErrInvalidPatch, header+1, lines[header])
 	}
 	change := &patchChange{
 		kind: patchAdd,
 		path: filePath,
 	}
 	index := header + 1
-	for index < len(lines) && !strings.HasPrefix(lines[index], "*** ") {
+	for !strings.HasPrefix(lines[index], "*** ") {
 		if !strings.HasPrefix(lines[index], "+") {
-			return nil, 0, ErrInvalidPatch
+			return nil, 0, fmt.Errorf("%w: line %d: add target %q requires content lines starting with \"+\", got %q", ErrInvalidPatch, index+1, filePath, lines[index])
 		}
 		change.content = append(change.content, lines[index][1:])
 		index++
-	}
-	if index >= len(lines) {
-		return nil, 0, ErrInvalidPatch
 	}
 	return change, index, nil
 }
@@ -402,67 +485,70 @@ func parseUpdate(lines []string, header int) (*patchChange, int, error) {
 	// 1. 读取文件路径并创建更新记录。
 	filePath := strings.TrimSpace(strings.TrimPrefix(lines[header], "*** Update File: "))
 	if filePath == "" {
-		return nil, 0, ErrInvalidPatch
+		return nil, 0, fmt.Errorf("%w: line %d: missing path in %q; use \"*** Update File: <path>\"", ErrInvalidPatch, header+1, lines[header])
 	}
 	change := &patchChange{
 		kind: patchUpdate,
 		path: filePath,
 	}
-	// 2. 按 @@ 读取更新段，分别收集旧行、新行和原始 diff，检查段内容。
+	// 2. 按 @@ 读取更新段，分别收集旧行、新行和原始 diff。
 	index := header + 1
-	for index < len(lines) && !strings.HasPrefix(lines[index], "*** ") {
+	for !strings.HasPrefix(lines[index], "*** ") {
 		if !strings.HasPrefix(lines[index], "@@") {
-			return nil, 0, ErrInvalidPatch
+			return nil, 0, fmt.Errorf(`%w: line %d: expected "@@" block header, got %q`, ErrInvalidPatch, index+1, lines[index])
 		}
+		blockHeader := index
 		section := &patchSection{diffLines: []string{lines[index]}}
 		index++
-		lineCount := 0
-		for index < len(lines) && !strings.HasPrefix(lines[index], "@@") && !strings.HasPrefix(lines[index], "*** ") {
+		for !strings.HasPrefix(lines[index], "@@") && !strings.HasPrefix(lines[index], "*** ") {
 			line := lines[index]
-			if line == "" {
-				return nil, 0, ErrInvalidPatch
-			}
-			switch line[0] {
-			case ' ':
+			switch {
+			case strings.HasPrefix(line, " "):
 				section.oldLines = append(section.oldLines, line[1:])
 				section.newLines = append(section.newLines, line[1:])
-			case '-':
+			case strings.HasPrefix(line, "-"):
 				section.oldLines = append(section.oldLines, line[1:])
 				section.deletedLineCount++
-			case '+':
+			case strings.HasPrefix(line, "+"):
 				section.newLines = append(section.newLines, line[1:])
 				section.addedLineCount++
 			default:
-				return nil, 0, ErrInvalidPatch
+				return nil, 0, fmt.Errorf(`%w: line %d: update line must start with " ", "-", or "+" (use a single space for blank context lines)`, ErrInvalidPatch, index+1)
 			}
 			section.diffLines = append(section.diffLines, line)
-			lineCount++
 			index++
 		}
-		if lineCount == 0 || len(section.oldLines) == 0 {
-			return nil, 0, ErrInvalidPatch
+		if len(section.oldLines) == 0 {
+			return nil, 0, fmt.Errorf("%w: line %d: update target %q block %q needs at least one context or deletion line", ErrInvalidPatch, blockHeader+1, filePath, lines[blockHeader])
 		}
 		change.sections = append(change.sections, section)
 	}
-	if len(change.sections) == 0 || index >= len(lines) {
-		return nil, 0, ErrInvalidPatch
+	if len(change.sections) == 0 {
+		switch next := lines[index]; {
+		case next == "*** End Patch", strings.HasPrefix(next, "*** Add File: "), strings.HasPrefix(next, "*** Update File: "), strings.HasPrefix(next, "*** Delete File: "):
+			return nil, 0, fmt.Errorf(`%w: line %d: expected "@@" block header, got %q`, ErrInvalidPatch, index+1, next)
+		default:
+			return nil, 0, newUnsupportedPatchHeaderError(index+1, next)
+		}
 	}
 	return change, index, nil
 }
 
 // applySections 按顺序应用更新段，返回新内容和各段在原文件中的起始行号。
-func applySections(content string, sections []*patchSection) (string, []int, error) {
+func applySections(filePath, content string, sections []*patchSection) (string, []int, error) {
 	// 1. 顺序查找完整行上下文，记录替换区间和起始行号；找不到时拒绝补丁。
 	replacements := make([]*patchReplacement, 0, len(sections))
 	startLines := make([]int, 0, len(sections))
 	searchCursor := 0
-	outputBytes := len(content)
-	for _, section := range sections {
+	newline := getFileLineEnding(content)
+	content = strings.ReplaceAll(content, "\r\n", "\n")
+	outputBytes := getFileLineBytes(content, newline)
+	for blockIndex, section := range sections {
 		oldText := strings.Join(section.oldLines, "\n")
 		newText := strings.Join(section.newLines, "\n")
 		index := findLineBlock(content, oldText, searchCursor)
 		if index < 0 {
-			return "", nil, ErrPatchRejected
+			return "", nil, fmt.Errorf("%w: update target %q block %d: expected lines not found; call read_file to check the current content", ErrPatchRejected, filePath, blockIndex+1)
 		}
 		startLines = append(startLines, strings.Count(content[:index], "\n")+1)
 		end := index + len(oldText)
@@ -475,11 +561,11 @@ func applySections(content string, sections []*patchSection) (string, []int, err
 			text:  newText,
 		})
 		searchCursor = end
-		outputBytes += len(newText) - (end - index)
+		outputBytes += getFileLineBytes(newText, newline) - getFileLineBytes(content[index:end], newline)
 	}
 	// 2. 检查结果大小，再按替换区间拼接更新后的全文。
 	if outputBytes > maxPatchedFileBytes {
-		return "", nil, ErrPatchRejected
+		return "", nil, fmt.Errorf("%w: update target %q exceeds the 16 MiB file size limit after patching", ErrPatchRejected, filePath)
 	}
 	var updated strings.Builder
 	updated.Grow(outputBytes)
@@ -490,7 +576,7 @@ func applySections(content string, sections []*patchSection) (string, []int, err
 		written = replacement.end
 	}
 	updated.WriteString(content[written:])
-	return updated.String(), startLines, nil
+	return restoreFileLineEnding(updated.String(), newline), startLines, nil
 }
 
 // findLineBlock 从指定位置查找完整行文本块。
@@ -516,16 +602,25 @@ func validatePatchPaths(changes []*patchChange) error {
 	// 1. 逐个校验相对路径，重复路径或父子路径冲突时返回 ErrInvalidPatch，否则保存规范路径。
 	seen := make(map[string]struct{}, len(changes))
 	for _, change := range changes {
-		logical, err := normalizePath(change.path, false)
-		if err != nil {
-			return err
+		if filepath.IsAbs(change.path) || filepath.VolumeName(change.path) != "" || strings.Contains(change.path, `\`) {
+			return fmt.Errorf("%w: path %q must be relative to the workspace root", ErrInvalidPatch, change.path)
+		}
+		if strings.ContainsRune(change.path, 0) {
+			return fmt.Errorf("%w: path %q must not contain NUL", ErrInvalidPatch, change.path)
+		}
+		logical := path.Clean(change.path)
+		if logical == ".." || strings.HasPrefix(logical, "../") {
+			return fmt.Errorf("%w: path %q escapes the workspace root", ErrInvalidPatch, change.path)
+		}
+		if logical == "." {
+			return fmt.Errorf("%w: path %q points to the workspace root, not a file", ErrInvalidPatch, change.path)
 		}
 		if _, exists := seen[logical]; exists {
-			return ErrInvalidPatch
+			return fmt.Errorf("%w: duplicate target path %q", ErrInvalidPatch, logical)
 		}
 		for existing := range seen {
 			if strings.HasPrefix(existing, logical+"/") || strings.HasPrefix(logical, existing+"/") {
-				return ErrInvalidPatch
+				return fmt.Errorf("%w: conflicting paths %q and %q", ErrInvalidPatch, existing, logical)
 			}
 		}
 		seen[logical] = struct{}{}

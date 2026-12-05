@@ -282,6 +282,7 @@ func TestNewConversationConfig(t *testing.T) {
 		{
 			name: "virtual_workspaces_are_separate_per_conversation",
 			run: func(t *testing.T, f *environmentFixture) {
+				f.definitions.Models[0].HarnessToolProfile = defs.HarnessToolProfileCodex
 				f.executors = []executor.Executor{executor.NewVirtualExecutor(executor.NewVirtualExecutorOpt(&defs.ExecutorDefinition{
 					ID:                 "scratch",
 					Kind:               defs.ExecutorKindVirtual,

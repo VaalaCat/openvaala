@@ -804,7 +804,7 @@ func newE2EHarness(t *testing.T, agentName string, startupNotice string, configu
 			t.Fatal(err)
 		}
 	}
-	opt := runtime.NewRuntimeOpt(database.Record(), logs, &runtime.Definitions{
+	opt := runtime.NewRuntimeOpt(database.Record(), logs, database.Log(), &runtime.Definitions{
 		Agents: []*agent.AgentDefinition{{
 			Name:         "assistant",
 			Description:  "主 Agent",

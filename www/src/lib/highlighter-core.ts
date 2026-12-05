@@ -1,3 +1,4 @@
+import { getFenceLanguage } from "./language-id"
 import type { CSSProperties } from "react"
 import type { HighlighterCore, LanguageRegistration } from "shiki/core"
 import { shouldHighlight, type HighlightedLine } from "./highlighter-types"
@@ -43,41 +44,6 @@ const languageLoaders: Record<string, () => Promise<LanguageModule>> = {
   yaml: () => import("shiki/langs/yaml.mjs"),
 }
 
-// 常见别名和文件扩展名对应的语言名，调用方可以直接传扩展名
-const languageAliases: Record<string, string> = {
-  bash: "shellscript",
-  cc: "cpp",
-  cjs: "javascript",
-  cs: "csharp",
-  cts: "typescript",
-  cxx: "cpp",
-  dockerfile: "docker",
-  golang: "go",
-  h: "c",
-  hh: "cpp",
-  hpp: "cpp",
-  htm: "html",
-  js: "javascript",
-  kt: "kotlin",
-  kts: "kotlin",
-  makefile: "make",
-  md: "markdown",
-  mjs: "javascript",
-  mts: "typescript",
-  patch: "diff",
-  properties: "ini",
-  ps1: "powershell",
-  py: "python",
-  rb: "ruby",
-  rs: "rust",
-  sh: "shellscript",
-  shell: "shellscript",
-  svg: "xml",
-  ts: "typescript",
-  yml: "yaml",
-  zsh: "shellscript",
-}
-
 // 全站共用的高亮器，第一次着色时创建
 let highlighterPromise: Promise<HighlighterCore> | undefined
 
@@ -99,7 +65,7 @@ export async function highlightLines(
   text: string,
   lang: string
 ): Promise<HighlightedLine[] | undefined> {
-  const language = languageAliases[lang.toLowerCase()] ?? lang.toLowerCase()
+  const language = getFenceLanguage(lang)
   const loadLanguage = languageLoaders[language]
   if (!loadLanguage || !shouldHighlight(text)) return undefined
   try {

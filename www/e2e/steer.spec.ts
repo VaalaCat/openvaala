@@ -25,6 +25,39 @@ async function queue(page: import("@playwright/test").Page, text: string) {
   await expect(getComposer(page)).toHaveValue("")
 }
 
+test("only_waiting_inputs_appear_in_the_queue", async ({ page, fixture }) => {
+  // 1. 在已订阅的空闲对话发送输入，从发送前到收到回复逐次采样待处理区域。
+  await fixture.openApp(page)
+  await startConversation(page, "准备对话")
+  const messages = getMessages(page)
+  await expect(messages.locator('[data-turn-status="completed"]')).toBeVisible()
+  await fixture.replies({ text: "本轮已开始", hold: true }, { text: "排队输入已消费" })
+  await getComposer(page).fill("直接开轮")
+  const recorder = await page.evaluateHandle(() => {
+    const pendingTexts = new Set<string>()
+    const observer = new MutationObserver(() => {
+      const queue = document.querySelector('section[aria-label="待处理"]')
+      if (queue) pendingTexts.add(queue.textContent ?? "")
+    })
+    observer.observe(document.body, { childList: true, subtree: true })
+    return () => {
+      observer.disconnect()
+      return [...pendingTexts]
+    }
+  })
+  await getComposer(page).press("Enter")
+  await expect(messages.getByText("本轮已开始", { exact: true })).toBeVisible()
+  expect(await recorder.evaluate((stop) => stop())).toEqual([])
+
+  // 2. 当前轮仍在运行时显式排队；当前轮结束，输入离开待处理区并开始下一轮。
+  await queue(page, "等到下一轮")
+  const pending = page.getByRole("region", { name: "待处理", exact: true })
+  await expect(pending.getByText("等到下一轮", { exact: true })).toBeVisible()
+  await fixture.finishHeldReply()
+  await expect(messages.getByText("排队输入已消费", { exact: true })).toBeVisible()
+  await expect(pending).toHaveCount(0)
+})
+
 test(
   "direct_send_queue_join_prioritize_and_stop",
   { tag: "@p0" },

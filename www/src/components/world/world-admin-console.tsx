@@ -1,3 +1,4 @@
+import { SummaryParts } from "@/components/base/summary-parts"
 import {
   useWorldAdminFilters,
   matchesWorldAdminFilters,
@@ -718,8 +719,14 @@ function WorldTokens({
                       {token.id}
                     </OverflowTooltip>
                     <div className="text-caption color-muted">
-                      {token.reusable && t("worldAdmin.reusable") + " · "}
-                      {t("worldAdmin.usedCount", { count: token.used_count })}
+                      <SummaryParts
+                        parts={[
+                          token.reusable && t("worldAdmin.reusable"),
+                          t("worldAdmin.usedCount", {
+                            count: token.used_count,
+                          }),
+                        ]}
+                      />
                     </div>
                   </td>
                   <td>{token.owner}</td>

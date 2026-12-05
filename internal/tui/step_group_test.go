@@ -39,6 +39,18 @@ func TestGetToolMainArgument(t *testing.T) {
 			want:      "internal/tui/tui.go",
 		},
 		{
+			name:      "edit_file_path",
+			tool:      "edit_file",
+			arguments: `{"executor":"sandbox","edits":[{"old_text":"old","new_text":"new"}],"path":"notes.txt"}`,
+			want:      "notes.txt",
+		},
+		{
+			name:      "write_file_path_not_file_contents",
+			tool:      "write_file",
+			arguments: `{"content":"secret file body","path":"notes.txt"}`,
+			want:      "notes.txt",
+		},
+		{
 			name:      "apply_patch_files",
 			tool:      "apply_patch",
 			arguments: patchArguments("*** Begin Patch\n*** Add File: a.go\n+x\n*** Delete File: b.go\n*** End Patch\n"),

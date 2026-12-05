@@ -82,12 +82,12 @@ workspace_directory: ~/notes
 
 ## SSH Executor
 
-远端机器上不需要额外安装东西，大多数 Linux 服务器自带的就够了：
+大多数 Linux 和 macOS 主机已经自带所需工具：
 
 - 开启了 SFTP 子系统的 `sshd`，
-- `bash`、`base64` 和 `setsid`，
+- `bash` 和 `base64`，交互式命令还需要 `ps`，
 - 可写的 `/tmp`，
-- 交互式命令需要 Linux 的 `/proc`；如果插件的 hook 要在那台机器上运行，还需要 `tar`。
+- 如果插件的 hook 要在那台机器上运行，还需要 `tar`。
 
 **认证**只用公钥。OpenVaala 依次尝试：设置了 `identity_file` 就用它，然后是 ssh-agent（`SSH_AUTH_SOCK`）里的密钥，最后（只在没设置 `identity_file` 时）是 `~/.ssh/id_ed25519`、`~/.ssh/id_ecdsa` 和 `~/.ssh/id_rsa`。带口令的私钥没法直接从文件读取，请先加进 ssh-agent。
 

@@ -25,6 +25,7 @@ export type ProviderDraft = {
   protocol: string
   baseURL: string
   apiKey: string
+  harnessToolProfile?: string
   models: string[]
   modelAliases: Record<string, string>
   modelConfigs: Record<string, ProviderModelDraft>
@@ -103,6 +104,7 @@ export function fromProviderConfig(config: ProviderConfig): ProviderDraft {
     protocol: config.protocol || omittedProviderProtocol,
     baseURL: config.base_url,
     apiKey: config.api_key,
+    harnessToolProfile: config.harness_tool_profile,
     models,
     modelAliases: Object.fromEntries(models.map((id) => [id, id])),
     modelConfigs: Object.fromEntries(
@@ -235,6 +237,9 @@ export function toProviderConfig(draft: ProviderDraft): ProviderConfig {
     ...(Object.keys(endpoints).length && { endpoints }),
     ...(headers && { headers }),
     api_key: draft.apiKey.trim(),
+    ...(draft.harnessToolProfile !== undefined && {
+      harness_tool_profile: draft.harnessToolProfile,
+    }),
     models,
   }
 }

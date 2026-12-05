@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
+	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -81,7 +83,7 @@ func (d *Desktop) loadSettingsPage(page string) {
 		d.catalogRequested, d.catalogError = false, nil
 		d.loadProviders()
 	case "executors":
-		d.loadExecutors()
+		d.loadExecutors(d.serverConnection)
 		d.loadExecutorConfigs()
 		d.loadSSHConfigHosts()
 	case "hooks", "skills":
@@ -100,21 +102,25 @@ func (d *Desktop) settingsNavView(c *ui.Context) {
 	t := kit.GetTheme(c)
 	icons := map[string]*ui.SVG{"general": kit.IconSettings, "providers": kit.IconServerCog, "agents": kit.IconBot, "executors": kit.IconTerminal, "hooks": kit.IconWebhook, "skills": kit.IconBookOpen, "world": kit.IconServerCog}
 	ui.Column(c).Fill().Gap(0).Children(func() {
-		kit.HeaderWith(c, d.t("settings"), kit.HeaderOpt{Inset: t.Space(1), Leading: func() {
-			if kit.IconButtonTip(c.Key("settings-back"), kit.IconChevronLeft, d.t("settings.back")).Clicked() {
-				d.navigate("")
-				d.closeSidebarDrawer()
+		kit.PanelTopBar(c, func() ui.Element {
+			return kit.HeaderWith(c, d.t("settings"), kit.HeaderOpt{Inset: t.Space(1), Leading: func() {
+				if kit.IconButtonTip(c.Key("settings-back"), kit.IconChevronLeft, d.t("settings.back")).Clicked() {
+					d.navigate("")
+					d.closeSidebarDrawer()
+				}
+				t.TextRole(ui.Text(c, d.t("settings")).SingleLine().Shrink(1), kit.TextUI)
+			}}, nil)
+		})
+		// 2. 每个页面一行，与对话侧栏共用整宽列表样式。
+		panelListViewport(ui.Scroll(c.Key("settings-nav-list")), 0).Gap(0).Children(func() {
+			for _, page := range settingsPages {
+				title := d.getSettingsPageTitle(page)
+				if kit.PanelListRow(c.Key("settings-nav:"+page), kit.ListRowOpt{Icon: icons[page], Title: title, Selected: page == d.page}).FillWidth().Label(title).Clicked() {
+					d.navigate(page)
+					d.closeSidebarDrawer()
+				}
 			}
-			t.TextRole(ui.Text(c, d.t("settings")).SingleLine().Shrink(1), kit.TextUI)
-		}}, nil)
-		// 2. 每个页面一行。
-		for _, page := range settingsPages {
-			title := d.getSettingsPageTitle(page)
-			if kit.ListRow(c.Key("settings-nav:"+page), kit.ListRowOpt{Icon: icons[page], Title: title, Selected: page == d.page}).FillWidth().Label(title).Clicked() {
-				d.navigate(page)
-				d.closeSidebarDrawer()
-			}
-		}
+		})
 	})
 }
 
@@ -267,8 +273,7 @@ func (d *Desktop) settingsActionsView(c *ui.Context, apply, revert *bool) {
 		}
 	}
 	if d.isWorldDirty() && !d.worldRestarting {
-		t := kit.GetTheme(c)
-		t.TextRole(ui.Text(c, d.t("world.dirty")), kit.TextCaption).TextColor(t.Colors.Muted)
+		kit.RowDescription(c, d.t("world.dirty"))
 		if kit.Button(c, d.t("world.discard")).Disabled(d.worldSaving).Clicked() {
 			*revert = true
 		}
@@ -284,14 +289,21 @@ func (d *Desktop) settingsActionsView(c *ui.Context, apply, revert *bool) {
 
 // reloadConfiguration 请求 serve 重新读取 config.yaml，成功后刷新依赖配置的列表。
 func (d *Desktop) reloadConfiguration() {
+	tab := d.workspace.getRootSessionTab()
 	if d.client == nil {
 		return
 	}
 	client := d.client
+	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 	d.tasks.Go(func() {
-		result, err := client.ReloadConfig(d.ctx)
+		result, err := client.ReloadConfig(ctx)
 		d.window.Update(func() {
-			if d.closed {
+			if err == nil && d.isPooledServer(server) {
+				server.agentsRequested, server.executorsRequested = false, false
+				d.loadAgents(server)
+				d.loadExecutors(server)
+			}
+			if !d.isForegroundServerRequest(server, foreground) {
 				return
 			}
 			if err != nil {
@@ -304,9 +316,7 @@ func (d *Desktop) reloadConfiguration() {
 			}
 			// 配置变了：技能、Agent、Executor 和当前设置页的列表都要重新读取。
 			clear(d.skillCatalogs)
-			d.loadAgents()
-			d.loadExecutors()
-			d.loadModels(d.readingTarget)
+			d.loadModels(tab, tab.getReadingTarget())
 			d.loadSettingsPage(d.page)
 			d.showSuccess(d.t("configuration.reloaded"), detail)
 		})
@@ -361,7 +371,7 @@ func (d *Desktop) keyValueSection(c *ui.Context, title string, rows *[]*keyValue
 	}
 }
 
-// generalSettingsView 即时应用本机外观并非阻塞保存。
+// generalSettingsView 绘制通用设置，即时应用并保存偏好。
 func (d *Desktop) generalSettingsView(c *ui.Context) {
 	// 1. 主题：外观分段、配色下拉；默认配色标「默认」。
 	before := d.preferences
@@ -382,8 +392,8 @@ func (d *Desktop) generalSettingsView(c *ui.Context) {
 		})
 	})
 	// 2. 界面：字体和恢复默认。
-	fontNames := []string{"", "Noto Serif"}
-	fontLabels := []string{kit.FontSans, "Noto Serif"}
+	fontNames := []string{"", kit.FontSans, "Noto Serif"}
+	fontLabels := []string{d.t("font.system"), kit.FontSans, "Noto Serif"}
 	kit.SettingSection(c, d.t("settings.interface"), func() {
 		kit.SettingRow(c, d.t("body.font"), d.t("body.font.hint"), func() {
 			d.settingSelectView(c, "body-font", d.t("body.font"), &d.preferences.BodyFont, kit.SelectOpt{Options: selectOptions(fontNames, fontLabels)})
@@ -413,7 +423,29 @@ func (d *Desktop) generalSettingsView(c *ui.Context) {
 			kit.Switch(c.Key("notify-on-finish"), &d.preferences.NotifyOnFinish, "").Label(d.t("notify.on.finish"))
 		})
 	})
-	if before.Theme != d.preferences.Theme || before.Palette != d.preferences.Palette || before.BodyFont != d.preferences.BodyFont || before.TitleFont != d.preferences.TitleFont || before.Language != d.preferences.Language || before.NotifyOnFinish != d.preferences.NotifyOnFinish {
+	// 4. 过程聚合：分别控制四类条目是否进组。
+	aggregation := &d.preferences.ProcessAggregation
+	ui.Column(c).Gap(kit.GetTheme(c).Space(2)).Children(func() {
+		kit.SettingSection(c, d.t("settings.process.aggregation"), func() {
+			for _, option := range []struct {
+				label   string
+				enabled *bool
+			}{
+				{"settings.process.reasoning", &aggregation.Reasoning},
+				{"settings.process.tools", &aggregation.Tools},
+				{"settings.process.progress.replies", &aggregation.ProgressReplies},
+				{"settings.process.subagent.messages", &aggregation.SubagentMessages},
+			} {
+				label := d.t(option.label)
+				kit.SettingRow(c.Key(option.label), label, "", func() {
+					kit.Switch(c, option.enabled, "").Label(fmt.Sprintf(d.t("settings.process.toggle"), label))
+				})
+			}
+		})
+		kit.RowDescription(c, d.t("settings.process.aggregation.hint"))
+	})
+	// 5. 保存这次改动。
+	if before.Theme != d.preferences.Theme || before.Palette != d.preferences.Palette || before.BodyFont != d.preferences.BodyFont || before.TitleFont != d.preferences.TitleFont || before.Language != d.preferences.Language || before.NotifyOnFinish != d.preferences.NotifyOnFinish || before.ProcessAggregation != d.preferences.ProcessAggregation {
 		d.installMenu()
 		if err := d.savePreferences(); err != nil {
 			d.showToast(kit.ToastOpt{Title: d.t("preferences.were.not.saved"), Description: err.Error(), Kind: kit.ToastError})
@@ -423,10 +455,13 @@ func (d *Desktop) generalSettingsView(c *ui.Context) {
 
 // settingsItemView 绘制一条可展开的设置项：一行 ListRow（名称、来源徽标、说明），点开显示 details。
 func (d *Desktop) settingsItemView(c *ui.Context, key, title, description, source string, raw any, details func()) {
+	if d.settingsExpanded == nil {
+		d.settingsExpanded = make(map[string]bool)
+	}
 	// 1. 展开状态按设置项记在桌面上。
 	t := kit.GetTheme(c)
 	expandedKey := "settings:" + key
-	expanded := d.itemExpanded[expandedKey]
+	expanded := d.settingsExpanded[expandedKey]
 	chevron := kit.IconChevronRight
 	if expanded {
 		chevron = kit.IconChevronDown
@@ -438,15 +473,15 @@ func (d *Desktop) settingsItemView(c *ui.Context, key, title, description, sourc
 			}
 		}}).FillWidth().Label(title)
 		if row.Clicked() {
-			d.itemExpanded[expandedKey] = !expanded
+			d.settingsExpanded[expandedKey] = !expanded
 		}
 		// 2. 详情缩进到标题的文字起点：行首 12 + 图标位 16 + 间距 8。
 		if expanded {
 			ui.Column(c).Gap(t.Space(2)).Padding(t.Space(1), t.Space(3), t.Space(3), t.Space(9)).Background(t.Colors.Editor).Children(func() {
 				details()
-				open := d.itemExpanded["settings-raw:"+key]
-				kit.Disclosure(c, d.t("raw.data"), &open, func() { d.jsonView(c, "raw:"+key, title, raw) })
-				d.itemExpanded["settings-raw:"+key] = open
+				open := d.settingsExpanded["settings-raw:"+key]
+				kit.Disclosure(c, d.t("raw.data"), &open, func() { d.jsonView(c, "raw:"+key, title, raw, kit.JSONOpt{}) })
+				d.settingsExpanded["settings-raw:"+key] = open
 			})
 		}
 	})
@@ -493,7 +528,7 @@ func (d *Desktop) getSkillsAgent() string {
 // skillsSettingsView 列出所选 Agent 可用的 Skill：名称、Executor 徽标、描述，点开看路径。
 func (d *Desktop) skillsSettingsView(c *ui.Context) {
 	// 1. 有 Agent 列表时可以按 Agent 筛选。
-	if d.agentsError == nil && len(d.agents) > 0 {
+	if len(d.agents) > 0 {
 		names := make([]string, len(d.agents))
 		for index, agent := range d.agents {
 			names[index] = agent.Name
@@ -532,11 +567,12 @@ func (d *Desktop) loadReadOnlySettings(page string) {
 	request := d.settingsRequest
 	d.settingsLoading = true
 	client := d.client
+	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 	if page == "hooks" {
 		d.tasks.Go(func() {
-			hooks, err := client.GetHooks(d.ctx)
+			hooks, err := client.GetHooks(ctx)
 			d.window.Update(func() {
-				if d.closed || d.settingsRequest != request {
+				if !d.isForegroundServerRequest(server, foreground) || d.settingsRequest != request {
 					return
 				}
 				d.settingsLoading = false
@@ -548,10 +584,11 @@ func (d *Desktop) loadReadOnlySettings(page string) {
 		})
 		return
 	}
+	agentName := d.getSkillsAgent()
 	d.tasks.Go(func() {
-		skills, err := client.GetSkills(d.ctx, &runtimeclient.GetSkillsRequest{AgentName: d.getSkillsAgent()})
+		skills, err := client.GetSkills(ctx, &runtimeclient.GetSkillsRequest{AgentName: agentName})
 		d.window.Update(func() {
-			if d.closed || d.settingsRequest != request {
+			if !d.isForegroundServerRequest(server, foreground) || d.settingsRequest != request {
 				return
 			}
 			d.settingsLoading = false
@@ -583,25 +620,38 @@ func (d *Desktop) confirmationView(c *ui.Context) {
 		opt.Title, opt.ConfirmLabel, opt.Danger = fmt.Sprintf(d.t("executor.delete.confirm"), d.confirm.ExecutorID), d.t("delete"), true
 	case "withdraw":
 		opt.Title, opt.ConfirmLabel, opt.Danger = fmt.Sprintf(d.t("withdraw.input.confirm"), d.confirm.Name), d.t("withdraw"), true
+	case "rename-project":
+		opt.Title, opt.ConfirmLabel = d.t("sidebar.project.rename"), d.t("rename")
+	case "delete-project":
+		opt.Title, opt.ConfirmLabel, opt.Danger = fmt.Sprintf(d.t("sidebar.project.deleteConfirm"), d.confirm.Name), d.t("delete"), true
 	case "rename":
 		opt.Title, opt.ConfirmLabel = d.t("rename.conversation"), d.t("rename")
 	}
 	// 2. 改名弹窗有标题输入；失败的错误显示在正文里。
-	confirmed := kit.DialogWith(c, &d.confirmOpen, opt, func() {
-		if d.confirm.Kind == "rename" {
-			kit.Field(c, kit.FieldOpt{Label: d.t("title")}, func() ui.Element {
-				return kit.TextInputWith(c.Key("rename"), &d.renameText, kit.InputOpt{}).AutoFocus()
-			})
+	rename := d.confirm.Kind == "rename" || d.confirm.Kind == "rename-project"
+	var body func()
+	if rename || d.confirmError != nil {
+		body = func() {
+			if rename {
+				kit.Field(c, kit.FieldOpt{Label: d.t("title")}, func() ui.Element {
+					return kit.TextInputWith(c.Key("rename"), &d.renameText, kit.InputOpt{}).AutoFocus()
+				})
+			}
+			if d.confirmError != nil {
+				if d.confirm.Kind == "rename-project" || d.confirm.Kind == "delete-project" {
+					kit.FieldMessage(c, kit.MessageError, d.confirmError.Error()).FillWidth().MinWidth(0)
+				} else {
+					d.errorMessageView(c, d.confirmError)
+				}
+			}
 		}
-		if d.confirmError != nil {
-			d.errorMessageView(c, d.confirmError)
-		}
-	})
+	}
+	confirmed := kit.DialogWith(c, &d.confirmOpen, opt, body)
 	if confirmed {
 		d.submitConfirmation()
 	}
 	if !d.confirmOpen {
-		d.confirmError = nil
+		d.confirmError, d.confirmPending = nil, false
 	}
 }
 
@@ -609,6 +659,12 @@ func (d *Desktop) confirmationView(c *ui.Context) {
 func (d *Desktop) submitConfirmation() {
 	// 1. 离开只放弃设置草稿，不丢其他对话输入。
 	request := d.confirm
+	if request.Kind == "close-file-tabs" {
+		d.discardFileTabs(request.closingWorkspace, request.closingTab)
+		d.confirmOpen = false
+		d.confirm = confirmation{}
+		return
+	}
 	if request.Kind == "world-save" || request.Kind == "world-join" {
 		d.saveWorldSettings(request.Kind == "world-join")
 		return
@@ -644,7 +700,7 @@ func (d *Desktop) submitConfirmation() {
 		d.forceSwitchServer(request.ServerID)
 		return
 	}
-	if request.Kind == "navigate" || request.Kind == "navigate-conversation" {
+	if request.Kind == "navigate" || request.Kind == "navigate-conversation" || request.Kind == "navigate-project" {
 		d.worldSaved = nil
 		d.agentDraft = nil
 		d.providerDraft = nil
@@ -655,86 +711,158 @@ func (d *Desktop) submitConfirmation() {
 		switch {
 		case request.Kind == "navigate":
 			d.navigate(request.Page)
+		case request.Kind == "navigate-project":
+			d.startProjectConversation(request.Server, request.Location)
 		case request.Conversation.ID == "":
 			d.openNewConversation()
 		default:
-			d.navigate("")
-			d.openConversation(request.Conversation.ID, request.Conversation.RootSessionID)
+			d.openSidebarConversation(cmp.Or(request.Server, d.serverConnection), request.Conversation)
 		}
 		return
 	}
 	// 2. 写请求捕获弹窗目标，返回错误时不关闭。
 	d.confirmOpen = true
-	if d.client == nil || d.clientStopped {
+	server := cmp.Or(request.Server, d.serverConnection)
+	projectWrite := request.Kind == "rename-project" || request.Kind == "delete-project"
+	if !d.isPooledServer(server) || server.client == nil || server.clientStopped {
 		d.confirmError = runtimeclient.ErrConnectionLost
+		if projectWrite {
+			d.confirmError = d.getProjectOperationError(d.confirmError)
+		}
 		return
 	}
 	d.confirmPending = true
 	d.confirmError = nil
-	client := d.client
+	client, ctx := server.client, cmp.Or(server.ctx, d.ctx)
+	if request.Server == nil {
+		ctx = cmp.Or(d.foregroundCtx, d.ctx)
+	}
+	foreground := d.foregroundRequest
+	d.confirmRequest++
+	requestID := d.confirmRequest
 	title := d.renameText
 	d.tasks.Go(func() {
 		var err error
 		switch request.Kind {
+		case "rename-project":
+			err = client.SetProjectName(ctx, request.Location, strings.TrimSpace(title))
+		case "delete-project":
+			err = client.DeleteProject(ctx, request.Location)
 		case "delete-conversation":
-			err = client.DeleteConversation(d.ctx, &runtimeclient.DeleteConversationRequest{ConversationID: request.Conversation.ID})
+			err = client.DeleteConversation(ctx, &runtimeclient.DeleteConversationRequest{ConversationID: request.Conversation.ID})
 		case "delete-agent":
-			_, err = client.DeleteAgent(d.ctx, request.Name)
+			_, err = client.DeleteAgent(ctx, request.Name)
 		case "delete-provider":
-			_, err = client.DeleteProvider(d.ctx, request.ProviderID)
+			_, err = client.DeleteProvider(ctx, request.ProviderID)
 		case "delete-executor":
-			_, err = client.DeleteExecutor(d.ctx, request.ExecutorID)
+			_, err = client.DeleteExecutor(ctx, request.ExecutorID)
 		case "withdraw":
-			_, err = client.WithdrawInput(d.ctx, request.Conversation.ID, request.ItemID, false)
+			_, err = client.WithdrawInput(ctx, request.Conversation.ID, request.ItemID, false)
 		case "rename":
-			err = client.SetConversationTitle(d.ctx, request.Conversation.ID, title)
+			err = client.SetConversationTitle(ctx, request.Conversation.ID, title)
 		}
-		d.window.Update(func() {
-			if d.closed {
-				return
-			}
-			d.confirmPending = false
-			d.confirmError = err
-			if err != nil {
-				return
-			}
-			d.confirmOpen = false
-			d.loadConversations(true)
-			d.showConfirmationSuccess(request)
-			if request.Kind == "delete-agent" {
-				d.agentDraft = nil
-				if d.newAgent == request.Name {
-					d.newAgent = "default"
-				}
-				if strings.HasPrefix(d.newModel, request.Name+"/") && slices.ContainsFunc(d.agentRows, func(row agentSettingsRow) bool {
-					return row.info.Name == request.Name && row.info.Type.IsExternal()
-				}) {
-					d.newModel, d.newEffort = "", ""
-				}
-				d.loadAgentSettings()
-				d.loadAgents()
-				d.loadModels(d.readingTarget)
-			}
-			if request.Kind == "delete-provider" {
-				d.providerDraft = nil
-				d.providerBaseline = nil
-				d.loadProviders()
-				d.loadModels(d.readingTarget)
-			}
-			if request.Kind == "delete-executor" {
-				d.executorDraft = nil
-				d.executorBaseline = nil
-				d.executorTestSuccess = ""
-				d.executorTestError = nil
-				clear(d.skillCatalogs)
-				d.loadExecutors()
-				d.loadExecutorConfigs()
-			}
-			if request.Kind == "delete-conversation" && d.readingTarget.ConversationID == request.Conversation.ID {
-				d.openConversation(defs.ConversationID(""), "")
-			}
-		})
+		d.window.Update(func() { d.handleConfirmationWriteResult(server, request, requestID, foreground, err) })
 	})
+}
+
+// handleConfirmationWriteResult 接收确认操作的写入结果。
+func (d *Desktop) handleConfirmationWriteResult(server *serverConnection, request confirmation, requestID, foreground uint64, err error) {
+	tab := d.workspace.getRootSessionTab()
+	projectWrite := request.Kind == "rename-project" || request.Kind == "delete-project"
+	// 1. 写入成功后先刷新侧栏，不依赖发起操作的弹窗是否还在。
+	if err == nil {
+		switch request.Kind {
+		case "delete-agent":
+			if d.isPooledServer(server) {
+				server.agentsRequested = false
+				d.loadAgents(server)
+			}
+		case "delete-executor":
+			if d.isPooledServer(server) {
+				server.executorsRequested = false
+				d.loadExecutors(server)
+			}
+		case "rename-project", "delete-project":
+			d.refreshSidebarServer(server, request.Location)
+		case "delete-conversation":
+			key := draftKey{cmp.Or(server.serverID, server.profileID), request.Conversation.ID}
+			if workspace := d.openedConversations[key]; workspace != nil {
+				for terminal := range workspace.terminalTabs {
+					terminal.phase = terminalExited
+					terminal.state.Close()
+				}
+				delete(d.openedConversations, key)
+			}
+			delete(d.parkedDrafts, key)
+			delete(d.preferences.ConversationLayouts[key.ServerID], key.ConversationID)
+			d.savePreferencesWithToast()
+			fallthrough
+		case "rename":
+			d.refreshSidebarServer(server, getSidebarWorkLocation(request.Conversation))
+		}
+	}
+	// 2. 只有仍匹配的弹窗可以关闭或显示错误。
+	if d.closed || d.confirmRequest != requestID || !d.confirmOpen || d.confirm.Kind != request.Kind || d.confirm.Server != request.Server || d.confirm.Location != request.Location || d.confirm.Conversation.ID != request.Conversation.ID || request.Server == nil && (d.serverConnection != server || foreground != d.foregroundRequest) {
+		return
+	}
+	d.confirmPending = false
+	if !d.isPooledServer(server) {
+		err = cmp.Or(err, runtimeclient.ErrConnectionLost)
+	}
+	if projectWrite {
+		d.handleProjectWriteResult(server, request.Location, err)
+		return
+	}
+	d.confirmError = err
+	if err != nil {
+		return
+	}
+	d.confirmOpen = false
+	d.showConfirmationSuccess(request)
+	if request.Kind == "delete-agent" {
+		d.agentDraft = nil
+		if d.newAgent == request.Name {
+			d.newAgent = "default"
+		}
+		if strings.HasPrefix(d.newModel, request.Name+"/") && slices.ContainsFunc(d.agents, func(info runtime.AgentInfo) bool {
+			return info.Name == request.Name && info.Type.IsExternal()
+		}) {
+			d.newModel, d.newEffort = "", ""
+		}
+		d.loadAgentSettings()
+		d.loadModels(tab, tab.getReadingTarget())
+	}
+	if request.Kind == "delete-provider" {
+		d.providerDraft = nil
+		d.providerBaseline = nil
+		d.loadProviders()
+		d.loadModels(tab, tab.getReadingTarget())
+	}
+	if request.Kind == "delete-executor" {
+		d.executorDraft = nil
+		d.executorBaseline = nil
+		d.executorTestSuccess = ""
+		d.executorTestError = nil
+		clear(d.skillCatalogs)
+		d.loadExecutorConfigs()
+	}
+	if request.Kind == "delete-conversation" && server == d.serverConnection && tab.workspace.record.ID == request.Conversation.ID {
+		d.openConversation(defs.ConversationID(""), "")
+	}
+}
+
+// handleProjectWriteResult 更新项目操作对话框；删除遇到新对话时刷新项目。
+func (d *Desktop) handleProjectWriteResult(server *serverConnection, location defs.WorkLocation, err error) {
+	// 1. 写入成功后关闭；其余错误留在对话框内供重试。
+	if err == nil {
+		d.confirmError, d.confirmOpen = nil, false
+		return
+	}
+	d.confirmError = d.getProjectOperationError(err)
+	var rpcErr *runtimeclient.ResponseError
+	if errors.As(err, &rpcErr) && rpcErr.Code == runtimeprotocol.ErrorCodeRuntime && rpcErr.Message == "project still has conversations" {
+		d.refreshSidebarServer(server, location)
+	}
 }
 
 // showConfirmationSuccess 提示弹窗确认的写操作已完成。

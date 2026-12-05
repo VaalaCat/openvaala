@@ -27,6 +27,7 @@ export const cn = createCn({
             "default",
             "muted",
             "subtle",
+            "supporting",
             "primary",
             "destructive",
             "success",

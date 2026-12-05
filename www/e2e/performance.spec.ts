@@ -13,6 +13,7 @@ import {
 for (const list of [
   { name: "unordered", first: "-", second: "-", last: "-", indent: "  " },
   { name: "ordered", first: "1.", second: "2.", last: "3.", indent: "   " },
+  { name: "nested", first: "-", second: "-", last: "-", indent: "    " },
 ]) {
   test(`streaming_${list.name}_list_keeps_height_with_pending_emphasis`, async ({
     page,
@@ -20,7 +21,8 @@ for (const list of [
   }) => {
     // 1. 正文逐字经过半截强调标记、完整强调和真实子列表，最后留下字面量标记。
     const chunkDelayMs = 300
-    const text = `${list.first} 第一项\n${list.second} **第二项**\n${list.indent}- 子项\n${list.last} **`
+    const nested = list.name === "nested" ? "**子项**\n    - **附项**" : "子项"
+    const text = `${list.first} 第一项\n${list.second} **第二项**\n${list.indent}- ${nested}\n${list.last} **`
     await fixture.replies({ text, chunkDelayMs })
     await fixture.openApp(page)
     const recorder = await page.evaluateHandle(() => {
@@ -85,12 +87,12 @@ for (const list of [
     const markdown = turn.locator(".markdown-view")
     await expect(markdown.getByText("第一项", { exact: true })).toBeVisible()
     const second = markdown.getByText("第二项", { exact: true })
-    const nested = markdown.getByText("子项", { exact: true })
+    const child = markdown.getByText("子项", { exact: true })
     await expect(second).toBeVisible()
-    await expect(nested).toBeVisible()
+    await expect(child).toBeVisible()
     await expect(markdown.getByText("**", { exact: true })).toBeVisible()
     const secondBox = (await second.boundingBox())!
-    const nestedBox = (await nested.boundingBox())!
+    const nestedBox = (await child.boundingBox())!
     expect(nestedBox.x).toBeGreaterThan(secondBox.x)
     expect(nestedBox.y).toBeGreaterThan(secondBox.y)
   })

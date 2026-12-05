@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -20,45 +21,52 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+const composerTextInset = 1 // 输入文字相对输入控件左缘的网格单位数。
+
 // composerView 编辑完整 Content 草稿，保留材料、图片及异步提交归属。
-func (d *Desktop) composerView(c *ui.Context) {
+func (d *Desktop) composerView(tab *sessionTab, c *ui.Context) {
 	// 1. 草稿按服务器和对话只保存一份，文本是本次构建的临时编辑值。
-	key := draftKey{d.serverID, d.readingTarget.ConversationID}
-	draft := d.drafts[key]
-	if draft == nil {
-		draft = &conversationDraft{}
-		d.drafts[key] = draft
+	key := draftKey{cmp.Or(d.serverID, d.profileID), tab.workspace.record.ID}
+	if tab.composer.draft == nil {
+		tab.composer.draft = &conversationDraft{}
 	}
-	text := draftText(draft.Content)
+	draft := tab.composer.draft
 	t := kit.GetTheme(c)
-	composer := ui.Column(c.Key("composer")).Shrink(0).Gap(0).Background(t.Colors.Editor).BorderWidth(1, 0, 0, 0).BorderColor(t.Colors.Border)
-	composer.Children(func() {
-		d.pendingInputsView(c)
-		// 2. 输入区背景和上边线铺满中间区，内容列最宽 800 并水平居中；外侧横边距 12 加输入框内边距 4，使输入文字与上方消息列 16 基线对齐。
-		zone := ui.Column(c).Padding(t.Space(2), t.Space(3))
-		// 系统拖放与文件选择使用相同的草稿目标。
-		if files := zone.DroppedFiles(); files != nil {
-			executorID, _ := d.getWorkLocationExecutor()
-			d.addDraftFiles(key, draft, executorID, files)
-		}
-		zone.Children(func() {
-			ui.Row(c).Justify(ui.Center).Children(func() {
-				content := ui.Column(c).Grow(1).Shrink(1).MinWidth(0).MaxWidth(conversationColumnWidth + t.Space(2)).Gap(t.Space(1))
-				content.Children(func() {
-					d.attachmentsView(c, draft)
-					input := d.composerInput(c, key, draft, &text)
-					d.slashCompletionView(c, content, input, draft, text)
-					if draft.Error != "" {
-						ui.Row(c).Gap(t.Space(2)).AlignItems(ui.Center).Padding(0, t.Space(1)).Children(func() {
-							kit.FieldMessage(c, kit.MessageError, draft.Error)
-							if draft.NeedsProvider {
-								if kit.PrimaryButton(c, d.t("onboarding.add")).Clicked() {
-									d.openProviderOnboarding()
+	columnWidth := conversationColumnWidth + 2*t.Space(composerTextInset)
+	outerInset := t.Space(3)
+	ui.Column(c).Shrink(0).Gap(0).Children(func() {
+		// 2. 抽屉在分隔线上方占位，输入区仍绘制原有的全宽背景和上边线。
+		d.pendingInputsView(tab, c, key, outerInset+t.Space(composerTextInset))
+		kit.Divider(c, kit.DividerHorizontal)
+		composer := ui.Column(c.Key("composer")).Shrink(0).Gap(0).Background(t.Colors.Editor)
+		composer.Children(func() {
+			// 2. 输入区背景和上边线铺满中间区，内容列最宽 800 并水平居中；外侧横边距 12 加输入框内边距 4，使输入文字与上方消息列 16 基线对齐。
+			zone := ui.Column(c).Padding(t.Space(2), outerInset)
+			// 系统拖放与文件选择使用相同的草稿目标。
+			if files := zone.DroppedFiles(); files != nil {
+				executorID, _ := d.getWorkLocationExecutor()
+				d.addDraftFiles(key, draft, executorID, files)
+			}
+			zone.Children(func() {
+				ui.Row(c).Justify(ui.Center).Children(func() {
+					content := ui.Column(c).Grow(1).Shrink(1).MinWidth(0).MaxWidth(columnWidth).Gap(t.Space(1))
+					content.Children(func() {
+						text := draftText(draft.Content)
+						d.attachmentsView(tab, c, draft)
+						input := d.composerInput(tab, c, key, draft, &text)
+						d.slashCompletionView(tab, c, content, input, draft, text)
+						if draft.Error != "" {
+							ui.Row(c).Gap(t.Space(2)).AlignItems(ui.Center).Padding(0, t.Space(1)).Children(func() {
+								kit.FieldMessage(c, kit.MessageError, draft.Error)
+								if draft.NeedsProvider {
+									if kit.PrimaryButton(c, d.t("onboarding.add")).Clicked() {
+										d.openProviderOnboarding()
+									}
 								}
-							}
-						})
-					}
-					d.composerToolbar(c, composer, key, draft)
+							})
+						}
+						d.composerToolbar(tab, c, composer, key, draft)
+					})
 				})
 			})
 		})
@@ -66,36 +74,50 @@ func (d *Desktop) composerView(c *ui.Context) {
 }
 
 // attachmentsView 在输入框上方显示附件和可折叠的上下文材料。
-func (d *Desktop) attachmentsView(c *ui.Context, draft *conversationDraft) {
-	// 1. 图片和普通文件共用一行。
-	d.attachmentStrip(c, draft.Content, draft)
+func (d *Desktop) attachmentsView(tab *sessionTab, c *ui.Context, draft *conversationDraft) {
+	// 1. 引用与附件共用正文左缘，随输入宽度换行。上边距与正文的 16pt 左内缩相同。
+	if slices.ContainsFunc(draft.Content, func(p *defs.Content) bool { return p != nil && (p.Reference != nil || p.Image != nil || p.File != nil) }) {
+		t := kit.GetTheme(c)
+		ui.Row(c.Key("composer-chips")).Wrap().MinWidth(0).Padding(t.Space(2), t.Space(composerTextInset), 0).Gap(t.Space(1)).Children(func() {
+			for i, p := range draft.Content {
+				if p == nil {
+					continue
+				}
+				if p.Reference != nil {
+					d.referenceChip(c.Key(i), tab, p, draft)
+				} else if p.Image != nil || p.File != nil {
+					d.attachmentCard(tab, c, p, draft, draft.Files[p])
+				}
+			}
+		})
+	}
 	// 2. 上下文材料折叠显示，展开状态按材料指针记在桌面上。
 	for index, part := range draft.Content {
 		if part != nil && part.Text != nil && part.Text.IsContext {
-			open := d.itemExpanded[fmt.Sprintf("material-%p", part)]
+			open := tab.itemExpanded[fmt.Sprintf("material-%p", part)]
 			kit.Disclosure(c.Key(index), d.t("context.material"), &open, func() {
 				d.outputView(c, d.t("context.material"), d.t("copy.output"), part.Text.Text)
 			})
-			d.itemExpanded[fmt.Sprintf("material-%p", part)] = open
+			tab.itemExpanded[fmt.Sprintf("material-%p", part)] = open
 		}
 	}
 }
 
 // composerInput 绘制消息输入框并处理发送、排队、停止、取回上一条和粘贴附件；text 在输入变化时被改写。
-func (d *Desktop) composerInput(c *ui.Context, key draftKey, draft *conversationDraft, text *string) ui.Element {
+func (d *Desktop) composerInput(tab *sessionTab, c *ui.Context, key draftKey, draft *conversationDraft, text *string) ui.Element {
 	// 1. 占位符和输入内容统一使用界面正文字体，避免键入首字时字号和字体跳变。
 	t := kit.GetTheme(c)
-	area := kit.TextArea(c.Key("composer-text"), text).Label(d.t("message")).Placeholder(d.t("message.skill")).Border(0, ui.Transparent).Background(ui.Transparent).Padding(t.Space(1)).FocusRing(false)
+	area := kit.TextArea(c.Key("composer-text"), text).Label(d.t("message")).Placeholder(d.t("message.skill")).Border(0, ui.Transparent).Background(ui.Transparent).Padding(t.Space(composerTextInset)).FocusRing(false)
 	t.TextRole(area, kit.TextUI)
-	if d.getExternalAgent() != nil {
+	if d.getExternalAgent(tab) != nil {
 		area.Placeholder(d.t("message.command"))
 	}
-	input := area.Lines(2, 8).Bind(&d.composerHandle)
-	_, d.composerCaret = input.TextAnchorCaret()
-	if d.composerCaretRequested {
-		input.SetTextSelection(d.composerRequestedCaret, d.composerRequestedCaret)
-		d.composerCaret = d.composerRequestedCaret
-		d.composerCaretRequested = false
+	input := area.Lines(2, 8).Bind(&tab.composer.composerHandle)
+	_, tab.composer.composerCaret = input.TextAnchorCaret()
+	if tab.composer.composerCaretRequested {
+		input.SetTextSelection(tab.composer.composerRequestedCaret, tab.composer.composerRequestedCaret)
+		tab.composer.composerCaret = tab.composer.composerRequestedCaret
+		tab.composer.composerCaretRequested = false
 	}
 	input.OnPaste(func(_ string) bool {
 		if files, _ := mygo.Clipboard.ReadFiles(); len(files) > 0 {
@@ -119,29 +141,29 @@ func (d *Desktop) composerInput(c *ui.Context, key draftKey, draft *conversation
 		}
 		switch {
 		case k.Key == ui.KeyEnter && k.Mods == 0:
-			d.submitDraft(key, session.SessionInputModeSteer)
+			d.submitDraft(tab, key, session.SessionInputModeSteer)
 			return true
 		// 手测：真实按 Ctrl+Enter（macOS 是 Command+Enter）。Turn 运行中且输入框有内容时，消息进入排队区而不是插队，
 		// 同时排队按钮的提示文字显示同一个快捷键；Turn 空闲时按它与 Enter 一样直接发送。
 		case k.Key == ui.KeyEnter && k.Mods == ui.Cmd:
-			d.submitDraft(key, session.SessionInputModeNormal)
+			d.submitDraft(tab, key, session.SessionInputModeNormal)
 			return true
 		// 2. 有运行中的 Turn 且输入框为空时，Escape 停止它。
-		case k.Key == ui.KeyEscape && k.Mods == 0 && d.getSessionInfo().ActiveTurnID != "" && !isContentPresent(draft.Content):
+		case k.Key == ui.KeyEscape && k.Mods == 0 && tab.getSessionInfo().ActiveTurnID != "" && !isContentPresent(draft.Content):
 			d.interruptTurn(key.ConversationID)
 			return true
 		// 3. 输入框为空或内容还是上次取回的原样时，Up 取回更早的一条自己发的消息。
-		case k.Key == ui.KeyUp && k.Mods == 0 && (k.Text() == "" || k.Text() == d.recalledMessage):
-			offset := d.recalledOffset + 1
+		case k.Key == ui.KeyUp && k.Mods == 0 && (k.Text() == "" || k.Text() == tab.composer.recalledMessage):
+			offset := tab.composer.recalledOffset + 1
 			if k.Text() == "" {
 				offset = 1
 			}
-			previous, found := getPreviousUserMessage(d.items, offset)
+			previous, found := getPreviousUserMessage(tab.items, offset)
 			if !found {
 				return false
 			}
-			d.recalledOffset, d.recalledMessage = offset, previous
-			d.composerRequestedCaret, d.composerCaretRequested = len([]rune(previous)), true
+			tab.composer.recalledOffset, tab.composer.recalledMessage = offset, previous
+			tab.composer.composerRequestedCaret, tab.composer.composerCaretRequested = len([]rune(previous)), true
 			k.SetText(previous)
 			draft.Content = replaceDraftText(draft.Content, previous)
 			return true
@@ -152,19 +174,19 @@ func (d *Desktop) composerInput(c *ui.Context, key draftKey, draft *conversation
 		draft.Content = replaceDraftText(draft.Content, *text)
 	}
 	// 先处理本帧的输入变化，再把焦点交给输入框，避免同一帧写入的文字被焦点切换吞掉。
-	if d.composerFocusRequested {
+	if tab.composer.composerFocusRequested {
 		input.Focus()
-		d.composerFocusRequested = false
+		tab.composer.composerFocusRequested = false
 	}
 	return input
 }
 
 // slashCompletionView 在光标所在的词以 / 开头时，于输入区上方显示技能补全浮层；选中后把该词换成 /name。
-func (d *Desktop) slashCompletionView(c *ui.Context, anchor, input ui.Element, draft *conversationDraft, text string) {
+func (d *Desktop) slashCompletionView(tab *sessionTab, c *ui.Context, anchor, input ui.Element, draft *conversationDraft, text string) {
 	// 1. 只在输入框有焦点且光标所在的词以 / 开头时打开，同一来源的技能只请求一次。
-	query, isSlash := getSlashQuery(text, d.composerCaret)
-	key := getSkillCatalogKey(d.readingTarget.ConversationID, d.newAgent, d.newExecutor, d.newDirectory)
-	agent := d.getExternalAgent()
+	query, isSlash := getSlashQuery(text, tab.composer.composerCaret)
+	key := getSkillCatalogKey(tab.workspace.record.ID, d.newAgent, d.newExecutor, d.newDirectory)
+	agent := d.getExternalAgent(tab)
 	opt := kit.CompletionOpt{Open: isSlash && input.Focused(), Empty: d.t("no.matching.skills")}
 	var matches []skill.SkillInfo
 	if opt.Open {
@@ -173,13 +195,10 @@ func (d *Desktop) slashCompletionView(c *ui.Context, anchor, input ui.Element, d
 		if agent != nil {
 			opt.Empty = d.t("no.matching.commands")
 			var commands []skill.SkillInfo
-			for _, cmd := range d.externalCommands {
+			for _, cmd := range tab.externalCommands {
 				commands = append(commands, skill.SkillInfo{Name: cmd.Name, Description: cmd.Description})
 			}
-			matches = append(matches, getSkillMatches(commands, query)...)
-			if len(matches) == 0 {
-				opt.Open = false
-			}
+			matches = getSkillMatches(commands, query)
 		} else {
 			catalog := d.loadSkillCatalog(key)
 			matches = getSkillMatches(catalog.Skills, query)
@@ -187,6 +206,13 @@ func (d *Desktop) slashCompletionView(c *ui.Context, anchor, input ui.Element, d
 			if catalog.Err != nil {
 				opt.Error = d.getErrorMessage(catalog.Err)
 			}
+			if tab.workspace.record.ID != "" && strings.TrimSpace(text) == "/"+query && strings.HasPrefix("compact", query) {
+				matches = slices.DeleteFunc(matches, func(m skill.SkillInfo) bool { return m.Name == "compact" })
+				matches = append([]skill.SkillInfo{{Name: "compact", Description: d.t("compact.description")}}, matches...)
+			}
+		}
+		if agent != nil && len(matches) == 0 {
+			opt.Open = false
 		}
 	} else if catalog := d.skillCatalogs[key]; catalog != nil && catalog.Err != nil {
 		// 2. 失败的结果不缓存，下次再输入 / 时重试。
@@ -196,6 +222,8 @@ func (d *Desktop) slashCompletionView(c *ui.Context, anchor, input ui.Element, d
 		icon := kit.IconBookOpen
 		if agent != nil {
 			icon = agentBrandIcon(agent.Icon)
+		} else if match.Name == "compact" {
+			icon = kit.IconFold
 		}
 		opt.Items = append(opt.Items, kit.CompletionItem{Icon: icon, Title: "/" + match.Name, Description: getSingleLine(match.Description)})
 	}
@@ -204,24 +232,24 @@ func (d *Desktop) slashCompletionView(c *ui.Context, anchor, input ui.Element, d
 	if selected < 0 || selected >= len(matches) {
 		return
 	}
-	value, caret := insertSlashSkillAt(text, matches[selected].Name, d.composerCaret)
+	value, caret := insertSlashSkillAt(text, matches[selected].Name, tab.composer.composerCaret)
 	draft.Content = replaceDraftText(draft.Content, value)
-	d.composerRequestedCaret, d.composerCaretRequested = caret, true
-	d.composerFocusRequested = true
+	tab.composer.composerRequestedCaret, tab.composer.composerCaretRequested = caret, true
+	tab.composer.composerFocusRequested = true
 	c.AnimationFrame()
 }
 
 // composerToolbar 绘制输入区底部：添加附件在左，会话控件、排队和发送（或停止）在右。
-func (d *Desktop) composerToolbar(c *ui.Context, composer ui.Element, key draftKey, draft *conversationDraft) {
+func (d *Desktop) composerToolbar(tab *sessionTab, c *ui.Context, composer ui.Element, key draftKey, draft *conversationDraft) {
 	t := kit.GetTheme(c)
-	ui.Row(c).Gap(t.Space(1)).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).Gap(t.Space(1)).AlignItems(ui.Center).Children(kit.IconButtonGroup(c, kit.IconButtonRegular, func() {
 		if kit.IconButtonTip(c, kit.IconPlus, d.t("add.files")).Clicked() {
 			d.chooseFiles(key, draft)
 		}
 		ui.Spacer(c)
-		d.sessionControls(c, composer)
-		running := d.getSessionInfo().ActiveTurnID != ""
-		canSend := d.connectionState == runtimeclient.ConnectionConnected && !draft.Pending && draft.filesReady() && isContentPresent(draft.Content) && d.isDraftTargetReady(key)
+		d.sessionControls(tab, c, composer)
+		running := tab.getSessionInfo().ActiveTurnID != ""
+		canSend := d.connectionState == runtimeclient.ConnectionConnected && !draft.Pending && draft.filesReady() && isContentPresent(draft.Content) && d.isDraftTargetReady(tab, key)
 		queueVisible := running && isContentPresent(draft.Content)
 		// 排队按钮只在运行中且有内容时出现，宽度动画展开。
 		queueSlot := ui.Box(c.Key("queue-entry")).ClipX().Disabled(!queueVisible)
@@ -236,34 +264,21 @@ func (d *Desktop) composerToolbar(c *ui.Context, composer ui.Element, key draftK
 				queue := kit.IconButton(c, kit.IconListEnd, d.t("queue")).Disabled(!canSend || !queueVisible)
 				kit.Tooltip(c, queue, fmt.Sprintf(d.t("queue.hint"), getQueueShortcut()))
 				if queue.Clicked() {
-					d.submitDraft(key, session.SessionInputModeNormal)
+					d.submitDraft(tab, key, session.SessionInputModeNormal)
 				}
 			}
 		})
-		if running && !isContentPresent(draft.Content) {
-			stop := kit.DangerButton(c.Key("send-stop"), "").Size(t.Metrics.ControlHeight, t.Metrics.ControlHeight).Padding(0).Justify(ui.Center).AlignItems(ui.Center).Label(d.t("stop")).Disabled(d.connectionState != runtimeclient.ConnectionConnected)
-			stop.Children(func() { ui.Icon(c, kit.IconStop).Size(16, 16) })
-			kit.Tooltip(c, stop, fmt.Sprintf(d.t("stop.hint"), "Esc"))
-			if stop.Clicked() {
-				d.interruptTurn(key.ConversationID)
-			}
-			return
-		}
-		label := d.t("send")
-		if draft.Pending {
-			label = d.t("sending")
-		}
-		sendButton := kit.Button
-		if canSend {
-			sendButton = kit.PrimaryButton
-		}
-		send := sendButton(c.Key("send-stop"), "").Size(t.Metrics.ControlHeight, t.Metrics.ControlHeight).Padding(0).Justify(ui.Center).AlignItems(ui.Center).Label(label).Disabled(!canSend)
-		send.Children(func() { ui.Icon(c, kit.IconArrowUp).Size(16, 16) })
+		// 3. 同一位置显示发送或停止；禁用时都退回无底色的次要图标。
+		stopping := running && !isContentPresent(draft.Content)
+		icon, label, tone, enabled := kit.IconArrowUp, d.t("send"), kit.IconButtonPrimary, canSend
 		hint := fmt.Sprintf(d.t("send.hint"), "Enter")
-		if draft.Pending {
-			hint = d.t("sending")
-		}
-		if !d.isDraftTargetReady(key) {
+		if stopping {
+			icon, label, tone, enabled = kit.IconStop, d.t("stop"), kit.IconButtonDanger, d.connectionState == runtimeclient.ConnectionConnected
+			hint = fmt.Sprintf(d.t("stop.hint"), "Esc")
+		} else if draft.Pending {
+			label = d.t("sending")
+			hint = label
+		} else if !d.isDraftTargetReady(tab, key) {
 			hint = d.t("loading.history")
 		}
 		if d.connectionState != runtimeclient.ConnectionConnected {
@@ -272,50 +287,65 @@ func (d *Desktop) composerToolbar(c *ui.Context, composer ui.Element, key draftK
 		if d.connectionError != nil {
 			hint = d.getConnectionTooltip()
 		}
-		kit.Tooltip(c, send, hint)
-		if send.Clicked() {
-			d.submitDraft(key, session.SessionInputModeSteer)
+		button := kit.IconButtonWith(c.Key("send-stop"), icon, label, kit.IconButtonOpt{Tone: tone, Tooltip: hint}).Disabled(!enabled)
+		if button.Clicked() {
+			if stopping {
+				d.interruptTurn(key.ConversationID)
+			} else {
+				d.submitDraft(tab, key, session.SessionInputModeSteer)
+			}
 		}
-	})
+	}))
 }
 
 // isDraftTargetReady 草稿能否发往新对话或已订阅的会话？外部历史恢复期间输入照常入队。
-func (d *Desktop) isDraftTargetReady(key draftKey) bool {
-	return key.ConversationID == "" || d.readingReady || d.historyRestoring
+func (d *Desktop) isDraftTargetReady(tab *sessionTab, key draftKey) bool {
+	return (d.opening == nil || d.opening.tab.workspace.server != d.serverConnection) && key.ConversationID == tab.workspace.record.ID && (key.ConversationID == "" || tab.readingReady || tab.historyRestoring)
 }
 
 // submitDraft 提交原草稿快照，成功只移除实际发送部分。
-func (d *Desktop) submitDraft(key draftKey, mode session.SessionInputMode) {
+func (d *Desktop) submitDraft(tab *sessionTab, key draftKey, mode session.SessionInputMode) {
 	// 1. 捕获完整内容和创建参数，禁止重复 pending 提交。
-	draft := d.drafts[key]
-	if draft == nil || draft.Pending || !draft.filesReady() || !isContentPresent(draft.Content) || d.client == nil || d.connectionState != runtimeclient.ConnectionConnected || !d.isDraftTargetReady(key) {
+	draft := tab.composer.draft
+	if draft == nil || draft.Pending || !draft.filesReady() || !isContentPresent(draft.Content) || d.client == nil || d.connectionState != runtimeclient.ConnectionConnected || !d.isDraftTargetReady(tab, key) {
+		return
+	}
+	if len(draft.Content) == 1 && isDraftText(draft.Content[0]) && strings.TrimSpace(draft.Content[0].Text.Text) == "/compact" && d.getExternalAgent(tab) == nil {
+		if reason := d.compactDisabledReason(tab); reason != "" {
+			draft.Error = reason
+			return
+		}
+		d.compactContext(tab)
+		draft.Content = nil
+		draft.Error = ""
+		tab.composer.composerFocusRequested = true
 		return
 	}
 	draft.Pending = true
 	draft.Error, draft.NeedsProvider = "", false
-	d.composerFocusRequested = true
+	tab.composer.composerFocusRequested = true
 	sent := slices.Clone(draft.Content)
-	client := d.client
-	executorID, _ := d.getWorkLocationExecutor()
+	server, client := d.serverConnection, d.client
+	executorID, directory := d.getWorkLocationExecutor()
 	staged := map[*defs.Content][]byte{}
 	for part, file := range draft.Files {
 		if file.data != nil {
 			staged[part] = file.data
 		}
 	}
-	requestID := d.readingTarget.Request
+	requestID := tab.readingRequest
 	var ref defs.ModelRef
 	if d.newModel != "" {
 		ref, _ = defs.ParseModelRef(d.newModel)
 	}
 	create := runtimeclient.CreateConversationRequest{AgentName: d.newAgent, Model: defs.ModelSelection{Ref: ref, ReasoningEffort: d.newEffort}, ExecutorSettings: defs.ExecutorSettings{DefaultExecutorID: d.newExecutor, WorkspaceDirectories: map[string]string{d.newExecutor: d.newDirectory}}}
-	if d.getExternalAgent() != nil {
+	if d.getExternalAgent(tab) != nil {
 		create.Model.ReasoningEffort = ""
-		if d.externalOptions != nil {
+		if tab.externalOptions != nil {
 			create.InitialOptions = slices.Clone(d.draftOptions)
 		}
 	}
-	if d.externalCapabilities != nil && !d.externalCapabilities.SupportsSteer && mode == session.SessionInputModeSteer && d.getSessionInfo().ActiveTurnID != "" {
+	if tab.externalCapabilities != nil && !tab.externalCapabilities.SupportsSteer && mode == session.SessionInputModeSteer && tab.getSessionInfo().ActiveTurnID != "" {
 		mode = session.SessionInputModeInterrupt
 	}
 	// 2. 创建成功即迁移草稿身份；首次提交失败仍留在真实对话。
@@ -342,11 +372,15 @@ func (d *Desktop) submitDraft(key draftKey, mode session.SessionInputMode) {
 						return
 					}
 					newKey := draftKey{key.ServerID, created.ID}
-					d.drafts[newKey] = draft
-					delete(d.drafts, key)
-					if d.readingTarget.Request == requestID {
-						d.conversation = created
-						d.openConversation(created.ID, created.RootSessionID)
+					d.parkedDrafts[newKey] = draft
+					if tab.composer.draft == draft {
+						tab.composer.draft = nil
+					}
+					if d.parkedDrafts[key] == draft {
+						delete(d.parkedDrafts, key)
+					}
+					if d.serverConnection == server && d.getSelectedReadingTarget().Request == requestID {
+						d.openConversation(created.ID, created.RootSessionID, created)
 					}
 				})
 			}
@@ -386,7 +420,7 @@ func (d *Desktop) submitDraft(key draftKey, mode session.SessionInputMode) {
 			if err != nil {
 				draft.Error, draft.NeedsProvider = d.getErrorMessage(err), isNoModelError(err)
 				if resolveFailed {
-					draft.Error = d.t("directory.invalid") + "：" + getDirectoryErrorDetail(err)
+					draft.Error = fmt.Sprintf(d.t("label.detail"), d.t("directory.invalid"), getDirectoryErrorDetail(err))
 				}
 				if errors.Is(err, runtimeclient.ErrConnectionLost) {
 					draft.Error = d.t("result.not.confirmed.check.the.latest.conversation.before.sending.again")
@@ -395,81 +429,125 @@ func (d *Desktop) submitDraft(key draftKey, mode session.SessionInputMode) {
 			}
 			draft.Content = removeSentContent(draft.Content, sent)
 			draft.Error, draft.NeedsProvider = "", false
-			d.loadConversations(true)
+			d.refreshSidebarServer(server, defs.WorkLocation{ExecutorID: executorID, Directory: directory})
 		})
 	})
 }
 
-// pendingInputsView 在输入区上方显示排队栏；展开后逐条列出服务端队列，操作携带原对话、输入和轮次。
-func (d *Desktop) pendingInputsView(c *ui.Context) {
-	// 1. 不在本地猜测消费或删除队列行；没有排队输入时不占高度。
-	if len(d.pendingInputs.Inputs) == 0 {
+// pendingInputsView 在输入区上沿显示可折叠抽屉和最多三行高的列表。
+func (d *Desktop) pendingInputsView(tab *sessionTab, c *ui.Context, key draftKey, columnInset float32) {
+	// 1. 折叠跟随对话视图；没有排队输入时不占高度。
+	inputs := tab.pendingInputs.Inputs
+	if len(inputs) == 0 {
 		return
 	}
 	t := kit.GetTheme(c)
-	ui.Column(c.Key("queue-bar")).Gap(0).Background(t.Colors.Panel).BorderWidth(0, 0, 1, 0).BorderColor(t.Colors.BorderSubtle).Children(func() {
-		// 2. 28 高的活动栏：文字在 x=16，展开箭头在行尾。
-		label := fmt.Sprintf(d.t("queued.count"), len(d.pendingInputs.Inputs))
-		toggle := ui.ButtonBase(c).Height(t.Metrics.ControlHeight).Padding(0, t.Space(4)).Gap(t.Space(2)).Justify(ui.Start).AlignItems(ui.Center).Radius(0).Label(label)
-		background := ui.Transparent
-		if toggle.Pressed() {
-			background = t.Colors.Active
-		} else if toggle.Hovered() {
-			background = t.Colors.Hover
-		}
-		toggle.Background(background)
-		toggle.Children(func() {
-			ui.Text(c, label).SingleLine().TextColor(t.Colors.Muted)
-			ui.Spacer(c)
-			chevron := kit.IconChevronRight
-			if d.queueExpanded {
-				chevron = kit.IconChevronDown
-			}
-			ui.Icon(c, chevron).Size(16, 16).Shrink(0).TextColor(t.Colors.Muted)
-		})
-		if toggle.Clicked() {
-			d.queueExpanded = !d.queueExpanded
-		}
-		if !d.queueExpanded {
-			return
-		}
-		// 3. 展开后每条输入一行，沿用取回、插队、撤回动作。
-		for _, input := range d.pendingInputs.Inputs {
-			ui.Row(c.Key(input.ItemID)).Height(t.Metrics.ControlHeight).Padding(0, t.Space(1), 0, t.Space(4)).Gap(t.Space(1)).AlignItems(ui.Center).Children(func() {
-				label := input.Preview
-				if input.ImageCount > 0 {
-					label += fmt.Sprintf(" [▧ %d]", input.ImageCount)
+	ui.Row(c).Padding(0, columnInset).Justify(ui.Center).Children(func() {
+		// 上沿和两侧由抽屉画，下沿复用输入区贯穿整宽的分隔线。
+		inset := t.MenuPadding()
+		queue := ui.Column(c.Key(key)).Grow(1).Shrink(1).MinWidth(0).MaxWidth(conversationColumnWidth).
+			Padding(inset-1, inset-1, inset, inset-1).Gap(0)
+		queue.Background(t.Colors.Editor).Radius(t.Metrics.Radius, t.Metrics.Radius, 0, 0).BorderWidth(1, 1, 0, 1).BorderColor(t.Colors.Border)
+		collapsed := ui.Local(queue, "collapsed", func() bool { return false })
+		queue.Children(func() {
+			// 2. 标题沿用过程行的图标和文字列。
+			label := fmt.Sprintf(d.t("queued.count"), len(inputs))
+			toggle := kit.StyleInlineListRow(c, ui.ButtonBase(c).Label(label).Expanded(!*collapsed))
+			toggle.Children(func() {
+				chevron := kit.IconChevronDown
+				if *collapsed {
+					chevron = kit.IconChevronRight
 				}
-				preview := ui.Text(c, label).SingleLine().Grow(1)
-				full, _ := c.MeasureText(0, ui.Span{Text: label})
-				if preview.Bounds().W > 0 && full > preview.Bounds().W {
+				kit.ListRowIconSlot(c).Children(func() {
+					ui.Icon(c, chevron).Size(kit.IconSizeDefault, kit.IconSizeDefault).TextColor(t.Colors.Muted)
+				})
+				t.TextRole(ui.Text(c, label).SingleLine(), kit.TextUI).TextColor(t.Colors.Muted)
+			})
+			if toggle.Clicked() {
+				*collapsed = !*collapsed
+			}
+			if *collapsed {
+				return
+			}
+			// 3. 队列超出三行时只滚动条目，标题和输入框位置不变。
+			const maxVisibleInputs = 3
+			steerTurnID := tab.pendingInputs.SteerTurnID
+			if tab.externalCapabilities != nil && !tab.externalCapabilities.SupportsSteer {
+				steerTurnID = ""
+			}
+			turnID := tab.getSessionInfo().ActiveTurnID
+			ui.Scroll(c).Height(float32(min(len(inputs), maxVisibleInputs)) * t.Metrics.ControlHeight).Shrink(0).Gap(0).Children(func() {
+				for _, input := range inputs {
+					d.pendingInputRow(tab, c.Key(input.ItemID), input, steerTurnID, turnID)
+				}
+			})
+		})
+	})
+}
+
+// pendingInputRow 绘制单行预览、补充和图片信息，以及可取回或移动该输入的操作。
+func (d *Desktop) pendingInputRow(tab *sessionTab, c *ui.Context, input session.PendingInput, steerTurnID, turnID defs.TurnID) {
+	t := kit.GetTheme(c)
+	row := kit.StyleInlineListRow(c, ui.Row(c))
+	row.Children(func() {
+		// 1. 预览和辅助信息沿用标题的文字起点。
+		kit.ListRowIconSlot(c)
+		ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Gap(t.Space(2)).AlignItems(ui.Center).Children(func() {
+			label := input.Preview
+			if label == "" && input.ImageCount == 0 {
+				label = d.t("message")
+			}
+			if label != "" {
+				preview := kit.RowTitle(c, label).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+				full, _ := c.MeasureText(0, ui.Span{Text: label, Font: t.Typography.Font, Size: t.Typography.BodySize, Weight: 400})
+				if width := preview.Bounds().W; width > 0 && full > width {
 					kit.Tooltip(c, preview, label)
 				}
-				if kit.Button(c, d.t("retrieve")).Clicked() {
-					d.queueAction("retrieve", input.ItemID, "")
+			}
+			if input.IsSteer {
+				t.TextRole(ui.Text(c, d.t("pending.steer")).SingleLine().Shrink(0), kit.TextCaption).TextColor(t.Colors.Muted)
+			}
+			if input.ImageCount > 0 {
+				ui.Row(c).Shrink(0).Gap(t.Space(1)).AlignItems(ui.Center).Children(func() {
+					ui.Icon(c, kit.IconImage).Size(kit.IconSizeDefault, kit.IconSizeDefault).TextColor(t.Colors.Muted)
+					t.TextRole(ui.Text(c, fmt.Sprintf(d.t("pending.images"), input.ImageCount)).SingleLine().Shrink(0), kit.TextCaption).TextColor(t.Colors.Muted)
+				})
+			}
+		})
+		// 2. 操作始终占位，光标或键盘焦点进入时只改变可见性。
+		ui.Row(c).Shrink(0).Gap(t.Space(1)).AlignItems(ui.Center).Children(kit.IconButtonGroup(c, kit.IconButtonCompact, func() {
+			retrieve := kit.IconButtonTip(c.Key("retrieve"), kit.IconPencil, d.t("retrieve"))
+			if retrieve.Clicked() {
+				d.queueAction(tab, "retrieve", input.ItemID, "")
+			}
+			buttons := []ui.Element{retrieve}
+			if !input.IsSteer && steerTurnID != "" {
+				steer := kit.IconButtonTip(c.Key("steer"), kit.IconArrowUp, d.t("join.this.turn"))
+				if steer.Clicked() {
+					d.queueAction(tab, "steer", input.ItemID, steerTurnID)
 				}
-				items := []kit.MenuItem{}
-				if d.pendingInputs.SteerTurnID != "" && !input.IsSteer {
-					items = append(items, kit.MenuItem{Title: d.t("join.this.turn"), OnSelect: func() { d.queueAction("steer", input.ItemID, d.pendingInputs.SteerTurnID) }})
-				}
-				if turnID := d.getSessionInfo().ActiveTurnID; turnID != "" && !input.IsSteer {
-					items = append(items, kit.MenuItem{Title: d.t("prioritize"), OnSelect: func() { d.queueAction("prioritize", input.ItemID, turnID) }})
-				}
-				items = append(items, kit.MenuItem{Separator: true}, kit.MenuItem{Title: d.t("withdraw"), Danger: true, OnSelect: func() {
-					d.confirm = confirmation{Kind: "withdraw", Conversation: d.conversation, ItemID: input.ItemID, Name: input.Preview}
-					d.confirmOpen = true
-				}})
-				d.handleMenuClosed(kit.MenuButton(c, kit.IconButtonTip(c, kit.IconEllipsis, d.t("pending.actions")), items))
-			})
-		}
+				buttons = append(buttons, steer)
+			}
+			var items []kit.MenuItem
+			if !input.IsSteer && turnID != "" {
+				items = append(items, kit.MenuItem{Title: d.t("prioritize"), Secondary: true, OnSelect: func() { d.queueAction(tab, "prioritize", input.ItemID, turnID) }}, kit.MenuItem{Separator: true})
+			}
+			items = append(items, kit.MenuItem{Title: d.t("withdraw"), Secondary: true, OnSelect: func() {
+				d.confirm = confirmation{Kind: "withdraw", Conversation: tab.workspace.record, ItemID: input.ItemID, Name: input.Preview}
+				d.confirmOpen = true
+			}})
+			menu := kit.IconButtonTip(c.Key("actions"), kit.IconEllipsis, d.t("pending.actions"))
+			d.handleMenuClosed(tab, kit.MenuButton(c, menu, items))
+			kit.RevealListRowActions(row, append(buttons, menu)...)
+		}))
 	})
 }
 
 // resendTurn 把该 Turn 的用户输入原样重新提交到当前对话。
-func (d *Desktop) resendTurn(turnID defs.TurnID) {
+func (d *Desktop) resendTurn(tab *sessionTab, turnID defs.TurnID) {
 	// 1. 取该 Turn 的用户消息内容；找不到时没有可重发的输入。
 	var content []*defs.Content
-	for _, view := range d.items {
+	for _, view := range tab.items {
 		if view.Item.TurnID == turnID && isUserMessage(view.Item) {
 			content = slices.Clone(view.Item.Message.Content)
 			break
@@ -479,7 +557,7 @@ func (d *Desktop) resendTurn(turnID defs.TurnID) {
 		return
 	}
 	// 2. 失败只提示，不改动草稿。
-	conversationID, client := d.readingTarget.ConversationID, d.client
+	conversationID, client := tab.workspace.record.ID, d.client
 	d.tasks.Go(func() {
 		_, err := client.SubmitInput(d.ctx, &runtimeclient.SubmitInputRequest{ConversationID: conversationID, Mode: session.SessionInputModeSteer, Content: content})
 		d.window.Update(func() {
@@ -491,18 +569,19 @@ func (d *Desktop) resendTurn(turnID defs.TurnID) {
 }
 
 // exportConversation 把已加载的 Item 导出为 Markdown，写入用户在保存对话框里选的文件。
-func (d *Desktop) exportConversation(conv defs.Conversation) {
+func (d *Desktop) exportConversation(tab *sessionTab, conv defs.Conversation) {
 	// 1. 导出内容取窗口线程当下已加载的 Item。
 	// 手测（macOS 真机）：对话菜单或命令面板选「导出为 Markdown」，应弹出系统保存对话框，默认文件名是对话标题加 .md；
 	// 选位置确认后出现「已导出」通知并带路径，文件内容是整段对话；在对话框里点取消不应出现任何提示。
 	title := conversationTitle(conv)
-	markdown := buildMarkdownExport(title, d.t("you"), d.t("assistant"), d.items)
+	markdown := buildMarkdownExport(title, d.t("you"), d.t("assistant"), tab.items)
 	win := d.window
+	parent, _ := win.(*mygo.Window)
 	defaultName := strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(title) + ".md"
 	dialogTitle := d.t("export.markdown")
 	// 2. 保存对话框和写文件在任务里进行；取消不产生提示。
 	d.tasks.Go(func() {
-		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: win, Title: dialogTitle, DefaultPath: defaultName, Filters: []mygo.FileFilter{{Name: "Markdown", Extensions: []string{"md"}}}})
+		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: parent, Title: dialogTitle, DefaultPath: defaultName, Filters: []mygo.FileFilter{{Name: "Markdown", Extensions: []string{"md"}}}})
 		if err == nil && path != "" {
 			err = os.WriteFile(path, []byte(markdown), 0o644)
 		}
@@ -520,10 +599,14 @@ func (d *Desktop) exportConversation(conv defs.Conversation) {
 }
 
 // queueAction 执行原子队列操作，取回成功才更新原对话草稿。
-func (d *Desktop) queueAction(kind string, itemID defs.ItemID, turnID defs.TurnID) {
+func (d *Desktop) queueAction(tab *sessionTab, kind string, itemID defs.ItemID, turnID defs.TurnID) {
 	// 1. 保存原目标，异步失败不覆盖草稿；菜单选择后焦点回到输入框。
-	d.composerFocusRequested = true
-	key := draftKey{d.serverID, d.readingTarget.ConversationID}
+	tab.composer.composerFocusRequested = true
+	key := draftKey{cmp.Or(d.serverID, d.profileID), tab.workspace.record.ID}
+	if tab.composer.draft == nil {
+		tab.composer.draft = &conversationDraft{}
+	}
+	draft := tab.composer.draft
 	client := d.client
 	d.tasks.Go(func() {
 		var content []*defs.Content
@@ -545,11 +628,6 @@ func (d *Desktop) queueAction(kind string, itemID defs.ItemID, turnID defs.TurnI
 				return
 			}
 			if kind == "retrieve" {
-				draft := d.drafts[key]
-				if draft == nil {
-					draft = &conversationDraft{}
-					d.drafts[key] = draft
-				}
 				draft.Content = content
 			}
 		})
@@ -559,9 +637,10 @@ func (d *Desktop) queueAction(kind string, itemID defs.ItemID, turnID defs.TurnI
 // chooseFiles 将系统选择器的结果放入打开它的草稿。
 func (d *Desktop) chooseFiles(key draftKey, draft *conversationDraft) {
 	win := d.window
+	parent, _ := win.(*mygo.Window)
 	executorID, _ := d.getWorkLocationExecutor()
 	d.tasks.Go(func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Multiple: true})
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: parent, Multiple: true})
 		win.Update(func() {
 			if d.closed {
 				return
@@ -570,7 +649,7 @@ func (d *Desktop) chooseFiles(key draftKey, draft *conversationDraft) {
 				d.showFailure(err)
 				return
 			}
-			if key.ServerID == d.serverID {
+			if key.ServerID == cmp.Or(d.serverID, d.profileID) {
 				d.addDraftFiles(key, draft, executorID, paths)
 			}
 		})

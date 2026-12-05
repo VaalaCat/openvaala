@@ -188,7 +188,14 @@ openvaala codex app [directory]
 
 - `openvaala executor ls [--conversation <id>] [--refresh-tools]` 对应 `list_executors`，列出 Executor 并给对话的默认工作 Executor 标上 `(default)`。刷新工具表只对原生模型的活动轮生效。
 - `openvaala exec --executor <id> [--conversation <id>] [--cwd <path>] -- <command> [args...]` 运行一次命令并打印输出。相对工作目录从所选 Executor 的工作区根目录解析。
-- `openvaala executor tool <name> [arguments-json] [--conversation <id>]` 调用本地 MCP 暴露的同一套工作区和命令工具，使用相同的 JSON 参数和默认值。例如 `openvaala executor tool read_file '{"path":"README.md","offset":1,"limit":20}'`。工具是否可用取决于来源会话及其 Executor。
+- `openvaala executor tool <name> [arguments-json] [--conversation <id>]` 调用本地 MCP 暴露的同一套工作区和命令工具，使用相同的 JSON 参数和默认值。工具是否可用取决于来源会话的[文件工具套件](../configuration/tools.md#文件工具)、Agent 配置和 Executor。
+
+```bash
+openvaala executor tool read_file '{"path":"README.md"}'
+openvaala executor tool write_file '{"path":"notes.txt","content":"First line\n"}'
+```
+
+`write_file` 示例使用 `default` 套件。工具失败时显示 `[code] message`，如有部分结果也会一并显示。
 
 ## terminal
 

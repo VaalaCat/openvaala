@@ -17,7 +17,8 @@ import {
   type ModelReply,
 } from "./fixture"
 import type { Locator, Page } from "@playwright/test"
-import { readFile } from "node:fs/promises"
+import { readFile, writeFile } from "node:fs/promises"
+import { join } from "node:path"
 import type {
   ListItemsResult,
   ListTurnsResult,
@@ -72,6 +73,59 @@ test(
     await expect(messages.getByText("回复到这里结束。")).toBeVisible()
   }
 )
+
+test("streaming_reply_at_bottom_keeps_preceding_rows_in_place", async ({
+  page,
+  fixture,
+}) => {
+  // 1. 在尚有未挂载历史行的长对话底部，逐字追加只会增高的普通段落。
+  const { longConversationID } = await fixture.seed({
+    conversations: 0,
+    longConversationTurns: 30,
+  })
+  await fixture.openApp(page)
+  await page.goto(`${page.url()}/c/${longConversationID}`)
+  const messages = getMessages(page)
+  await expect(
+    messages.getByText("长对话第 30 轮", { exact: true })
+  ).toBeInViewport()
+  const paragraphs = Array.from({ length: 32 }, (_, index) => `段落 ${index}。`)
+  await fixture.replies({ text: paragraphs.join("\n\n"), chunkDelayMs: 20 })
+  await sendMessage(page, "继续生成段落")
+  const turn = messages.locator("[data-turn-id]").last()
+  await expect(turn).toContainText(paragraphs[0])
+
+  // 2. 从首段到末段逐帧记录滚动位置、总高和挂载行的屏幕坐标。
+  const samples = await getMessageScroller(page).evaluate(
+    async (scroller, lastParagraph) => {
+      const frames = []
+      do {
+        await new Promise(requestAnimationFrame)
+        frames.push({
+          scrollTop: scroller.scrollTop,
+          scrollHeight: scroller.scrollHeight,
+          rowTops: [...scroller.querySelectorAll("[data-row-key]")].map(
+            (row) => row.getBoundingClientRect().top
+          ),
+        })
+      } while (!scroller.textContent?.includes(lastParagraph))
+      return frames
+    },
+    paragraphs.at(-1)!
+  )
+  await test.info().attach("streaming-row-positions", {
+    body: JSON.stringify(samples),
+    contentType: "application/json",
+  })
+
+  // 3. 列表变高，视口向下跟随；只有末行在长高，它的起点不应挪动。
+  expect(samples.at(-1)!.scrollHeight).toBeGreaterThan(samples[0].scrollHeight)
+  expect(samples.at(-1)!.scrollTop).toBeGreaterThan(samples[0].scrollTop)
+  const starts = samples.map(
+    ({ rowTops, scrollTop }) => rowTops.at(-1)! + scrollTop
+  )
+  expect(Math.max(...starts) - Math.min(...starts)).toBeLessThanOrEqual(2)
+})
 
 test("icon_help_and_truncated_title_tooltips_follow_real_state_without_native_title", async ({
   page,
@@ -133,7 +187,7 @@ test("icon_help_and_truncated_title_tooltips_follow_real_state_without_native_ti
   await expect(tooltip).toHaveCount(0)
 })
 
-test("tooltip_waits_600ms_cancels_and_sidebar_tooltip_hits_only_time_text", async ({
+test("tooltip_waits_600ms_and_sidebar_actions_do_not_open_the_row_tooltip", async ({
   page,
   fixture,
 }) => {
@@ -183,23 +237,34 @@ test("tooltip_waits_600ms_cancels_and_sidebar_tooltip_hits_only_time_text", asyn
   await page.clock.runFor(700)
   await expect(tooltip).toHaveCount(0)
 
-  // 5. 当前对话时间文字有日期提示，右侧空白和更多按钮没有提示。
-  const link = page.getByRole("link", { name: /^悬停计时与侧栏提示/ })
+  // 5. 对话链接停满 600ms 才显示标题和日期，移到更多按钮后不显示。
+  const title = "悬停计时与侧栏提示"
+  const link = page.getByRole("link", { name: title, exact: true })
   const row = link.locator("xpath=ancestor::li[1]")
-  const time = link.locator('[data-slot="tooltip-trigger"]').last()
   const more = row.getByRole("button", { name: /的更多操作/ })
-  await time.hover()
-  await page.clock.runFor(600)
-  await expect(tooltip).toContainText(/\d{4}/)
-  const timeBounds = (await time.boundingBox())!
-  const linkBounds = (await link.boundingBox())!
-  expect(timeBounds.width).toBeLessThan(linkBounds.width / 2)
-  await page.mouse.move(
-    timeBounds.x + timeBounds.width + 16,
-    timeBounds.y + timeBounds.height / 2
-  )
-  await page.clock.runFor(700)
+  await link.hover()
+  await page.clock.runFor(599)
   await expect(tooltip).toHaveCount(0)
+  await page.clock.runFor(1)
+  const tooltipTitle = tooltip.getByText(title, { exact: true })
+  const tooltipTime = tooltip.locator("time")
+  await expect(tooltipTitle).toBeVisible()
+  await expect(tooltipTime).toHaveText(/^\d{1,2}月\d{1,2}日 \d{2}:\d{2}$/)
+  const { titleLeft, titleBottom, timeLeft, timeTop } =
+    await tooltipTitle.evaluate((element) => {
+      const titleBox = element.getBoundingClientRect()
+      const timeBox = element
+        .parentElement!.querySelector("time")!
+        .getBoundingClientRect()
+      return {
+        titleLeft: titleBox.left,
+        titleBottom: titleBox.bottom,
+        timeLeft: timeBox.left,
+        timeTop: timeBox.top,
+      }
+    })
+  expect(timeLeft).toBeCloseTo(titleLeft, 0)
+  expect(timeTop).toBeGreaterThan(titleBottom)
   await more.hover()
   await page.clock.runFor(700)
   await expect(tooltip).toHaveCount(0)
@@ -219,7 +284,7 @@ test("tooltip_waits_600ms_cancels_and_sidebar_tooltip_hits_only_time_text", asyn
     await expect
       .poll(() =>
         more.evaluate((node) => {
-          const button = getComputedStyle(node).backgroundColor
+          const button = getComputedStyle(node, "::before").backgroundColor
           const row = getComputedStyle(node.closest("li")!).backgroundColor
           return button !== "rgba(0, 0, 0, 0)" && button !== row
         })
@@ -236,15 +301,15 @@ test("tooltip_waits_600ms_cancels_and_sidebar_tooltip_hits_only_time_text", asyn
   await expect(menu).toBeHidden()
   await expect(more).toBeFocused()
 
-  // 7. 从新对话页点击时间文字先导航，不补弹旧目标的日期提示。
+  // 7. 从新对话页点击对话链接先导航，不补弹旧目标的提示。
   const conversationURL = page.url()
   await page.clock.resume()
   await fixture.openApp(page)
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000))
-  await time.hover()
+  await link.hover()
   await page.clock.runFor(500)
   await expect(tooltip).toHaveCount(0)
-  await time.click()
+  await link.click()
   await expect(page).toHaveURL(conversationURL)
   await page.clock.runFor(700)
   await expect(tooltip).toHaveCount(0)
@@ -551,7 +616,7 @@ test("disclosure_lines_follow_icon_centers_and_preserve_reading", async ({
   page,
   fixture,
 }) => {
-  // 1. 过程组直接显示中途回复，推理和两种工具各有独立详情。
+  // 1. 中途回复独立显示，把推理和两种工具分成两组；每个过程项各有独立详情。
   await page.setViewportSize({ width: 1280, height: 844 })
   await fixture.replies(
     {
@@ -581,15 +646,15 @@ test("disclosure_lines_follow_icon_centers_and_preserve_reading", async ({
   await expect(turn.locator('[data-turn-status="completed"]')).toBeVisible()
   await readFromTop(page)
   const progress = turn.getByText("中途正文起点保持原位", { exact: true })
-  await expect(progress).toBeHidden()
-  await expandTurnProcess(turn)
   await expect(progress).toBeVisible()
+  await expandTurnProcess(turn)
   const toggleSelector =
     'button[aria-expanded]:has([data-item-title]):not([tabindex="-1"]):visible'
   const itemHeaders = turn.locator("[data-item-key] [data-item-header]:visible")
   const groupHeaders = turn.locator(
     '[data-anchor-key^="group:"] > [data-item-header]'
   )
+  await expect(groupHeaders).toHaveCount(2)
   await expect(itemHeaders).toHaveCount(3)
   for (const header of await itemHeaders.all())
     await header.locator(toggleSelector).click()
@@ -677,6 +742,7 @@ test("disclosure_lines_follow_icon_centers_and_preserve_reading", async ({
     const scrollTop = await scroller.evaluate((node) => node.scrollTop)
     await toggle.press("Enter")
     await expect(toggle).toHaveAttribute("aria-expanded", "false")
+    await expect(progress).toBeVisible()
     for (const node of mounted)
       expect(await node.evaluate((element) => element.isConnected)).toBe(true)
     await toggle.press("Enter")
@@ -725,6 +791,9 @@ test("draft_message_and_markdown_images_open_full_preview", async ({
   const dialog = page.getByRole("dialog", { name: "图片预览" })
   const scroll = dialog.locator("[data-image-scroll]")
   await expect(dialog).toBeVisible()
+  await expect(dialog.getByRole("status")).toHaveCount(0)
+  await expect(dialog.getByRole("button", { name: "上一张" })).toHaveCount(0)
+  await expect(dialog.getByRole("button", { name: "下一张" })).toHaveCount(0)
   expect(
     await scroll.evaluate(
       (node) =>
@@ -732,7 +801,14 @@ test("draft_message_and_markdown_images_open_full_preview", async ({
         node.scrollWidth === node.clientWidth
     )
   ).toBe(true)
-  await dialog.getByRole("button", { name: "100%", exact: true }).click()
+  const fitted = (await dialog.locator("img").boundingBox())!
+  await scroll.hover()
+  await page.mouse.wheel(0, -110)
+  await expect
+    .poll(async () => (await dialog.locator("img").boundingBox())!.width)
+    .toBeGreaterThan(fitted.width)
+  await dialog.getByRole("button", { name: "缩小", exact: true }).click()
+  await dialog.getByRole("button", { name: "原始大小", exact: true }).click()
   expect(
     await scroll.evaluate(
       (node) =>
@@ -799,6 +875,9 @@ test("draft_message_and_markdown_images_open_full_preview", async ({
     const before = await scroller.evaluate((node) => node.scrollTop)
     await trigger.click()
     await expect(dialog).toBeVisible()
+    await expect(dialog.getByRole("status")).toHaveText(
+      width === 1280 ? "1 / 3" : "2 / 3"
+    )
     if (width === 1280) await captureExternalUI(page, "message-image-preview")
     const bounds = (await dialog.boundingBox())!
     if (width === 390) {
@@ -818,6 +897,138 @@ test("draft_message_and_markdown_images_open_full_preview", async ({
       `width=${width} before=${before}`
     ).toBeLessThanOrEqual(1)
   }
+})
+
+test("image_preview_navigates_loaded_images_outside_the_viewport", async ({
+  page,
+  fixture,
+}) => {
+  await fixture.openApp(page)
+  const png = await page.evaluate(() => {
+    const canvas = document.createElement("canvas")
+    canvas.width = 960
+    canvas.height = 640
+    const ctx = canvas.getContext("2d")!
+    ctx.fillStyle = "#173e35"
+    ctx.fillRect(0, 0, 960, 640)
+    ctx.fillStyle = "#e6c579"
+    ctx.beginPath()
+    ctx.arc(690, 186, 74, 0, 2 * Math.PI)
+    ctx.fill()
+    ctx.fillStyle = "#498576"
+    ctx.beginPath()
+    ctx.moveTo(0, 546)
+    ctx.lineTo(332, 214)
+    ctx.lineTo(546, 428)
+    ctx.lineTo(684, 290)
+    ctx.lineTo(960, 558)
+    ctx.lineTo(960, 640)
+    ctx.lineTo(0, 640)
+    ctx.fill()
+    return canvas.toDataURL("image/png").split(",")[1]
+  })
+  const buffer = Buffer.from(png, "base64")
+  await writeFile(
+    join(fixture.state.workspaceDirectory, "gallery-tool.png"),
+    buffer
+  )
+  await page.route("**/gallery-agent.png", (route) =>
+    route.fulfill({ contentType: "image/png", body: buffer })
+  )
+  await fixture.replies({ text: "收到第一张图片" })
+  await page.locator('input[type="file"]').setInputFiles({
+    name: "gallery-user.png",
+    mimeType: "image/png",
+    buffer,
+  })
+  await startConversation(page, "图片查看顺序")
+  const messages = getMessages(page)
+  const userImage = messages.getByRole("button", {
+    name: "预览图片 gallery-user.png",
+  })
+  await expect(
+    messages.getByText("收到第一张图片", { exact: true })
+  ).toBeVisible()
+
+  const dialog = page.getByRole("dialog", { name: "图片预览" })
+  const previous = dialog.getByRole("button", { name: "上一张" })
+  const next = dialog.getByRole("button", { name: "下一张" })
+  const position = dialog.getByRole("status")
+  await userImage.click()
+  await expect(dialog).toBeVisible()
+  await expect(previous).toHaveCount(0)
+  await expect(next).toHaveCount(0)
+  await expect(position).toHaveCount(0)
+  await page.keyboard.press("Escape")
+
+  for (let index = 0; index < 6; index++) {
+    const text = `中间消息 ${index + 1}`
+    await fixture.replies({
+      text: `${text}已完成\n\n${"长正文用于分隔消息行。\n\n".repeat(18)}`,
+    })
+    await sendMessage(page, text)
+    await expect(
+      messages.getByText(`${text}已完成`, { exact: true })
+    ).toBeVisible()
+  }
+  await fixture.replies(
+    {
+      tool: "read_file",
+      arguments: JSON.stringify({ path: "gallery-tool.png" }),
+    },
+    { text: "![Agent 图片](https://preview.test/gallery-agent.png)" }
+  )
+  await sendMessage(page, "再看工具图片与 Agent 图片")
+  await expect(
+    messages.getByRole("button", { name: "预览图片 Agent 图片" })
+  ).toBeVisible()
+  await expect(userImage).toHaveCount(0)
+
+  const toolImage = messages
+    .locator('[data-anchor-key^="group:"] [data-image-strip]')
+    .getByRole("button", { name: /^预览图片/ })
+  await toolImage.click()
+  await expect(position).toHaveText("2 / 3")
+  await expect(dialog.locator("img")).toHaveJSProperty("naturalWidth", 960)
+  const surface = (await dialog.locator("[data-image-scroll]").boundingBox())!
+  for (const control of [previous, next]) {
+    const box = (await control.boundingBox())!
+    expect(box.x).toBeGreaterThan(surface.x)
+    expect(box.x + box.width).toBeLessThan(surface.x + surface.width)
+    expect(box.y + box.height / 2).toBeCloseTo(
+      surface.y + surface.height / 2,
+      0
+    )
+    expect(box.height).toBeGreaterThanOrEqual(32)
+    expect(box.width).toBe(box.height)
+  }
+  await captureExternalUI(page, "image-viewer-nav-light")
+  await page.keyboard.press("ArrowRight")
+  await expect(position).toHaveText("3 / 3")
+  await expect(dialog.getByRole("img", { name: "Agent 图片" })).toBeVisible()
+  await expect(next).toBeDisabled()
+  await previous.click()
+  await expect(position).toHaveText("2 / 3")
+  await page.keyboard.press("ArrowLeft")
+  await expect(position).toHaveText("1 / 3")
+  await expect(
+    dialog.getByRole("img", { name: "gallery-user.png" })
+  ).toBeVisible()
+  await expect(previous).toBeDisabled()
+  await page.keyboard.press("ArrowLeft")
+  await expect(position).toHaveText("1 / 3")
+
+  if (process.env.EXTERNAL_UI_SHOTS) {
+    await next.click()
+    await page.emulateMedia({ colorScheme: "dark" })
+    await expect(page.locator("html")).toHaveClass(/dark/)
+    await captureExternalUI(page, "image-viewer-nav-dark")
+    await page.setViewportSize({ width: 390, height: 844 })
+    await captureExternalUI(page, "image-viewer-nav-mobile")
+  }
+  await page.keyboard.press("Escape")
+  await expect(dialog).toBeHidden()
+  await expect(toolImage).toBeFocused()
 })
 
 test("completed_turn_collapses_process_and_copies_only_final_result", async ({
@@ -842,13 +1053,18 @@ test("completed_turn_collapses_process_and_copies_only_final_result", async ({
   const progress = turn.getByText("这是中途进度，不是最终结果", { exact: true })
   const toggleSelector =
     'button[aria-expanded]:has([data-item-title]):not([tabindex="-1"]):visible'
-  const groupToggle = turn
-    .locator('[data-anchor-key^="group:"]')
-    .locator(toggleSelector)
+  const groupHeaders = turn.locator(
+    '[data-anchor-key^="group:"] > [data-item-header]'
+  )
   await expect(turn.locator('[data-turn-status="completed"]')).toBeVisible()
   await expect(copyResult).toBeVisible()
-  await expect(groupToggle).toHaveAttribute("aria-expanded", "false")
-  await expect(progress).toBeHidden()
+  await expect(
+    groupHeaders.locator("[data-process-counts] [data-rotating-text-label]")
+  ).toHaveText(["思考 1 次", "执行 1 次工具"])
+  const groupToggles = groupHeaders.locator(toggleSelector)
+  for (const toggle of await groupToggles.all())
+    await expect(toggle).toHaveAttribute("aria-expanded", "false")
+  await expect(progress).toBeVisible()
   await expect(turn.getByText("核对结果优先", { exact: true })).toBeVisible()
   await expect(
     turn.locator("[data-item-key]").getByRole("button", { name: /原始数据/ })
@@ -859,8 +1075,9 @@ test("completed_turn_collapses_process_and_copies_only_final_result", async ({
     .toBe("最终结果只复制这一段")
   await expect(turn.locator('[data-anchor-key^="turn:"]')).toHaveCount(0)
   const itemToggles = turn.locator("[data-item-key]").locator(toggleSelector)
-  await groupToggle.click()
-  await expect(groupToggle).toHaveAttribute("aria-expanded", "true")
+  await expandTurnProcess(turn)
+  for (const toggle of await groupToggles.all())
+    await expect(toggle).toHaveAttribute("aria-expanded", "true")
   await expect(progress).toBeVisible()
   await expect(itemToggles).toHaveCount(2)
   for (const toggle of await itemToggles.all())
@@ -871,9 +1088,11 @@ test("completed_turn_collapses_process_and_copies_only_final_result", async ({
       .locator("[data-turn-status]")
       .getByRole("button", { name: "调试信息", exact: true })
   ).toHaveCount(1)
-  await groupToggle.click()
-  await expect(groupToggle).toHaveAttribute("aria-expanded", "false")
-  await expect(progress).toBeHidden()
+  for (const toggle of await groupToggles.all()) {
+    await toggle.click()
+    await expect(toggle).toHaveAttribute("aria-expanded", "false")
+  }
+  await expect(progress).toBeVisible()
   await expect(copyResult).toBeVisible()
 })
 
@@ -994,6 +1213,65 @@ test("single_reasoning_always_has_a_group", async ({ page, fixture }) => {
   await expect(groups).toHaveCount(2)
   await expect(groups.locator(collapsedToggle)).toHaveCount(2)
 })
+
+for (const { command, text } of [
+  { command: "", text: "/compact" },
+  { command: "compact", text: "/compact" },
+  { command: "btw", text: "/btw Agent question" },
+]) {
+  test(`external_slash_command_${command || "unannounced"}`, async ({
+    page,
+    fixture,
+  }) => {
+    const audit = join(fixture.state.workspaceDirectory, "slash-commands.jsonl")
+    await fixture.withExternalAgent(
+      ["-slash-command", command, "-record", audit],
+      async () => {
+        await fixture.openApp(page)
+        await chooseExternalModel(page)
+        await startConversation(page, "外部命令检查")
+        const messages = getMessages(page)
+        await expect(messages.getByText("OK", { exact: true })).toBeVisible()
+        await page.getByRole("button", { name: /^上下文占用：/ }).click()
+        await expect(page.getByText("压缩上下文", { exact: true })).toHaveCount(
+          0
+        )
+        await page.keyboard.press("Escape")
+        const composer = getComposer(page)
+        await composer.fill("/")
+        await expect(
+          page.getByRole("option", { name: /^\/status/ })
+        ).toBeVisible()
+        const compact = page.getByRole("option", { name: /^\/compact/ })
+        await expect(compact).toHaveCount(command === "compact" ? 1 : 0)
+        if (command === "btw") {
+          const btw = page.getByRole("option", { name: /^\/btw/ })
+          await expect(btw).toHaveCount(1)
+          await expect(btw).toContainText("Agent command")
+        }
+        await composer.fill(text)
+        await page.getByRole("button", { name: "发送", exact: true }).click()
+        await expect
+          .poll(async () => {
+            const auditRows = (await readFile(audit, "utf8")).trim().split("\n")
+            return auditRows
+              .map((line) => JSON.parse(line))
+              .filter((row) => row.method === "prompt-summary")
+              .at(-1)?.params.texts
+          })
+          .toEqual([text])
+        await expect(messages.getByText("OK", { exact: true })).toHaveCount(2)
+      },
+      false,
+      "codex-acp",
+      {
+        ephemeral_param_overwrite: {
+          "session/new": { _meta: { save: false } },
+        },
+      }
+    )
+  })
+}
 
 test("context_summary_title_tracks_real_compaction", async ({
   page,
@@ -1147,12 +1425,12 @@ test("collapsing_a_scrolled_process_group_places_its_summary_in_view", async ({
   page,
   fixture,
 }) => {
-  const gate = fixture.createCommandGate("progress")
+  const gate = fixture.createCommandGate("process-scroll")
   try {
-    // 1. 中途回复很长，工具停在门上，轮次不会在滚动前结束。
-    const progress = Array.from(
+    // 1. 展开过程组里的长推理；工具停在门上，等推理详情展开后再放行。
+    const reasoning = Array.from(
       { length: 100 },
-      (_, index) => `中途段落 ${index}。`
+      (_, index) => `推理段落 ${index}。`
     ).join("\n\n")
     const final = Array.from(
       { length: 100 },
@@ -1160,7 +1438,7 @@ test("collapsing_a_scrolled_process_group_places_its_summary_in_view", async ({
     ).join("\n\n")
     await fixture.replies(
       {
-        text: progress,
+        reasoning,
         tool: "bash",
         arguments: JSON.stringify({ command: gate.wait }),
       },
@@ -1174,17 +1452,18 @@ test("collapsing_a_scrolled_process_group_places_its_summary_in_view", async ({
     const summary = turn.locator(
       '[data-anchor-key^="group:"] > [data-item-header]'
     )
-    const toggle = summary.locator(
+    const toggleSelector =
       'button[aria-expanded]:has([data-item-title]):not([tabindex="-1"]):visible'
-    )
+    const toggle = summary.locator(toggleSelector)
     await toggle.click()
-    const progressRow = turn
+    const reasoningItem = turn
       .locator("[data-item-key]")
-      .filter({ has: page.getByText("中途段落 0。", { exact: true }) })
-    await expect(progressRow).toBeVisible()
-    const progressItem = turn.locator(
-      `[data-item-key="${await progressRow.getAttribute("data-item-key")}"]`
-    )
+      .filter({ has: page.getByText(/^(思考中|思考完成)$/) })
+    await reasoningItem.locator(toggleSelector).click()
+    const reasoningStart = reasoningItem.getByText("推理段落 0。", {
+      exact: true,
+    })
+    await expect(reasoningStart).toBeVisible()
 
     // 2. 等长篇最终回复撑开消息区，再回到过程组内阅读。
     await gate.release()
@@ -1192,32 +1471,27 @@ test("collapsing_a_scrolled_process_group_places_its_summary_in_view", async ({
       turn.getByRole("button", { name: "复制结果", exact: true })
     ).toBeAttached()
     await expect(turn.getByText("最终段落 99。", { exact: true })).toBeVisible()
-    await scroller.evaluate(
-      (scroller, itemID) => {
-        const item = [
-          ...scroller.querySelectorAll<HTMLElement>("[data-item-key]"),
-        ].find((node) => node.dataset.itemKey === itemID)!
-        scroller.scrollTop +=
-          item.getBoundingClientRect().top -
-          scroller.getBoundingClientRect().top +
-          480
-      },
-      await progressItem.getAttribute("data-item-key")
-    )
+    await reasoningItem.evaluate((item) => {
+      const scroller = item.closest<HTMLElement>(
+        '[data-slot="message-scroller"]'
+      )!
+      scroller.scrollTop +=
+        item.getBoundingClientRect().top -
+        scroller.getBoundingClientRect().top +
+        480
+    })
     await expect
       .poll(
         async () =>
-          (await progressItem.boundingBox())!.y -
+          (await reasoningItem.boundingBox())!.y -
           (await scroller.boundingBox())!.y
       )
       .toBeLessThan(-400)
     await expect(toggle).toHaveAttribute("aria-expanded", "true")
-    // 直接触发展开按钮，点击前保持阅读位置。
+    // 直接触发收起按钮，点击前保持组内阅读位置。
     await toggle.evaluate((button: HTMLButtonElement) => button.click())
     await expect(toggle).toHaveAttribute("aria-expanded", "false")
-    await expect(
-      progressItem.getByText("中途段落 0。", { exact: true })
-    ).toBeHidden()
+    await expect(reasoningStart).toBeHidden()
 
     // 3. 折叠后的摘要行落在可视区顶部。
     await expect
@@ -1559,7 +1833,7 @@ test("history_pagination_recovers_after_connection_error_without_reloading_page"
 
   // 2. 重连后继续上翻，连接错误不留下隐形的分页锁。
   await expect(
-    page.getByRole("button", { name: `${hostname()} · 已连接`, exact: true })
+    page.getByRole("button", { name: `${hostname()} 已连接`, exact: true })
   ).toBeVisible({ timeout: 20_000 })
   await expect(
     page.getByRole("button", { name: "发送", exact: true })
@@ -1996,10 +2270,10 @@ for (const scenario of [
         await expect(
           runningTurn.locator('[data-anchor-key^="group:"]')
         ).toBeVisible()
-        await expandTurnProcess(runningTurn)
         await expect(
           runningTurn.getByText(`第 ${round} 轮中途文字`, { exact: true })
         ).toBeVisible()
+        await expandTurnProcess(runningTurn)
         await expect(
           runningTurn.locator('[data-tool-state="running"]')
         ).toBeVisible()
@@ -2481,15 +2755,13 @@ test("new_draft_retries_only_failed_files_in_the_created_conversation", async ({
     })
   })
   await fixture.openApp(page)
-  await page
-    .locator("input[type=file]")
-    .setInputFiles(
-      ["first.txt", "second.txt"].map((name) => ({
-        name,
-        mimeType: "text/plain",
-        buffer: Buffer.from(name),
-      }))
-    )
+  await page.locator("input[type=file]").setInputFiles(
+    ["first.txt", "second.txt"].map((name) => ({
+      name,
+      mimeType: "text/plain",
+      buffer: Buffer.from(name),
+    }))
+  )
   await getComposer(page).fill("上传重试")
   const send = page.getByRole("button", { name: "发送", exact: true })
   await send.click()

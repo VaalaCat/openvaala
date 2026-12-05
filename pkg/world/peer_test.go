@@ -68,10 +68,10 @@ func TestDialPeerHandshakeBudget(t *testing.T) {
 			t.Cleanup(endpoint.Close)
 			ctx, cancel := context.WithTimeout(t.Context(), tc.budget)
 			defer cancel()
-			ch, err := new(PeerDialer).DialPeer(ctx, "bob@home", peer.SignPublic, worldserver.PeerEntries{DirectURLs: []string{stall.URL, stall.URL}, Relays: []string{endpoint.URL}}, nil, ChannelPurposeRPC)
+			ch, route, err := new(PeerDialer).DialPeer(ctx, "bob@home", peer.SignPublic, worldserver.PeerEntries{DirectURLs: []string{stall.URL, stall.URL}, Relays: []string{endpoint.URL}}, nil, ChannelPurposeRPC)
 			if !tc.fallback {
-				if !errors.Is(err, context.DeadlineExceeded) || relay.Load() != 0 {
-					t.Fatalf("dial=%v relays=%d", err, relay.Load())
+				if !errors.Is(err, context.DeadlineExceeded) || relay.Load() != 0 || route != (PeerRoute{}) {
+					t.Fatalf("dial=%v relays=%d route=%+v", err, relay.Load(), route)
 				}
 				return
 			}
@@ -79,6 +79,9 @@ func TestDialPeerHandshakeBudget(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer ch.Close()
+			if route != (PeerRoute{URL: endpoint.URL, RelayEntry: endpoint.URL}) {
+				t.Fatalf("route = %+v, want relay %q", route, endpoint.URL)
+			}
 			got, err := ch.ReadMessage(ctx)
 			if err != nil || string(got) != "ready" || direct.Load() != 1 || relay.Load() != 1 {
 				t.Fatalf("got=%q direct=%d relay=%d, %v", got, direct.Load(), relay.Load(), err)
@@ -114,7 +117,7 @@ func TestDialPeerCachesFailedRelayInstances(t *testing.T) {
 	t.Cleanup(endpoint.Close)
 	dialer := new(PeerDialer)
 	for range 2 {
-		ch, err := dialer.DialPeer(t.Context(), "bob@home", peer.SignPublic, worldserver.PeerEntries{Relays: []string{endpoint.URL}}, nil, ChannelPurposeRPC)
+		ch, _, err := dialer.DialPeer(t.Context(), "bob@home", peer.SignPublic, worldserver.PeerEntries{Relays: []string{endpoint.URL}}, nil, ChannelPurposeRPC)
 		if err != nil {
 			t.Fatal(err)
 		}

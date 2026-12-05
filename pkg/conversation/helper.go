@@ -366,7 +366,7 @@ func getExecutorToolNames(environments []executor.ExecutionEnvironment) []string
 		for _, tool := range environment.GetTools() {
 			toolNames = append(toolNames, tool.GetDefinition().Name)
 		}
-		if environment.GetWorkspace() != nil && environment.IsCommandSupported() {
+		if !environment.IsDynamic() && environment.GetWorkspace() != nil && environment.IsCommandSupported() {
 			toolNames = append(toolNames, tools.GetCommandToolNames()...)
 		}
 	}
@@ -410,11 +410,11 @@ func getSkillNames(skills []*skill.Skill) []string {
 }
 
 // getSessionToolNames 返回 Agent 可用的内置工具、已连接 MCP 工具和 Agent 侧工具名。
-func getSessionToolNames(environments []executor.ExecutionEnvironment, definition *agent.AgentDefinition, agentTools []executor.Tool) []string {
+func getSessionToolNames(environments []executor.ExecutionEnvironment, definition *agent.AgentDefinition, profile defs.HarnessToolProfile, agentTools []executor.Tool) []string {
 	// 1. 汇总各环境上 Agent 可见的工具并去掉重名。
 	var names []string
 	for _, environment := range environments {
-		for _, name := range getEnvironmentToolNames(environment, environment.GetMCPServers(), definition) {
+		for _, name := range getEnvironmentToolNames(environment, environment.GetMCPServers(), definition, profile) {
 			if !slices.Contains(names, name) {
 				names = append(names, name)
 			}
@@ -428,11 +428,11 @@ func getSessionToolNames(environments []executor.ExecutionEnvironment, definitio
 }
 
 // getEnvironmentToolNames 返回 Agent 在此环境可用的工具名，不等待 MCP 连接。
-func getEnvironmentToolNames(environment executor.ExecutionEnvironment, servers []mcpclient.ConnectionInfo, definition *agent.AgentDefinition) []string {
-	// 1. 按 ToolNames 筛选内置工具，名单为空时全要。
+func getEnvironmentToolNames(environment executor.ExecutionEnvironment, servers []mcpclient.ConnectionInfo, definition *agent.AgentDefinition, profile defs.HarnessToolProfile) []string {
+	// 1. 按工具名单或模型套件筛选内置工具。
 	names := make([]string, 0)
 	for _, name := range getExecutorToolNames([]executor.ExecutionEnvironment{environment}) {
-		if len(definition.ToolNames) == 0 || slices.Contains(definition.ToolNames, name) {
+		if executor.IsToolAllowedForProfile(name, definition.ToolNames, profile) {
 			names = append(names, name)
 		}
 	}
@@ -614,6 +614,34 @@ func newWaitAgentResult(items []*defs.Item) WaitAgentResult {
 		result.Reason = waitReasonSubagentResult
 	}
 	return result
+}
+
+// newWaitAgentMessages 按读出顺序整理 Agent 来信及其正文。
+func newWaitAgentMessages(items []*defs.Item) []WaitAgentMessage {
+	// 1. 逐条读取发送方、可选终态和文本块。
+	var messages []WaitAgentMessage
+	for _, item := range items {
+		message := item.Message
+		if message == nil || message.From == nil || message.From.Kind != defs.IdentityAgent {
+			continue
+		}
+		result := WaitAgentMessage{From: defs.SessionID(message.From.ID)}
+		if sender := message.AgentSender; sender != nil {
+			result.TaskName = sender.TaskName
+		}
+		if notification := message.SubagentNotification; notification != nil {
+			result.Status = notification.Status
+		}
+		var text []string
+		for _, block := range message.Content {
+			if block.Text != nil {
+				text = append(text, block.Text.Text)
+			}
+		}
+		result.Text = strings.Join(text, "\n")
+		messages = append(messages, result)
+	}
+	return messages
 }
 
 // forkTurnLimit 解析 spawn_agent 的 fork_turns：-1 表示不继承，0 表示全部继承，正数是最多继承的轮数。

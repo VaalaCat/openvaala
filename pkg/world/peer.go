@@ -37,8 +37,8 @@ type relayInstancesEntry struct {
 	fetched   time.Time
 }
 
-// DialPeer 在一个直连预算内按序尝试地址，再分别经各个 relay 完成配对与握手。
-func (d *PeerDialer) DialPeer(ctx context.Context, address string, peerKey ed25519.PublicKey, entries worldserver.PeerEntries, identity *NodeIdentity, purpose ChannelPurpose) (SecureChannel, error) {
+// DialPeer 先尝试直连，再经各个中继尝试握手，返回通道和本次命中的路径。
+func (d *PeerDialer) DialPeer(ctx context.Context, address string, peerKey ed25519.PublicKey, entries worldserver.PeerEntries, identity *NodeIdentity, purpose ChannelPurpose) (SecureChannel, PeerRoute, error) {
 	target := "target=" + base64.RawURLEncoding.EncodeToString(peerKey)
 
 	direct, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -46,7 +46,7 @@ func (d *PeerDialer) DialPeer(ctx context.Context, address string, peerKey ed255
 		channel, err := dialPeerChannel(direct, base, "/world/v1/direct", target+"&purpose="+url.QueryEscape(string(purpose)), identity, peerKey, purpose)
 		if err == nil {
 			cancel()
-			return channel, nil
+			return channel, PeerRoute{URL: base}, nil
 		}
 		if direct.Err() != nil {
 			break
@@ -78,14 +78,14 @@ func (d *PeerDialer) DialPeer(ctx context.Context, address string, peerKey ed255
 			channel, err := dialPeerChannel(attempt, instance, "/world/v1/relay/dial", target, identity, peerKey, purpose)
 			stop()
 			if err == nil {
-				return channel, nil
+				return channel, PeerRoute{URL: instance, RelayEntry: base}, nil
 			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, PeerRoute{}, err
 	}
-	return nil, &worldError{"world_target_unreachable", fmt.Sprintf("cannot reach %s: direct addresses and all relays are unreachable", address)}
+	return nil, PeerRoute{}, &worldError{"world_target_unreachable", fmt.Sprintf("cannot reach %s: direct addresses and all relays are unreachable", address)}
 }
 
 // getRelayInstances 请求入口的公开列表。尚未发布该接口的入口按单实例处理。

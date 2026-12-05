@@ -1108,6 +1108,46 @@ models:
 	}
 }
 
+func TestConfigHarnessToolProfile(t *testing.T) {
+	for _, tt := range []struct {
+		name, provider, model string
+		want                  defs.HarnessToolProfile
+		wantError             string
+	}{
+		{name: "infer", want: defs.HarnessToolProfileCodex},
+		{name: "provider_overrides_inference", provider: "default", want: defs.HarnessToolProfileDefault},
+		{name: "model_overrides_provider", provider: "default", model: "codex", want: defs.HarnessToolProfileCodex},
+		{name: "invalid_provider_even_when_model_overrides", provider: "other", model: "codex", wantError: `invalid harness_tool_profile "other" (must be "default" or "codex")`},
+		{name: "invalid_model", provider: "codex", model: "Codex", wantError: `model MyModel: invalid harness_tool_profile "Codex" (must be "default" or "codex")`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := writeDefinitionConfig(t)
+			data, err := yaml.Marshal(defs.ProviderConfig{
+				ID: "local", BaseURL: "https://example.com", HarnessToolProfile: tt.provider,
+				Models: map[string]*defs.ProviderModelConfig{"MyModel": {UpstreamModel: "gpt-5", HarnessToolProfile: tt.model}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeDefinitionFiles(t, dir, map[string]string{"models/local.yaml": string(data)})
+			cfg, err := config.LoadConfig(&config.LoadConfigOpt{Home: dir, Path: filepath.Join(dir, "config.yaml")})
+			if tt.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+					t.Fatalf("LoadConfig() error = %v, want %q", err, tt.wantError)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			model := findModel(cfg, defs.ModelRef{ProviderID: "local", ModelID: "MyModel"})
+			if model == nil || model.HarnessToolProfile != tt.want {
+				t.Fatalf("model = %+v, want profile %s", model, tt.want)
+			}
+		})
+	}
+}
+
 // writeDefinitionConfig 写入定义测试使用的基础配置。
 func writeDefinitionConfig(t *testing.T) string {
 	t.Helper()

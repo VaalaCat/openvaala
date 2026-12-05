@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,6 +24,8 @@ import (
 // ExternalSession 在原生输入、状态和轮次事件之外提供外部历史与驱动配置。
 type ExternalSession interface {
 	session.Session
+	// ReadSteer 读取并确认本轮未读的补充输入后返回；没有活动轮或没有未读时返回空。
+	ReadSteer(ctx context.Context) ([]*defs.Item, error)
 	// GetTerminalManager 返回外部会话持有的后台命令集合，供协作工具使用。
 	GetTerminalManager() terminal.TerminalManager
 	// GetHistoryDAO 返回完整回放后的内存 DAO，首次恢复期间返回 restoring。原生历史使用 Conversation DAO。
@@ -83,6 +86,8 @@ type externalSessionImpl struct {
 	savedDraftCount int
 	replayUser      *draftItem
 }
+
+var externalSessionInterruptTimeout = 5 * time.Second
 
 // ExternalSessionOpt 接收 Conversation 已解析的可启动记录及其 Workspace。装配方持有并关闭 Workspace。
 type ExternalSessionOpt struct {
@@ -245,6 +250,8 @@ func (s *externalSessionImpl) handleRequest(ctx context.Context, request session
 		} else {
 			req.reply <- sessionReply[[]*defs.Item]{value: items}
 		}
+	case steerReadRequested:
+		s.handleSteerRead(ctx, req)
 	case pendingInputRequested:
 		s.handlePendingInput(ctx, req)
 	case interruptRequested:
@@ -267,16 +274,26 @@ func (s *externalSessionImpl) handleRequest(ctx context.Context, request session
 		s.tasks.Go(func() {
 			callCtx, cancel := context.WithCancel(req.ctx)
 			stop := context.AfterFunc(driverCtx, cancel)
-			err := driver.SetOption(callCtx, req.selection)
+			selection, err := driver.SetOption(callCtx, req.selection)
 			stop()
 			cancel()
-			s.sendResult(ctx, optionSet{req.reply, err})
+			s.sendResult(ctx, optionSet{selection: selection, reply: req.reply, err: err})
 		})
 	case reloadRequested:
 		s.handleReload(ctx, req)
 	case inputDelivered:
 		return s.handleDelivery(ctx, req)
 	case optionSet:
+		if req.err == nil {
+			binding := *s.record.External
+			binding.OptionSelections = UpsertOptionSelection(slices.Clone(binding.OptionSelections), req.selection)
+			saved := make(chan error, 1)
+			s.events <- &session.SessionExternalBindingUpdated{Binding: binding, Saved: saved}
+			req.err = <-saved
+			if req.err == nil {
+				s.record.External = &binding
+			}
+		}
 		req.reply <- req.err
 	case interruptReturned:
 		if req.reply != nil {
@@ -333,8 +350,10 @@ func (s *externalSessionImpl) handleDriverEvent(ctx context.Context, event Exter
 			s.reloadReply = nil
 		}
 	case *ExternalBindingUpdatedEvent:
-		s.record.External = &e.Binding
-		s.events <- &session.SessionExternalBindingUpdated{Binding: e.Binding}
+		binding := e.Binding
+		binding.OptionSelections = s.record.External.OptionSelections
+		s.record.External = &binding
+		s.events <- &session.SessionExternalBindingUpdated{Binding: binding}
 	case *ExternalOptionsUpdatedEvent:
 		s.externalState.Options = e.Options
 		if s.driverReady {
@@ -344,6 +363,10 @@ func (s *externalSessionImpl) handleDriverEvent(ctx context.Context, event Exter
 		s.externalState.Commands = e.Commands
 		if s.driverReady {
 			s.publishExternalState()
+		}
+	case *ExternalTurnStartedEvent:
+		if s.driverReady && s.turn == nil {
+			return s.startTurn(ctx, e.TurnID, nil, false)
 		}
 	case *ExternalAgentStreamEvent:
 		if e.Replaying {
@@ -375,7 +398,7 @@ func (s *externalSessionImpl) openHistory(ctx context.Context) error {
 		return err
 	}
 	s.historyDB = db
-	s.historyQuery, s.historyMut, err = dao.NewDAO(dao.NewDAOOpt(db.Record(), db.Log()))
+	s.historyQuery, s.historyMut, err = dao.NewDAO(dao.NewDAOOpt(db.Record(), db.Log(), db.Log()))
 	if err != nil {
 		return err
 	}
@@ -532,11 +555,8 @@ func (s *externalSessionImpl) handleInput(ctx context.Context, req inputRequeste
 		return
 	}
 	if input.Mode == session.SessionInputModeSteer && id != "" {
-		if !s.externalState.Capabilities.SupportsSteer {
-			input.Mode = session.SessionInputModeNormal
-			if isUserMessage(input.Item) {
-				input.Mode = session.SessionInputModeInterrupt
-			}
+		if !s.externalState.Capabilities.SupportsSteer && isUserMessage(input.Item) {
+			input.Mode = session.SessionInputModeInterrupt
 		} else if s.interruptTimer != nil || s.pendingFinish != nil {
 			input.Mode = session.SessionInputModeNormal
 		}
@@ -544,6 +564,10 @@ func (s *externalSessionImpl) handleInput(ctx context.Context, req inputRequeste
 	itemID, err := s.inbox.Add(ctx, &input, id)
 	req.reply <- sessionReply[defs.ItemID]{itemID, err}
 	if err != nil {
+		return
+	}
+	// 空闲且驱动就绪时，本次事件结束即交付开场输入，由开轮发布剩余待办。
+	if s.turn == nil && s.isDriverReadyForInput() {
 		return
 	}
 	s.publishPendingInputs()
@@ -588,7 +612,7 @@ func (s *externalSessionImpl) scheduleTurnInput(ctx context.Context) error {
 	if s.driver == nil && s.turn == nil && s.restoreErr == nil && (s.reloadReply != nil || s.inbox.GetPendingInputCount() > 0) {
 		s.startDriver(ctx)
 	}
-	if !s.driverReady || s.driverCtx.Err() != nil || s.delivery != nil || s.reloadReply != nil || s.interruptTimer != nil {
+	if !s.isDriverReadyForInput() {
 		return nil
 	}
 	if s.turn != nil {
@@ -598,6 +622,12 @@ func (s *externalSessionImpl) scheduleTurnInput(ctx context.Context) error {
 		return nil
 	}
 	return s.startQueuedTurn(ctx)
+}
+
+// isDriverReadyForInput 驱动现在能接收开场或补充输入吗？
+func (s *externalSessionImpl) isDriverReadyForInput() bool {
+	// 1. 就绪的驱动须已完成前一次交付，且不在退出、重载或中断中。
+	return s.driverReady && s.driverCtx.Err() == nil && s.delivery == nil && s.reloadReply == nil && s.interruptTimer == nil
 }
 
 // startQueuedTurn 整批分配输入，先记录轮次；驱动恢复失败时也把已经接收的这一批交代给订阅方。
@@ -639,6 +669,30 @@ func (s *externalSessionImpl) startQueuedTurn(ctx context.Context) error {
 		s.sendResult(ctx, inputDelivered{id, err})
 	})
 	return nil
+}
+
+// handleSteerRead 确认本轮的补充输入并交给读取方。
+func (s *externalSessionImpl) handleSteerRead(ctx context.Context, req steerReadRequested) {
+	// 1. 只借出活动轮尚未交接的补充组。
+	id := s.activeTurnID()
+	groups := s.inbox.TakeSteer(id)
+	if len(groups) == 0 {
+		req.reply <- sessionReply[[]*defs.Item]{}
+		return
+	}
+	var items []*defs.Item
+	ids := make([]defs.ItemID, 0, len(groups))
+	for _, group := range groups {
+		ids = append(ids, group[0].ID)
+		items = append(items, group...)
+	}
+	// 2. 确认交接并返回输入，独立历史只保留工具结果。
+	if err := s.inbox.ConfirmSteer(ctx, id, ids); err != nil {
+		req.reply <- sessionReply[[]*defs.Item]{err: err}
+		return
+	}
+	s.publishPendingInputs()
+	req.reply <- sessionReply[[]*defs.Item]{value: items}
 }
 
 func (s *externalSessionImpl) deliverSteer(ctx context.Context, reply chan error) {
@@ -710,7 +764,7 @@ func (s *externalSessionImpl) interruptTurn(ctx context.Context, result interrup
 		}
 		return
 	}
-	s.interruptTimer = time.NewTimer(5 * time.Second)
+	s.interruptTimer = time.NewTimer(externalSessionInterruptTimeout)
 	driver, driverCtx := s.driver, s.driverCtx
 	s.tasks.Go(func() {
 		result.err = driver.InterruptTurn(driverCtx)
@@ -745,8 +799,9 @@ func (s *externalSessionImpl) wakeSteerWaiters(items []*defs.Item) {
 	s.steerWaiters = nil
 }
 
-// handleReplay 在用户消息边界划分历史轮；消息分片先合并，最后一个用户块可紧邻 Ready。
+// handleReplay 按用户和协作输入划分历史轮次，合并输入分片并保存输出。
 func (s *externalSessionImpl) handleReplay(ctx context.Context, e *agent.AgentEvent) error {
+	// 1. 完成上一条待保存的回放输入。
 	if e == nil {
 		return nil
 	}
@@ -755,8 +810,9 @@ func (s *externalSessionImpl) handleReplay(ctx context.Context, e *agent.AgentEv
 	default:
 		return nil
 	}
+	isReplayInput := isUserMessage(e.Item) || e.Item != nil && e.Item.Message != nil && e.Item.Message.AgentSender != nil
 	if pending := s.replayUser; pending != nil {
-		if e.ItemIndex == pending.index && (e.Item == nil || isUserMessage(e.Item) && e.Type != agent.AgentEventItemStarted) {
+		if e.ItemIndex == pending.index && (e.Item == nil || isReplayInput && e.Type != agent.AgentEventItemStarted) {
 			switch e.Type {
 			case agent.AgentEventItemDelta:
 				return applyDraftDelta(pending.item, e.Delta)
@@ -771,7 +827,8 @@ func (s *externalSessionImpl) handleReplay(ctx context.Context, e *agent.AgentEv
 			return err
 		}
 	}
-	if isUserMessage(e.Item) {
+	// 2. 用恢复的输入开启回放轮次，其余事件写入本轮输出。
+	if isReplayInput {
 		if e.Item.ID != "" && len(s.turnInputIDs) > 0 && s.turnInputIDs[0] == e.Item.ID {
 			return nil
 		}
@@ -800,6 +857,9 @@ func (s *externalSessionImpl) flushReplayUser(ctx context.Context) error {
 	}
 	if item.ID == "" {
 		item.ID = defs.NewItemID()
+	}
+	if item.Message.AgentSender != nil {
+		item.Message.To = &defs.Address{Kind: defs.IdentityAgent, ID: string(s.GetID())}
 	}
 	s.turnInputIDs = []defs.ItemID{item.ID}
 	return s.startTurn(ctx, defs.NewTurnID(), []*defs.Item{item}, true)
@@ -924,6 +984,9 @@ func (s *externalSessionImpl) saveCompletedDrafts(ctx context.Context, replaying
 }
 
 func (s *externalSessionImpl) saveItems(ctx context.Context, items []*defs.Item, replaying bool) error {
+	if len(items) == 0 {
+		return nil
+	}
 	saved, err := s.historyMut.AppendItems(ctx, s.turn.ConversationID, s.GetID(), items...)
 	if err != nil {
 		return err
@@ -999,7 +1062,9 @@ func (s *externalSessionImpl) finishTurn(ctx context.Context, end *ExternalTurnF
 		outputs = append(outputs, item)
 	}
 	turn.Status = end.Status
-	turn.ItemsRange.LastOrdinal = uint64(s.lastSavedOrdinal)
+	if turn.ItemsRange.FirstOrdinal != 0 {
+		turn.ItemsRange.LastOrdinal = uint64(s.lastSavedOrdinal)
+	}
 	if end.Err != nil {
 		turn.Error = end.Err.Error()
 	}
@@ -1146,6 +1211,17 @@ func (s *externalSessionImpl) WithdrawInput(ctx context.Context, id defs.ItemID)
 // GetUnreadSteer 与原生一样立即读取收件箱副本；外部轮也能看到排在下一轮的 Agent 消息。
 func (s *externalSessionImpl) GetUnreadSteer(ctx context.Context) ([]*defs.Item, error) {
 	return s.readSteer(ctx, false)
+}
+
+// ReadSteer 在事件循环中交接本轮的未读补充输入。
+func (s *externalSessionImpl) ReadSteer(ctx context.Context) ([]*defs.Item, error) {
+	// 1. 提交读取请求并等待循环完成确认。
+	reply := make(chan sessionReply[[]*defs.Item], 1)
+	result, err := sessionRequestReply(ctx, s, steerReadRequested{reply: reply}, reply)
+	if err != nil {
+		return nil, err
+	}
+	return result.value, result.err
 }
 
 // WaitSteer 与原生一样等待活动轮的未读输入或结束；排队的 Agent 回报也会唤醒等待者。

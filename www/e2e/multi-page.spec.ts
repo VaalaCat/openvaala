@@ -110,6 +110,53 @@ test(
   }
 )
 
+test("switching servers keeps other tabs on their conversation", async ({
+  page,
+  context,
+  fixture,
+}) => {
+  await fixture.withWorldRuntime(
+    async (world) => {
+      // 1. 两个标签页在同一来源打开同一条对话，共用已保存的服务器档案。
+      await page.addInitScript(
+        (entry) => {
+          localStorage.setItem("openvaala.servers", JSON.stringify([entry]))
+        },
+        { url: world.url, token: world.token, name: "第二台" }
+      )
+      await fixture.openApp(page)
+      await startConversation(page, "标签页独立")
+      const conversationURL = page.url()
+      const observer = await context.newPage()
+      await observer.goto(conversationURL)
+      const message = getMessages(observer).getByText("标签页独立", {
+        exact: true,
+      })
+      await expect(message).toBeVisible()
+
+      // 2. 第一页切走，新开页仍按原入口连接；已开的页继续使用第一台的对话。
+      await page
+        .locator("[data-server-connection-header]:visible")
+        .getByRole("button", { name: /已连接/ })
+        .click()
+      await page.getByRole("menuitemradio", { name: /第二台/ }).click()
+      const connected = { name: "第二台 已连接", exact: true }
+      await expect(page.getByRole("button", connected)).toBeVisible()
+      const fresh = await context.newPage()
+      await fresh.goto(fixture.state.url + "/web/v1/")
+      await expect(fresh.getByRole("button", connected)).toBeVisible()
+      await expect(observer).toHaveURL(conversationURL)
+      await expect(message).toBeVisible()
+      await getComposer(observer).fill("留在原来的服务器")
+      await getComposer(observer).press("Enter")
+      await expect(
+        getMessages(observer).getByText("留在原来的服务器", { exact: true })
+      ).toBeVisible()
+    },
+    { joinDomain: false }
+  )
+})
+
 test("sidebar_running_is_live_but_results_only_follow_open_conversations", async ({
   page,
   browser,
@@ -120,9 +167,8 @@ test("sidebar_running_is_live_but_results_only_follow_open_conversations", async
   await startConversation(page, "跨页面运行状态")
   await expect(getMessages(page).getByText("ok", { exact: true })).toBeVisible()
   const ownRow = page.getByRole("link", { name: "跨页面运行状态", exact: true })
-  await expect(
-    ownRow.getByRole("img", { name: "上次收到的结果：已完成" })
-  ).toBeVisible()
+  await expect(ownRow).toHaveAccessibleDescription("上次收到的结果：已完成")
+  await expect(ownRow.getByRole("img")).toHaveCount(0)
   const context = await browser.newContext({ locale: "zh-CN" })
   const observer = await context.newPage()
   const contentSubscriptions: string[] = []
@@ -142,7 +188,8 @@ test("sidebar_running_is_live_but_results_only_follow_open_conversations", async
       name: "跨页面运行状态",
       exact: true,
     })
-    await expect(row.getByRole("img", { name: "暂无已知结果" })).toBeVisible()
+    await expect(row).toHaveAccessibleDescription("暂无已知结果")
+    await expect(row.getByRole("img")).toHaveCount(0)
     await fixture.replies({ text: "状态流仍在工作", hold: true })
     await getComposer(page).fill("开始下一轮")
     await getComposer(page).press("Enter")
@@ -151,6 +198,7 @@ test("sidebar_running_is_live_but_results_only_follow_open_conversations", async
     ).toBeVisible()
     const dot = row.getByRole("img", { name: "运行中", exact: true })
     await expect(dot).toBeVisible()
+    await expect(row).toHaveAccessibleDescription("运行中")
     await expect(dot).toHaveCSS("width", "8px")
     const ripple = dot.locator('[data-slot="status-ripple"]')
     await expect(ripple).toBeVisible()
@@ -173,12 +221,11 @@ test("sidebar_running_is_live_but_results_only_follow_open_conversations", async
     await expect(dot).toHaveCSS("transform", "none")
     await expect(dot).toBeVisible()
 
-    // 2. 停蓝不能推断结束结果；A 已收到中断，B 仍没有本地结果。
+    // 2. 停止运行后波纹消失；A 已收到中断，B 仍没有本地结果。
     await page.getByRole("button", { name: "中断", exact: true }).click()
-    await expect(
-      ownRow.getByRole("img", { name: "上次收到的结果：已中断" })
-    ).toBeVisible()
-    await expect(row.getByRole("img", { name: "暂无已知结果" })).toBeVisible()
+    await expect(ownRow).toHaveAccessibleDescription("上次收到的结果：已中断")
+    await expect(row).toHaveAccessibleDescription("暂无已知结果")
+    await expect(dot).toHaveCount(0)
     expect(contentSubscriptions).toEqual([])
 
     // 3. 正常打开才顺带记录结果；切走并刷新后清空，不补查历史终态。
@@ -186,15 +233,11 @@ test("sidebar_running_is_live_but_results_only_follow_open_conversations", async
     await expect(
       getMessages(observer).getByText("状态流仍在工作", { exact: true })
     ).toBeVisible()
-    await expect(
-      row.getByRole("img", { name: "上次收到的结果：已中断" })
-    ).toBeVisible()
+    await expect(row).toHaveAccessibleDescription("上次收到的结果：已中断")
     await observer.getByRole("link", { name: "新对话", exact: true }).click()
-    await expect(
-      row.getByRole("img", { name: "上次收到的结果：已中断" })
-    ).toBeVisible()
+    await expect(row).toHaveAccessibleDescription("上次收到的结果：已中断")
     await observer.reload()
-    await expect(row.getByRole("img", { name: "暂无已知结果" })).toBeVisible()
+    await expect(row).toHaveAccessibleDescription("暂无已知结果")
   } finally {
     await context.close()
   }

@@ -58,7 +58,7 @@ func TestFormatExecutorInstructions(t *testing.T) {
 	const header = "<openvaala-executors>\n" +
 		"Executor 是工具实际运行的环境（一台机器或一个虚拟环境），各自有独立的文件系统和命令行：读写文件和运行命令只作用于所选 Executor，不同 Executor 之间的文件互不可见。可在多个 Executor 上运行的工具带有 executor 参数，用它选择执行位置；省略时使用参数说明中的默认 Executor。\n" +
 		"默认 Executor 不提供的多来源工具必须显式指定 executor，单来源工具无需指定。动态接入的客户端环境不在本列表内，可用 list_executors 查看。\n" +
-		"修改文件前，先用 read_file 读取目标文件，收到结果后再修改。\n"
+		"修改文件前，先用 read_file 读取目标文件，收到结果后再修改。回复中引用工作区文件时使用 Markdown 链接，例如 [src/a.go:12](src/a.go#L12)。\n"
 	for _, tt := range []struct {
 		name      string
 		executors []prompt.ExecutorEntry

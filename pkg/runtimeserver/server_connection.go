@@ -68,9 +68,9 @@ type serverConnection struct {
 }
 
 const (
-	// maxFrameBytes 是服务端单帧读取上限，与 ACP 单行上限和 runtimeclient 发送上限一致。
+	// maxFrameBytes 是服务端单帧读取上限，容纳 4 MiB 文件经 JSON 转义后的保存请求。
 	// prompt 中的 <、>、& 经 JSON 转义后可能变长，超过上限的请求由 runtimeclient 拒绝。
-	maxFrameBytes      = 16 << 20
+	maxFrameBytes      = 32 << 20
 	pingInterval       = 30 * time.Second
 	pingTimeout        = 15 * time.Second
 	outgoingBufferSize = 16

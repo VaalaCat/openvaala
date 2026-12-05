@@ -8,7 +8,7 @@ export const recentDirectoryLimit = 5
 
 // NewConversationLocationState 是侧栏「新对话」入口带给新对话页的路由状态
 export interface NewConversationLocationState {
-  // 正在看的对话的工作位置；没有正在看的对话时为空
+  // 侧栏选中的工作位置
   preset?: ExecutorSettings
 }
 
@@ -34,31 +34,58 @@ export function getConversationWorkLocation(conversation: Conversation): {
   }
 }
 
-// 对话列表的工作目录：返回缩写和完整路径，无目录时不显示。
-export function formatConversationWorkLocationLabel({
-  executorID,
-  directory,
-}: {
-  executorID: string
-  directory: string
-}): { label: string; fullPath: string } | undefined {
-  if (!directory) return undefined
-
-  // 1. 取目录末尾两段，根目录保留原样。
-  const tail = directory.split(/[/\\]/).filter(Boolean).slice(-2).join("/")
-
-  // 2. 给远端工作目录加 Executor 前缀。
-  const prefix =
-    executorID && executorID !== fallbackExecutorID ? `${executorID}:` : ""
-  return { label: prefix + (tail || directory), fullPath: prefix + directory }
+// 拆出目录末级名和上一级路径。
+export function getWorkDirectoryParts(directory: string): {
+  name: string
+  parent: string
+} {
+  // 1. 忽略末尾的分隔符，根目录保留原样。
+  const path = directory.replace(/[/\\]+$/, "")
+  if (!path || /^[a-z]:$/i.test(path)) return { name: directory, parent: "" }
+  const separator = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"))
+  if (separator < 0) return { name: path, parent: "" }
+  const parent = path.slice(0, separator)
+  return {
+    name: path.slice(separator + 1),
+    parent:
+      separator === 0 || /^[a-z]:$/i.test(parent)
+        ? path.slice(0, separator + 1)
+        : parent,
+  }
 }
 
-// 新对话照抄这个对话的工作位置：只含默认 Executor 和它的目录，不带可用 Executor 列表和其他 Executor 的目录
-export function getWorkLocationSettings(
-  conversation: Conversation
-): ExecutorSettings {
+// 保留能放下的最长路径后缀；末段也放不下时才从尾部省略。
+export function truncateWorkPath(
+  path: string,
+  fits: (text: string) => boolean
+): string {
+  if (fits(path)) return path
+  const trimmed = path.replace(/[/\\]+$/, "")
+  let lastSegment = trimmed || path
+  for (const separator of trimmed.matchAll(/[/\\]+/g)) {
+    lastSegment = trimmed.slice(separator.index + separator[0].length)
+    const suffix = `…${separator[0].at(-1)}${lastSegment}`
+    if (fits(suffix)) return suffix
+  }
+  if (fits(lastSegment)) return lastSegment
+  if (!fits("…")) return ""
+  const characters = Array.from(lastSegment)
+  let min = 0
+  let max = characters.length
+  while (min < max) {
+    const middle = Math.ceil((min + max) / 2)
+    if (fits(characters.slice(0, middle).join("") + "…")) min = middle
+    else max = middle - 1
+  }
+  return characters.slice(0, min).join("") + "…"
+}
+
+// 把工作位置转成新对话的预填，只含默认 Executor 和它的目录。
+export function getWorkLocationSettings({
+  executorID,
+  directory,
+}: ReturnType<typeof getConversationWorkLocation>): ExecutorSettings {
   // 1. 目录为空时只记默认 Executor。
-  const { executorID, directory } = getConversationWorkLocation(conversation)
   return {
     default_executor_id: executorID,
     workspace_directories: directory ? { [executorID]: directory } : undefined,

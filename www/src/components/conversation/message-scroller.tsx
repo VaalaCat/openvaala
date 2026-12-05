@@ -1,3 +1,8 @@
+import { useDefaultExecutorID } from "@/lib/item-renderers"
+import type { ReplyTarget } from "@/lib/workspace/types"
+import { revealReplyExcerpt } from "./reveal-reply-excerpt"
+import type { SummaryPart } from "@/lib/summary-text"
+import { SummaryParts } from "@/components/base/summary-parts"
 import { CircleAlert, ListTree } from "lucide"
 import { AnimatePresence, LayoutGroup, motion } from "motion/react"
 import {
@@ -10,6 +15,7 @@ import {
   type ReactNode,
 } from "react"
 import { BracesIcon } from "lucide-react"
+import type { WritableAtom } from "nanostores"
 import { useStore } from "@nanostores/react"
 import { useQuery } from "@tanstack/react-query"
 import { useTranslation } from "react-i18next"
@@ -38,7 +44,14 @@ import {
 import type { GetTurnsResult, Turn, TurnID } from "@/lib/api/protocol.gen"
 import type { ConversationSync } from "@/lib/api/conversation-sync"
 import {
+  getConversationImages,
+  getToolResultImages,
+  ImageItemKeyContext,
+} from "@/lib/conversation-images"
+import { ImagePreviewSequenceContext } from "@/lib/image-preview-sequence"
+import {
   ItemDisclosureContext,
+  ToolTurnContext,
   getProcessFacts,
   getProcessActionText,
   getReplyKeysToCopy,
@@ -57,6 +70,7 @@ import { cn } from "@/lib/utils"
 
 // 订阅对话展示行、Turn 记录与展开选择，把 Agent 专属内容交给虚拟消息列表。
 export function MessageScroller({
+  $replyTarget,
   sync,
   isReady,
   loadingContent,
@@ -67,6 +81,7 @@ export function MessageScroller({
   footer,
   onInspect,
 }: {
+  $replyTarget: WritableAtom<ReplyTarget | undefined>
   sync: ConversationSync
   isReady: boolean
   loadingContent: ReactNode
@@ -82,6 +97,7 @@ export function MessageScroller({
   const { t } = useTranslation()
   const connection = useServerConnection()
   const items = useStore(sync.$items)
+  const replyTarget = useStore($replyTarget)
   const replyKeysToCopy = useMemo(() => getReplyKeysToCopy(items), [items])
   const hasEarlierItems = useStore(sync.$hasEarlierItems) && canLoadEarlier
   const turnViews = useStore(sync.$turns)
@@ -170,84 +186,118 @@ export function MessageScroller({
   }, [sync, isConnected, isReady])
   const showEarlierError =
     !!earlierItemsError && shouldShowLoadError(earlierItemsError)
+  const getImages = useCallback(
+    () => getConversationImages(listRows, t("composer.image")),
+    [listRows, t]
+  )
 
+  const jumpRow = replyTarget
+    ? listRows.findIndex((r) =>
+        r.kind === "turn"
+          ? r.items.some((v) => v.item.id === replyTarget.itemID)
+          : r.view.item.id === replyTarget.itemID
+      )
+    : -1
+  const revealReply = useMemo(
+    () =>
+      replyTarget && jumpRow >= 0
+        ? {
+            index: jumpRow,
+            onMounted(row: HTMLElement) {
+              const item = row.querySelector<HTMLElement>(
+                `[data-item-id="${CSS.escape(replyTarget.itemID)}"]`
+              )
+              if (item) {
+                revealReplyExcerpt(item, replyTarget.excerpt)
+                $replyTarget.set(undefined)
+              }
+            },
+          }
+        : undefined,
+    [$replyTarget, replyTarget, jumpRow]
+  )
   return (
-    <VirtualMessageList
-      rows={listRows}
-      getRowKey={getMessageRowKey}
-      renderRow={(row) =>
-        row.kind === "turn" ? (
-          <TurnTimeline
-            turnID={row.turnID}
-            rows={row.rows}
-            replyKeyToCopy={replyKeysToCopy.get(row.turnID)}
-            turn={turns.data?.[row.turnID]}
-            turnView={turnViews[row.turnID]}
-            isLoadingTurn={turns.isFetching && !turns.data?.[row.turnID]}
-            savedDurationMs={turnSavedDurations.get(row.turnID)}
-            sync={sync}
-            isSubSession={isSubSession}
-            choices={choicesByTurn[row.turnID] ?? noTimelineChoices}
-            chooseTurnOpen={chooseTurnOpen}
-            onInspect={onInspect}
-          />
-        ) : (
-          <TimelineItem
-            row={row}
-            copyReply={row.view.key === replyKeysToCopy.get(row.view.turnID)}
-            sync={sync}
-            isSubSession={isSubSession}
-            choices={choicesByTurn[outsideTurnChoicesKey] ?? noTimelineChoices}
-            chooseOpen={chooseOutsideTurnOpen}
-            onInspect={onInspect}
-          />
-        )
-      }
-      fadeInRows={!!historyGeneration}
-      header={
-        <AnimatePresence initial={false} mode="popLayout">
-          {isReady ? (
-            <>
-              {header}
-              {rows.length === 0 && (
-                <p className="py-8 text-center text-body color-muted">
-                  {t("conversation.empty")}
-                </p>
-              )}
-            </>
-          ) : (
-            <motion.div
-              key="loading"
-              exit={{ opacity: 0 }}
-              transition={{
-                duration: historyGeneration ? 0.15 : 0,
-                ease: "easeOut",
-              }}
-            >
-              {loadingContent}
-            </motion.div>
-          )}
-        </AnimatePresence>
-      }
-      footer={footer}
-      ariaLabel={t("conversation.messages")}
-      earlier={{
-        hasMore: isReady && hasEarlierItems,
-        canLoad:
-          isConnected && isReady && !isLoadingEarlier && !showEarlierError,
-        load: loadEarlierItems,
-        content: (retry) =>
-          showEarlierError ? (
-            <RequestError error={earlierItemsError} onRetry={retry} />
-          ) : (
-            <LatticeLoader
-              aria-label={t("conversation.loadingEarlier")}
-              className={isLoadingEarlier ? "color-muted" : "invisible"}
+    <ImagePreviewSequenceContext value={getImages}>
+      <VirtualMessageList
+        reveal={revealReply}
+        rows={listRows}
+        getRowKey={getMessageRowKey}
+        renderRow={(row) =>
+          row.kind === "turn" ? (
+            <TurnTimeline
+              turnID={row.turnID}
+              rows={row.rows}
+              replyKeyToCopy={replyKeysToCopy.get(row.turnID)}
+              turn={turns.data?.[row.turnID]}
+              turnView={turnViews[row.turnID]}
+              isLoadingTurn={turns.isFetching && !turns.data?.[row.turnID]}
+              savedDurationMs={turnSavedDurations.get(row.turnID)}
+              sync={sync}
+              isSubSession={isSubSession}
+              choices={choicesByTurn[row.turnID] ?? noTimelineChoices}
+              chooseTurnOpen={chooseTurnOpen}
+              onInspect={onInspect}
             />
-          ),
-      }}
-      resetKey={sync}
-    />
+          ) : (
+            <TimelineItem
+              row={row}
+              copyReply={row.view.key === replyKeysToCopy.get(row.view.turnID)}
+              sync={sync}
+              isSubSession={isSubSession}
+              choices={
+                choicesByTurn[outsideTurnChoicesKey] ?? noTimelineChoices
+              }
+              chooseOpen={chooseOutsideTurnOpen}
+              onInspect={onInspect}
+            />
+          )
+        }
+        fadeInRows={!!historyGeneration}
+        header={
+          <AnimatePresence initial={false} mode="popLayout">
+            {isReady ? (
+              <>
+                {header}
+                {rows.length === 0 && (
+                  <p className="py-8 text-center text-body color-muted">
+                    {t("conversation.empty")}
+                  </p>
+                )}
+              </>
+            ) : (
+              <motion.div
+                key="loading"
+                exit={{ opacity: 0 }}
+                transition={{
+                  duration: historyGeneration ? 0.15 : 0,
+                  ease: "easeOut",
+                }}
+              >
+                {loadingContent}
+              </motion.div>
+            )}
+          </AnimatePresence>
+        }
+        footer={footer}
+        ariaLabel={t("conversation.messages")}
+        earlier={{
+          hasMore: isReady && hasEarlierItems,
+          canLoad:
+            isConnected && isReady && !isLoadingEarlier && !showEarlierError,
+          load: loadEarlierItems,
+          content: (retry) =>
+            showEarlierError ? (
+              <RequestError error={earlierItemsError} onRetry={retry} />
+            ) : (
+              <LatticeLoader
+                aria-label={t("conversation.loadingEarlier")}
+                className={isLoadingEarlier ? "color-muted" : "invisible"}
+              />
+            ),
+        }}
+        resetKey={sync}
+      />
+    </ImagePreviewSequenceContext>
   )
 }
 
@@ -361,17 +411,7 @@ const TurnTimeline = memo(function TurnTimeline({
     const images = groupRows.flatMap((member) => {
       const result =
         member.toolResult?.item.tool_result ?? member.view.item.tool_result
-      return (result?.images ?? []).flatMap((image, index) =>
-        image
-          ? [
-              {
-                key: `${member.view.key}:${index}`,
-                src: image.data_url,
-                alt: image.alt,
-              },
-            ]
-          : []
-      )
+      return getToolResultImages(member.view.key, result?.images)
     })
     return (
       <Collapsible
@@ -450,7 +490,7 @@ const TurnTimeline = memo(function TurnTimeline({
       data-turn-id={turnID}
       className="flex min-w-0 flex-col gap-4 [contain:layout_style]"
     >
-      {content}
+      <ToolTurnContext value={turn}>{content}</ToolTurnContext>
     </div>
   )
 })
@@ -495,6 +535,7 @@ const TimelineItem = memo(function TimelineItem({
       }
       animate={{ opacity: 1 }}
       transition={{ duration: 0.16, ease: "easeOut" }}
+      data-item-id={row.view.item.id}
       data-item-key={row.view.key}
       data-anchor-key={key}
     >
@@ -503,13 +544,15 @@ const TimelineItem = memo(function TimelineItem({
           record={row.view.item}
           result={row.toolResult?.item}
         >
-          <ItemView
-            view={row.view}
-            toolResult={row.toolResult}
-            sync={sync}
-            isSubSession={isSubSession}
-            copyReply={copyReply}
-          />
+          <ImageItemKeyContext value={row.view.key}>
+            <ItemView
+              view={row.view}
+              toolResult={row.toolResult}
+              sync={sync}
+              isSubSession={isSubSession}
+              copyReply={copyReply}
+            />
+          </ImageItemKeyContext>
         </MessageRowBoundary>
       </ItemDisclosureContext>
     </motion.div>
@@ -559,17 +602,30 @@ function SummaryButton({
     keys: recipientID ? [sessionID, recipientID] : [sessionID],
   })
   const recipient = recipientID ? sessions[recipientID] : undefined
+  const defaultExecutorID = useDefaultExecutorID()
   const actionText = getProcessActionText(action, t, {
+    defaultExecutorID,
     recipientName: recipient
-      ? getSessionName(recipient, t("conversation.session.root"))
-      : recipientID,
+      ? recipient.session.parent_session_id && !recipient.session.task_name
+        ? { code: recipient.session.agent_name || recipient.session.id }
+        : getSessionName(recipient, t("conversation.session.root"))
+      : undefined,
     agentName: sessions[sessionID]?.session.agent_name,
   })
+  const rotatingAction = (text: SummaryPart[], index: number) => (
+    <RotatingText
+      key={index}
+      text={text}
+      transitionKey={action ? `${action.view.key}:${action.phase}` : ""}
+      className="process-action"
+      exitDelayMs={800}
+    />
+  )
   const label = isModelErrors
     ? t("conversation.modelError.title")
     : t("conversation.notice.toolResult")
   const countsText = isModelErrors
-    ? label
+    ? [label]
     : [
         facts.toolCount > 0
           ? t("conversation.process.tools", { count: facts.toolCount })
@@ -582,9 +638,8 @@ function SummaryButton({
               count: facts.agentMessageCount,
             })
           : "",
-      ]
-        .filter(Boolean)
-        .join(t("conversation.process.countsSeparator")) || label
+      ].filter(Boolean)
+
   const exception = facts.hasFailures
     ? "failed"
     : facts.hasInterruptions
@@ -601,21 +656,21 @@ function SummaryButton({
               data-process-counts=""
               className={cn("shrink-0 tabular-nums", isRunning && "shimmer")}
             >
-              <RotatingText text={countsText} transitionKey={countsText} />
+              <RotatingText
+                text={countsText.length ? countsText : [label]}
+                transitionKey={countsText.join(" ")}
+              />
             </span>
             <motion.span
               layout="position"
               className="min-w-0 empty:hidden"
               transition={{ duration: 0.16 }}
             >
-              <RotatingText
-                text={actionText}
-                transitionKey={
-                  action ? `${action.view.key}:${action.phase}` : ""
-                }
-                className="process-action"
-                exitDelayMs={800}
-              />
+              {actionText.length > 1 ? (
+                <SummaryParts parts={actionText.map(rotatingAction)} />
+              ) : (
+                rotatingAction(actionText[0], 0)
+              )}
             </motion.span>
           </span>
         </LayoutGroup>

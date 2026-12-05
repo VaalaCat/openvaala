@@ -1,3 +1,11 @@
+import type { SummaryPart } from "./summary-text"
+import type { TabWorkspace } from "./workspace/tab-workspace"
+import type {
+  Session,
+  ExecutorDetails,
+  ExecutorSettings,
+} from "./api/protocol.gen"
+import type { getToolFileSource } from "./tool-arguments"
 import { createContext, useContext, type ComponentType } from "react"
 import type { TFunction } from "i18next"
 import {
@@ -87,6 +95,21 @@ import {
   type ParsedToolArguments,
 } from "./tool-arguments"
 
+export const ToolWorkspaceContext = createContext<
+  | {
+      workspace: TabWorkspace
+      session?: Session
+      defaultExecutorID?: string
+      settings?: ExecutorSettings
+      executors?: ExecutorDetails[]
+    }
+  | undefined
+>(undefined)
+export function useDefaultExecutorID() {
+  return useContext(ToolWorkspaceContext)?.defaultExecutorID
+}
+export const ToolTurnContext = createContext<Turn | undefined>(undefined)
+
 // Item 展开选择由消息区按 ItemID 保存，内容组件直接读取同一份选择。
 export const ItemDisclosureContext = createContext<
   | {
@@ -119,6 +142,8 @@ export type ToolCallState =
 
 // 一种工具的显示组件拿到的内容；arguments 是解析后的参数，生成中或写坏了时是原文
 export interface ToolRendererProps {
+  fileSource?: ReturnType<typeof getToolFileSource>
+  workspace?: TabWorkspace
   // 所在 tool_call Item 的 view.key，展开状态按它保存
   viewKey: string
   call: ToolCall
@@ -254,22 +279,32 @@ export function getToolDisplayName(name: string): string {
 }
 
 // 内置工具使用简短动作，其他工具保留实际名称。
-export function getToolActionLabel(name: string, t: TFunction): string {
+export function getToolActionLabel(
+  name: string,
+  t: TFunction,
+  args?: unknown
+): string {
   // 1. 按实际工具身份读取动作文案。
   const normalized = normalizeToolName(name)
+  if (normalized === "write_file" && !getStringField(args, "path")?.trim())
+    return t("conversation.process.actions.writeFileWithoutPath")
   return Object.hasOwn(toolActionKeys, normalized)
     ? t(toolActionKeys[normalized])
     : getToolDisplayName(name)
 }
 
-// 当前动作使用明确参数和调用方提供的名称，输出单行纯文本。
+// 当前动作的单行摘要；委派时，模型和任务分段显示。
 export function getProcessActionText(
   action: ProcessAction | undefined,
   t: TFunction,
-  options: { recipientName?: string; agentName?: string } = {}
-): string {
+  options: {
+    recipientName?: SummaryPart
+    agentName?: string
+    defaultExecutorID?: string
+  } = {}
+): SummaryPart[][] {
   // 1. 思考预览取已有摘要或正文的最后非空行。
-  if (!action) return ""
+  if (!action) return [[]]
   if (action.phase === "thinking") {
     const reasoning = action.view.item.reasoning
     const text =
@@ -290,38 +325,60 @@ export function getProcessActionText(
         .filter(Boolean)
         .at(-1) ?? ""
     const label = t("conversation.reasoning.thinking")
-    return detail
-      ? t("conversation.process.preview", { action: label, detail })
-      : label
+    return [
+      [
+        detail
+          ? t("conversation.process.preview", { action: label, detail })
+          : label,
+      ],
+    ]
   }
-  // 2. 已登记的工具预览完整 JSON 参数，其他工具只显示名称。
+  // 2. 委派和发送消息等参数就绪后再显示目标。
   const call = action.view.item.tool_call
-  if (!call?.name) return t("conversation.process.preparingTool")
-  const { value } = parseToolArguments(call.arguments)
-  let label = getToolActionLabel(call.name, t)
+  if (!call?.name) return [[t("conversation.process.preparingTool")]]
   const name = normalizeToolName(call.name)
-  if (name === "send_message") {
-    const recipient =
-      options.recipientName || getStringField(value, "session_id")
-    if (recipient)
-      label = t("conversation.process.sendTo", {
-        recipient: recipient.replace(/[\r\n]+/g, " "),
-      })
-  } else if (name === "spawn_agent") {
-    const agent = getStringField(value, "agent_name") || options.agentName
-    if (agent)
-      label = t("conversation.process.delegateTo", {
-        agent: agent.replace(/[\r\n]+/g, " "),
-      })
+  const { value } = parseToolArguments(call.arguments)
+  const label = getToolActionLabel(call.name, t, value)
+  if (action.phase === "generating") {
+    if (name === "spawn_agent") return [[t("conversation.process.delegating")]]
+    if (name === "send_message")
+      return [[t("conversation.process.preparing", { action: label })]]
   }
-  const detail = getToolArgumentPreview(call.name, value, t)
-  const text = detail
-    ? t("conversation.process.preview", { action: label, detail })
-    : label
-  // 3. 准备阶段保留同一动作和参数，仅增加准备提示。
-  return action.phase === "generating"
-    ? t("conversation.process.preparing", { action: text })
-    : text
+
+  // 3. 已登记的工具预览完整 JSON 参数，其他工具只显示名称。
+  let parts: SummaryPart[] = [
+    action.phase === "generating"
+      ? t("conversation.process.preparing", { action: label })
+      : label,
+  ]
+  if (name === "send_message") {
+    const sessionID = getStringField(value, "session_id")
+    const recipient =
+      options.recipientName || (sessionID && { code: sessionID })
+    if (recipient)
+      parts = [
+        t("conversation.process.sendTo"),
+        typeof recipient === "string"
+          ? recipient.replace(/[\r\n]+/g, " ")
+          : recipient,
+      ]
+  } else if (name === "spawn_agent") {
+    const agent = (
+      getStringField(value, "agent_name") || options.agentName
+    )?.replace(/[\r\n]+/g, " ")
+    if (agent) parts = [t("conversation.process.delegateTo"), { code: agent }]
+    const model = getStringField(value, "model")
+    if (model) parts.push({ code: model })
+    const task = getToolArgumentPreview(call.name, value, t)
+    if (model && task.length) return [parts, task]
+    return [[...parts, ...task]]
+  }
+  return [
+    [
+      ...parts,
+      ...getToolArgumentPreview(call.name, value, t, options.defaultExecutorID),
+    ],
+  ]
 }
 
 // 工具调用状态：命令退出结果、调用中断、工具错误、参数生成或执行中。
@@ -373,7 +430,7 @@ export function getMessageRows(
   for (const [index, { item, turnID }] of items.entries()) {
     if (item.tool_call) callIDs.add(item.tool_call.call_id)
     if (
-      aggregation.agentMessages &&
+      aggregation.progressReplies &&
       turnID &&
       (item.kind === "tool_call" ||
         item.kind === "reasoning" ||
@@ -386,7 +443,8 @@ export function getMessageRows(
   const sameAggregation =
     aggregation.reasoning === previousAggregation.reasoning &&
     aggregation.tools === previousAggregation.tools &&
-    aggregation.agentMessages === previousAggregation.agentMessages
+    aggregation.progressReplies === previousAggregation.progressReplies &&
+    aggregation.subagentMessages === previousAggregation.subagentMessages
   const previousItems = new Map<string, ItemRow>()
   const previousGroups = new Map<string, ProcessGroupRow>()
   const previousGroupedMessages = new Set<string>()
@@ -565,11 +623,11 @@ function shouldAggregateItem(
     case "tool_result":
       return aggregation.tools
     case "message": {
-      if (!aggregation.agentMessages) return false
       const source = getMessageSource(item)
       return source === "reply"
-        ? hasLaterProcessStep
-        : source === "agent" &&
+        ? aggregation.progressReplies && hasLaterProcessStep
+        : aggregation.subagentMessages &&
+            source === "agent" &&
             item.message?.agent_sender?.relation !== "ancestor"
     }
     default:

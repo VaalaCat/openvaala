@@ -45,7 +45,17 @@ export function TerminalTab({
   const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot)
   const isSelected = useStore(workspace.$selectedTabID) === tabID
   const hostRef = useRef<HTMLDivElement>(null)
-  useLayoutEffect(() => session.attach(hostRef.current!), [session])
+  useLayoutEffect(
+    () =>
+      session.attach(hostRef.current!, () => {
+        if (
+          workspace.$selectedTabID.get() === tabID &&
+          session.getSnapshot().phase !== "exited"
+        )
+          session.terminal.focus()
+      }),
+    [session, workspace, tabID]
+  )
   // 标签页被选中、打开完成或重新启动时把键盘焦点交给终端，打开后可以直接输入；已结束的终端没有输入。
   // 断线重连时阶段在 running 和 reconnecting 之间切换，不在依赖里，免得抢走用户正在输入的地方
   const isExited = snapshot.phase === "exited"

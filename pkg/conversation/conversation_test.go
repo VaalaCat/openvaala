@@ -228,6 +228,7 @@ func TestConversationRejectsInvalidConfiguration(t *testing.T) {
 
 // TestConversationRun 检查根 Session 输入、子任务结果通知、子任务失败和对话停止的完整流程。
 func TestConversationRun(t *testing.T) {
+	t.Parallel()
 	// 1. 准备根输入、无效输入、InputID 去重、子任务通知、子任务失败和整体停止场景。
 	tests := []struct {
 		name string
@@ -933,6 +934,8 @@ func TestConversationReconfigure(t *testing.T) {
 
 // TestConversationDeferredConfig 检查任务、输入和上下文处理完后自动应用配置，以及待用配置的替换和释放。
 func TestConversationDeferredConfig(t *testing.T) {
+	t.Parallel()
+	const configApplyInterval = 100 * time.Millisecond
 	// 1. 各场景都使用可观察关闭次数的工作区和受控模型。
 	for _, scenario := range []string{
 		"busy_turn", "queued_inputs", "pending_context", "paused_agent_message", "busy_child",
@@ -949,6 +952,7 @@ func TestConversationDeferredConfig(t *testing.T) {
 				return definitions
 			}
 			opt := conversationOpt(store, model)
+			opt.configApplyInterval = configApplyInterval
 			opt.Definitions = newDefinitions("OLD_INSTRUCTIONS")
 			c, err := CreateConversation(t.Context(), defs.NewConversationID(), "assistant", defs.ModelSelection{}, defs.ExecutorSettings{}, defs.ExecutorSettings{}, opt)
 			if err != nil {
@@ -1041,7 +1045,7 @@ func TestConversationDeferredConfig(t *testing.T) {
 				return
 			}
 			// 3. 至少经过一次定时检查仍没有切换，解除对应的忙碌条件。
-			time.Sleep(1100 * time.Millisecond)
+			time.Sleep(2 * configApplyInterval)
 			requireNoEvent(t, h, func(event ConversationEvent) bool { _, ok := event.(*ConversationReconfigured); return ok })
 			switch scenario {
 			case "status_timeout":
@@ -1120,6 +1124,7 @@ func (s *deferredStatusSession) GetStatus(ctx context.Context) (session.SessionS
 
 // TestConversationDeferredConfigNewAgent 检查等待期间新建子 Session 后，候选配置仍覆盖全部实际使用的 Agent。
 func TestConversationDeferredConfigNewAgent(t *testing.T) {
+	t.Parallel()
 	// 1. 分别保留和删除等待期间才使用的 worker Agent。
 	for _, removeWorker := range []bool{false, true} {
 		t.Run(strconv.FormatBool(removeWorker), func(t *testing.T) {
@@ -1550,9 +1555,9 @@ func TestConversationReopenUsesSavedAgent(t *testing.T) {
 // collaborationToolNames 是每个对话的 Session 固定带有的协作工具名，多个测试按它推算期望的工具集合。
 var collaborationToolNames = []string{"spawn_agent", "send_message", "interrupt_agent", "list_agents", "read_session_history", "wait_agent", "list_executors"}
 
-// allLocalToolNames 是测试环境 local 不按名单过滤时的全部内置工具名：执行环境带的 read_file、apply_patch、glob、grep，加上 Session 为有工作区的
+// allLocalToolNames 是测试环境 local 使用通用套件时的内置工具名：文件、搜索工具，加上 Session 为有工作区的
 // 执行环境建的五个命令工具。
-var allLocalToolNames = []string{"read_file", "apply_patch", "glob", "grep", "bash", "read_command_output", "write_stdin", "stop_command", "list_commands"}
+var allLocalToolNames = []string{"read_file", "edit_file", "write_file", "glob", "grep", "bash", "read_command_output", "write_stdin", "stop_command", "list_commands"}
 
 // TestConversationAgentTools 检查根 Agent、子 Agent 和重新打开后的子 Agent 按 ToolNames 拿到的工具。
 func TestConversationAgentTools(t *testing.T) {
@@ -1583,7 +1588,7 @@ func TestConversationAgentTools(t *testing.T) {
 			// 2. 配置工具名单并取得目标 Session 的模型请求。
 			store := openConversationDAO(t)
 			model := newConversationModel(t)
-			// local 带 read_file、apply_patch 和命令工具；assistant 不写 ToolNames，worker 只选 read_file。
+			// local 带文件和命令工具；assistant 不写 ToolNames，worker 只选 read_file。
 			opt := conversationOpt(store, model)
 			opt.Definitions.Executors = newTestExecutorProvider(newTestExecutors("local"))
 			opt.Definitions.Agents[1].ToolNames = []string{"read_file"}
@@ -1860,6 +1865,7 @@ func TestConversationAgentToolAndSkillNames(t *testing.T) {
 
 // TestConversationAgentSkills 检查不同 Agent 按 SkillNames 拿到的 Skill，以及系统提示里 Skill 说明块的位置和内容。
 func TestConversationAgentSkills(t *testing.T) {
+	t.Parallel()
 	// 1. 准备根 Agent、worker、重开后的 worker 和没有 Skill 的场景。
 	for _, tt := range []struct {
 		name       string
@@ -1999,7 +2005,7 @@ func TestConversationSystemInstructions(t *testing.T) {
 				opt.Definitions.Executors = newTestExecutorProvider(newTestExecutors("local", "sandbox"))
 				want += "\n<openvaala-skills>\n以下 skill 为特定任务提供说明。任务符合某项描述时，先用 read_file 完整读取它的 SKILL.md 再行动（条目带 executor 时，调用 read_file 传入同一 executor）；SKILL.md 中的相对路径以其所在目录为基准。\n- alpha: Alpha 技能\n  path: /skills/alpha/SKILL.md\n</openvaala-skills>"
 			}
-			want += "\n<openvaala-executors>\nExecutor 是工具实际运行的环境（一台机器或一个虚拟环境），各自有独立的文件系统和命令行：读写文件和运行命令只作用于所选 Executor，不同 Executor 之间的文件互不可见。可在多个 Executor 上运行的工具带有 executor 参数，用它选择执行位置；省略时使用参数说明中的默认 Executor。\n默认 Executor 不提供的多来源工具必须显式指定 executor，单来源工具无需指定。动态接入的客户端环境不在本列表内，可用 list_executors 查看。\n修改文件前，先用 read_file 读取目标文件，收到结果后再修改。\n- local（默认）: local 测试环境\n  workspace: /workspace/local\n"
+			want += "\n<openvaala-executors>\nExecutor 是工具实际运行的环境（一台机器或一个虚拟环境），各自有独立的文件系统和命令行：读写文件和运行命令只作用于所选 Executor，不同 Executor 之间的文件互不可见。可在多个 Executor 上运行的工具带有 executor 参数，用它选择执行位置；省略时使用参数说明中的默认 Executor。\n默认 Executor 不提供的多来源工具必须显式指定 executor，单来源工具无需指定。动态接入的客户端环境不在本列表内，可用 list_executors 查看。\n修改文件前，先用 read_file 读取目标文件，收到结果后再修改。回复中引用工作区文件时使用 Markdown 链接，例如 [src/a.go:12](src/a.go#L12)。\n- local（默认）: local 测试环境\n  workspace: /workspace/local\n"
 			if tt.catalogs {
 				want += "- sandbox: sandbox 测试环境\n  workspace: /workspace/sandbox\n"
 			}
@@ -2093,6 +2099,7 @@ func newMemoryTestExecutor(memoryDirectory string) executor.Executor {
 
 // TestConversationMemoryExecutor 检查 memory 环境是否出现由对话的可用 Executor 决定，项目记忆跟着默认 Executor 走。
 func TestConversationMemoryExecutor(t *testing.T) {
+	t.Parallel()
 	// 1. 列出关掉记忆、默认开着、默认 Executor 不是 local 的场景。
 	tests := []struct {
 		name     string
@@ -2283,8 +2290,9 @@ func createMemoryConversation(settings defs.ExecutorSettings) func(t *testing.T)
 	}
 }
 
-// TestConversationReopenDoesNotReplay 检查重新打开对话时不重放历史子任务和排队输入，list_agents 和历史查询返回保存的状态。
-func TestConversationReopenDoesNotReplay(t *testing.T) {
+// TestConversationReopenChildTurns 检查重开后继续未完成的子任务、不重放已完成的子任务。
+func TestConversationReopenChildTurns(t *testing.T) {
+	t.Parallel()
 	// 1. 准备已完成或还有未完成任务的子 Session，停止对话、关闭并重新打开存储。
 	for _, tt := range []struct {
 		name      string
@@ -2330,18 +2338,24 @@ func TestConversationReopenDoesNotReplay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// 2. 检查重开和历史查询不产生模型请求，list_agents 返回保存的子 Session 状态。
+			// 2. 对话启动后，未完成的子任务续跑原轮，排队输入不作为本轮开场。
 			requireNoModelRequest(t, model)
 			loadedHarness := startTestConversation(t, reopened, model, loaded)
 			listed, err := loadedHarness.c.ListAgents(t.Context(), loaded.GetRootSessionID(), &ListAgentsParam{})
 			agents := listed.Agents
-			var wantStatus defs.TurnStatus
-			if tt.completed {
-				wantStatus = defs.TurnStatusCompleted
-			}
-			if err != nil || len(agents) != 1 || agents[0].Session.ID != childID || agents[0].Status.State != session.SessionStateStopped ||
-				agents[0].Status.LastTurnID == "" || agents[0].Status.LastTurnStatus != wantStatus {
+			if err != nil || len(agents) != 1 || agents[0].Session.ID != childID {
 				t.Fatalf("restored=%+v %v", agents, err)
+			}
+			status := agents[0].Status
+			if !tt.completed {
+				retry := receiveSessionRequest(t, model, childID)
+				if status.State != session.SessionStateRunning || status.ActiveTurnID == "" || !strings.Contains(requestJSON(retry), "saved task") || strings.Contains(requestJSON(retry), "queued task") {
+					t.Fatalf("restored child=%+v, request=%s", status, requestJSON(retry))
+				}
+				return
+			}
+			if status.State != session.SessionStateStopped || status.LastTurnID == "" || status.LastTurnStatus != defs.TurnStatusCompleted {
+				t.Fatalf("completed child=%+v", status)
 			}
 			history, err := loaded.ReadSessionHistory(t.Context(), loaded.GetRootSessionID(), &SessionHistoryParam{
 				SessionID: childID,
@@ -2593,7 +2607,7 @@ func openConversationDAOAt(t *testing.T, root string) *conversationStore {
 	if err != nil {
 		t.Fatal(err)
 	}
-	q, m, err := dao.NewDAO(dao.NewDAOOpt(database.Record(), logs))
+	q, m, err := dao.NewDAO(dao.NewDAOOpt(database.Record(), logs, database.Log()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3348,6 +3362,7 @@ func isTurnFinishedOf(event ConversationEvent, sessionID defs.SessionID) bool {
 
 // TestConversationInterruptTurn 检查 InterruptTurn 取消根 Session 的活动 Turn 并返回它的 ID，空闲时返回空。
 func TestConversationInterruptTurn(t *testing.T) {
+	t.Parallel()
 	// 1. 分别准备执行中和空闲的根 Session。
 	tests := []struct {
 		name       string
@@ -3895,6 +3910,7 @@ func (failingSessionMutation) SetSession(context.Context, defs.Session) error {
 
 // TestConversationSetSessionModel 检查 SetSessionModel 的强度选择、失败时内存和持久记录都不变、运行中的 Session 下一轮用新模型。
 func TestConversationSetSessionModel(t *testing.T) {
+	t.Parallel()
 	// 1. 列出强度选择、模型不在目录里和保存失败的情况。
 	tests := []struct {
 		name     string

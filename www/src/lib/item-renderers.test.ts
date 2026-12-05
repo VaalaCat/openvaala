@@ -1,3 +1,4 @@
+import { summaryText } from "./summary-text"
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { createInstance } from "i18next"
@@ -23,6 +24,7 @@ import {
   getProcessFacts,
   getProcessActionText,
   type ProcessAction,
+  getToolActionLabel,
   getToolCallState,
   getToolDisplayName,
   getToolRenderer,
@@ -45,6 +47,24 @@ test("getItemRenderer falls back for unknown kinds", () => {
 
 test("getItemRenderer shows client instructions as a collapsed notice", () => {
   assert.equal(getItemRenderer("client_instruction"), ClientInstructionItem)
+})
+
+test("file edits and writes have localized action names", async () => {
+  for (const [lng, locale, edit, write, writeWithoutPath] of [
+    ["zh-CN", zhCN, "修改", "写入", "写入文件"],
+    ["en", en, "Edit", "Write", "Write file"],
+  ] as const) {
+    const t = await createInstance().init({
+      lng,
+      resources: { [lng]: { translation: locale } },
+    })
+    for (const [name, args, want] of [
+      ["edit_file", { path: "notes.txt" }, edit],
+      ["write_file", { path: "notes.txt" }, write],
+      ["write_file", { content: "draft" }, writeWithoutPath],
+    ] as const)
+      assert.equal(getToolActionLabel(name, t, args), want, `${lng}: ${name}`)
+  }
 })
 
 test("getToolRenderer selects registered cards and falls back to JSON", () => {
@@ -180,6 +200,8 @@ test("getMessageRows retains Item references, order, CallID pairing and stable p
   const call2 = view("call2", "t1", "tool_call", "c2")
   const reply = view("reply", "t1", "message")
   reply.item.model_call_id = "model-call"
+  const final = view("final", "t1", "message")
+  final.item.model_call_id = "final-call"
   const user = view("user", "t1", "message")
   user.item.message = {
     from: { kind: "user", id: "user" },
@@ -215,9 +237,19 @@ test("getMessageRows retains Item references, order, CallID pairing and stable p
       want: ["t1:[reasoning,call]|" + separator.key + "|[call2]"],
     })),
     {
-      name: "progress_replies_and_agent_messages_join_the_process",
-      items: [reasoning, call, reply, letter, call2],
-      want: ["t1:[reasoning,call,reply,letter,call2]"],
+      name: "reply_separates_process_groups",
+      items: [reasoning, call, reply, letter, call2, final],
+      want: ["t1:[reasoning,call]|reply|[letter,call2]|final"],
+    },
+    {
+      name: "only_replies",
+      items: [reply, final],
+      want: ["t1:reply|final"],
+    },
+    {
+      name: "reply_at_start",
+      items: [reply, reasoning, call],
+      want: ["t1:reply|[reasoning,call]"],
     },
     {
       name: "change_breaks_group",
@@ -247,7 +279,7 @@ test("getMessageRows retains Item references, order, CallID pairing and stable p
     {
       name: "interleaved_turns_keep_order",
       items: [reply, user2, call],
-      want: ["t1:[reply]", "t2:user2", "t1:[call]"],
+      want: ["t1:reply", "t2:user2", "t1:[call]"],
     },
   ]
   for (const { name, items, seams, want } of cases) {
@@ -319,38 +351,52 @@ test("getMessageRows applies each process aggregation setting without reordering
   const orphan = view("orphan", "t", "tool_result", "orphan-id")
   const cases = [
     {
-      disabled: undefined,
+      name: "defaults",
+      settings: {},
       rows: [
         "parent",
-        ["thinking", "progress", "call", "orphan", "child", "notification"],
+        ["thinking"],
+        "progress",
+        ["call", "orphan", "child", "notification"],
         "reply",
       ],
-      counts: [[1, 1, 3]],
+      counts: [
+        [0, 1, 0],
+        [1, 0, 2],
+      ],
     },
     {
-      disabled: "reasoning",
+      name: "without_reasoning",
+      settings: { reasoning: false },
       rows: [
         "parent",
         "thinking",
-        ["progress", "call", "orphan", "child", "notification"],
+        "progress",
+        ["call", "orphan", "child", "notification"],
         "reply",
       ],
-      counts: [[1, 0, 3]],
+      counts: [[1, 0, 2]],
     },
     {
-      disabled: "tools",
+      name: "without_tools",
+      settings: { tools: false },
       rows: [
         "parent",
-        ["thinking", "progress"],
+        ["thinking"],
+        "progress",
         "call",
         "orphan",
         ["child", "notification"],
         "reply",
       ],
-      counts: [[0, 1, 1], [0, 0, 2]],
+      counts: [
+        [0, 1, 0],
+        [0, 0, 2],
+      ],
     },
     {
-      disabled: "agentMessages",
+      name: "neither_message_type",
+      settings: { subagentMessages: false },
       rows: [
         "parent",
         ["thinking"],
@@ -360,16 +406,48 @@ test("getMessageRows applies each process aggregation setting without reordering
         "notification",
         "reply",
       ],
-      counts: [[0, 1, 0], [1, 0, 0]],
+      counts: [
+        [0, 1, 0],
+        [1, 0, 0],
+      ],
+    },
+    {
+      name: "both_message_types",
+      settings: { progressReplies: true },
+      rows: [
+        "parent",
+        ["thinking", "progress", "call", "orphan", "child", "notification"],
+        "reply",
+      ],
+      counts: [[1, 1, 3]],
+    },
+    {
+      name: "only_progress_replies",
+      settings: { progressReplies: true, subagentMessages: false },
+      rows: [
+        "parent",
+        ["thinking", "progress", "call", "orphan"],
+        "child",
+        "notification",
+        "reply",
+      ],
+      counts: [[1, 1, 1]],
     },
   ] as const
-  const items = [parent, thinking, progress, call, orphan, child, notification, reply]
+  const items = [
+    parent,
+    thinking,
+    progress,
+    call,
+    orphan,
+    child,
+    notification,
+    reply,
+  ]
   const pageSeams = new Set<string>()
   const previous = { rows: getMessageRows(items, pageSeams), pageSeams }
-  for (const { disabled, rows, counts } of cases) {
-    const aggregation = disabled
-      ? { ...defaultProcessAggregation, [disabled]: false }
-      : defaultProcessAggregation
+  for (const { name, settings, rows, counts } of cases) {
+    const aggregation = { ...defaultProcessAggregation, ...settings }
     const [turn] = getMessageRows(items, pageSeams, previous, aggregation)
     assert.equal(turn.kind, "turn")
     assert.deepEqual(
@@ -379,7 +457,7 @@ test("getMessageRows applies each process aggregation setting without reordering
           : row.view.key
       ),
       rows,
-      disabled
+      name
     )
     assert.deepEqual(
       turn.rows
@@ -391,31 +469,42 @@ test("getMessageRows applies each process aggregation setting without reordering
           return [toolCount, reasoningCount, agentMessageCount]
         }),
       counts,
-      disabled
+      name
     )
   }
 })
 
-test("getMessageRows groups a streaming progress reply when the same turn continues", () => {
+test("getMessageRows groups a streaming reply only after another step and only when enabled", () => {
   const progress = view("progress", "t", "message")
   progress.item.model_call_id = "step-1"
   progress.isStreaming = true
   const newerReply = view("newer", "t", "message")
   newerReply.item.model_call_id = "step-2"
-  for (const [later, groupsProgress] of [
-    [undefined, false],
-    [view("tool", "t", "tool_call", "c"), true],
-    [view("thinking", "t", "reasoning"), true],
-    [newerReply, true],
-    [view("other-turn", "other", "reasoning"), false],
-  ] as const) {
-    const [turn] = getMessageRows(later ? [progress, later] : [progress])
-    assert.equal(turn.kind, "turn")
-    assert.equal(
-      turn.rows[0].kind,
-      groupsProgress ? "group" : "item",
-      later?.key
-    )
+  const pageSeams = new Set<string>()
+  for (const progressReplies of [false, true]) {
+    const aggregation = { ...defaultProcessAggregation, progressReplies }
+    const rows = getMessageRows([progress], pageSeams, undefined, aggregation)
+    assert.equal(rows[0].kind, "turn")
+    assert.equal(rows[0].rows[0].kind, "item")
+    for (const [later, sameTurn] of [
+      [view("tool", "t", "tool_call", "c"), true],
+      [view("thinking", "t", "reasoning"), true],
+      [newerReply, true],
+      [view("other-turn", "other", "reasoning"), false],
+    ] as const) {
+      const [turn] = getMessageRows(
+        [progress, later],
+        pageSeams,
+        { rows, pageSeams, aggregation },
+        aggregation
+      )
+      assert.equal(turn.kind, "turn")
+      assert.equal(
+        turn.rows[0].kind,
+        progressReplies && sameTurn ? "group" : "item",
+        later.key
+      )
+    }
   }
 })
 
@@ -1244,7 +1333,7 @@ test("process action previews follow real phases and explicit arguments", async 
     name: string
     action?: ProcessAction
     options?: { recipientName?: string; agentName?: string }
-    want: string
+    want: string | [string, string]
     language?: string
   }[] = [
     { name: "no_action", want: "" },
@@ -1315,7 +1404,7 @@ test("process action previews follow real phases and explicit arguments", async 
         pattern: "**/*.tsx",
         path: "/home/coder/project/www/src",
       }),
-      want: "查找文件 **/*.tsx · .../project/www/src",
+      want: "查找文件 **/*.tsx .../project/www/src",
     },
     {
       name: "mcp_preparing",
@@ -1342,10 +1431,35 @@ test("process action previews follow real phases and explicit arguments", async 
       want: "发送给 s1 检查测试",
     },
     {
+      name: "preparing_send_does_not_name_recipient",
+      action: tool("send_message", { session_id: "s1" }, "generating"),
+      options: { recipientName: "aa" },
+      want: "准备发送消息",
+    },
+    ...[
+      {},
+      { agent_name: "default", model: "local/default", task_name: "审查配置" },
+    ].map((args) => ({
+      name:
+        "delegating_without_confirmed_arguments_" + Object.keys(args).length,
+      action: tool("spawn_agent", args, "generating"),
+      options: { agentName: "claude-code" },
+      want: "正在委派",
+    })),
+    {
       name: "delegate_explicit_agent",
       action: tool("spawn_agent", { agent_name: "cc", task_name: "审查配置" }),
       options: { agentName: "default" },
       want: "委派给 cc 审查配置",
+    },
+    {
+      name: "delegate_with_model_and_task",
+      action: tool("spawn_agent", {
+        agent_name: "cc",
+        model: "local/default",
+        task_name: "审查配置",
+      }),
+      want: ["委派给 cc local/default", "审查配置"],
     },
     {
       name: "delegate_inherited_agent",
@@ -1395,9 +1509,11 @@ test("process action previews follow real phases and explicit arguments", async 
   ]
   for (const { name, action, options, want, language } of cases) {
     await translation.changeLanguage(language ?? "zh-CN")
-    assert.equal(
-      getProcessActionText(action, translation.t, options),
-      want,
+    assert.deepEqual(
+      getProcessActionText(action, translation.t, options).map((group) =>
+        group.map(summaryText).join(" ")
+      ),
+      Array.isArray(want) ? want : [want],
       name
     )
   }

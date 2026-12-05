@@ -58,7 +58,7 @@ func FormatExecutorInstructions(executors []ExecutorEntry) string {
 	var instructions strings.Builder
 	instructions.WriteString("Executor 是工具实际运行的环境（一台机器或一个虚拟环境），各自有独立的文件系统和命令行：读写文件和运行命令只作用于所选 Executor，不同 Executor 之间的文件互不可见。可在多个 Executor 上运行的工具带有 executor 参数，用它选择执行位置；省略时使用参数说明中的默认 Executor。\n")
 	instructions.WriteString("默认 Executor 不提供的多来源工具必须显式指定 executor，单来源工具无需指定。动态接入的客户端环境不在本列表内，可用 list_executors 查看。\n")
-	instructions.WriteString("修改文件前，先用 read_file 读取目标文件，收到结果后再修改。\n")
+	instructions.WriteString("修改文件前，先用 read_file 读取目标文件，收到结果后再修改。回复中引用工作区文件时使用 Markdown 链接，例如 [src/a.go:12](src/a.go#L12)。\n")
 	// 3. 按 ID 排序列出说明和工作目录，标出默认的。
 	for _, named := range slices.SortedFunc(slices.Values(executors), func(a, b ExecutorEntry) int {
 		return strings.Compare(a.ID, b.ID)
@@ -84,6 +84,6 @@ func FormatMemoryInstructions() string {
 	rules.WriteString("每轮开始时两份 MEMORY.md 会自动放进上下文，主题文件按需用 read_file 或 grep 读。\n")
 	rules.WriteString("只记这几类：用户明确要求记住的、用户确认过的偏好和约定、验证过的操作经验（写明在什么条件下验证过）；不记任务进度、临时状态和自己的猜测。\n")
 	rules.WriteString("写之前先读 MEMORY.md：同一主题就更新原来的文件和那一行，不要重复追加；内容过时或被用户否定时，改掉或删掉。MEMORY.md 超过 8 KiB 时，合并相近的主题。\n")
-	rules.WriteString("这里只能读写文件，不能运行命令；用 apply_patch 修改，路径写相对路径，例如 project/testing.md。写入失败时要告诉用户没记住，不能说已经记下了。\n")
+	rules.WriteString("这里只能读写文件，不能运行命令；用当前可用的文件修改工具（apply_patch 或 edit_file/write_file）保存和更新记忆，路径写相对路径，例如 project/testing.md。写入失败时要告诉用户没记住，不能说已经记下了。\n")
 	return formatXMLBlock("openvaala-memory", rules.String())
 }

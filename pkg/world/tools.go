@@ -10,17 +10,16 @@ import (
 
 type sendToolArgs struct {
 	*MessageRunOptions
-	To       string `json:"to"`
-	Message  string `json:"message"`
-	ThreadID string `json:"thread_id,omitempty"`
-	Subject  string `json:"subject,omitempty"`
-	// 是否在本轮等待远端回复？
-	Wait bool `json:"wait,omitempty" jsonschema:"default=true"`
+	To       string `json:"to" jsonschema:"description=目标地址，来自 list_world_peers（节点地址或节点下的开放目标）；沿 thread_id 追问时仍须填对应目标"`
+	Message  string `json:"message" jsonschema:"description=发送给远端的消息正文（非空）"`
+	ThreadID string `json:"thread_id,omitempty" jsonschema:"description=可选；填入已有 thread_id 以在原远端对话继续追问，省略时开启新线程"`
+	Subject  string `json:"subject,omitempty" jsonschema:"description=可选；新线程的简短主题"`
+	Wait     bool   `json:"wait,omitempty" jsonschema:"default=true,description=是否在本轮等待远端回复，默认 true；设为 false 立即返回，后续用 get_world_message 查状态"`
 }
 
 type getToolArgs struct {
-	MessageID string `json:"message_id,omitempty"`
-	ThreadID  string `json:"thread_id,omitempty"`
+	MessageID string `json:"message_id,omitempty" jsonschema:"description=单条消息 ID（来自 send_world_message）；与 thread_id 至少填一个，同时传入时优先"`
+	ThreadID  string `json:"thread_id,omitempty" jsonschema:"description=线程 ID；未传 message_id 时返回本对话在该线程发出的全部消息"`
 }
 
 type listPeersTool struct {
@@ -56,19 +55,19 @@ type interruptSessionTool struct {
 }
 
 type readConversationToolArgs struct {
-	ThreadID       string              `json:"thread_id,omitempty"`
-	To             string              `json:"to,omitempty"`
-	ConversationID defs.ConversationID `json:"conversation_id,omitempty"`
-	SessionID      defs.SessionID      `json:"session_id,omitempty"`
-	Cursor         uint64              `json:"cursor,omitempty"`
-	Limit          int                 `json:"limit,omitempty"`
+	ThreadID       string              `json:"thread_id,omitempty" jsonschema:"description=定位方式 1：本对话与远端通信产生的 thread_id（自动定位该线程绑定的远端会话，session_id 不生效）"`
+	To             string              `json:"to,omitempty" jsonschema:"description=定位方式 2：远端节点地址（须与 conversation_id 同传）"`
+	ConversationID defs.ConversationID `json:"conversation_id,omitempty" jsonschema:"description=定位方式 2：远端对话 ID（来自 inspect_world_peer，须与 to 同传）"`
+	SessionID      defs.SessionID      `json:"session_id,omitempty" jsonschema:"description=可选；仅在按 to + conversation_id 定位时生效，指定要读取的远端 SessionID，省略时读主会话"`
+	Cursor         uint64              `json:"cursor,omitempty" jsonschema:"description=分页游标；省略或 0 从最新历史开始，续读传入上次返回的 next_cursor"`
+	Limit          int                 `json:"limit,omitempty" jsonschema:"description=每页最多返回的 Item 条数"`
 }
 
 type interruptSessionToolArgs struct {
-	ThreadID       string              `json:"thread_id,omitempty"`
-	To             string              `json:"to,omitempty"`
-	ConversationID defs.ConversationID `json:"conversation_id,omitempty"`
-	SessionID      defs.SessionID      `json:"session_id,omitempty"`
+	ThreadID       string              `json:"thread_id,omitempty" jsonschema:"description=定位方式 1：本对话与远端通信产生的 thread_id（中断该线程绑定的远端会话，session_id 不生效）"`
+	To             string              `json:"to,omitempty" jsonschema:"description=定位方式 2：远端节点地址（须与 conversation_id 同传）"`
+	ConversationID defs.ConversationID `json:"conversation_id,omitempty" jsonschema:"description=定位方式 2：远端对话 ID（来自 inspect_world_peer，须与 to 同传）"`
+	SessionID      defs.SessionID      `json:"session_id,omitempty" jsonschema:"description=可选；仅在按 to + conversation_id 定位时生效，指定要中断的远端 SessionID，省略时中断主会话"`
 }
 
 // GetTools 为调用方对话绑定联系人、发信与查询工具。
@@ -90,7 +89,7 @@ func (n *worldNodeImpl) GetTools(_ context.Context, conversationID defs.Conversa
 	}
 	get, err := executor.NewBaseTool[getToolArgs](&executor.BaseToolOpt{
 		Name:        "get_world_message",
-		Description: "按 message_id 或 thread_id 查询本对话发往远程联系人（节点或开放目标）的消息状态和回复。",
+		Description: "按 message_id 或 thread_id 查询本对话发往远程联系人的消息状态和回复；两项至少填一个，同时传入时优先按 message_id 返回单条记录，仅传 thread_id 返回该线程发出的消息列表。",
 	})
 	if err != nil {
 		return nil, err
@@ -105,7 +104,7 @@ func (n *worldNodeImpl) GetTools(_ context.Context, conversationID defs.Conversa
 	}
 	read, err := executor.NewBaseTool[readConversationToolArgs](&executor.BaseToolOpt{
 		Name:        "read_world_conversation",
-		Description: "按本对话的 thread_id，或按远端 to 与 conversation_id，读取在线节点的会话与过程历史。",
+		Description: "按本对话的 thread_id，或按远端 to 与 conversation_id，读取在线节点的会话与过程历史（两套定位方式二选一）。从最新向更早分页，传非零 next_cursor 继续。",
 	})
 	if err != nil {
 		return nil, err

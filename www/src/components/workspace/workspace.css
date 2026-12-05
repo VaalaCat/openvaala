@@ -74,6 +74,9 @@
   min-width: 0;
   flex-grow: 1;
 }
+.workspace-layout .flexlayout__mini_scrollbar {
+  display: none !important;
+}
 .workspace-layout .flexlayout__tabset_tabbar_inner {
   height: 100%;
 }
@@ -83,21 +86,20 @@
   gap: 0;
   height: 100%;
   align-items: stretch;
-  /* 不超出标签栏的宽度，里面的标签才会收窄 */
-  min-width: 0;
-  max-width: 100%;
+  /* FlexLayout 按整排标签的自然宽度计算滚动距离。 */
+  flex: none;
+  width: max-content;
 }
 .workspace-layout .flexlayout__tabset_tab_spacer,
 .workspace-layout .flexlayout__tabset_tab_divider {
   display: none;
 }
 
-/* 标签右侧留 4px 给关闭按钮；标签在剩下的宽度里一起收窄（标题省略），收到最小宽度再滚动，不压到右端的按钮 */
+/* 标签保留标题和关闭按钮的位置；整排溢出时横向滚动。 */
 .workspace-layout .flexlayout__tab_button {
-  max-width: 100cqw;
+  max-width: min(16rem, 100cqw);
   padding: 0 4px 0 12px;
-  flex: 0 1 auto;
-  min-width: 96px;
+  flex: none;
 }
 /* 不能关闭的标签（主对话）没有关闭按钮，左右内边距对称 */
 .workspace-layout .flexlayout__tab_button:has([data-tab-closable="false"]) {
@@ -137,6 +139,31 @@
   background: color-mix(in oklch, currentColor 14%, transparent);
 }
 
+.workspace-layout .flexlayout__tab_button_trailing:has(.file-dirty-dot) {
+  opacity: 1;
+}
+.file-dirty-dot {
+  width: 6px;
+  height: 6px;
+  color: var(--text-accent);
+}
+.file-dirty-dot + svg {
+  display: none;
+}
+.flexlayout__tab_button:is(:hover, :focus-visible)
+  .flexlayout__tab_button_trailing
+  .file-dirty-dot,
+button:is(:hover, :focus-visible) > .file-dirty-dot {
+  display: none;
+}
+.flexlayout__tab_button:is(:hover, :focus-visible)
+  .flexlayout__tab_button_trailing
+  .file-dirty-dot
+  + svg,
+button:is(:hover, :focus-visible) > .file-dirty-dot + svg {
+  display: block;
+}
+
 /* 溢出按钮和「+」同样大小；隐藏的标签个数不画出来，名称里有说明 */
 .workspace-layout .flexlayout__tab_button_overflow {
   width: 28px;
@@ -174,4 +201,113 @@
 /* xterm 自带的滚动区域是黑底，换成透明，内边距那一圈才和主题底色一致 */
 .terminal-viewport .xterm .xterm-viewport {
   background-color: transparent;
+}
+
+.file-pane {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  background: var(--background);
+  color: var(--foreground);
+}
+.file-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 8px;
+  height: 36px;
+  flex: none;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+.file-panel-section .file-toolbar {
+  padding-inline: 6px;
+}
+.file-notice {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 6px;
+  overflow-wrap: anywhere;
+  color: var(--foreground-supporting);
+}
+.file-pane .file-row {
+  cursor: pointer;
+  color: var(--foreground-muted);
+  display: flex;
+  height: 24px;
+  width: 100%;
+  justify-content: flex-start;
+  gap: 6px;
+  border: 0;
+  border-radius: 0;
+  padding: 0 6px;
+  background: var(--background);
+  box-shadow: none;
+  transition: none;
+}
+.file-pane .file-row svg {
+  width: 16px;
+  height: 16px;
+}
+.file-pane .file-row:hover {
+  background: var(--accent);
+}
+.file-pane .file-row[aria-current="true"] {
+  background: var(--sidebar-accent);
+}
+.file-pane:focus-within .file-row[aria-current="true"] {
+  background: var(--project-row-focused);
+}
+.file-row [data-file-kind="added"],
+.file-row [data-file-kind="untracked"] {
+  color: var(--git-created);
+}
+.file-row [data-file-kind="modified"] {
+  color: var(--git-modified);
+}
+.file-row [data-file-kind="renamed"] {
+  color: var(--git-renamed);
+}
+.file-row [data-file-kind="deleted"] {
+  color: var(--git-deleted);
+}
+.file-editor .cm-editor {
+  height: 100%;
+}
+.file-pane .cm-editor {
+  outline: none;
+}
+.file-pane .cm-scroller {
+  font: inherit;
+  overflow: auto;
+}
+.file-pane .cm-content {
+  caret-color: var(--foreground);
+}
+.file-pane .cm-mergeViewEditor + .cm-mergeViewEditor {
+  border-left: 1px solid var(--border);
+}
+.file-pane .cm-editor.cm-merge-a .cm-changedLine {
+  background: color-mix(in srgb, var(--destructive) 12%, transparent);
+}
+.file-pane .cm-editor.cm-merge-b .cm-changedLine {
+  background: color-mix(in srgb, var(--success) 12%, transparent);
+}
+.file-pane .cm-editor.cm-merge-a .cm-changedText {
+  background: color-mix(in srgb, var(--destructive) 25%, transparent);
+}
+.file-pane .cm-editor.cm-merge-b .cm-changedText {
+  background: color-mix(in srgb, var(--success) 25%, transparent);
+}
+.file-pane .cm-editor.cm-merge-a .cm-changedLineGutter {
+  background: var(--destructive);
+}
+.file-pane .cm-editor.cm-merge-b .cm-changedLineGutter {
+  background: var(--success);
 }

@@ -97,6 +97,11 @@ type codexConfigReadParams struct {
 	Cwd string `json:"cwd"`
 }
 
+// codexGatewayOAuthReadParams 指定 Provider；未指定时取本连接默认模型的 Provider。
+type codexGatewayOAuthReadParams struct {
+	ModelProvider string `json:"modelProvider"`
+}
+
 // codexConfigBatchWriteParams 是 config/batchWrite 里 app-server 认的参数：只看每项改动的 KeyPath 和值，合并方式、文件路径和版本都不用。
 type codexConfigBatchWriteParams struct {
 	Edits []codexConfigEdit `json:"edits"`
@@ -217,6 +222,14 @@ type codexThreadLoadedListParams struct {
 type codexThreadReadParams struct {
 	ThreadID     string `json:"threadId"`
 	IncludeTurns bool   `json:"includeTurns"`
+}
+
+// codexThreadMetadataUpdateParams 声明 Thread 的项目归属；非空的其他元数据修改不支持。
+type codexThreadMetadataUpdateParams struct {
+	ThreadID        string           `json:"threadId"`
+	ProjectID       *string          `json:"projectId"`
+	GitInfo         *json.RawMessage `json:"gitInfo"`
+	DaybreakEnabled *bool            `json:"daybreakEnabled"`
 }
 
 // codexThreadListParams 是 thread/list 里 app-server 认的参数；modelProviders、sortKey 等其余参数忽略。
@@ -359,6 +372,22 @@ type codexAccount struct {
 	Type string `json:"type"`
 }
 
+// codexGatewayOAuthReadResult 返回 Provider 身份；OpenVaala 不使用网关 OAuth。
+type codexGatewayOAuthReadResult struct {
+	ProviderID         string  `json:"providerId"`
+	ProviderName       string  `json:"providerName"`
+	Required           bool    `json:"required"`
+	SupportsDeviceAuth bool    `json:"supportsDeviceAuth"`
+	Status             *string `json:"status"`
+	Error              *string `json:"error"`
+}
+
+// codexBedrockCheckGovCloudRequirementsResult 报告没有使用 Bedrock GovCloud，也没有相关告警。
+type codexBedrockCheckGovCloudRequirementsResult struct {
+	IsGovCloud bool `json:"isGovCloud"`
+	ShouldWarn bool `json:"shouldWarn"`
+}
+
 // codexGetAuthStatusResult 是 getAuthStatus 的结果：和 Codex 对不需要 OpenAI 登录的自定义 provider 的回答一样，
 // 没有登录方式和 token，客户端看到 requiresOpenaiAuth 为 false 就不要求 OpenAI 登录。
 type codexGetAuthStatusResult struct {
@@ -476,6 +505,65 @@ type codexEmptyPageResult struct {
 	Data       []struct{} `json:"data"`
 	NextCursor *string    `json:"nextCursor"`
 }
+
+// ── Codex 项目请求参数 ──
+
+// codexProjectListParams 指定单页大小、接续位置和排序方式。
+type codexProjectListParams struct {
+	Cursor        *string `json:"cursor"`
+	Limit         *int    `json:"limit"`
+	SortKey       *string `json:"sortKey"`
+	SortDirection *string `json:"sortDirection"`
+}
+
+// codexProjectCreateParams 指定创建或导入项目的目录和名称。
+type codexProjectCreateParams struct {
+	Name  string             `json:"name"`
+	Roots []codexProjectRoot `json:"roots"`
+}
+
+// codexProjectParams 指定要读取或删除的项目。
+type codexProjectParams struct {
+	ProjectID string `json:"projectId"`
+}
+
+// codexProjectUpdateParams 指定要修改的项目名称；根目录不能变更。
+type codexProjectUpdateParams struct {
+	ProjectID string             `json:"projectId"`
+	Name      *string            `json:"name"`
+	Roots     []codexProjectRoot `json:"roots"`
+}
+
+// ── Codex 项目请求结果 ──
+
+// codexProjectListResult 返回一页项目及下一页游标。
+type codexProjectListResult struct {
+	Data       []codexProject `json:"data"`
+	NextCursor *string        `json:"nextCursor"`
+}
+
+// codexProjectResult 返回一条创建、导入、读取或更新后的项目记录。
+type codexProjectResult struct {
+	Project codexProject `json:"project"`
+}
+
+// codexProject 是一个项目；时间以 Unix 秒计。
+type codexProject struct {
+	ID        string             `json:"id"`
+	Name      string             `json:"name"`
+	Roots     []codexProjectRoot `json:"roots"`
+	Metadata  map[string]string  `json:"metadata"`
+	CreatedAt int64              `json:"createdAt"`
+	UpdatedAt int64              `json:"updatedAt"`
+	RecencyAt int64              `json:"recencyAt"`
+}
+
+// codexProjectRoot 指定 Codex 客户端看到的项目目录。
+type codexProjectRoot struct {
+	Path string `json:"path"`
+}
+
+// ── Codex 启动查询结果（续） ──
 
 // codexMcpServerStatusListResult 是 mcpServerStatus/list 带着本连接跟随的 threadId 时的结果：对话里每个 Executor 上的每个 MCP 连接一项，
 // 一页返回全部、没有下一页。Data 必须是非 nil 切片。

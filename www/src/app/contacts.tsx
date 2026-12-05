@@ -1,3 +1,4 @@
+import { SummaryParts } from "@/components/base/summary-parts"
 import { useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
   useInfiniteQuery,
@@ -349,7 +350,11 @@ function ContactHistory({
             <ContactIcon className="size-4 shrink-0" />
           )}
           <OverflowTooltip className="max-w-1/2 min-w-0 truncate text-ui">
-            {recentPeer ? recentPeer.node + " · " + recentPeer.domain : name}
+            {recentPeer ? (
+              <SummaryParts parts={[recentPeer.node, recentPeer.domain]} />
+            ) : (
+              name
+            )}
           </OverflowTooltip>
           {!recentPeer && name !== address && (
             <OverflowTooltip className="min-w-0 truncate text-ui color-subtle">

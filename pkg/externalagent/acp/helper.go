@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"mime"
 	"os"
 	"slices"
 	"strconv"
@@ -87,11 +88,16 @@ func (w processLog) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// isPromptFrame 是否是 SDK 发送给后端的 Prompt 请求？
-func isPromptFrame(frame []byte) bool {
-	// SDK 的 JSON-RPC 信封先编码 method，再编码 params；前缀之外不可能有顶层 method。
+// getPromptRequestID 从 SDK 写出的 Prompt 请求头读取 JSON-RPC ID。
+func getPromptRequestID(frame []byte) string {
+	// 1. SDK 先写信封，再写 params；从不含正文的信封读取 ID。
 	head, _, _ := bytes.Cut(frame, []byte(`,"params":`))
-	return bytes.Contains(head, []byte(`"method":"session/prompt"`))
+	if !bytes.Contains(head, []byte(`"method":"session/prompt"`)) {
+		return ""
+	}
+	var envelope struct{ ID json.RawMessage }
+	_ = json.Unmarshal(slices.Concat(head, []byte("}")), &envelope)
+	return string(envelope.ID)
 }
 
 func ptrValue[T any](p *T) (v T) {
@@ -99,6 +105,170 @@ func ptrValue[T any](p *T) (v T) {
 		return *p
 	}
 	return v
+}
+
+// takeACPToolResultImages 将 ACP 图片块从工具正文移到工具结果的图片列表。
+func takeACPToolResultImages(call *protocolToolCall) []*defs.ImageContent {
+	// 1. 读取标准 ACP 图片块，保留其余内容。
+	var images []*defs.ImageContent
+	call.content = slices.DeleteFunc(call.content, func(block sdk.ToolCallContent) bool {
+		if block.Content == nil || block.Content.Content.Image == nil {
+			return false
+		}
+		image := block.Content.Content.Image
+		mimeType, _, err := mime.ParseMediaType(image.MimeType)
+		if err != nil || !strings.HasPrefix(mimeType, "image/") || image.Data == "" {
+			return false
+		}
+		if _, err := base64.StdEncoding.DecodeString(image.Data); err != nil {
+			return false
+		}
+		images = append(images, &defs.ImageContent{DataURL: "data:" + mimeType + ";base64," + image.Data})
+		return true
+	})
+	if len(images) == 0 {
+		return nil
+	}
+
+	// 2. 从 Claude 的原始结果数组中移除重复的图片块。
+	if blocks, ok := call.rawOutput.([]any); ok {
+		blocks = slices.DeleteFunc(blocks, func(block any) bool {
+			fields, _ := block.(map[string]any)
+			return fields["type"] == "image"
+		})
+		call.rawOutput = nil
+		if len(blocks) > 0 {
+			call.rawOutput = blocks
+		}
+	}
+	if len(call.content) == 0 {
+		call.content = nil
+	}
+	return images
+}
+
+// normalizeACPToolCall 将可对应的 ACP 工具转成 OpenVaala 工具卡片的名称、参数和结果。
+func normalizeACPToolCall(call *protocolToolCall, status sdk.ToolCallStatus, images []*defs.ImageContent) (string, any, any) {
+	// 1. 优先读取 ACP 原始结果；保留没有专用卡片的工具标题。
+	fallbackTitle := call.title
+	if fallbackTitle == "" {
+		fallbackTitle = call.name
+	}
+	output := call.rawOutput
+	if output == nil {
+		output = call.content
+	}
+
+	// 2. OpenVaala MCP 与第一方工具使用相同的工具名和参数。
+	for _, name := range []string{call.name, call.title} {
+		name = strings.TrimPrefix(name, "Run ")
+		for _, prefix := range []string{"mcp__openvaala__", "mcp_openvaala_", "openvaala/", "openvaala:"} {
+			if toolName, ok := strings.CutPrefix(name, prefix); ok && strings.TrimSpace(toolName) != "" {
+				return strings.TrimSpace(toolName), call.input, output
+			}
+		}
+	}
+
+	// 3. 按 Claude 元数据识别编辑和写入；路径未到时也保留工具身份。
+	arguments, _ := call.input.(map[string]any)
+	filePath, _ := arguments["file_path"].(string)
+	switch call.name {
+	case "Edit", "MultiEdit", "Write":
+		toolName := "edit_file"
+		if call.name == "Write" {
+			toolName = "write_file"
+		}
+		if filePath != "" {
+			arguments = maps.Clone(arguments)
+			delete(arguments, "file_path")
+			arguments["path"] = filePath
+			return toolName, arguments, output
+		}
+		return toolName, call.input, output
+	}
+
+	// 4. 转换文件读取、命令和 glob 的参数与结果。
+	command, _ := arguments["command"].(string)
+	pattern, _ := arguments["pattern"].(string)
+	name := call.name
+	if name == "" {
+		switch {
+		case call.title == "Read" || call.kind == sdk.ToolKindRead && strings.HasPrefix(call.title, "Read "):
+			name = "Read"
+		case call.title == "Bash" || call.kind == sdk.ToolKindExecute && call.title == command:
+			name = "Bash"
+		case call.title == "Glob":
+			name = "Glob"
+		}
+	}
+	isFinished := status == sdk.ToolCallStatusCompleted || status == sdk.ToolCallStatusFailed
+	switch {
+	case name == "Read" && filePath != "":
+		if status == sdk.ToolCallStatusCompleted && len(images) > 0 && call.rawOutput == nil && len(call.content) == 0 {
+			mimeType, _, _ := images[0].GetDataURLParts()
+			output = map[string]any{"path": filePath, "mime_type": mimeType}
+		} else if isFinished {
+			text, ok := acpToolResultText(call)
+			if !ok || status == sdk.ToolCallStatusFailed {
+				break
+			}
+			lines := strings.Split(text, "\n")
+			for i, line := range lines {
+				if number, code, ok := strings.Cut(line, "\t"); ok {
+					if _, err := strconv.Atoi(strings.TrimSpace(number)); err == nil {
+						lines[i] = strings.TrimSpace(number) + ": " + code
+					}
+				}
+			}
+			output = map[string]any{"path": filePath, "content": strings.Join(lines, "\n")}
+		}
+		arguments = maps.Clone(arguments)
+		delete(arguments, "file_path")
+		arguments["path"] = filePath
+		return "read_file", arguments, output
+	case name == "Bash" && command != "":
+		if isFinished {
+			text, ok := acpToolResultText(call)
+			if !ok {
+				break
+			}
+			commandStatus := "exited"
+			if background, _ := arguments["run_in_background"].(bool); background {
+				commandStatus = "running"
+			}
+			if status == sdk.ToolCallStatusFailed {
+				commandStatus = "failed"
+			}
+			output = map[string]any{"status": commandStatus, "output": text}
+		}
+		return "bash", arguments, output
+	case name == "Glob" && pattern != "":
+		return "glob", arguments, output
+	}
+	return fallbackTitle, call.input, output
+}
+
+// acpToolResultText 读取 Claude Code 的纯文本工具结果。
+func acpToolResultText(call *protocolToolCall) (string, bool) {
+	// 1. 优先使用原始文本，没有时读取 ACP 文本块。
+	if call.rawOutput != nil {
+		text, ok := call.rawOutput.(string)
+		return text, ok
+	}
+	var texts []string
+	for _, block := range call.content {
+		if block.Content == nil || block.Content.Content.Text == nil {
+			return "", false
+		}
+		text := block.Content.Content.Text.Text
+		if rest, fenced := strings.CutPrefix(text, "```console\n"); fenced {
+			text = strings.TrimSuffix(rest, "\n```")
+		} else if rest, fenced := strings.CutPrefix(text, "```\n"); fenced {
+			text = strings.TrimSuffix(rest, "\n```")
+		}
+		texts = append(texts, text)
+	}
+	return strings.Join(texts, "\n"), true
 }
 
 func rpcError(err error) error {
@@ -177,6 +347,25 @@ func externalOptions(modes *sdk.SessionModeState, config []sdk.SessionConfigOpti
 		opts.Mode = group
 	}
 	return opts
+}
+
+// hasOptionSelection 当前外部选项目录是否仍提供这个选项和值？
+func hasOptionSelection(options defs.ExternalOptions, selection defs.ExternalOptionSelection) bool {
+	matches := func(group *defs.ExternalOptionGroup) bool {
+		return group != nil && group.Kind == selection.Kind && group.ID == selection.ID &&
+			slices.ContainsFunc(group.Options, func(choice defs.ExternalOptionChoice) bool {
+				return choice.Value == selection.Value
+			})
+	}
+	if matches(options.Model) || matches(options.Mode) || matches(options.Thought) {
+		return true
+	}
+	for i := range options.Others {
+		if matches(&options.Others[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 func mcpServers(req externalagent.ExternalSessionOpenRequest, httpSupported bool) ([]sdk.McpServer, []string, error) {
@@ -260,14 +449,82 @@ func parseSearchCursor(cursor string) (string, int, error) {
 	return pos.Cursor, pos.Skip, nil
 }
 
-func (c *protocolChunk) flushUserText() {
-	if c.text.Len() == 0 {
-		return
+// restoreUserBlocks 在一条消息内按 URI 出现顺序配对标签和资源，保留未识别的原文。
+func restoreUserBlocks(blocks []sdk.ContentBlock) []*defs.Content {
+	// 1. 记录同 URI 的资源位置；消息内的 XML 可能先于资源到达。
+	resources := map[string][]int{}
+	used := make([]bool, len(blocks))
+	for i, b := range blocks {
+		if b.Resource != nil && b.Resource.Resource.TextResourceContents != nil {
+			uri := b.Resource.Resource.TextResourceContents.Uri
+			resources[uri] = append(resources[uri], i)
+		}
 	}
-	text := c.text.String()
-	c.text.Reset()
-	content := c.item.Message.Content
-	c.item.Message.Content = append(content, &defs.Content{Kind: defs.ContentText, Text: &defs.TextContent{Text: text}})
+	var result []*defs.Content
+	var resourceParts []int
+	appendText := func(text string) {
+		if text != "" {
+			result = append(result, &defs.Content{Kind: defs.ContentText, Text: &defs.TextContent{Text: text}})
+		}
+	}
+	// 2. 合并连续文本分片，逐个还原完整的引用；图片、普通资源保留在原位置。
+	for i := 0; i < len(blocks); i++ {
+		b := blocks[i]
+		switch {
+		case b.Text != nil:
+			var joined strings.Builder
+			joined.WriteString(b.Text.Text)
+			for i+1 < len(blocks) && blocks[i+1].Text != nil {
+				i++
+				joined.WriteString(blocks[i].Text.Text)
+			}
+			body := joined.String()
+			for {
+				at := strings.Index(body, "<reference ")
+				if at < 0 {
+					appendText(body)
+					break
+				}
+				appendText(body[:at])
+				body = body[at:]
+				end := strings.Index(body, "</reference>")
+				if end < 0 {
+					appendText(body)
+					break
+				}
+				end += len("</reference>")
+				tag := body[:end]
+				body = body[end:]
+				r := new(defs.ReferenceContent)
+				if !r.FromACP(tag, nil) {
+					appendText(tag)
+					continue
+				}
+				if q := resources[r.Source.URI]; len(q) > 0 {
+					index := q[0]
+					r.Excerpt = blocks[index].Resource.Resource.TextResourceContents.Text
+					resources[r.Source.URI] = q[1:]
+					used[index] = true
+				}
+				result = append(result, &defs.Content{Kind: defs.ContentReference, Reference: r})
+			}
+		case b.Image != nil:
+			result = append(result, &defs.Content{Kind: defs.ContentImage, Image: &defs.ImageContent{DataURL: "data:" + b.Image.MimeType + ";base64," + b.Image.Data}})
+		case b.Resource != nil && b.Resource.Resource.TextResourceContents != nil:
+			resourceParts = append(resourceParts, len(result), i)
+			v := b.Resource.Resource.TextResourceContents
+			appendText(v.Uri + "\n" + v.Text)
+		case b.ResourceLink != nil:
+			appendText(b.ResourceLink.Name + "\n" + b.ResourceLink.Uri)
+		}
+	}
+	// 3. 删除已作为引用摘录消费的资源，其他块保持原序。
+	for i := 0; i < len(resourceParts); i += 2 {
+		if used[resourceParts[i+1]] {
+			result[resourceParts[i]] = nil
+		}
+	}
+	return slices.DeleteFunc(result, func(c *defs.Content) bool { return c == nil })
 }
 
 // attachmentBlock 保留文本块边界，后端可把相邻分片拼为一条用户消息。

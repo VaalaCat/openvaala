@@ -6,6 +6,8 @@ import {
   $activeServerURL,
   $servers,
   getPageServerURL,
+  getServerConnectionPlan,
+  getServerIdentityKey,
   getServerDisplay,
   parseServerInput,
   removeServer,
@@ -14,6 +16,30 @@ import {
   takeTokenFromHash,
   upsertServer,
 } from "./servers"
+
+test("the route takes the first pool slot even when not checked", () => {
+  const [a, b, c, d] = ["a", "b", "c", "d"].map((url) => ({ url, token: "" }))
+  for (const [route, hidden, connections, overflow] of [
+    [undefined, [], [a, b, c], [d]],
+    [d, [], [d, a, b], [c]],
+    [d, ["a", "d"], [d, b, c], []],
+    [a, ["b", "c"], [a, d], []],
+  ] as const) {
+    assert.deepEqual(getServerConnectionPlan([a, b, c, d], route, hidden), {
+      connections,
+      overflow,
+    })
+  }
+})
+
+test("pool identity uses the saved World key regardless of the dialing URL", () => {
+  for (const [url, publicKey, expected] of [
+    ["ws://direct.example", undefined, "ws://direct.example"],
+    ["https://first.example", "node-key", "world:node-key"],
+    ["https://second.example", "node-key", "world:node-key"],
+  ] as const)
+    assert.equal(getServerIdentityKey({ url, publicKey }), expected)
+})
 
 test("takeTokenFromHash reads the token written by openvaala web", () => {
   const cases: { name: string; hash: string; want: string | undefined }[] = [

@@ -1,4 +1,34 @@
 {
+  "reference": {
+    "commentSelection": "Comment",
+    "jumpToSource": "Jump to source",
+    "quoteSelection": "Quote",
+    "confirm": "Confirm",
+    "comment": "Add a comment",
+    "remove": "Remove reference"
+  },
+  "files": {
+    "unsaved": "Unsaved changes",
+    "title": "Files",
+    "changes": "Changes",
+    "refresh": "Refresh",
+    "save": "Save",
+    "readOnly": "This directory is outside the Executor workspace and is read-only.",
+    "large": "This file is larger than 4 MiB.",
+    "binary": "Binary file — no text preview.",
+    "changed": "The file changed on disk.",
+    "back": "Back to editing",
+    "compare": "Compare",
+    "useDisk": "Use disk version",
+    "overwrite": "Overwrite",
+    "deletedCompare": "Deleted on disk → Draft",
+    "diskCompare": "Disk → Draft",
+    "clean": "No changes",
+    "empty": "Empty directory",
+    "discardTitle": "Discard changes and close “{{name}}”?",
+    "discardDescription": "Unsaved edits will be lost.",
+    "discard": "Discard and close"
+  },
   "common": {
     "loading": "Loading…",
     "language": "Language",
@@ -83,7 +113,7 @@
     "running": "Running",
     "stopped": "Stopped",
     "unjoined": "Not joined",
-    "pending": "Saved · restart required",
+    "pending": "Saved, restart required",
     "joinFirst": "Join a World domain first",
     "joinInfo": "Join a World domain to send and receive messages.",
     "domain": "World domain",
@@ -127,7 +157,7 @@
     "resetWarning": "Connected devices and running external agents will be disconnected, and previous links will stop working.",
     "relays": "Relays",
     "currentConnection": "Current connection",
-    "relaySummary": "{{total}} total · {{connected}} connected",
+    "relaySummary": "{{total}} total, {{connected}} connected",
     "domainHelp": "A World domain is a name you share with members. It appears in addresses such as alice@home. You do not need to own a DNS domain.",
     "revoked": "Removed from {{domain}}",
     "revokedHelp": "This node can no longer exchange messages. Rejoin the World domain with a new join code.",
@@ -208,10 +238,10 @@
     "to": "Recipient selectors",
     "addRule": "Add rule",
     "deleteRule": "Delete rule",
-    "defaultRule": "Default rule · Allow machines with the same owner, deny all others",
+    "defaultRule": "Default rule: Allow machines with the same owner, deny all others",
     "defaultName": "default rule",
     "matrix": "Effect",
-    "changes": "Draft preview · {{n}} changed cells",
+    "changes": "Draft preview, {{n}} changed cells",
     "cell": "{{from}} → {{to}}: {{action}}, matched {{rule}}",
     "axes": "Sender → Recipient",
     "unmatched": "No matching machines",
@@ -574,18 +604,18 @@
           "timedOut": "Stopped on timeout",
           "sessionClosed": "Stopped when the session closed"
         },
-        "background": "Still running in the background ({{id}})",
+        "background": "Still running in the background (<value>{{id}}</value>)",
         "exitCode": "Exit code {{code}}",
         "hasMore": "More output not read yet",
         "truncated": "Output too long, truncated",
-        "cwd": "Directory {{cwd}}",
+        "cwd": "Directory <value>{{cwd}}</value>",
         "writtenBytes_one": "Wrote {{count}} byte",
         "writtenBytes_other": "Wrote {{count}} bytes",
         "listed_one": "{{count}} command",
         "listed_other": "{{count}} commands"
       },
       "patch": {
-        "deleted": "deleted {{path}}",
+        "deleted": "deleted <value>{{path}}</value>",
         "partiallyApplied": "Only partly applied: changed {{paths}}; reason {{problem}}"
       },
       "readFile": {
@@ -634,7 +664,7 @@
         "refreshTools": "Refresh tools",
         "count_one": "{{count}} executor",
         "count_other": "{{count}} executors",
-        "defaultID": "Default: {{id}}",
+        "defaultID": "Default: <value>{{id}}</value>",
         "dynamic": "Dynamically registered"
       },
       "search": {
@@ -714,6 +744,9 @@
         "list_commands": "List commands",
         "apply_patch": "Edit",
         "read_file": "Read",
+        "edit_file": "Edit",
+        "write_file": "Write",
+        "writeFileWithoutPath": "Write file",
         "glob": "Find files",
         "grep": "Search",
         "spawn_agent": "Delegate task",
@@ -749,12 +782,12 @@
       "reasoning_other": "{{count}} reasoning steps",
       "agentMessages_one": "{{count}} agent message",
       "agentMessages_other": "{{count}} agent messages",
-      "countsSeparator": ", ",
       "preview": "{{action}} {{detail}}",
       "preparing": "Preparing: {{action}}",
       "preparingTool": "Preparing tool call",
-      "sendTo": "Send to {{recipient}}",
-      "delegateTo": "Delegate to {{agent}}"
+      "sendTo": "Send to",
+      "delegating": "Delegating",
+      "delegateTo": "Delegate to"
     },
     "debug": {
       "inspect": "Debug information",
@@ -775,12 +808,31 @@
     "newConversation": "New conversation",
     "untitled": "New conversation",
     "search": "Search conversations",
+    "searchHint": "Enter a title keyword to search connected servers.",
+    "heading": "Conversations",
+    "displaySettings": "Conversation display settings",
+    "view": {
+      "label": "View",
+      "directory": "By directory",
+      "time": "By time"
+    },
+    "directory": {
+      "unspecified": "Unassigned",
+      "showMore": "Show more",
+      "resetSort": "Restore sorting by recent activity"
+    },
+    "time": {
+      "today": "Today",
+      "yesterday": "Yesterday",
+      "thisWeek": "This week",
+      "earlier": "Earlier"
+    },
     "worldSource": "World source: {{address}}",
     "sourceFilter": {
-      "label": "Filter conversations by source",
-      "local": "Local conversations",
-      "world": "Node inbox",
-      "all": "All conversations"
+      "label": "Source",
+      "local": "Local",
+      "world": "World",
+      "all": "All"
     },
     "empty": {
       "title": "No conversations yet",
@@ -814,6 +866,23 @@
       "description": "The conversation and all its messages will be permanently deleted. This cannot be undone.",
       "confirm": "Delete",
       "success": "Deleted “{{name}}”"
+    },
+    "servers": "Servers",
+    "newServer": "Server",
+    "searchOffline": "{{name}} is offline and wasn’t searched",
+    "serverOffline": "{{name}} is offline",
+    "serverUpgradeRequired": "This serve version is too old. Upgrade it to see its conversations.",
+    "serverOverLimit": "{{name}} is not connected (limit: {{limit}} servers at once)",
+    "project": {
+      "actions": "Project actions for “{{name}}”",
+      "createConversation": "New conversation in “{{name}}”",
+      "remoteMachine": "{{kind}} Executor {{name}} on {{server}}",
+      "rename": "Rename project",
+      "name": "Project name",
+      "delete": "Delete project",
+      "deleteTitle": "Delete project “{{name}}”?",
+      "notEmpty": "Project still has conversations",
+      "deleted": "Deleted “{{name}}”"
     }
   },
   "externalSession": {
@@ -934,7 +1003,8 @@
       "title": "Process aggregation",
       "description": "Selected items are grouped into the turn process block; unchecked items are shown on their own.",
       "tools": "Tool calls",
-      "agentMessages": "Agent messages"
+      "progressReplies": "Progress replies",
+      "subagentMessages": "Subagent messages"
     },
     "appearance": {
       "color": "Theme color",
@@ -1157,7 +1227,7 @@
       "test": "Test",
       "testing": "Testing…",
       "save": "Save",
-      "testSuccess": "Connected · {{directory}}",
+      "testSuccess": "Connected: {{directory}}",
       "saved": "Saved \"{{id}}\"",
       "deleted": "Deleted \"{{id}}\"",
       "deleteAction": "Delete",
@@ -1187,16 +1257,21 @@
     "collapse": "Collapse output"
   },
   "imagePreview": {
+    "zoomIn": "Zoom in",
+    "zoomOut": "Zoom out",
     "title": "Image preview",
     "open": "Preview image {{name}}",
     "fit": "Fit",
-    "actualSize": "100%",
+    "actualSize": "Actual size",
     "close": "Close image preview",
+    "previous": "Previous image",
+    "next": "Next image",
+    "position": "{{index}} / {{count}}",
     "failed": "Image failed to load"
   },
   "workspace": {
     "sideConversation": "Side",
-    "sideConversationTitle": "Side · {{question}}",
+    "sideConversationTitle": "Side: {{question}}",
     "sideConversationEnded": "The side conversation has ended",
     "closeTab": "Close tab",
     "areaActions": "Area actions",

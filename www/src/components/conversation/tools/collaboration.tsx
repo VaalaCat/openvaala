@@ -1,11 +1,15 @@
+import { SummaryParts } from "@/components/base/summary-parts"
 import { useCallback, useSyncExternalStore } from "react"
 import type { ParseKeys } from "i18next"
+import { Bot } from "lucide"
 import { useTranslation } from "react-i18next"
 import { JsonView } from "@/components/base/json-view"
 import { NavigationButton } from "@/components/base/navigation-button"
 import { OverflowTooltip } from "@/components/base/overflow-tooltip"
 import { TokenNumberValue } from "@/components/base/token-number-value"
 import { SessionStateLabel } from "@/components/conversation/agents-tree"
+import { AgentMessageCard } from "@/components/conversation/items/message"
+import { ItemHeader } from "@/components/conversation/item-notice"
 import { MarkdownView } from "@/components/conversation/markdown-view"
 import { SessionLink } from "@/components/conversation/session-link"
 import {
@@ -14,7 +18,12 @@ import {
   ToolMeta,
 } from "@/components/conversation/tool-call-view"
 import { useServerConnection } from "@/components/server-connection-provider"
-import type { Session, SessionState, TokenUsage } from "@/lib/api/protocol.gen"
+import type {
+  Session,
+  SessionState,
+  TokenUsage,
+  WaitAgentMessage,
+} from "@/lib/api/protocol.gen"
 import type { ToolRendererProps } from "@/lib/item-renderers"
 import { getConversationPath } from "@/lib/paths"
 import {
@@ -24,6 +33,7 @@ import {
   getStringArrayField,
   getStringField,
 } from "@/lib/tool-arguments"
+import { formatModelRef } from "@/lib/utils"
 
 // wait_agent 的唤醒原因和 interrupt_agent 的结果；serve 新增的取值原样显示
 const waitReasonKeys: Record<string, ParseKeys> = {
@@ -39,55 +49,90 @@ const interruptStatusKeys: Record<string, ParseKeys> = {
   no_active_turn: "conversation.tool.agent.interrupt.noActiveTurn",
 }
 
-// spawn_agent：详情显示任务和所选 Agent、模型，并链接到这次调用创建的子 Session。
+// spawn_agent：参数就绪后显示任务和所选 Agent、模型，并链接到子 Session。
 export function SpawnAgentTool(props: ToolRendererProps) {
+  // 1. 读取这次调用创建的子会话和未指定 Agent 时继承的父会话名称。
   const { t } = useTranslation()
-  const { call, result, sync } = props
-  const { value } = props.arguments
-  // 只在这次调用的子 Session 出现或换了时重渲染，不跟着其他 Session 的状态变化
+  const { call, result, state, sync } = props
+  const argumentsReady = call.status === "ready" || result !== undefined
+  const parsedArguments = argumentsReady
+    ? props.arguments
+    : { ok: true as const, value: undefined }
+  const { value } = parsedArguments
+  const requestedAgent = getStringField(value, "agent_name")
+  const resultSessionID = getStringField(result?.content, "session_id")
   const subscribeSessions = useCallback(
     (onChange: () => void) => sync.$sessions.listen(onChange),
     [sync]
   )
-  const createdSessionID = useSyncExternalStore(
-    subscribeSessions,
-    () =>
-      Object.values(sync.$sessions.get()).find(
-        (info) => info.session.parent_call_id === call.call_id
-      )?.session.id
+  const childSession = useSyncExternalStore(subscribeSessions, () => {
+    if (!argumentsReady) return undefined
+    const sessions = sync.$sessions.get()
+    return resultSessionID
+      ? sessions[resultSessionID]?.session
+      : Object.values(sessions).find(
+          (info) => info.session.parent_call_id === call.call_id
+        )?.session
+  })
+  const agentName = useSyncExternalStore(subscribeSessions, () =>
+    argumentsReady && parsedArguments.ok
+      ? requestedAgent ||
+        sync.$sessions.get()[sync.getFollowedSessionID()]?.session.agent_name
+      : undefined
   )
-  const childSessionID =
-    createdSessionID ?? getStringField(result?.content, "session_id")
+
+  // 2. 参数还在生成时只显示当前动作。
+  if (state === "generating")
+    return (
+      <ItemHeader icon={Bot} title={t("conversation.process.delegating")} />
+    )
+
+  // 3. 展示目标、任务和结果；纯文本结果由通用工具卡显示。
+  const childSessionID = childSession?.id ?? resultSessionID
+  const model =
+    getStringField(value, "model") ||
+    (childSession?.model && formatModelRef(childSession.model.ref))
   const message = getStringField(value, "message")
+  const taskName = getStringField(value, "task_name") || message?.split("\n")[0]
+  const hasTextResult = typeof result?.content === "string"
   return (
     <ToolCard
       {...props}
+      arguments={parsedArguments}
       argumentSummary={
-        getStringField(value, "task_name") || message?.split("\n")[0]
+        <SummaryParts
+          parts={[
+            agentName && <span className="text-code">{agentName}</span>,
+            model && <span className="text-code">{model}</span>,
+            taskName,
+          ]}
+        />
       }
-      displayedArguments={[
-        "message",
-        "agent_name",
-        "model",
-        "reasoning_effort",
-        "fork_turns",
-      ]}
+      displayedArguments={
+        hasTextResult
+          ? undefined
+          : ["message", "agent_name", "model", "reasoning_effort", "fork_turns"]
+      }
       target={
         childSessionID && <SessionLink sync={sync} sessionID={childSessionID} />
       }
     >
-      {message && <MarkdownView text={message} />}
-      <ToolMeta
-        items={[
-          getStringField(value, "agent_name"),
-          getStringField(value, "model"),
-          getStringField(value, "reasoning_effort"),
-          getStringField(value, "fork_turns") &&
-            t("conversation.tool.agent.forkTurns", {
-              turns: getStringField(value, "fork_turns"),
-            }),
-        ]}
-      />
+      {hasTextResult ? undefined : (
+        <>
+          {message && <MarkdownView text={message} />}
+          <ToolMeta
+            items={[
+              agentName && <span className="text-code">{agentName}</span>,
+              model && <span className="text-code">{model}</span>,
+              getStringField(value, "reasoning_effort"),
+              getStringField(value, "fork_turns") &&
+                t("conversation.tool.agent.forkTurns", {
+                  turns: getStringField(value, "fork_turns"),
+                }),
+            ]}
+          />
+        </>
+      )}
     </ToolCard>
   )
 }
@@ -95,7 +140,9 @@ export function SpawnAgentTool(props: ToolRendererProps) {
 // send_message：详情显示接收方链接、消息正文和提交方式。
 export function SendMessageTool(props: ToolRendererProps) {
   const { t } = useTranslation()
-  const { sync } = props
+  const { call, result, sync } = props
+  if (call.status !== "ready" && !result)
+    return <ToolCard {...props} arguments={{ ok: true, value: undefined }} />
   const { value } = props.arguments
   const sessionID = getStringField(value, "session_id")
   const message = getStringField(value, "message")
@@ -113,7 +160,9 @@ export function SendMessageTool(props: ToolRendererProps) {
           mode === "steer"
             ? t("conversation.tool.agent.mode.steer")
             : t("conversation.tool.agent.mode.normal"),
-          getStringField(value, "model"),
+          getStringField(value, "model") && (
+            <span className="text-code">{getStringField(value, "model")}</span>
+          ),
         ]}
       />
     </ToolCard>
@@ -127,6 +176,10 @@ export function WaitAgentTool(props: ToolRendererProps) {
   const { result, sync } = props
   const reason = getStringField(result?.content, "reason")
   const text = getStringField(result?.content, "text")
+  const messages = getArrayField(
+    result?.content,
+    "messages"
+  ) as WaitAgentMessage[]
   const hint = getStringField(result?.content, "hint")
   const detachedSessionID = getStringField(
     result?.content,
@@ -161,7 +214,7 @@ export function WaitAgentTool(props: ToolRendererProps) {
                       connection.getServerID(),
                       detachedConversationID
                     )}
-                    className="max-w-48 min-w-0 truncate text-link"
+                    className="max-w-48 min-w-0 text-link truncate"
                   />
                 }
               >
@@ -174,7 +227,22 @@ export function WaitAgentTool(props: ToolRendererProps) {
     >
       {reason ? (
         <>
-          {text && <MarkdownView text={text} />}
+          {messages.length > 0
+            ? messages.map((message, index) => {
+                const key = `${props.viewKey}:wait-message:${index}`
+                return (
+                  <AgentMessageCard
+                    key={key}
+                    sync={sync}
+                    senderID={message.from}
+                    senderLabel={message.task_name || message.from.slice(-8)}
+                    status={message.status}
+                    text={message.text}
+                    viewStateKey={key}
+                  />
+                )
+              })
+            : text && <MarkdownView text={text} />}
           {hint && (
             <p className="text-caption wrap-anywhere color-muted">{hint}</p>
           )}

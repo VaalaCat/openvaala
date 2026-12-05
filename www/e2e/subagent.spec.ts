@@ -1,6 +1,9 @@
+import { writeFile } from "node:fs/promises"
+import path from "node:path"
 import type { Locator, Page } from "@playwright/test"
 import {
   captureExternalUI,
+  chooseExternalModel,
   expect,
   getMessages,
   openRightPanel,
@@ -14,6 +17,161 @@ import {
 function getSubAgentPanel(page: Page): Locator {
   return page.locator('.flexlayout__tab[role="tabpanel"]').last()
 }
+
+test("external_autonomous_turn_renders_without_a_user_message", async ({
+  page,
+  fixture,
+}) => {
+  const gate = path.join(
+    fixture.state.workspaceDirectory,
+    "autonomous-turn-gate"
+  )
+  await fixture.withExternalAgent(
+    ["-prompt=autonomous", "-autonomous-turn-gate=" + gate],
+    async () => {
+      await fixture.openApp(page)
+      await chooseExternalModel(page)
+      try {
+        await startConversation(page, "启动后台任务")
+        const messages = getMessages(page)
+        const turns = messages.locator("[data-turn-id]")
+        const reply = page.getByText("Background job completed.", {
+          exact: true,
+        })
+        const autonomousTurn = turns.filter({ has: reply })
+        await expect(autonomousTurn).toBeVisible()
+        await expect(
+          autonomousTurn.getByText("运行中", { exact: true })
+        ).toBeVisible()
+        await expect(
+          autonomousTurn.getByRole("button", { name: "复制消息" })
+        ).toHaveCount(0)
+        await expect(turns).toHaveCount(2)
+
+        await writeFile(gate, "")
+        await expect(autonomousTurn.getByText(/^已完成/)).toBeVisible()
+        await expect(
+          autonomousTurn.getByText("运行中", { exact: true })
+        ).toHaveCount(0)
+        await expect(reply).toBeVisible()
+      } finally {
+        await writeFile(gate, "")
+      }
+    }
+  )
+})
+
+test("external_spawn_waits_for_arguments_and_shows_success_or_failure", async ({
+  page,
+  fixture,
+}) => {
+  const gate = path.join(fixture.state.workspaceDirectory, "spawn-card-gate")
+  await fixture.withExternalAgent(
+    ["-prompt=spawn", "-tool-result-gate=" + gate],
+    async () => {
+      await fixture.openApp(page)
+      await page.getByLabel("模型", { exact: true }).first().click()
+      await page
+        .getByRole("group")
+        .filter({ has: page.getByText("claude-code", { exact: true }) })
+        .last()
+        .getByRole("option")
+        .first()
+        .click()
+      try {
+        await startConversation(page, "委派审查")
+        const messages = getMessages(page)
+        const pendingGroup = messages.getByRole("button", { name: /正在委派/ })
+        await expect(pendingGroup).toBeVisible()
+        await expect(messages).not.toContainText(
+          /claude-code|local\/default|acp-review/
+        )
+        await captureExternalUI(page, "acp-spawn-running")
+        await pendingGroup.click()
+        await expect(
+          messages.getByText("正在委派", { exact: true }).last()
+        ).toBeVisible()
+        await expect(messages).not.toContainText(
+          /claude-code|local\/default|acp-review/
+        )
+
+        await writeFile(gate, "")
+        const success = messages
+          .locator('[data-tool-state="succeeded"]')
+          .filter({ hasText: "acp-review" })
+        await expect(success).toContainText(
+          "default local/default acp-review"
+        )
+        const failure = messages
+          .locator('[data-tool-state="failed"]')
+          .filter({ hasText: "acp-invalid-model" })
+        await expect(failure).toContainText(
+          "claude-code local/default acp-invalid-model"
+        )
+        await expect(failure.getByRole("img", { name: "失败" })).toBeVisible()
+        await failure
+          .getByRole("button", { name: /委派任务/ })
+          .filter({ hasText: "委派任务" })
+          .click()
+        await expect(
+          failure.getByText("model local/default does not belong to this agent")
+        ).toBeVisible()
+        await expect(
+          failure.getByText("ACP tool call failed", { exact: true })
+        ).toBeVisible()
+        await captureExternalUI(page, "acp-spawn-completed")
+      } finally {
+        await writeFile(gate, "")
+      }
+    },
+    false,
+    "claude-code"
+  )
+})
+
+test("persisted_agents_remain_visible_when_conversation_cannot_reopen", async ({
+  page,
+  fixture,
+}) => {
+  // 1. 先保存一条子 Agent 记录，等它完成任务。
+  await fixture.replies({
+    tool: "spawn_agent",
+    arguments: JSON.stringify({
+      task_name: "history-helper",
+      message: "检查目录",
+    }),
+  })
+  await fixture.openApp(page)
+  await startConversation(page, "查看历史 Agent")
+  await openRightPanel(page)
+  await page.getByRole("tab", { name: "Agent", exact: true }).click()
+  const row = page
+    .getByRole("tabpanel", { name: "Agent", exact: true })
+    .getByRole("link", { name: /history-helper/ })
+  await expect(row).toContainText("空闲")
+  // 2. 重开对话时工作目录已不存在；持久记录仍由真实的 session/list 提供。
+  await page.routeWebSocket(/\/api\/v1\/openvaala/, (socket) => {
+    const server = socket.connectToServer()
+    socket.onMessage((frame) => {
+      const rpc = JSON.parse(String(frame))
+      if (rpc.method === "conversation/open") {
+        socket.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            error: {
+              code: -32000,
+              message: "executor local: no such file or directory",
+            },
+          })
+        )
+      } else server.send(frame)
+    })
+  })
+  await page.reload()
+  await expect(row).toBeVisible()
+  await expect(row).not.toContainText("空闲")
+})
 
 test(
   "sub_agent_appears_in_tree_and_opens_read_only",

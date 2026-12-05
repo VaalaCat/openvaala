@@ -82,12 +82,12 @@ The model chooses executors by their `description`, so say what each one is for.
 
 ## SSH executors
 
-Nothing needs to be installed on the remote machine beyond what most Linux servers already have:
+Most Linux and macOS hosts already have the required tools:
 
 - `sshd` with the SFTP subsystem enabled,
-- `bash`, `base64` and `setsid`,
+- `bash` and `base64`, plus `ps` for interactive commands,
 - a writable `/tmp`,
-- Linux `/proc` for interactive commands, and `tar` if you use plugins whose hooks run there.
+- `tar` if you use plugins whose hooks run there.
 
 **Authentication** uses public keys only. OpenVaala offers, in order: `identity_file` if set, keys from your ssh-agent (`SSH_AUTH_SOCK`), and — only when `identity_file` is not set — `~/.ssh/id_ed25519`, `~/.ssh/id_ecdsa` and `~/.ssh/id_rsa`. Keys protected by a passphrase cannot be read from a file; add them to ssh-agent instead.
 

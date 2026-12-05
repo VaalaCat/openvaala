@@ -137,7 +137,7 @@ func replyDomainTrust(ctx context.Context, channel SecureChannel, directory worl
 // exchangeDomainQuery 在认证通道上执行一次操作。已发出的邀请或决定与对端邀请交叉时，无需再发一份。
 func (d *domainChannels) exchangeDomainQuery(ctx context.Context, local worldserver.DomainIdentity, peer worldserver.PeerDomain, directory worldserver.DomainDirectory, req domainQuery) ([]byte, error) {
 	identity := domainNodeIdentity(local)
-	channel, err := d.peerDialer.DialPeer(ctx, peer.Domain, peer.PublicKey, peer.Entries, &identity, ChannelPurposeDomain)
+	channel, _, err := d.peerDialer.DialPeer(ctx, peer.Domain, peer.PublicKey, peer.Entries, &identity, ChannelPurposeDomain)
 	if err != nil {
 		return nil, err
 	}

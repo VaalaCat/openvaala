@@ -176,6 +176,7 @@ func getArchivedConversation(record defs.Conversation, archived bool) (archivedR
 
 // resolveCreateModel 把外部模型引用解析为根 Agent 和后端初始选项。
 func resolveCreateModel(request CreateConversationRequest, agents []*agent.AgentDefinition) CreateConversationRequest {
+	// 1. 先应用外部模型，再应用可能随模型而变化的选项。
 	for _, definition := range agents {
 		if !definition.Type.IsExternal() || definition.Name != request.Model.Ref.ProviderID {
 			continue
@@ -186,7 +187,7 @@ func resolveCreateModel(request CreateConversationRequest, agents []*agent.Agent
 		})
 		model := request.Model.Ref.ModelID
 		if model != "" && model != "default" {
-			request.InitialOptions = append(request.InitialOptions, defs.ExternalOptionSelection{Kind: "model", Value: model})
+			request.InitialOptions = slices.Insert(request.InitialOptions, 0, defs.ExternalOptionSelection{Kind: "model", Value: model})
 		}
 		request.Model = defs.ModelSelection{}
 		break

@@ -391,12 +391,13 @@ func TestReadFileImage(t *testing.T) {
 		{
 			name:           "noisy_png_is_compressed",
 			path:           "noisy.png",
-			file:           func(t *testing.T) []byte { return encodePNG(t, newNoiseImage(2880, 1800, 1)) },
+			file:           func(t *testing.T) []byte { return encodePNG(t, newNoiseImage(640, 480, 1)) },
+			maxImageBytes:  func([]byte) int { return 256 << 10 },
 			wantMIME:       "image/png",
 			wantSentMIME:   "image/jpeg",
 			wantCompressed: true,
-			wantWidth:      2880,
-			wantHeight:     1800,
+			wantWidth:      640,
+			wantHeight:     480,
 		},
 		{
 			name: "tall_png_over_edge_limit_is_compressed",
@@ -747,7 +748,9 @@ func runTool(t *testing.T, tool executor.Tool, call *defs.ToolCall) *defs.ToolRe
 	if _, err := manager.SetStatic(environment.GetID(), []executor.ExecutionEnvironment{environment}); err != nil {
 		t.Fatal(err)
 	}
-	instance, err := executor.NewToolExecutor(executor.NewToolExecutorOpt(manager))
+	opt := executor.NewToolExecutorOpt(manager)
+	opt.ToolNames = []string{tool.GetDefinition().Name}
+	instance, err := executor.NewToolExecutor(opt)
 	if err != nil {
 		t.Fatal(err)
 	}

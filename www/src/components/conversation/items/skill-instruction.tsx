@@ -1,3 +1,4 @@
+import { useDefaultExecutorID } from "@/lib/item-renderers"
 import { OverflowTooltip } from "@/components/base/overflow-tooltip"
 import { BookOpen } from "lucide"
 import { useTranslation } from "react-i18next"
@@ -13,6 +14,7 @@ export function SkillInstructionItem({ view }: ItemRendererProps) {
   // 1. 标题显示动作和技能名，展开区显示位置与正文。
   const { t } = useTranslation()
   const skill = view.item.skill_instruction
+  const defaultID = useDefaultExecutorID()
   if (!skill) return null
   return (
     <ItemNotice
@@ -23,7 +25,12 @@ export function SkillInstructionItem({ view }: ItemRendererProps) {
             <OverflowTooltip
               render={<span className="block truncate text-table" />}
             >
-              {skill.path}@{skill.executor}
+              {skill.path}
+              {skill.executor && skill.executor !== defaultID ? (
+                <span className="color-muted">@{skill.executor}</span>
+              ) : (
+                ""
+              )}
             </OverflowTooltip>
           </DetailSection>
           <MarkdownView text={skill.text} />

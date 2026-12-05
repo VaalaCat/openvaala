@@ -193,6 +193,14 @@ func (content *Content) Clone() *Content {
 		Text:  content.Text.Clone(),
 		Image: content.Image.Clone(),
 	}
+	if content.Reference != nil {
+		ref := *content.Reference
+		if ref.Source.Location != nil {
+			location := *ref.Source.Location
+			ref.Source.Location = &location
+		}
+		cloned.Reference = &ref
+	}
 	if content.File != nil {
 		file := *content.File
 		cloned.File = &file

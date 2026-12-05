@@ -1,3 +1,4 @@
+import { getDefaultExecutorID } from "@/hooks/use-work-location"
 import { NavigationButton } from "@/components/base/navigation-button"
 import { motion } from "motion/react"
 import { BrandIcon } from "@/components/base/brand-icon"
@@ -32,7 +33,11 @@ import {
 } from "@/lib/api/protocol.gen"
 import { getConversationMessageStores } from "@/lib/conversation-message-stores"
 import { shouldShowForkOrigin } from "@/lib/fork-origin"
-import type { ItemDebugTarget, MessageRow } from "@/lib/item-renderers"
+import {
+  ToolWorkspaceContext,
+  type ItemDebugTarget,
+  type MessageRow,
+} from "@/lib/item-renderers"
 import { notifyFailure } from "@/lib/notify"
 import { getConversationPath, getServerPath } from "@/lib/paths"
 import { conversationOptions } from "@/lib/query/conversation"
@@ -84,10 +89,9 @@ export function ConversationTab({
     [onInspect, tabID, sync]
   )
   // 主对话标签页读对话记录里的分叉来源；旁支指回主对话标签页；子 Agent 没有来源提示
-  const conversation = useQuery({
-    ...conversationOptions(connection, sync.conversationID),
-    enabled: tab.kind !== "sub-agent",
-  })
+  const conversation = useQuery(
+    conversationOptions(connection, sync.conversationID)
+  )
   const forkedFromID = conversation.data?.conversation.forked_from_id
   const forkOrigin: ForkOriginNoticeProps | undefined =
     tab.kind === "side-conversation"
@@ -139,6 +143,10 @@ export function ConversationTab({
     onError,
   })
   const externalModel = externalState.options?.model?.current_value || "default"
+  const settings = conversation.data?.conversation.executor_settings
+  const defaultID =
+    conversation.data &&
+    getDefaultExecutorID(settings, executors.data?.executors)
   const sessionControls = (
     <SessionControls
       agentName={sessionInfo?.session.agent_name}
@@ -168,112 +176,127 @@ export function ConversationTab({
   )
   return (
     // 消息区占满标签页，滚动条贴着右边。
-    <div className="flex h-full min-h-0 flex-1 flex-col">
-      <ConversationMessages
-        sync={sync}
-        isReady={
-          hasInitialData && syncState !== "failed" && !restoring && !detached
-        }
-        loadingContent={
-          detached ? (
-            <div className="flex items-center gap-2 py-4 text-body color-muted">
-              {t("externalSession.detached")}
-              <NavigationButton
-                className="text-link"
-                to={getConversationPath(sync.serverID, detached)}
+    <div data-conversation-pane className="flex h-full min-h-0 flex-1 flex-col">
+      <ToolWorkspaceContext
+        value={{
+          workspace,
+          session: sessionInfo?.session,
+          settings,
+          defaultExecutorID: defaultID,
+          executors: executors.data?.executors,
+        }}
+      >
+        <ConversationMessages
+          $replyTarget={workspace.getReplyTarget(tabID)}
+          sync={sync}
+          isReady={
+            hasInitialData && syncState !== "failed" && !restoring && !detached
+          }
+          loadingContent={
+            detached ? (
+              <div className="flex items-center gap-2 py-4 text-body color-muted">
+                {t("externalSession.detached")}
+                <NavigationButton
+                  className="text-link"
+                  to={getConversationPath(sync.serverID, detached)}
+                >
+                  {t("externalSession.openDetached")}
+                </NavigationButton>
+              </div>
+            ) : restoreError ? (
+              <div className="py-4">
+                <RequestError
+                  title={t("externalSession.failed")}
+                  error={new Error(restoreError)}
+                  retryLabel={t("externalSession.reload")}
+                  retryDisabled={reload.isPending}
+                  onRetry={() => reload.mutate()}
+                />
+              </div>
+            ) : restoring ? (
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.15, ease: "easeOut" }}
+                className="flex items-center gap-2 py-4 text-body color-muted"
               >
-                {t("externalSession.openDetached")}
-              </NavigationButton>
-            </div>
-          ) : restoreError ? (
-            <div className="py-4">
-              <RequestError
-                title={t("externalSession.failed")}
-                error={new Error(restoreError)}
-                retryLabel={t("externalSession.reload")}
-                retryDisabled={reload.isPending}
-                onRetry={() => reload.mutate()}
+                <BrandIcon icon={agent?.icon ?? ""} className="animate-pulse" />
+                {t("externalSession.restoring")}
+              </motion.div>
+            ) : (
+              <ConversationContentState
+                sync={sync}
+                sessionID={sessionID}
+                onRetry={() => workspace.restartConversationSync(tabID)}
               />
-            </div>
-          ) : restoring ? (
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.15, ease: "easeOut" }}
-              className="flex items-center gap-2 py-4 text-body color-muted"
-            >
-              <BrandIcon icon={agent?.icon ?? ""} className="animate-pulse" />
-              {t("externalSession.restoring")}
-            </motion.div>
-          ) : (
-            <ConversationContentState
-              sync={sync}
-              sessionID={sessionID}
-              onRetry={() => workspace.restartConversationSync(tabID)}
-            />
-          )
-        }
-        isSubSession={!!sessionID}
-        $messageRows={$messageRows}
-        forkOrigin={forkOrigin}
-        boundaryItemID={
-          tab.kind === "side-conversation" ? tab.boundaryItemID : undefined
-        }
-        footer={
-          sessionID ? (
-            <div className="flex items-center gap-4 py-2">
-              {sessionControls}
-              {contextUsage}
-            </div>
-          ) : (
-            <Composer
-              serverID={sync.serverID}
-              conversationID={sync.conversationID}
-              sync={sync}
-              isReady={isReady}
-              isRunning={!!sessionInfo?.active_turn_id}
-              externalAgent={agent}
-              commands={externalState.commands?.filter((command) => command.name !== "btw")}
-              supportsSteer={externalState.capabilities?.supports_steer}
-              uploadFile={(file) => {
-                const settings =
-                  conversation.data?.conversation.executor_settings
-                const executor =
-                  sessionInfo?.session.external?.executor_id ||
-                  settings?.default_executor_id ||
-                  executors.data?.executors.find(
-                    (e) =>
-                      e.kind !== "memory" &&
-                      (!settings?.executor_ids?.length ||
-                        settings.executor_ids.includes(e.id))
-                  )?.id
-                if (!executor)
-                  return Promise.reject(new Error(t("workLocation.executor")))
-                return uploadAttachment(
-                  connection,
-                  sync.conversationID,
-                  executor,
-                  file
-                )
-              }}
-              sessionControls={sessionControls}
-              contextUsage={contextUsage}
-              onSideConversation={
-                tab.kind === "main" &&
-                hasItems &&
-                (!external || externalState.capabilities?.supports_ephemeral_session)
-                  ? async (question) => {
-                      await workspace.openSideConversation(question, isMobile)
-                    }
-                  : undefined
-              }
-              autoFocus={tab.kind === "side-conversation" && !tab.question}
-            />
-          )
-        }
-        onInspect={inspectTabItem}
-      />
+            )
+          }
+          isSubSession={!!sessionID}
+          $messageRows={$messageRows}
+          forkOrigin={forkOrigin}
+          boundaryItemID={
+            tab.kind === "side-conversation" ? tab.boundaryItemID : undefined
+          }
+          footer={
+            sessionID ? (
+              <div className="flex items-center gap-4 py-2">
+                {sessionControls}
+                {contextUsage}
+              </div>
+            ) : (
+              <Composer
+                serverID={sync.serverID}
+                conversationID={sync.conversationID}
+                sync={sync}
+                isReady={isReady}
+                isRunning={!!sessionInfo?.active_turn_id}
+                externalAgent={agent}
+                commands={externalState.commands}
+                supportsSteer={externalState.capabilities?.supports_steer}
+                uploadFile={(file) => {
+                  const settings =
+                    conversation.data?.conversation.executor_settings
+                  const executor =
+                    sessionInfo?.session.external?.executor_id ||
+                    settings?.default_executor_id ||
+                    executors.data?.executors.find(
+                      (e) =>
+                        e.kind !== "memory" &&
+                        (!settings?.executor_ids?.length ||
+                          settings.executor_ids.includes(e.id))
+                    )?.id
+                  if (!executor)
+                    return Promise.reject(new Error(t("workLocation.executor")))
+                  return uploadAttachment(
+                    connection,
+                    sync.conversationID,
+                    executor,
+                    file
+                  )
+                }}
+                sessionControls={sessionControls}
+                contextUsage={contextUsage}
+                onSideConversation={
+                  tab.kind === "main" &&
+                  hasItems &&
+                  (!external ||
+                    (externalState.capabilities?.supports_ephemeral_session &&
+                      !externalState.commands?.some(
+                        (command) => command.name === "btw"
+                      )))
+                    ? async (question) => {
+                        await workspace.openSideConversation(question, isMobile)
+                      }
+                    : undefined
+                }
+                autoFocus={tab.kind === "side-conversation" && !tab.question}
+              />
+            )
+          }
+          onInspect={inspectTabItem}
+        />
+      </ToolWorkspaceContext>
     </div>
   )
 }

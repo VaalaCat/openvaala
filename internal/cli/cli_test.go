@@ -10,6 +10,38 @@ import (
 	"testing"
 )
 
+func TestCLIArgumentUsageHint(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		args                  []string
+		original, usage, help string
+	}{
+		{"unknown flag", []string{"terminal", "send", "--no-such-flag"}, "unknown flag: --no-such-flag", "openvaala terminal send <terminal-id> <keys>", "openvaala terminal send --help"},
+		{"invalid flag value", []string{"terminal", "capture", "id", "--lines", "many"}, `invalid argument "many" for "--lines" flag`, "openvaala terminal capture <terminal-id>", "openvaala terminal capture --help"},
+		{"missing position", []string{"executor", "tool"}, "accepts between 1 and 2 arg", "openvaala executor tool <name> [arguments-json]", "openvaala executor tool --help"},
+		{"business error", []string{"--config=not-an-override", "executor", "tool", "read_file"}, "--config takes key=value", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			command := NewCLI(&CLIOpt{Stdout: io.Discard, Stderr: io.Discard})
+			command.SetArgs(tc.args)
+			err := command.ExecuteContext(t.Context())
+			if err == nil || !strings.Contains(err.Error(), tc.original) {
+				t.Fatalf("error = %v, want %q", err, tc.original)
+			}
+			original, usage, found := strings.Cut(err.Error(), "\nUsage: ")
+			if tc.usage == "" {
+				if found {
+					t.Fatalf("unexpected usage on business error: %v", err)
+				}
+				return
+			}
+			if !strings.Contains(original, tc.original) || !strings.HasPrefix(usage, tc.usage) || !strings.HasSuffix(usage, `; run "`+tc.help+`" for details`) || strings.Contains(usage, "\n") {
+				t.Fatalf("error = %q, want one usage line for %q", err, tc.usage)
+			}
+		})
+	}
+}
+
 // TestBuildCLIHandlerConfigFlags 检查配置参数和自动启动 serve 的命令。
 func TestBuildCLIHandlerConfigFlags(t *testing.T) {
 	// 1. 列出配置路径、环境变量和 Codex 覆盖参数场景。

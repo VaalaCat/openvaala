@@ -1,4 +1,4 @@
-// Package dao 按对话、Session、Turn、Item 读写存储，读和写分成 Query、Mutation 两组接口。
+// Package dao 按项目、对话、Session、Turn、Item 读写存储，读和写分成 Query、Mutation 两组接口。
 package dao
 
 import (
@@ -16,16 +16,24 @@ var ErrSessionDeleted = errors.New("session deleted")
 // ErrConversationDeleted 表示 metadata 已记录该对话删除，checkpoint 不可恢复。
 var ErrConversationDeleted = errors.New("conversation deleted")
 
-// Query 读取对话、Session、Turn 和 Item。
+// Query 读取项目、对话、Session、Turn 和 Item。
 type Query interface {
+	// ListProjects 列出项目；source 只决定最近活跃时间。
+	ListProjects(ctx context.Context, source string) ([]Project, error)
 	ConversationQuery
 	SessionQuery
 	TurnQuery
 	ItemQuery
 }
 
-// Mutation 保存或删除对话、Session、Turn 和 Item。
+// Mutation 保存或删除项目、对话、Session、Turn 和 Item。
 type Mutation interface {
+	// GetOrCreateProject 返回指定位置的项目，不存在时创建；目录为空时返回零值。
+	GetOrCreateProject(ctx context.Context, location defs.WorkLocation) (Project, error)
+	// SetProjectName 修改已有项目的名字。
+	SetProjectName(ctx context.Context, location defs.WorkLocation, name string) error
+	// DeleteProject 删除没有未归档对话的项目，不改动归档对话。
+	DeleteProject(ctx context.Context, location defs.WorkLocation) error
 	ConversationMutation
 	SessionMutation
 	TurnMutation
@@ -103,6 +111,7 @@ type ItemMutation interface {
 
 // daoImpl 把各实体的 DAO 组合成一个实例，同时实现 Query 和 Mutation。
 type daoImpl struct {
+	*projectDAOImpl
 	*conversationDAOImpl
 	*sessionDAOImpl
 	*turnDAOImpl
@@ -127,25 +136,32 @@ type RecordCursor[ID ~string] struct {
 type DAOOpt struct {
 	Records storage.RecordStorage
 	Logs    storage.LogStorage
+	// ProjectLogs 保存独立于对话日志的项目目录。
+	ProjectLogs storage.LogStorage
 }
 
 // NewDAOOpt 保存 DAO 使用的记录和日志存储。
-func NewDAOOpt(records storage.RecordStorage, logs storage.LogStorage) *DAOOpt {
-	// 1. 保存两个存储实例。
+func NewDAOOpt(records storage.RecordStorage, logs, projectLogs storage.LogStorage) *DAOOpt {
+	// 1. 保存记录、对话日志和项目日志存储。
 	return &DAOOpt{
-		Records: records,
-		Logs:    logs,
+		Records:     records,
+		Logs:        logs,
+		ProjectLogs: projectLogs,
 	}
 }
 
 // NewDAO 检查存储并创建 DAO，返回同一个实例的 Query 和 Mutation。
 func NewDAO(opt *DAOOpt) (Query, Mutation, error) {
 	// 1. 检查记录和日志存储是否齐全。
-	if opt == nil || opt.Records == nil || opt.Logs == nil {
-		return nil, nil, errors.New("DAO requires record and log storage")
+	if opt == nil || opt.Records == nil || opt.Logs == nil || opt.ProjectLogs == nil {
+		return nil, nil, errors.New("DAO requires record, conversation log and project log storage")
 	}
 	// 2. 创建各实体的 DAO，组合成一个实例返回；底层存储由调用方关闭。
 	impl := &daoImpl{
+		projectDAOImpl: &projectDAOImpl{
+			records: opt.Records,
+			logs:    opt.ProjectLogs,
+		},
 		conversationDAOImpl: &conversationDAOImpl{
 			records: opt.Records,
 			logs:    opt.Logs,
@@ -165,8 +181,14 @@ func NewDAO(opt *DAOOpt) (Query, Mutation, error) {
 
 // RecordNamespaces 返回 DAO 使用的记录分组、筛选字段和索引。
 func RecordNamespaces() []storage.RecordNamespace {
-	// 1. 声明普通对话和归档对话的目录、标题、来源字段及目录索引。
-	namespaces := make([]storage.RecordNamespace, 0, 4)
+	// 1. 声明对话索引，加入项目索引。
+	return append(conversationRecordNamespaces(), storage.RecordNamespace{Name: projectNamespace})
+}
+
+// conversationRecordNamespaces 返回从对话日志重放的索引分组。
+func conversationRecordNamespaces() []storage.RecordNamespace {
+	// 1. 普通和归档分组都按本机目录与项目位置建索引。
+	namespaces := make([]storage.RecordNamespace, 0, 5)
 	for _, name := range []string{ConversationNamespace, ArchivedConversationNamespace} {
 		namespaces = append(namespaces, storage.RecordNamespace{
 			Name: name,
@@ -180,8 +202,9 @@ func RecordNamespaces() []storage.RecordNamespace {
 					PayloadJSONPath: []string{"title"},
 				},
 				{Name: "source", PayloadJSONPath: []string{"source"}},
+				{Name: projectKeyField, PayloadJSONPath: []string{projectKeyField}},
 			},
-			IndexedFields: []string{"directory"},
+			IndexedFields: []string{"directory", projectKeyField},
 		})
 	}
 	// 2. 加入 Session 和 Turn 记录分组。

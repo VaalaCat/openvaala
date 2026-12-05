@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/VaalaCat/mygo-kit"
-	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/egoist/mygo/ui"
@@ -20,11 +19,16 @@ func TestCommandList(t *testing.T) {
 		want    []string
 		missing []string
 	}{
-		{"fixed", func(d *Desktop) {}, []string{commandNewConversation, commandSearch, commandSettings, commandToggleSidebar, commandToggleRightDock, commandToggleBottomDock, "panel.agent", "panel.context", "panel.turns", "panel.rpc", "panel.debug"}, []string{commandCompactContext, commandStop}},
+		{"fixed", func(d *Desktop) {}, []string{commandNewConversation, commandSearch, commandSettings, commandToggleSidebar, commandToggleRightDock, "panel.agent", "panel.context", "panel.turns", "panel.rpc", "panel.debug"}, []string{commandCompactContext, commandStop}},
 		{"idle conversation", func(d *Desktop) { openIdleConversation(d, "") }, []string{commandCompactContext}, []string{commandStop}},
 		{"running turn", func(d *Desktop) { openIdleConversation(d, "turn") }, []string{commandStop}, []string{commandCompactContext}},
-		{"running terminal", func(d *Desktop) { addTerminalTab(d, "terminal-1", "a", terminalRunning) }, []string{commandResetTerminal}, nil},
-		{"exited terminal", func(d *Desktop) { addTerminalTab(d, "terminal-1", "a", terminalExited) }, nil, []string{commandResetTerminal}},
+		{"running child", func(d *Desktop) {
+			openIdleConversation(d, "turn")
+			d.workspace.sessionInfos = append(d.workspace.sessionInfos, runtime.SessionRuntimeInfo{Session: defs.Session{ID: "review"}, ActiveTurnID: "review-turn"})
+			d.openSessionTab(d.workspace, d.workspace.layout, "review")
+		}, nil, []string{commandStop}},
+		{"running terminal", func(d *Desktop) { addTerminalTab(d, "a", terminalRunning) }, []string{commandResetTerminal}, nil},
+		{"exited terminal", func(d *Desktop) { addTerminalTab(d, "a", terminalExited) }, nil, []string{commandResetTerminal}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
@@ -59,7 +63,6 @@ func TestRunCommand(t *testing.T) {
 		{"palette", commandPalette, func(d *Desktop) bool { return d.commandPaletteOpen }},
 		{"sidebar", commandToggleSidebar, func(d *Desktop) bool { return !d.preferences.Workspace.SidebarOpen }},
 		{"right dock", commandToggleRightDock, func(d *Desktop) bool { return !d.preferences.Workspace.Right.Open }},
-		{"bottom dock", commandToggleBottomDock, func(d *Desktop) bool { return d.preferences.Workspace.Bottom.Open }},
 		{"search opens sidebar", commandSearch, func(d *Desktop) bool { return d.preferences.Workspace.SidebarOpen }},
 		{"settings", commandSettings, func(d *Desktop) bool { return d.page == "general" }},
 		{"context panel", commandPanelPrefix + panelContext, func(d *Desktop) bool {
@@ -72,6 +75,9 @@ func TestRunCommand(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
 			d.runCommand(tt.command)
+			if d.opening != nil {
+				finishTestNavigation(t, d)
+			}
 			if !tt.check(d) {
 				t.Fatalf("workspace after %s = %+v page=%q", tt.command, d.preferences.Workspace, d.page)
 			}
@@ -91,12 +97,12 @@ func TestLoadShownPanels(t *testing.T) {
 	// 1. 逐帧记录 Dock 显示的面板。
 	d := testDesktop()
 	d.preferences.Workspace = kit.WorkspaceState{Right: kit.DockState{Open: true, ActivePanel: panelAgent}}
-	d.loadShownPanels()
-	if d.shownRightPanel != panelAgent || d.shownBottomPanel != "" {
-		t.Fatalf("shown = %q %q", d.shownRightPanel, d.shownBottomPanel)
+	tester := ui.NewTester(d.view, 1280, 820)
+	if d.shownRightPanel != panelAgent {
+		t.Fatalf("shown = %q", d.shownRightPanel)
 	}
 	d.openPanel(panelRPC)
-	d.loadShownPanels()
+	tester.Frame()
 	if d.shownRightPanel != panelRPC {
 		t.Fatalf("right = %q", d.shownRightPanel)
 	}
@@ -132,7 +138,6 @@ func TestRunCommandInNarrowWindow(t *testing.T) {
 				t.Fatalf("saved layout changed: %+v", d.preferences.Workspace)
 			}
 			if tt.command == commandPanelPrefix+panelContext {
-				d.loadShownPanels()
 				if d.shownRightPanel != panelContext {
 					t.Fatalf("drawer panel not loaded: %q", d.shownRightPanel)
 				}
@@ -143,23 +148,26 @@ func TestRunCommandInNarrowWindow(t *testing.T) {
 
 // openIdleConversation 准备一个已同步的根 Session；turnID 非空时它有运行中的 Turn。
 func openIdleConversation(d *Desktop, turnID defs.TurnID) {
-	d.conversation = defs.Conversation{ID: "conversation", RootSessionID: "root"}
-	d.readingTarget = readingTarget{ConversationID: "conversation", SessionID: "root"}
-	d.readingReady = true
-	d.sessionInfos = []runtime.SessionRuntimeInfo{{Session: defs.Session{ID: "root", ConversationID: "conversation"}, ActiveTurnID: turnID}}
+	d.workspace.record = defs.Conversation{ID: "conversation", RootSessionID: "root"}
+	d.getSelectedSessionTab().sessionID = "root"
+	d.getSelectedSessionTab().readingReady = true
+	d.workspace.sessionInfos = []runtime.SessionRuntimeInfo{{Session: defs.Session{ID: "root", ConversationID: "conversation"}, ActiveTurnID: turnID}}
 }
 
 // TestCommandTitles 检查命令标题不带冒号拼接；会话上的命令只在打开对话后出现，跳转命令列出其他对话，快捷键显示在命令上。
 func TestCommandTitles(t *testing.T) {
 	d := testDesktop()
-	d.conversations = []dao.ConversationListEntry{
-		{Conversation: defs.Conversation{ID: "conversation", Title: "当前对话"}},
-		{Conversation: defs.Conversation{ID: "other", Title: "另一个对话"}},
+	d.recentConversations = []defs.Conversation{
+		{ID: "conversation", Title: "当前对话"},
+		{ID: "other", Title: "另一个对话"},
 	}
 	titles := func() map[string]kit.Command {
 		result := map[string]kit.Command{}
 		for _, command := range d.getCommands(nil) {
 			result[command.ID] = command
+			if command.ID == commandOpenWorkLocation && command.Title != d.t("command.open.workspace") {
+				t.Fatalf("工作位置命令标题：%q", command.Title)
+			}
 			if strings.ContainsAny(command.Title, ":：") {
 				t.Fatalf("command %q title %q has a colon", command.ID, command.Title)
 			}
@@ -206,21 +214,25 @@ func TestRunConversationCommands(t *testing.T) {
 	}{
 		{"rename", commandRename, func(d *Desktop) bool { return d.confirmOpen && d.confirm.Kind == "rename" }},
 		{"delete", commandDelete, func(d *Desktop) bool { return d.confirmOpen && d.confirm.Kind == "delete-conversation" }},
-		{"previous", commandPreviousConversation, func(d *Desktop) bool { return d.readingTarget.ConversationID == "other" }},
-		{"jump", commandJumpPrefix + "other", func(d *Desktop) bool { return d.readingTarget.ConversationID == "other" }},
+		{"previous", commandPreviousConversation, func(d *Desktop) bool { return d.getSelectedSessionTab().workspace.record.ID == "other" }},
+		{"jump", commandJumpPrefix + "other", func(d *Desktop) bool { return d.getSelectedSessionTab().workspace.record.ID == "other" }},
 		{"theme", commandSwitchTheme, func(d *Desktop) bool { return d.preferences.Theme == "light" }},
 		{"language", commandSwitchLanguage, func(d *Desktop) bool { return d.preferences.Language == "en" }},
-		{"new terminal", commandNewTerminal, func(d *Desktop) bool { return d.preferences.Workspace.Bottom.Open }},
+		{"new terminal", commandNewTerminal, func(d *Desktop) bool { return d.getSelectedTerminal() != nil }},
 		{"switch model", commandSwitchModel, func(d *Desktop) bool { return d.newModel == "" && len(d.pendingToasts) == 1 }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
-			d.conversations = []dao.ConversationListEntry{{Conversation: defs.Conversation{ID: "other", RootSessionID: "root-other"}}}
+			t.Cleanup(d.closeTerminalStates)
+			d.recentConversations = []defs.Conversation{{ID: "other", RootSessionID: "root-other"}}
 			openIdleConversation(d, "")
 			d.previousConversation = defs.Conversation{ID: "other", RootSessionID: "root-other"}
 			d.runCommand(tt.command)
+			if d.opening != nil {
+				finishTestNavigation(t, d)
+			}
 			if !tt.check(d) {
-				t.Fatalf("state after %s: confirm=%+v target=%+v theme=%q", tt.command, d.confirm, d.readingTarget, d.preferences.Theme)
+				t.Fatalf("state after %s: confirm=%+v target=%+v theme=%q", tt.command, d.confirm, d.getSelectedSessionTab().getReadingTarget(), d.preferences.Theme)
 			}
 		})
 	}
@@ -242,13 +254,13 @@ func TestPaletteCommandFocus(t *testing.T) {
 		check func(d *Desktop) bool
 	}{
 		{"search conversations", "搜索对话", true, func(d *Desktop) bool {
-			return d.conversationSearch == "abc" && draftText(d.drafts[draftKey{ServerID: "fixture"}].Content) == ""
+			return d.conversationSearch == "abc" && draftText(d.getSelectedSessionTab().composer.draft.Content) == ""
 		}},
 		{"new conversation", "新对话", true, func(d *Desktop) bool {
-			return d.conversationSearch == "" && draftText(d.drafts[draftKey{ServerID: "fixture"}].Content) == "abc"
+			return d.conversationSearch == "" && draftText(d.getSelectedSessionTab().composer.draft.Content) == "abc"
 		}},
 		{"escape", "搜索对话", false, func(d *Desktop) bool {
-			return d.conversationSearch == "" && draftText(d.drafts[draftKey{ServerID: "fixture"}].Content) == "abc"
+			return d.conversationSearch == "" && draftText(d.getSelectedSessionTab().composer.draft.Content) == "abc"
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -267,7 +279,7 @@ func TestPaletteCommandFocus(t *testing.T) {
 			tester.Type("abc")
 			tester.Frame()
 			if d.commandPaletteOpen || !tt.check(d) {
-				t.Fatalf("search=%q draft=%+v", d.conversationSearch, d.drafts)
+				t.Fatalf("search=%q draft=%+v", d.conversationSearch, d.getSelectedSessionTab().composer.draft)
 			}
 		})
 	}

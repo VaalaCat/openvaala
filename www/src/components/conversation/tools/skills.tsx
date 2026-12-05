@@ -1,3 +1,4 @@
+import { useDefaultExecutorID } from "@/lib/item-renderers"
 import { useTranslation } from "react-i18next"
 import { OverflowTooltip } from "@/components/base/overflow-tooltip"
 import { OutputBlock } from "@/components/base/output-block"
@@ -5,16 +6,13 @@ import { DetailSection } from "@/components/conversation/item-notice"
 import { MarkdownView } from "@/components/conversation/markdown-view"
 import { ToolCard, ToolMeta } from "@/components/conversation/tool-call-view"
 import type { ToolRendererProps } from "@/lib/item-renderers"
-import {
-  getStringField,
-  getToolArgumentPreview,
-  parseSkillListResult,
-} from "@/lib/tool-arguments"
+import { getStringField, parseSkillListResult } from "@/lib/tool-arguments"
 
 // list_skills 和 search_skills：显示可用 Skill 的名称、说明和来源。
 export function ListSkillsTool(props: ToolRendererProps) {
   // 1. 读取 Skill 列表并显示来源。
   const { t } = useTranslation()
+  const defaultID = useDefaultExecutorID()
   const skills =
     props.state === "succeeded"
       ? parseSkillListResult(props.result?.content)
@@ -22,10 +20,6 @@ export function ListSkillsTool(props: ToolRendererProps) {
   return (
     <ToolCard
       {...props}
-      argumentSummary={getToolArgumentPreview(
-        props.call.name,
-        props.arguments.value
-      )}
       resultSummary={
         skills && t("conversation.tool.skill.count", { count: skills.length })
       }
@@ -38,17 +32,19 @@ export function ListSkillsTool(props: ToolRendererProps) {
                 key={`${skill.executor ?? ""}:${skill.path ?? skill.name}`}
                 className="flex min-w-0 flex-col gap-1 py-2"
               >
-                <OverflowTooltip className="truncate text-table">
+                <OverflowTooltip className="truncate text-code">
                   {skill.name}
+                  {skill.executor && skill.executor !== defaultID && (
+                    <span className="color-muted">@{skill.executor}</span>
+                  )}
                 </OverflowTooltip>
                 {skill.description && (
                   <p className="text-caption wrap-anywhere color-subtle">
                     {skill.description}
                   </p>
                 )}
-                {(skill.executor || skill.path) && (
+                {skill.path && (
                   <OverflowTooltip className="truncate text-code color-muted">
-                    {skill.executor ? `@${skill.executor} ` : ""}
                     {skill.path}
                   </OverflowTooltip>
                 )}
@@ -68,7 +64,6 @@ export function GetSkillTool(props: ToolRendererProps) {
   // 1. 根据所读文件选择 Markdown 或纯文本。
   const { t } = useTranslation()
   const {
-    call,
     result,
     viewKey,
     arguments: { value },
@@ -77,10 +72,7 @@ export function GetSkillTool(props: ToolRendererProps) {
   const content = result?.content
   const text = typeof content === "string" ? content : undefined
   return (
-    <ToolCard
-      {...props}
-      argumentSummary={getToolArgumentPreview(call.name, value)}
-    >
+    <ToolCard {...props}>
       {text !== undefined ? (
         <DetailSection label={t("conversation.tool.result")}>
           {!text ? (

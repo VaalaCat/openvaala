@@ -25,6 +25,13 @@ import (
 	"github.com/google/uuid"
 )
 
+// getCodexProjectID 用 Executor 和服务端目录生成稳定的项目 ID。
+func getCodexProjectID(location defs.WorkLocation) string {
+	// 1. 编码工作位置并计算命名 UUID。
+	projectKey, _ := json.Marshal([2]string{location.ExecutorID, location.Directory})
+	return uuid.NewSHA1(uuid.NameSpaceOID, projectKey).String()
+}
+
 // WriteStartupConfig 写出 Codex 桌面启动检查结果。
 func WriteStartupConfig(output io.Writer, version string) error {
 	// 1. 将程序版本和无托管策略结果编码到输出流。

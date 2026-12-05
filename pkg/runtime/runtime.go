@@ -53,6 +53,14 @@ type Runtime interface {
 	GetCollaborationConversation(context.Context, defs.ConversationID) (conversation.Conversation, error)
 	// UpdateSession 保存会话标签、后台状态和任务名称，并通知订阅者。
 	UpdateSession(context.Context, defs.ConversationID, defs.SessionID, conversation.SessionUpdate) (defs.Session, error)
+	// ListFiles 列出会话目录中的文件和子目录。
+	ListFiles(ctx context.Context, params *ListFilesParams) (*ListFilesResult, error)
+	// ReadFile 读取会话文件及其保存基线。
+	ReadFile(ctx context.Context, params *ReadFileParams) (*ReadFileResult, error)
+	// WriteFile 比较磁盘基线并保存文本。
+	WriteFile(ctx context.Context, params *WriteFileParams) (*WriteFileResult, error)
+	// GetGitStatus 列出会话工作目录的 Git 改动。
+	GetGitStatus(ctx context.Context, params *GitStatusParams) (*GitStatusResult, error)
 	// Exec 在指定 Executor 的工作区运行命令并等待其退出。
 	Exec(context.Context, *ExecutorExecRequest) (ExecutorExecResult, error)
 	// Run 运行到上下文结束，停止并等待全部对话和交互终端后返回；只能调用一次。需要运行实例的方法在 Run 启动前等待，Run 返回后返回 ErrRuntimeStopped。
@@ -75,6 +83,14 @@ type Runtime interface {
 	GetConversation(ctx context.Context, request *GetConversationRequest) (defs.Conversation, error)
 	// ListConversations 分页读取匹配的对话及根 Session；Archived 为 true 只查已归档，否则只查未归档。
 	ListConversations(ctx context.Context, request *dao.ListConversationsRequest) (storage.Page[dao.ConversationListEntry, dao.RecordCursor[defs.ConversationID]], error)
+	// ListProjects 列出共享库的项目，来源只影响最近活跃时间。
+	ListProjects(ctx context.Context, source string) ([]dao.Project, error)
+	// CreateProject 解析工作目录，返回该位置已有或新建的项目。
+	CreateProject(ctx context.Context, location defs.WorkLocation) (dao.Project, error)
+	// SetProjectName 给已有项目改名。
+	SetProjectName(ctx context.Context, location defs.WorkLocation, name string) error
+	// DeleteProject 删除空项目。
+	DeleteProject(ctx context.Context, location defs.WorkLocation) error
 	// SetConversationTitle 保存标题的前 256 个字符，已打开对话的订阅者会收到标题变化。
 	SetConversationTitle(ctx context.Context, request *SetConversationTitleRequest) error
 	// ForkConversation 按截取点给目标 Agent 继承历史并打开分叉；Ephemeral 时分叉写进内存库、不进对话列表。
@@ -216,6 +232,8 @@ type RuntimeOpt struct {
 	// Records、Logs 是共用库的记录和日志存储；Runtime 用它们建共用的 DAO，也用作新对话暂存记录的目标。
 	Records storage.RecordStorage
 	Logs    storage.LogStorage
+	// ProjectLogs 是共享 DAO 使用的项目日志存储。
+	ProjectLogs storage.LogStorage
 	// Definitions 是初始的整份定义：Agent 至少一个，每个 Session 按持久化的 AgentName 选择；各 Agent 的默认模型和摘要模型
 	// 引用模型目录里的项，模型目录为空时不能新建对话，等 SetDefinitions 加上模型；MCP server 只给至少一个 Agent 会用到的建连接。
 	Definitions *Definitions
@@ -233,11 +251,12 @@ type RuntimeOpt struct {
 }
 
 // NewRuntimeOpt 设置共享存储、初始定义和默认运行配置。
-func NewRuntimeOpt(records storage.RecordStorage, logs storage.LogStorage, definitions *Definitions) *RuntimeOpt {
+func NewRuntimeOpt(records storage.RecordStorage, logs, projectLogs storage.LogStorage, definitions *Definitions) *RuntimeOpt {
 	// 1. 填入共享依赖，未保存对话的空闲时长设为 60 秒，单图上限设为 500 KiB。
 	return &RuntimeOpt{
 		Records:                        records,
 		Logs:                           logs,
+		ProjectLogs:                    projectLogs,
 		Definitions:                    definitions,
 		UnsavedConversationIdleTimeout: 60 * time.Second,
 		MaxImageBytes:                  500 << 10,
@@ -278,7 +297,7 @@ func NewRuntime(opt *RuntimeOpt) (Runtime, error) {
 		return nil, errors.New("runtime requires a non-negative saved conversation idle timeout")
 	}
 	// 2. 创建共享 DAO。
-	query, mutation, err := dao.NewDAO(dao.NewDAOOpt(opt.Records, opt.Logs))
+	query, mutation, err := dao.NewDAO(dao.NewDAOOpt(opt.Records, opt.Logs, opt.ProjectLogs))
 	if err != nil {
 		return nil, fmt.Errorf("create runtime DAO: %w", err)
 	}
@@ -513,10 +532,22 @@ func (r *runtimeImpl) SetConversationExecutorSettings(ctx context.Context, reque
 			if running.isAnySessionRunning(ctx) {
 				return defs.Conversation{}, session.ErrSessionBusy
 			}
+			previous := running.conversation.GetExecutorSettings().GetConversationWorkLocation()
 			if _, err := running.conversation.SetExecutorSettings(ctx, request.ExecutorSettings); err != nil {
 				return defs.Conversation{}, err
 			}
-			return running.getRecord(ctx)
+			record, err := running.getRecord(ctx)
+			location := record.ExecutorSettings.GetConversationWorkLocation()
+			if err != nil || running.isUnsaved() || previous == location || location.Directory == "" {
+				return record, err
+			}
+			// 原地重配置有可能已换运行设置但写库失败，只有已写入共享库的位置才建项目。
+			saved, found, err := r.query.GetConversation(ctx, record.ID)
+			if err != nil || !found || saved.ArchivedAt != 0 || saved.ExecutorSettings.GetConversationWorkLocation() != location {
+				return record, err
+			}
+			_, err = r.mutation.GetOrCreateProject(ctx, location)
+			return record, err
 		}
 		if !errors.Is(err, ErrConversationNotOpen) {
 			return defs.Conversation{}, err
@@ -529,10 +560,51 @@ func (r *runtimeImpl) SetConversationExecutorSettings(ctx context.Context, reque
 		storedSettings := record.ExecutorSettings
 		record.ExecutorSettings = request.ExecutorSettings
 		result := r.openConversation(ctx, record, storedSettings, nil, true)
-		if !errors.Is(result.err, errConversationAlreadyOpen) {
+		if errors.Is(result.err, errConversationAlreadyOpen) {
+			continue
+		}
+		if result.err != nil {
 			return result.record, result.err
 		}
+		location := result.record.ExecutorSettings.GetConversationWorkLocation()
+		if result.record.ArchivedAt == 0 && storedSettings.GetConversationWorkLocation() != location {
+			_, err = r.mutation.GetOrCreateProject(ctx, location)
+		}
+		return result.record, err
 	}
+}
+
+// ListProjects 列出共享库的项目，来源只影响最近活跃时间。
+func (r *runtimeImpl) ListProjects(ctx context.Context, source string) ([]dao.Project, error) {
+	// 1. 查询共享库的项目和最近活跃时间。
+	return r.query.ListProjects(ctx, source)
+}
+
+// CreateProject 解析 Executor 的目录并返回该位置的项目。
+func (r *runtimeImpl) CreateProject(ctx context.Context, location defs.WorkLocation) (dao.Project, error) {
+	// 1. 使用工作区共用规则解析并校验目录。
+	directory, err := r.ResolveWorkspaceDirectory(ctx, &ResolveWorkspaceDirectoryRequest{
+		ExecutorID: location.ExecutorID,
+		Directory:  location.Directory,
+	})
+	if err != nil {
+		return dao.Project{}, err
+	}
+	// 2. 以解析后的工作位置读取或创建项目。
+	location.Directory = directory
+	return r.mutation.GetOrCreateProject(ctx, location)
+}
+
+// SetProjectName 给已有项目改名。
+func (r *runtimeImpl) SetProjectName(ctx context.Context, location defs.WorkLocation, name string) error {
+	// 1. 保存新名字。
+	return r.mutation.SetProjectName(ctx, location, name)
+}
+
+// DeleteProject 删除空项目。
+func (r *runtimeImpl) DeleteProject(ctx context.Context, location defs.WorkLocation) error {
+	// 1. 检查项目对话后删除项目。
+	return r.mutation.DeleteProject(ctx, location)
 }
 
 // SetClientExecutor 将客户端环境登记转发给已打开的对话。
@@ -613,7 +685,7 @@ func (r *runtimeImpl) SubmitInput(ctx context.Context, request *SubmitInputReque
 	if err != nil {
 		return "", err
 	}
-	if err := r.saveConversation(ctx, request.ConversationID); err != nil {
+	if _, err := r.saveConversation(ctx, request.ConversationID); err != nil {
 		return "", err
 	}
 	// 2. 先保存下一轮的模型选择，再把输入交给目标 Session。
@@ -682,7 +754,7 @@ func (r *runtimeImpl) CompactContext(ctx context.Context, request *CompactContex
 		return "", err
 	}
 	// 2. 写入尚未保存的新对话，失败时不启动压缩。
-	if err := r.saveConversation(ctx, request.ConversationID); err != nil {
+	if _, err := r.saveConversation(ctx, request.ConversationID); err != nil {
 		return "", err
 	}
 	// 3. 请求压缩并返回 TurnID，不等待压缩结束。
@@ -996,7 +1068,10 @@ func (r *runtimeImpl) ForkConversation(ctx context.Context, request *ForkConvers
 	}
 	result := r.openConversation(ctx, forked, sourceConversation.ExecutorSettings, request.Environment, true)
 	if errors.Is(result.err, errConversationAlreadyOpen) {
-		return result.runningConversation.getRecord(ctx)
+		result.record, result.err = result.runningConversation.getRecord(ctx)
+		if result.err != nil {
+			return defs.Conversation{}, result.err
+		}
 	}
 	// 8. 其余打开错误时删除复制出的记录与历史，删除失败只记日志。
 	if result.err != nil {
@@ -1005,7 +1080,9 @@ func (r *runtimeImpl) ForkConversation(ctx context.Context, request *ForkConvers
 		}
 		return defs.Conversation{}, result.err
 	}
-	return result.record, nil
+	// 9. 对话已保存；项目失败只向调用方报错，不清理分叉。
+	_, err = r.mutation.GetOrCreateProject(ctx, result.record.ExecutorSettings.GetConversationWorkLocation())
+	return result.record, err
 }
 
 // SetConversationArchived 经 Runtime 事件循环更新归档状态，返回对话记录。
@@ -1041,17 +1118,17 @@ func (r *runtimeImpl) handleConversationArchiveChangeRequested(change *conversat
 		change.reply <- conversationReply{err: err}
 		return
 	}
-	// 2. 已打开时交给对话事件循环保存并回复。
+	// 2. 已打开时交给对话事件循环保存；未打开时直接保存。
+	wasArchived := record.ArchivedAt != 0
 	if running := r.runningConversations[request.ConversationID]; running != nil && !running.isStopped() {
 		record, err = running.setArchived(ctx, request.Archived)
-		change.reply <- conversationReply{
-			record: record,
-			err:    err,
-		}
-		return
+	} else {
+		record, err = saveConversationArchived(ctx, r.mutation, record, request.Archived)
 	}
-	// 3. 未打开时直接保存并回复。
-	record, err = saveConversationArchived(ctx, r.mutation, record, request.Archived)
+	// 3. 取消归档后补建项目，项目失败不回滚对话。
+	if err == nil && wasArchived && record.ArchivedAt == 0 {
+		_, err = r.mutation.GetOrCreateProject(ctx, record.ExecutorSettings.GetConversationWorkLocation())
+	}
 	change.reply <- conversationReply{
 		record: record,
 		err:    err,
@@ -2076,7 +2153,7 @@ func (r *runtimeImpl) openUnsavedConversationStore(isEphemeral bool) (*unsavedCo
 		logs, records = store.stagedLogs, store.stagedRecords
 	}
 	// 3. 创建 DAO，失败时关闭内存库并合并错误。
-	if store.query, store.mutation, err = dao.NewDAO(dao.NewDAOOpt(records, logs)); err != nil {
+	if store.query, store.mutation, err = dao.NewDAO(dao.NewDAOOpt(records, logs, database.Log())); err != nil {
 		return nil, errors.Join(fmt.Errorf("create unsaved conversation DAO: %w", err), database.Close())
 	}
 	return store, nil
@@ -2103,31 +2180,38 @@ func (r *runtimeImpl) handleConversationStopped(ctx context.Context, request *co
 	r.discardUnsavedConversationStore(ctx, id)
 }
 
-// saveConversation 将普通新对话保存到共享库。
-func (r *runtimeImpl) saveConversation(ctx context.Context, conversationID defs.ConversationID) error {
+// saveConversation 将普通新对话搬到共享库，再建项目；搬完后项目报错也不撤销对话。
+func (r *runtimeImpl) saveConversation(ctx context.Context, conversationID defs.ConversationID) (isPersisted bool, err error) {
 	// 1. 已保存或临时对话直接返回。
 	store, found := r.unsavedConversationStores.Load(conversationID)
 	if !found || store.stagedLogs == nil {
-		return nil
+		return false, nil
 	}
 	// 2. 不随请求取消，先搬 metadata，再按 Session、对话顺序搬索引；失败时保留内存库供下次重试。
 	ctx = context.WithoutCancel(ctx)
 	if err := store.stagedLogs.Persist(ctx); err != nil {
-		return fmt.Errorf("save Conversation %s: %w", conversationID, err)
+		return false, fmt.Errorf("save Conversation %s: %w", conversationID, err)
 	}
 	if err := store.stagedRecords.Persist(ctx); err != nil {
-		return fmt.Errorf("save Conversation %s: %w", conversationID, err)
+		return false, fmt.Errorf("save Conversation %s: %w", conversationID, err)
 	}
-	// 3. 移除登记并关闭内存库，同时到达的调用仅移除一次。
+	// 3. 读取实际搬入共享库的对话位置，项目成功后移除内存库登记。
+	record, err := r.getSavedConversation(ctx, conversationID)
+	if err != nil {
+		return true, err
+	}
+	if _, err := r.mutation.GetOrCreateProject(ctx, record.ExecutorSettings.GetConversationWorkLocation()); err != nil {
+		return true, err
+	}
 	r.discardUnsavedConversationStore(ctx, conversationID)
-	return nil
+	return true, nil
 }
 
 // saveExternalRootBinding 保存新建外部根会话的首次绑定。对话索引最后提交，失败时撤销已搬入共享库的根 Session 和 metadata。
 func (r *runtimeImpl) saveExternalRootBinding(ctx context.Context, conversationID defs.ConversationID, sessionID defs.SessionID) error {
-	err := r.saveConversation(ctx, conversationID)
-	if err == nil {
-		return nil
+	isPersisted, err := r.saveConversation(ctx, conversationID)
+	if err == nil || isPersisted {
+		return err
 	}
 	ctx = context.WithoutCancel(ctx)
 	if cleanupErr := r.mutation.DeleteSession(ctx, conversationID, sessionID); cleanupErr != nil {

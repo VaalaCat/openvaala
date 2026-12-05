@@ -405,7 +405,7 @@ func newEchoEnvironment(t *testing.T, id string, toolNames ...string) executor.E
 func newEchoToolExecutorOpt(t *testing.T) *executor.ToolExecutorOpt {
 	// 1. 创建各环境的回显工具，保存为执行器配置。
 	t.Helper()
-	return executor.NewToolExecutorOpt(newStaticEnvironmentsManager(t,
+	opt := executor.NewToolExecutorOpt(newStaticEnvironmentsManager(t,
 		newEchoEnvironment(t, "local", "bash", "read_file", "apply_patch"),
 		newEchoEnvironment(t, "sandbox", "bash", "read_file"),
 	),
@@ -415,6 +415,8 @@ func newEchoToolExecutorOpt(t *testing.T) *executor.ToolExecutorOpt {
 			schema:     echoSchema,
 		},
 	)
+	opt.HarnessToolProfile = defs.HarnessToolProfileCodex
+	return opt
 }
 
 // newEchoToolExecutor 创建按名称筛选内置工具的测试执行器。
@@ -1216,6 +1218,48 @@ func TestToolExecutorConcurrentCalls(t *testing.T) {
 	}
 }
 
+func TestToolExecutorHarnessToolProfile(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		profile defs.HarnessToolProfile
+		allow   []string
+		want    []string
+	}{
+		{name: "default", profile: defs.HarnessToolProfileDefault, want: []string{"edit_file", "read_file", "write_file"}},
+		{name: "omitted", want: []string{"edit_file", "read_file", "write_file"}},
+		{name: "codex", profile: defs.HarnessToolProfileCodex, want: []string{"apply_patch", "read_file"}},
+		{name: "whitelist_wins", profile: defs.HarnessToolProfileCodex, allow: []string{"apply_patch", "write_file"}, want: []string{"apply_patch", "write_file"}},
+		{name: "empty_routes", allow: []string{"bash"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			environment := newEchoEnvironment(t, "local", "write_file", "read_file", "apply_patch", "edit_file")
+			opt := executor.NewToolExecutorOpt(newStaticEnvironmentsManager(t, environment))
+			opt.HarnessToolProfile, opt.ToolNames = tt.profile, tt.allow
+			toolExecutor, err := executor.NewToolExecutor(opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			definitions, err := toolExecutor.GetTools(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := getToolNames(definitions)
+			slices.Sort(got)
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("tools = %v, want %v", got, tt.want)
+			}
+			wantMessage := `tool "missing" is not available`
+			if len(tt.want) > 0 {
+				wantMessage += "; available tools: " + strings.Join(tt.want, ", ")
+			}
+			results, _ := runToolCalls(t, toolExecutor, []*defs.ToolCall{{Name: "missing", CallID: "missing", Arguments: `{}`}})
+			if result := results["missing"]; result == nil || result.Error == nil || result.Error.Code != "tool_not_found" || result.Error.Message != wantMessage {
+				t.Fatalf("unknown tool result = %+v, want tool_not_found: %q", result, wantMessage)
+			}
+		})
+	}
+}
+
 // TestToolExecutorDefinitionsExecutorParameter 验证多环境工具的 executor 枚举及默认环境说明。
 func TestToolExecutorDefinitionsExecutorParameter(t *testing.T) {
 	// 1. 逐项建立单环境和多环境工具表，核对 executor 参数。
@@ -1238,11 +1282,11 @@ func TestToolExecutorDefinitionsExecutorParameter(t *testing.T) {
 			name: "shared_tools_get_parameter",
 			environments: func(t *testing.T) []executor.ExecutionEnvironment {
 				return []executor.ExecutionEnvironment{
-					newEchoEnvironment(t, "local", "bash", "read_file", "apply_patch"),
+					newEchoEnvironment(t, "local", "bash", "read_file", "edit_file"),
 					newEchoEnvironment(t, "sandbox", "bash", "read_file"),
 				}
 			},
-			wantEnums:   map[string]string{"bash": "local,sandbox", "read_file": "local,sandbox", "apply_patch": "", "list_agents": ""},
+			wantEnums:   map[string]string{"bash": "local,sandbox", "read_file": "local,sandbox", "edit_file": "", "list_agents": ""},
 			wantDefault: map[string]string{"bash": "local", "read_file": "local"},
 		},
 		{

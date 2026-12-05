@@ -946,7 +946,7 @@ test("restored tab resumes", async () => {
     }
     const { workspace, connection } = createWorkspace(createSavedTabs(tabs))
     assert.deepEqual(workspace.$tabs.get(), tabs, each.name)
-    assert.equal(workspace.getTabTitle("terminal"), "local · repo", each.name)
+    assert.equal(workspace.getTabTitle("terminal"), "local repo", each.name)
     // 刷新后不重新打开终端；有 ID 的接回原来的，没有的显示已结束。
     assert.equal(connection.getCalls("terminal/open").length, 0, each.name)
     assert.equal(
@@ -1038,7 +1038,7 @@ test("restores and drops missing side conversation", async () => {
       if (tab.kind === "side-conversation")
         assert.equal(
           workspace.getTabTitle(tabID),
-          "旁支 · 为什么用 SQLite",
+          "旁支：为什么用 SQLite",
           each.name
         )
     await settle()
@@ -1212,7 +1212,7 @@ test("terminal titles are unique in layout order and follow the shell", async ()
   await settle()
   assert.deepEqual(
     [workspace.getTabTitle(first), workspace.getTabTitle(second)],
-    ["local · default", "local · default (2)"]
+    ["local default", "local default (2)"]
   )
   // shell 设了标题就用它，另一个终端不受影响。
   const secondSession = workspace.getTerminalSession(second)!
@@ -1222,14 +1222,14 @@ test("terminal titles are unique in layout order and follow the shell", async ()
   )
   assert.deepEqual(
     [workspace.getTabTitle(first), workspace.getTabTitle(second)],
-    ["local · default", "vim main.go"]
+    ["local default", "vim main.go"]
   )
   // 重名的第一个关掉后，剩下的恢复原名。
   const third = await workspace.openTerminal()
   await settle()
-  assert.equal(workspace.getTabTitle(third), "local · default (2)")
+  assert.equal(workspace.getTabTitle(third), "local default (2)")
   await workspace.closeTab(first)
-  assert.equal(workspace.getTabTitle(third), "local · default")
+  assert.equal(workspace.getTabTitle(third), "local default")
   assert.deepEqual(Object.keys(workspace.$terminalTitles.get()), [
     second,
     third,
@@ -1312,7 +1312,7 @@ test("a tab without a terminal id restarts in the same place", async () => {
   )
   await settle()
   assert.equal(session.getSnapshot().phase, "running")
-  assert.equal(workspace.getTabTitle("terminal"), "ssh-a · app")
+  assert.equal(workspace.getTabTitle("terminal"), "ssh-a app")
   assert.deepEqual(getTerminalTabIDs(workspace), ["t1"])
 })
 
@@ -1511,7 +1511,7 @@ test("btw forks, appends instruction, submits question in order", async () => {
     connection.getCalls("conversation/open").map((call) => call.params),
     [{ conversation_id: "c1" }, { conversation_id: "side-1" }]
   )
-  assert.equal(workspace.getTabTitle(tabID), "旁支 · 为什么用 SQLite")
+  assert.equal(workspace.getTabTitle(tabID), "旁支：为什么用 SQLite")
 })
 
 test("btw without question does not submit", async () => {
@@ -1757,4 +1757,78 @@ test("closing running side conversation interrupts first", async () => {
       )
     assert.equal(workspace.getConversationSync(sideTabID), undefined, each.name)
   }
+})
+
+test("file tabs reuse only their own location and close with their side conversation", async () => {
+  const { workspace } = createWorkspaceWithSource()
+  const side = await workspace.openSideConversation("", true)
+  const descriptor = workspace.$tabs.get()[side]
+  assert.equal(descriptor.kind, "side-conversation")
+  if (descriptor.kind !== "side-conversation") return
+  const location = {
+    conversation_id: descriptor.conversationID,
+    session_id: "root-side",
+    path: "a.go",
+  }
+  const sideFile = workspace.openFile(location)
+  const sideDiff = workspace.openFile(location, { path: "a.go", kind: "added" })
+  const main = workspace.openFile({ ...location, conversation_id: "c1" })
+  assert.equal(workspace.openFile(location), sideFile)
+  assert.notEqual(main, sideFile)
+  const file = workspace.getFileDocument(sideFile)!
+  file.useDisk({
+    executor_id: "local",
+    cwd: "/workspace",
+    revision: "base",
+    content: "source",
+    read_only: false,
+    is_binary: false,
+    too_large: false,
+  })
+  file.update(
+    file.editor!.update({ changes: { from: 0, insert: "unsaved " } }).state
+  )
+  assert.equal(file.$dirty.get(), true)
+  for (const target of [sideFile, side]) {
+    await workspace.closeTab(target)
+    assert.equal(workspace.$pendingClose.get(), target)
+    workspace.$pendingClose.set(undefined)
+    assert.equal(
+      workspace.getFileDocument(sideFile)?.editor?.sliceDoc(),
+      "unsaved source"
+    )
+  }
+  assert.ok(!JSON.stringify(workspace.toSaved()).includes("unsaved source"))
+  await workspace.closeTab(side, true)
+  assert.ok(workspace.$tabs.get()[main])
+  for (const id of [sideFile, sideDiff, side])
+    assert.equal(workspace.$tabs.get()[id], undefined)
+})
+
+test("file and diff titles use the shortest distinguishing path", async () => {
+  const { workspace } = createWorkspaceWithSource()
+  const open = (path: string, diff = false) =>
+    workspace.openFile(
+      { conversation_id: "c1", session_id: "root-c1", path },
+      diff ? { kind: "modified", path } : undefined
+    )
+  const tabs = [
+    open("app/src/index.ts"),
+    open("lib/src/index.ts", true),
+    open("other/index.ts"),
+    open("index.ts"),
+    open("main.go"),
+  ]
+  assert.deepEqual(
+    tabs.map((id) => workspace.getTabTitle(id)),
+    [
+      "app/src/index.ts",
+      "lib/src/index.ts",
+      "other/index.ts",
+      "./index.ts",
+      "main.go",
+    ]
+  )
+  await workspace.closeTab(tabs[1])
+  assert.equal(workspace.getTabTitle(tabs[0]), "src/index.ts")
 })

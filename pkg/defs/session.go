@@ -52,6 +52,8 @@ type ExternalSession struct {
 	SessionID  string         `json:"session_id,omitempty"`
 	Cwd        string         `json:"cwd,omitempty"`
 	Metadata   map[string]any `json:"metadata,omitempty"`
+	// OptionSelections 是用户在这个会话里选定、Agent 已接受的选项。
+	OptionSelections []ExternalOptionSelection `json:"option_selections,omitempty"`
 }
 
 // AgentConfig 是 agents/ 下一个 Agent 文件的内容；原生 default Agent 沿用未指定的内置字段。

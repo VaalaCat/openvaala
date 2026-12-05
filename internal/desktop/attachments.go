@@ -123,7 +123,7 @@ func (d *Desktop) addDraftFiles(key draftKey, draft *conversationDraft, executor
 }
 
 // attachmentStrip 在草稿和用户消息中使用同一行附件，图片保留原图预览。
-func (d *Desktop) attachmentStrip(c *ui.Context, content []*defs.Content, draft *conversationDraft) {
+func (d *Desktop) attachmentStrip(tab *sessionTab, c *ui.Context, content []*defs.Content, draft *conversationDraft) {
 	var parts []*defs.Content
 	for _, part := range content {
 		if part != nil && (part.Image != nil || part.File != nil) {
@@ -161,7 +161,7 @@ func (d *Desktop) attachmentStrip(c *ui.Context, content []*defs.Content, draft 
 					if draft != nil {
 						state = draft.Files[part]
 					}
-					card := d.attachmentCard(c, part, draft, state)
+					card := d.attachmentCard(tab, c, part, draft, state)
 					if draft != nil && part == parts[len(parts)-1] && part != *last {
 						card.ScrollIntoView()
 					}
@@ -184,7 +184,7 @@ func (d *Desktop) attachmentStrip(c *ui.Context, content []*defs.Content, draft 
 	})
 }
 
-func (d *Desktop) attachmentCard(c *ui.Context, part *defs.Content, draft *conversationDraft, state *draftFile) ui.Element {
+func (d *Desktop) attachmentCard(tab *sessionTab, c *ui.Context, part *defs.Content, draft *conversationDraft, state *draftFile) ui.Element {
 	t := kit.GetTheme(c)
 	// 节点快照可以异步读取。键只记录附件身份，不引用仍在读取或上传的内容。
 	key := fmt.Sprintf("attachment-%p", part)
@@ -192,7 +192,8 @@ func (d *Desktop) attachmentCard(c *ui.Context, part *defs.Content, draft *conve
 	var name string
 	if part.Image != nil {
 		name = cmp.Or(part.Image.Alt, d.t("image.files"))
-		card = ui.ButtonBase(c.Key(key)).Size(40, 40).Padding(0).Radius(t.Metrics.Radius).Clip().Label(name)
+		card = ui.ButtonBase(c.Key(key)).Size(40, 40).Padding(0).Radius(t.Metrics.Radius).Clip().Background(t.Colors.InsetControl).Border(1, t.Colors.Border).Label(name)
+		kit.StyleControlFocus(c, card)
 		image := d.getImageResource(part.Image.DataURL, name)
 		card.Children(func() {
 			if image.Source != nil {
@@ -202,20 +203,18 @@ func (d *Desktop) attachmentCard(c *ui.Context, part *defs.Content, draft *conve
 			}
 		})
 		if card.Clicked() {
-			d.imagePreview, d.imagePreviewOpen = part.Image.DataURL, true
-			d.imagePreviewState = kit.ImagePreviewState{Fit: true}
+			d.openImagePreview(tab, conversationImage{attachment: part.Image, source: part.Image.DataURL, alt: part.Image.Alt}, draft == nil)
 		}
 	} else {
 		file := part.File
 		name = file.Name
-		card = ui.Row(c.Key(key)).Role(ui.RoleListItem).Label(name).Height(40).Shrink(0).MaxWidth(200).Padding(0, 8).Gap(8).AlignItems(ui.Center).Radius(t.Metrics.Radius).Background(t.Colors.Elevated).Border(1, t.Colors.Border)
+		card = ui.Row(c.Key(key)).Role(ui.RoleListItem).Label(name).Height(40).Shrink(0).MaxWidth(200).Padding(0, 8).Gap(8).AlignItems(ui.Center).Radius(t.Metrics.Radius).Background(t.Colors.InsetControl).Border(1, t.Colors.Border)
 		hint := file.Path
 		if state != nil && state.err != nil {
 			hint = externalErrorText(state.err)
-			card.BorderColor(t.Colors.Danger)
 		}
 		card.Children(func() {
-			if state != nil && state.loading && (draft == nil || d.readingTarget.ConversationID != "") {
+			if state != nil && state.loading && (draft == nil || tab.workspace.record.ID != "") {
 				kit.Spinner(c, 16)
 			} else {
 				ui.Icon(c, fileIcon(file.MIME)).Size(16, 16)
@@ -236,7 +235,7 @@ func (d *Desktop) attachmentCard(c *ui.Context, part *defs.Content, draft *conve
 	}
 	if draft != nil && !draft.Pending && (card.Hovered() || card.FocusWithin()) {
 		card.Children(func() {
-			if kit.SmallIconButton(c, kit.IconX, fmt.Sprintf(d.t("remove.file"), name)).Draw(nil).Absolute().Top(0).Right(0).Background(t.Colors.Elevated).Clicked() {
+			if kit.IconButtonTip(c, kit.IconX, fmt.Sprintf(d.t("remove.file"), name)).Absolute().Top(t.Space(1)).Right(t.Space(1)).Clicked() {
 				draft.Content = slices.DeleteFunc(draft.Content, func(item *defs.Content) bool { return item == part })
 				delete(draft.Files, part)
 			}

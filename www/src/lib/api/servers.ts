@@ -26,9 +26,11 @@ export interface ServerEntry {
 // World 档案以公钥标识，直连档案以 URL 标识。
 export function getServerIdentityKey(entry: {
   url: string
+  publicKey?: string
   worldTarget?: WorldTarget
 }): string {
-  return entry.worldTarget ? "world:" + entry.worldTarget.public_key : entry.url
+  const publicKey = entry.worldTarget?.public_key ?? entry.publicKey
+  return publicKey ? "world:" + publicKey : entry.url
 }
 
 export type ParseServerInputError =
@@ -100,11 +102,58 @@ export const $servers = persistentAtom<ServerEntry[]>("openvaala.servers", [], {
   decode: parseServers,
 })
 
-// 当前选中的目标 serve URL；空串表示跟随当前页面所在的默认 serve
+// 当前标签页选择的 serve；保留选择供下次打开，不跟随其他标签页切换。空串表示本页默认 serve。
 export const $activeServerURL = persistentAtom<string>(
   "openvaala.activeServerURL",
-  ""
+  "",
+  { listen: false }
 )
+
+// 左栏按档案地址保存取消勾选的服务器，新加入的服务器默认显示。
+export const $hiddenSidebarServers = persistentAtom<string[]>(
+  "openvaala.hiddenSidebarServers",
+  [],
+  { encode: JSON.stringify, decode: parseHiddenServers }
+)
+
+function parseHiddenServers(value: string): string[] {
+  try {
+    const urls: unknown = JSON.parse(value)
+    return Array.isArray(urls)
+      ? urls.filter((url): url is string => typeof url === "string")
+      : []
+  } catch {
+    return []
+  }
+}
+
+export function setSidebarServerVisible(url: string, visible: boolean) {
+  const hidden = $hiddenSidebarServers.get()
+  if (visible === !hidden.includes(url)) return
+  $hiddenSidebarServers.set(
+    visible ? hidden.filter((item) => item !== url) : [...hidden, url]
+  )
+}
+
+export const serverConnectionLimit = 3
+
+// 地址里的服务器优先，余下按保存顺序分到连接池或超额列表。
+export function getServerConnectionPlan(
+  entries: readonly ServerEntry[],
+  active: ServerEntry | undefined,
+  hidden: readonly string[]
+) {
+  const candidates = [
+    ...(active ? [active] : []),
+    ...entries.filter(
+      (entry) => entry.url !== active?.url && !hidden.includes(entry.url)
+    ),
+  ]
+  return {
+    connections: candidates.slice(0, serverConnectionLimit),
+    overflow: candidates.slice(serverConnectionLimit),
+  }
+}
 
 // 页面所在的 serve 的 WebSocket 地址，协议跟着页面走
 export function getPageServerURL(
@@ -286,8 +335,13 @@ export function upsertServer(input: {
   } else {
     $servers.set([...filtered, nextEntry])
   }
-  if ($activeServerURL.get() === matchURL && matchURL !== url)
-    $activeServerURL.set(url)
+  if (matchURL !== url) {
+    if ($activeServerURL.get() === matchURL) $activeServerURL.set(url)
+    if ($hiddenSidebarServers.get().includes(matchURL)) {
+      setSidebarServerVisible(matchURL, true)
+      setSidebarServerVisible(url, false)
+    }
+  }
   return url
 }
 
@@ -295,21 +349,12 @@ export function upsertServer(input: {
 export function removeServer(url: string): void {
   $servers.set($servers.get().filter((server) => server.url !== url))
   if ($activeServerURL.get() === url) $activeServerURL.set("")
+  setSidebarServerVisible(url, true)
 }
 
 // 切换当前活跃服务器；传空串或等于 pageURL 时表示回到页面默认服务器
 export function setActiveServerURL(url: string, pageURL: string): void {
   $activeServerURL.set(!url || url === pageURL ? "" : url)
-}
-
-// 点选当前服务器时沿用这条连接重连，选择其他服务器时切换目标。
-export function connectToServer(
-  url: string,
-  pageURL: string,
-  connection?: ServerConnection
-): void {
-  if (connection?.entry.url === url) connection.reconnect()
-  else setActiveServerURL(url, pageURL)
 }
 
 // 握手后记下服务端身份；本页使用 Runtime 的名字，远端保留已保存或链接指定的名字。
@@ -370,6 +415,10 @@ export function syncWorldServerTarget(
       )
   )
   if ($activeServerURL.get() === url) $activeServerURL.set(nextURL)
+  if ($hiddenSidebarServers.get().includes(url)) {
+    setSidebarServerVisible(url, true)
+    setSidebarServerVisible(nextURL, false)
+  }
   connection.updateWorldTarget(nextURL, parsed.target)
 }
 

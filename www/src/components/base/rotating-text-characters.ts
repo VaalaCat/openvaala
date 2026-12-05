@@ -1,5 +1,7 @@
 export type RotatingCharacter = {
   id: number
+  gap?: boolean
+  code?: boolean
   value: string
 }
 
@@ -13,7 +15,9 @@ const maxMatchingCells = (maxVisibleCharacters + 1) ** 2
 export function reconcileRotatingCharacters(
   previous: readonly RotatingCharacter[],
   text: string,
-  nextID: number
+  nextID: number,
+  codeRanges: readonly [number, number][] = [],
+  gaps: ReadonlySet<number> = new Set()
 ) {
   // 1. 展示最多 160 个完整字素，长文字末尾省略，随即停止分词。
   const values: string[] = []
@@ -79,9 +83,21 @@ export function reconcileRotatingCharacters(
   }
 
   // 4. 复用旧标识，并按文字顺序列出进入和离开的字素。
-  const characters = values.map(
-    (value, index) => matches.get(index) ?? { id: nextID++, value }
-  )
+  let offset = 0
+  const characters = values.map((value, index) => {
+    const previous = matches.get(index)
+    const code = codeRanges.some(([from, to]) => offset >= from && offset < to)
+    const gap = gaps.has(offset)
+    offset += value.length
+    if (previous && !!previous.code === code && !!previous.gap === gap)
+      return previous
+    return {
+      id: previous?.id ?? nextID++,
+      value,
+      ...(code && { code }),
+      ...(gap && { gap }),
+    }
+  })
   const retainedIDs = new Set(Array.from(matches.values(), ({ id }) => id))
   return {
     characters,

@@ -258,10 +258,13 @@ func (f *worldCommandFlags) runAdminCommand(cmd *cobra.Command, args *AppArgs, a
 	base := f.serverURL
 	token := f.adminToken
 	if base != "" && token == "" {
-		return errors.New("--admin-token is required with --server")
+		return errors.New("--admin-token is required with --server; pass --admin-token, or omit --server to use the local world.server.admin_token setting")
 	}
 	if base == "" {
 		token = cmp.Or(token, args.Config.World.Server.AdminToken)
+		if token == "" {
+			return errors.New("World admin token is required; pass --admin-token or configure world.server.admin_token")
+		}
 		listen := args.Config.World.Server.Listen
 		if args.Config.World.Server.Enabled {
 			file, reachable, err := getReachableRuntimeServerFile(cmd.Context(), getRuntimeServerFilePath(args.Config))
@@ -479,7 +482,7 @@ func requestWorld(ctx context.Context, method, endpoint, token string, body any)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w; check the --server address or whether the World service is running", err)
 	}
 	defer resp.Body.Close()
 	// 2. 返回 JSON 原文或带状态码的控制面、节点错误。
@@ -488,6 +491,9 @@ func requestWorld(ctx context.Context, method, endpoint, token string, body any)
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return nil, fmt.Errorf("world request: %s %s; check the admin token or node access permissions", resp.Status, bytes.TrimSpace(data))
+		}
 		return nil, fmt.Errorf("world request: %s %s", resp.Status, bytes.TrimSpace(data))
 	}
 	return data, nil

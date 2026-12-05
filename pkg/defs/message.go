@@ -22,17 +22,19 @@ type Message struct {
 type ContentKind string
 
 const (
-	ContentText  ContentKind = "text"
-	ContentImage ContentKind = "image"
-	ContentFile  ContentKind = "file"
+	ContentText      ContentKind = "text"
+	ContentImage     ContentKind = "image"
+	ContentFile      ContentKind = "file"
+	ContentReference ContentKind = "reference"
 )
 
 // Content 是消息里的一项内容，Kind 决定哪个字段有值。
 type Content struct {
-	Kind  ContentKind   `json:"kind"`
-	Text  *TextContent  `json:"text,omitempty"`
-	Image *ImageContent `json:"image,omitempty"`
-	File  *FileRef      `json:"file,omitempty"`
+	Reference *ReferenceContent `json:"reference,omitempty"`
+	Kind      ContentKind       `json:"kind"`
+	Text      *TextContent      `json:"text,omitempty"`
+	Image     *ImageContent     `json:"image,omitempty"`
+	File      *FileRef          `json:"file,omitempty"`
 }
 
 // FileRef 记录已上传附件的元数据及其在目标 Executor 上的绝对路径。
@@ -140,6 +142,8 @@ func (content *Content) Validate() error {
 		if content.Image == nil || content.Image.DataURL == "" {
 			return fmt.Errorf("image source is missing")
 		}
+	case ContentReference:
+		return content.Reference.validate()
 	case ContentFile:
 		if content.File == nil || content.File.Name == "" || !filepath.IsAbs(content.File.Path) || content.File.Size < 0 {
 			return fmt.Errorf("invalid file reference")
@@ -161,6 +165,9 @@ func (content *Content) ToLLMKit() (*llmkit.ContentBlock, error) {
 			Type: llmkit.ContentTypeText,
 			Text: content.Text.Text,
 		}, nil
+	}
+	if content.Kind == ContentReference {
+		return &llmkit.ContentBlock{Type: llmkit.ContentTypeText, Text: content.Reference.ToText()}, nil
 	}
 	if content.Kind == ContentFile {
 		return nil, fmt.Errorf("unsupported model content kind %q", content.Kind)

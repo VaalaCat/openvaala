@@ -1,3 +1,4 @@
+import { SummaryParts } from "@/components/base/summary-parts"
 import { useState, type FormEvent } from "react"
 import { useMutation, useQuery } from "@tanstack/react-query"
 import { useStore } from "@nanostores/react"
@@ -170,7 +171,7 @@ export function ExecutorSettingsPage() {
                     <OverflowTooltip
                       render={<p className="truncate text-table color-muted" />}
                     >
-                      {subtitleParts.join(" · ")}
+                      <SummaryParts parts={subtitleParts} />
                     </OverflowTooltip>
                   </RowListItem>
                 )

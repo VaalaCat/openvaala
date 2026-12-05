@@ -2,45 +2,54 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { Conversation, ExecutorSettings } from "./api/protocol.gen"
 import {
-  formatConversationWorkLocationLabel,
   getConversationWorkLocation,
   getRecentDirectories,
+  getWorkDirectoryParts,
   getWorkLocationSettings,
+  truncateWorkPath,
 } from "./work-location"
 
-test("conversation work location shows the last two directories and the full path", () => {
+test("work directory label separates the last directory from its parent", () => {
   const cases = [
-    [
-      "local",
-      "/home/coder/code/openvaala-oss",
-      "code/openvaala-oss",
-      "/home/coder/code/openvaala-oss",
-    ],
-    [
-      "devbox",
-      "C:\\repos\\tools\\app\\",
-      "devbox:tools/app",
-      "devbox:C:\\repos\\tools\\app\\",
-    ],
-    ["", "app", "app", "app"],
-    ["local", "/", "/", "/"],
+    ["/home/dev/code/openvaala-oss", "openvaala-oss", "/home/dev/code"],
+    ["C:\\repos\\tools\\app\\", "app", "C:\\repos\\tools"],
+    ["C:\\app", "app", "C:\\"],
+    ["C:\\", "C:\\", ""],
+    ["/app/", "app", "/"],
+    ["/", "/", ""],
+    ["app", "app", ""],
+    ["", "", ""],
   ] as const
-  for (const [executorID, directory, label, fullPath] of cases) {
+  for (const [directory, name, parent] of cases) {
     assert.deepEqual(
-      formatConversationWorkLocationLabel({ executorID, directory }),
-      {
-        label,
-        fullPath,
-      }
+      getWorkDirectoryParts(directory),
+      { name, parent },
+      directory
     )
   }
-  assert.equal(
-    formatConversationWorkLocationLabel({
-      executorID: "devbox",
-      directory: "",
-    }),
-    undefined
-  )
+})
+
+test("work paths keep whole trailing segments before shortening the final name", () => {
+  for (const [directory, width, expected] of [
+    ["/home/coder/code", 16, "/home/coder/code"],
+    ["/home/coder/code", 12, "…/coder/code"],
+    ["/home/coder/code", 6, "…/code"],
+    ["/home/coder/code", 4, "code"],
+    ["/home/coder/code", 3, "co…"],
+    ["/home/coder/code", 1, "…"],
+    ["/home/coder/code", 0, ""],
+    ["C:\\repos\\tools\\app\\", 12, "…\\tools\\app"],
+    ["remote:/srv/app", 5, "…/app"],
+    ["project", 3, "pr…"],
+    ["/", 1, "/"],
+    ["", 0, ""],
+  ] as const) {
+    assert.equal(
+      truncateWorkPath(directory, (text) => text.length <= width),
+      expected,
+      `${directory} @ ${width}`
+    )
+  }
 })
 
 function createConversation(executorSettings: ExecutorSettings): Conversation {
@@ -101,7 +110,7 @@ test("conversation work location falls back to local and drops other executors",
       item.name
     )
     assert.deepEqual(
-      getWorkLocationSettings(conversation),
+      getWorkLocationSettings(getConversationWorkLocation(conversation)),
       item.wantSettings,
       item.name
     )

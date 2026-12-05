@@ -225,9 +225,11 @@ func TestACPProbe(t *testing.T) {
 					t.Fatalf("%+v %v", preview, err)
 				}
 			case "timeout":
+				const optionsTimeout = 500 * time.Millisecond
+				p.(*acpAgentProvider).optionsTimeout = optionsTimeout
 				started := time.Now()
 				_, err := p.GetOptions(ctx, externalagent.ExternalAgentOptionsRequest{Workspace: f.ws, Cwd: f.dir})
-				if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) < 19*time.Second || time.Since(started) > 25*time.Second {
+				if elapsed := time.Since(started); !errors.Is(err, context.DeadlineExceeded) || elapsed < optionsTimeout || elapsed > optionsTimeout+5*time.Second {
 					t.Fatalf("probe timeout after %s: %v", time.Since(started), err)
 				}
 			}

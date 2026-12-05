@@ -37,9 +37,7 @@ func NewCLI(opt *CLIOpt) *cobra.Command {
 	}
 	root.SetOut(opt.Stdout)
 	root.SetErr(opt.Stderr)
-	root.SetFlagErrorFunc(func(_ *cobra.Command, _ error) error {
-		return fmt.Errorf("invalid flags; use --help for usage")
-	})
+	root.SetFlagErrorFunc(withCLIUsageHint)
 	// 2. 注册配置、Codex 和连接参数。
 	bindings := root.PersistentFlags()
 	bindings.StringVar(&flags.ConfigFilePath, "config-file", "", "configuration file (OPENVAALA_CONFIG or ~/.config/openvaala/config.yaml)")
@@ -69,7 +67,26 @@ func NewCLI(opt *CLIOpt) *cobra.Command {
 		newPluginCommand(),
 		newSessionCommand(), newAgentCommand(), newExecutorCommand(), newExecCommand(), newTerminalCommand(), newSkillCommand(),
 	)
+	// 4. 给各命令的位置参数校验错误添加用法提示。
+	addCLIArgsUsageHint(root)
 	return root
+}
+
+// addCLIArgsUsageHint 为命令树中的位置参数校验添加用法提示。
+func addCLIArgsUsageHint(command *cobra.Command) {
+	// 1. 只包装已有的位置参数校验。
+	if validate := command.Args; validate != nil {
+		command.Args = func(cmd *cobra.Command, args []string) error {
+			if err := validate(cmd, args); err != nil {
+				return withCLIUsageHint(cmd, err)
+			}
+			return nil
+		}
+	}
+	// 2. 对子命令应用同样的提示。
+	for _, subcommand := range command.Commands() {
+		addCLIArgsUsageHint(subcommand)
+	}
 }
 
 // LoadConfig 按命令的 --config-file 等参数加载配置，返回配置和加载用的选项。

@@ -25,7 +25,7 @@ const (
 	maxFrameBytes = 32 << 20
 	// maxRequestFrameBytes 是 serve 的单帧读取上限，与 pkg/runtimeserver 的 maxFrameBytes 一致。
 	// 编码后的请求超过上限时，客户端直接返回错误，不发送、不重试。
-	maxRequestFrameBytes = 16 << 20
+	maxRequestFrameBytes = 32 << 20
 )
 
 // clientConnection 是一条已建立的 WebSocket 连接：为请求分配 id 并配对响应，把通知交给 Client 事件循环。
@@ -76,8 +76,8 @@ func authenticateWorldRPC(ctx context.Context, conn world.SecureChannel, token s
 	return nil
 }
 
-// dialConnection 建立普通 WebSocket 或 World 加密通道。
-func (c *clientImpl) dialConnection(ctx context.Context, url, token string, target *world.RemoteAccessTarget) (world.SecureChannel, error) {
+// dialConnection 建立普通 WebSocket 或 World 加密通道；World 通道同时返回本次命中的路径。
+func (c *clientImpl) dialConnection(ctx context.Context, url, token string, target *world.RemoteAccessTarget) (world.SecureChannel, world.PeerRoute, error) {
 	if target != nil {
 		return c.peerDialer.DialPeer(ctx, target.GetDisplayName(), target.PublicKey, target.Entries, nil, world.ChannelPurposeRPC)
 	}
@@ -92,13 +92,13 @@ func (c *clientImpl) dialConnection(ctx context.Context, url, token string, targ
 	// 2. 将 401 转为 ErrUnauthorized，其他拨号错误隐藏地址中的认证信息。
 	if err != nil {
 		if response != nil && response.StatusCode == http.StatusUnauthorized {
-			return nil, ErrUnauthorized
+			return nil, world.PeerRoute{}, ErrUnauthorized
 		}
-		return nil, redactDialError(err)
+		return nil, world.PeerRoute{}, redactDialError(err)
 	}
 	// 3. 设置单帧读取上限并返回连接。
 	conn.SetReadLimit(maxFrameBytes)
-	return runtimeprotocol.WebSocketMessages{Conn: conn}, nil
+	return runtimeprotocol.WebSocketMessages{Conn: conn}, world.PeerRoute{}, nil
 }
 
 // newClientConnection 保存 WebSocket 和客户端事件入口。

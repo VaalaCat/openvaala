@@ -1,3 +1,4 @@
+import { SummaryParts } from "@/components/base/summary-parts"
 import type { ReactNode } from "react"
 import type { UseQueryResult } from "@tanstack/react-query"
 import { BotIcon, ServerIcon } from "lucide-react"
@@ -178,7 +179,9 @@ export function WorldContactList({
                     disabled={disabled}
                   >
                     <ServerIcon />
-                    {peer.node} · {peer.domain}
+                    <span className="truncate">
+                      <SummaryParts parts={[peer.node, peer.domain]} />
+                    </span>
                   </Button>
                 </li>
               )

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/conversation"
+	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/mcpclient"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/sessiontoken"
@@ -33,6 +34,7 @@ func TestExternalCollaborationMCP(t *testing.T) {
 	t.Cleanup(host.Close)
 	h := startTestServer(t)
 	definitions := newTestRuntimeOpt(h.store, h.model, h.defaultDirectory).Definitions
+	definitions.Models[0].HarnessToolProfile = defs.HarnessToolProfileCodex
 	definitions.MCPServers = []*mcpclient.ServerDefinition{{
 		ID: "host-fixture", Type: mcpclient.ServerTransportHTTP, URL: host.URL, ExecutorIDs: []string{"local"},
 		Required: true, StartupTimeout: 5 * time.Second, ToolTimeout: 5 * time.Second,
@@ -71,7 +73,7 @@ func TestExternalCollaborationMCP(t *testing.T) {
 	type mcpResponse struct {
 		Error  json.RawMessage
 		Result struct {
-			Tools   []struct{ Name string }
+			Tools   []mcp.Tool
 			IsError bool
 			Content []struct {
 				Text     string
@@ -182,7 +184,7 @@ func TestExternalCollaborationMCP(t *testing.T) {
 				}
 				advertised := call(t, tc.bearer, "tools/list", "{}", http.StatusOK)
 				for _, name := range listed.Executors[local].Tools {
-					if !slices.ContainsFunc(advertised.Result.Tools, func(tool struct{ Name string }) bool { return tool.Name == name }) {
+					if !slices.ContainsFunc(advertised.Result.Tools, func(tool mcp.Tool) bool { return tool.Name == name }) {
 						t.Fatalf("list_executors advertised %s outside tools/list", name)
 					}
 				}
@@ -200,6 +202,64 @@ func TestExternalCollaborationMCP(t *testing.T) {
 				if err := json.Unmarshal([]byte(rpc.Result.Content[0].Text), &result); err != nil || result.AppliedFilter.Limit != 20 || len(result.Agents) != 0 {
 					t.Fatalf("descendants %+v %v", result, err)
 				}
+			}
+		})
+	}
+	// 1. 核对已公开的协作参数说明。
+	listed := call(t, token, "tools/list", "{}", http.StatusOK)
+	for _, tc := range []struct {
+		name   string
+		fields []string
+	}{
+		{"get_agent_options", []string{"agent_name", "session_id"}},
+		{"set_agent_option", []string{"session_id", "kind", "id", "value"}},
+		{"terminal_open", []string{"executor_id", "directory", "rows", "cols"}},
+		{"terminal_send_keys", []string{"terminal_id", "keys"}},
+		{"terminal_capture", []string{"terminal_id", "lines"}},
+		{"search_skills", []string{"query"}},
+		{"get_skill", []string{"name", "file"}},
+	} {
+		t.Run(tc.name+" schema", func(t *testing.T) {
+			idx := slices.IndexFunc(listed.Result.Tools, func(tool mcp.Tool) bool { return tool.Name == tc.name })
+			if idx < 0 {
+				t.Fatal("tool not listed")
+			}
+			schema := listed.Result.Tools[idx].InputSchema.(map[string]any)
+			properties := schema["properties"].(map[string]any)
+			for _, field := range tc.fields {
+				property, ok := properties[field].(map[string]any)
+				if !ok || property["description"] == nil || property["description"] == "" {
+					t.Errorf("missing description for %s", field)
+				}
+			}
+		})
+	}
+	// 2. 第二个新增目标的父目录是失效链接，第一个目标仍会写入。
+	if err := os.Symlink("missing-parent", filepath.Join(h.defaultDirectory, "dangling")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, tool      string
+		args            any
+		prefix, partial string
+	}{
+		{"missing option target", "get_agent_options", map[string]string{}, "specify either agent_name or session_id (use list_agent_definitions or list_agents to look up)", ""},
+		{"both option targets", "get_agent_options", map[string]string{"agent_name": "assistant", "session_id": string(record.RootSessionID)}, "specify only one of agent_name or session_id, not both", ""},
+		{"patch failure without content", "apply_patch", map[string]string{"patch": "bad"}, "[invalid_arguments] invalid patch:", ""},
+		{"partly applied patch", "apply_patch", map[string]string{"patch": "*** Begin Patch\n*** Add File: saved.txt\n+saved\n*** Add File: dangling/missing.txt\n+missing\n*** End Patch"}, "[commit_failed] patch stopped on \"dangling/missing.txt\":", `"added":["saved.txt"]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := callSessionMCPTool(t, h, token, tc.tool, tc.args)
+			if !result.IsError || len(result.Content) != 1 {
+				t.Fatalf("result = %+v", result)
+			}
+			text := result.Content[0].(*mcp.TextContent).Text
+			if !strings.HasPrefix(text, tc.prefix) {
+				t.Fatalf("text = %q, want prefix %q", text, tc.prefix)
+			}
+			_, partial, found := strings.Cut(text, "\nPartial result: ")
+			if found != (tc.partial != "") || found && !strings.Contains(partial, tc.partial) {
+				t.Fatalf("text = %q, want partial result containing %q", text, tc.partial)
 			}
 		})
 	}

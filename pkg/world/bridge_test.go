@@ -179,6 +179,7 @@ func expectBridgeCallback(t *testing.T, frame bridgeFrame, method string) {
 }
 
 func TestBridgeMessages(t *testing.T) {
+	t.Parallel()
 	f := newTestFederation(t)
 	opt := newTestBridgeOpt(t, f)
 	f.register(t, "offline")
@@ -271,6 +272,7 @@ func TestBridgeMessages(t *testing.T) {
 }
 
 func TestBridgeNestedDelivery(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		hops    int
@@ -359,8 +361,10 @@ func TestBridgeNestedDelivery(t *testing.T) {
 }
 
 func TestBridgeRecovery(t *testing.T) {
+	t.Parallel()
 	f := newTestFederation(t)
 	opt := newTestBridgeOpt(t, f)
+	opt.reconcileInterval = 100 * time.Millisecond
 	for _, msg := range []WorldMessage{
 		{MessageID: "a-second", ThreadID: "thread", Direction: WorldMessageDirectionInbound, ReceivedSequence: 2, Status: WorldMessageStatusAccepted},
 		{MessageID: "z-first", ThreadID: "thread", Direction: WorldMessageDirectionInbound, ReceivedSequence: 1, Status: WorldMessageStatusAccepted},
@@ -432,6 +436,7 @@ func TestBridgeRecovery(t *testing.T) {
 }
 
 func TestBridgeShutdown(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		stop func(t *testing.T, host *testBridgeHost)

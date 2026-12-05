@@ -34,6 +34,37 @@ func ParseModelRef(text string) (ModelRef, error) {
 	}, nil
 }
 
+// HarnessToolProfile 指定模型使用的内置工具套件。
+type HarnessToolProfile string
+
+const (
+	HarnessToolProfileDefault HarnessToolProfile = "default"
+	HarnessToolProfileCodex   HarnessToolProfile = "codex"
+)
+
+// IsKnown 这是 OpenVaala 认识的工具套件吗？
+func (profile HarnessToolProfile) IsKnown() bool {
+	// 1. 只接受通用和 Codex 套件。
+	return profile == HarnessToolProfileDefault || profile == HarnessToolProfileCodex
+}
+
+// InferHarnessToolProfile 按模型 ID 和上游模型名推断默认工具套件。
+func InferHarnessToolProfile(modelID, upstreamModel string) HarnessToolProfile {
+	// 1. 任一名字包含 gpt- 或 codex 时使用 Codex 套件，但排除 gpt-4 和 oss。
+	var isCodex bool
+	for _, modelName := range []string{modelID, upstreamModel} {
+		name := strings.ToLower(modelName)
+		if strings.Contains(name, "gpt-4") || strings.Contains(name, "oss") {
+			return HarnessToolProfileDefault
+		}
+		isCodex = isCodex || strings.Contains(name, "gpt-") || strings.Contains(name, "codex")
+	}
+	if isCodex {
+		return HarnessToolProfileCodex
+	}
+	return HarnessToolProfileDefault
+}
+
 // ModelDefinition 是模型目录中的一项：连接参数与请求参数，默认值已解析，构造后只读。
 type ModelDefinition struct {
 	Ref         ModelRef `json:"ref"`
@@ -42,6 +73,8 @@ type ModelDefinition struct {
 	Icon string `json:"icon,omitempty"`
 	// Description 是给 Agent 选模型时看的用途说明。
 	Description string `json:"description,omitempty"`
+	// HarnessToolProfile 是模型配置解析后使用的内置工具套件。
+	HarnessToolProfile HarnessToolProfile `json:"harness_tool_profile"`
 	// Target 是连接参数，含凭证，不序列化。
 	Target          *llmkit.Target `json:"-"`
 	ContextWindow   int            `json:"context_window"`
@@ -82,6 +115,15 @@ func (input ModelInput) IsKnown() bool {
 type ModelCapabilities struct {
 	// Input 是模型能接收的输入，例如 [text, image]。
 	Input []ModelInput `json:"input"`
+}
+
+// GetHarnessToolProfile 返回模型使用的内置工具套件。
+func (model *ModelDefinition) GetHarnessToolProfile() HarnessToolProfile {
+	// 1. 没有模型或套件值为空时使用通用套件。
+	if model == nil || model.HarnessToolProfile == "" {
+		return HarnessToolProfileDefault
+	}
+	return model.HarnessToolProfile
 }
 
 // IsImageInputSupported 这个模型能接收图片吗？

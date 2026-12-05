@@ -1,6 +1,9 @@
 package defs
 
-import "slices"
+import (
+	"cmp"
+	"slices"
+)
 
 // ExecutorSettings 是对话的 Executor 设置：默认用哪个、能用哪些、各自在哪个目录。
 type ExecutorSettings struct {
@@ -24,6 +27,22 @@ func (s ExecutorSettings) IsExecutorAvailable(id string) bool {
 func (s ExecutorSettings) GetConversationDirectory() string {
 	// 1. 返回 local 的目录，不受 local 是否可用或默认 Executor 选择影响。
 	return s.WorkspaceDirectories[LocalExecutorID]
+}
+
+// WorkLocation 标识对话的项目位置；目录为空时对话未归属项目。
+type WorkLocation struct {
+	ExecutorID string `json:"executor_id"`
+	Directory  string `json:"directory"`
+}
+
+// GetConversationWorkLocation 返回用于项目归属的 Executor 和工作目录。
+func (s ExecutorSettings) GetConversationWorkLocation() WorkLocation {
+	// 1. 用默认 Executor 查工作目录；未指定默认 Executor 时用 local。
+	executorID := cmp.Or(s.DefaultExecutorID, LocalExecutorID)
+	return WorkLocation{
+		ExecutorID: executorID,
+		Directory:  s.WorkspaceDirectories[executorID],
+	}
 }
 
 // ConversationSource 是创建对话的来源。
@@ -52,4 +71,12 @@ type Conversation struct {
 	ArchivedAt int64 `json:"archived_at,omitempty"`
 	// Source 为空时归入本地对话。
 	Source ConversationSource `json:"source,omitempty"`
+}
+
+// FileLocation 定位来源会话的文件，Path 相对该会话在指定 Executor 的工作目录。
+type FileLocation struct {
+	ConversationID ConversationID `json:"conversation_id"`
+	SessionID      SessionID      `json:"session_id"`
+	ExecutorID     string         `json:"executor_id,omitempty"`
+	Path           string         `json:"path"`
 }

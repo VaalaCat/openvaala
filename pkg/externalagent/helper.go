@@ -10,6 +10,17 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/prompt"
 )
 
+// UpsertOptionSelection 加入已接受的选项，或替换相同 Kind 和 ID 的旧值。
+func UpsertOptionSelection(selections []defs.ExternalOptionSelection, selection defs.ExternalOptionSelection) []defs.ExternalOptionSelection {
+	for i, previous := range selections {
+		if previous.Kind == selection.Kind && previous.ID == selection.ID {
+			selections[i] = selection
+			return selections
+		}
+	}
+	return append(selections, selection)
+}
+
 // PrepareExternalPrompt 保留交付的输入 ID，按摘要、各条正文、整批附件、会话提示排列内容。
 // 摘要和会话提示由宿主在首次发送时提供，驱动按返回的内容顺序编码。
 func PrepareExternalPrompt(items []*defs.Item, summary string, sessionInfo *defs.Session) ([]*defs.Item, error) {
@@ -46,13 +57,17 @@ func PrepareExternalPrompt(items []*defs.Item, summary string, sessionInfo *defs
 			result[i] = item
 		}
 		m := item.Message
+		var body []*defs.Content
 		var text []string
 		for _, c := range m.Content {
 			if err := c.Validate(); err != nil {
 				return nil, err
 			}
 			if c.Kind == defs.ContentText {
+				body = append(body, c)
 				text = append(text, c.Text.Text)
+			} else if c.Kind == defs.ContentReference {
+				body = append(body, c)
 			} else {
 				attachments = append(attachments, c)
 			}
@@ -63,18 +78,16 @@ func PrepareExternalPrompt(items []*defs.Item, summary string, sessionInfo *defs
 			}
 			sender := defs.SessionID(m.From.ID)
 			if m.SubagentNotification != nil {
-				text = []string{prompt.FormatSubagentNotification(sender, *m.SubagentNotification, text)}
+				body = []*defs.Content{textBlock(prompt.FormatSubagentNotification(sender, *m.SubagentNotification, text))}
 			} else {
-				text = []string{prompt.FormatAgentMessage(m)}
+				body = []*defs.Content{textBlock(prompt.FormatAgentMessage(m))}
 			}
 		}
 		m.AgentSender, m.SubagentNotification, m.Content = nil, nil, nil
 		if i == 0 && summary != "" {
 			m.Content = append(m.Content, textBlock(summary))
 		}
-		for _, body := range text {
-			m.Content = append(m.Content, textBlock(body))
-		}
+		m.Content = append(m.Content, body...)
 	}
 	last := result[len(result)-1].Message
 	last.Content = append(last.Content, attachments...)

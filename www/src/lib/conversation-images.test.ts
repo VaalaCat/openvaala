@@ -1,0 +1,126 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import type { Item } from "./api/protocol.gen"
+import { getConversationImages } from "./conversation-images"
+import { getMessageRows } from "./item-renderers"
+
+test("getConversationImages follows the order of loaded message rows", async (t) => {
+  const src = "https://example.test/shared.png"
+  const user: Item = {
+    id: "user",
+    turn_id: "turn",
+    kind: "message",
+    message: {
+      from: { kind: "user", id: "user" },
+      to: null,
+      content: [
+        { kind: "text", text: { text: `![plain user text](${src})` } },
+        { kind: "image", image: { data_url: src } },
+      ],
+    },
+  }
+  const reply: Item = {
+    id: "reply",
+    turn_id: "turn",
+    model_call_id: "model",
+    kind: "message",
+    message: {
+      from: null,
+      to: null,
+      content: [
+        {
+          kind: "text",
+          text: {
+            text: `\`![not an image](${src})\`\n\n![duplicate](${src})\n\n![duplicate](${src})`,
+          },
+        },
+        { kind: "image", image: { data_url: src, alt: "reply attachment" } },
+      ],
+    },
+  }
+  const call: Item = {
+    id: "call",
+    turn_id: "turn",
+    kind: "tool_call",
+    tool_call: { call_id: "read", name: "read_file", arguments: "{}" },
+  }
+  const result: Item = {
+    id: "result",
+    turn_id: "turn",
+    kind: "tool_result",
+    tool_result: {
+      call_id: "read",
+      images: [null, { data_url: src, alt: "tool image" }],
+    },
+  }
+  const skill: Item = {
+    id: "skill",
+    turn_id: "turn",
+    kind: "tool_call",
+    tool_call: { call_id: "skill", name: "get_skill", arguments: "{}" },
+  }
+  const skillResult: Item = {
+    id: "skill-result",
+    turn_id: "turn",
+    kind: "tool_result",
+    tool_result: { call_id: "skill", content: `![skill diagram](${src})` },
+  }
+
+  for (const { name, items, alts, toolImageKey } of [
+    { name: "empty", items: [], alts: [] },
+    {
+      name: "user attachment, not Markdown",
+      items: [user],
+      alts: ["Unnamed image"],
+    },
+    {
+      name: "paired tool belongs at call, not result",
+      items: [user, call, reply, result],
+      alts: [
+        "Unnamed image",
+        "tool image",
+        "duplicate",
+        "duplicate",
+        "reply attachment",
+      ],
+      toolImageKey: "call:tool:1",
+    },
+    {
+      name: "orphan result remains in place",
+      items: [result, reply],
+      alts: ["tool image", "duplicate", "duplicate", "reply attachment"],
+      toolImageKey: "result:tool:1",
+    },
+    {
+      name: "tool card Markdown",
+      items: [skill, skillResult],
+      alts: ["skill diagram"],
+    },
+  ]) {
+    await t.test(name, () => {
+      const rows = getMessageRows(
+        items.map((item) => ({
+          key: item.id,
+          turnID: item.turn_id,
+          isStreaming: false,
+          item,
+        }))
+      )
+      const images = getConversationImages(rows, "Unnamed image")
+      assert.deepEqual(
+        images.map((image) => image.alt),
+        alts
+      )
+      assert.ok(images.every((image) => image.src === src))
+      assert.equal(
+        new Set(images.map((image) => image.key)).size,
+        images.length
+      )
+      if (toolImageKey)
+        assert.equal(
+          images.find((image) => image.alt === "tool image")?.key,
+          toolImageKey
+        )
+    })
+  }
+})

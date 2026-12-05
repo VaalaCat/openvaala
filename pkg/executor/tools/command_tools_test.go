@@ -538,6 +538,7 @@ func newCommandToolExecutor(t *testing.T, manager terminal.TerminalManager, envi
 		}
 	}
 	toolExecutorOpt := executor.NewToolExecutorOpt(environmentsManager)
+	toolExecutorOpt.HarnessToolProfile = defs.HarnessToolProfileCodex
 	toolExecutorOpt.SessionTools = make(map[string][]executor.Tool, len(environments))
 	for _, environment := range environments {
 		commandTools, err := tools.NewCommandTools(tools.NewCommandToolsOpt(environment.GetID(), environment.GetWorkspace(), manager))

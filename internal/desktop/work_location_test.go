@@ -1,13 +1,17 @@
 package desktop
 
 import (
+	"errors"
+	"fmt"
 	"slices"
 	"testing"
 
+	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/mcpclient"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
+	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/egoist/mygo/ui"
 )
@@ -15,10 +19,11 @@ import (
 // newWorkLocationTestDesktop 返回已打开一个对话、有 local、openvaala 和 sandbox 三个 Executor 的桌面。
 func newWorkLocationTestDesktop() *Desktop {
 	d := testDesktop()
-	d.readingTarget = readingTarget{ConversationID: "conversation", SessionID: "root"}
-	d.conversation = defs.Conversation{ID: "conversation", RootSessionID: "root", ExecutorSettings: defs.ExecutorSettings{DefaultExecutorID: "local", WorkspaceDirectories: map[string]string{"local": "/work/project"}}}
-	d.readingReady = true
-	d.sessionInfos = []runtime.SessionRuntimeInfo{{Session: defs.Session{ID: "root", ConversationID: "conversation", AgentName: "reviewer"}}}
+	d.workspace.record.ID = "conversation"
+	d.getSelectedSessionTab().sessionID = "root"
+	d.workspace.record = defs.Conversation{ID: "conversation", RootSessionID: "root", ExecutorSettings: defs.ExecutorSettings{DefaultExecutorID: "local", WorkspaceDirectories: map[string]string{"local": "/work/project"}}}
+	d.getSelectedSessionTab().readingReady = true
+	d.workspace.sessionInfos = []runtime.SessionRuntimeInfo{{Session: defs.Session{ID: "root", ConversationID: "conversation", AgentName: "reviewer"}}}
 	d.executors = []conversation.ExecutorDetails{{ID: "local", Description: "本机", WorkspaceDirectory: "/work"}, {ID: "openvaala", Description: "内置"}, {ID: "sandbox", Description: "沙箱", WorkspaceDirectory: "/sandbox"}}
 	return d
 }
@@ -39,7 +44,7 @@ func TestWorkLocationDialog(t *testing.T) {
 		missing []string
 	}{
 		{"work location", 0, nil, nil, []string{"Agent", "reviewer", "默认 Executor", "目录", "可用的 Executor", "local", "sandbox", "保存"}, []string{"openvaala", "内置"}},
-		{"mcp states", 1, servers, nil, []string{"fake", "已连接", "local · 1 个工具", "broken", "失败", "local · exec: not found", "slow", "连接中"}, []string{"没有 MCP 服务"}},
+		{"mcp states", 1, servers, nil, []string{"fake", "已连接", "1 个工具", "broken", "失败", "exec: not found", "slow@sandbox", "连接中"}, []string{"没有 MCP 服务"}},
 		{"mcp empty", 1, nil, nil, []string{"没有 MCP 服务"}, nil},
 		{"skills", 2, nil, &skillCatalog{Skills: []skill.SkillInfo{{Name: "pdf-reader", Description: "读取 PDF"}}}, []string{"pdf-reader", "读取 PDF"}, []string{"没有可用的 Skill"}},
 		{"skills empty", 2, nil, &skillCatalog{}, []string{"没有可用的 Skill"}, nil},
@@ -109,12 +114,13 @@ func TestNewConversationFields(t *testing.T) {
 		err    error
 		want   []string
 	}{
-		{"agent select with description", []runtime.AgentInfo{{Name: "default", Description: "通用助手", DefaultModel: defs.ModelRef{ProviderID: "p", ModelID: "m"}}}, nil, []string{"Agent", "通用助手 · p/m", "Executor", "目录"}},
+		{"agent select with description", []runtime.AgentInfo{{Name: "default", Description: "通用助手", DefaultModel: defs.ModelRef{ProviderID: "p", ModelID: "m"}}}, nil, []string{"Agent", "通用助手  p/m", "Executor", "目录"}},
 		{"agent list unavailable", nil, runtime.ErrConversationNotFound, []string{"Agent", "Executor", "目录"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := newWorkLocationTestDesktop()
-			d.conversation, d.readingTarget = defs.Conversation{}, readingTarget{ServerID: "fixture"}
+			d.workspace.record = defs.Conversation{}
+			d.getSelectedSessionTab().sessionID = ""
 			d.agents, d.agentsError = tt.agents, tt.err
 			d.workLocationPopoverOpen = true
 			tester := ui.NewTester(d.view, 1280, 820)
@@ -198,8 +204,8 @@ func TestWorkLocationDialogMemory(t *testing.T) {
 		counts[text]++
 	}
 	// 2. memory 的开关还在，用户能在这里关掉记忆；分段里只有 local 和 sandbox。
-	if counts["memory · 可用"] != 1 || counts["memory"] != 1 || counts["sandbox"] != counts["memory"]+2 {
-		t.Fatalf("memory appears %d times (available switch %d), sandbox %d times; want memory only in the available switches", counts["memory"], counts["memory · 可用"], counts["sandbox"])
+	if counts["memory  可用"] != 1 || counts["memory"] != 1 || counts["sandbox"] != counts["memory"]+2 {
+		t.Fatalf("memory appears %d times (available switch %d), sandbox %d times; want memory only in the available switches", counts["memory"], counts["memory  可用"], counts["sandbox"])
 	}
 }
 
@@ -238,7 +244,7 @@ func TestHandleRecentConversationsLoaded(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
 			d.newExecutor, d.newDirectory = tt.executor, tt.directory
-			d.conversation = defs.Conversation{ID: tt.viewing}
+			d.workspace.record = defs.Conversation{ID: tt.viewing}
 			d.handleRecentConversationsLoaded(tt.loaded)
 			if d.newExecutor != tt.wantExecutor || d.newDirectory != tt.wantDirectory {
 				t.Fatalf("form = %q %q, want %q %q", d.newExecutor, d.newDirectory, tt.wantExecutor, tt.wantDirectory)
@@ -273,12 +279,15 @@ func TestDirectoryFieldRecentDirectories(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := newWorkLocationTestDesktop()
-			d.conversation, d.readingTarget = defs.Conversation{}, readingTarget{ServerID: "fixture"}
+			d.workspace.record = defs.Conversation{}
+			d.getSelectedSessionTab().sessionID = ""
 			d.workLocationPopoverOpen = true
 			d.newDirectory = tt.directory
 			d.recentConversations = newRecentConversations()
 			if tt.isDialog {
-				d.conversation, d.readingTarget = newWorkLocationTestDesktop().conversation, readingTarget{ServerID: "fixture", ConversationID: "conversation", SessionID: "root"}
+				d.workspace.record = newWorkLocationTestDesktop().workspace.record
+				d.workspace.record.ID = "conversation"
+				d.getSelectedSessionTab().sessionID = "root"
 				d.openWorkLocation()
 			}
 			d.directoryListing = directoryListing{ExecutorID: "local", Parent: "/work/", Directory: "/work", Names: []string{"alpha", "beta"}}
@@ -329,4 +338,80 @@ func clickDirectoryInput(t *testing.T, tester *ui.Tester) {
 		t.Fatal("directory label is missing")
 	}
 	tester.ClickAt(label.X+label.W/2, label.Y+label.H+18)
+}
+
+// TestStartProjectConversation 验证后台项目入口切服、预填、不创建对话并保留原草稿。
+func TestStartProjectConversation(t *testing.T) {
+	for _, dirty := range []bool{false, true} {
+		t.Run(fmt.Sprint("dirty=", dirty), func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.RemoteServers = []remoteServer{{ID: "b", Name: "Beta", URL: "ws://127.0.0.1:1"}}
+			remote := &serverConnection{profileID: "b", serverID: "runtime-b", url: "ws://127.0.0.1:1", projectsLoaded: true, connectionState: runtimeclient.ConnectionConnected, projects: []runtimeprotocol.Project{{Name: "Peer project", ExecutorID: "ssh", Directory: "/srv/project", CreatedAt: 10}}}
+			d.serverConnections["b"] = remote
+			oldDraft := draftKey{ServerID: d.serverID}
+			d.getSelectedSessionTab().composer.draft = &conversationDraft{Content: replaceDraftText(nil, "not sent on A")}
+			if dirty {
+				d.setAgentDraft(defs.AgentConfig{Name: "worker"}, "worker")
+				d.agentDraft.definition.Description = "edited"
+			}
+			tester := ui.NewTester(d.view, 1280, 820)
+			bounds, ok := tester.Find("Peer project")
+			if !ok {
+				t.Fatalf("projects=%v", tester.Texts())
+			}
+			tester.Move(bounds.X+40, bounds.Y+10)
+			if err := tester.Click("在项目中新建对话"); err != nil {
+				t.Fatal(err)
+			}
+			if dirty {
+				if !d.confirmOpen || d.profileID != "local" {
+					t.Fatal("switched before discarding settings")
+				}
+				d.submitConfirmation()
+			}
+			d.handleRecentConversationsLoaded([]defs.Conversation{{ID: "old", ExecutorSettings: defs.ExecutorSettings{WorkspaceDirectories: map[string]string{"local": "/ignored"}}}})
+			if d.serverConnection != remote || d.newExecutor != "ssh" || d.newDirectory != "/srv/project" || d.getSelectedSessionTab().workspace.record.ID != "" || draftText(d.parkedDrafts[oldDraft].Content) != "not sent on A" {
+				t.Fatalf("foreground=%q location=%s:%s target=%+v", d.profileID, d.newExecutor, d.newDirectory, d.getSelectedSessionTab().getReadingTarget())
+			}
+		})
+	}
+}
+
+// TestDirectoryResolvedAfterEditing 检查目录输入不接受其他前台批次、已改文字或旧对话弹窗的结果。
+func TestDirectoryResolvedAfterEditing(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		switches []string
+		dialog   bool
+		text     string
+		err      error
+		want     string
+	}{
+		{"same input", nil, false, "project", nil, "/resolved/project"},
+		{"same dialog input", nil, true, "project", nil, "/resolved/project"},
+		{"different server same text", []string{"b"}, false, "project", nil, "project"},
+		{"same server selected again", []string{"b", localServerID}, true, "project", nil, "project"},
+		{"retyped while waiting", nil, false, "new input", nil, "new input"},
+		{"dialog retyped before error", nil, true, "new input", errors.New("old directory was invalid"), "new input"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.RemoteServers = []remoteServer{{ID: "b", URL: "ws://127.0.0.1:8/api/v1/openvaala"}}
+			server, foreground := d.serverConnection, d.foregroundRequest
+			for _, id := range tc.switches {
+				d.forceSwitchServer(id)
+			}
+			d.locationOpen, d.locationDefault = tc.dialog, "local"
+			d.locationDirectories = map[string]string{"local": tc.text}
+			d.newExecutor, d.newDirectory = "local", tc.text
+			d.handleDirectoryResolved(server, foreground, tc.dialog, "local", "project", "/resolved/project", tc.err)
+			got := d.newDirectory
+			if tc.dialog {
+				got = d.locationDirectories["local"]
+			}
+			if got != tc.want || d.directoryError != nil {
+				t.Fatalf("directory=%q error=%v, want %q without error", got, d.directoryError, tc.want)
+			}
+		})
+	}
 }

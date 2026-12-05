@@ -2,10 +2,63 @@ package dao
 
 import (
 	"encoding/json"
+	"errors"
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/storage"
 )
+
+// getProject 返回项目索引对应的查询结果，活跃时间由项目列表查询填写。
+func (r projectRecord) getProject() Project {
+	// 1. 复制项目位置、名字和创建时间。
+	return Project{
+		ExecutorID: r.ExecutorID,
+		Directory:  r.Directory,
+		Name:       r.Name,
+		CreatedAt:  r.CreatedAt,
+	}
+}
+
+// getProjectKey 编码项目位置；所有未归属对话共用空键。
+func getProjectKey(location defs.WorkLocation) storage.RecordKey {
+	// 1. 非空目录用 JSON 字符串对区分 Executor 和目录。
+	if location.Directory == "" {
+		return ""
+	}
+	key, _ := json.Marshal([2]string{location.ExecutorID, location.Directory})
+	return storage.RecordKey(key)
+}
+
+// getProjectKeyCondition 用项目位置键筛选对话索引。
+func getProjectKeyCondition(key storage.RecordKey) storage.RecordFilterCondition {
+	// 1. 用单值集合匹配位置键，包括未归属的空键。
+	return storage.RecordFilterCondition{
+		Field:    projectKeyField,
+		Operator: storage.RecordFilterIn,
+		Values:   []string{string(key)},
+	}
+}
+
+// getConversationSourceFilter 返回对话来源的索引筛选条件。
+func getConversationSourceFilter(source string) (storage.RecordFilter, error) {
+	// 1. 本地匹配非 World（含空来源），World 只匹配自己，all 不筛选。
+	var operator storage.RecordFilterOperator
+	switch source {
+	case "", string(defs.ConversationSourceLocal):
+		operator = storage.RecordFilterOperatorNotEqual
+	case string(defs.ConversationSourceWorld):
+		operator = storage.RecordFilterOperatorEqual
+	case "all":
+		return storage.RecordFilter{}, nil
+	default:
+		return storage.RecordFilter{}, errors.New("invalid source filter")
+	}
+	return storage.RecordFilter{Conditions: []storage.RecordFilterCondition{{
+		Field:    "source",
+		Operator: operator,
+		Values:   []string{string(defs.ConversationSourceWorld)},
+	}}}, nil
+}
 
 // decodePayload 将 JSON 载荷解码为指定实体。
 func decodePayload[T any](payload json.RawMessage) (T, error) {

@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react"
+import { useLayoutEffect, useMemo, useRef } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useStore } from "@nanostores/react"
 import { useTranslation } from "react-i18next"
@@ -16,7 +16,21 @@ import { uploadAttachment, uploadDraftFiles } from "@/lib/attachments"
 import { Composer } from "@/components/conversation/composer"
 import { SessionControls } from "@/components/conversation/session-controls"
 import { WorkLocationFields } from "@/components/conversation/work-location-fields"
-import { useServerConnection } from "@/components/server-connection-provider"
+import {
+  usePageServers,
+  useSelectServer,
+  useServerConnection,
+} from "@/components/server-connection-provider"
+import { ServerIcon } from "lucide-react"
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
+import { getServerDisplay } from "@/lib/api/servers"
 import { usePageNavigation } from "@/hooks/use-page-navigation"
 import { isExecutorAvailable, useWorkLocation } from "@/hooks/use-work-location"
 import type {
@@ -51,6 +65,7 @@ import {
 } from "@/lib/query/conversation"
 import { executorListOptions } from "@/lib/query/executor"
 import {
+  getConversationWorkLocation,
   getWorkLocationSettings,
   type NewConversationLocationState,
 } from "@/lib/work-location"
@@ -86,6 +101,11 @@ function NewConversationDraft({
   const { t } = useTranslation()
   const connection = useServerConnection()
   const serverID = connection.getServerID()
+  const servers = usePageServers()
+  const selectServer = useSelectServer()
+  const serverName = getServerDisplay(
+    servers.find(({ url }) => url === connection.entry.url) ?? connection.entry
+  ).name
   const navigate = useNavigate()
   const routeLocation = useLocation()
   const navigationType = useNavigationType()
@@ -132,19 +152,25 @@ function NewConversationDraft({
   })
   const forkModel =
     prefilledModel ?? getForkSourceModel(sourceSession.data?.session)
-  // 预填的工作位置：从侧栏点进来时用它带来的，刷新和前进后退时用最近更新的对话；
-  // 最近对话是弱依赖，读不到时退回 Executor 的默认根目录
-  const [routePreset] = useState(() =>
-    navigationType === "PUSH" ? routeState?.preset : undefined
-  )
+  // 侧栏带来的新位置替换草稿里的位置；同地址的导航也会换路由 key。
+  const routePreset =
+    !forkFrom && navigationType !== "POP" ? routeState?.preset : undefined
+  useLayoutEffect(() => {
+    if (routePreset)
+      setDraft(serverID, draftID, {
+        workLocationPreset: routePreset,
+        workLocation: undefined,
+      })
+  }, [draftID, routeLocation.key, routePreset, serverID])
   const latestConversation =
     recentConversations.data?.conversations?.[0]?.conversation
   const preset = forkFrom
     ? sourceSettings
     : (draft.workLocationPreset ??
-      routePreset ??
       (latestConversation
-        ? getWorkLocationSettings(latestConversation)
+        ? getWorkLocationSettings(
+            getConversationWorkLocation(latestConversation)
+          )
         : undefined))
   const location = useWorkLocation(executorList, preset, {
     edits: draft.workLocation,
@@ -389,6 +415,43 @@ function NewConversationDraft({
             <div className="flex items-start gap-2">
               <div className="min-w-0 flex-1">
                 <WorkLocationFields
+                  leadingField={
+                    servers.length > 1 &&
+                    !forkFrom && (
+                      <Select
+                        value={connection.entry.url}
+                        onValueChange={(url) => {
+                          if (url) selectServer(url)
+                        }}
+                      >
+                        <SelectTrigger
+                          aria-label={t("conversationList.newServer")}
+                          className="max-w-1/3 min-w-0 text-ui"
+                        >
+                          <SelectValue className="min-w-0">
+                            <ServerIcon aria-hidden />
+                            <span className="truncate">{serverName}</span>
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectContent
+                          align="start"
+                          alignItemWithTrigger={false}
+                        >
+                          <SelectGroup>
+                            {servers.map((entry) => (
+                              <SelectItem
+                                key={entry.url}
+                                value={entry.url}
+                                className="text-ui"
+                              >
+                                {getServerDisplay(entry).name}
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
+                        </SelectContent>
+                      </Select>
+                    )
+                  }
                   executors={executorList}
                   location={location}
                 />

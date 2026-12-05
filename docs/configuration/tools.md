@@ -4,7 +4,7 @@ This page lists the tools an agent can call, what each one does, and how to limi
 
 Agents get four groups of tools:
 
-- **File tools** — `read_file`, `apply_patch`, `glob`, `grep`
+- **File tools** — `read_file`, `edit_file`, `write_file`, `apply_patch`, `glob`, `grep`
 - **Command tools** — `bash`, `read_command_output`, `write_stdin`, `stop_command`, `list_commands`
 - **Collaboration tools** — `spawn_agent`, `send_message`, `wait_agent`, `interrupt_agent`, `list_agents`, `read_session_history`
 - **MCP tools** — named `mcp__<server>__<tool>`; see [MCP servers](extensions.md#mcp-servers)
@@ -14,6 +14,8 @@ File and command tools run on an [executor](executors.md). When more than one ex
 There is no skill tool: agents read a skill's `SKILL.md` with `read_file`.
 
 ## File tools
+
+The model's [`harness_tool_profile`](models.md#model-fields) selects the file modification tools. `default` provides `edit_file` and `write_file`; `codex` provides `apply_patch` instead. `read_file`, `glob` and `grep` are available with either profile. Switching models can switch the profile from the next turn. External agents use `default`. An explicit Agent `tools` list overrides this selection.
 
 ### read_file
 
@@ -26,6 +28,14 @@ Reads a text file by line, or an image.
 Each line comes back prefixed with its number. A single result holds at most 64 KB of whole lines; when it stops early, the result says where to continue. Files that are not UTF-8 text, and lines longer than 64 KB, are reported as errors. Along with the file, `read_file` picks up any `AGENTS.md` files between the working directory and the file's directory that are not already in the agent's context; see [Project instructions](extensions.md#project-instructions).
 
 **Images.** PNG, JPEG, GIF and WebP files are recognized by their content and returned as images (`offset` and `limit` are ignored). Files up to 20 MB and 8000 × 8000 pixels are accepted. An image larger than [`tools.max_image_kb`](overview.md#tools) (500 KB by default) is converted to JPEG and scaled down until it fits; the result notes that it was compressed and reports the original size. A request carries at most the 20 most recent images; older ones are replaced by a note telling the model to read them again if needed. If the model does not accept images (no `image` in its [`capabilities.input`](models.md#model-fields)), the tool still runs, but the model sees a placeholder instead of the picture.
+
+### edit_file
+
+Replaces text in an existing regular file; read it with `read_file` first. `path` can be relative to the workspace root or absolute inside it. Pass an ordered `edits` array with at least one entry. Each entry supplies a non-empty `old_text` and a `new_text` (empty to delete the match). By default `old_text` must match once; set `replace_all: true` to replace every match. If any edit fails, no changes are written. The result reports `path` and `replacements`.
+
+### write_file
+
+Creates a regular file or replaces its full contents, creating missing parent directories. Pass `path` (relative to the workspace root or absolute inside it) and `content` (UTF-8 text up to 16 MiB, or an empty string for an empty file). Existing directories and symlinks are rejected. Use `edit_file` for local changes to an existing file. The result reports `path`, `created` and `bytes`.
 
 ### apply_patch
 
@@ -140,8 +150,8 @@ An agent's `tools` list chooses among the file and command tools only:
 tools: [read_file, bash, read_command_output, write_stdin, stop_command, list_commands]
 ```
 
-- Valid names are `read_file`, `apply_patch`, `glob`, `grep`, `bash`, `read_command_output`, `write_stdin`, `stop_command` and `list_commands`. Any other name is an error when a conversation starts.
-- Leaving `tools` out gives the agent all of them.
+- Valid names are `read_file`, `edit_file`, `write_file`, `apply_patch`, `glob`, `grep`, `bash`, `read_command_output`, `write_stdin`, `stop_command` and `list_commands`. Any other name is an error when a conversation starts.
+- Leaving `tools` out uses the model's file tool profile. An explicit list can include tools from both profiles.
 - `bash` only starts commands and waits up to `wait_seconds`; list the other command tools with it so the agent can read output, type input and stop commands.
 - Collaboration tools are always available. MCP tools are chosen with the agent's `mcp_servers` list instead.
 

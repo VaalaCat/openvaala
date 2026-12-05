@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"cmp"
 	"fmt"
 	"math/big"
 	"reflect"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/VaalaCat/mygo-kit"
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -22,10 +24,11 @@ func (d *Desktop) loadProviders() {
 	}
 	d.providerLoading = true
 	client := d.client
+	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 	d.tasks.Go(func() {
-		providers, defaultModel, defaults, err := client.ListProviders(d.ctx)
+		providers, defaultModel, defaults, err := client.ListProviders(ctx)
 		d.window.Update(func() {
-			if d.closed {
+			if !d.isForegroundServerRequest(server, foreground) {
 				return
 			}
 			d.providerLoading = false
@@ -83,7 +86,7 @@ func (d *Desktop) providersView(c *ui.Context) {
 					if d.defaultModel.ProviderID == provider.ID {
 						kit.Badge(c, d.t("default.badge"), kit.BadgeAccent)
 					}
-					ui.Text(c, fmt.Sprintf(d.t("model.count"), len(provider.Models))).SingleLine().Shrink(0).TextColor(kit.GetTheme(c).Colors.Muted)
+					kit.RowDescription(c, fmt.Sprintf(d.t("model.count"), len(provider.Models))).SingleLine().Shrink(0)
 					kit.Badge(c, getProtocolLabel(provider.Protocol), kit.BadgeNeutral)
 				}}).FillWidth().Label(provider.ID)
 				if row.Clicked() {
@@ -119,23 +122,28 @@ func (d *Desktop) providersView(c *ui.Context) {
 func (d *Desktop) setDefaultModel(model string) {
 	ref, _ := defs.ParseModelRef(model)
 	client := d.client
+	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 	d.tasks.Go(func() {
-		result, err := client.SetDefaultModel(d.ctx, ref)
-		d.window.Update(func() {
-			if d.closed {
-				return
-			}
-			if err != nil {
-				d.showFailure(err)
-				return
-			}
-			d.defaultModel = ref
-			d.showSuccess(d.t("default.model.saved"), "")
-			if len(result.PendingConversationIDs) > 0 {
-				d.showToast(kit.ToastOpt{Title: fmt.Sprintf(d.t("pending.conversations.apply.when.idle"), len(result.PendingConversationIDs)), Description: joinConversationIDs(result.PendingConversationIDs), Kind: kit.ToastInfo})
-			}
-		})
+		result, err := client.SetDefaultModel(ctx, ref)
+		d.window.Update(func() { d.handleDefaultModelSaved(server, foreground, ref, result, err) })
 	})
+}
+
+// handleDefaultModelSaved 更新发起保存的前台模型和通知。
+func (d *Desktop) handleDefaultModelSaved(server *serverConnection, foreground uint64, ref defs.ModelRef, result runtime.SetDefinitionsResult, err error) {
+	// 1. 切服前的结果不再更新前台。
+	if !d.isForegroundServerRequest(server, foreground) {
+		return
+	}
+	if err != nil {
+		d.showFailure(err)
+		return
+	}
+	d.defaultModel = ref
+	d.showSuccess(d.t("default.model.saved"), "")
+	if len(result.PendingConversationIDs) > 0 {
+		d.showToast(kit.ToastOpt{Title: fmt.Sprintf(d.t("pending.conversations.apply.when.idle"), len(result.PendingConversationIDs)), Description: joinConversationIDs(result.PendingConversationIDs), Kind: kit.ToastInfo})
+	}
 }
 
 // providerFormView 绘制服务编辑表单：基本信息、自定义端点、请求头、模型；应用和撤销在页头。
@@ -419,6 +427,7 @@ func (d *Desktop) openProvider(provider defs.ProviderConfig, editingID, catalogI
 
 // saveProvider 校验具体字段并提交整份 Provider。
 func (d *Desktop) saveProvider() {
+	tab := d.workspace.getRootSessionTab()
 	if d.client == nil || d.clientStopped {
 		return
 	}
@@ -446,11 +455,12 @@ func (d *Desktop) saveProvider() {
 	d.providerSaving = true
 	d.providerError = nil
 	client := d.client
+	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 	submitted := cloneProviderDraft(draft)
 	d.tasks.Go(func() {
-		result, err := client.SetProvider(d.ctx, provider, defaultModel)
+		result, err := client.SetProvider(ctx, provider, defaultModel)
 		d.window.Update(func() {
-			if d.closed {
+			if !d.isForegroundServerRequest(server, foreground) {
 				return
 			}
 			d.providerSaving = false
@@ -473,7 +483,7 @@ func (d *Desktop) saveProvider() {
 			}
 			d.showSuccess(d.t("provider.saved"), detail)
 			d.loadProviders()
-			d.loadModels(d.readingTarget)
+			d.loadModels(tab, tab.getReadingTarget())
 		})
 	})
 }
@@ -505,6 +515,7 @@ func providerToDraft(provider defs.ProviderConfig) *providerDraft {
 		protocol = "openai_responses"
 	}
 	draft := &providerDraft{ID: provider.ID, Protocol: protocol, BaseURL: provider.BaseURL, APIKey: provider.APIKey, Endpoints: map[string]string{}, RemovedModels: map[string]*providerModelDraft{}}
+	draft.HarnessToolProfile = provider.HarnessToolProfile
 	for key, value := range provider.Endpoints {
 		draft.Endpoints[key] = value
 	}
@@ -525,6 +536,7 @@ func modelToDraft(alias string, model *defs.ProviderModelConfig) *providerModelD
 	}
 	draft := &providerModelDraft{Key: alias, Alias: alias, UpstreamModel: model.UpstreamModel, DisplayName: model.DisplayName, Protocol: model.Protocol, Thinking: "inherit", InheritReasoning: model.ReasoningEfforts == nil, InheritInputs: model.Capabilities.Input == nil, InheritMerge: model.MergeMessageRoles == nil, ReasoningEfforts: strings.Join(model.ReasoningEfforts, ", "), DefaultReasoningEffort: model.DefaultReasoningEffort, Inputs: strings.Join(model.Capabilities.Input, ", "), MergeRoles: strings.Join(model.MergeMessageRoles, ", ")}
 	draft.Description = model.Description
+	draft.HarnessToolProfile = model.HarnessToolProfile
 	if model.ContextWindow != 0 {
 		draft.ContextWindow = strconv.Itoa(model.ContextWindow)
 	}
@@ -599,6 +611,7 @@ func addManualModels(draft *providerDraft, raw string) {
 func draftToProvider(draft *providerDraft, defaults defs.ModelDefaults) (defs.ProviderConfig, error) {
 	// 1. 校验服务 ID、模型别名和数量原文。
 	provider := defs.ProviderConfig{ID: strings.TrimSpace(draft.ID), Protocol: draft.Protocol, BaseURL: strings.TrimSpace(draft.BaseURL), APIKey: strings.TrimSpace(draft.APIKey), Endpoints: map[string]string{}, Models: map[string]*defs.ProviderModelConfig{}}
+	provider.HarnessToolProfile = draft.HarnessToolProfile
 	if !validConfigID(provider.ID) {
 		return provider, fmt.Errorf("invalid provider ID")
 	}
@@ -631,6 +644,7 @@ func draftToProvider(draft *providerDraft, defaults defs.ModelDefaults) (defs.Pr
 		}
 		model := &defs.ProviderModelConfig{Protocol: draftModel.Protocol, UpstreamModel: strings.TrimSpace(draftModel.UpstreamModel), DisplayName: draftModel.DisplayName, ContextWindow: context, MaxOutputTokens: output, DefaultReasoningEffort: draftModel.DefaultReasoningEffort}
 		model.Description = draftModel.Description
+		model.HarnessToolProfile = draftModel.HarnessToolProfile
 		if draftModel.Thinking != "inherit" {
 			enabled := draftModel.Thinking == "true"
 			model.Thinking = &enabled
@@ -717,14 +731,15 @@ func parseOptionalList(raw string) (defs.OptionalStringList, error) {
 // loadCatalogProviders 查询辅助目录，失败不影响手填草稿；失败后由「重试」或重新进入页面再查询。
 func (d *Desktop) loadCatalogProviders() {
 	client := d.client
+	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 	if client == nil {
 		return
 	}
 	d.catalogRequested = true
 	d.tasks.Go(func() {
-		providers, err := client.ListCatalogProviders(d.ctx)
+		providers, err := client.ListCatalogProviders(ctx)
 		d.window.Update(func() {
-			if d.closed {
+			if !d.isForegroundServerRequest(server, foreground) {
 				return
 			}
 			d.catalogError = err
@@ -739,13 +754,14 @@ func (d *Desktop) loadCatalogProviders() {
 // loadCatalogModels 查询选中目录的模型定义。
 func (d *Desktop) loadCatalogModels(id string) {
 	client, draft := d.client, d.providerDraft
+	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 	if client == nil {
 		return
 	}
 	d.tasks.Go(func() {
-		models, err := client.ListCatalogModels(d.ctx, id)
+		models, err := client.ListCatalogModels(ctx, id)
 		d.window.Update(func() {
-			if d.closed || d.providerDraft != draft {
+			if !d.isForegroundServerRequest(server, foreground) || d.providerDraft != draft {
 				return
 			}
 			if err != nil {
@@ -765,11 +781,12 @@ func (d *Desktop) fetchProviderModels() {
 	draft := d.providerDraft
 	provider := defs.ProviderConfig{ID: draft.ID, Protocol: draft.Protocol, BaseURL: draft.BaseURL, APIKey: draft.APIKey, Endpoints: draft.Endpoints, Headers: keyValueMap(draft.Headers)}
 	client := d.client
+	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 	d.modelsFetching = true
 	d.tasks.Go(func() {
-		models, err := client.FetchProviderModels(d.ctx, provider)
+		models, err := client.FetchProviderModels(ctx, provider)
 		d.window.Update(func() {
-			if d.closed {
+			if !d.isForegroundServerRequest(server, foreground) {
 				return
 			}
 			d.modelsFetching = false

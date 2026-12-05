@@ -21,14 +21,33 @@ export function formatRelativeTime(
   if (elapsed < 7 * dayMs)
     return relative.format(-Math.floor(elapsed / dayMs), "day")
   const date = new Date(timestamp)
-  return date.toLocaleDateString(language, {
+  return date.toLocaleDateString(language, getShortDateOptions(date, now))
+}
+
+// 显示本地日期和时分，跨年才显示年份。
+export function formatShortDateTime(
+  timestamp: number,
+  language: string,
+  now: number = Date.now()
+): string {
+  // 1. 沿用简短日期的年份规则，再加上时分。
+  const date = new Date(timestamp)
+  return date.toLocaleString(language, {
+    ...getShortDateOptions(date, now),
+    hour: "2-digit",
+    minute: "2-digit",
+  })
+}
+
+function getShortDateOptions(date: Date, now: number): Intl.DateTimeFormatOptions {
+  return {
     year:
       date.getFullYear() === new Date(now).getFullYear()
         ? undefined
         : "numeric",
     month: "short",
     day: "numeric",
-  })
+  }
 }
 
 // Intl.DurationFormat 还不在 TypeScript 的 lib 里，只声明这里用到的部分

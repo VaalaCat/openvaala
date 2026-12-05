@@ -203,7 +203,7 @@ func (f *testFederation) node(t *testing.T, name, direct string, relays ...strin
 	RegisterDirectRoutes(router, node, nil)
 	ref := defs.ModelRef{ProviderID: "test", ModelID: "test"}
 	model := new(federationModel)
-	rt, err := runtime.NewRuntime(runtime.NewRuntimeOpt(runtimeDB.Record(), runtimeDB.Log(), &runtime.Definitions{
+	rt, err := runtime.NewRuntime(runtime.NewRuntimeOpt(runtimeDB.Record(), runtimeDB.Log(), db.Log(), &runtime.Definitions{
 		Agents: []*agent.AgentDefinition{{Name: "assistant", Model: ref}, {Name: "hidden", Model: ref}},
 		Models: []*defs.ModelDefinition{
 			{Ref: ref, Target: &llmkit.Target{Protocol: llmkit.ProtocolOpenAIChat, Model: "test", BaseURL: "http://unused.invalid"}},
@@ -317,6 +317,7 @@ func TestWorldNodeRevocation(t *testing.T) {
 }
 
 func TestWorldNodeDelivery(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, direct string }{
 		{"relay", ""}, {"direct survives control loss", "self"}, {"direct timeout falls back", "timeout"}, {"offline queue", ""},
 	} {
@@ -619,6 +620,7 @@ func TestWorldAsyncReplyWakesConversation(t *testing.T) {
 }
 
 func TestWorldNodeReconciliation(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name              string
 		accepted, missing bool
@@ -737,6 +739,7 @@ func TestWorldNodeReconciliation(t *testing.T) {
 }
 
 func TestWorldDirectDirectoryWithdrawal(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		rules []worldserver.ACLRule
@@ -775,6 +778,7 @@ func TestWorldDirectDirectoryWithdrawal(t *testing.T) {
 }
 
 func TestWorldDeliveryAcrossBrokenConnection(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		dropAck bool
@@ -1068,7 +1072,7 @@ func TestWorldHomeRelayAttachment(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
-			channel, err := new(PeerDialer).DialPeer(ctx, "bob@"+testDomain, bob.opt.Identity.SignPublic, worldserver.PeerEntries{Relays: []string{proxy.URL}}, &alice, ChannelPurposeWorld)
+			channel, _, err := new(PeerDialer).DialPeer(ctx, "bob@"+testDomain, bob.opt.Identity.SignPublic, worldserver.PeerEntries{Relays: []string{proxy.URL}}, &alice, ChannelPurposeWorld)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1103,7 +1107,7 @@ func TestWorldReceiveACL(t *testing.T) {
 			if route == "direct" {
 				entries = worldserver.PeerEntries{DirectURLs: []string{b.url}}
 			}
-			ch, err := new(PeerDialer).DialPeer(t.Context(), "bob@"+testDomain, b.opt.Identity.SignPublic, entries, &a.opt.Identity, ChannelPurposeWorld)
+			ch, _, err := new(PeerDialer).DialPeer(t.Context(), "bob@"+testDomain, b.opt.Identity.SignPublic, entries, &a.opt.Identity, ChannelPurposeWorld)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1121,15 +1125,17 @@ func TestWorldReceiveACL(t *testing.T) {
 }
 
 func TestWorldInboundChannelProof(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"first encrypted message", "silent after ready", "silent before hello", "delayed relay accept"} {
 		t.Run(scenario, func(t *testing.T) {
+			const handshakeTimeout = time.Second
 			f := newTestFederation(t)
 			if scenario == "delayed relay accept" {
 				target, _ := url.Parse(f.url)
 				upstream := httputil.NewSingleHostReverseProxy(target)
 				proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.URL.Path == "/world/v1/relay/accept" {
-						time.Sleep(3 * time.Second)
+						time.Sleep(600 * time.Millisecond)
 					}
 					upstream.ServeHTTP(w, r)
 				}))
@@ -1138,17 +1144,22 @@ func TestWorldInboundChannelProof(t *testing.T) {
 			}
 			a := f.node(t, "alice", "")
 			b := f.node(t, "bob", "")
+			if scenario != "first encrypted message" {
+				b.node.(*worldNodeImpl).opt.inboundHandshakeTimeout = handshakeTimeout
+			}
 			b.start(t)
 			b.waitPeer(t, "alice", false)
-			ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			if scenario == "delayed relay accept" {
-				ch, err := new(PeerDialer).DialPeer(ctx, "bob@"+testDomain, b.opt.Identity.SignPublic, worldserver.PeerEntries{Relays: []string{f.url}}, &a.opt.Identity, ChannelPurposeWorld)
+				relayCtx, stop := context.WithTimeout(ctx, 1400*time.Millisecond)
+				defer stop()
+				ch, _, err := new(PeerDialer).DialPeer(relayCtx, "bob@"+testDomain, b.opt.Identity.SignPublic, worldserver.PeerEntries{Relays: []string{f.url}}, &a.opt.Identity, ChannelPurposeWorld)
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer ch.Close()
-				if _, err := ch.ReadMessage(ctx); err == nil || ctx.Err() != nil {
+				if _, err := ch.ReadMessage(relayCtx); err == nil || relayCtx.Err() != nil {
 					t.Fatalf("idle first message after relay accept: %v", err)
 				}
 				return
@@ -1189,6 +1200,7 @@ func TestWorldInboundChannelProof(t *testing.T) {
 }
 
 func TestWorldDialAfterControlDisconnect(t *testing.T) {
+	t.Parallel()
 	for _, targetOnline := range []bool{true, false} {
 		t.Run(fmt.Sprintf("target_online_%t", targetOnline), func(t *testing.T) {
 			f := newTestFederation(t)
@@ -1350,7 +1362,7 @@ func TestWorldMessagePermissions(t *testing.T) {
 	if ErrorCode(err) != "world_peer_not_found" || err.Error() != `world peer "missing@world.example" is not in directory` {
 		t.Fatal(err)
 	}
-	_, err = new(PeerDialer).DialPeer(t.Context(), "alice@remote.test", a.opt.Identity.SignPublic, worldserver.PeerEntries{}, &b.opt.Identity, ChannelPurposeWorld)
+	_, _, err = new(PeerDialer).DialPeer(t.Context(), "alice@remote.test", a.opt.Identity.SignPublic, worldserver.PeerEntries{}, &b.opt.Identity, ChannelPurposeWorld)
 	if ErrorCode(err) != "world_target_unreachable" || err.Error() != "cannot reach alice@remote.test: direct addresses and all relays are unreachable" {
 		t.Fatal(err)
 	}

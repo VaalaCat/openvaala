@@ -88,7 +88,7 @@ func TestDesktopCommand(t *testing.T) {
 		{
 			name:      "native flag is not a serve flag",
 			arguments: []string{"serve", "--native"},
-			wantError: "invalid flags",
+			wantError: "unknown flag: --native",
 		},
 		{
 			name:       "version",

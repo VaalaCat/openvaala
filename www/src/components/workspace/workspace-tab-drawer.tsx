@@ -1,9 +1,10 @@
-import { CheckIcon, RotateCcwIcon, TerminalIcon, XIcon } from "lucide-react"
+import { CheckIcon, RotateCcwIcon, TerminalIcon } from "lucide-react"
 import { useStore } from "@nanostores/react"
 import type { Model } from "flexlayout-react"
 import { useTranslation } from "react-i18next"
 import {
   WorkspaceTabIcon,
+  WorkspaceTabCloseIcon,
   WorkspaceTabTitle,
 } from "@/components/workspace/workspace-tab-label"
 import { Button } from "@/components/ui/button"
@@ -69,7 +70,10 @@ export function WorkspaceTabDrawer({
                     })}
                     onClick={() => void workspace.closeTab(tabID)}
                   >
-                    <XIcon />
+                    <WorkspaceTabCloseIcon
+                      workspace={workspace}
+                      tabID={tabID}
+                    />
                   </Button>
                 )}
               </li>

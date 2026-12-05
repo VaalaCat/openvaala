@@ -1,3 +1,4 @@
+import { useDefaultExecutorID } from "@/lib/item-renderers"
 import { useTranslation } from "react-i18next"
 import { OverflowTooltip } from "@/components/base/overflow-tooltip"
 import { OutputBlock } from "@/components/base/output-block"
@@ -5,11 +6,7 @@ import { DetailSection } from "@/components/conversation/item-notice"
 import { ToolCard, ToolMeta } from "@/components/conversation/tool-call-view"
 import type { TerminalItem, TerminalOpenResult } from "@/lib/api/protocol.gen"
 import type { ToolRendererProps } from "@/lib/item-renderers"
-import {
-  getStringField,
-  getToolArgumentPreview,
-  normalizeToolName,
-} from "@/lib/tool-arguments"
+import { getStringField, normalizeToolName } from "@/lib/tool-arguments"
 
 // terminal_list：列出运行中的终端、Executor 和起始目录。
 export function ListTerminalsTool(props: ToolRendererProps) {
@@ -47,14 +44,15 @@ export function ListTerminalsTool(props: ToolRendererProps) {
 
 // 终端详情显示终端 ID、Executor 和起始目录。
 function TerminalDetails({ terminal }: { terminal: TerminalOpenResult }) {
+  const defaultID = useDefaultExecutorID()
   // 1. 显示终端身份和工作位置。
   return (
     <div className="flex min-w-0 flex-col gap-1">
-      <OverflowTooltip className="truncate text-table">
+      <OverflowTooltip className="truncate text-code">
         {terminal.terminal_id}
-      </OverflowTooltip>
-      <OverflowTooltip className="truncate text-caption color-muted">
-        {terminal.executor_id}
+        {terminal.executor_id && terminal.executor_id !== defaultID && (
+          <span className="color-muted">@{terminal.executor_id}</span>
+        )}
       </OverflowTooltip>
       <OverflowTooltip className="truncate text-code">
         {terminal.directory}
@@ -91,13 +89,14 @@ export function TerminalOperationTool(props: ToolRendererProps) {
   return (
     <ToolCard
       {...props}
-      argumentSummary={getToolArgumentPreview(call.name, value, t)}
       displayedArguments={
         isSendKeys ? ["terminal_id", "keys"] : ["terminal_id"]
       }
       target={
         terminalID && (
-          <OverflowTooltip className="truncate">{terminalID}</OverflowTooltip>
+          <OverflowTooltip className="truncate text-code">
+            {terminalID}
+          </OverflowTooltip>
         )
       }
       resultSummary={

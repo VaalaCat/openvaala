@@ -241,6 +241,14 @@ func (c *appServerConnection) handleRequest(ctx context.Context, request codexMe
 		return c.getInitializeResult(), nil
 	case "account/read":
 		return codexAccountReadResult{RequiresOpenaiAuth: false}, nil
+	case "account/gatewayOAuth/read":
+		var params codexGatewayOAuthReadParams
+		if err := decodeCodexParams(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return c.readGatewayOAuth(ctx, params)
+	case "account/bedrock/checkGovCloudRequirements":
+		return codexBedrockCheckGovCloudRequirementsResult{}, nil
 	case "getAuthStatus":
 		return codexGetAuthStatusResult{RequiresOpenaiAuth: false}, nil
 	case "model/list":
@@ -280,6 +288,38 @@ func (c *appServerConnection) handleRequest(ctx context.Context, request codexMe
 		return c.reloadMcpServers(ctx)
 	case "experimentalFeature/list", "permissionProfile/list", "threadSection/list":
 		return codexEmptyPageResult{Data: []struct{}{}}, nil
+	case "project/list":
+		var params codexProjectListParams
+		if err := decodeCodexParams(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return c.listProjects(ctx, params)
+	case "project/create", "project/import":
+		var params codexProjectCreateParams
+		if err := decodeCodexParams(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return c.createProject(ctx, params)
+	case "project/read", "project/delete":
+		var params codexProjectParams
+		if err := decodeCodexParams(request.Params, &params); err != nil {
+			return nil, err
+		}
+		project, err := c.getProject(ctx, params.ProjectID)
+		if err != nil {
+			return nil, err
+		}
+		if request.Method == "project/delete" {
+			location := defs.WorkLocation{ExecutorID: project.ExecutorID, Directory: project.Directory}
+			return codexEmptyObjectResult{}, c.client.DeleteProject(ctx, location)
+		}
+		return codexProjectResult{Project: c.newCodexProject(project)}, nil
+	case "project/update":
+		var params codexProjectUpdateParams
+		if err := decodeCodexParams(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return c.updateProject(ctx, params)
 	case "hooks/list":
 		var params codexHooksListParams
 		if err := decodeCodexParams(request.Params, &params); err != nil {
@@ -359,6 +399,26 @@ func (c *appServerConnection) handleRequest(ctx context.Context, request codexMe
 			return nil, err
 		}
 		return c.readThread(ctx, params)
+	case "thread/metadata/update":
+		var params codexThreadMetadataUpdateParams
+		if err := decodeCodexParams(request.Params, &params); err != nil {
+			return nil, err
+		}
+		if params.GitInfo != nil || params.DaybreakEnabled != nil {
+			return nil, &codexError{errorCodeInvalidParams, "OpenVaala does not support updating gitInfo or daybreakEnabled"}
+		}
+		result, err := c.readThread(ctx, codexThreadReadParams{ThreadID: params.ThreadID})
+		if err != nil {
+			return nil, err
+		}
+		var projectID string
+		if result.Thread.ProjectID != nil {
+			projectID = *result.Thread.ProjectID
+		}
+		if params.ProjectID != nil && *params.ProjectID != projectID {
+			return nil, &codexError{errorCodeInvalidParams, "OpenVaala derives the project from the conversation's working directory"}
+		}
+		return result, nil
 	case "thread/list":
 		var params codexThreadListParams
 		if err := decodeCodexParams(request.Params, &params); err != nil {
@@ -430,6 +490,24 @@ func (c *appServerConnection) getInitializeResult() codexInitializeResult {
 		PlatformFamily: platformFamily,
 		PlatformOs:     goruntime.GOOS,
 	}
+}
+
+// readGatewayOAuth 确定 Provider 并返回网关登录状态。
+func (c *appServerConnection) readGatewayOAuth(ctx context.Context, params codexGatewayOAuthReadParams) (codexGatewayOAuthReadResult, error) {
+	// 1. 按请求、本连接的默认模型、Agent 的默认模型顺序取 Provider ID。
+	providerID := params.ModelProvider
+	if providerID == "" {
+		providerID = c.clientDefaultModel.ProviderID
+		if providerID == "" {
+			list, err := c.client.ListModels(ctx, &runtime.ListModelsRequest{AgentName: c.agentName})
+			if err != nil {
+				return codexGatewayOAuthReadResult{}, err
+			}
+			providerID = list.AgentDefaultModel.ProviderID
+		}
+	}
+	// 2. 用 Provider ID 显示名称，报告不需要登录、无设备授权和登录状态。
+	return codexGatewayOAuthReadResult{ProviderID: providerID, ProviderName: providerID}, nil
 }
 
 // listModels 读取并转换 Codex 模型列表。

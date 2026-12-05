@@ -1,6 +1,13 @@
+import type { SummaryPart } from "./summary-text"
 import type { ParseKeys, TFunction } from "i18next"
 import type {
   ExternalOptionGroup,
+  Session,
+  Turn,
+  ExecutorSettings,
+  ExecutorDetails,
+  ToolResult,
+  FileLocation,
   ExternalOptions,
   SkillInfo,
 } from "./api/protocol.gen"
@@ -13,6 +20,8 @@ export const toolActionKeys: Record<string, ParseKeys> = {
   list_commands: "conversation.process.actions.list_commands",
   apply_patch: "conversation.process.actions.apply_patch",
   read_file: "conversation.process.actions.read_file",
+  edit_file: "conversation.process.actions.edit_file",
+  write_file: "conversation.process.actions.write_file",
   glob: "conversation.process.actions.glob",
   grep: "conversation.process.actions.grep",
   spawn_agent: "conversation.process.actions.spawn_agent",
@@ -205,112 +214,110 @@ export function shortenToolPath(path: string): string {
 export function getToolArgumentPreview(
   name: string,
   value: unknown,
-  t?: TFunction
-): string {
-  // 1. 读取主参数，没有时取工具摘要首行。
-  return (
-    getToolPrimaryArgumentPreview(name, value, t) ||
-    (getStringField(value, "toolSummary")?.split(/\r?\n/, 1)[0].trim() ?? "")
-  )
-}
-
-// 按工具整理主参数，路径缩短显示。
-function getToolPrimaryArgumentPreview(
-  name: string,
-  value: unknown,
-  t?: TFunction
-): string {
-  // 1. 路径缩短显示，其余参数保留第一行。
-  const firstLine = (text: string | undefined) =>
-    text?.split(/\r?\n/, 1)[0].trim() ?? ""
-  const field = (key: string) => firstLine(getStringField(value, key))
-  const path = (key: string) => shortenToolPath(field(key))
-  const join = (...items: string[]) => items.filter(Boolean).join(" · ")
-  switch (normalizeToolName(name)) {
-    case "read_file":
-      return firstLine(shortenToolPath(getStringField(value, "path") ?? ""))
-    case "apply_patch":
-      return getPatchFileChanges(getStringField(value, "patch") ?? "")
-        .map((change) => shortenToolPath(change.path))
-        .join(", ")
-    case "bash":
-      return firstLine(getStringField(value, "command"))
-    case "glob":
-      return join(field("pattern"), path("path"))
-    case "grep":
-      return firstLine(getStringField(value, "pattern"))
-    case "read_command_output":
-    case "stop_command":
-      return firstLine(getStringField(value, "command_id"))
-    case "write_stdin": {
-      const commandID = firstLine(getStringField(value, "command_id"))
-      const chars = getStringField(value, "chars")
-      return [commandID, chars !== undefined ? JSON.stringify(chars) : ""]
-        .filter(Boolean)
-        .join(" ← ")
+  t?: TFunction,
+  defaultID?: string
+): SummaryPart[] {
+  const line = (key: string) =>
+    getStringField(value, key)?.split(/\r?\n/, 1)[0].trim() ?? ""
+  const path = (key: string) => shortenToolPath(line(key))
+  const code = (...values: string[]): SummaryPart[] =>
+    values.filter(Boolean).map((code) => ({ code }))
+  const primary = (): SummaryPart[] => {
+    switch (normalizeToolName(name)) {
+      case "read_file":
+      case "edit_file":
+      case "write_file":
+        return code(path("path"))
+      case "apply_patch":
+        return code(
+          getPatchFileChanges(getStringField(value, "patch") ?? "")
+            .map((change) => shortenToolPath(change.path))
+            .join(", ")
+        )
+      case "bash":
+        return code(line("command"))
+      case "glob":
+      case "grep":
+        return code(line("pattern"), path("path"))
+      case "read_command_output":
+      case "stop_command":
+        return code(line("command_id"))
+      case "write_stdin": {
+        const id = line("command_id"),
+          chars = getStringField(value, "chars")
+        return code(
+          [id, chars === undefined ? "" : JSON.stringify(chars)]
+            .filter(Boolean)
+            .join(" ← ")
+        )
+      }
+      case "spawn_agent":
+        return [line("task_name") || line("message")]
+      case "send_message":
+        return [line("message")]
+      case "send_world_message":
+      case "inspect_world_peer":
+        return code(line("to"))
+      case "get_world_message":
+        return code(line("message_id") || line("thread_id"))
+      case "read_world_conversation":
+        return code(line("conversation_id") || line("thread_id"))
+      case "interrupt_world_session":
+        return code(
+          line("session_id") || line("conversation_id") || line("thread_id")
+        )
+      case "interrupt_agent":
+      case "read_session_history":
+      case "reload_agent":
+        return code(line("session_id"))
+      case "list_executors":
+        return getBooleanField(value, "refresh_tools") && t
+          ? [t("conversation.tool.executor.refreshTools")]
+          : []
+      case "get_agent_options":
+        return code(line("agent_name") || line("session_id"))
+      case "set_agent_option":
+        return code(
+          line("session_id"),
+          [line("id") || line("kind"), line("value")]
+            .filter(Boolean)
+            .join(" = ")
+        )
+      case "terminal_close":
+        return code(line("terminal_id"))
+      case "terminal_open": {
+        const directory = path("directory"),
+          executor = line("executor_id")
+        return executor && executor !== defaultID
+          ? [{ code: directory || ".", suffix: "@" + executor }]
+          : code(directory)
+      }
+      case "terminal_send_keys": {
+        const keys = getStringField(value, "keys")
+        return code(
+          line("terminal_id"),
+          keys === undefined ? "" : JSON.stringify(keys)
+        )
+      }
+      case "terminal_capture": {
+        const lines = getNumberField(value, "lines")
+        return [
+          ...code(line("terminal_id")),
+          ...(lines && t
+            ? [t("conversation.tool.terminal.lines", { count: lines })]
+            : []),
+        ]
+      }
+      case "search_skills":
+        return code(line("query"))
+      case "get_skill":
+        return code(line("name"), path("file"))
+      default:
+        return []
     }
-    case "spawn_agent":
-      return (
-        firstLine(getStringField(value, "task_name")) ||
-        firstLine(getStringField(value, "message"))
-      )
-    case "send_message":
-      return firstLine(getStringField(value, "message"))
-    case "send_world_message":
-    case "inspect_world_peer":
-      return field("to")
-    case "get_world_message":
-      return field("message_id") || field("thread_id")
-    case "read_world_conversation":
-      return field("conversation_id") || field("thread_id")
-    case "interrupt_world_session":
-      return field("session_id") || field("conversation_id") || field("thread_id")
-    case "interrupt_agent":
-    case "read_session_history":
-      return firstLine(getStringField(value, "session_id"))
-    case "list_executors":
-      return getBooleanField(value, "refresh_tools")
-        ? (t?.("conversation.tool.executor.refreshTools") ?? "")
-        : ""
-    case "get_agent_options":
-      return field("agent_name") || field("session_id")
-    case "set_agent_option": {
-      const option = field("id") || field("kind")
-      const selection = field("value")
-      return join(
-        field("session_id"),
-        [option, selection].filter(Boolean).join(" = ")
-      )
-    }
-    case "reload_agent":
-      return field("session_id")
-    case "terminal_close":
-      return field("terminal_id")
-    case "terminal_open":
-      return join(path("directory"), field("executor_id"))
-    case "terminal_send_keys": {
-      const keys = getStringField(value, "keys")
-      return join(
-        field("terminal_id"),
-        keys === undefined ? "" : JSON.stringify(keys)
-      )
-    }
-    case "terminal_capture": {
-      const lines = getNumberField(value, "lines")
-      return join(
-        field("terminal_id"),
-        lines
-          ? (t?.("conversation.tool.terminal.lines", { count: lines }) ?? "")
-          : ""
-      )
-    }
-    case "search_skills":
-      return field("query")
-    case "get_skill":
-      return join(field("name"), path("file"))
-    default:
-      return ""
   }
+  const parts = primary().filter(Boolean)
+  return parts.length ? parts : [line("toolSummary")].filter(Boolean)
 }
 
 const patchFileHeaders: [prefix: string, kind: PatchFileChange["kind"]][] = [
@@ -420,16 +427,128 @@ const terminalControlSequence =
   /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][\s\S]*?(?:\u0007|\u001b\\)/g
 /* eslint-enable no-control-regex */
 
-// 按文件名选着色语言：取扩展名，没有扩展名时用文件名本身（Dockerfile、Makefile）
-export function getFileLanguage(path: string): string {
-  const name = path.split("/").at(-1)?.toLowerCase() ?? ""
-  const dot = name.lastIndexOf(".")
-  return dot > 0 ? name.slice(dot + 1) : name
-}
-
 // 值是普通对象时返回它的字段，否则返回 undefined
 function getFields(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined
+}
+
+// 工具卡只使用这次调用所属会话、实际 Executor 与能核对的工作目录。
+export function getToolFileSource(
+  session: Session,
+  turn: Turn | undefined,
+  settings: ExecutorSettings,
+  executors: ExecutorDetails[],
+  result: ToolResult | undefined,
+  requested: string | undefined,
+  toolName: string
+) {
+  if (!result || result.error || result.images?.length) return
+  const external = session.external
+  const id = external?.executor_id || result.executor
+  if (external) {
+    // ACP 可能把 MCP 的名称也变成 read_file。只有 ACP 自己的读取正文（或编辑回执）能单凭结果辨认。
+    const body = result.content
+    const nativeRead =
+      toolName === "read_file" &&
+      body != null &&
+      typeof body === "object" &&
+      Object.keys(body).length === 2 &&
+      getStringField(body, "path") !== undefined &&
+      getStringField(body, "content") !== undefined
+    const nativeEdit =
+      (toolName === "edit_file" || toolName === "write_file") &&
+      typeof body === "string" &&
+      !/^[\s]*[[{]/.test(body)
+    if (
+      !external.executor_id ||
+      (result.executor && result.executor !== id) ||
+      (requested && requested !== id) ||
+      (!result.executor && !requested && !nativeRead && !nativeEdit)
+    )
+      return
+  }
+  return getSessionFileSource(session, turn, settings, executors, id)
+}
+
+// 回复用所在轮的默认 Executor；工具调用传自己实际使用的 Executor。
+export function getSessionFileSource(
+  session: Session,
+  turn: Turn | undefined,
+  settings: ExecutorSettings,
+  executors: ExecutorDetails[],
+  id: string | undefined
+) {
+  const external = session.external
+  if (
+    !id ||
+    (settings.executor_ids?.length && !settings.executor_ids.includes(id))
+  )
+    return
+  const executor = executors.find((e) => e.id === id)
+  if (!executor) return
+  let cwd: string | undefined
+  if (external) {
+    cwd = external.cwd
+  } else {
+    if (
+      turn?.session_id !== session.id ||
+      turn.conversation_id !== session.conversation_id
+    )
+      return
+    cwd = turn.executors?.find((e) => e.id === id)?.workspace_directory
+    if (
+      cwd !==
+      (settings.workspace_directories?.[id] || executor.workspace_directory)
+    )
+      return
+  }
+  if (!cwd?.startsWith("/") || cwd.startsWith("//")) return
+  return {
+    cwd,
+    absoluteOnly: !!external,
+    conversation_id: session.conversation_id,
+    session_id: session.id,
+    executor_id: id,
+  }
+}
+
+export function getToolFileLocation(
+  source: ReturnType<typeof getToolFileSource>,
+  path: string
+): FileLocation | undefined {
+  if (
+    !source ||
+    !path ||
+    path.includes("\0") ||
+    path.includes("\\") ||
+    path.startsWith("//") ||
+    /^[a-z]:/i.test(path) ||
+    /(?:\/|^\.{1,2}|\/\.{1,2})$/.test(path) ||
+    (source.absoluteOnly && !path.startsWith("/"))
+  )
+    return
+  const parts: string[] = []
+  for (const part of path.split("/")) {
+    if (!part || part === ".") continue
+    if (part === "..") {
+      if (!parts.length) return
+      parts.pop()
+    } else parts.push(part)
+  }
+  let relative = parts.join("/")
+  if (path.startsWith("/")) {
+    const prefix = source.cwd.replace(/\/+$/, "") + "/"
+    const absolute = "/" + relative
+    if (!absolute.startsWith(prefix)) return
+    relative = absolute.slice(prefix.length)
+  }
+  if (!relative) return
+  return {
+    conversation_id: source.conversation_id,
+    session_id: source.session_id,
+    executor_id: source.executor_id,
+    path: relative,
+  }
 }

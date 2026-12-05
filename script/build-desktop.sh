@@ -88,7 +88,13 @@ if ! "$skip_frontend"; then
 fi
 [[ -f www/out/web/index.html ]] || fail '缺少 www/out/web/index.html，请先构建 WebUI'
 
-# 4. 调用同版本 MyGo 构建工具，保留所有 CLI 命令并按平台打包。
+# 4. 为 macOS 生成 MyGo 打包用的图标。
+if [[ ",$platforms," == *,darwin/* ]]; then
+  mkdir -p dist/desktop-assets
+  CGO_ENABLED=0 go run ./script/macos-icon resources/icon.png dist/desktop-assets/AppIcon.icns
+fi
+
+# 5. 调用同版本 MyGo 构建工具，保留所有 CLI 命令并按平台打包。
 mygo_version=$(go list -m -f '{{.Version}}' github.com/egoist/mygo)
 [[ "$mygo_version" == v0.7.3 ]] || fail "MyGo 版本必须为 v0.7.3，实际为 $mygo_version"
 app_version=$(sed -nE 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' mygo.json)
@@ -109,6 +115,6 @@ if "$skip_dmg"; then args+=(-skip-dmg); fi
 if "$skip_notarize"; then args+=(-skip-notarize); fi
 CGO_ENABLED=0 go run "github.com/egoist/mygo/cmd/mygo@$mygo_version" "${args[@]}"
 
-# 5. 列出实际构建位置，不将交叉编译计为目标系统实机验收。
+# 6. 列出实际构建位置，不将交叉编译计为目标系统实机验收。
 printf '构建产物: %s\n' "$output_dir"
 printf '平台实机验收由使用者安排；请分别核对构建、签名与运行状态。\n'

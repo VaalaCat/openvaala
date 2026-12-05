@@ -185,7 +185,7 @@ hook 在事件发生的那个 Executor 上运行，当前目录是这个 Executo
 - 只由字母、数字、`_`、`-` 和 `|` 组成：按准确的名字匹配，例如 `bash|apply_patch`。
 - 其他写法：按 Go 正则表达式匹配，不加首尾锚点。
 
-工具事件还认几个别名，这样为其他 Agent 写的 hook 也能接着用：`Bash` → `bash`，`Write` 和 `Edit` → `apply_patch`，`Read` → `read_file`，`Agent` → `spawn_agent`。
+按准确名字匹配工具时也识别别名：`Bash` → `bash`，`Write` → `write_file` 或 `apply_patch`，`Edit` → `edit_file` 或 `apply_patch`，`Read` → `read_file`，`Agent` → `spawn_agent`。
 
 ### Hook 字段
 

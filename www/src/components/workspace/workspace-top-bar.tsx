@@ -1,3 +1,4 @@
+import { useSearchParams } from "react-router"
 import {
   Tooltip,
   TooltipTrigger,
@@ -7,7 +8,6 @@ import { useCallback, useState } from "react"
 import {
   ChevronDownIcon,
   EllipsisIcon,
-  ForwardIcon,
   PanelRightCloseIcon,
   PanelRightOpenIcon,
 } from "lucide-react"
@@ -71,7 +71,7 @@ export function WorkspaceTopBar({
   const isMobile = useIsMobile()
   const worldStatus = useWorldStatus()
   const sync = workspace.getConversationSync(selectedTabID)
-  const forwardSync = tab.kind === "sub-agent" ? workspace.getRootSync() : sync
+  const [params, setParams] = useSearchParams()
   // 终端标题跟着 shell 变化
   useStore(workspace.$terminalTitles)
   const isSubSession = tab.kind === "sub-agent"
@@ -110,9 +110,6 @@ export function WorkspaceTopBar({
               conversationID={workspace.conversationID}
             />
           )}
-        {worldStatus?.enabled && forwardSync && (
-          <ForwardConversationButton key={selectedTabID} sync={forwardSync} />
-        )}
         <Tooltip>
           <TooltipTrigger
             render={
@@ -133,34 +130,21 @@ export function WorkspaceTopBar({
           </TooltipContent>
         </Tooltip>
       </PageActions>
-    </>
-  )
-}
-
-function ForwardConversationButton({ sync }: { sync: ConversationSync }) {
-  const { t } = useTranslation()
-  const [open, setOpen] = useState(false)
-  return (
-    <>
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <Button
-              variant="ghost"
-              size="icon"
-              className="shrink-0"
-              aria-label={t("world.forward")}
-              onClick={() => setOpen(true)}
-            />
+      {worldStatus?.enabled && params.has("forward") && (
+        <ForwardDialog
+          sync={workspace.getRootSync()}
+          onClose={() =>
+            setParams(
+              (previous) => {
+                const next = new URLSearchParams(previous)
+                next.delete("forward")
+                return next
+              },
+              { replace: true }
+            )
           }
-        >
-          <ForwardIcon />
-        </TooltipTrigger>
-        <TooltipContent className="text-caption">
-          {t("world.forward")}
-        </TooltipContent>
-      </Tooltip>
-      {open && <ForwardDialog sync={sync} onClose={() => setOpen(false)} />}
+        />
+      )}
     </>
   )
 }
@@ -253,6 +237,7 @@ function ConversationTabTitle({
       <h1 className="sr-only">{pageTitle}</h1>
       {!isSubSession && (
         <RenameConversationDialog
+          connection={connection}
           conversationID={sync.conversationID}
           title={conversationTitle}
           open={isRenaming}

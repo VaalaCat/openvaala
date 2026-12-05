@@ -11,13 +11,13 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// newReindexCommand 创建 reindex 命令：按各对话的 metadata.jsonl 重建 metadata.db。
+// newReindexCommand 创建 reindex 命令：按项目与对话的日志重建 metadata.db。
 func newReindexCommand() *cobra.Command {
 	// 1. 注册 reindex 命令。
 	return &cobra.Command{
 		Use:   "reindex",
-		Short: "Rebuild metadata.db from the conversation directories",
-		Long: "Rebuild metadata.db in the data directory from every conversation's metadata.jsonl.\n" +
+		Short: "Rebuild metadata.db from project and conversation logs",
+		Long: "Rebuild metadata.db from project and conversation metadata logs and create missing projects.\n" +
 			"Run it after copying conversation directories in, while no other openvaala process uses the data directory.",
 		Args: cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
@@ -68,5 +68,6 @@ func runReindexCommand(ctx context.Context, dataDirectory string, stdout, stderr
 		fmt.Fprintf(stdout, "deleted conversation %s\n", deleted)
 	}
 	fmt.Fprintf(stdout, "rebuilt %d conversations\n", result.RebuiltConversations)
+	fmt.Fprintf(stdout, "created %d missing projects\n", result.CreatedProjects)
 	return nil
 }

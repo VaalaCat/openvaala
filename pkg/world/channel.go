@@ -245,7 +245,7 @@ func deriveSecureChannel(transport FrameTransport, id []byte, ephemeral *ecdh.Pr
 func (c *secureChannelImpl) WriteMessage(ctx context.Context, payload []byte) error {
 	// 1. 分配下一个序号，耗尽时关闭通道。
 	if len(payload) > maxChannelMessage {
-		return errors.New("world message exceeds 16 MiB")
+		return errors.New("world message exceeds 32 MiB")
 	}
 	if c.sentNonce == math.MaxUint64 {
 		c.Close()

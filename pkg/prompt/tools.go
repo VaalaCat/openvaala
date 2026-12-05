@@ -20,16 +20,17 @@ const (
 		"排队输入和它的子任务继续运行；可通过 wait_agent 或 list_agents 查看后续结果与状态。"
 	ListAgentsDescription = "默认查询当前工作目录最近 24 小时内更新的非后台后代，最多 20 条。agents 中每项的 session 保存身份与父子关系，status 保存活动 Turn、排队数量和最近 Turn 状态，" +
 		"usage 是已保存 Turn 的累计 token 用量，context_window 是该 Session 所选模型的上下文窗口。" +
-		"使用 session.id 选择通信、等待或中断的目标；这是查询时的工作快照，不等待任务完成、不领取结果正文，也不启动历史任务。"
+		"使用 session.id 选择通信或中断的目标；这是查询时的工作快照，不等待任务完成、不领取结果正文，也不启动历史任务。要等子 Agent 的消息或结果，用 wait_agent。"
 	ListExecutorsDescription = "无参数时只查询当前在线的全部 Executor（含服务端与已连接客户端），返回默认标记、说明、工作目录和可用工具名，不影响前缀缓存。" +
 		"传入 refresh_tools: true 会在下一次模型请求前重建工具表，导致前缀缓存失效。仅在当前 Turn 确实需要立刻调用新上线的工具时使用，不要高频调用。"
 	ReadSessionHistoryDescription = "需要子任务的详细执行过程时，读取指定后代在 fork 之后自身已保存的消息、工具调用与结果。" +
 		"从最新内容向更早历史分页，每页 Items 按时间正序返回；使用非零 next_cursor 继续，为 0 时结束。" +
 		"返回资料省略加密推理、provider RawJSON 和图片 base64；查询不启动执行，也不影响结果通知。"
-	WaitAgentDescription = "暂停当前工作，直到收到 steer 消息（Agent 消息或用户补充输入）、子任务结果通知或超时。排入下一轮的 Agent 回报也会唤醒等待。" +
+	WaitAgentDescription = "暂停当前工作，直到收到补充消息、子任务结果通知或超时。" +
 		"返回 reason：user_steer、subagent_result、agent_message 或 timeout（同时存在时按此顺序），from 为发送消息的 Agent SessionID，text 为子任务最终正文。" +
 		"可选 wait_for: \"subagent_result\" 优先返回已有未读补充；没有未读补充且没有运行中的后代时立即返回 no_running_subagents，可用 list_agents 查看状态。" +
-		"消息正文会在下一次模型请求中读入；省略参数默认等待 30 秒，超时不会取消子任务。"
+		"结果带 messages 时，里面是已经交给你的消息，之后不会再送达。等子 Agent 的进度或结果时，优先用 wait_agent，不需要反复调用 list_agents 或 read_session_history 查询。" +
+		"要回复某个子 Agent，把它消息里的 from 填进 send_message 的 session_id。省略参数默认等待 30 秒，超时不会取消子任务。"
 	BashDescription = "在工作区后台启动一条 Bash 命令（省略 cwd 时在工作区根目录运行），最多等 wait_seconds 秒后返回 command_id、status 和从头开始的第一页输出（stdout、stderr 合并）。" +
 		"wait_seconds 到期时命令不会停，status 为 running、exit_code 为 null，命令继续在后台运行；之后用 read_command_output 带上 next_cursor 续读，用 stop_command 停止。" +
 		"命令结束后 status 为 exited 并给出 exit_code，退出码非 0 不算工具出错；无法确认命令结果时 status 为 failed，原因在 error。" +
@@ -48,8 +49,26 @@ const (
 		"content 中每行以“行号: ”开头，该前缀不属于原文件；相对路径以工作区为基准，也可使用绝对路径。" +
 		"每页正文最多 64 KiB，按完整行返回；字节数超限时标 truncated，使用 next_offset 行号续读，eof 表示已到文件末尾。单行过长时报错，可用 bash 查看。" +
 		"PNG、JPEG、GIF、WebP 图片会直接作为图片交给你查看，此时 offset、limit 不起作用。"
-	ApplyPatchDescription = "使用 Begin Patch 格式新增、按完整行上下文更新或删除工作目录内的普通文件；结果列出实际修改的路径。"
-	GlobDescription       = "按通配符列出工作区里的文件路径，不读文件内容：pattern 相对 path，例如 **/*.go、src/**/test_*.py；path 省略时从工作区根目录开始。" +
+	ApplyPatchDescription = `用补丁新增、按上下文更新或删除工作目录内的普通文件（不支持重命名和覆盖已有文件）；修改已有文件前先用 read_file 读取。
+path 须相对工作区根目录，格式必须严格如下：
+*** Begin Patch
+*** Add File: path/to/new.txt
++新增行（空文件可无正文）
+*** Update File: path/to/file.txt
+@@
+ 未修改的上下文行（前缀空格）
+-旧行
++新行
+*** Delete File: path/to/old.txt
+*** End Patch
+每段更新以 @@ 开头，每行必须以空格、- 或 + 开头（空行写单个空格），至少包含一行上下文或删除行。返回实际修改的路径；若只应用了一部分，按返回的错误和已改路径决定后续操作。`
+	EditFileDescription = `对工作目录内已有的普通文件做局部文本替换（修改前先用 read_file 读取）；新建文件或整文件重写请用 write_file。
+edits 按顺序在内存中依次应用，全部校验通过后一次性写盘，任一项失败则不修改文件。
+每项 old_text 须包含足够上下文以唯一匹配；若要把相同的 old_text 全部替换，设 replace_all: true。
+若某项报未找到或命中多处，先用 read_file 核对最新内容再补充上下文重试。`
+	WriteFileDescription = `在工作目录内新建普通文件，或整文件覆写已有普通文件；缺失的父目录会自动创建。
+修改已有文件的局部内容优先用 edit_file，不要整文件重写；覆写已有文件前先用 read_file 确认内容。`
+	GlobDescription = "按通配符列出工作区里的文件路径，不读文件内容：pattern 相对 path，例如 **/*.go、src/**/test_*.py；path 省略时从工作区根目录开始。" +
 		"跳过 .git 和以 . 开头的文件、目录；在 git 仓库里还跳过 .gitignore 忽略的文件。结果按路径排序，最多 limit 条（默认 100，最多 1000），超出时 truncated 为 true。"
 	GrepDescription = "用正则逐行搜索文件内容，返回 path、line（从 1 开始）和这一行的文本（超过 500 个字符截断）。" +
 		"pattern 只用 rg 和 POSIX 扩展正则共有的写法：\\d、\\w、\\s 和它们的大写会自动换成等价的字符类；不支持 (?i) 这类内联标记，忽略大小写用 ignore_case。" +

@@ -63,11 +63,11 @@ type Session interface {
 // sessionImpl 下面的运行状态只由 Run 的事件循环读写，每个 Turn 在自己的执行任务里运行。
 type sessionImpl struct {
 	opt SessionOpt
-	// toolExecutor 是本 Session 的工具表，由 NewSession 按 Agent 的工具名单和 MCP 选择建出，交给每个 Turn。
-	toolExecutor executor.ToolExecutor
+	// sessionTools 是本 Session 的各稳定环境的命令工具，由每个 Turn 共用。
+	sessionTools map[string][]executor.Tool
 	// terminalManager 管理本 Session 的后台命令，命令工具在其中启动、查找；Run 在事件循环返回后停止并等待全部命令。
 	terminalManager terminal.TerminalManager
-	// turnOpt 是 Run 开始时组装一次的 Turn 配置，带上工具表和模型客户端，Inbox 是本 Session。
+	// turnOpt 是 Run 开始时组装一次的通用 Turn 配置，Inbox 是本 Session。
 	turnOpt turn.TurnOpt
 
 	// requests 收 HandleInput、TakeSteer、WaitSteer、GetStatus、InterruptTurn、CompactContext、SelectModel、AppendContextItems 交来的请求。
@@ -159,7 +159,7 @@ func NewSessionOpt(
 	}
 }
 
-// NewSession 校验配置，创建本 Session 的后台命令管理和工具表，返回还没运行的 Session。
+// NewSession 校验配置并创建 Session 的后台命令管理、命令工具和收件箱。
 func NewSession(opt *SessionOpt) (Session, error) {
 	// 1. 校验配置，复制 Agent 定义，创建本 Session 的后台命令管理。
 	if opt == nil || opt.Session.ID == "" || opt.Query == nil || opt.Mutation == nil || opt.Client == nil ||
@@ -180,17 +180,7 @@ func NewSession(opt *SessionOpt) (Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	// 3. 按 Agent 的工具名单、MCP 选择和 hook 创建工具表，初始化请求通道和 InputID 去重记录。
-	toolExecutorOpt := executor.NewToolExecutorOpt(sessionOpt.EnvironmentsManager, sessionOpt.AgentTools...)
-	toolExecutorOpt.SessionTools = sessionTools
-	toolExecutorOpt.ToolNames = sessionOpt.Agent.ToolNames
-	toolExecutorOpt.MCPServerIDs = sessionOpt.Agent.MCPServerIDs
-	toolExecutorOpt.Hooks = sessionOpt.Hooks
-	toolExecutorOpt.Session = sessionOpt.Session
-	toolExecutor, err := executor.NewToolExecutor(toolExecutorOpt)
-	if err != nil {
-		return nil, err
-	}
+	// 3. 创建收件箱并初始化请求通道。
 	inbox, err := NewSessionInbox(&SessionInboxOpt{
 		ConversationID: opt.Session.ConversationID,
 		SessionID:      opt.Session.ID,
@@ -203,7 +193,7 @@ func NewSession(opt *SessionOpt) (Session, error) {
 	return &sessionImpl{
 		inbox:           inbox,
 		opt:             sessionOpt,
-		toolExecutor:    toolExecutor,
+		sessionTools:    sessionTools,
 		terminalManager: terminalManager,
 		requests:        make(chan sessionRequest),
 		turnEvents:      make(chan turnFinished),
@@ -245,7 +235,6 @@ func (s *sessionImpl) Run(ctx context.Context, events chan<- SessionEvent) error
 	logger.Info("session started")
 
 	turnOpt := turn.NewTurnOpt(s.opt.Session.ConversationID, s.opt.Session.ID, s.opt.Agent, s.opt.Query, s.opt.Mutation, s.opt.Client)
-	turnOpt.ToolExecutor = s.toolExecutor
 	turnOpt.Inbox = s
 	turnOpt.Hooks = s.opt.Hooks
 	turnOpt.Session = s.opt.Session
@@ -624,13 +613,17 @@ func (s *sessionImpl) handleInputRequested(ctx context.Context, events chan<- Se
 	request.reply <- inputAccepted{itemID: request.item.ID}
 	telemetry.GetLogger(ctx).Info("input accepted",
 		"openvaala.input.item_id", request.item.ID, "openvaala.input.id", request.inputID, "mode", request.mode)
+	// 4. 空闲时直接分配本轮输入，由开轮发布剩余待办；运行中才发布新排队或补充的输入。
+	if s.activeTurnID == "" {
+		s.startNextTurn(ctx, events)
+		return
+	}
 	if isSteer {
 		s.wakeSteerWaiters(s.getUnreadSteerInputs())
 	} else if !isAgentInputGroup(group) && request.mode == SessionInputModeInterrupt {
 		s.interruptActiveTurn()
 	}
 	s.publishPendingInputs(events)
-	s.startNextTurn(ctx, events)
 }
 
 // handleCompactRequested 检查 Session 状态，空闲时启动只压缩的 Turn。
@@ -841,7 +834,20 @@ func (s *sessionImpl) startTurn(ctx context.Context, events chan<- SessionEvent,
 	}
 	turnOpt.PreviousModel, turnOpt.PreviousContextUsage, turnOpt.PreviousExecutors = s.lastTurnModel, s.lastTurnContextUsage, s.lastTurnExecutors
 	turnOpt.Environments, turnOpt.DefaultExecutorID = s.opt.EnvironmentsManager.GetEnvironments()
-	// 2. 普通轮只接收自己的开场；恢复已写 running 的旧轮不再注入启动 hook。
+	// 2. 按本轮模型的套件和 Agent 的工具配置创建工具执行器。
+	toolExecutorOpt := executor.NewToolExecutorOpt(s.opt.EnvironmentsManager, s.opt.AgentTools...)
+	toolExecutorOpt.SessionTools = s.sessionTools
+	toolExecutorOpt.ToolNames = s.opt.Agent.ToolNames
+	toolExecutorOpt.HarnessToolProfile = turnOpt.Model.GetHarnessToolProfile()
+	toolExecutorOpt.MCPServerIDs = s.opt.Agent.MCPServerIDs
+	toolExecutorOpt.Hooks = s.opt.Hooks
+	toolExecutorOpt.Session = s.opt.Session
+	toolExecutor, err := executor.NewToolExecutor(toolExecutorOpt)
+	if err != nil {
+		return err
+	}
+	turnOpt.ToolExecutor = toolExecutor
+	// 3. 普通轮只接收自己的开场；恢复已写 running 的旧轮不再注入启动 hook。
 	if !turnOpt.IsCompactOnly {
 		s.lastTurnModel = turnSelection.Ref
 		if turnResume.Record == nil {
@@ -851,7 +857,7 @@ func (s *sessionImpl) startTurn(ctx context.Context, events chan<- SessionEvent,
 		}
 		s.pendingHookStartSource = ""
 	}
-	// 3. 启动 Turn；新手动轮首写失败时等 Turn 返回并停止 Session。
+	// 4. 启动 Turn；新手动轮首写失败时等 Turn 返回并停止 Session。
 	var runningReply chan error
 	if turnOpt.IsCompactOnly && turnResume.Record == nil {
 		runningReply = make(chan error, 1)
@@ -879,7 +885,7 @@ func (s *sessionImpl) startTurn(ctx context.Context, events chan<- SessionEvent,
 		}
 	}
 
-	// 4. 登记活动轮，更新已分配或恢复轮的待办列表。
+	// 5. 登记活动轮，更新已分配或恢复轮的待办列表。
 	s.activeTurnID = turnID
 	s.cancelActiveTurn = cancel
 	s.acceptingSteer = !turnOpt.IsCompactOnly && !turnResume.StopRequested
@@ -887,7 +893,7 @@ func (s *sessionImpl) startTurn(ctx context.Context, events chan<- SessionEvent,
 		s.publishPendingInputs(events)
 	}
 
-	// 5. 先发布启动，再转发 Turn 事件和结束结果。
+	// 6. 先发布启动，再转发 Turn 事件和结束结果。
 	s.tasks.Go(func() {
 		events <- &SessionTurnStarted{TurnID: turnID, Model: turnSelection}
 		for event := range turnEvents {

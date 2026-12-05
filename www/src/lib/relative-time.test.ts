@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { formatDuration, formatRelativeTime } from "./relative-time"
+import { formatDuration, formatRelativeTime, formatShortDateTime } from "./relative-time"
 
 const now = new Date(2026, 9, 27, 12, 0, 0).getTime()
 const minute = 60_000
@@ -55,6 +55,19 @@ test("formatRelativeTime picks the unit by elapsed time", () => {
   ]
   for (const { name, elapsed, language, want } of cases)
     assert.equal(formatRelativeTime(now - elapsed, language, now), want, name)
+})
+
+test("formatShortDateTime localizes the date to the minute and omits the current year", () => {
+  const cases = [
+    { year: 2026, language: "zh-CN", want: "11月30日 07:42" },
+    { year: 2025, language: "zh-CN", want: "2025年11月30日 07:42" },
+    { year: 2026, language: "en", want: "Nov 30, 07:42 AM" },
+    { year: 2025, language: "en", want: "Nov 30, 2025, 07:42 AM" },
+  ]
+  for (const { year, language, want } of cases) {
+    const timestamp = new Date(year, 10, 30, 7, 42, 39).getTime()
+    assert.equal(formatShortDateTime(timestamp, language, now), want)
+  }
 })
 
 test("formatDuration keeps the two largest units", () => {

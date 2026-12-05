@@ -1,3 +1,4 @@
+import { summaryText, type SummaryPart } from "@/lib/summary-text"
 import { AnimatePresence, motion, useIsPresent } from "motion/react"
 import { forwardRef, useEffect, useState } from "react"
 import { cn } from "@/lib/utils"
@@ -7,13 +8,14 @@ import {
 } from "./rotating-text-characters"
 
 type RotatingTextProps = {
-  text: string
+  text: string | SummaryPart[]
   transitionKey: string
   className?: string
   exitDelayMs?: number
 }
 
 type TextPresentation = {
+  styleKey: string
   inputText: string
   key: string
   text: string
@@ -31,15 +33,38 @@ const ease = [0.22, 1, 0.36, 1] as const
 
 // 复用未变化的字素，只将变化文字逐字上推；空值可延迟视觉退场。
 export function RotatingText({
-  text,
+  text: content,
   transitionKey,
   className,
   exitDelayMs = 0,
 }: RotatingTextProps) {
+  const parts = typeof content === "string" ? [content] : content
+  const text = parts.map(summaryText).join(" ")
+  const codeRanges: [number, number][] = []
+  let offset = 0
+  for (const part of parts) {
+    const end = offset + summaryText(part).length
+    if (typeof part !== "string") codeRanges.push([offset, end])
+    offset = end + 1
+  }
+  const gaps = new Set<number>()
+  let boundary = -1
+  for (const part of parts.slice(0, -1)) {
+    boundary += 1 + summaryText(part).length
+    gaps.add(boundary)
+  }
+  const styleKey = `${codeRanges.join(";")}/${[...gaps]}`
   // 1. 输入立即更新，延迟期间只保留最后一段展示文字。
   const [presentation, setPresentation] = useState<TextPresentation>(() => {
-    const { characters, nextID } = reconcileRotatingCharacters([], text, 0)
+    const { characters, nextID } = reconcileRotatingCharacters(
+      [],
+      text,
+      0,
+      codeRanges,
+      gaps
+    )
     return {
+      styleKey,
       inputText: text,
       key: transitionKey,
       text,
@@ -53,14 +78,21 @@ export function RotatingText({
     }
   })
   if (
+    presentation.styleKey !== styleKey ||
     presentation.inputText !== text ||
     presentation.key !== transitionKey ||
     (!text && presentation.text && exitDelayMs <= 0)
   ) {
     setPresentation(
       !text && exitDelayMs > 0
-        ? { ...presentation, inputText: text, key: transitionKey }
-        : updatePresentation(presentation, text, transitionKey)
+        ? { ...presentation, styleKey, inputText: text, key: transitionKey }
+        : updatePresentation(
+            presentation,
+            text,
+            transitionKey,
+            codeRanges,
+            gaps
+          )
     )
   }
   useEffect(() => {
@@ -181,6 +213,8 @@ const RotatingLetter = forwardRef<
       }}
       className={cn(
         "inline-block",
+        character.code && "text-code",
+        character.gap && "w-1",
         !isPresent && "pointer-events-none select-none"
       )}
     >
@@ -193,13 +227,17 @@ const RotatingLetter = forwardRef<
 function updatePresentation(
   previous: TextPresentation,
   text: string,
-  key: string
+  key: string,
+  codeRanges: [number, number][] = [],
+  gaps = new Set<number>()
 ): TextPresentation {
   // 1. 相同标识的纯尾部追加原位补字，其余变化按字素旋转。
   const diff = reconcileRotatingCharacters(
     previous.characters,
     text,
-    previous.nextID
+    previous.nextID,
+    codeRanges,
+    gaps
   )
   const isStreamingAppend = previous.key === key && diff.isAppend
   const stagger = Math.min(
@@ -215,6 +253,7 @@ function updatePresentation(
   const exitDelays = new Map<number, number>()
   diff.exiting.forEach(({ id }, index) => exitDelays.set(id, index * stagger))
   return {
+    styleKey: `${codeRanges.join(";")}/${[...gaps]}`,
     inputText: text,
     key,
     text,

@@ -86,7 +86,7 @@ func newSessionSpawnCommand() *cobra.Command {
 				}, result.InputItemID, noWait)
 			}
 			if spawn.ForkTurns != "" && spawn.ForkTurns != "none" || spawn.NotifyOnFinish != nil && !*spawn.NotifyOnFinish {
-				return errors.New("--fork-turns and --notify-on-finish require a source session")
+				return errors.New("--fork-turns and --notify-on-finish require OPENVAALA_SESSION_ID (a source session); omit them to start a standalone conversation")
 			}
 			model := defs.ModelSelection{ReasoningEffort: spawn.ReasoningEffort}
 			if spawn.Model != "" {
@@ -375,7 +375,7 @@ func newSessionWaitCommand() *cobra.Command {
 				}
 				source = runtimeprotocol.CollaborationSource{ConversationID: target.ConversationID, SourceSessionID: target.SessionID}
 			} else if source.SourceSessionID == "" {
-				return errors.New("session wait requires a source session or session id")
+				return errors.New(`session wait requires a source session or <session-id>; set OPENVAALA_SESSION_ID or pass a session id from "openvaala session ls"`)
 			}
 			result, err := client.WaitSession(ctx, &runtimeprotocol.WaitSessionParams{
 				CollaborationSource: source,

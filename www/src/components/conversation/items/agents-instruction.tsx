@@ -1,3 +1,4 @@
+import { useDefaultExecutorID } from "@/lib/item-renderers"
 import { OverflowTooltip } from "@/components/base/overflow-tooltip"
 import { FileText } from "lucide"
 import { useTranslation } from "react-i18next"
@@ -13,6 +14,7 @@ export function AgentsInstructionItem({ view }: ItemRendererProps) {
   // 1. 标题保留动作，文件位置和正文放进展开区。
   const { t } = useTranslation()
   const instruction = view.item.agents_instruction
+  const defaultID = useDefaultExecutorID()
   if (!instruction) return null
   return (
     <ItemNotice
@@ -21,7 +23,12 @@ export function AgentsInstructionItem({ view }: ItemRendererProps) {
         <div className="flex min-w-0 flex-col gap-2">
           <DetailSection label={t("conversation.notice.file")}>
             <OverflowTooltip render={<p className="truncate text-table" />}>
-              {instruction.path}@{instruction.executor}
+              {instruction.path}
+              {instruction.executor && instruction.executor !== defaultID ? (
+                <span className="color-muted">@{instruction.executor}</span>
+              ) : (
+                ""
+              )}
             </OverflowTooltip>
           </DetailSection>
           <MarkdownView text={instruction.text} />

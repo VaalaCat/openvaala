@@ -42,10 +42,12 @@ export function AttachmentStrip({
   contents,
   onRemove,
   forkOrigin,
+  messageKey,
 }: {
   contents: Content[]
   onRemove?: (item: Content) => void
   forkOrigin?: ForkOrigin
+  messageKey?: string
 }) {
   const { t, i18n } = useTranslation()
   const ref = useRef<HTMLDivElement>(null)
@@ -165,6 +167,11 @@ export function AttachmentStrip({
               >
                 {item.image ? (
                   <ImagePreview
+                    imageKey={
+                      messageKey === undefined
+                        ? undefined
+                        : `${messageKey}:message:${index}`
+                    }
                     src={item.image.data_url}
                     alt={name}
                     className="size-10 object-cover"

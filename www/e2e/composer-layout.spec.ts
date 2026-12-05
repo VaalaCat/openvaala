@@ -474,3 +474,97 @@ test("composer_is_outside_the_scroller_and_shares_the_message_column_edges", asy
     await browser.close()
   }
 })
+
+// 模拟独立窗口的显示模式；Chromium 的媒体模拟不会覆盖 display-mode。
+function emulateStandalone() {
+  // 1. 只替换 AppLayout 查询的显示模式，其他媒体查询仍交给浏览器。
+  const matchMedia = window.matchMedia.bind(window)
+  window.matchMedia = (query) => {
+    if (query === "(display-mode: standalone)") return matchMedia("all")
+    return matchMedia(query)
+  }
+}
+
+for (const displayMode of ["browser", "standalone"] as const) {
+  test(`composer keeps its bottom gap with the keyboard in ${displayMode}`, async ({
+    browser,
+    fixture,
+  }) => {
+    const context = await browser.newContext({
+      locale: "zh-CN",
+      viewport: { width: 390, height: 844 },
+      isMobile: true,
+      hasTouch: true,
+    })
+    try {
+      // 1. 模拟显示模式、键盘 API 和底部安全区。
+      const page = await context.newPage()
+      const cdp = await context.newCDPSession(page)
+      if (displayMode === "standalone")
+        await page.addInitScript(emulateStandalone)
+      await cdp.send("Emulation.setSafeAreaInsetsOverride", {
+        insets: { bottom: 24 },
+      })
+      await page.addInitScript(() => {
+        Object.defineProperty(navigator, "virtualKeyboard", {
+          value: { overlaysContent: false },
+        })
+      })
+      await fixture.openApp(page)
+      await expect(page.locator('meta[name="viewport"]')).toHaveAttribute(
+        "content",
+        /interactive-widget=resizes-content/
+      )
+      const composer = getComposer(page)
+      await composer.fill("键盘弹出后仍可输入")
+      const inputFrame = composer.locator(
+        'xpath=ancestor::*[@data-slot="input-group"][1]'
+      )
+      const getBottomGap = (keyboardTop: number) =>
+        inputFrame.evaluate(
+          (node, top) => top - node.getBoundingClientRect().bottom,
+          keyboardTop
+        )
+      const originalGap = await getBottomGap(844)
+      expect(originalGap).toBeGreaterThanOrEqual(24)
+
+      // 2. 键盘覆盖独立窗口，或缩小浏览器视口；输入框保留原来的底部间距。
+      const standalone = displayMode === "standalone"
+      const viewport = page.locator(".app-viewport")
+      const overlays = await page.evaluate(() => {
+        document.documentElement.style.setProperty(
+          "--keyboard-inset-height",
+          "280px"
+        )
+        return Reflect.get(navigator, "virtualKeyboard").overlaysContent
+      })
+      expect(overlays).toBe(standalone)
+      if (!standalone) await page.setViewportSize({ width: 390, height: 564 })
+      const height = standalone ? 844 : 564
+      expect(
+        await page.evaluate(() => [innerHeight, visualViewport?.height])
+      ).toEqual([height, height])
+      await expect(viewport).toHaveCSS("height", `${height}px`)
+      await expect
+        .poll(async () =>
+          Math.abs(
+            (await getBottomGap(564)) -
+              (standalone ? originalGap - 24 : originalGap)
+          )
+        )
+        .toBeLessThanOrEqual(1)
+      await expect(composer).toBeFocused()
+
+      // 3. 收起键盘后，输入框回到原来的底部留白。
+      await page.evaluate(() => {
+        document.documentElement.style.removeProperty("--keyboard-inset-height")
+      })
+      if (!standalone) await page.setViewportSize({ width: 390, height: 844 })
+      await expect
+        .poll(async () => Math.abs((await getBottomGap(844)) - originalGap))
+        .toBeLessThanOrEqual(1)
+    } finally {
+      await context.close()
+    }
+  })
+}

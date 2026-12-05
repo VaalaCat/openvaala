@@ -58,6 +58,8 @@ func getJSONRPCError(err error) *runtimeprotocol.JSONRPCError {
 		errors.Is(err, conversation.ErrForkBoundaryConflict),
 		errors.Is(err, conversation.ErrForkTurnNotFound):
 		return newJSONRPCError(runtimeprotocol.ErrorCodeInvalidParams, err.Error())
+	case errors.Is(err, runtime.ErrFileChanged):
+		return &runtimeprotocol.JSONRPCError{Code: runtimeprotocol.ErrorCodeRuntime, Message: err.Error(), Data: &runtimeprotocol.JSONRPCErrorData{Code: "file_changed"}}
 	case errors.Is(err, session.ErrSessionBusy):
 		return newJSONRPCError(runtimeprotocol.ErrorCodeSessionBusy, err.Error())
 	case errors.Is(err, runtime.ErrConversationNotFound):

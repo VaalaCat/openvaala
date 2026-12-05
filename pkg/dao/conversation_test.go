@@ -16,6 +16,7 @@ import (
 
 // TestConversationStorage 检查对话保存、读取和分页。
 func TestConversationStorage(t *testing.T) {
+	t.Parallel()
 	// 1. 准备按 Key 升降序和写入时间倒序的样例。
 	tests := []struct {
 		name  string
@@ -342,8 +343,8 @@ func TestDeleteConversation(t *testing.T) {
 	// 2. 写入两个对话，删除目标后检查其索引日志和另一对话。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			records, logs := openStorage(t)
-			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs))
+			records, logs, projectLogs := openStorage(t)
+			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -464,6 +465,7 @@ func requireConversationTree(t *testing.T, query dao.Query, logs storage.LogStor
 
 // TestConversationListFilters 检查对话筛选、分页及根 Session 批量读取。
 func TestConversationListFilters(t *testing.T) {
+	t.Parallel()
 	// 1. 准备目录、标题、归档和目录修改场景。
 	tests := []struct {
 		name        string
@@ -524,9 +526,9 @@ func TestConversationListFilters(t *testing.T) {
 	// 2. 写入对话及其根 Session、子 Session，逐页检查结果、列表读取次数和根 Session 批量读取的 Key。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			records, logs := openStorage(t)
+			records, logs, projectLogs := openStorage(t)
 			counted := &conversationListRecords{RecordStorage: records}
-			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(counted, logs))
+			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(counted, logs, projectLogs))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -724,9 +726,9 @@ func TestConversationListReadErrors(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			records, logs := openStorage(t)
+			records, logs, projectLogs := openStorage(t)
 			counted := &conversationListRecords{RecordStorage: records}
-			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(counted, logs))
+			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(counted, logs, projectLogs))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -756,6 +758,117 @@ func TestConversationListReadErrors(t *testing.T) {
 			}
 			if (tt.name == "root_read_failed" || tt.name == "list_failed") && !errors.Is(err, readErr) {
 				t.Fatalf("error=%v, want wrapped read error", err)
+			}
+		})
+	}
+}
+
+// TestConversationProjectPagination 检查位置筛选在分页前生效，未归属合并不同 Executor。
+func TestConversationProjectPagination(t *testing.T) {
+	t.Parallel()
+	query, mutation, records := openDAO(t)
+	directory := `/work/项目:"<>/`
+	for _, row := range []struct {
+		id                  defs.ConversationID
+		executor, directory string
+		archived            bool
+	}{
+		{id: "a", executor: "remote", directory: directory},
+		{id: "b", directory: directory},
+		{id: "c", executor: "remote", directory: directory},
+		{id: "d", executor: "remote"},
+		{id: "e"},
+		{id: "f", executor: "remote", directory: directory, archived: true},
+	} {
+		executorID := row.executor
+		if executorID == "" {
+			executorID = "local"
+		}
+		directories := map[string]string{"local": "/local-only"}
+		if row.directory != "" {
+			directories[executorID] = row.directory
+		} else if row.executor == "" {
+			directories = nil
+		}
+		conversation := defs.Conversation{
+			ID:            row.id,
+			RootSessionID: defs.NewSessionID(),
+			ExecutorSettings: defs.ExecutorSettings{
+				DefaultExecutorID:    row.executor,
+				WorkspaceDirectories: directories,
+			},
+		}
+		namespace := dao.ConversationNamespace
+		if row.archived {
+			conversation.ArchivedAt = 1
+			namespace = dao.ArchivedConversationNamespace
+		}
+		if err := mutation.SetSession(t.Context(), defs.Session{
+			ID:             conversation.RootSessionID,
+			ConversationID: row.id,
+			AgentName:      "assistant",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := mutation.SetConversation(t.Context(), conversation); err != nil {
+			t.Fatal(err)
+		}
+		var index struct {
+			ProjectKey string `json:"project_key"`
+		}
+		payload := getStoredPayload(t, records, namespace, storage.RecordKey(row.id))
+		if err := json.Unmarshal(payload, &index); err != nil {
+			t.Fatal(err)
+		}
+		var wantKey string
+		if row.directory != "" {
+			key, _ := json.Marshal([2]string{executorID, directory})
+			wantKey = string(key)
+		}
+		if index.ProjectKey != wantKey {
+			t.Fatalf("conversation %s project_key = %q, want %q", row.id, index.ProjectKey, wantKey)
+		}
+	}
+	for _, tt := range []struct {
+		name        string
+		project     defs.WorkLocation
+		directories []string
+		archived    bool
+		want        []defs.ConversationID
+	}{
+		{
+			name: "remote_exact_two_pages", project: defs.WorkLocation{ExecutorID: "remote", Directory: directory},
+			directories: []string{"/local-only"}, want: []defs.ConversationID{"a", "c"},
+		},
+		{
+			name: "default_local", project: defs.WorkLocation{ExecutorID: "local", Directory: directory},
+			want: []defs.ConversationID{"b"},
+		},
+		{
+			name: "unassigned_all_executors", project: defs.WorkLocation{ExecutorID: "remote"},
+			want: []defs.ConversationID{"d", "e"},
+		},
+		{
+			name: "archive", project: defs.WorkLocation{ExecutorID: "remote", Directory: directory},
+			archived: true, want: []defs.ConversationID{"f"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			request := dao.ListConversationsRequest{
+				Project:     &tt.project,
+				Directories: tt.directories,
+				Archived:    tt.archived,
+				Limit:       1,
+			}
+			for i, want := range tt.want {
+				page, err := query.ListConversations(t.Context(), request)
+				if err != nil || len(page.Items) != 1 || page.Items[0].Conversation.ID != want {
+					t.Fatalf("page %d = %+v, %v, want %s", i, page, err, want)
+				}
+				if i+1 == len(tt.want) && page.Next.ID != "" || i+1 < len(tt.want) && page.Next.ID != want {
+					t.Fatalf("page %d has unexpected cursor %+v", i, page.Next)
+				}
+				request.Cursor = page.Next
 			}
 		})
 	}

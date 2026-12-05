@@ -258,10 +258,10 @@ test("local World summaries reflect live status and keep edits visible when coll
     await expect(page).toHaveURL(/\/s\/[^/#]+$/)
     await page.goto(page.url() + "/settings/world-admin")
     const summaries = [
-      ["本机节点", "b@home.test · 已连接"],
-      ["远程访问", world.relay + " · 已连接"],
+      ["本机节点", "b@home.test 已连接"],
+      ["远程访问", world.relay + " 已连接"],
       ["作为中继节点", "不对外转发"],
-      ["在本机托管控制面", "运行中 · home.test"],
+      ["在本机托管控制面", "运行中 home.test"],
       ["通告目标", "未设置"],
       ["直连地址", "未设置，经中继节点连接"],
     ]
@@ -545,7 +545,7 @@ test("local World settings confirm restart and refresh the running switches", as
   await page.getByRole("button", { name: "加入并重启" }).click()
   await confirmation.getByRole("button", { name: "保存并重启" }).click()
   await expect(nodeSection).toHaveAccessibleDescription(
-    /@settings\.test · 已连接$/
+    /@settings\.test 已连接$/
   )
   await nodeSection.click()
   await page.getByRole("button", { name: "更换控制面" }).click()
@@ -559,7 +559,7 @@ test("local World settings confirm restart and refresh the running switches", as
   const identity = localNode.getByRole("listitem")
   const address = identity.getByText(/@settings\.test$/)
   const nodeAddress = await address.innerText()
-  const details = identity.getByText(fixture.state.url + " · 已连接", {
+  const details = identity.getByText(fixture.state.url + " 已连接", {
     exact: true,
   })
   await expect(address).toBeVisible()
@@ -661,7 +661,7 @@ test("local World settings confirm restart and refresh the running switches", as
   await page.getByRole("button", { name: "放弃", exact: true }).click()
   // 停止同机控制面后，节点继续运行；再停止节点时只显示注册身份。
   for (const [toggle, expected] of [
-    [server, fixture.state.url + " · 未连接"],
+    [server, fixture.state.url + " 未连接"],
     [node, fixture.state.url],
   ] as const) {
     await toggle.click()
@@ -670,7 +670,7 @@ test("local World settings confirm restart and refresh the running switches", as
     await expect(toggle).not.toBeChecked()
     await expect(save).toHaveCount(0)
     await expect(nodeSection).toHaveAccessibleDescription(
-      nodeAddress + " · 未连接"
+      nodeAddress + " 未连接"
     )
     await nodeSection.click()
     await expect(identity.getByText(expected, { exact: true })).toBeVisible()
@@ -770,7 +770,7 @@ test("imports a World link and manages peer domains", async ({
         token: world.token,
       })
     )
-    const switcher = page.getByRole("button", { name: /studio · 已连接/ })
+    const switcher = page.getByRole("button", { name: /studio 已连接/ })
     await switcher.click()
     await page.getByRole("menuitem", { name: "管理服务器…" }).click()
     const manager = page.getByRole("dialog")
@@ -779,7 +779,7 @@ test("imports a World link and manages peer domains", async ({
     await manager.getByLabel("地址", { exact: true }).fill(fixture.state.url)
     await manager.getByLabel("Token", { exact: true }).fill(fixture.state.token)
     await manager.getByRole("button", { name: "保存并切换" }).click()
-    await page.getByRole("button", { name: "测试服务器 · 已连接" }).click()
+    await page.getByRole("button", { name: "测试服务器 已连接" }).click()
     await page.getByRole("menuitemradio", { name: /studio b@home\.test/ }).click()
     await expect(
       page.getByText("远程工作记录", { exact: true }).first()
@@ -867,12 +867,15 @@ test("World inbound conversations can be filtered, opened, archived and restored
   page,
   fixture,
 }) => {
-  const filter = page.getByRole("button", { name: "按对话来源筛选" })
+  const filter = page.getByRole("button", { name: "对话显示设置" })
   await fixture.openApp(page)
   await expect(
     page.getByRole("textbox", { name: "搜索对话", exact: true })
-  ).toBeVisible()
-  await expect(filter).toHaveCount(0)
+  ).toHaveCount(0)
+  await filter.click()
+  await expect(page.getByRole("menuitemradio", { name: "按目录" })).toBeVisible()
+  await expect(page.getByRole("menuitemradio", { name: "World" })).toHaveCount(0)
+  await page.keyboard.press("Escape")
 
   await fixture.withWorldRuntime(async (world) => {
     const peer = await world.startPeer("sender")
@@ -913,18 +916,26 @@ test("World inbound conversations can be filtered, opened, archived and restored
     await expect(filter).toBeVisible()
     await filter.click()
     await expect(
-      page.getByRole("menuitemradio", { name: "本地对话", checked: true })
+      page.getByRole("menuitemradio", { name: "本地", checked: true })
     ).toBeVisible()
-    await page.getByRole("menuitemradio", { name: "节点来信" }).click()
+    await page.getByRole("menuitemradio", { name: "World", exact: true }).click()
     await expect(filter).toHaveAttribute("aria-expanded", "false")
     await expect(inbound).toBeVisible()
     await expect(local).toHaveCount(0)
+    await page.getByRole("button", { name: "搜索对话", exact: true }).click()
+    const panel = page.getByRole("dialog", { name: "搜索对话", exact: true })
+    const input = panel.getByRole("textbox")
+    await input.fill("验证")
+    await expect(panel.getByRole("link")).toHaveCount(1)
+    await expect(panel.getByRole("link", { name: subject })).toBeVisible()
+    await panel.getByRole("button", { name: "清除搜索", exact: true }).click()
+    await input.press("Escape")
     await filter.click()
     await page.getByRole("menuitemradio", { name: "全部", exact: true }).click()
     await expect(local).toBeVisible()
     await expect(inbound).toBeVisible()
     await filter.click()
-    await page.getByRole("menuitemradio", { name: "节点来信" }).click()
+    await page.getByRole("menuitemradio", { name: "World", exact: true }).click()
 
     const row = page.locator("[data-conversation-id]").filter({ has: inbound })
     await inbound.click()
@@ -993,11 +1004,11 @@ test("a World link with one entry opens remote conversations through a relay ins
     expect(instances).toContain(new URL(dial!).origin)
     const instanceHost = new URL(dial!).host
     const entryHost = new URL(entry).host
-    const connection = page.getByRole("button", { name: "studio · 已连接" })
+    const connection = page.getByRole("button", { name: "studio 已连接" })
     await connection.hover()
     const tooltip = page.locator('[data-slot="tooltip-content"]')
     await expect(tooltip).toBeVisible()
-    await expect(tooltip.getByText("studio · 已连接", { exact: true })).toBeVisible()
+    await expect(tooltip.getByText("studio 已连接", { exact: true })).toBeVisible()
     await expect(
       tooltip.getByText(`中继：${instanceHost}（${entryHost}）`, { exact: true })
     ).toBeVisible()
@@ -1571,7 +1582,7 @@ test("relay onboarding saves one server, reconnects from home and replaces a rev
       await studio.getByText("我的工作站", { exact: true }).evaluate((el) => getComputedStyle(el).color)
     )
     await studio.click()
-    const connected = page.getByRole("button", { name: "我的工作站 · 已连接" })
+    const connected = page.getByRole("button", { name: "我的工作站 已连接" })
     await expect(connected).toBeVisible()
     await expect(page).toHaveURL(/\/s\/[^/#]+$/)
     await connected.click()
@@ -1737,7 +1748,7 @@ test("remote access syncs both relays without reconnecting and survives old rela
       .getByRole("button", { name: "保存并重启" })
       .click()
     await expect(localSection(owner, "远程访问")).toHaveAccessibleDescription(
-      `${world.replacementRelay} · 已连接`
+      `${world.replacementRelay} 已连接`
     )
     await owner.close()
 
@@ -1754,7 +1765,7 @@ test("remote access syncs both relays without reconnecting and survives old rela
       getMessages(reopened).getByText(message, { exact: true })
     ).toBeVisible()
     await expect(
-      reopened.getByRole("button", { name: "studio · 已连接" })
+      reopened.getByRole("button", { name: "studio 已连接" })
     ).toBeVisible()
     expect(replacement.origins().at(-1)).toBe(newRelay)
     expect(replacement.dials.at(-1)?.isClosed()).toBe(false)
@@ -1771,7 +1782,7 @@ test("remote access reconnects after replacing its only relay in World settings"
     const newSocketOrigin = newRelay.replace("http:", "ws:")
     const { dials, origins } = observeRelayDials(page)
     await page.goto(world.link)
-    const connected = page.getByRole("button", { name: "studio · 已连接" })
+    const connected = page.getByRole("button", { name: "studio 已连接" })
     await expect(connected).toBeVisible()
     expect(origins()).toEqual([oldRelay])
     expect(await savedRelayEntries(page)).toEqual([oldRelay])
@@ -1805,7 +1816,7 @@ test("remote access reconnects after replacing its only relay in World settings"
     await expect(page.getByText("serve 已重启", { exact: true })).toBeVisible()
     await expect(connected).toBeVisible()
     await expect(localSection(page, "远程访问")).toHaveAccessibleDescription(
-      `${newRelay} · 已连接`
+      `${newRelay} 已连接`
     )
     const relaySection = localSection(page, "中继节点")
     if ((await relaySection.getAttribute("aria-expanded")) === "false")
@@ -1929,7 +1940,7 @@ test("a removed World node can rejoin using a fresh invitation", async ({
       .getByRole("button", { name: "保存并重启" })
       .click()
     await expect(localSection(page, "本机节点")).toHaveAccessibleDescription(
-      "b@home.test · 已连接"
+      "b@home.test 已连接"
     )
   })
 })

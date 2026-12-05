@@ -13,7 +13,11 @@ import type {
   ListConversationsParams,
   ListConversationsResult,
   ModelSelection,
+  Order,
   RecordCursor,
+  ProjectParams,
+  SetProjectNameParams,
+  ListProjectsParams,
   Session,
   SubmitInputParams,
 } from "../api/protocol.gen"
@@ -27,15 +31,31 @@ const recentConversationLimit = 50
 // ConversationListFilter 是对话列表的搜索词、归档、排序等条件；翻页游标由 queryFn 按页补上
 export type ConversationListFilter = Omit<ListConversationsParams, "cursor">
 
+export const conversationListOrder: Order = {
+  by: "updated_at",
+  direction: "desc",
+}
+
 // 对话列表，按 next_cursor 翻页；条件都在 key 里，换条件就是另一份缓存。切回窗口时重取，带上其他客户端的新建、改名、归档和删除
 export function conversationListOptions(
-  connection: ServerConnection,
-  filter: ConversationListFilter
+  connection: ServerConnection | undefined,
+  filter: ConversationListFilter,
+  nextLimit = filter.limit
 ) {
   return infiniteQueryOptions({
-    queryKey: [connection.getServerID(), "conversations", filter] as const,
+    queryKey: [
+      connection?.getServerID(),
+      "conversations",
+      filter,
+      nextLimit,
+    ] as const,
+    enabled: !!connection,
     queryFn: ({ pageParam }) =>
-      connection.call("conversation/list", { ...filter, cursor: pageParam }),
+      connection!.call("conversation/list", {
+        ...filter,
+        cursor: pageParam,
+        limit: pageParam ? nextLimit : filter.limit,
+      }),
     initialPageParam: undefined as RecordCursor<ConversationID> | undefined,
     getNextPageParam: (page) => page.next_cursor,
     refetchOnWindowFocus: true,
@@ -96,12 +116,42 @@ export function getCachedConversationListEntry(
 }
 
 // 新对话提交第一条输入、分叉、归档、删除、改标题、改 Executor 设置之后，所有条件下的对话列表和对话记录都过期
-function invalidateConversations(
+export function invalidateConversations(
   queryClient: QueryClient,
   connection: ServerConnection
 ): void {
   void queryClient.invalidateQueries({
     queryKey: [connection.getServerID(), "conversations"],
+  })
+}
+
+// 项目列表跟随本台对话的写入、推送、重连和窗口焦点更新。
+export function projectListOptions(
+  connection: ServerConnection,
+  source: ListProjectsParams["source"]
+) {
+  return queryOptions({
+    queryKey: [connection.getServerID(), "conversations", "projects", source],
+    queryFn: () => connection.call("project/list", { source }),
+    refetchOnWindowFocus: true,
+  })
+}
+
+export function renameProjectOptions(connection: ServerConnection) {
+  return mutationOptions({
+    mutationFn: (params: SetProjectNameParams) =>
+      connection.call("project/setName", params),
+    onSuccess: (_result, _params, _onMutateResult, context) =>
+      invalidateConversations(context.client, connection),
+  })
+}
+
+export function deleteProjectOptions(connection: ServerConnection) {
+  return mutationOptions({
+    mutationFn: (params: ProjectParams) =>
+      connection.call("project/delete", params),
+    onSuccess: (_result, _params, _onMutateResult, context) =>
+      invalidateConversations(context.client, connection),
   })
 }
 

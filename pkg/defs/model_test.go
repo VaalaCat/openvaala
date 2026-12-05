@@ -8,6 +8,25 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/defs"
 )
 
+func TestInferHarnessToolProfile(t *testing.T) {
+	for _, tt := range []struct {
+		name, id, upstream string
+		want               defs.HarnessToolProfile
+	}{
+		{"generic", "sonnet", "claude-sonnet", defs.HarnessToolProfileDefault},
+		{"gpt_alias", "GPT-5", "other", defs.HarnessToolProfileCodex},
+		{"codex_upstream", "alias", "vendor/CODEX", defs.HarnessToolProfileCodex},
+		{"gpt4_exclusion", "codex", "GPT-4.1", defs.HarnessToolProfileDefault},
+		{"oss_exclusion", "local-OSS", "gpt-5", defs.HarnessToolProfileDefault},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := defs.InferHarnessToolProfile(tt.id, tt.upstream); got != tt.want {
+				t.Fatalf("profile = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 // TestParseModelRef 检查模型标识解析与重新拼接。
 func TestParseModelRef(t *testing.T) {
 	// 1. 准备合法和缺失服务或模型 ID 的样例。

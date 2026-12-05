@@ -1,14 +1,17 @@
 package acp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -200,7 +203,7 @@ func TestACPModeOptions(t *testing.T) {
 			if len(ready.Options.Others) != 1 || ready.Options.Others[0].ID != "secondary" {
 				t.Errorf("other options = %+v, want only secondary", ready.Options.Others)
 			}
-			if err := l.SetOption(t.Context(), defs.ExternalOptionSelection{Kind: "mode", Value: "code"}); err != nil {
+			if _, err := l.SetOption(t.Context(), defs.ExternalOptionSelection{Kind: "mode", Value: "code"}); err != nil {
 				t.Fatal(err)
 			}
 			updated := event[*externalagent.ExternalOptionsUpdatedEvent](t, l)
@@ -248,6 +251,358 @@ func TestACPReplayAttachmentSuffix(t *testing.T) {
 			}
 			if tc.wantFirstKind == defs.ContentText && (len(parts) != 4 || parts[0].Text.Text != markup || parts[2].Text.Text != "more text") {
 				t.Fatalf("body changed during replay: %+v", parts)
+			}
+		})
+	}
+}
+
+func TestACPReplayMessage(t *testing.T) {
+	senderID, sourceTurn := defs.NewSessionID(), defs.NewTurnID()
+	const body = "message body"
+	notification := defs.SubagentNotification{SourceTurnID: sourceTurn, Status: defs.TurnStatusCompleted}
+	childSender := defs.AgentSender{TaskName: "review", Relation: defs.AgentRelationChild}
+	notificationSender := defs.AgentSender{Relation: defs.AgentRelationChild}
+	agentMessage := prompt.FormatAgentMessage(&defs.Message{
+		From:        &defs.Address{Kind: defs.IdentityAgent, ID: string(senderID)},
+		AgentSender: &childSender,
+		Content:     []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: body}}},
+	})
+	userExample := "For example:\n\n" + agentMessage
+	for _, test := range []struct {
+		name, text, wantBody string
+		sender               *defs.AgentSender
+		notification         *defs.SubagentNotification
+	}{
+		{"completion", prompt.FormatSubagentNotification(senderID, notification, []string{body}), body, &notificationSender, &notification},
+		{"agent message", agentMessage, body, &childSender, nil},
+		{"user with session info", body + "\n\n" + prompt.FormatSessionInfo(defs.Session{ID: defs.NewSessionID()}), body, nil, nil},
+		{"user quotes agent markup", userExample, userExample, nil, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			events := make(chan externalagent.ExternalSessionEvent, 2)
+			session := &acpAgentSession{ctx: t.Context(), events: events, replaying: true}
+			// 1. 从两段 ACP 通知重组完整消息。
+			for _, text := range []string{test.text[:3], test.text[3:]} {
+				notification := sdk.SessionNotification{Update: sdk.SessionUpdate{UserMessageChunk: &sdk.SessionUpdateUserMessageChunk{
+					SessionUpdate: "user_message_chunk", Content: sdk.TextBlock(text),
+				}}}
+				if err := session.SessionUpdate(t.Context(), notification); err != nil {
+					t.Fatal(err)
+				}
+			}
+			session.flushChunk(defs.ReasoningCompleted)
+			if len(events) != 1 {
+				t.Fatalf("got %d events, want one complete message", len(events))
+			}
+			message := (<-events).(*externalagent.ExternalAgentStreamEvent).Event.Item.Message
+			if len(message.Content) != 1 || message.Content[0].Text.Text != test.wantBody {
+				t.Fatalf("body = %+v", message.Content)
+			}
+			if test.sender == nil {
+				if message.From.Kind != defs.IdentityUser || message.AgentSender != nil || message.SubagentNotification != nil {
+					t.Fatalf("user message = %+v", message)
+				}
+				return
+			}
+			if message.From.Kind != defs.IdentityAgent || message.From.ID != string(senderID) ||
+				message.AgentSender == nil || *message.AgentSender != *test.sender ||
+				!reflect.DeepEqual(message.SubagentNotification, test.notification) {
+				t.Fatalf("agent message = %+v", message)
+			}
+		})
+	}
+}
+
+func TestACPToolCallNotifications(t *testing.T) {
+	const imageBlock = `{"type":"content","content":{"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}}`
+	const rawImageBlock = `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}`
+	const dataURL = "data:image/png;base64,iVBORw0KGgo="
+	for _, tt := range []struct {
+		name                string
+		start, update, done string
+		startedName         string
+		toolName, arguments string
+		result              string
+		images              []defs.ImageContent
+		failed              bool
+	}{
+		{
+			name:        "OpenVaala send by Claude title",
+			start:       `{"title":"openvaala: send_message","kind":"other","rawInput":{"session_id":"target","message":"done","mode":"steer"}}`,
+			done:        `{"status":"completed","rawOutput":[{"type":"text","text":"{\"status\":\"accepted\"}"}]}`,
+			startedName: "send_message",
+			toolName:    "send_message",
+			arguments:   `{"message":"done","mode":"steer","session_id":"target"}`,
+			result:      `[{"text":"{\"status\":\"accepted\"}","type":"text"}]`,
+		},
+		{
+			name:        "OpenVaala spawn by name in metadata",
+			start:       `{"title":"Create worker","kind":"other","_meta":{"claudeCode":{"toolName":"mcp__openvaala__spawn_agent"}}}`,
+			update:      `{"rawInput":{"agent_name":"worker","message":"investigate","task_name":"lookup"}}`,
+			done:        `{"status":"completed","rawOutput":{"session_id":"worker-session"}}`,
+			startedName: "spawn_agent",
+			toolName:    "spawn_agent",
+			arguments:   `{"agent_name":"worker","message":"investigate","task_name":"lookup"}`,
+			result:      `{"session_id":"worker-session"}`,
+		},
+		{
+			name:        "OpenVaala wait by prefixed name",
+			start:       `{"title":"mcp__openvaala__wait_agent","rawInput":{"timeout_seconds":10}}`,
+			done:        `{"status":"completed","rawOutput":{"reason":"timeout"}}`,
+			startedName: "wait_agent",
+			toolName:    "wait_agent",
+			arguments:   `{"timeout_seconds":10}`,
+			result:      `{"reason":"timeout"}`,
+		},
+		{
+			name:        "OpenVaala Bash keeps command arguments and result",
+			start:       `{"title":"openvaala: bash","kind":"other","rawInput":{"command":"pwd","wait_seconds":1}}`,
+			done:        `{"status":"completed","rawOutput":{"command_id":"cmd-1","output":"/workspace","status":"exited","exit_code":0}}`,
+			startedName: "bash",
+			toolName:    "bash",
+			arguments:   `{"command":"pwd","wait_seconds":1}`,
+			result:      `{"command_id":"cmd-1","exit_code":0,"output":"/workspace","status":"exited"}`,
+		},
+		{
+			name:        "OpenVaala Read keeps file arguments and result",
+			start:       `{"title":"openvaala: read_file","kind":"other","rawInput":{"path":"notes.txt","limit":1}}`,
+			done:        `{"status":"completed","rawOutput":{"content":"1: hello","eof":true}}`,
+			startedName: "read_file",
+			toolName:    "read_file",
+			arguments:   `{"limit":1,"path":"notes.txt"}`,
+			result:      `{"content":"1: hello","eof":true}`,
+		},
+		{
+			name:        "Claude Read parameters arrive in an update",
+			start:       `{"title":"Read File","kind":"read","rawInput":{}}`,
+			update:      `{"title":"Read notes.txt (2 - 3)","rawInput":{"file_path":"notes.txt","offset":2,"limit":2}}`,
+			done:        `{"status":"completed","rawOutput":"     2\tone\n     3\ttwo"}`,
+			startedName: "Read File",
+			toolName:    "read_file",
+			arguments:   `{"limit":2,"offset":2,"path":"notes.txt"}`,
+			result:      `{"content":"2: one\n3: two","path":"notes.txt"}`,
+		},
+		{
+			name:        "Claude Read stores one image even when raw output repeats it",
+			start:       `{"title":"Read icon.png","kind":"read","rawInput":{"file_path":"icon.png"}}`,
+			done:        `{"status":"completed","content":[` + imageBlock + `],"rawOutput":[` + rawImageBlock + `]}`,
+			startedName: "read_file",
+			toolName:    "read_file",
+			arguments:   `{"path":"icon.png"}`,
+			result:      `{"mime_type":"image/png","path":"icon.png"}`,
+			images:      []defs.ImageContent{{DataURL: dataURL, Alt: "icon.png"}},
+		},
+		{
+			name:        "Claude Edit uses metadata and preserves the raw edit parameters",
+			start:       `{"title":"Edit notes.txt","kind":"edit","rawInput":{"file_path":"notes.txt","old_string":"before","new_string":"after"},"_meta":{"claudeCode":{"toolName":"Edit"}}}`,
+			done:        `{"status":"completed","rawOutput":"Updated notes.txt"}`,
+			startedName: "edit_file",
+			toolName:    "edit_file",
+			arguments:   `{"new_string":"after","old_string":"before","path":"notes.txt"}`,
+			result:      `"Updated notes.txt"`,
+		},
+		{
+			name:        "Claude Write starts without a path",
+			start:       `{"title":"Preparing file…","kind":"edit","rawInput":{},"_meta":{"claudeCode":{"toolName":"Write"}}}`,
+			update:      `{"title":"Write draft.txt","rawInput":{"path":"draft.txt","content":"draft"}}`,
+			done:        `{"status":"failed","content":[{"type":"content","content":{"type":"text","text":"Permission denied: fixture"}}]}`,
+			startedName: "write_file",
+			toolName:    "write_file",
+			arguments:   `{"content":"draft","path":"draft.txt"}`,
+			result:      `[{"content":{"text":"Permission denied: fixture","type":"text"},"type":"content"}]`,
+			failed:      true,
+		},
+		{
+			name:        "Claude MultiEdit preserves the list of changes",
+			start:       `{"title":"MultiEdit notes.txt","kind":"edit","rawInput":{"file_path":"notes.txt","edits":[{"old_string":"before","new_string":"after"}]},"_meta":{"claudeCode":{"toolName":"MultiEdit"}}}`,
+			done:        `{"status":"completed","rawOutput":"Updated notes.txt"}`,
+			startedName: "edit_file",
+			toolName:    "edit_file",
+			arguments:   `{"edits":[{"new_string":"after","old_string":"before"}],"path":"notes.txt"}`,
+			result:      `"Updated notes.txt"`,
+		},
+		{
+			name:        "Edit kind and English title do not imply a Claude tool",
+			start:       `{"title":"Edit notes.txt","kind":"edit","rawInput":{"file_path":"notes.txt"}}`,
+			done:        `{"status":"completed","rawOutput":"Custom result"}`,
+			startedName: "Edit notes.txt",
+			toolName:    "Edit notes.txt",
+			arguments:   `{"file_path":"notes.txt"}`,
+			result:      `"Custom result"`,
+		},
+		{
+			name:        "generic tool keeps text and images from an earlier update",
+			start:       `{"title":"Capture preview","kind":"other","rawInput":{}}`,
+			update:      `{"content":[` + imageBlock + `,{"type":"content","content":{"type":"text","text":"preview ready"}}]}`,
+			done:        `{"status":"completed"}`,
+			startedName: "Capture preview",
+			toolName:    "Capture preview",
+			arguments:   `{}`,
+			result:      `[{"content":{"text":"preview ready","type":"text"},"type":"content"}]`,
+			images:      []defs.ImageContent{{DataURL: dataURL}},
+		},
+		{
+			name:        "generic tool keeps its raw text without the repeated image block",
+			start:       `{"title":"Capture elsewhere","kind":"other","rawInput":{}}`,
+			done:        `{"status":"completed","content":[` + imageBlock + `],"rawOutput":[{"type":"text","text":"ready"},` + rawImageBlock + `]}`,
+			startedName: "Capture elsewhere",
+			toolName:    "Capture elsewhere",
+			arguments:   `{}`,
+			result:      `[{"text":"ready","type":"text"}]`,
+			images:      []defs.ImageContent{{DataURL: dataURL}},
+		},
+		{
+			name:        "Claude Bash reports output as ACP content",
+			start:       `{"title":"pwd","kind":"execute","rawInput":{"command":"pwd","description":"Print working directory"}}`,
+			done:        "{\"status\":\"completed\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"```console\\n/workspace\\n```\"}}]}",
+			startedName: "bash",
+			toolName:    "bash",
+			arguments:   `{"command":"pwd","description":"Print working directory"}`,
+			result:      `{"output":"/workspace","status":"exited"}`,
+		},
+		{
+			name:        "Claude Bash failure keeps output without guessing exit code",
+			start:       `{"title":"false","kind":"execute","rawInput":{"command":"false"},"_meta":{"claudeCode":{"toolName":"Bash"}}}`,
+			done:        `{"status":"failed","rawOutput":"command failed"}`,
+			startedName: "bash",
+			toolName:    "bash",
+			arguments:   `{"command":"false"}`,
+			result:      `{"output":"command failed","status":"failed"}`,
+			failed:      true,
+		},
+		{
+			name:        "Claude Glob keeps the shared search parameters",
+			start:       `{"title":"Find Markdown","kind":"search","rawInput":{"path":"docs","pattern":"*.md"},"_meta":{"claudeCode":{"toolName":"Glob"}}}`,
+			done:        `{"status":"completed","rawOutput":"docs/start.md"}`,
+			startedName: "glob",
+			toolName:    "glob",
+			arguments:   `{"path":"docs","pattern":"*.md"}`,
+			result:      `"docs/start.md"`,
+		},
+		{
+			name:        "Claude Grep keeps the readable title and original result",
+			start:       `{"title":"grep -c example","kind":"search","rawInput":{"pattern":"example","output_mode":"count"},"_meta":{"claudeCode":{"toolName":"Grep"}}}`,
+			done:        `{"status":"completed","rawOutput":"notes.txt:2"}`,
+			startedName: "grep -c example",
+			toolName:    "grep -c example",
+			arguments:   `{"output_mode":"count","pattern":"example"}`,
+			result:      `"notes.txt:2"`,
+		},
+		{
+			name:        "Claude PowerShell is not Bash",
+			start:       `{"title":"Get-Location","kind":"execute","rawInput":{"command":"Get-Location"},"_meta":{"claudeCode":{"toolName":"PowerShell"}}}`,
+			done:        `{"status":"completed","rawOutput":"C:\\workspace"}`,
+			startedName: "Get-Location",
+			toolName:    "Get-Location",
+			arguments:   `{"command":"Get-Location"}`,
+			result:      `"C:\\workspace"`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			events := make(chan externalagent.ExternalSessionEvent, 4)
+			session := &acpAgentSession{ctx: t.Context(), events: events, turnID: "turn-1"}
+			send := func(kind, fields string) {
+				t.Helper()
+				var notification sdk.SessionNotification
+				payload := `{"sessionId":"agent-session","update":{"sessionUpdate":"` + kind + `","toolCallId":"tool-1",` + fields[1:] + `}`
+				if err := json.Unmarshal([]byte(payload), &notification); err != nil {
+					t.Fatal(err)
+				}
+				if err := session.SessionUpdate(t.Context(), notification); err != nil {
+					t.Fatal(err)
+				}
+			}
+			send("tool_call", tt.start)
+			if tt.update != "" {
+				send("tool_call_update", tt.update)
+			}
+			send("tool_call_update", tt.done)
+
+			if len(events) != 3 {
+				t.Fatalf("got %d events, want started call, completed call and result", len(events))
+			}
+			started := (<-events).(*externalagent.ExternalAgentStreamEvent).Event
+			completed := (<-events).(*externalagent.ExternalAgentStreamEvent).Event
+			result := (<-events).(*externalagent.ExternalAgentStreamEvent).Event
+			if started.Type != agent.AgentEventItemStarted || started.Item.ToolCall.Name != tt.startedName {
+				t.Fatalf("started tool: %s %+v", started.Type, started.Item.ToolCall)
+			}
+			call := completed.Item.ToolCall
+			if completed.Type != agent.AgentEventItemCompleted || completed.Item.ID != started.Item.ID ||
+				call.Status != defs.ToolCallReady || call.Name != tt.toolName || call.Arguments != tt.arguments {
+				t.Fatalf("completed tool: %s %+v", completed.Type, call)
+			}
+			got := result.Item.ToolResult
+			if result.Type != agent.AgentEventItemCompleted || got.CallID != call.CallID || string(got.Content) != tt.result ||
+				(got.Error != nil) != tt.failed {
+				t.Fatalf("tool result: %s %s (error: %+v)", result.Type, got.Content, got.Error)
+			}
+			if !slices.EqualFunc(got.Images, tt.images, func(got *defs.ImageContent, want defs.ImageContent) bool {
+				return got != nil && *got == want
+			}) {
+				t.Fatalf("tool result images = %+v, want %+v", got.Images, tt.images)
+			}
+		})
+	}
+}
+
+func TestACPAutonomousTurn(t *testing.T) {
+	const started = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"remote","update":{"sessionUpdate":"async_task_spawned","asyncTaskId":"autonomous-turn-1","name":"Claude is working","taskType":"turn","description":"Claude Code started a turn without a prompt.","showInTranscript":false,"canStop":true}}}`
+	const chunk = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"remote","update":{"sessionUpdate":"agent_message_chunk","messageId":"msg-1","content":{"type":"text","text":"Background reply"}}}}`
+	for _, tc := range []struct {
+		state      string
+		promptTurn defs.TurnID
+		want       defs.TurnStatus
+	}{
+		{state: "completed", want: defs.TurnStatusCompleted},
+		{state: "failed", want: defs.TurnStatusFailed},
+		{state: "cancelled", want: defs.TurnStatusInterrupted},
+		{state: "stopped", want: defs.TurnStatusInterrupted},
+		{state: "completed", promptTurn: "prompt-turn"},
+	} {
+		t.Run(tc.state+"/"+string(tc.promptTurn), func(t *testing.T) {
+			events := make(chan externalagent.ExternalSessionEvent, 8)
+			session := &acpAgentSession{
+				ctx:       t.Context(),
+				events:    events,
+				sessionID: "remote",
+				turnID:    tc.promptTurn,
+			}
+			end := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"remote","update":{"sessionUpdate":"async_task_state_update","asyncTaskId":"autonomous-turn-1","state":"` + tc.state + `"}}}`
+			reader := &notificationReader{scanner: bufio.NewScanner(strings.NewReader(strings.Join([]string{started, chunk, end}, "\n"))), session: session}
+			if data, err := io.ReadAll(reader); err != nil || len(data) != 0 {
+				t.Fatalf("SDK input = %s, %v", data, err)
+			}
+			close(events)
+			turnID := tc.promptTurn
+			if turnID == "" {
+				start, ok := (<-events).(*externalagent.ExternalTurnStartedEvent)
+				if !ok || start.TurnID == "" {
+					t.Fatalf("missing autonomous turn start: %v", start)
+				}
+				turnID = start.TurnID
+			}
+			phases := []agent.AgentEventType{agent.AgentEventItemStarted, agent.AgentEventItemDelta}
+			if tc.promptTurn == "" {
+				phases = append(phases, agent.AgentEventItemCompleted)
+			}
+			for _, phase := range phases {
+				e, ok := (<-events).(*externalagent.ExternalAgentStreamEvent)
+				if !ok || e.Event.Type != phase || e.TurnID != turnID {
+					t.Fatalf("stream event = %+v, want %s for %s", e, phase, turnID)
+				}
+				if phase == agent.AgentEventItemDelta && e.Event.Delta.Text != "Background reply" {
+					t.Fatalf("wrong reply: %+v", e.Event.Delta)
+				}
+			}
+			if tc.promptTurn == "" {
+				end, ok := (<-events).(*externalagent.ExternalTurnFinishedEvent)
+				if !ok || end.TurnID != turnID || end.Status != tc.want {
+					t.Fatalf("end event = %+v, want %s for %s", end, tc.want, turnID)
+				}
+			}
+			if e := <-events; e != nil {
+				t.Fatalf("unexpected event: %+v", e)
 			}
 		})
 	}
@@ -326,7 +681,7 @@ func TestACPTurn(t *testing.T) {
 			}
 			if tc == "updates" {
 				for _, choice := range []defs.ExternalOptionSelection{{Kind: "mode", Value: "code"}, {Kind: "model", Value: "large"}} {
-					if err := l.SetOption(t.Context(), choice); err != nil {
+					if _, err := l.SetOption(t.Context(), choice); err != nil {
 						t.Fatal(err)
 					}
 				}

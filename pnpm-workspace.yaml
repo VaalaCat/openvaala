@@ -9,3 +9,8 @@ allowBuilds:
 
 patchedDependencies:
   remend@1.4.0: patches/remend@1.4.0.patch
+
+packageExtensions:
+  remend@1.4.0:
+    dependencies:
+      mdast-util-from-markdown: 2.1.0

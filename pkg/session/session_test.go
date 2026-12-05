@@ -28,6 +28,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/executor"
+	"github.com/VaalaCat/openvaala/pkg/executor/tools"
 	"github.com/VaalaCat/openvaala/pkg/hook"
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/storage"
@@ -41,6 +42,7 @@ import (
 
 // TestSession 检查输入按顺序执行、steer 并进活动 Turn、中断后未读 steer 重投、WaitSteer、修复 running Turn、失败和停止。
 func TestSession(t *testing.T) {
+	t.Parallel()
 	// 1. 列出排队、steer、WaitSteer、中断、停止、修复和终态保存失败场景。
 	tests := []struct {
 		name string
@@ -441,6 +443,7 @@ func TestSessionInputID(t *testing.T) {
 
 // TestSessionInputQueues 检查用户输入先于 Agent 消息、interrupt 插队、根 Session 中断后暂停 Agent 消息、Agent 消息合批和未读 steer 重投。
 func TestSessionInputQueues(t *testing.T) {
+	t.Parallel()
 	// 1. 准备挂住模型、查询队列和暂停 Agent 消息的测试操作。
 	// holdActiveTurn 让活动 Turn 停在模型流式输出中：它被取消后不会再取走给后续 Turn 准备的回复。
 	holdActiveTurn := func(t *testing.T, h *sessionHarness) {
@@ -1261,6 +1264,70 @@ func TestSessionModelSelection(t *testing.T) {
 	}
 }
 
+func TestSessionSwitchesHarnessToolProfile(t *testing.T) {
+	for _, tt := range []struct {
+		name                        string
+		firstProfile, secondProfile defs.HarnessToolProfile
+		firstTools, secondTools     []string
+	}{
+		{"default_to_codex", defs.HarnessToolProfileDefault, defs.HarnessToolProfileCodex, []string{"edit_file", "write_file"}, []string{"apply_patch"}},
+		{"codex_to_default", defs.HarnessToolProfileCodex, defs.HarnessToolProfileDefault, []string{"apply_patch"}, []string{"edit_file", "write_file"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newSessionHarness(t)
+			h.models[testDefaultModelRef].HarnessToolProfile = tt.firstProfile
+			h.models[testOtherModelRef].HarnessToolProfile = tt.secondProfile
+			work := newLocalSessionEnvironments(t)[0].GetWorkspace()
+			patch, err := tools.NewApplyPatchTool(tools.NewApplyPatchToolOpt(work))
+			if err != nil {
+				t.Fatal(err)
+			}
+			edit, err := tools.NewEditFileTool(tools.NewEditFileToolOpt(work))
+			if err != nil {
+				t.Fatal(err)
+			}
+			write, err := tools.NewWriteFileTool(tools.NewWriteFileToolOpt(work))
+			if err != nil {
+				t.Fatal(err)
+			}
+			environment, err := executor.NewExecutionEnvironment(executor.NewExecutionEnvironmentOpt("local", "", work, patch, edit, write))
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.environments = []executor.ExecutionEnvironment{environment}
+			h.start(t, nil, true)
+			h.submit(t, session.SessionInputModeNormal, "first")
+			first := h.nextModelBody(t)
+			if err := h.session.SelectModel(t.Context(), defs.ModelSelection{Ref: testOtherModelRef}); err != nil {
+				t.Fatal(err)
+			}
+			h.submit(t, session.SessionInputModeNormal, "second")
+			h.model.replies <- modelReply{text: "first reply"}
+			second := h.nextModelBody(t)
+			h.model.replies <- modelReply{text: "second reply"}
+			for _, request := range []struct {
+				body map[string]any
+				want []string
+			}{{first, tt.firstTools}, {second, tt.secondTools}} {
+				var names []string
+				for _, entry := range request.body["tools"].([]any) {
+					name := entry.(map[string]any)["function"].(map[string]any)["name"].(string)
+					switch name {
+					case "apply_patch", "edit_file", "write_file":
+						names = append(names, name)
+					}
+				}
+				slices.Sort(names)
+				if !slices.Equal(names, request.want) {
+					t.Fatalf("%s tools = %v, want %v", request.body["model"], names, request.want)
+				}
+			}
+			h.nextTurnFinished(t)
+			h.nextTurnFinished(t)
+		})
+	}
+}
+
 // TestSessionModelChangeAfterRestart 检查重启后换了模型时，第二轮日志里有 ModelChange，没换时没有。
 func TestSessionModelChangeAfterRestart(t *testing.T) {
 	// 1. 分别准备重启后沿用模型和换模型。
@@ -1490,6 +1557,7 @@ func TestSessionTurnOpeningEnvironments(t *testing.T) {
 
 // TestSessionCommands 检查后台命令跨 Turn 保留、中断 Turn 不停命令、父子 Session 互相看不到命令、Session 停止时结束命令进程。
 func TestSessionCommands(t *testing.T) {
+	t.Parallel()
 	// 1. 准备跨轮命令、中断 Turn、父子隔离和 Session 停止场景。
 	tests := []struct {
 		name string
@@ -1762,6 +1830,7 @@ func TestSessionCompactionWithResponses(t *testing.T) {
 
 // TestSessionContextUsageRecovery 检查重开存储后的首次模型请求先恢复报告，再决定是否自动压缩。
 func TestSessionContextUsageRecovery(t *testing.T) {
+	t.Parallel()
 	// 1. 覆盖有效报告、最近报告缺失、最新响应无用量和明确模型切换。
 	for _, tt := range []struct {
 		name                                                string
@@ -1787,7 +1856,7 @@ func TestSessionContextUsageRecovery(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				query, mutation, err := dao.NewDAO(dao.NewDAOOpt(database.Record(), logs))
+				query, mutation, err := dao.NewDAO(dao.NewDAOOpt(database.Record(), logs, database.Log()))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -2523,7 +2592,7 @@ func openSessionDAO(t *testing.T) (dao.Query, dao.Mutation) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	query, mutation, err := dao.NewDAO(dao.NewDAOOpt(database.Record(), logs))
+	query, mutation, err := dao.NewDAO(dao.NewDAOOpt(database.Record(), logs, database.Log()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3159,6 +3228,7 @@ func TestSessionPendingContextItems(t *testing.T) {
 
 // TestSessionCompactContext 检查手动压缩：没历史时不请求模型、忙时返回 ErrSessionBusy、只压缩的 Turn 不写模型变更。
 func TestSessionCompactContext(t *testing.T) {
+	t.Parallel()
 	// 1. 准备检查忙的辅助函数，以及空历史、有活动 Turn、有排队输入和换模型场景。
 	requireBusy := func(t *testing.T, h *sessionHarness) {
 		t.Helper()
@@ -3544,6 +3614,7 @@ func TestSessionRecoveryFailureStopsBeforeNextTurn(t *testing.T) {
 
 // TestSessionPendingInputOperations 检查完整用户输入组的移动、取回、消费与打断同批处理。
 func TestSessionPendingInputOperations(t *testing.T) {
+	t.Parallel()
 	// 1. 按场景运行公开队列操作。
 	for _, test := range []struct {
 		name string
@@ -3760,6 +3831,7 @@ func (m *blockingInputMutation) AppendItems(ctx context.Context, conversationID 
 
 // TestSessionDurableInput 检查保存失败、InputID 去重及 Skill 组顺序都由 Session checkpoint 保留。
 func TestSessionDurableInput(t *testing.T) {
+	t.Parallel()
 	// 1. 对照 checkpoint 写入失败和可重试输入两种场景。
 	tests := []struct {
 		name       string

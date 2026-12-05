@@ -105,6 +105,7 @@ test.describe("pagination", () => {
     ;({ longConversationID } = await fixture.seed({
       conversations: seededConversations,
       longConversationTurns,
+      directory: fixture.state.workspaceDirectory,
     }))
   })
 
@@ -113,7 +114,12 @@ test.describe("pagination", () => {
     { tag: "@p1" },
     async ({ page, fixture }) => {
       // 1. 第一页只有一部分预置对话。
+      await page.setViewportSize({ width: 1280, height: 320 })
       await fixture.openApp(page)
+      await page
+        .getByRole("button", { name: "对话显示设置", exact: true })
+        .click()
+      await page.getByRole("menuitemradio", { name: "按时间" }).click()
       const seeded = page.getByRole("link", { name: /^预置对话 \d{3}/ })
       await expect(seeded.first()).toBeVisible()
       expect(await seeded.count()).toBeLessThan(seededConversations)
@@ -129,6 +135,44 @@ test.describe("pagination", () => {
       await expect(seeded.last()).toContainText("预置对话 001")
     }
   )
+
+  test("directory_sidebar_loads_one_page_per_click", async ({
+    page,
+    fixture,
+  }) => {
+    let nextPageRequests = 0
+    page.on("websocket", (socket) =>
+      socket.on("framesent", ({ payload }) => {
+        const request = JSON.parse(String(payload))
+        if (request.method === "conversation/list" && request.params?.cursor)
+          nextPageRequests++
+      })
+    )
+    await fixture.openApp(page)
+    const showMore = page.getByRole("button", { name: "显示更多", exact: true })
+    const seeded = page.getByRole("link", { name: /^预置对话 \d{3}/ })
+    await expect(showMore).toBeInViewport()
+    // 1. 第一页只有 5 条，其中包括长对话；不会自动请求下一页。
+    await expect(seeded).toHaveCount(4)
+    expect(nextPageRequests).toBe(0)
+    // 2. 点一次后只多 20 条，命中同一个项目。
+    await showMore.click()
+    await expect(seeded).toHaveCount(24)
+    expect(nextPageRequests).toBe(1)
+
+    // 3. 搜索面板单独续页，不受侧栏已加载的页数影响。
+    await page.getByRole("button", { name: "搜索对话", exact: true }).click()
+    const panel = page.getByRole("dialog", { name: "搜索对话", exact: true })
+    await panel.getByRole("textbox").fill("预置对话")
+    const results = panel.getByRole("link", { name: /^预置对话 \d{3}/ })
+    await expect(results).toHaveCount(50)
+    await expect(async () => {
+      await results.last().hover()
+      await page.mouse.wheel(0, 10_000)
+      await expect(results).toHaveCount(seededConversations, { timeout: 1_000 })
+    }).toPass()
+    await expect(results.last()).toHaveAccessibleName("预置对话 001")
+  })
 
   test(
     "message_history_keeps_first_visible_item_when_loading_earlier",

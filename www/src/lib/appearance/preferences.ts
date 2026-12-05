@@ -25,8 +25,8 @@ export type AppearancePreferences = {
 export const defaultAppearance: AppearancePreferences = {
   mode: "system",
   theme: "stone",
-  bodyFont: "noto-serif",
-  headingFont: "jetbrains-mono",
+  bodyFont: "system",
+  headingFont: "system",
   body: { fontSize: 14, lineHeight: 24, paragraphSpacing: 12 },
   code: { fontSize: 12, lineHeight: 20, paddingX: 12, paddingY: 8 },
   terminal: { fontSize: 13, lineHeight: 1.1, letterSpacing: 0, padding: 8 },
@@ -127,14 +127,18 @@ onSet($appearance, ({ newValue }) => {
 export function initializeAppearance(): void {
   // 1. 订阅本机偏好和系统明暗变化。
   const media = window.matchMedia("(prefers-color-scheme: dark)")
+  const themeColor = document.querySelector<HTMLMetaElement>(
+    'meta[name="theme-color"]'
+  )!
+  const colorScheme = document.querySelector<HTMLMetaElement>(
+    'meta[name="color-scheme"]'
+  )!
   const applyAppearance = () => {
     const { mode, theme, bodyFont, headingFont, body, code, terminal } =
       $appearance.get()
     const root = document.documentElement
-    root.classList.toggle(
-      "dark",
-      mode === "dark" || (mode === "system" && media.matches)
-    )
+    const dark = mode === "dark" || (mode === "system" && media.matches)
+    root.classList.toggle("dark", dark)
     root.dataset.theme = theme
     root.dataset.bodyFont = bodyFont
     root.dataset.headingFont = headingFont
@@ -149,10 +153,16 @@ export function initializeAppearance(): void {
     root.style.setProperty("--code-padding-x", `${code.paddingX}px`)
     root.style.setProperty("--code-padding-y", `${code.paddingY}px`)
     root.style.setProperty("--terminal-padding", `${terminal.padding}px`)
+
+    // 2. 同步页面背景和明暗模式给浏览器。
+    colorScheme.content = dark ? "dark" : "light"
+    themeColor.content = getThemeColorHex(
+      getComputedStyle(document.body).backgroundColor
+    )
   }
   media.addEventListener("change", applyAppearance)
   $appearance.subscribe(applyAppearance)
-  // 2. 同步其他标签页保存或清除的外观。
+  // 3. 同步其他标签页保存或清除的外观。
   window.addEventListener("storage", (event) => {
     if (event.key === "openvaala.appearance" || event.key === null)
       $appearance.set(
@@ -163,6 +173,22 @@ export function initializeAppearance(): void {
   })
 }
 
+// 将页面底色转换成浏览器界面可读取的 sRGB 十六进制颜色。
+export function getThemeColorHex(color: string): string {
+  // 1. 绘制一个像素后读取三个 sRGB 通道。
+  const canvas = document.createElement("canvas")
+  canvas.width = canvas.height = 1
+  const context = canvas.getContext("2d")
+  if (!context) return ""
+  context.fillStyle = color
+  context.fillRect(0, 0, 1, 1)
+  const rgb = context.getImageData(0, 0, 1, 1).data.slice(0, 3)
+  return (
+    "#" +
+    Array.from(rgb, (channel) => channel.toString(16).padStart(2, "0")).join("")
+  )
+}
+
 // 桌面左栏是否展开？收起时只显示图标
 export const $isSidebarOpen = persistentAtom<boolean>(
   "openvaala.sidebarOpen",
@@ -171,13 +197,16 @@ export const $isSidebarOpen = persistentAtom<boolean>(
 )
 
 // RightPanelTab 是对话页右栏的页签
-export type RightPanelTab = "agents" | "context" | "turns" | "rpc" | "debug"
+export type RightPanelTab =
+  "agents" | "context" | "turns" | "rpc" | "debug" | "files" | "changes"
 const rightPanelTabs: readonly RightPanelTab[] = [
   "agents",
   "context",
   "turns",
   "rpc",
   "debug",
+  "files",
+  "changes",
 ]
 
 // 右栏上次打开的页签；换对话、进子 Session 页时保留

@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"cmp"
 	"fmt"
 	"reflect"
 	"regexp"
@@ -27,13 +28,14 @@ func (d *Desktop) loadExecutorConfigs() {
 	}
 	d.executorConfigsLoading = true
 	client := d.client
+	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 	d.tasks.Go(func() {
-		configs, err := client.ListExecutorConfigs(d.ctx)
+		configs, err := client.ListExecutorConfigs(ctx)
 		if d.window == nil {
 			return
 		}
 		d.window.Update(func() {
-			if d.closed || d.client != client {
+			if !d.isForegroundServerRequest(server, foreground) {
 				return
 			}
 			d.executorConfigsLoading = false
@@ -68,13 +70,14 @@ func (d *Desktop) loadSSHConfigHosts() {
 		return
 	}
 	client := d.client
+	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 	d.tasks.Go(func() {
-		hosts, err := client.ListSSHConfigHosts(d.ctx)
+		hosts, err := client.ListSSHConfigHosts(ctx)
 		if d.window == nil {
 			return
 		}
 		d.window.Update(func() {
-			if d.closed || d.client != client {
+			if !d.isForegroundServerRequest(server, foreground) {
 				return
 			}
 			d.sshConfigHostsLoaded = true
@@ -160,11 +163,14 @@ func (d *Desktop) applySSHConfigHost(alias string) {
 // executorsSettingsView 绘制设置 → Executor 页：内置只读项、可编辑 SSH 项以及下方 SSH 编辑表单。
 func (d *Desktop) executorsSettingsView(c *ui.Context) {
 	// 1. 展示配置读取错误与加载提示。
+	if d.executorsError != nil {
+		d.errorMessageView(c, d.executorsError)
+	}
 	if d.executorConfigsError != nil {
 		d.errorMessageView(c, d.executorConfigsError)
 	}
 	if len(d.executors) == 0 && len(d.executorConfigs) == 0 {
-		if d.executorsLoading || d.executorConfigsLoading {
+		if d.executorsRead != nil || d.executorConfigsLoading {
 			kit.InlineHint(c, d.t("loading"), true)
 			return
 		}
@@ -193,7 +199,7 @@ func (d *Desktop) executorsSettingsView(c *ui.Context) {
 					}
 					row := kit.ListRow(c.Key("executor-ssh:"+cfg.ID), kit.ListRowOpt{
 						Title:       cfg.ID,
-						Description: strings.Join(descParts, " · "),
+						Description: strings.Join(descParts, "  "),
 						Selected:    cfg.ID == editingID,
 						Trailing: func() {
 							kit.Badge(c, "SSH", kit.BadgeAccent)
@@ -366,13 +372,18 @@ func (d *Desktop) saveExecutor() {
 	d.executorSaving = true
 	d.executorError = nil
 	client := d.client
+	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 	d.tasks.Go(func() {
-		result, err := client.SetExecutor(d.ctx, cfg)
+		result, err := client.SetExecutor(ctx, cfg)
 		if d.window == nil {
 			return
 		}
 		d.window.Update(func() {
-			if d.closed || d.client != client {
+			if err == nil && d.isPooledServer(server) {
+				server.executorsRequested = false
+				d.loadExecutors(server)
+			}
+			if !d.isForegroundServerRequest(server, foreground) {
 				return
 			}
 			d.executorSaving = false
@@ -384,7 +395,6 @@ func (d *Desktop) saveExecutor() {
 			d.executorDraft = savedDraft
 			d.executorBaseline = cloneExecutorDraft(savedDraft)
 			clear(d.skillCatalogs)
-			d.loadExecutors()
 			d.loadExecutorConfigs()
 			detail := ""
 			if len(result.PendingConversationIDs) > 0 {

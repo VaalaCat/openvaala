@@ -2,7 +2,6 @@ package desktop
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -15,6 +14,7 @@ import (
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
+	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/VaalaCat/openvaala/pkg/storage"
@@ -80,27 +80,6 @@ func TestGetErrorMessage(t *testing.T) {
 	d.preferences.Language = "en"
 	if got := d.getErrorMessage(runtimeclient.ErrConnectionLost); !strings.Contains(got, "connection") {
 		t.Fatalf("english message=%q", got)
-	}
-}
-
-// TestMarshalJSONView 检查 JSON 视图不转义 HTML 字符，原始 JSON 保留原字节并缩进。
-func TestMarshalJSONView(t *testing.T) {
-	for _, tt := range []struct {
-		name    string
-		value   any
-		want    string
-		wantErr bool
-	}{
-		{"raw message keeps ampersand", json.RawMessage(`{"command":"echo a && ls <dir>"}`), "{\n  \"command\": \"echo a && ls <dir>\"\n}", false},
-		{"struct is not escaped", map[string]string{"text": "a & b < c"}, "{\n  \"text\": \"a & b < c\"\n}", false},
-		{"invalid raw message", json.RawMessage(`{"a":`), "", true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := marshalJSONView(tt.value)
-			if (err != nil) != tt.wantErr || string(got) != tt.want {
-				t.Fatalf("got %q, %v; want %q, error=%v", got, err, tt.want, tt.wantErr)
-			}
-		})
 	}
 }
 
@@ -248,11 +227,11 @@ func TestGetWorkLocationLabel(t *testing.T) {
 		want                      string
 	}{
 		{"no directory", "local", "", 16, "local"},
-		{"directory name", "local", "/work/project", 16, "local · project"},
-		{"truncated", "sandbox", "/work/a-very-long-directory-name", 10, "sandbox · a-very-lo…"},
-		{"not truncated at limit", "local", "/work/0123456789", 10, "local · 0123456789"},
-		{"unlimited", "local", "/work/a-very-long-directory-name", 0, "local · a-very-long-directory-name"},
-		{"chinese name", "local", "/work/中文项目目录名字很长很长", 6, "local · 中文项目目…"},
+		{"directory name", "local", "/work/project", 16, "local  project"},
+		{"truncated", "sandbox", "/work/a-very-long-directory-name", 10, "sandbox  a-very-lo…"},
+		{"not truncated at limit", "local", "/work/0123456789", 10, "local  0123456789"},
+		{"unlimited", "local", "/work/a-very-long-directory-name", 0, "local  a-very-long-directory-name"},
+		{"chinese name", "local", "/work/中文项目目录名字很长很长", 6, "local  中文项目目…"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := getWorkLocationLabel(tt.executor, tt.directory, tt.max); got != tt.want {
@@ -356,8 +335,8 @@ func TestGetUniqueTitles(t *testing.T) {
 		want   []string
 	}{
 		{"no titles", nil, []string{}},
-		{"all different", []string{"local · a", "local · b"}, []string{"local · a", "local · b"}},
-		{"two the same", []string{"local · 001", "local · 001"}, []string{"local · 001", "local · 001 (2)"}},
+		{"all different", []string{"local  a", "local  b"}, []string{"local  a", "local  b"}},
+		{"two the same", []string{"local  001", "local  001"}, []string{"local  001", "local  001 (2)"}},
 		{"three the same around another", []string{"x", "y", "x", "x"}, []string{"x", "y", "x (2)", "x (3)"}},
 		{"explicit suffix is taken", []string{"x", "x (2)", "x"}, []string{"x", "x (2)", "x (3)"}},
 	} {
@@ -580,6 +559,65 @@ func TestParseRemoteServerInput(t *testing.T) {
 			}
 			if input.URL != tt.wantURL || input.Token != tt.wantToken || input.DefaultName != tt.wantDefault || input.ExtractedToken != tt.wantExtracted {
 				t.Fatalf("got (%q, %q, %q, %v), want (%q, %q, %q, %v)", input.URL, input.Token, input.DefaultName, input.ExtractedToken, tt.wantURL, tt.wantToken, tt.wantDefault, tt.wantExtracted)
+			}
+		})
+	}
+}
+
+// TestSidebarProjectOrder 检查真实项目键和自动、手动顺序。
+func TestSidebarProjectOrder(t *testing.T) {
+	a, b := &serverConnection{serverID: "a"}, &serverConnection{serverID: "b"}
+	projects := []sidebarProject{
+		{a, runtimeprotocol.Project{Name: "first", ExecutorID: "local", Directory: "/same", LatestUpdatedAt: 20}},
+		{b, runtimeprotocol.Project{Name: "tie", ExecutorID: "local", Directory: "/same", LatestUpdatedAt: 20}},
+		{a, runtimeprotocol.Project{Name: "new", ExecutorID: "ssh", Directory: "/same", CreatedAt: 30}},
+		{a, runtimeprotocol.Project{Name: "unassigned", LatestUpdatedAt: 100}},
+	}
+	for _, tc := range []struct {
+		name        string
+		order, want []string
+	}{
+		{"recent and stable ties", nil, []string{"new", "first", "tie", "unassigned"}},
+		{"new first and unassigned last", []string{projects[3].key(), projects[1].key(), projects[0].key()}, []string{"new", "tie", "first", "unassigned"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var names []string
+			for _, group := range sortSidebarProjects(projects, tc.order) {
+				names = append(names, group.project.Name)
+			}
+			if !slices.Equal(names, tc.want) {
+				t.Fatalf("projects=%v want %v", names, tc.want)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		a, b  defs.WorkLocation
+		equal bool
+	}{
+		{defs.WorkLocation{ExecutorID: "ssh"}, defs.WorkLocation{ExecutorID: "local"}, true},
+		{defs.WorkLocation{ExecutorID: "x,'y", Directory: "z"}, defs.WorkLocation{ExecutorID: "x", Directory: "'y,z"}, false},
+	} {
+		if got := getSidebarProjectKey("a", tc.a) == getSidebarProjectKey("a", tc.b); got != tc.equal {
+			t.Fatalf("key equality=%t for %v / %v", got, tc.a, tc.b)
+		}
+	}
+}
+
+// TestMergeVisibleProjectOrder 检查隐藏项保位，新增项目先获得可见位置。
+func TestMergeVisibleProjectOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		saved, visible, want []string
+	}{
+		{"offline middle", []string{"A", "X", "B"}, []string{"B", "A"}, []string{"B", "X", "A"}},
+		{"new slot at front", []string{"A", "X", "B"}, []string{"A", "B", "N"}, []string{"A", "B", "X", "N"}},
+		{"all visible move down", []string{"A", "B", "C"}, []string{"B", "A", "C"}, []string{"B", "A", "C"}},
+		{"duplicate saved keys", []string{"A", "X", "A", "B", "X"}, []string{"B", "A"}, []string{"B", "X", "A"}},
+		{"duplicate visible keys", []string{"A", "X"}, []string{"B", "B", "A", "A"}, []string{"B", "A", "X"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mergeVisibleProjectOrder(tc.saved, tc.visible); !slices.Equal(got, tc.want) {
+				t.Fatalf("order=%v want %v", got, tc.want)
 			}
 		})
 	}

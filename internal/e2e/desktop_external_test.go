@@ -25,7 +25,7 @@ func TestDesktopGUIExternalConversation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scene := range []string{"models", "options", "import", "manual", "commands", "menu", "tree", "files"} {
+	for _, scene := range []string{"models", "options-light", "options-dark", "import", "manual", "commands", "menu", "tree", "files"} {
 		t.Run(scene, func(t *testing.T) {
 			model := newE2EModel(t)
 			config := writeDesktopE2EConfig(t, model.server.URL)
@@ -51,6 +51,9 @@ func TestDesktopGUIExternalConversation(t *testing.T) {
 			if err := os.WriteFile(path, []byte(fmt.Sprintf("name: %s\ntype: acp\nacp:\n  command: %q\n  args: %s\n", name, executable, args)), 0600); err != nil {
 				t.Fatal(err)
 			}
+			if theme, ok := strings.CutPrefix(scene, "options-"); ok {
+				writeDesktopPreferences(t, config, fmt.Sprintf(`{"theme":%q}`, theme))
+			}
 			_, a, window := startDesktopGUI(t, binary, config)
 			a.waitNode(t, window, func(n desktopAutomationNode) bool {
 				return n.Role == "popUpButton" && fmt.Sprint(n.Key) == "model" && !slices.Contains(n.States, "disabled")
@@ -72,7 +75,7 @@ func TestDesktopGUIExternalConversation(t *testing.T) {
 					t.Fatal("external session lists native models")
 				}
 				a.capture(t, window, "desktop-t10-models")
-			case "options":
+			case "options-light", "options-dark":
 				waitValue("model", "default/small")
 				a.selectOption(t, window, "model", "large", "default/large")
 				waitValue("reasoning", "high")
@@ -81,10 +84,19 @@ func TestDesktopGUIExternalConversation(t *testing.T) {
 				a.capture(t, window, "desktop-t10-options")
 				a.selectOption(t, window, "external-mode", "Code", "code")
 				a.pressKey(t, window, "Escape")
-				a.sendDesktopMessage(t, window, "options")
+				a.sendDesktopMessage(t, window, "Review the build configuration")
 				a.waitLabel(t, window, "OK")
 				a.press(t, window, "更多")
 				waitValue("external-mode", "code")
+				value := a.waitSettledNode(t, window, func(n desktopAutomationNode) bool { return n.Key == "external-mode" && n.Role == "popUpButton" })
+				a.sendInput(t, window, map[string]any{"type": "pointerMove", "x": value.Bounds.X + value.Bounds.Width/2, "y": value.Bounds.Y + value.Bounds.Height/2})
+				a.capture(t, window, "agent-options-hover")
+				panel := a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "popup" })
+				trigger := a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Key == "external-more" })
+				gap := trigger.Bounds.Y - panel.Bounds.Y - panel.Bounds.Height
+				if gap != 4 {
+					t.Fatalf("options gap = %v, want 4pt", gap)
+				}
 			case "import", "manual":
 				waitValue("reasoning", "low")
 				a.press(t, window, "导入已有会话")
@@ -128,7 +140,8 @@ func TestDesktopGUIExternalConversation(t *testing.T) {
 					a.sendInput(t, window, map[string]any{"type": "click", "x": treeRow.Bounds.X + treeRow.Bounds.Width - 22, "y": treeRow.Bounds.Y + treeRow.Bounds.Height/2})
 					a.waitLabel(t, window, "重载 Agent")
 					a.pressKey(t, window, "Escape")
-					a.rightClickNode(t, window, func(n desktopAutomationNode) bool { return fmt.Sprint(n.Key) == "title-rename" })
+					a.waitNodeAbsent(t, window, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "重载 Agent" })
+					a.clickNode(t, window, a.waitSettledNode(t, window, func(n desktopAutomationNode) bool { return fmt.Sprint(n.Key) == "pane-session-menu" }), "")
 					a.waitLabel(t, window, "重载 Agent")
 					a.capture(t, window, "desktop-t10-root-menu")
 					a.clickMenuItem(t, window, "重载 Agent")

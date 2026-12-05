@@ -83,6 +83,8 @@ func (e *ResponseError) Is(target error) bool {
 type ListConversationsRequest struct {
 	// Directories 按 local 目录筛选，为空时不限。
 	Directories []string
+	// Project 按 Executor 和目录筛选；nil 不限，空目录只列未归属对话。
+	Project *defs.WorkLocation
 	// SearchTerm 按区分大小写的标题子串筛选，为空时不限。
 	SearchTerm string
 	// Source 为空或 local 时只列本地对话，world 只列 World 对话，all 包括两种来源。
@@ -150,6 +152,8 @@ type AppendContextItemsRequest struct {
 
 // CreateConversationRequest 以 AgentName 对应的 Agent 新建对话。
 type CreateConversationRequest struct {
+	// ConversationID 在调用方预先生成时填写，空时服务端生成；调用方保证不重复。
+	ConversationID defs.ConversationID
 	InitialOptions []defs.ExternalOptionSelection
 	AgentName      string
 	// Model 为零值时使用 Agent 的默认模型。
@@ -166,6 +170,8 @@ type CreateConversationRequest struct {
 
 // OpenConversationRequest 打开一个已有对话，服务端按对话记录里的 Executor 设置打开。
 type OpenConversationRequest struct {
+	// OpenRequest 是调用方的打开编号，仅在客户端内随对话同步结果回传。
+	OpenRequest    uint64
 	ConversationID defs.ConversationID
 	// SessionID 是要跟随的 Session；为空时跟随根 Session。内容事件、补齐和 SessionSynced 都只针对它。
 	SessionID defs.SessionID
@@ -322,6 +328,8 @@ type ConnectionChanged struct {
 	// ServerID 在 State 为 connected 时是 initialize 返回的 server_id，其他状态为空。
 	ServerID   string
 	ServerInfo runtimeprotocol.ServerInfo
+	// WorldRoute 是连通并完成初始化的 World 路径，普通 WebSocket 或未连接时为空。
+	WorldRoute world.PeerRoute
 }
 
 // RunningConversationsChanged 由 Client 在订阅完成、集合变化、连接丢失或订阅失败时交付；未知时不把空切片当成空集合。
@@ -377,7 +385,7 @@ const (
 	HistoryReplace                             // 用新库中的历史替换旧页，并重置游标。
 )
 
-// SessionSynced 由 Client 在打开对话或重连后完成同步时发出，紧跟在 ConversationSynced 之后；之后的 ItemsSaved 紧接 Items。
+// SessionSynced 由 Client 在一个会话完成同步时发出；之后的 ItemsSaved 紧接这个会话的 Items。
 type SessionSynced struct {
 	SessionID      defs.SessionID
 	ConversationID defs.ConversationID
@@ -445,8 +453,10 @@ type TurnFinished struct {
 	Error        string
 }
 
-// ConversationSynced 由 Client 在打开对话或重新同步后发出，紧跟着发 SessionSynced。
+// ConversationSynced 由 Client 在共享信息同步后发出；单会话入口会紧接着交付 SessionSynced。
 type ConversationSynced struct {
+	// OpenRequest 是调用方的打开编号，仅在客户端内随对话同步结果回传。
+	OpenRequest    uint64
 	ConversationID defs.ConversationID
 	// Conversation 是 conversation/open 返回的对话记录，带当前的 Executor 设置；标题取对话订阅登记时的值。
 	Conversation defs.Conversation
@@ -454,10 +464,13 @@ type ConversationSynced struct {
 	SessionInfos []runtime.SessionRuntimeInfo
 }
 
-// ConversationSyncFailed 由 Client 在重新同步时 serve 拒绝打开对话后发出（例如对话已停止，冷打开时默认 Executor 不可用）。
-// Client 放弃这个对话，不再交付它的事件，连接保持；调用方改好设置后可以重新打开。
+// ConversationSyncFailed 由 Client 在重新同步对话或会话被拒绝后发出；多会话阅读时，单个会话失败不会关闭共享订阅。
 type ConversationSyncFailed struct {
+	// OpenRequest 是调用方的打开编号，仅在客户端内随对话同步结果回传。
+	OpenRequest    uint64
 	ConversationID defs.ConversationID
+	// SessionID 非空表示仅该会话的内容同步失败。
+	SessionID defs.SessionID
 	// Err 是 serve 返回的错误。
 	Err error
 }
@@ -649,8 +662,15 @@ type connectionRequested struct {
 
 // conversationOpenRequested 由 OpenConversation 触发：切换要打开的对话，首次同步完成后回复。
 type conversationOpenRequested struct {
-	request *OpenConversationRequest
-	reply   chan conversationOpenResult
+	appendSession bool
+	request       *OpenConversationRequest
+	reply         chan conversationOpenResult
+}
+
+// conversationCloseRequested 由 CloseConversation 触发：清除阅读目标并退订后回复。
+type conversationCloseRequested struct {
+	target *runtimeprotocol.SessionParams
+	reply  chan error
 }
 
 // conversationOpenResult 是首次同步的结果。
@@ -662,6 +682,7 @@ type conversationOpenResult struct {
 // connectionReady 由连接任务在拨号并完成 initialize 后触发；serverID 是 initialize 返回的 server_id。
 type connectionReady struct {
 	connection *clientConnection
+	worldRoute world.PeerRoute
 	runtimeprotocol.InitializeResult
 }
 
@@ -682,34 +703,43 @@ type notificationReceived struct {
 	message    *wireMessage
 }
 
-// conversationSubscriptionsRemoved 由同步任务在旧订阅全部退订、即将登记新订阅时发出。
-type conversationSubscriptionsRemoved struct{ generation int }
-
-// syncFinished 由同步任务在订阅并补齐后触发；generation 与当前同步不符时结果已过时。
-type syncFinished struct {
-	generation int
-	result     *syncResult
-	err        error
+// readingSubscriptionStarting 由同步任务在旧目标的退订完成、新订阅即将发出时交付。
+type readingSubscriptionStarting struct {
+	sync         *readingSync
+	subscription string
 }
 
-// syncResult 是一次同步得到的对话、跟随的 SessionID、Session 状态、补齐的 Item 与生成中 Item 列表。
-type syncResult struct {
-	conversation  defs.Conversation
-	sessionID     defs.SessionID
-	sessionInfos  []runtime.SessionRuntimeInfo
-	items         []runtimeprotocol.LoggedItem
-	historyAction SessionHistoryAction
-	snapshot      runtimeprotocol.SubscribeSessionResult
+// readingSubscriptionsReleased 由退订任务在旧通知全部入队后发出。
+type readingSubscriptionsReleased struct{ done <-chan struct{} }
+
+// conversationSubscriptionSynced 由对话任务在共享订阅已建立或请求失败时交付。
+type conversationSubscriptionSynced struct {
+	conversation *openedConversation
+	sync         *readingSync
+	snapshot     ConversationSynced
+	err          error
 }
 
-func (*connectionRequested) isClientLoopInput()              {}
-func (*conversationOpenRequested) isClientLoopInput()        {}
-func (*connectionReady) isClientLoopInput()                  {}
-func (*connectionFailed) isClientLoopInput()                 {}
-func (*connectionLost) isClientLoopInput()                   {}
-func (*notificationReceived) isClientLoopInput()             {}
-func (*conversationSubscriptionsRemoved) isClientLoopInput() {}
-func (*syncFinished) isClientLoopInput()                     {}
+// sessionSubscriptionSynced 由会话任务在首屏、恢复等待或历史补齐结束时交付。
+type sessionSubscriptionSynced struct {
+	conversation *openedConversation
+	session      *conversationSessionSubscription
+	sync         *readingSync
+	snapshot     SessionSynced
+	err          error
+}
+
+func (*connectionRequested) isClientLoopInput()            {}
+func (*conversationOpenRequested) isClientLoopInput()      {}
+func (*conversationCloseRequested) isClientLoopInput()     {}
+func (*connectionReady) isClientLoopInput()                {}
+func (*connectionFailed) isClientLoopInput()               {}
+func (*connectionLost) isClientLoopInput()                 {}
+func (*notificationReceived) isClientLoopInput()           {}
+func (*readingSubscriptionsReleased) isClientLoopInput()   {}
+func (*readingSubscriptionStarting) isClientLoopInput()    {}
+func (*conversationSubscriptionSynced) isClientLoopInput() {}
+func (*sessionSubscriptionSynced) isClientLoopInput()      {}
 
 // reconnectRequested 由调用方点击重连时触发，循环确认是否需要跳过退避。
 type reconnectRequested struct{ reply chan struct{} }
@@ -719,6 +749,9 @@ type globalSubscribeRequested[T any] struct {
 	subscription *globalSubscription[T]
 	reply        chan struct{}
 }
+
+// terminalsUnsubscribeRequested 由 UnsubscribeTerminals 触发：取消终端列表订阅及其断线恢复后回复。
+type terminalsUnsubscribeRequested struct{ reply chan error }
 
 // globalSubscribed 由全局订阅请求完成后触发，携带连接和本次订阅的结果。
 type globalSubscribed[T any] struct {
@@ -751,8 +784,9 @@ const (
 	rpcLogPause rpcLogOperation = "pause"
 )
 
-func (*reconnectRequested) isClientLoopInput() {}
-func (*rpcLogRequested) isClientLoopInput()    {}
+func (*reconnectRequested) isClientLoopInput()            {}
+func (*rpcLogRequested) isClientLoopInput()               {}
+func (*terminalsUnsubscribeRequested) isClientLoopInput() {}
 
 func (*globalSubscribeRequested[T]) isClientLoopInput()   {}
 func (*globalSubscribed[T]) isClientLoopInput()           {}

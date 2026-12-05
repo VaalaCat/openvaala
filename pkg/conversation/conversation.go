@@ -158,7 +158,7 @@ type conversationImpl struct {
 
 	// started 是 Run 只能调用一次的令牌（容量 1）。
 	started chan struct{}
-	// rootStarted 在 Run 第一次尝试启动根 Session 后关闭，成功失败都关。
+	// rootStarted 在根 Session 和有未结束轮次的原生子 Session 初次启动后关闭，启动失败也关。
 	rootStarted chan struct{}
 	// runCtx 是 Run 创建的对话运行 ctx；stopRun 以停止原因取消它，根 Session 退出或启动失败时调用。
 	runCtx  context.Context
@@ -204,7 +204,8 @@ type ConversationOpt struct {
 	// MaxImageBytes 交给每个执行环境的 read_file，必须大于 0。
 	MaxImageBytes int
 	// WithoutExecutors 是否不装配 Executor 和 Skill？换定义时也不装配。
-	WithoutExecutors bool
+	WithoutExecutors    bool
+	configApplyInterval time.Duration
 }
 
 // WithModelClient 设置本对话使用的模型客户端。
@@ -351,6 +352,9 @@ func newConversation(record defs.Conversation, records []defs.Session, opt *Conv
 		rootStarted:         make(chan struct{}),
 	}
 	c.opt.ForkSummary = ""
+	if c.opt.configApplyInterval == 0 {
+		c.opt.configApplyInterval = time.Second
+	}
 	if c.modelClient == nil {
 		c.modelClient = llmkit.NewClient(llmkit.ClientOptions{HTTPClient: httpclient.NewHTTPClient(httpclient.NewHTTPClientOpt())})
 	}
@@ -430,7 +434,7 @@ func (c *conversationImpl) GetMCPServers() []MCPServerInfo {
 	return servers
 }
 
-// Run 启动执行环境和根 Session，串行处理换配置和客户端 MCP 登记，停止时等全部任务结束再关闭 events。
+// Run 启动执行环境、根 Session 和有未结束轮次的原生子 Session，处理请求直到对话停止。
 func (c *conversationImpl) Run(ctx context.Context, events chan<- ConversationEvent) error {
 	// 1. 占用单次启动令牌，重复调用时返回错误；创建对话运行 ctx。
 	select {
@@ -455,16 +459,25 @@ func (c *conversationImpl) Run(ctx context.Context, events chan<- ConversationEv
 	logger.Info("conversation started")
 	c.appEvents = events
 
-	// 3. 启动当前配置的执行环境和根 Session，关闭 rootStarted；根 Session 启动失败时停止对话。
+	// 3. 启动执行环境和根 Session，再启动对话里各层有未结束轮次的原生子 Session。
 	config := c.config.Load()
 	config.sessionsCtx, config.stopSessions = context.WithCancelCause(c.runCtx)
 	c.startEnvironments(config.environments)
 	root, _ := c.sessionRecords.Load(c.rootSessionID)
 	_, startErr := c.startSession(root, nil)
-	close(c.rootStarted)
 	if startErr != nil {
 		c.stopRun(startErr)
+	} else {
+		for _, record := range c.sessionRecords.Values() {
+			if record.ID == root.ID || record.External != nil {
+				continue
+			}
+			if err := c.startUnfinishedSession(config.sessionsCtx, record); err != nil {
+				logger.Warn("could not resume child session", "session_id", record.ID, "error", err)
+			}
+		}
 	}
+	close(c.rootStarted)
 	// 4. 串行处理换配置和客户端 MCP 登记，直到对话 ctx 取消或根 Session 退出。
 	for c.runCtx.Err() == nil {
 		var configApplyDue <-chan time.Time
@@ -566,9 +579,9 @@ func (c *conversationImpl) applyPendingConfig(deferIfBusy bool) (isPending bool,
 		defer cancel()
 		if busy, err := c.IsBusy(ctx); err != nil || ctx.Err() != nil || busy {
 			if c.configApplyTimer == nil {
-				c.configApplyTimer = time.NewTimer(time.Second)
+				c.configApplyTimer = time.NewTimer(c.opt.configApplyInterval)
 			} else {
-				c.configApplyTimer.Reset(time.Second)
+				c.configApplyTimer.Reset(c.opt.configApplyInterval)
 			}
 			return true, nil
 		}
@@ -973,15 +986,16 @@ func (c *conversationImpl) GetSessionDetails(ctx context.Context, sessionID defs
 		return SessionDetails{}, err
 	}
 	environments, _ := c.environmentsManager.GetEnvironments()
+	model, _, found := defs.GetSelectedModel(config.models, record.Model, definition.Model)
 	details := SessionDetails{
 		ConversationID: c.id,
 		Session:        record,
 		Executors:      newExecutorDetails(config.environments, config.executors),
 		Skills:         getSkillNames(skill.GetSkillsByNames(definition.SkillNames, config.skills)),
-		Tools:          getSessionToolNames(environments, definition, append(collaborationTools, config.extraTools...)),
+		Tools:          getSessionToolNames(environments, definition, model.GetHarnessToolProfile(), append(collaborationTools, config.extraTools...)),
 	}
 	// 3. 所选模型存在时填写公开模型信息和压缩模型，否则两者留空。
-	if model, _, found := defs.GetSelectedModel(config.models, record.Model, definition.Model); found {
+	if found {
 		details.Model = model.ClonePublic()
 		details.CompactModel = defs.GetCompactModel(config.models, definition.CompactModel, model).ClonePublic()
 	}
@@ -1063,6 +1077,27 @@ func (c *conversationImpl) SetSessionModel(ctx context.Context, sessionID defs.S
 		}
 	}
 	return record, nil
+}
+
+// startUnfinishedSession 核对最近一轮及已分配输入，启动有未结束轮次的原生 Session。
+func (c *conversationImpl) startUnfinishedSession(ctx context.Context, record defs.Session) error {
+	// 1. 以 metadata 为准；没有 running 记录时，只恢复已经分配给新轮的输入。
+	latest, err := c.opt.Query.GetLatestLoggedTurn(ctx, c.id, record.ID)
+	if err != nil {
+		return err
+	}
+	if latest == nil || latest.Status != defs.TurnStatusRunning {
+		checkpoint, err := c.opt.Query.GetSessionCheckpoint(ctx, c.id, record.ID)
+		if err != nil {
+			return err
+		}
+		if checkpoint == nil || checkpoint.TurnInputs == nil || latest != nil && checkpoint.TurnInputs.TurnID == latest.ID {
+			return nil
+		}
+	}
+	// 2. 由 Session 按原 TurnID 恢复；有用户停止请求的轮只做收尾。
+	_, err = c.startSession(record, nil)
+	return err
 }
 
 // startSession 返回 Session 的运行实例；没在运行时新建实例并启动它的 Run 和事件转发任务。
@@ -1203,7 +1238,13 @@ func (c *conversationImpl) routeSessionEvents(config *conversationConfig, record
 	for event := range events {
 		switch value := event.(type) {
 		case *session.SessionExternalBindingUpdated:
-			if _, err := c.saveSessionUpdate(context.WithoutCancel(config.sessionsCtx), record.ID, SessionUpdate{}, nil, &value.Binding); err != nil {
+			_, err := c.saveSessionUpdate(context.WithoutCancel(config.sessionsCtx), record.ID, SessionUpdate{}, nil, &value.Binding)
+			if value.Saved != nil {
+				value.Saved <- err
+				if err != nil {
+					continue
+				}
+			} else if err != nil {
 				bindingErr = fmt.Errorf("save external Session binding: %w", err)
 				c.stopRun(bindingErr)
 				continue

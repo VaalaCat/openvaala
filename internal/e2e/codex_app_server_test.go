@@ -88,6 +88,15 @@ func TestCodexHandshake(t *testing.T) {
 					params: map[string]any{"refreshToken": false},
 					want:   `{"account":null,"requiresOpenaiAuth":false}`,
 				},
+				{
+					method: "account/gatewayOAuth/read",
+					want:   `{"providerId":"local","providerName":"local","required":false,"supportsDeviceAuth":false,"status":null,"error":null}`,
+				},
+				{
+					method: "account/bedrock/checkGovCloudRequirements",
+					params: map[string]any{},
+					want:   `{"isGovCloud":false,"shouldWarn":false}`,
+				},
 				// Codex app 每隔几秒查一次登录状态：和 Codex 对不需要 OpenAI 登录的自定义 provider 的回答一样。
 				{
 					method: "getAuthStatus",
@@ -210,6 +219,11 @@ func TestCodexHandshake(t *testing.T) {
 				{
 					method: "threadSection/list",
 					params: map[string]any{},
+					want:   `{"data":[],"nextCursor":null}`,
+				},
+				{
+					method: "project/list",
+					params: map[string]any{"sortKey": "position"},
 					want:   `{"data":[],"nextCursor":null}`,
 				},
 				{
@@ -531,6 +545,172 @@ func TestCodexListen(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCodexProjectMigration 检查桌面端经 WebSocket 导入、查阅项目并核对 Thread 归属。
+func TestCodexProjectMigration(t *testing.T) {
+	t.Parallel()
+	// 1. 启动隔离的服务，配置客户端与服务端的目录映射。
+	binary, model := buildOpenVaala(t), newE2EModel(t)
+	config := writeE2EConfig(t, model.server.URL)
+	clientRoot, serverRoot := "/openvaala-codex-projects", t.TempDir()
+	appendE2EConfig(t, config, fmt.Sprintf("client:\n  path_mappings:\n    - client: %q\n      server: %q\n", clientRoot, serverRoot))
+	for _, directory := range []string{"workspace", "empty"} {
+		if err := os.Mkdir(filepath.Join(serverRoot, directory), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stopServeOnCleanup(t, binary, config)
+	process, _ := startE2EProcess(t, binary, config, []string{"app-server", "--listen", "ws://127.0.0.1:0"}, false)
+	process.webSocketAddress = process.waitRemoteAddress(t, "ws://")
+	wire := connectCodexWire(t, process)
+	wire.call(t, "initialize", map[string]any{
+		"clientInfo":   map[string]any{"name": "codex_desktop", "version": "26.1123.91003"},
+		"capabilities": map[string]any{"experimentalApi": true, "explicitGatewayOauth": true},
+	}, nil)
+	wire.notify(t, "initialized", nil)
+	wire.call(t, "account/gatewayOAuth/read", nil, nil)
+	wire.call(t, "model/list", map[string]any{}, nil)
+
+	// 2. 按桌面端的顺序导入旧项目、翻页、读取、改名和删除。
+	type project struct {
+		ID        string              `json:"id"`
+		Name      string              `json:"name"`
+		Roots     []map[string]string `json:"roots"`
+		Metadata  map[string]string   `json:"metadata"`
+		CreatedAt int64               `json:"createdAt"`
+		UpdatedAt int64               `json:"updatedAt"`
+		RecencyAt int64               `json:"recencyAt"`
+	}
+	type projectResult struct{ Project project }
+	type projectPage struct {
+		Data       []project `json:"data"`
+		NextCursor *string   `json:"nextCursor"`
+	}
+	workspaceRoots := []map[string]string{{"path": clientRoot + "/workspace"}}
+	emptyRoots := []map[string]string{{"path": clientRoot + "/empty"}}
+	var workspaceProject, emptyProject project
+	for _, tt := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "list_before_import", run: func(t *testing.T) {
+			var result projectPage
+			wire.call(t, "project/list", map[string]any{"cursor": nil, "limit": 100}, &result)
+			if result.Data == nil || len(result.Data) != 0 || result.NextCursor != nil {
+				t.Fatalf("project/list before import = %+v, want an empty page", result)
+			}
+		}},
+		{name: "import", run: func(t *testing.T) {
+			var imported, repeated projectResult
+			params := map[string]any{"name": "Imported", "roots": workspaceRoots, "idempotencyKey": "legacy-project", "metadata": map[string]string{"ignored": "true"}}
+			wire.call(t, "project/import", params, &imported)
+			params["idempotencyKey"] = "other-legacy-id"
+			wire.call(t, "project/import", params, &repeated)
+			workspaceProject = imported.Project
+			if workspaceProject.ID == "" ||
+				workspaceProject.Name != "Imported" || !reflect.DeepEqual(workspaceProject.Roots, workspaceRoots) ||
+				!reflect.DeepEqual(workspaceProject.Metadata, map[string]string{}) || workspaceProject.CreatedAt < 1_000_000_000 ||
+				workspaceProject.UpdatedAt != workspaceProject.CreatedAt || workspaceProject.RecencyAt != workspaceProject.CreatedAt ||
+				!reflect.DeepEqual(workspaceProject, repeated.Project) {
+				t.Fatalf("import = %+v, repeat = %+v", imported, repeated)
+			}
+			response := wire.response(t, wire.request(t, "project/import", map[string]any{"roots": append(slices.Clone(workspaceRoots), emptyRoots...)}))
+			assertCodexError(t, response, -32602, "OpenVaala projects require exactly one root directory")
+		}},
+		{name: "create", run: func(t *testing.T) {
+			var created, imported projectResult
+			wire.call(t, "project/create", map[string]any{"name": "New project", "roots": emptyRoots, "idempotencyKey": "create-empty"}, &created)
+			wire.call(t, "project/import", map[string]any{"roots": emptyRoots, "idempotencyKey": "import-empty"}, &imported)
+			emptyProject = created.Project
+			if emptyProject.ID == "" || emptyProject.ID == workspaceProject.ID || emptyProject.Name != "New project" ||
+				!reflect.DeepEqual(emptyProject.Roots, emptyRoots) || !reflect.DeepEqual(emptyProject, imported.Project) {
+				t.Fatalf("create = %+v, import = %+v, want same mapped project with the given name", created, imported)
+			}
+		}},
+		{name: "list_after_import", run: func(t *testing.T) {
+			params := map[string]any{"limit": 1, "sortKey": "position", "sortDirection": "desc"}
+			var first, second projectPage
+			wire.call(t, "project/list", params, &first)
+			if len(first.Data) != 1 || first.NextCursor == nil {
+				t.Fatalf("first project page = %+v, want a continuation", first)
+			}
+			params["cursor"] = *first.NextCursor
+			wire.call(t, "project/list", params, &second)
+			if len(second.Data) != 1 || second.NextCursor != nil || first.Data[0].ID == second.Data[0].ID ||
+				!slices.Contains([]string{first.Data[0].ID, second.Data[0].ID}, workspaceProject.ID) ||
+				!slices.Contains([]string{first.Data[0].ID, second.Data[0].ID}, emptyProject.ID) {
+				t.Fatalf("project pages = %+v then %+v, want both imported projects", first, second)
+			}
+		}},
+		{name: "read_and_update", run: func(t *testing.T) {
+			var result projectResult
+			wire.call(t, "project/read", map[string]any{"projectId": workspaceProject.ID}, &result)
+			if !reflect.DeepEqual(result.Project, workspaceProject) {
+				t.Fatalf("project/read = %+v, want %+v", result.Project, workspaceProject)
+			}
+			wire.call(t, "project/update", map[string]any{"projectId": workspaceProject.ID, "name": "Renamed", "roots": workspaceRoots}, &result)
+			if result.Project.ID != workspaceProject.ID || result.Project.Name != "Renamed" {
+				t.Fatalf("project/update = %+v, want same ID with updated name", result.Project)
+			}
+			response := wire.response(t, wire.request(t, "project/update", map[string]any{"projectId": workspaceProject.ID, "roots": emptyRoots}))
+			assertCodexError(t, response, -32602, "OpenVaala does not support changing project roots")
+			wire.call(t, "project/read", map[string]any{"projectId": workspaceProject.ID}, &result)
+			if result.Project.Name != "Renamed" || !reflect.DeepEqual(result.Project.Roots, workspaceRoots) {
+				t.Fatalf("project/read after update = %+v, want persisted name and original roots", result.Project)
+			}
+		}},
+		{name: "delete", run: func(t *testing.T) {
+			wire.call(t, "project/delete", map[string]any{"projectId": emptyProject.ID}, nil)
+			response := wire.response(t, wire.request(t, "project/read", map[string]any{"projectId": emptyProject.ID}))
+			assertCodexError(t, response, -32602, "project not found: "+emptyProject.ID)
+		}},
+	} {
+		if !t.Run(tt.name, tt.run) {
+			return
+		}
+	}
+
+	// 3. 保存项目内的 Thread，在启动、列表、读取和元数据响应里核对相同的项目 ID。
+	turns := &codexTurnFixture{wire: wire, model: model}
+	thread := turns.startThread(t, workspaceRoots[0]["path"], nil).Thread
+	if thread.ProjectID == nil || *thread.ProjectID != workspaceProject.ID {
+		t.Fatalf("thread/start projectId = %v, want %s", thread.ProjectID, workspaceProject.ID)
+	}
+	turns.completeTextTurn(t, thread.ID)
+	var listed codexWireThreadList
+	wire.call(t, "thread/list", map[string]any{"cursor": nil, "limit": 100}, &listed)
+	if len(listed.Data) != 1 || listed.Data[0].ID != thread.ID || listed.Data[0].ProjectID == nil || *listed.Data[0].ProjectID != workspaceProject.ID {
+		t.Fatalf("thread/list = %+v, want thread %s in project %s", listed, thread.ID, workspaceProject.ID)
+	}
+	for _, tt := range []struct {
+		name, method string
+		params       map[string]any
+		wantError    string
+	}{
+		{name: "read", method: "thread/read"},
+		{name: "same_project", method: "thread/metadata/update", params: map[string]any{"projectId": workspaceProject.ID}},
+		{name: "different_project", method: "thread/metadata/update", params: map[string]any{"projectId": emptyProject.ID}, wantError: "OpenVaala derives the project from the conversation's working directory"},
+		{name: "clear_project", method: "thread/metadata/update", params: map[string]any{"projectId": ""}, wantError: "OpenVaala derives the project from the conversation's working directory"},
+		{name: "git_info", method: "thread/metadata/update", params: map[string]any{"gitInfo": map[string]any{"sha": "new"}}, wantError: "OpenVaala does not support updating gitInfo or daybreakEnabled"},
+		{name: "daybreak", method: "thread/metadata/update", params: map[string]any{"daybreakEnabled": false}, wantError: "OpenVaala does not support updating gitInfo or daybreakEnabled"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			params := map[string]any{"threadId": thread.ID}
+			maps.Copy(params, tt.params)
+			if tt.wantError != "" {
+				assertCodexError(t, wire.response(t, wire.request(t, tt.method, params)), -32602, tt.wantError)
+				return
+			}
+			var result codexWireThreadRead
+			wire.call(t, tt.method, params, &result)
+			if result.Thread.ID != thread.ID || result.Thread.ProjectID == nil || *result.Thread.ProjectID != workspaceProject.ID {
+				t.Fatalf("%s = %+v, want same thread and project", tt.method, result.Thread)
+			}
+		})
+	}
+	response := wire.response(t, wire.request(t, "project/delete", map[string]any{"projectId": workspaceProject.ID}))
+	assertCodexError(t, response, -32603, "project still has conversations")
 }
 
 // TestCodexPathMappings 检查对话目录的客户端与服务端路径换算。
@@ -1463,11 +1643,12 @@ type codexTurnFixture struct {
 // codexWireThreadStart 是 thread/start 结果里测试关心的字段。
 type codexWireThreadStart struct {
 	Thread struct {
-		ID        string `json:"id"`
-		SessionID string `json:"sessionId"`
-		Cwd       string `json:"cwd"`
-		Model     string `json:"model"`
-		Source    string `json:"source"`
+		ID        string  `json:"id"`
+		SessionID string  `json:"sessionId"`
+		Cwd       string  `json:"cwd"`
+		ProjectID *string `json:"projectId"`
+		Model     string  `json:"model"`
+		Source    string  `json:"source"`
 		Status    struct {
 			Type string `json:"type"`
 		} `json:"status"`
@@ -4232,6 +4413,7 @@ type codexWireThread struct {
 	Name          *string `json:"name"`
 	Preview       string  `json:"preview"`
 	Cwd           string  `json:"cwd"`
+	ProjectID     *string `json:"projectId"`
 	ModelProvider string  `json:"modelProvider"`
 	Model         string  `json:"model"`
 	Status        struct {
@@ -4604,12 +4786,12 @@ func isRaceEnabled() bool {
 // writeE2EConfig 在临时 HOME 写入 Agent、模型和监听配置。
 func writeE2EConfig(t *testing.T, modelURL string) string {
 	t.Helper()
-	// 1. 准备 assistant、两档模型和空闲监听地址的文件内容。
+	// 1. 准备 assistant、共用 Codex 文件工具套件的两档模型和空闲监听地址的文件内容。
 	home := t.TempDir()
 	files := map[string]string{
 		"config.yaml":           fmt.Sprintf("run:\n  agent_name: assistant\nserver:\n  listen: %q\n", getFreeAddress(t)),
 		"agents/assistant.yaml": "name: assistant\ninstructions: Be concise.\nmodel:\n  provider: local\n  model: default\n",
-		"models/local.yaml": fmt.Sprintf("id: local\nprotocol: openai_chat\nbase_url: %s\nmodels:\n  default:\n    context_window: 32000\n    capabilities:\n      input: [text, image]\n"+
+		"models/local.yaml": fmt.Sprintf("id: local\nprotocol: openai_chat\nbase_url: %s\nharness_tool_profile: codex\nmodels:\n  default:\n    context_window: 32000\n    capabilities:\n      input: [text, image]\n"+
 			"  second:\n    display_name: Second\n    context_window: 64000\n    reasoning_efforts: [low, high]\n    default_reasoning_effort: low\n", modelURL),
 	}
 	// 2. 创建配置父目录并写入文件，返回 HOME 根目录的 config.yaml。

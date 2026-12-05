@@ -18,7 +18,7 @@ type ExternalAgentProvider interface {
 	ListSessions(ctx context.Context, ws workspace.Workspace, cwd string, query string, cursor string) (sessions []ExternalSessionInfo, nextCursor string, err error)
 	// PreviewSession 临时回放选中的会话以取得首末用户消息。原生 Session 无对应，历史直接从 DAO 读取。
 	PreviewSession(ctx context.Context, ws workspace.Workspace, binding defs.ExternalSession) (preview ExternalSessionPreview, err error)
-	// OpenSession 与原生 NewSession 一样只构造实例。Run 根据绑定创建或恢复，恢复时忽略 InitialOptions。
+	// OpenSession 只构造实例；Run 新建时应用 InitialOptions，恢复时应用绑定中保存的选择。
 	OpenSession(openReq ExternalSessionOpenRequest) (externalSession ExternalAgentSession)
 }
 
@@ -32,6 +32,6 @@ type ExternalAgentSession interface {
 	SteerInput(ctx context.Context, turnID defs.TurnID, inputItems []*defs.Item) (err error)
 	// InterruptTurn 与原生同名方法都请求取消并由终态事件确认，TurnID 由包装层持有。
 	InterruptTurn(ctx context.Context) (err error)
-	// SetOption 与原生 SelectModel 都修改后续轮的选择，外部驱动还可选择模式和其他配置项。
-	SetOption(ctx context.Context, selection defs.ExternalOptionSelection) (err error)
+	// SetOption 修改后续轮的选项，并返回后端接受的选项组和值。
+	SetOption(ctx context.Context, selection defs.ExternalOptionSelection) (accepted defs.ExternalOptionSelection, err error)
 }

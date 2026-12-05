@@ -1,11 +1,15 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react"
+import { computed } from "nanostores"
+import { useLocation, useMatch, useNavigate } from "react-router"
 import { useStore } from "@nanostores/react"
 import { useQueryClient } from "@tanstack/react-query"
 import { ServerIcon } from "lucide-react"
@@ -24,6 +28,9 @@ import { RunningConversationsSync } from "@/lib/api/running-conversations-sync"
 import { RunningTerminalsSync } from "@/lib/api/running-terminals-sync"
 import {
   $activeServerURL,
+  $hiddenSidebarServers,
+  getServerConnectionPlan,
+  setSidebarServerVisible,
   $servers,
   getPageServerURL,
   getServerDisplay,
@@ -36,42 +43,66 @@ import {
   parseServerInput,
   type ServerEntry,
 } from "@/lib/api/servers"
+import { getConversationListSearch, getServerPath } from "@/lib/paths"
+import { invalidateConversations } from "@/lib/query/conversation"
 import { invalidateAfterReconnect } from "@/lib/query/invalidation"
+import type { ConversationWorkspaces } from "@/lib/workspace/conversation-workspaces"
 
 const ServerConnectionContext = createContext<ServerConnection | undefined>(
   undefined
 )
+const RecordSidebarServerNameContext = createContext<(name: string) => boolean>(
+  () => false
+)
 
-const RunningConversationsSyncContext = createContext<
-  RunningConversationsSync | undefined
->(undefined)
-
-// 读取当前服务器的全局运行集合同步对象。
+// 记录侧栏实际显示的名称。这次显示是否换了名称？
 // eslint-disable-next-line react-refresh/only-export-components
-export function useRunningConversationsSync(): RunningConversationsSync {
-  // 1. 读取服务器作用域创建的同步对象。
-  const sync = useContext(RunningConversationsSyncContext)
-  if (!sync)
-    throw new Error(
-      "useRunningConversationsSync needs a connected ServerConnectionProvider"
-    )
-  return sync
+export function useRecordSidebarServerName() {
+  return useContext(RecordSidebarServerNameContext)
 }
 
-const RunningTerminalsSyncContext = createContext<
-  RunningTerminalsSync | undefined
+type CreateConversationWorkspaces = (
+  runningTerminals: RunningTerminalsSync["$terminals"]
+) => ConversationWorkspaces
+const ConversationWorkspacesContext = createContext<
+  | ((
+      serverID: string,
+      create: CreateConversationWorkspaces
+    ) => ConversationWorkspaces)
+  | undefined
 >(undefined)
 
-// 读取当前服务器的运行中终端列表同步对象。
+// 一个连接共用运行中终端列表和浏览器工作区，工作区首次使用时创建。
+function createConnectionWorkspaces(connection: ServerConnection) {
+  const terminalSync = new RunningTerminalsSync(connection)
+  let workspaces: ConversationWorkspaces | undefined
+  return {
+    terminalSync,
+    getWorkspaces(serverID: string, create: CreateConversationWorkspaces) {
+      if (workspaces?.serverID !== serverID) {
+        workspaces?.release()
+        workspaces = create(terminalSync.$terminals)
+      }
+      return workspaces
+    },
+    releaseWorkspaces() {
+      workspaces?.release()
+      workspaces = undefined
+    },
+  }
+}
+
+// 取出本连接共享的工作区，首次使用时创建。
 // eslint-disable-next-line react-refresh/only-export-components
-export function useRunningTerminalsSync(): RunningTerminalsSync {
-  // 1. 读取服务器作用域创建的同步对象。
-  const sync = useContext(RunningTerminalsSyncContext)
-  if (!sync)
-    throw new Error(
-      "useRunningTerminalsSync needs a connected ServerConnectionProvider"
-    )
-  return sync
+export function useSharedConversationWorkspaces(
+  serverID: string,
+  create: CreateConversationWorkspaces
+): ConversationWorkspaces {
+  // 1. 从连接作用域取出工作区。
+  const getWorkspaces = useContext(ConversationWorkspacesContext)
+  if (!getWorkspaces)
+    throw new Error("Missing conversation workspaces provider")
+  return getWorkspaces(serverID, create)
 }
 
 // 当前活跃 serve 的连接，只在 ServerConnectionProvider 连上之后的子树里可用
@@ -86,15 +117,16 @@ export function useServerConnection(): ServerConnection {
 }
 
 // 读出地址里的 token 存下来并去掉 #；重复执行时 # 已经不在，不会覆盖已存的 token
-function takePageToken(): void {
+function takePageToken(): boolean {
   const token = takeTokenFromHash(window.location.hash)
-  if (!token) return
+  if (!token) return false
   saveServerToken(getPageServerURL(window.location), token)
   window.history.replaceState(
     window.history.state,
     "",
     window.location.pathname + window.location.search
   )
+  return true
 }
 
 // 建立并保持当前选定 serve 的连接；连上之前显示 token 输入页、连接中或版本不一致的提示，连上之后渲染子树
@@ -104,20 +136,35 @@ export function ServerConnectionProvider({
   children: ReactNode
 }) {
   const pageURL = getPageServerURL(window.location)
+  const routeServerID = useMatch("/s/:serverID/*")?.params.serverID
+  const navigate = useNavigate()
   const role = document.documentElement.dataset.pageRole
   const hasPageRuntime = role === "runtime"
   const [showHome, setShowHome] = useState(
     () =>
       !window.location.hash &&
+      new URLSearchParams(window.location.search).get("launch") !== "pwa" &&
       ["/", "/web/v1/"].includes(window.location.pathname)
   )
   const [worldLink, setWorldLink] = useState<string>()
+  const [routeLink, setRouteLink] = useState<{
+    serverID: string
+    url: string
+  }>()
   const [managerOpen, setManagerOpen] = useState(false)
+  // 切换连接会重建侧栏，上一名称留在连接池这一层。
+  const previousSidebarServerName = useRef<string>(undefined)
+  const recordSidebarServerName = useCallback((name: string) => {
+    const previousName = previousSidebarServerName.current
+    previousSidebarServerName.current = name
+    return previousName !== undefined && previousName !== name
+  }, [])
   useEffect(() => {
     function importPageLink() {
       const hash = window.location.hash
       if (!hash.startsWith("#world=")) {
-        if (hasPageRuntime) takePageToken()
+        if (hasPageRuntime && takePageToken() && routeServerID)
+          setRouteLink({ serverID: routeServerID, url: pageURL })
         return
       }
       const link = window.location.origin + "/web/v1/" + hash
@@ -126,7 +173,11 @@ export function ServerConnectionProvider({
       setManagerOpen(false)
       if (parsed.ok && parsed.token && globalThis.crypto?.subtle) {
         const url = upsertServer({ url: parsed.url, token: parsed.token })
-        if (url) setActiveServerURL(url, pageURL)
+        if (url) {
+          setSidebarServerVisible(url, true)
+          if (routeServerID) setRouteLink({ serverID: routeServerID, url })
+          else setActiveServerURL(url, pageURL)
+        }
         setWorldLink(undefined)
       } else {
         setWorldLink(link)
@@ -140,16 +191,40 @@ export function ServerConnectionProvider({
     importPageLink()
     window.addEventListener("hashchange", importPageLink)
     return () => window.removeEventListener("hashchange", importPageLink)
-  }, [pageURL, hasPageRuntime])
+  }, [pageURL, hasPageRuntime, routeServerID])
   const servers = useStore($servers)
   const activeServerURL = useStore($activeServerURL)
-  const entries = servers.filter((s) => s.url !== pageURL)
-  if (hasPageRuntime)
-    entries.unshift(
-      servers.find((s) => s.url === pageURL) ?? { url: pageURL, token: "" }
-    )
+  const hidden = useStore($hiddenSidebarServers)
+  const entries =
+    hasPageRuntime && !servers.some((server) => server.url === pageURL)
+      ? [{ url: pageURL, token: "" }, ...servers]
+      : servers
+  const routeEntry = routeServerID
+    ? servers.find((server) => server.serverID === routeServerID)
+    : undefined
+  // 带连接凭证打开尚未保存的子页时，先握手确认它就是地址里的服务器。
+  const routeLinkEntry =
+    routeServerID === routeLink?.serverID
+      ? servers.find(
+          (server) => server.url === routeLink?.url && !server.serverID
+        )
+      : undefined
+  const unknownServer =
+    !!routeServerID && !routeEntry && !routeLinkEntry && !worldLink
+  const showServerList =
+    unknownServer ||
+    (!hasPageRuntime &&
+      !worldLink &&
+      (showHome || !activeServerURL) &&
+      !routeEntry &&
+      !routeLinkEntry)
 
-  const activeURL = worldLink || activeServerURL || pageURL
+  const activeURL =
+    worldLink ||
+    routeEntry?.url ||
+    routeLinkEntry?.url ||
+    activeServerURL ||
+    pageURL
   const isRemote = activeURL !== pageURL
   const activeEntry = servers.find((server) => server.url === activeURL)
   const parsed = useMemo(
@@ -166,25 +241,50 @@ export function ServerConnectionProvider({
         (target ? getWorldTargetName(target) : new URL(activeURL).host)
       : undefined
 
-  const connectionKey = getServerIdentityKey({
-    url: activeURL,
-    worldTarget: target,
-  })
-  const canConnect =
-    token !== undefined && parsed?.ok !== false && !needsSecurePage
-  const connection = useMemo(
-    () =>
-      canConnect
-        ? new ServerConnection({ url: activeURL, token, worldTarget: target })
-        : undefined,
-    // 同一 World 公钥的入口变化由现有连接接收。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [connectionKey, token, canConnect]
-  )
+  const { connections: desired, overflow } = showServerList
+    ? { connections: [], overflow: [] }
+    : getServerConnectionPlan(
+        servers.filter(
+          (entry) => !entry.publicKey || !!globalThis.crypto?.subtle
+        ),
+        activeEntry && !needsSecurePage && !worldLink ? activeEntry : undefined,
+        hidden
+      )
+  const [pool, setPool] = useState<PoolConnection[]>([])
+  const desiredKeys = desired.map(getServerIdentityKey)
+  if (
+    desiredKeys.length !== pool.length ||
+    desiredKeys.some(
+      (key, index) =>
+        pool[index]?.key !== key ||
+        pool[index]?.connection.entry.token !== desired[index].token
+    )
+  ) {
+    setPool(
+      desired.map((entry, index) => {
+        const key = desiredKeys[index]
+        const existing = pool.find(
+          (item) =>
+            item.key === key && item.connection.entry.token === entry.token
+        )
+        if (existing) return existing
+        const connection = new ServerConnection({ ...entry })
+        return {
+          key,
+          connection,
+          running: new RunningConversationsSync(connection),
+        }
+      })
+    )
+  }
+  const active =
+    activeEntry &&
+    pool.find(({ key }) => key === getServerIdentityKey(activeEntry))
+  const connection = token === undefined ? undefined : active?.connection
+  const routeURL = routeEntry?.url
   useEffect(() => {
-    if (target && connection && connection.entry.url !== activeURL)
-      connection.updateWorldTarget(activeURL, target)
-  }, [connection, activeURL, target])
+    if (routeURL) setActiveServerURL(routeURL, pageURL)
+  }, [routeURL, pageURL])
 
   const { t } = useTranslation()
   if (
@@ -199,7 +299,11 @@ export function ServerConnectionProvider({
   function submitToken(value: string) {
     if (worldLink && parsed?.ok) {
       const url = upsertServer({ url: parsed.url, token: value })
-      if (url) setActiveServerURL(url, pageURL)
+      if (url) {
+        setSidebarServerVisible(url, true)
+        if (routeServerID) setRouteLink({ serverID: routeServerID, url })
+        else setActiveServerURL(url, pageURL)
+      }
       setWorldLink(undefined)
     } else saveServerToken(activeURL, value)
   }
@@ -207,7 +311,11 @@ export function ServerConnectionProvider({
     <ServerFallbackActions
       onSwitchDefault={
         isRemote && hasPageRuntime
-          ? () => setActiveServerURL("", pageURL)
+          ? () => {
+              setActiveServerURL("", pageURL)
+              setShowHome(false)
+              void navigate("/", { replace: true })
+            }
           : undefined
       }
       onManageServers={() => setManagerOpen(true)}
@@ -225,6 +333,7 @@ export function ServerConnectionProvider({
         />
       ) : (
         <ConnectionGate
+          key={active?.key}
           connection={connection}
           serverLabel={serverLabel}
           fallbackActions={fallbackActions}
@@ -242,7 +351,7 @@ export function ServerConnectionProvider({
       />
     </>
   )
-  if (!hasPageRuntime && !worldLink && (showHome || !isRemote))
+  if (showServerList)
     return (
       <StandalonePage title={t("connection.servers.myServers")}>
         <div className="flex flex-col gap-4">
@@ -253,7 +362,11 @@ export function ServerConnectionProvider({
               className="h-auto min-w-0 justify-start py-2 text-ui"
               onClick={() => {
                 setActiveServerURL(server.url, pageURL)
+                setSidebarServerVisible(server.url, true)
                 setShowHome(false)
+                void navigate(
+                  server.serverID ? getServerPath(server.serverID) : "/"
+                )
               }}
             >
               <ServerIcon />
@@ -286,7 +399,19 @@ export function ServerConnectionProvider({
     )
   return (
     <PageServersContext.Provider value={entries}>
-      {runtimePage}
+      <ServerPoolContext.Provider value={{ pool, overflow }}>
+        {pool.map((item) => (
+          <PooledConnection
+            key={item.key}
+            item={item}
+            entry={desired[desiredKeys.indexOf(item.key)]}
+            foreground={item === active}
+          />
+        ))}
+        <RecordSidebarServerNameContext.Provider value={recordSidebarServerName}>
+          {runtimePage}
+        </RecordSidebarServerNameContext.Provider>
+      </ServerPoolContext.Provider>
     </PageServersContext.Provider>
   )
 }
@@ -297,6 +422,114 @@ export function usePageServers() {
   return useContext(PageServersContext)
 }
 
+type PoolConnection = {
+  key: string
+  connection: ServerConnection
+  running: RunningConversationsSync
+}
+
+const ServerPoolContext = createContext<{
+  pool: PoolConnection[]
+  overflow: ServerEntry[]
+}>({ pool: [], overflow: [] })
+
+// 侧栏读取池中每台服务器的连接状态，不打开对话。
+// eslint-disable-next-line react-refresh/only-export-components
+export function useSidebarServerPool() {
+  const entries = usePageServers()
+  const { pool, overflow } = useContext(ServerPoolContext)
+  const $statuses = useMemo(
+    () =>
+      computed(
+        pool.flatMap(({ connection }) => [
+          connection.$state,
+          connection.$projectListUnsupported,
+        ]),
+        () =>
+          pool.map(({ connection }) => ({
+            state: connection.$state.get(),
+            projectListUnsupported: connection.$projectListUnsupported.get(),
+          }))
+      ),
+    [pool]
+  )
+  const statuses = useStore($statuses)
+  return entries.map((entry) => {
+    const index = pool.findIndex(
+      ({ key }) => key === getServerIdentityKey(entry)
+    )
+    return {
+      entry,
+      pool: pool[index],
+      state: statuses[index]?.state,
+      projectListUnsupported: statuses[index]?.projectListUnsupported ?? false,
+      overLimit: overflow.includes(entry),
+    }
+  })
+}
+
+// 服务器选择只在尚未取到身份时经过首页握手。
+// eslint-disable-next-line react-refresh/only-export-components
+export function useSelectServer() {
+  const navigate = useNavigate()
+  const { search } = useLocation()
+  return (url: string) => {
+    setSidebarServerVisible(url, true)
+    setActiveServerURL(url, getPageServerURL(window.location))
+    const serverID = $servers.get().find((entry) => entry.url === url)?.serverID
+    void navigate({
+      pathname: serverID ? getServerPath(serverID) : "/",
+      search: getConversationListSearch(search),
+    })
+  }
+}
+
+// 池只维持连接和运行集合；右侧切换不重启这两项。
+function PooledConnection({
+  item,
+  entry,
+  foreground,
+}: {
+  item: PoolConnection
+  entry: ServerEntry
+  foreground: boolean
+}) {
+  const queryClient = useQueryClient()
+  const { connection, running } = item
+  useEffect(() => {
+    if (connection.entry.url !== entry.url) {
+      const parsed = parseServerInput(entry.url)
+      if (parsed.ok && parsed.worldTarget)
+        connection.updateWorldTarget(entry.url, parsed.worldTarget)
+    }
+  }, [connection, entry.url])
+  useEffect(() => {
+    const offConnected = connection.onConnected(() => {
+      saveServerIdentity(connection.entry, connection.$identity.get()!)
+      invalidateAfterReconnect(queryClient, connection.getServerID())
+    })
+    const stopRunning = running.run()
+    const stop = connection.run()
+    return () => {
+      offConnected()
+      stopRunning()
+      stop()
+    }
+  }, [connection, queryClient, running])
+  useEffect(() => {
+    if (foreground) return
+    return running.$conversationIDs.listen((ids, previous) => {
+      if (
+        ids &&
+        previous &&
+        (ids.size !== previous.size || [...ids].some((id) => !previous.has(id)))
+      )
+        invalidateConversations(queryClient, connection)
+    })
+  }, [connection, foreground, queryClient, running])
+  return null
+}
+
 function RemoteLinkInput({
   onConnect,
   publicKey,
@@ -305,6 +538,7 @@ function RemoteLinkInput({
   publicKey?: string
 }) {
   const { t } = useTranslation()
+  const selectServer = useSelectServer()
   const [value, setValue] = useState("")
   const [invalid, setInvalid] = useState(false)
   function connect() {
@@ -323,7 +557,7 @@ function RemoteLinkInput({
     }
     const url = upsertServer({ url: p.url, token: p.token })
     if (!url) return
-    setActiveServerURL(url, getPageServerURL(window.location))
+    selectServer(url)
     onConnect?.()
   }
   return (
@@ -383,7 +617,7 @@ function ServerFallbackActions({
   )
 }
 
-// 运行连接，重连后让这个 serve 的查询过期，并按连接状态决定显示提示还是子树
+// 右侧跟随当前连接，离开时释放浏览器工作区和终端订阅。
 function ConnectionGate({
   connection,
   serverLabel,
@@ -398,38 +632,19 @@ function ConnectionGate({
   children: ReactNode
 }) {
   const { t } = useTranslation()
-  const queryClient = useQueryClient()
   const { state, reason } = useStore(connection.$status)
   const serverID = useStore(connection.$serverID)
-  const runningConversationsSync = useMemo(
-    () => new RunningConversationsSync(connection),
-    [connection]
-  )
-  const runningTerminalsSync = useMemo(
-    () => new RunningTerminalsSync(connection),
+  const terminalWorkspaces = useMemo(
+    () => createConnectionWorkspaces(connection),
     [connection]
   )
   useEffect(() => {
-    // 1. 登记连上后的处理：首次连上时还没有查询，跳过；之后每次重连让全部查询过期。
-    let hasConnected = false
-    const stopRefreshingAfterReconnect = connection.onConnected(() => {
-      const result = connection.$identity.get()!
-      saveServerIdentity(connection.entry, result)
-      if (hasConnected)
-        invalidateAfterReconnect(queryClient, connection.getServerID())
-      hasConnected = true
-    })
-    // 2. 登记运行集合和终端列表订阅，运行连接并保存 server_id。
-    const stopRunningConversationsSync = runningConversationsSync.run()
-    const stopRunningTerminalsSync = runningTerminalsSync.run()
-    const stop = connection.run()
+    const stop = terminalWorkspaces.terminalSync.run()
     return () => {
-      stopRefreshingAfterReconnect()
-      stopRunningTerminalsSync()
-      stopRunningConversationsSync()
+      terminalWorkspaces.releaseWorkspaces()
       stop()
     }
-  }, [connection, queryClient, runningConversationsSync, runningTerminalsSync])
+  }, [terminalWorkspaces])
   if (state === "unauthorized" && connection.entry.worldTarget)
     return (
       <StandalonePage
@@ -468,7 +683,9 @@ function ConnectionGate({
     if (connection.entry.worldTarget && reason)
       return (
         <StandalonePage
-          title={t("connection.servers.offline", { name: serverLabel || nodeAddr || host })}
+          title={t("connection.servers.offline", {
+            name: serverLabel || nodeAddr || host,
+          })}
         >
           {fallbackActions}
         </StandalonePage>
@@ -482,7 +699,8 @@ function ConnectionGate({
         }
         description={
           state === "reconnecting" && !connection.entry.worldTarget
-            ? reason || t("connection.connecting.retrying", { host: nodeAddr || host })
+            ? reason ||
+              t("connection.connecting.retrying", { host: nodeAddr || host })
             : undefined
         }
       >
@@ -495,13 +713,11 @@ function ConnectionGate({
   }
   return (
     <ServerConnectionContext.Provider key={serverID} value={connection}>
-      <RunningConversationsSyncContext.Provider
-        value={runningConversationsSync}
+      <ConversationWorkspacesContext.Provider
+        value={terminalWorkspaces.getWorkspaces}
       >
-        <RunningTerminalsSyncContext.Provider value={runningTerminalsSync}>
-          {children}
-        </RunningTerminalsSyncContext.Provider>
-      </RunningConversationsSyncContext.Provider>
+        {children}
+      </ConversationWorkspacesContext.Provider>
     </ServerConnectionContext.Provider>
   )
 }

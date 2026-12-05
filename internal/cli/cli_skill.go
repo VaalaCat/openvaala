@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
@@ -54,6 +55,10 @@ func newSkillGetCommand() *cobra.Command {
 				}
 				result, err := client.GetSkill(ctx, &params)
 				if err != nil {
+					var responseErr *runtimeclient.ResponseError
+					if errors.As(err, &responseErr) && responseErr.Message == fmt.Sprintf("skill %q is not available", params.Name) {
+						return fmt.Errorf(`%w; run "openvaala skill list" to list available skills`, err)
+					}
 					return err
 				}
 				_, err = io.WriteString(app.Stdout, result.Content)

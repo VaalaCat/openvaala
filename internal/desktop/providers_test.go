@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
@@ -15,6 +16,27 @@ import (
 )
 
 type providerSaveForbidden struct{ runtimeclient.Client }
+
+func TestProviderDraftKeepsHarnessToolProfile(t *testing.T) {
+	for _, tt := range []struct{ name, provider, model string }{
+		{"provider_and_override", "codex", "default"},
+		{"provider_inherited", "default", ""},
+		{"model_only", "", "codex"},
+		{"unset", "", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			draft := providerToDraft(defs.ProviderConfig{
+				ID: "provider", HarnessToolProfile: tt.provider,
+				Models: map[string]*defs.ProviderModelConfig{"model": {HarnessToolProfile: tt.model}},
+			})
+			draft.Models[0].Alias = "renamed"
+			got, err := draftToProvider(draft, defs.ModelDefaults{})
+			if err != nil || got.HarnessToolProfile != tt.provider || got.Models["renamed"].HarnessToolProfile != tt.model {
+				t.Fatalf("profile round trip = %+v, %v", got, err)
+			}
+		})
+	}
+}
 
 func (providerSaveForbidden) SetProvider(context.Context, defs.ProviderConfig, defs.ModelRef) (runtime.SetDefinitionsResult, error) {
 	panic("duplicate or renamed provider must not be submitted")
@@ -291,6 +313,7 @@ func TestProviderFetchModelsHeaders(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
 			recorder := &providerFetchRecorder{}
+			d.window = &testUpdateWindow{updates: make(chan func(), 1)}
 			d.client = recorder
 			d.providerDraft = providerToDraft(defs.ProviderConfig{ID: "provider", Protocol: "openai_chat", BaseURL: "https://upstream.example/v1"})
 			d.providerDraft.Headers = tt.headers
@@ -522,5 +545,41 @@ func TestProviderFormSwitches(t *testing.T) {
 	tester.Frame()
 	if !tester.HasText("推理强度（逗号分隔，空白表示不支持）") {
 		t.Fatal("reasoning efforts input missing after turning inheritance off")
+	}
+}
+
+// TestDefaultModelSavedAfterSwitch 检查换服或重新选中同一档案后的旧保存结果不会改变模型或通知。
+func TestDefaultModelSavedAfterSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		switches  []string
+		err       error
+		wantSaved bool
+	}{
+		{"still on server", nil, nil, true},
+		{"another server", []string{"b"}, nil, false},
+		{"same server in new selection", []string{"b", localServerID}, nil, false},
+		{"error from old server", []string{"b"}, errors.New("old model error"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.RemoteServers = []remoteServer{{ID: "b", URL: "ws://127.0.0.1:8/api/v1/openvaala"}}
+			server, foreground := d.serverConnection, d.foregroundRequest
+			for _, id := range tc.switches {
+				d.forceSwitchServer(id)
+			}
+			model := defs.ModelRef{ProviderID: "other", ModelID: "selected"}
+			d.defaultModel = model
+			saved := defs.ModelRef{ProviderID: "origin", ModelID: "saved"}
+			notices := len(d.pendingToasts)
+			d.handleDefaultModelSaved(server, foreground, saved, runtime.SetDefinitionsResult{}, tc.err)
+			if tc.wantSaved {
+				model = saved
+				notices++
+			}
+			if d.defaultModel != model || len(d.pendingToasts) != notices {
+				t.Fatalf("model=%v notifications=%d", d.defaultModel, len(d.pendingToasts))
+			}
+		})
 	}
 }

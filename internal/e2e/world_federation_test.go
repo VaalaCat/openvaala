@@ -644,7 +644,7 @@ func (f *federationServer) node(t *testing.T, name, owner, controlURL string, di
 	}
 	model := &federationModel{requests: make(chan federationModelCall, 8)}
 	ref := defs.ModelRef{ProviderID: "test", ModelID: "test"}
-	rt, err := runtime.NewRuntime(runtime.NewRuntimeOpt(rtDB.Record(), rtDB.Log(), &runtime.Definitions{
+	rt, err := runtime.NewRuntime(runtime.NewRuntimeOpt(rtDB.Record(), rtDB.Log(), worldDB.Log(), &runtime.Definitions{
 		Agents: []*agent.AgentDefinition{{Name: "assistant", Model: ref}},
 		Models: []*defs.ModelDefinition{
 			{Ref: ref, Target: &llmkit.Target{Protocol: llmkit.ProtocolOpenAIChat, Model: "test", BaseURL: "http://127.0.0.1:1"}},
@@ -1413,7 +1413,7 @@ note` {
 	if err != nil || json.Unmarshal(data, &self) != nil || !slices.Equal(self.Entries.DirectURLs, []string{direct}) || !slices.Equal(self.Entries.Relays, []string{direct}) {
 		t.Fatalf("self card: %+v %v", self, err)
 	}
-	channel, err := new(world.PeerDialer).DialPeer(ctx, self.Domain, self.PublicKey, self.Entries, &caller, world.ChannelPurposeDomain)
+	channel, _, err := new(world.PeerDialer).DialPeer(ctx, self.Domain, self.PublicKey, self.Entries, &caller, world.ChannelPurposeDomain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1426,7 +1426,7 @@ note` {
 	}
 	channel.Close()
 	for _, entries := range []worldserver.PeerEntries{{DirectURLs: self.Entries.DirectURLs}, {Relays: self.Entries.Relays}} {
-		ch, err := new(world.PeerDialer).DialPeer(ctx, self.Domain, self.PublicKey, entries, &caller, world.ChannelPurposeDomain)
+		ch, _, err := new(world.PeerDialer).DialPeer(ctx, self.Domain, self.PublicKey, entries, &caller, world.ChannelPurposeDomain)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1526,7 +1526,7 @@ func TestWorldDialRoutes(t *testing.T) {
 			before := homeDials.Load()
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
-			channel, err := new(world.PeerDialer).DialPeer(ctx, address, identity.SignPublic, entries, &sender, world.ChannelPurposeWorld)
+			channel, _, err := new(world.PeerDialer).DialPeer(ctx, address, identity.SignPublic, entries, &sender, world.ChannelPurposeWorld)
 			if tc.stopPublic {
 				if world.ErrorCode(err) != "world_target_unreachable" || err.Error() != "cannot reach "+address+": direct addresses and all relays are unreachable" {
 					t.Fatal(err)
@@ -1800,7 +1800,7 @@ world:
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			channel, err := new(world.PeerDialer).DialPeer(ctx, "bob.org", bobCard.PublicKey, entries, tc.id, world.ChannelPurposeDomain)
+			channel, _, err := new(world.PeerDialer).DialPeer(ctx, "bob.org", bobCard.PublicKey, entries, tc.id, world.ChannelPurposeDomain)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1827,7 +1827,7 @@ world:
 		t.Run(tc.code, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
-			ch, err := new(world.PeerDialer).DialPeer(ctx, "bob@bob.org", bobID.SignPublic, entries, &tc.id, world.ChannelPurposeWorld)
+			ch, _, err := new(world.PeerDialer).DialPeer(ctx, "bob@bob.org", bobID.SignPublic, entries, &tc.id, world.ChannelPurposeWorld)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2042,7 +2042,7 @@ func startRemoteRuntime(t *testing.T) *remoteRuntimeFixture {
 	return f
 }
 
-func (f *remoteRuntimeFixture) connect(t *testing.T, link, token string) runtimeclient.Client {
+func (f *remoteRuntimeFixture) connect(t *testing.T, link, token string) (runtimeclient.Client, world.PeerRoute) {
 	t.Helper()
 	client, err := runtimeclient.NewClient(runtimeclient.NewClientOpt(link, token))
 	if err != nil {
@@ -2052,11 +2052,10 @@ func (f *remoteRuntimeFixture) connect(t *testing.T, link, token string) runtime
 	done := make(chan error, 1)
 	go func() { done <- client.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
-	waitWorldConnection(t, client)
-	return client
+	return client, waitWorldConnection(t, client)
 }
 
-func waitWorldConnection(t *testing.T, client runtimeclient.Client) {
+func waitWorldConnection(t *testing.T, client runtimeclient.Client) world.PeerRoute {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), e2eTimeout)
 	defer cancel()
@@ -2066,8 +2065,13 @@ func waitWorldConnection(t *testing.T, client runtimeclient.Client) {
 			if !ok {
 				t.Fatal("client stopped")
 			}
-			if e, ok := event.(*runtimeclient.ConnectionChanged); ok && e.State == runtimeclient.ConnectionConnected {
-				return
+			if e, ok := event.(*runtimeclient.ConnectionChanged); ok {
+				if e.State == runtimeclient.ConnectionConnected {
+					return e.WorldRoute
+				}
+				if e.WorldRoute != (world.PeerRoute{}) {
+					t.Fatalf("route shown while %s: %+v", e.State, e.WorldRoute)
+				}
 			}
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
@@ -2099,8 +2103,18 @@ func TestWorldRemoteRuntimeAccess(t *testing.T) {
 	f := startRemoteRuntime(t)
 	ctx, cancel := context.WithTimeout(t.Context(), e2eTimeout)
 	defer cancel()
-	f.connect(t, f.directLink, f.token)
-	operator := f.connect(t, f.link, f.token)
+	_, direct := f.connect(t, f.directLink, f.token)
+	target, err := world.ParseRemoteAccessURL(f.directLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if direct != (world.PeerRoute{URL: target.Entries.DirectURLs[0]}) {
+		t.Fatalf("direct route: %+v", direct)
+	}
+	operator, relay := f.connect(t, f.link, f.token)
+	if relay.URL == "" || relay.RelayEntry == "" {
+		t.Fatalf("relay route: %+v", relay)
+	}
 	record, err := operator.CreateConversation(ctx, &runtimeclient.CreateConversationRequest{AgentName: "assistant"})
 	if err != nil {
 		t.Fatal(err)
@@ -2134,7 +2148,7 @@ func TestWorldRemoteRuntimeAccess(t *testing.T) {
 	if output, err := cmd.CombinedOutput(); err == nil || !bytes.Contains(output, []byte("unauthorized")) {
 		t.Fatalf("CLI token rejection: %s (%v)", output, err)
 	}
-	scoped := f.connect(t, legacyLink, sessiontoken.Issue(f.token, record.ID, record.RootSessionID))
+	scoped, _ := f.connect(t, legacyLink, sessiontoken.Issue(f.token, record.ID, record.RootSessionID))
 	result, err := scoped.ListSessions(ctx, &runtimeclient.ListSessionsRequest{ConversationID: record.ID})
 	if err != nil {
 		t.Fatalf("session/list: %+v %v", result, err)
@@ -2162,7 +2176,7 @@ func TestWorldRemoteRuntimeAccess(t *testing.T) {
 
 func TestWorldRemoteTerminalReconnect(t *testing.T) {
 	f := startRemoteRuntime(t)
-	client := f.connect(t, f.link, f.token)
+	client, relay := f.connect(t, f.link, f.token)
 	ctx, cancel := context.WithTimeout(t.Context(), e2eTimeout)
 	defer cancel()
 	directory := t.TempDir()
@@ -2182,7 +2196,9 @@ func TestWorldRemoteTerminalReconnect(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(directory, "resume"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	waitWorldConnection(t, client)
+	if reconnected := waitWorldConnection(t, client); reconnected != relay || reconnected.RelayEntry == "" {
+		t.Fatalf("reconnected route = %+v, want %+v", reconnected, relay)
+	}
 	if _, err = client.AttachTerminal(ctx, id, cursor); err != nil {
 		t.Fatal(err)
 	}
@@ -2341,7 +2357,7 @@ func TestRemoteAccessOnboarding(t *testing.T) {
 		t.Fatal("standalone target", err)
 	}
 	verifyList := func() {
-		c := (&remoteRuntimeFixture{}).connect(t, original, "")
+		c, _ := (&remoteRuntimeFixture{}).connect(t, original, "")
 		if _, err := c.ListConversations(t.Context(), &runtimeclient.ListConversationsRequest{}); err != nil {
 			t.Fatal(err)
 		}
@@ -2396,7 +2412,7 @@ func TestRemoteAccessOnboarding(t *testing.T) {
 		return err == nil && s.Enabled && s.RemoteAccessURL == "" && len(s.RelayAttachments) == 2 && s.RelayAttachments[1].Connected && attachments.Load() == 3
 	})
 	var dialer world.PeerDialer
-	channel, err := dialer.DialPeer(t.Context(), "studio", target.PublicKey, target.Entries, nil, world.ChannelPurposeRPC)
+	channel, _, err := dialer.DialPeer(t.Context(), "studio", target.PublicKey, target.Entries, nil, world.ChannelPurposeRPC)
 	if err == nil {
 		defer channel.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -2443,7 +2459,7 @@ func TestWorldRemoteAccessRelayReplacement(t *testing.T) {
 
 	// 2. 用旧链接连接并提交替换，检查回包可直接用于新入口。
 	remote := &remoteRuntimeFixture{}
-	client := remote.connect(t, oldLink, "")
+	client, _ := remote.connect(t, oldLink, "")
 	settings, err := client.GetWorldSettings(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -2474,7 +2490,7 @@ func TestWorldRemoteAccessRelayReplacement(t *testing.T) {
 		return err == nil && status.RemoteAccessURL == result.RemoteAccessURL &&
 			len(status.RemoteAccessRelays) == 1 && status.RemoteAccessRelays[0].Connected
 	})
-	nextClient := remote.connect(t, result.RemoteAccessURL, "")
+	nextClient, _ := remote.connect(t, result.RemoteAccessURL, "")
 	if _, err := nextClient.ListConversations(ctx, &runtimeclient.ListConversationsRequest{}); err != nil {
 		t.Fatal(err)
 	}

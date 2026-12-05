@@ -56,9 +56,9 @@ test.describe("desktop", () => {
     await expect(getPanelMessages(source)).toContainText("主对话回复")
     const sourceURL = page.url()
     await sendBtw(source, "/btw 旁支问题")
-    // 2. 旁支开在来源区域右边：标签页的标题是「旁支 · 问题」，输入框清空，来源的消息区不显示旁支的问答。
+    // 2. 旁支开在来源区域右边：标签页的标题是「旁支：问题」，输入框清空，来源的消息区不显示旁支的问答。
     await expect(getAreas(page)).toHaveCount(2)
-    await expect(getTabButtons(page).last()).toHaveText("旁支 · 旁支问题")
+    await expect(getTabButtons(page).last()).toHaveText("旁支：旁支问题")
     await expect(getTabButtons(page).last()).toHaveAttribute(
       "aria-selected",
       "true"
@@ -129,7 +129,7 @@ test.describe("desktop", () => {
         await expect(page.getByRole("option", { name: /\/btw/ })).toBeVisible()
         await sendBtw(source, "/btw 外部旁支问题")
         const side = getTabPanels(page).last()
-        await expect(getTabButtons(page).last()).toHaveText("旁支 · 外部旁支问题")
+        await expect(getTabButtons(page).last()).toHaveText("旁支：外部旁支问题")
         await expect(getPanelMessages(side)).toContainText("外部旁支问题")
         await expect(getPanelMessages(side)).toContainText("OK")
         await expect(getPanelMessages(source)).not.toContainText("外部旁支问题")
@@ -344,7 +344,7 @@ test.describe("desktop", () => {
     await page.reload()
     await expect(getAreas(page)).toHaveCount(2)
     await expect(getTabButtons(page)).toHaveCount(2)
-    await expect(getTabButtons(page).last()).toHaveText("旁支 · 刷新后还在吗")
+    await expect(getTabButtons(page).last()).toHaveText("旁支：刷新后还在吗")
     const side = getTabPanels(page).last()
     await expect(getPanelMessages(side)).toContainText("刷新后还在吗")
     await expect(getPanelMessages(side)).toContainText("旁支回复")
@@ -461,7 +461,7 @@ test.describe("narrow", () => {
     await tabsButton.click()
     const drawer = page.getByRole("dialog", { name: "标签页", exact: true })
     await expect(
-      drawer.getByRole("button", { name: "旁支 · 窄屏旁支", exact: true })
+      drawer.getByRole("button", { name: "旁支：窄屏旁支", exact: true })
     ).toHaveAttribute("aria-current", "true")
     await drawer.getByRole("button", { name: /^窄屏第一条/ }).click()
     await expect(drawer).toBeHidden()

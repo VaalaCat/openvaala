@@ -23,7 +23,7 @@ export function getSideConversationQuestionPreview(question: string): string {
     .join("")
 }
 
-// 返回旁支标签页的标题：「旁支 · 」加问题的前 20 个字；没有问题时只有「旁支」
+// 返回旁支标签页的标题：「旁支：」加问题的前 20 个字；没有问题时只有「旁支」
 export function getSideConversationTitle(question: string): string {
   const preview = getSideConversationQuestionPreview(question)
   return preview

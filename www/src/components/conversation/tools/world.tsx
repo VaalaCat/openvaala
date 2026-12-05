@@ -1,3 +1,4 @@
+import { SummaryParts } from "@/components/base/summary-parts"
 import { useQuery } from "@tanstack/react-query"
 import { WorldErrorHint } from "@/components/world/message-bubble"
 import { getWorldErrorHint } from "@/components/world/message-bubble-helpers"
@@ -78,8 +79,15 @@ export function SendWorldMessageTool(props: ToolRendererProps) {
   return (
     <ToolCard {...props} displayedArguments={["to", "message"]}>
       {request && <MarkdownView text={request} />}
-      <ToolMeta items={[snapshot?.messageID]} />
+      <ToolMeta
+        items={[
+          snapshot?.messageID && (
+            <span className="text-code">{snapshot.messageID}</span>
+          ),
+        ]}
+      />
       <WorldToolReply
+        messageID={snapshot?.messageID}
         reply={live?.reply_body || snapshot?.reply}
         error={hint ? undefined : live?.error_text || snapshot?.error}
       />
@@ -128,7 +136,9 @@ export function ListWorldPeersTool(props: ToolRendererProps) {
               {peer.node_name && (
                 <span className="wrap-anywhere">{peer.node_name}</span>
               )}
-              <span className="wrap-anywhere color-subtle">{peer.address}</span>
+              <span className="text-code wrap-anywhere color-subtle">
+                {peer.address}
+              </span>
               <ToolMeta
                 items={getVisibleTargets(peer).map((target) => target.name)}
               />
@@ -157,9 +167,13 @@ export function GetWorldMessageTool(props: ToolRendererProps) {
     <ToolCard
       {...props}
       argumentSummary={
-        (preview || statuses.length > 0) && (
+        (preview.length > 0 || statuses.length > 0) && (
           <span className="inline-flex max-w-full gap-2">
-            {preview && <span className="min-w-0 truncate">{preview}</span>}
+            {preview.length > 0 && (
+              <span className="min-w-0 truncate">
+                <SummaryParts parts={preview} />
+              </span>
+            )}
             {statuses.map(
               (status) =>
                 status && <WorldDeliveryStatus key={status} status={status} />
@@ -178,7 +192,11 @@ export function GetWorldMessageTool(props: ToolRendererProps) {
                 className="flex min-w-0 flex-col gap-2 py-2"
               >
                 <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
-                  <ToolMeta items={[message.messageID]} />
+                  <ToolMeta
+                    items={[
+                      <span className="text-code">{message.messageID}</span>,
+                    ]}
+                  />
                   {hint ? (
                     <WorldErrorHint hint={hint} />
                   ) : (
@@ -188,6 +206,7 @@ export function GetWorldMessageTool(props: ToolRendererProps) {
                   )}
                 </div>
                 <WorldToolReply
+                  messageID={message.messageID}
                   reply={message.reply}
                   error={hint ? undefined : message.error}
                 />
@@ -204,18 +223,28 @@ export function GetWorldMessageTool(props: ToolRendererProps) {
   )
 }
 
-function WorldToolReply({ reply, error }: { reply?: string; error?: string }) {
+function WorldToolReply({
+  messageID,
+  reply,
+  error,
+}: {
+  messageID?: string
+  reply?: string
+  error?: string
+}) {
   const { t } = useTranslation()
   return (
     <>
-      {reply && <MarkdownView text={reply} />}
+      {reply && (
+        <MarkdownView text={reply} imageSection={`${messageID}:reply`} />
+      )}
       {error && (
         <details>
           <summary className="cursor-pointer text-ui color-destructive">
             {t("common.errors.detail")}
           </summary>
           <div className="mt-2">
-            <MarkdownView text={error} />
+            <MarkdownView text={error} imageSection={`${messageID}:error`} />
           </div>
         </details>
       )}
@@ -282,7 +311,9 @@ export function InspectWorldPeerTool(props: ToolRendererProps) {
                   return (
                     <li key={modelRef} className="min-w-0 py-2">
                       <OverflowTooltip className="block truncate text-table">
-                        {model.display_name || modelRef}
+                        {model.display_name || (
+                          <span className="text-code">{modelRef}</span>
+                        )}
                       </OverflowTooltip>
                     </li>
                   )
@@ -299,7 +330,11 @@ export function InspectWorldPeerTool(props: ToolRendererProps) {
                     className="flex min-w-0 flex-col gap-1 py-2"
                   >
                     <OverflowTooltip className="truncate text-table">
-                      {conversation.title || conversation.conversation_id}
+                      {conversation.title || (
+                        <span className="text-code">
+                          {conversation.conversation_id}
+                        </span>
+                      )}
                     </OverflowTooltip>
                     {conversation.title && (
                       <OverflowTooltip className="truncate text-code color-muted">
@@ -376,18 +411,24 @@ export function ReadWorldConversationTool(props: ToolRendererProps) {
                     className="flex min-w-0 flex-col gap-1 py-2"
                   >
                     <OverflowTooltip className="truncate text-table">
-                      {session.task_name ||
-                        session.agent_name ||
-                        session.session_id}
+                      {session.task_name || (
+                        <span className="text-code">
+                          {session.agent_name || session.session_id}
+                        </span>
+                      )}
                     </OverflowTooltip>
                     <OverflowTooltip className="truncate text-code color-muted">
                       {session.session_id}
                     </OverflowTooltip>
                     <ToolMeta
                       items={[
-                        session.task_name && session.agent_name,
+                        session.task_name && session.agent_name && (
+                          <span className="text-code">
+                            {session.agent_name}
+                          </span>
+                        ),
                         session.model?.ref && (
-                          <OverflowTooltip className="block max-w-48 truncate">
+                          <OverflowTooltip className="block max-w-48 truncate text-code">
                             {formatModelRef(session.model.ref)}
                           </OverflowTooltip>
                         ),
@@ -415,10 +456,11 @@ export function ReadWorldConversationTool(props: ToolRendererProps) {
                     )
                   const toolName = item.tool_call?.name
                   const action = toolName && getToolActionLabel(toolName, t)
-                  const toolCallPreview =
-                    action === toolName
-                      ? toolName
-                      : [action, toolName].filter(Boolean).join(" · ")
+                  const toolCallPreview = toolName && (
+                    <SummaryParts
+                      parts={[action !== toolName && action, toolName]}
+                    />
+                  )
                   const toolResult = item.tool_result
                   const resultContent = toolResult?.content
                   const resultText =
@@ -427,21 +469,21 @@ export function ReadWorldConversationTool(props: ToolRendererProps) {
                       : getStringField(resultContent, "text") ||
                         getStringField(resultContent, "output") ||
                         getFirstStringField(resultContent)
-                  const resultPreview =
-                    toolResult &&
-                    [
-                      t(
-                        toolResult.error
-                          ? "conversation.tool.state.failed"
-                          : "conversation.tool.result"
-                      ),
-                      toolResult.call_id && toolNames.get(toolResult.call_id),
-                      toolResult.error?.message ||
-                        toolResult.error?.code ||
-                        resultText,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")
+                  const resultPreview = toolResult && (
+                    <SummaryParts
+                      parts={[
+                        t(
+                          toolResult.error
+                            ? "conversation.tool.state.failed"
+                            : "conversation.tool.result"
+                        ),
+                        toolResult.call_id && toolNames.get(toolResult.call_id),
+                        toolResult.error?.message ||
+                          toolResult.error?.code ||
+                          resultText,
+                      ]}
+                    />
+                  )
                   const preview =
                     message ||
                     toolCallPreview ||

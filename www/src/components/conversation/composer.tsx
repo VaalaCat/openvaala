@@ -1,3 +1,4 @@
+import { ReferenceCard } from "./reference-card"
 import {
   useEffect,
   useId,
@@ -132,6 +133,9 @@ export function Composer(props: ComposerProps) {
     useStore($drafts, { keys: [draftKey] })[draftKey] ??
     getDraft(serverID, draftID)
   const text = getDraftText(draft.content)
+  const hasDraftChips =
+    !!props.forkOrigin ||
+    draft.content.some((part) => part.reference || part.image || part.file)
   const attachments = draft.content.filter((item) => item.image || item.file)
   const materials = draft.content.flatMap((content, index) =>
     content.kind === "text" && content.text?.is_context
@@ -214,9 +218,10 @@ export function Composer(props: ComposerProps) {
         [
           ...builtinCommands,
           ...(props.externalAgent
-            ? (props.commands ?? [])
-                .filter((c) => !builtinCommands.some((b) => b.name === c.name))
-                .map((c) => ({ ...c, type: "external" as const }))
+            ? (props.commands ?? []).map((c) => ({
+                ...c,
+                type: "external" as const,
+              }))
             : (skills.data ?? []).map((c) => ({
                 ...c,
                 type: "skill" as const,
@@ -511,11 +516,39 @@ export function Composer(props: ComposerProps) {
           <PendingInputs key={`pending:${draftKey}`} sync={sync} />
         )}
         <div
-          className={cn(
-            "order-first w-full min-w-0",
-            (attachments.length > 0 || props.forkOrigin) && "pt-2"
-          )}
+          className={cn("order-first w-full min-w-0", hasDraftChips && "pt-3")}
         >
+          <div className="mx-3 flex flex-wrap gap-2 empty:hidden">
+            {draft.content.map(
+              (part, i) =>
+                part.reference && (
+                  <ReferenceCard
+                    key={i}
+                    reference={part.reference}
+                    onChange={(comment) => {
+                      setDraft(serverID, draftID, {
+                        content: getDraft(serverID, draftID).content.map(
+                          (item) =>
+                            item === part
+                              ? {
+                                  ...item,
+                                  reference: { ...part.reference!, comment },
+                                }
+                              : item
+                        ),
+                      })
+                    }}
+                    onRemove={() =>
+                      setDraft(serverID, draftID, {
+                        content: getDraft(serverID, draftID).content.filter(
+                          (item) => item !== part
+                        ),
+                      })
+                    }
+                  />
+                )
+            )}
+          </div>
           <AttachmentStrip
             contents={attachments}
             forkOrigin={props.forkOrigin}
@@ -588,7 +621,10 @@ export function Composer(props: ComposerProps) {
               ? listboxID + "-" + highlighted
               : undefined
           }
-          className="max-h-[40svh] min-h-10 overflow-y-auto px-3 text-body"
+          className={cn(
+            "max-h-[40svh] min-h-10 overflow-y-auto px-3 text-body",
+            hasDraftChips && "pt-3"
+          )}
           onChange={(event) => {
             setDraft(serverID, draftID, {
               content: replaceDraftText(

@@ -1,3 +1,4 @@
+import { sessionFilesKey } from "./files"
 import type { QueryClient } from "@tanstack/react-query"
 import type { NotificationParams } from "../api/protocol.gen"
 import type { ServerConnection } from "../api/server-connection"
@@ -18,8 +19,13 @@ const invalidatedQueriesByNotification: Partial<
 export function invalidateForNotification(
   queryClient: QueryClient,
   serverID: string,
-  method: keyof NotificationParams
+  method: keyof NotificationParams,
+  target?: { conversation_id: string; session_id: string }
 ): void {
+  if (method === "turn/finished" && target)
+    void queryClient.invalidateQueries({
+      queryKey: sessionFilesKey(serverID, target),
+    })
   for (const segment of invalidatedQueriesByNotification[method] ?? [])
     void queryClient.invalidateQueries({ queryKey: [serverID, segment] })
 }

@@ -16,13 +16,14 @@ import (
 )
 
 type acpAgentProvider struct {
-	command defs.ACPCommand
-	options syncmap.SyncMap[optionsCacheKey, defs.ExternalOptions]
+	command        defs.ACPCommand
+	options        syncmap.SyncMap[optionsCacheKey, defs.ExternalOptions]
+	optionsTimeout time.Duration
 }
 
 // NewACPAgentProvider 保存配置，只在探测或运行会话时启动进程。
 func NewACPAgentProvider(command defs.ACPCommand) externalagent.ExternalAgentProvider {
-	return &acpAgentProvider{command: *command.Clone()}
+	return &acpAgentProvider{command: *command.Clone(), optionsTimeout: 20 * time.Second}
 }
 
 // GetCachedOptions 只读指定位置的无 selections 结果。原生 Session 无对应的后端探测缓存。
@@ -43,7 +44,7 @@ func (p *acpAgentProvider) GetOptions(ctx context.Context, req externalagent.Ext
 			return cloneOptions(opts), nil
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, p.optionsTimeout)
 	defer cancel()
 	s := &acpAgentSession{command: p.command, ctx: ctx}
 	conn, err := s.startACPConnection(ctx, req.Workspace, req.Cwd, nil)
@@ -62,7 +63,7 @@ func (p *acpAgentProvider) GetOptions(ctx context.Context, req externalagent.Ext
 	}
 	s.setSessionResponse(created.SessionId, created.Modes, created.ConfigOptions)
 	for _, selection := range req.Selections {
-		if err := s.SetOption(ctx, selection); err != nil {
+		if _, err := s.SetOption(ctx, selection); err != nil {
 			return defs.ExternalOptions{}, err
 		}
 	}

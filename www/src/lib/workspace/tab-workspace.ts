@@ -1,3 +1,4 @@
+import type { ReplyTarget } from "./types"
 import type { QueryClient } from "@tanstack/react-query"
 import {
   Actions,
@@ -5,16 +6,21 @@ import {
   Model,
   Orientation,
   TabSetNode,
+  type TabNode,
   type IGlobalAttributes,
   type IJsonTabNode,
   type Node as LayoutNode,
 } from "flexlayout-react"
 import { atom, type ReadableAtom, type WritableAtom } from "nanostores"
+import { getDraft, setDraft } from "../drafts"
 import { i18n } from "../../i18n"
 import { ConversationSync } from "../api/conversation-sync"
 import {
   ErrorCodeConversationNotFound,
   type ConversationID,
+  type FileLocation,
+  type GitFileChange,
+  type ReferenceContent,
   type SessionID,
   type TerminalItem,
 } from "../api/protocol.gen"
@@ -29,6 +35,7 @@ import {
   getSideConversationTitle,
   sideConversationInstruction,
 } from "./side-conversation"
+import { FileDocument } from "./file-document"
 import { TerminalSession } from "./terminal-session"
 import type {
   SavedConversationWorkspace,
@@ -80,7 +87,7 @@ export class TabWorkspace {
   readonly $selectedTabID: ReadableAtom<string>
   // 最近选中的主对话、子 Agent 或旁支标签页，右栏用；它被关掉后为空
   readonly $lastConversationTabID: ReadableAtom<string>
-  // 各终端标签页的标题（标签页 ID → 标题）：shell 设的标题或「Executor · 目录名」，重名的从第二个起加「 (n)」
+  // 各终端标签页的标题（标签页 ID → 标题）：shell 设的标题或「Executor 目录名」，重名的从第二个起加「 (n)」
   readonly $terminalTitles: ReadableAtom<Record<string, string>>
   // 布局或标签页每变化一次加一，ConversationWorkspaces 据此保存
   readonly $layoutRevision: ReadableAtom<number>
@@ -96,12 +103,15 @@ export class TabWorkspace {
   private readonly terminalTitles: WritableAtom<Record<string, string>>
   private readonly layoutRevision: WritableAtom<number>
   // 根 Session 的同步，独占这条对话的标题和 Session 运行信息的订阅
+  private inputTabID = ""
   private readonly rootSync: ConversationSync
   private stopRootSync: () => void
   // 子 Agent 和旁支标签页的同步
   private readonly conversationSyncs = new Map<string, ConversationTabSync>()
   private readonly terminalSessions = new Map<string, TerminalTabSession>()
   // 进行中的 terminal/open 数量，标签页在等待期间被关掉的也算：回复到达前终端还没有对应的标签页，列表里的它会被误认为没有标签页
+  readonly $pendingClose = atom<string | undefined>()
+  private readonly fileDocuments = new Map<string, FileDocument>()
   private openingTerminals = 0
   // 标签页已关掉、terminal/close 还在进行的终端：运行列表里的它们不加回成标签页，请求结束就移出，让运行列表决定要不要回来
   private readonly closingTerminals = new Set<TerminalSession>()
@@ -151,7 +161,13 @@ export class TabWorkspace {
           i18n.t("workspace.terminal.endedWhenRestored")
         )
       else if (tab.kind === "terminal") this.startTerminalTab(tabID, tab)
-      else if (tab.kind !== "main") this.startConversationSync(tabID, tab)
+      else if (tab.kind === "file")
+        this.fileDocuments.set(
+          tabID,
+          new FileDocument(tab.location, this.connection, this.queryClient)
+        )
+      else if (tab.kind === "sub-agent" || tab.kind === "side-conversation")
+        this.startConversationSync(tabID, tab)
     }
     // 4. 选中的不是对话时，最近的对话标签页取布局里第一个主对话、子 Agent 或旁支标签页。
     this.updateSelectedTabs()
@@ -326,15 +342,115 @@ export class TabWorkspace {
     this.handleLayoutChanged()
   }
 
-  // 关掉标签页，停掉它的订阅；区域里最后一个标签页关掉后区域合并
-  async closeTab(tabID: string): Promise<void> {
-    // 1. 标签页已被关掉：不处理。
-    if (!this.tabs.get()[tabID]) return
-    // 2. 从布局删除，释放标签页的运行对象。
-    this.model.doAction(Actions.deleteTab(tabID))
+  // 打开或选中同一个来源的文件/改动；不从当前焦点补位置。
+  openFile(location: FileLocation, change?: GitFileChange): string {
+    const kind = change ? "diff" : "file"
+    const existing = this.findTabID(
+      (tab) =>
+        tab.kind === kind &&
+        tab.location.conversation_id === location.conversation_id &&
+        tab.location.session_id === location.session_id &&
+        (tab.location.executor_id ?? "") === (location.executor_id ?? "") &&
+        tab.location.path === location.path
+    )
+    if (existing) {
+      if (change) {
+        this.tabs.set({
+          ...this.tabs.get(),
+          [existing]: { kind: "diff", location, change },
+        })
+      }
+      this.selectTab(existing)
+      return existing
+    }
+    return this.addTab(
+      change ? { kind: "diff", location, change } : { kind: "file", location }
+    )
+  }
+  addReferences(refs: ReferenceContent[]) {
+    const tab = this.tabs.get()[this.inputTabID]
+    const id =
+      tab?.kind === "side-conversation"
+        ? tab.conversationID
+        : this.conversationID
+    const server = this.connection.getServerID()
+    setDraft(server, id, {
+      content: [
+        ...getDraft(server, id).content,
+        ...refs.map((reference) => ({ kind: "reference" as const, reference })),
+      ],
+    })
+    const target = tab
+      ? this.inputTabID
+      : this.findTabID((t) => t.kind === "main")
+    if (target) this.selectTab(target)
+  }
+  openReplyAt(
+    conversationID: string,
+    sessionID: string,
+    itemID: string,
+    excerpt: string
+  ) {
+    let id: string | undefined
+    if (conversationID === this.conversationID) {
+      id =
+        sessionID === this.rootSync.$rootSessionID.get()
+          ? this.openMain()
+          : this.openSubAgent(sessionID)
+    } else {
+      id = this.findTabID(
+        (tab) =>
+          tab.kind === "side-conversation" &&
+          tab.conversationID === conversationID
+      )
+      if (id) this.selectTab(id)
+    }
+    if (id) this.getReplyTarget(id).set({ itemID, excerpt })
+  }
+  // 定位请求只活在目标标签中，不随工作区布局保存。
+  getReplyTarget(tabID: string): WritableAtom<ReplyTarget | undefined> {
+    const tab = this.model.getNodeById(tabID) as TabNode
+    return (tab.getExtraData().replyTarget ??= atom<ReplyTarget | undefined>())
+  }
+  openFileAt(
+    location: FileLocation,
+    line?: number,
+    column?: number,
+    endLine?: number
+  ) {
+    const id = this.openFile(location)
+    if (line)
+      this.fileDocuments.get(id)?.$position.set({ line, column, endLine })
+  }
+  getFileDocument(tabID: string) {
+    return this.fileDocuments.get(tabID)
+  }
+  // 放弃草稿前保留整组标签，包括将要一起关闭的旁支。
+  async closeTab(tabID: string, discard = false): Promise<void> {
+    const tab = this.tabs.get()[tabID]
+    if (!tab || tab.kind === "main") return
+    const related =
+      tab.kind === "side-conversation"
+        ? Object.entries(this.tabs.get())
+            .filter(
+              ([, t]) =>
+                (t.kind === "file" || t.kind === "diff") &&
+                t.location.conversation_id === tab.conversationID
+            )
+            .map(([id]) => id)
+        : []
+    const ids = [...related, tabID]
+    if (
+      !discard &&
+      ids.some((id) => this.fileDocuments.get(id)?.$dirty.get())
+    ) {
+      this.$pendingClose.set(tabID)
+      return
+    }
+    this.$pendingClose.set(undefined)
+    for (const id of ids) this.model.doAction(Actions.deleteTab(id))
     this.handleLayoutChanged()
   }
-
   // 返回根 Session 的同步
   getRootSync(): ConversationSync {
     return this.rootSync
@@ -379,6 +495,26 @@ export class TabWorkspace {
       }
       case "side-conversation":
         return getSideConversationTitle(tab.question)
+      case "file":
+      case "diff": {
+        // 与其他文件同名时，从文件名向上补目录，直到能区分；根目录用 ./。
+        const path = tab.location.path
+        const peers = Object.values(this.tabs.get()).flatMap((other) =>
+          (other.kind === "file" || other.kind === "diff") &&
+          other.location.path !== path
+            ? [other.location.path]
+            : []
+        )
+        const parts = path.split("/")
+        let title = parts.pop()!
+        while (
+          peers.some((other) => other === title || other.endsWith("/" + title))
+        ) {
+          if (!parts.length) return "./" + title
+          title = parts.pop() + "/" + title
+        }
+        return title
+      }
       case "terminal":
         return (
           this.terminalTitles.get()[tabID] ??
@@ -394,6 +530,7 @@ export class TabWorkspace {
   hasBackgroundWork(): boolean {
     return Object.entries(this.tabs.get()).some(
       ([tabID, tab]) =>
+        !!this.fileDocuments.get(tabID)?.$dirty.get() ||
         tab.kind === "side-conversation" ||
         (tab.kind === "terminal" &&
           this.terminalSessions.get(tabID)?.session.getSnapshot().phase !==
@@ -410,12 +547,15 @@ export class TabWorkspace {
     }
   }
 
-  // 释放全部运行对象：停掉根 Session 的同步和运行中终端的监听，各标签页里旁支还在跑时先中断，再停掉订阅、结束终端；布局和标签页的记录不动
-  release(): void {
+  // 释放工作区和标签页的运行对象，保留布局；连接停止时只释放浏览器端。
+  release(mode: "close-tabs" | "browser-only" = "close-tabs"): void {
+    // 1. 停掉根 Session 的同步和运行中终端列表的订阅。
     this.isReleased = true
     this.stopWatchingRunningTerminals()
     this.stopRootSync()
-    for (const tabID of Object.keys(this.tabs.get())) this.releaseTab(tabID)
+    // 2. 释放各标签页的运行对象。
+    for (const tabID of Object.keys(this.tabs.get()))
+      this.releaseTab(tabID, mode)
   }
 
   // flexlayout 的 onModelChange：释放被关掉或拖走的标签页，更新选中的标签页并通知保存
@@ -444,9 +584,16 @@ export class TabWorkspace {
     isSelected = true
   ): string {
     // 1. 子 Agent 和旁支标签页先开始订阅、终端标签页先开始打开或接回终端，再登记标签页；主对话显示根 Session 的同步，不另订阅。
+    if (this.isReleased) return ""
     const tabID = createTabID()
     if (tab.kind === "terminal") this.startTerminalTab(tabID, tab)
-    else if (tab.kind !== "main") this.startConversationSync(tabID, tab)
+    else if (tab.kind === "file")
+      this.fileDocuments.set(
+        tabID,
+        new FileDocument(tab.location, this.connection, this.queryClient)
+      )
+    else if (tab.kind === "sub-agent" || tab.kind === "side-conversation")
+      this.startConversationSync(tabID, tab)
     this.tabs.set({ ...this.tabs.get(), [tabID]: tab })
     // 2. 新标签页不在最大化的区域里（别的区域，或者分栏出来的新区域）时先还原最大化的区域；加进布局并选中。
     const tabJson: IJsonTabNode = {
@@ -564,11 +711,28 @@ export class TabWorkspace {
     this.conversationSyncs.delete(tabID)
   }
 
-  // 释放一个标签页的运行对象：旁支还在跑时先中断，再停掉订阅，结束终端
-  private releaseTab(tabID: string): void {
-    this.interruptRunningSideConversation(tabID)
+  // 释放标签页的运行对象；关闭标签页时也结束 serve 上的旁支 Turn 或终端。
+  private releaseTab(
+    tabID: string,
+    mode: "close-tabs" | "browser-only" = "close-tabs"
+  ): void {
+    // 1. 停掉对话同步；关闭标签页时先中断正在运行的旁支。
+    if (mode === "close-tabs") this.interruptRunningSideConversation(tabID)
+    this.fileDocuments.delete(tabID)
     this.stopConversationSync(tabID)
-    this.closeTerminalSession(tabID)
+    // 2. 取消终端标题订阅，再释放浏览器端终端或关闭 serve 上的终端。
+    const running = this.terminalSessions.get(tabID)
+    if (!running) return
+    running.stopListening()
+    this.terminalSessions.delete(tabID)
+    if (mode === "browser-only") {
+      running.session.release()
+      return
+    }
+    this.closingTerminals.add(running.session)
+    void running.session
+      .close()
+      .finally(() => this.closingTerminals.delete(running.session))
   }
 
   // 旁支标签页被关掉时，旁支的主 Session 还有活动 Turn 就先中断它；中断失败不处理
@@ -696,18 +860,6 @@ export class TabWorkspace {
     }
   }
 
-  // 关掉终端标签页的终端：运行中的终端在 serve 上结束，请求结束前它在运行列表里不加回成标签页
-  private closeTerminalSession(tabID: string): void {
-    const running = this.terminalSessions.get(tabID)
-    if (!running) return
-    running.stopListening()
-    this.terminalSessions.delete(tabID)
-    this.closingTerminals.add(running.session)
-    void running.session
-      .close()
-      .finally(() => this.closingTerminals.delete(running.session))
-  }
-
   // 返回新终端的位置：本对话的默认 Executor 和它的工作目录，同桌面端的 getTerminalLocation；
   // 读不到对话记录时都留空
   private async getTerminalLocation(): Promise<{
@@ -757,6 +909,11 @@ export class TabWorkspace {
     this.selectedTabID.set(selectedTabID)
     // 2. 选中主对话、子 Agent 或旁支时记下；选中终端时保留，除非它已被关掉。
     const tabs = this.tabs.get()
+    if (
+      tabs[selectedTabID]?.kind === "main" ||
+      tabs[selectedTabID]?.kind === "side-conversation"
+    )
+      this.inputTabID = selectedTabID
     if (isConversationTab(tabs[selectedTabID]))
       this.lastConversationTabID.set(selectedTabID)
     else if (!tabs[this.lastConversationTabID.get()])

@@ -31,9 +31,9 @@ test("manual_reconnect_preserves_content_and_draft", async ({
   await startConversation(page, "连接入口检查")
   await expect(getMessages(page).getByText("ok", { exact: true })).toBeVisible()
   const control = page.getByRole("button", {
-    name: / · (?:已连接|正在连接|已断开)/,
+    name: / (?:已连接|正在连接|已断开)/,
   })
-  await expect(control).toHaveAccessibleName(`${hostname()} · 已连接`)
+  await expect(control).toHaveAccessibleName(`${hostname()} 已连接`)
   await expect(control).toHaveCSS("height", "32px")
   const serverPaths = await control.locator("svg").innerHTML()
   await control.hover()
@@ -44,7 +44,7 @@ test("manual_reconnect_preserves_content_and_draft", async ({
   // 2. 断线只集中到服务器入口，消息／草稿继续可读写，不伪造空列表。
   mode = "hold"
   await liveSocket!.close()
-  await expect(control).toHaveAccessibleName(`${hostname()} · 已断开，正在重连`)
+  await expect(control).toHaveAccessibleName(`${hostname()} 已断开，正在重连`)
   await expect(
     page.getByRole("img", { name: "已断开，正在重连" })
   ).toBeVisible()
@@ -58,7 +58,7 @@ test("manual_reconnect_preserves_content_and_draft", async ({
   const selectedServer = page.getByRole("menuitemradio", { checked: true })
   const address = new URL(fixture.state.url).host
   await expect(selectedServer).toHaveAccessibleName(
-    `${hostname()} ${address} · 已断开`
+    `${hostname()} ${address} 已断开`
   )
   await expect(
     page.getByRole("menuitem", { name: "重连", exact: true })
@@ -101,7 +101,7 @@ test("manual_reconnect_preserves_content_and_draft", async ({
   mode = "allow"
   await offlineRow.click()
   await expect(manager).toBeHidden()
-  await expect(control).toHaveAccessibleName(`${hostname()} · 已连接`)
+  await expect(control).toHaveAccessibleName(`${hostname()} 已连接`)
   await expect(control).toHaveAttribute("aria-busy", "false")
   await expect(getComposer(page)).toHaveValue(draft)
   await expect(

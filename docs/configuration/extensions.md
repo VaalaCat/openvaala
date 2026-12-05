@@ -185,7 +185,7 @@ Hooks run on the executor where the event happens, with the executor's working d
 - A pattern made only of letters, digits, `_`, `-` and `|` is a list of exact names: `bash|apply_patch`.
 - Anything else is a Go regular expression, not anchored.
 
-For tool events a few aliases are understood, so hooks written for other agents keep working: `Bash` → `bash`, `Write` and `Edit` → `apply_patch`, `Read` → `read_file`, `Agent` → `spawn_agent`.
+Exact-name tool matchers recognize aliases: `Bash` → `bash`, `Write` → `write_file` or `apply_patch`, `Edit` → `edit_file` or `apply_patch`, `Read` → `read_file`, `Agent` → `spawn_agent`.
 
 ### Hook fields
 

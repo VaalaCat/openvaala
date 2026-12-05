@@ -28,21 +28,21 @@ const (
 )
 
 // readThread 读取历史 Thread，按请求附带全部 Turn。
-func (c *appServerConnection) readThread(ctx context.Context, params codexThreadReadParams) (any, error) {
+func (c *appServerConnection) readThread(ctx context.Context, params codexThreadReadParams) (codexThreadReadResult, error) {
 	// 1. 定位对话和 Session，读取 Session 记录并构造 Thread。
 	thread, err := c.getHistoryThread(ctx, params.ThreadID)
 	if err != nil {
-		return nil, err
+		return codexThreadReadResult{}, err
 	}
 	sessions, err := c.readSessions(ctx, thread.conversation.ID)
 	if err != nil {
-		return nil, getCodexError(err, params.ThreadID)
+		return codexThreadReadResult{}, getCodexError(err, params.ThreadID)
 	}
 	result := codexThreadReadResult{Thread: newCodexHistoryThread(thread, sessions, c.pathMappings, c.isWindowsClient, c.getThreadLiveInfo(ctx, thread.threadID), c.version)}
 	// 2. 请求包含 Turn 时读取完整历史，不截到实时推送起点。
 	if params.IncludeTurns {
 		if result.Thread.Turns, err = c.readThreadTurns(ctx, thread.conversation.ID, thread.sessionID, sessions, nil); err != nil {
-			return nil, getCodexError(err, params.ThreadID)
+			return codexThreadReadResult{}, getCodexError(err, params.ThreadID)
 		}
 	}
 	return result, nil

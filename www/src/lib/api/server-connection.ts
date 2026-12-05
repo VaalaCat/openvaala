@@ -3,6 +3,7 @@ import packageInfo from "../../../package.json" with { type: "json" }
 import { RpcError, rpcConnectionLostCode } from "../rpc-error"
 import {
   ErrorCodeInvalidRequest,
+  ErrorCodeMethodNotFound,
   ProtocolVersion,
   type ClientNotificationParams,
   type ConversationID,
@@ -105,6 +106,8 @@ export class ServerConnection {
     state: "connecting",
   })
   readonly $state = computed(this.$status, ({ state }) => state)
+  // 只有 project/list 返回方法不存在才标为旧版；连接故障不改变这个判断。
+  readonly $projectListUnsupported = atom(false)
   // 连上之后才有值，之后断线重连也保留
   readonly $identity = atom<InitializeResult | undefined>(undefined)
   readonly $serverID = computed(this.$identity, (result) => result?.server_id)
@@ -347,6 +350,11 @@ export class ServerConnection {
       )
       if (!pending) return
       this.pendingCalls.delete(message.id)
+      if (pending.method === "project/list") {
+        if (!message.error) this.$projectListUnsupported.set(false)
+        else if (message.error.code === ErrorCodeMethodNotFound)
+          this.$projectListUnsupported.set(true)
+      }
       if (message.error)
         pending.reject(
           new RpcError(

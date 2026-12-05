@@ -1580,7 +1580,7 @@ func TestThreadTitleOutput(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			threads := []codexThread{rootRead.(codexThreadReadResult).Thread, childRead.(codexThreadReadResult).Thread}
+			threads := []codexThread{rootRead.Thread, childRead.Thread}
 			threads = append(threads, rootList.(codexThreadListResult).Data...)
 			threads = append(threads, childList.(codexThreadListResult).Data...)
 			if len(threads) != 4 {
@@ -2046,7 +2046,7 @@ func TestReadThread(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			read := result.(codexThreadReadResult).Thread
+			read := result.Thread
 			got := make([]string, 0, len(read.Turns))
 			for _, turn := range read.Turns {
 				got = append(got, fmt.Sprintf("%s:%s:%s:%d", turn.ID, turn.Status, turn.ItemsView, len(turn.Items)))
@@ -2111,7 +2111,7 @@ func TestReadThreadOfSubAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	thread := result.(codexThreadReadResult).Thread
+	thread := result.Thread
 	source, isSubAgent := thread.Source.(codexSubAgentSource)
 	spawn := source.SubAgent.ThreadSpawn
 	if !isSubAgent || thread.ID != string(historyChildOneID) || thread.SessionID != thread.ID || thread.Status.Type != "notLoaded" || thread.CanAcceptDirectInput ||
@@ -2584,7 +2584,7 @@ func openHistoryRangeStorage(t testing.TB) (dao.Query, dao.Mutation, storage.Log
 	if err != nil {
 		t.Fatal(err)
 	}
-	query, mutation, err := dao.NewDAO(dao.NewDAOOpt(database.Record(), logs))
+	query, mutation, err := dao.NewDAO(dao.NewDAOOpt(database.Record(), logs, database.Log()))
 	if err != nil {
 		t.Fatal(err)
 	}

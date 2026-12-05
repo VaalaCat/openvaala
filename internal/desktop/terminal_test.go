@@ -16,6 +16,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/world"
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -39,6 +40,10 @@ func (c *terminalClient) GetWorldStatus(context.Context) (world.NodeStatus, erro
 }
 
 func (c *terminalClient) SubscribeTerminals(context.Context) error { return nil }
+
+func (c *terminalClient) ListProjects(context.Context, string) ([]runtimeprotocol.Project, error) {
+	return nil, nil
+}
 
 func (c *terminalClient) ListConversations(context.Context, *runtimeclient.ListConversationsRequest) (runtimeclient.ListConversationsResult, error) {
 	return runtimeclient.ListConversationsResult{}, nil
@@ -97,16 +102,26 @@ func newTerminalTestDesktop(t *testing.T) (*Desktop, *terminalClient) {
 	t.Helper()
 	client := &terminalClient{}
 	d := testDesktop()
+	openIdleConversation(d, "")
+	d.openedConversations = map[draftKey]*desktopConversation{{d.serverID, d.workspace.record.ID}: d.workspace}
 	d.client = client
+	d.window = &mygo.Window{}
 	t.Cleanup(func() { d.closeTerminalStates() })
 	return d, client
 }
 
-// addTerminalTab 在 Desktop 末尾加一个指定阶段的标签并选中。
-func addTerminalTab(d *Desktop, key, terminalID string, phase terminalPhase) *terminalTab {
-	tab := &terminalTab{Key: key, TerminalID: terminalID, ExecutorID: "local", Directory: "/work/repo", State: kit.NewTerminalState(24, 80), Phase: phase}
-	d.terminals = append(d.terminals, tab)
-	d.selectedTerminal = key
+// addTerminalTab 在当前组附加终端测试页并选中。
+func addTerminalTab(d *Desktop, terminalID string, phase terminalPhase) *terminalTab {
+	if d.workspace.record.ID == "" {
+		openIdleConversation(d, "")
+	}
+	if d.openedConversations == nil {
+		d.openedConversations = map[draftKey]*desktopConversation{{d.serverID, d.workspace.record.ID}: d.workspace}
+	}
+	pane := d.workspace.selectedPane
+	tab := &terminalTab{workspace: d.workspace, terminalID: terminalID, executorID: "local", directory: "/work/repo", state: kit.NewTerminalState(24, 80), phase: phase}
+	pane.tabs = append(pane.tabs, tab)
+	d.workspace.selectTab(pane, len(pane.tabs)-1)
 	return tab
 }
 
@@ -122,43 +137,35 @@ func TestTerminalOpened(t *testing.T) {
 		wantID     string
 		wantScreen string
 		wantClosed bool
-		stale      bool // 结果属于标签重新启动之前的旧请求
 	}{
-		{"success", terminalOpening, false, nil, terminalRunning, "term-1", "", false, false},
-		{"failure shows error", terminalOpening, false, errors.New("this workspace does not support interactive commands"), terminalExited, "", "this workspace does not support interactive commands", false, false},
-		{"closed while opening", terminalOpening, true, nil, terminalExited, "", "", true, false},
-		{"disconnected while opening", terminalExited, false, nil, terminalExited, "", "", true, false},
-		{"disconnected while opening then failed", terminalExited, false, errors.New("late failure"), terminalExited, "", "", false, false},
-		{"stale success after restart", terminalOpening, false, nil, terminalOpening, "", "", true, true},
-		{"stale failure after restart", terminalOpening, false, errors.New("late failure"), terminalOpening, "", "", false, true},
+		{"success", terminalOpening, false, nil, terminalRunning, "term-1", "", false},
+		{"failure shows error", terminalOpening, false, errors.New("this workspace does not support interactive commands"), terminalExited, "", "this workspace does not support interactive commands", false},
+		{"closed while opening", terminalOpening, true, nil, terminalExited, "", "", true},
+		{"disconnected while opening", terminalExited, false, nil, terminalExited, "", "", true},
+		{"disconnected while opening then failed", terminalExited, false, errors.New("late failure"), terminalExited, "", "", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, client := newTerminalTestDesktop(t)
-			d.openingTerminalRequests = 1
-			tab := addTerminalTab(d, "terminal-1", "", tt.phase)
+			d.serverConnection.openingTerminalRequests = 1
+			tab := addTerminalTab(d, "", tt.phase)
 			if tt.removed {
-				tab.Phase = terminalExited
-				d.terminals = nil
+				pane := d.workspace.selectedPane
+				d.closeTerminal(pane, pane.selectedTabIndex, tab)
 			}
 			var opened *runtimeprotocol.TerminalOpenResult
 			if tt.err == nil {
 				opened = result
 			}
-			tab.OpenRequest = 2
-			request := tab.OpenRequest
-			if tt.stale {
-				request = 1
-			}
-			d.handleTerminalOpened(client, tab, request, opened, tt.err)
+			d.handleTerminalOpened(d.serverConnection, client, tab, opened, tt.err)
 			d.tasks.Wait()
-			if tab.Phase != tt.wantPhase || tab.TerminalID != tt.wantID {
-				t.Fatalf("phase=%v id=%q", tab.Phase, tab.TerminalID)
+			if tab.phase != tt.wantPhase || tab.terminalID != tt.wantID {
+				t.Fatalf("phase=%v id=%q", tab.phase, tab.terminalID)
 			}
-			if !strings.Contains(tab.State.Text(), tt.wantScreen) || (tt.wantScreen == "" && tab.State.Text() != "") {
-				t.Fatalf("screen = %q", tab.State.Text())
+			if !strings.Contains(tab.state.Text(), tt.wantScreen) || (tt.wantScreen == "" && tab.state.Text() != "") {
+				t.Fatalf("screen = %q", tab.state.Text())
 			}
-			if tt.wantID != "" && (tab.ExecutorID != "ssh-a" || tab.Directory != "/srv/app" || !slices.Equal(client.resized, []string{"term-1:24x80"})) {
-				t.Fatalf("executor=%q directory=%q resized=%v", tab.ExecutorID, tab.Directory, client.resized)
+			if tt.wantID != "" && (tab.executorID != "ssh-a" || tab.directory != "/srv/app" || !slices.Equal(client.resized, []string{"term-1:24x80"})) {
+				t.Fatalf("executor=%q directory=%q resized=%v", tab.executorID, tab.directory, client.resized)
 			}
 			if tt.wantClosed != slices.Equal(client.closed, []string{"term-1"}) {
 				t.Fatalf("closed = %v", client.closed)
@@ -184,17 +191,17 @@ func TestTerminalEvents(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, _ := newTerminalTestDesktop(t)
-			first := addTerminalTab(d, "terminal-1", "a", terminalRunning)
-			second := addTerminalTab(d, "terminal-2", "b", terminalRunning)
-			d.handleClientEvent(tt.event)
-			if got := first.State.Text(); got != tt.wantFirst {
+			first := addTerminalTab(d, "a", terminalRunning)
+			second := addTerminalTab(d, "b", terminalRunning)
+			d.handleClientEvent(d.serverConnection, tt.event)
+			if got := first.state.Text(); got != tt.wantFirst {
 				t.Fatalf("first screen = %q", got)
 			}
-			if got := second.State.Text(); got != tt.wantSecond {
+			if got := second.state.Text(); got != tt.wantSecond {
 				t.Fatalf("second screen = %q", got)
 			}
-			if first.Phase != tt.wantPhases[0] || second.Phase != tt.wantPhases[1] {
-				t.Fatalf("phases = %v %v", first.Phase, second.Phase)
+			if first.phase != tt.wantPhases[0] || second.phase != tt.wantPhases[1] {
+				t.Fatalf("phases = %v %v", first.phase, second.phase)
 			}
 		})
 	}
@@ -216,14 +223,14 @@ func TestTerminalDisconnected(t *testing.T) {
 		for _, state := range []runtimeclient.ConnectionState{runtimeclient.ConnectionReconnecting, runtimeclient.ConnectionConnecting} {
 			t.Run(tt.name+"/"+string(state), func(t *testing.T) {
 				d, client := newTerminalTestDesktop(t)
-				tab := addTerminalTab(d, "terminal-1", "a", tt.phase)
-				tab.ReceivedCursor = tt.cursor
-				d.handleClientEvent(&runtimeclient.ConnectionChanged{State: state})
-				if tab.Phase != tt.wantPhase || tab.State.Text() != "" {
-					t.Fatalf("phase=%v screen=%q", tab.Phase, tab.State.Text())
+				tab := addTerminalTab(d, "a", tt.phase)
+				tab.receivedCursor = tt.cursor
+				d.handleClientEvent(d.serverConnection, &runtimeclient.ConnectionChanged{State: state})
+				if tab.phase != tt.wantPhase || tab.state.Text() != "" {
+					t.Fatalf("phase=%v screen=%q", tab.phase, tab.state.Text())
 				}
 				// 连上后只有重连中的标签接回，位置是已写进屏幕的输出位置。
-				d.handleClientEvent(&runtimeclient.ConnectionChanged{State: runtimeclient.ConnectionConnected, ServerID: d.serverID})
+				d.handleClientEvent(d.serverConnection, &runtimeclient.ConnectionChanged{State: runtimeclient.ConnectionConnected, ServerID: d.serverID})
 				d.tasks.Wait()
 				if !slices.Equal(client.attached, tt.wantAttach) {
 					t.Fatalf("attached = %v, want %v", client.attached, tt.wantAttach)
@@ -262,20 +269,20 @@ func TestTerminalAttached(t *testing.T) {
 			if tt.isDisconnected {
 				d.connectionState = runtimeclient.ConnectionReconnecting
 			}
-			tab := addTerminalTab(d, "terminal-1", "a", tt.phase)
-			tab.ReceivedCursor = tt.cursor
-			screen := tab.State
+			tab := addTerminalTab(d, "a", tt.phase)
+			tab.receivedCursor = tt.cursor
+			screen := tab.state
 			d.handleTerminalAttached(tab, tt.result, tt.err)
-			if tab.Phase != tt.wantPhase || !strings.Contains(tab.State.Text(), tt.wantScreen) {
-				t.Fatalf("phase=%v screen=%q", tab.Phase, tab.State.Text())
+			if tab.phase != tt.wantPhase || !strings.Contains(tab.state.Text(), tt.wantScreen) {
+				t.Fatalf("phase=%v screen=%q", tab.phase, tab.state.Text())
 			}
-			if (tab.State == screen) != tt.wantKept {
-				t.Fatalf("screen kept = %v", tab.State == screen)
+			if (tab.state == screen) != tt.wantKept {
+				t.Fatalf("screen kept = %v", tab.state == screen)
 			}
 			if tt.wantRows != 0 {
-				rows, cols := tab.State.Size()
-				if rows != 30 || cols != 100 || tab.ExecutorID != "ssh-a" || tab.Directory != "/srv/app" || tab.AttachedRows != 30 || tab.AttachedCols != 100 {
-					t.Fatalf("size=%dx%d executor=%q directory=%q attached=%dx%d", rows, cols, tab.ExecutorID, tab.Directory, tab.AttachedRows, tab.AttachedCols)
+				rows, cols := tab.state.Size()
+				if rows != 30 || cols != 100 || tab.executorID != "ssh-a" || tab.directory != "/srv/app" || tab.attachedRows != 30 || tab.attachedCols != 100 {
+					t.Fatalf("size=%dx%d executor=%q directory=%q attached=%dx%d", rows, cols, tab.executorID, tab.directory, tab.attachedRows, tab.attachedCols)
 				}
 			}
 		})
@@ -291,7 +298,7 @@ func TestTerminalInputAndResize(t *testing.T) {
 	}{{"running", terminalRunning, true}, {"opening", terminalOpening, false}, {"exited", terminalExited, false}} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, client := newTerminalTestDesktop(t)
-			tab := addTerminalTab(d, "terminal-1", "a", tt.phase)
+			tab := addTerminalTab(d, "a", tt.phase)
 			d.handleTerminalInput(tab, []byte("ls\r"))
 			d.handleTerminalResize(tab, 30, 100)
 			if got := len(client.written) == 1 && client.written[0] == "a:ls\r"; got != tt.wantWrite {
@@ -315,9 +322,9 @@ func TestCloseTerminal(t *testing.T) {
 		wantActive string
 		wantClosed []string
 	}{
-		{"close active middle", []terminalPhase{terminalRunning, terminalRunning, terminalRunning}, 1, 1, []string{"terminal-0", "terminal-2"}, "terminal-2", []string{"id-1"}},
-		{"close active last", []terminalPhase{terminalRunning, terminalRunning}, 1, 1, []string{"terminal-0"}, "terminal-0", []string{"id-1"}},
-		{"close inactive", []terminalPhase{terminalRunning, terminalRunning}, 1, 0, []string{"terminal-1"}, "terminal-1", []string{"id-0"}},
+		{"close active middle", []terminalPhase{terminalRunning, terminalRunning, terminalRunning}, 1, 1, []string{"id-0", "id-2"}, "id-2", []string{"id-1"}},
+		{"close active last", []terminalPhase{terminalRunning, terminalRunning}, 1, 1, []string{"id-0"}, "id-0", []string{"id-1"}},
+		{"close inactive", []terminalPhase{terminalRunning, terminalRunning}, 1, 0, []string{"id-1"}, "id-1", []string{"id-0"}},
 		{"close reconnecting ends the terminal", []terminalPhase{terminalReconnecting}, 0, 0, nil, "", []string{"id-0"}},
 		{"close exited needs no request", []terminalPhase{terminalExited}, 0, 0, nil, "", nil},
 		{"close opening needs no request", []terminalPhase{terminalOpening}, 0, 0, nil, "", nil},
@@ -330,82 +337,28 @@ func TestCloseTerminal(t *testing.T) {
 				if phase != terminalOpening {
 					id = "id-" + string(rune('0'+i))
 				}
-				tabs = append(tabs, addTerminalTab(d, "terminal-"+string(rune('0'+i)), id, phase))
+				tabs = append(tabs, addTerminalTab(d, id, phase))
 			}
-			d.selectedTerminal = tabs[tt.active].Key
-			d.closeTerminal(tabs[tt.closeIndex])
+			d.workspace.selectTab(d.workspace.selectedPane, tt.active+1)
+			d.closeTerminal(d.workspace.selectedPane, tt.closeIndex+1, tabs[tt.closeIndex])
 			d.tasks.Wait()
 			var keys []string
-			for _, tab := range d.terminals {
-				keys = append(keys, tab.Key)
+			for tab := range d.workspace.terminalTabs {
+				keys = append(keys, tab.terminalID)
 			}
-			if !slices.Equal(keys, tt.wantKeys) || d.selectedTerminal != tt.wantActive || !slices.Equal(client.closed, tt.wantClosed) {
-				t.Fatalf("keys=%v active=%q closed=%v", keys, d.selectedTerminal, client.closed)
+			selectedKey := ""
+			if tab := d.getSelectedTerminal(); tab != nil {
+				selectedKey = tab.terminalID
 			}
-		})
-	}
-}
-
-// TestGetTerminalLocation 检查新终端的位置：有对话取对话的 Executor 与目录，没有对话取新对话表单。
-func TestGetTerminalLocation(t *testing.T) {
-	for _, tt := range []struct {
-		name                        string
-		conversation                defs.Conversation
-		wantExecutor, wantDirectory string
-	}{
-		{"new conversation form", defs.Conversation{}, "ssh-form", "/form"},
-		{"conversation executor", defs.Conversation{ID: "c", ExecutorSettings: defs.ExecutorSettings{DefaultExecutorID: "ssh-a", WorkspaceDirectories: map[string]string{"ssh-a": "/srv/app", "local": "/home"}}}, "ssh-a", "/srv/app"},
-		{"conversation default local", defs.Conversation{ID: "c", ExecutorSettings: defs.ExecutorSettings{WorkspaceDirectories: map[string]string{"local": "/home"}}}, "local", "/home"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			d := testDesktop()
-			d.newExecutor, d.newDirectory = "ssh-form", "/form"
-			d.conversation = tt.conversation
-			executor, directory := d.getTerminalLocation()
-			if executor != tt.wantExecutor || directory != tt.wantDirectory {
-				t.Fatalf("location = %q %q", executor, directory)
+			if !slices.Equal(keys, tt.wantKeys) || selectedKey != tt.wantActive || !slices.Equal(client.closed, tt.wantClosed) {
+				t.Fatalf("keys=%v active=%q closed=%v", keys, selectedKey, client.closed)
 			}
 		})
 	}
 }
 
-// TestOpenFirstTerminal 检查只有终端面板显示、已连接、运行中的终端列表已取得且没有标签时才自动新开；未建立 Client 时标签显示原因。
-func TestOpenFirstTerminal(t *testing.T) {
-	for _, tt := range []struct {
-		name       string
-		shown      string
-		state      runtimeclient.ConnectionState
-		known      bool
-		existing   bool
-		wantTabs   int
-		wantScreen string
-	}{
-		{"other panel", panelRPC, runtimeclient.ConnectionConnected, true, false, 0, ""},
-		{"not connected", panelTerminal, runtimeclient.ConnectionConnecting, true, false, 0, ""},
-		{"first_terminal_waits_for_list", panelTerminal, runtimeclient.ConnectionConnected, false, false, 0, ""},
-		{"already has terminal", panelTerminal, runtimeclient.ConnectionConnected, true, true, 1, ""},
-		{"connected without client", panelTerminal, runtimeclient.ConnectionConnected, true, false, 1, "\n[尚未连接到本机服务]"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			d := testDesktop()
-			t.Cleanup(d.closeTerminalStates)
-			d.shownBottomPanel, d.connectionState, d.terminalsKnown = tt.shown, tt.state, tt.known
-			if tt.existing {
-				addTerminalTab(d, "terminal-0", "a", terminalRunning)
-			}
-			d.openFirstTerminal()
-			if len(d.terminals) != tt.wantTabs {
-				t.Fatalf("tabs = %d", len(d.terminals))
-			}
-			if tt.wantScreen != "" && d.terminals[0].State.Text() != tt.wantScreen {
-				t.Fatalf("screen = %q", d.terminals[0].State.Text())
-			}
-		})
-	}
-}
-
-// TestTerminalPanelView 检查终端面板在无标签和有标签时都能真实构建，标签标题取目录名。
-func TestTerminalPanelView(t *testing.T) {
+// TestTerminalTabView 检查终端在中间组显示的标题和进程状态。
+func TestTerminalTabView(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
 		state  runtimeclient.ConnectionState
@@ -413,19 +366,18 @@ func TestTerminalPanelView(t *testing.T) {
 		want   []string
 		deny   []string
 	}{
-		{"no terminal", runtimeclient.ConnectionConnecting, nil, []string{"没有终端"}, nil},
-		{"tab title", runtimeclient.ConnectionConnecting, []terminalPhase{terminalRunning}, []string{"local · repo"}, []string{"重新启动", "local · repo (2)"}},
-		{"duplicate titles get a suffix", runtimeclient.ConnectionConnecting, []terminalPhase{terminalRunning, terminalRunning}, []string{"local · repo", "local · repo (2)"}, []string{"重新启动"}},
-		{"exited terminal offers a restart", runtimeclient.ConnectionConnecting, []terminalPhase{terminalExited}, []string{"重新启动"}, []string{"正在重连"}},
-		{"reconnecting terminal explains the wait", runtimeclient.ConnectionReconnecting, []terminalPhase{terminalReconnecting}, []string{"连接已断开，正在重连"}, []string{"重新启动"}},
-		{"attaching terminal on a live connection shows no notice", runtimeclient.ConnectionConnected, []terminalPhase{terminalReconnecting}, []string{"local · repo"}, []string{"正在重连", "重新启动"}},
+		{"no terminal", runtimeclient.ConnectionConnecting, nil, []string{"主 Agent"}, []string{"关闭终端"}},
+		{"tab title", runtimeclient.ConnectionConnecting, []terminalPhase{terminalRunning}, []string{"repo", "/work/repo", "重置终端"}, []string{"重启终端", "repo (2)"}},
+		{"duplicate titles get a suffix", runtimeclient.ConnectionConnecting, []terminalPhase{terminalRunning, terminalRunning}, []string{"repo", "repo (2)"}, []string{"重启终端"}},
+		{"exited terminal offers a restart", runtimeclient.ConnectionConnecting, []terminalPhase{terminalExited}, []string{"重启终端"}, []string{"正在重连"}},
+		{"reconnecting terminal explains the wait", runtimeclient.ConnectionReconnecting, []terminalPhase{terminalReconnecting}, []string{"连接已断开，正在重连"}, []string{"重启终端"}},
+		{"attaching terminal on a live connection shows no notice", runtimeclient.ConnectionConnected, []terminalPhase{terminalReconnecting}, []string{"repo"}, []string{"正在重连", "重启终端"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, _ := newTerminalTestDesktop(t)
-			d.preferences.Workspace.Bottom = kit.DockState{Open: true, ActivePanel: panelTerminal}
-			d.connectionState = tt.state // 未连接时避免面板显示时自动新开终端
+			d.connectionState = tt.state
 			for index, phase := range tt.phases {
-				addTerminalTab(d, fmt.Sprintf("terminal-%d", index+1), fmt.Sprintf("id-%d", index+1), phase)
+				addTerminalTab(d, fmt.Sprintf("id-%d", index+1), phase)
 			}
 			tester := ui.NewTester(d.view, 1280, 820)
 			tester.SetLocale("zh-Hans")
@@ -443,23 +395,22 @@ func TestTerminalPanelView(t *testing.T) {
 	}
 }
 
-// TestRestartTerminal 检查点击「重新启动」：同一个标签换新的屏幕、清掉旧终端 ID，沿用 Executor 与目录；未连接时再次标为已结束并说明原因。
+// TestRestartTerminal 检查点击「重启终端」：同一个标签换新的屏幕、清掉旧终端 ID，沿用 Executor 与目录；未连接时再次标为已结束并说明原因。
 func TestRestartTerminal(t *testing.T) {
 	d, _ := newTerminalTestDesktop(t)
-	d.preferences.Workspace.Bottom = kit.DockState{Open: true, ActivePanel: panelTerminal}
 	d.connectionState = runtimeclient.ConnectionConnecting
-	tab := addTerminalTab(d, "terminal-1", "old-id", terminalExited)
-	oldState := tab.State
+	tab := addTerminalTab(d, "old-id", terminalExited)
+	oldState := tab.state
 	tester := ui.NewTester(d.view, 1280, 820)
 	tester.SetLocale("zh-Hans")
-	if err := tester.Click("重新启动"); err != nil {
+	if err := tester.Click("重启终端"); err != nil {
 		t.Fatal(err)
 	}
-	if len(d.terminals) != 1 || d.terminals[0] != tab || tab.State == oldState || tab.TerminalID != "" || tab.ExecutorID != "local" || tab.Directory != "/work/repo" {
-		t.Fatalf("restart did not reuse the tab: tabs=%d state replaced=%v id=%q executor=%q directory=%q", len(d.terminals), tab.State != oldState, tab.TerminalID, tab.ExecutorID, tab.Directory)
+	if d.getSelectedTerminal() != tab || tab.state == oldState || tab.terminalID != "" || tab.executorID != "local" || tab.directory != "/work/repo" {
+		t.Fatalf("restart did not reuse the tab: state replaced=%v id=%q executor=%q directory=%q", tab.state != oldState, tab.terminalID, tab.executorID, tab.directory)
 	}
-	if tab.Phase != terminalExited || !strings.Contains(tab.State.Text(), "尚未连接到本机服务") {
-		t.Fatalf("phase=%v screen=%q", tab.Phase, tab.State.Text())
+	if tab.phase != terminalExited || !strings.Contains(tab.state.Text(), "尚未连接到本机服务") {
+		t.Fatalf("phase=%v screen=%q", tab.phase, tab.state.Text())
 	}
 }
 
@@ -472,19 +423,22 @@ func TestTerminalTabsClose(t *testing.T) {
 		selected     string
 		wantSelected string
 	}{
-		{"close first while last selected", terminalRunning, "terminal-3", "terminal-3"},
-		{"close first while first selected", terminalRunning, "terminal-1", "terminal-2"},
-		{"close first while it waits to attach", terminalReconnecting, "terminal-3", "terminal-3"},
+		{"close first while last selected", terminalRunning, "id-3", "id-3"},
+		{"close first while first selected", terminalRunning, "id-1", "id-2"},
+		{"close first while it waits to attach", terminalReconnecting, "id-3", "id-3"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, client := newTerminalTestDesktop(t)
-			d.preferences.Workspace.Bottom = kit.DockState{Open: true, ActivePanel: panelTerminal}
-			d.connectionState = runtimeclient.ConnectionConnecting // 避免面板显示时自动新开终端
-			addTerminalTab(d, "terminal-1", "id-1", tt.firstPhase)
+			d.connectionState = runtimeclient.ConnectionConnecting
+			addTerminalTab(d, "id-1", tt.firstPhase)
 			for i := 2; i <= 3; i++ {
-				addTerminalTab(d, fmt.Sprintf("terminal-%d", i), fmt.Sprintf("id-%d", i), terminalRunning)
+				addTerminalTab(d, fmt.Sprintf("id-%d", i), terminalRunning)
 			}
-			d.selectedTerminal = tt.selected
+			for index, item := range d.workspace.selectedPane.tabs {
+				if tab, ok := item.(*terminalTab); ok && tab.terminalID == tt.selected {
+					d.workspace.selectTab(d.workspace.selectedPane, index)
+				}
+			}
 			tester := ui.NewTester(d.view, 1280, 820)
 			tester.SetLocale("zh-Hans")
 			// 第一个“关闭终端”按钮属于第一个标签。
@@ -498,11 +452,11 @@ func TestTerminalTabsClose(t *testing.T) {
 			}
 			d.tasks.Wait()
 			var keys []string
-			for _, tab := range d.terminals {
-				keys = append(keys, tab.Key)
+			for tab := range d.workspace.terminalTabs {
+				keys = append(keys, tab.terminalID)
 			}
-			if !slices.Equal(keys, []string{"terminal-2", "terminal-3"}) || d.selectedTerminal != tt.wantSelected || !slices.Equal(client.closed, []string{"id-1"}) {
-				t.Fatalf("keys=%v selected=%q closed=%v", keys, d.selectedTerminal, client.closed)
+			if !slices.Equal(keys, []string{"id-2", "id-3"}) || d.getSelectedTerminal().terminalID != tt.wantSelected || !slices.Equal(client.closed, []string{"id-1"}) {
+				t.Fatalf("keys=%v selected=%q closed=%v", keys, d.getSelectedTerminal().terminalID, client.closed)
 			}
 		})
 	}
@@ -526,14 +480,14 @@ func TestTerminalOutput(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, _ := newTerminalTestDesktop(t)
-			tab := addTerminalTab(d, "terminal-1", "a", terminalRunning)
-			tab.State.Write([]byte("old"))
-			tab.ReceivedCursor = tt.cursor
-			screen := tab.State
+			tab := addTerminalTab(d, "a", terminalRunning)
+			tab.state.Write([]byte("old"))
+			tab.receivedCursor = tt.cursor
+			screen := tab.state
 			tt.event.TerminalID = "a"
-			d.handleTerminalOutput(tt.event)
-			if got := tab.State.Text(); got != tt.wantScreen || tab.ReceivedCursor != tt.wantCursor || (tab.State == screen) != tt.wantSameness || tab.WasTruncated != tt.wantTruncate {
-				t.Fatalf("screen=%q cursor=%d same=%v truncated=%v", got, tab.ReceivedCursor, tab.State == screen, tab.WasTruncated)
+			d.handleTerminalOutput(d.serverConnection, tt.event)
+			if got := tab.state.Text(); got != tt.wantScreen || tab.receivedCursor != tt.wantCursor || (tab.state == screen) != tt.wantSameness || tab.wasTruncated != tt.wantTruncate {
+				t.Fatalf("screen=%q cursor=%d same=%v truncated=%v", got, tab.receivedCursor, tab.state == screen, tab.wasTruncated)
 			}
 		})
 	}
@@ -542,20 +496,20 @@ func TestTerminalOutput(t *testing.T) {
 // TestTerminalReplayDropsAutoReplies 检查回放期间终端产生的输入（自动应答）不发给 serve：回放的最后一批输出到达后仍然丢弃，等 100ms 的结束通知回到主线程后才恢复。
 func TestTerminalReplayDropsAutoReplies(t *testing.T) {
 	d, client := newTerminalTestDesktop(t)
-	tab := addTerminalTab(d, "terminal-1", "a", terminalRunning)
-	tab.IsReplaying = true
+	tab := addTerminalTab(d, "a", terminalRunning)
+	tab.isReplaying = true
 	d.handleTerminalInput(tab, []byte("\x1b[1;1R"))
-	d.handleTerminalOutput(&runtimeclient.TerminalOutput{TerminalID: "a", Data: []byte("prompt$ "), NextCursor: 8, HasMore: true})
-	d.handleTerminalOutput(&runtimeclient.TerminalOutput{TerminalID: "a", NextCursor: 8})
+	d.handleTerminalOutput(d.serverConnection, &runtimeclient.TerminalOutput{TerminalID: "a", Data: []byte("prompt$ "), NextCursor: 8, HasMore: true})
+	d.handleTerminalOutput(d.serverConnection, &runtimeclient.TerminalOutput{TerminalID: "a", NextCursor: 8})
 	d.tasks.Wait()
 	d.handleTerminalInput(tab, []byte("\x1b[1;9R"))
-	if !tab.IsReplaying || len(client.written) != 0 {
-		t.Fatalf("replaying=%v written=%q", tab.IsReplaying, client.written)
+	if !tab.isReplaying || len(client.written) != 0 {
+		t.Fatalf("replaying=%v written=%q", tab.isReplaying, client.written)
 	}
 	d.handleTerminalReplayFinished(tab)
 	d.handleTerminalInput(tab, []byte("ls\r"))
-	if tab.IsReplaying || !slices.Equal(client.written, []string{"a:ls\r"}) {
-		t.Fatalf("replaying=%v written=%q", tab.IsReplaying, client.written)
+	if tab.isReplaying || !slices.Equal(client.written, []string{"a:ls\r"}) {
+		t.Fatalf("replaying=%v written=%q", tab.isReplaying, client.written)
 	}
 }
 
@@ -576,28 +530,28 @@ func TestTerminalReplayFinished(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, client := newTerminalTestDesktop(t)
-			tab := addTerminalTab(d, "terminal-1", "a", tt.phase)
-			tab.IsReplaying, tab.WasTruncated = true, tt.truncated
-			tab.AttachedRows, tab.AttachedCols = tt.attachedRows, tt.attachedCols
+			tab := addTerminalTab(d, "a", tt.phase)
+			tab.isReplaying, tab.wasTruncated = true, tt.truncated
+			tab.attachedRows, tab.attachedCols = tt.attachedRows, tt.attachedCols
 			d.handleTerminalReplayFinished(tab)
 			d.tasks.Wait()
 			if !slices.Equal(client.resized, tt.wantResized) {
 				t.Fatalf("resized = %v, want %v", client.resized, tt.wantResized)
 			}
-			if tt.phase == terminalRunning && tab.IsReplaying {
+			if tt.phase == terminalRunning && tab.isReplaying {
 				t.Fatal("replay did not finish")
 			}
 		})
 	}
 }
 
-// TestRunningTerminalsBecomeTabs 检查运行列表里没有标签的终端加成 Dock 标签并接入，已有标签不重复；列表未知时已有标签不受影响；
+// TestRunningTerminalsBecomeTabs 检查运行列表中的终端按对话进组，已有标签不重复；列表未知时已有标签不受影响；
 // 有 terminal/open 请求在进行时不加标签，打开完成后重新同步；已关掉的标签（打开中关掉、关闭请求进行中）不被列表加回来。
 func TestRunningTerminalsBecomeTabs(t *testing.T) {
 	items := func(ids ...string) []runtimeprotocol.TerminalItem {
 		var list []runtimeprotocol.TerminalItem
 		for _, id := range ids {
-			list = append(list, runtimeprotocol.TerminalItem{TerminalID: id, ExecutorID: "local", Directory: "/work/" + id})
+			list = append(list, runtimeprotocol.TerminalItem{TerminalID: id, ConversationID: "conversation", ExecutorID: "local", Directory: "/work/" + id})
 		}
 		return list
 	}
@@ -617,6 +571,7 @@ func TestRunningTerminalsBecomeTabs(t *testing.T) {
 		{name: "new terminals get tabs", existing: []string{"a"}, event: &runtimeclient.TerminalsChanged{IsKnown: true, Terminals: items("a", "b", "c")}, wantIDs: []string{"a", "b", "c"}, wantAttached: []string{"b:0", "c:0"}},
 		{name: "new tabs retain server order", existing: []string{"a"}, event: &runtimeclient.TerminalsChanged{IsKnown: true, Terminals: items("a", "c", "b")}, wantIDs: []string{"a", "c", "b"}, wantAttached: []string{"c:0", "b:0"}},
 		{name: "same list adds nothing", existing: []string{"a"}, event: &runtimeclient.TerminalsChanged{IsKnown: true, Terminals: items("a")}, wantIDs: []string{"a"}},
+		{name: "only terminals with matching conversation", event: &runtimeclient.TerminalsChanged{IsKnown: true, Terminals: append(items("a"), runtimeprotocol.TerminalItem{TerminalID: "no-conversation"}, runtimeprotocol.TerminalItem{TerminalID: "another", ConversationID: "other"})}, wantIDs: []string{"a"}, wantAttached: []string{"a:0"}},
 		{name: "unknown list keeps tabs", existing: []string{"a"}, event: &runtimeclient.TerminalsChanged{Err: errors.New("lost")}, wantIDs: []string{"a"}},
 		{name: "list_before_open_result", opening: true, event: &runtimeclient.TerminalsChanged{IsKnown: true, Terminals: items("opened")}, wantIDs: []string{""}, wantFinalIDs: []string{"opened"}},
 		{name: "closed_while_opening_adds_no_tab", opening: true, closeBefore: "opening", event: &runtimeclient.TerminalsChanged{IsKnown: true, Terminals: items("opened")}, wantFinalIDs: []string{}, wantClosed: []string{"opened"}},
@@ -624,24 +579,24 @@ func TestRunningTerminalsBecomeTabs(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, client := newTerminalTestDesktop(t)
-			d.selectedTerminal = ""
+			d.workspace.selectTab(d.workspace.selectedPane, 0)
 			tabs := map[string]*terminalTab{}
 			for _, id := range tt.existing {
-				tabs[id] = addTerminalTab(d, "terminal-"+id, id, terminalRunning)
+				tabs[id] = addTerminalTab(d, id, terminalRunning)
 			}
 			if tt.opening {
-				tabs["opening"] = addTerminalTab(d, "terminal-opening", "", terminalOpening)
-				tabs["opening"].OpenRequest = 1
-				d.openingTerminalRequests = 1
+				tabs["opening"] = addTerminalTab(d, "", terminalOpening)
+				d.serverConnection.openingTerminalRequests = 1
 			}
 			if tt.closeBefore != "" {
-				d.closeTerminal(tabs[tt.closeBefore])
+				pane := d.workspace.selectedPane
+				d.closeTerminal(pane, slices.Index(pane.tabs, desktopTab(tabs[tt.closeBefore])), tabs[tt.closeBefore])
 			}
-			d.handleClientEvent(tt.event)
+			d.handleClientEvent(d.serverConnection, tt.event)
 			d.tasks.Wait()
 			var ids []string
-			for _, tab := range d.terminals {
-				ids = append(ids, tab.TerminalID)
+			for tab := range d.workspace.terminalTabs {
+				ids = append(ids, tab.terminalID)
 			}
 			// 标签保持列表顺序；并发接入记录排序后比较，仍核对数量和每次接入的参数。
 			attached := slices.Sorted(slices.Values(client.attached))
@@ -649,21 +604,21 @@ func TestRunningTerminalsBecomeTabs(t *testing.T) {
 			if tt.wantIDs != nil && (!slices.Equal(ids, tt.wantIDs) || !slices.Equal(attached, wantAttached)) {
 				t.Fatalf("tabs=%v attached=%v", ids, client.attached)
 			}
-			for _, tab := range d.terminals {
-				if !tt.opening && !slices.Contains(tt.existing, tab.TerminalID) && (tab.Phase != terminalReconnecting || tab.Directory != "/work/"+tab.TerminalID) {
-					t.Fatalf("new tab %s phase=%v directory=%q", tab.TerminalID, tab.Phase, tab.Directory)
+			for tab := range d.workspace.terminalTabs {
+				if !tt.opening && !slices.Contains(tt.existing, tab.terminalID) && (tab.phase != terminalReconnecting || tab.directory != "/work/"+tab.terminalID) {
+					t.Fatalf("new tab %s phase=%v directory=%q", tab.terminalID, tab.phase, tab.directory)
 				}
 			}
 			// 打开请求返回后重新同步：列表里的终端已有这个标签，或者标签已被关掉，都不再多加。
 			if tt.opening {
-				d.handleTerminalOpened(client, tabs["opening"], 1, &runtimeprotocol.TerminalOpenResult{TerminalID: "opened", ExecutorID: "local", Directory: "/work/opened"}, nil)
+				d.handleTerminalOpened(d.serverConnection, client, tabs["opening"], &runtimeprotocol.TerminalOpenResult{TerminalID: "opened", ExecutorID: "local", Directory: "/work/opened"}, nil)
 				d.tasks.Wait()
 				ids = nil
-				for _, tab := range d.terminals {
-					ids = append(ids, tab.TerminalID)
+				for tab := range d.workspace.terminalTabs {
+					ids = append(ids, tab.terminalID)
 				}
-				if !slices.Equal(ids, tt.wantFinalIDs) || len(client.attached) != 0 || d.openingTerminalRequests != 0 {
-					t.Fatalf("final tabs=%v attached=%v opening requests=%d", ids, client.attached, d.openingTerminalRequests)
+				if !slices.Equal(ids, tt.wantFinalIDs) || len(client.attached) != 0 || d.serverConnection.openingTerminalRequests != 0 {
+					t.Fatalf("final tabs=%v attached=%v opening requests=%d", ids, client.attached, d.serverConnection.openingTerminalRequests)
 				}
 			}
 			if !slices.Equal(client.closed, tt.wantClosed) {
@@ -673,43 +628,120 @@ func TestRunningTerminalsBecomeTabs(t *testing.T) {
 	}
 }
 
-// TestTerminalsChangedOpensFirstTerminal 检查列表由未知变为已知时没有标签就新开第一个；已知后列表再变化不会在用户关掉最后一个标签后又新开。
-func TestTerminalsChangedOpensFirstTerminal(t *testing.T) {
-	for _, tt := range []struct {
-		name      string
-		known     bool
-		list      []runtimeprotocol.TerminalItem
-		wantTabs  int
-		wantOpens int
-	}{
-		{"first known list without terminals", false, nil, 1, 1},
-		{"first known list with a running terminal", false, []runtimeprotocol.TerminalItem{{TerminalID: "a", ExecutorID: "local"}}, 1, 0},
-		{"later list after the last tab was closed", true, nil, 0, 0},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
+// TestTerminalTabSurvivesConversationSwitch 验证等待窗口处理的打开回执仍属于发起的标签。
+func TestTerminalTabSurvivesConversationSwitch(t *testing.T) {
+	for _, crossServer := range []bool{false, true} {
+		t.Run(fmt.Sprint(crossServer), func(t *testing.T) {
 			d, client := newTerminalTestDesktop(t)
-			d.shownBottomPanel, d.terminalsKnown = panelTerminal, tt.known
-			d.handleClientEvent(&runtimeclient.TerminalsChanged{IsKnown: true, Terminals: tt.list})
+			window := &testUpdateWindow{Window: &mygo.Window{}, updates: make(chan func(), 10)}
+			d.window = window
+			serverA, workspaceA := d.serverConnection, d.workspace
+			d.openTerminal(workspaceA, workspaceA.selectedPane)
+			terminal := d.getSelectedTerminal()
+			screen := terminal.state
 			d.tasks.Wait()
-			if len(d.terminals) != tt.wantTabs || len(client.opened) != tt.wantOpens {
-				t.Fatalf("tabs=%d opened=%d", len(d.terminals), len(client.opened))
+			serverB := serverA
+			if crossServer {
+				serverB = &serverConnection{serverID: "other-server", profileID: "other-server", client: &terminalClient{}, connectionState: runtimeclient.ConnectionConnected}
+				d.serverConnections[serverB.profileID] = serverB
+			}
+			workspaceB := newDesktopConversation(readingTarget{server: serverB, ConversationID: "other", SessionID: "other-root"}, defs.Conversation{RootSessionID: "other-root"})
+			d.displayConversation(workspaceB, serverB)
+			if crossServer {
+				d.installForegroundServer(serverB)
+			}
+			window.dispatch()
+			if d.workspace != workspaceB || d.getSelectedTerminal() != nil || d.getTerminalTab(serverA, "opened") != terminal || terminal.state != screen || serverA.openingTerminalRequests != 0 || len(client.closed) != 0 {
+				t.Fatalf("打开回执离开了原标签：B=%p，终端=%+v，关闭=%v", d.workspace, terminal, client.closed)
+			}
+			if !crossServer {
+				d.handleServerEvent(serverA, 1, &runtimeclient.TerminalOutput{TerminalID: "opened", NextCursor: 8, Data: []byte("A output")})
+				if terminal.state.Text() != "A output" || terminal.receivedCursor != 8 {
+					t.Fatalf("同服后台终端没有收到输出：%q，%d", terminal.state.Text(), terminal.receivedCursor)
+				}
+			}
+			d.displayConversation(workspaceA, serverA)
+			if crossServer {
+				d.installForegroundServer(serverA)
+				d.attachTerminal(terminal)
+				d.tasks.Wait()
+				window.dispatch()
+			}
+			if d.workspace != workspaceA || d.getSelectedTerminal() != terminal || len(client.attached) != map[bool]int{false: 0, true: 1}[crossServer] {
+				t.Fatalf("回到 A 后终端不一致：%p，接入=%v", d.getSelectedTerminal(), client.attached)
 			}
 		})
 	}
 }
 
-// TestOpenTerminalRequest 检查打开终端的请求带上当前对话，没有对话时为空。
+// TestTerminalTabDragAndCommands 验证真实拖动只搬标签，并用所在组决定命令目标。
+func TestTerminalTabDragAndCommands(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		enterConversation bool
+		wantReset         []string
+	}{
+		{"terminal group", false, []string{"pty"}},
+		{"conversation group", true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, client := newTerminalTestDesktop(t)
+			tab := addTerminalTab(d, "pty", terminalRunning)
+			screen := tab.state
+			screen.Write([]byte("terminal moved with its screen"))
+			tab.receivedCursor = 30
+			tester := ui.NewTester(func(c *ui.Context) {
+				d.applyAppearance(c)
+				d.conversationView(c)
+			}, 1100, 700)
+			from, ok := tester.Find(d.getTerminalTitle(tab))
+			if !ok {
+				t.Fatal(tester.Texts())
+			}
+			tester.Press(from.X+from.W/2, from.Y+from.H/2)
+			tester.Move(1090, 320)
+			tester.Release(1090, 320)
+			tester.Frame()
+			if d.workspace.layout.direction != kit.SplitRow || d.getSelectedTerminal() != tab || tab.state != screen || tab.receivedCursor != 30 || !strings.Contains(screen.Text(), "terminal moved with its screen") {
+				t.Fatalf("移动后终端内容不对：%+v", tab)
+			}
+			if tc.enterConversation {
+				if err := tester.Click(d.t("root.session")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d.runCommand(commandResetTerminal)
+			d.tasks.Wait()
+			if !slices.Equal(client.reset, tc.wantReset) || len(client.opened)+len(client.closed)+len(client.attached) != 0 {
+				t.Fatalf("拖动改变了终端生命周期或命令作用组错误：reset=%v open=%v close=%v attach=%v", client.reset, client.opened, client.closed, client.attached)
+			}
+		})
+	}
+}
+
+// TestOpenTerminalRequest 检查终端只在已有对话开，且使用该对话的 Executor 与目录。
 func TestOpenTerminalRequest(t *testing.T) {
 	for _, tt := range []struct {
-		name           string
-		conversationID defs.ConversationID
-	}{{"no conversation", ""}, {"with conversation", "conversation-1"}} {
+		name                        string
+		conversationID              defs.ConversationID
+		wantExecutor, wantDirectory string
+	}{
+		{"no conversation", "", "", ""},
+		{"conversation location", "conversation", "ssh-a", "/srv/app"},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, client := newTerminalTestDesktop(t)
-			d.conversation = defs.Conversation{ID: tt.conversationID}
-			d.openTerminal()
+			d.workspace.record.ID = tt.conversationID
+			d.workspace.record.ExecutorSettings = defs.ExecutorSettings{DefaultExecutorID: "ssh-a", WorkspaceDirectories: map[string]string{"ssh-a": "/srv/app"}}
+			d.openTerminal(d.workspace, d.workspace.selectedPane)
 			d.tasks.Wait()
-			if len(client.opened) != 1 || client.opened[0].ConversationID != tt.conversationID {
+			if tt.conversationID == "" {
+				if len(client.opened) != 0 || d.getSelectedTerminal() != nil {
+					t.Fatal("空白新对话打开了终端")
+				}
+				return
+			}
+			if len(client.opened) != 1 || client.opened[0].ConversationID != tt.conversationID || client.opened[0].ExecutorID != tt.wantExecutor || client.opened[0].Directory != tt.wantDirectory {
 				t.Fatalf("opened = %+v", client.opened)
 			}
 		})
@@ -719,8 +751,8 @@ func TestOpenTerminalRequest(t *testing.T) {
 // TestQuitKeepsTerminals 检查退出时只释放本地屏幕，不请求 serve 结束运行中的终端。
 func TestQuitKeepsTerminals(t *testing.T) {
 	d, client := newTerminalTestDesktop(t)
-	addTerminalTab(d, "terminal-1", "a", terminalRunning)
-	addTerminalTab(d, "terminal-2", "b", terminalReconnecting)
+	addTerminalTab(d, "a", terminalRunning)
+	addTerminalTab(d, "b", terminalReconnecting)
 	d.closeTerminalStates()
 	d.tasks.Wait()
 	if len(client.closed) != 0 {
@@ -742,7 +774,7 @@ func TestResetTerminal(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, client := newTerminalTestDesktop(t)
-			addTerminalTab(d, "terminal-1", "a", tt.phase)
+			addTerminalTab(d, "a", tt.phase)
 			d.runCommand(commandResetTerminal)
 			d.tasks.Wait()
 			if !slices.Equal(client.reset, tt.wantReset) || !slices.Equal(client.resized, tt.wantResized) {

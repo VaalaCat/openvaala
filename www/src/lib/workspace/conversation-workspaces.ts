@@ -25,7 +25,7 @@ interface OpenWorkspace {
 export class ConversationWorkspaces {
   // 当前对话；在新对话页等没有对话的页面时为空
   readonly $currentConversationID: ReadableAtom<ConversationID | undefined>
-  private readonly serverID: string
+  readonly serverID: string
   private readonly connection: ServerConnection
   private readonly queryClient: QueryClient
   // serve 上运行中的终端列表；未知时为 undefined
@@ -101,6 +101,18 @@ export class ConversationWorkspaces {
     this.currentConversationID.set(undefined)
   }
 
+  // 停止保存并释放这个连接的全部浏览器工作区。
+  release(): void {
+    // 1. 停止当前和后台工作区的保存，释放浏览器端资源。
+    for (const { workspace, stopSaving } of this.openWorkspaces.values()) {
+      stopSaving()
+      workspace.release("browser-only")
+    }
+    // 2. 清掉打开的工作区和当前对话。
+    this.openWorkspaces.clear()
+    this.currentConversationID.set(undefined)
+  }
+
   // 对话被删除：释放它的工作区，删掉保存的布局
   forget(conversationID: ConversationID): void {
     // 1. 释放工作区，它是当前对话时回到没有当前对话。
@@ -160,28 +172,22 @@ export class ConversationWorkspaces {
   }
 }
 
-const conversationWorkspacesByServer = new Map<string, ConversationWorkspaces>()
-
-// 返回这个 serve 的对话工作区
-export function getConversationWorkspaces(
+// 创建连接的浏览器工作区，布局保存在本地。
+export function createConversationWorkspaces(
   serverID: string,
   connection: ServerConnection,
   queryClient: QueryClient,
   runningTerminals: ReadableAtom<TerminalItem[] | undefined>
 ): ConversationWorkspaces {
-  let workspaces = conversationWorkspacesByServer.get(serverID)
-  if (!workspaces) {
-    workspaces = new ConversationWorkspaces(
-      serverID,
-      connection,
-      queryClient,
-      runningTerminals,
-      getBrowserStorage(),
-      notifyInfo
-    )
-    conversationWorkspacesByServer.set(serverID, workspaces)
-  }
-  return workspaces
+  // 1. 使用浏览器存储与通知创建工作区。
+  return new ConversationWorkspaces(
+    serverID,
+    connection,
+    queryClient,
+    runningTerminals,
+    getBrowserStorage(),
+    notifyInfo
+  )
 }
 
 // 返回浏览器的 localStorage；被禁用时读取属性就会抛错，改用只在本次页面有效的内存存储
@@ -276,6 +282,29 @@ function isTabWorkspaceTab(value: unknown): value is TabWorkspaceTab {
         typeof value.boundaryItemID === "string" &&
         typeof value.question === "string"
       )
+    case "file":
+    case "diff": {
+      const loc = value.location
+      if (
+        !isRecord(loc) ||
+        typeof loc.conversation_id !== "string" ||
+        typeof loc.session_id !== "string" ||
+        typeof loc.path !== "string" ||
+        (loc.executor_id !== undefined && typeof loc.executor_id !== "string")
+      )
+        return false
+      return (
+        value.kind === "file" ||
+        (isRecord(value.change) &&
+          value.change.path === loc.path &&
+          typeof value.change.kind === "string" &&
+          ["added", "modified", "deleted", "renamed", "untracked"].includes(
+            value.change.kind
+          ) &&
+          (value.change.kind !== "renamed" ||
+            typeof value.change.old_path === "string"))
+      )
+    }
     case "terminal":
       return (
         typeof value.executorID === "string" &&

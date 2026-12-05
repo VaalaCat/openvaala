@@ -75,6 +75,11 @@ type ExternalSessionReadyEvent struct {
 
 func (*ExternalSessionReadyEvent) isExternalSessionEvent() {}
 
+// ExternalTurnStartedEvent 由驱动在外部 Agent 不经用户输入自行开轮时发出。
+type ExternalTurnStartedEvent struct{ TurnID defs.TurnID }
+
+func (*ExternalTurnStartedEvent) isExternalSessionEvent() {}
+
 // ExternalAgentStreamEvent 由驱动在后端流式更新时发出，沿用 SessionAgentEvent 载荷；回放额外包含用户消息。
 // ItemIndex 在一轮输出内标识同一草稿；用户消息的多个分片沿用同一位置，由完成事件或下一项划定结尾。
 type ExternalAgentStreamEvent struct {
@@ -196,6 +201,13 @@ type unreadRequested struct {
 
 func (unreadRequested) isSessionRequest() {}
 
+// steerReadRequested 由调用方读取并确认本轮补充输入时发出。
+type steerReadRequested struct {
+	reply chan sessionReply[[]*defs.Item]
+}
+
+func (steerReadRequested) isSessionRequest() {}
+
 // optionRequested 由调用方要求切换后端选项时发出。
 type optionRequested struct {
 	ctx       context.Context
@@ -230,8 +242,9 @@ func (inputDelivered) isSessionRequest() {}
 
 // optionSet 由 SetOption 短任务在后端返回结果后发出。
 type optionSet struct {
-	reply chan error
-	err   error
+	selection defs.ExternalOptionSelection
+	reply     chan error
+	err       error
 }
 
 func (optionSet) isSessionRequest() {}

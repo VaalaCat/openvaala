@@ -9,10 +9,32 @@ import (
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	acp "github.com/coder/acp-go-sdk"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+func TestACPFileToolMapping(t *testing.T) {
+	executors := []conversation.ExecutorDetails{{ID: "local", WorkspaceDirectory: "/local"}, {ID: "remote", WorkspaceDirectory: "/remote"}}
+	for _, tc := range []struct {
+		tool, args, path string
+		kind             acp.ToolKind
+	}{
+		{"read_file", `{"path":"readme.txt"}`, "/local/readme.txt", acp.ToolKindRead},
+		{"edit_file", `{"path":"readme.txt","executor":"remote"}`, "/remote/readme.txt", acp.ToolKindEdit},
+		{"write_file", `{"path":"/local/new.txt"}`, "/local/new.txt", acp.ToolKindEdit},
+		{"apply_patch", `{"patch":"*** Begin Patch\n*** Add File: new.txt\n+new\n*** End Patch"}`, "/local/new.txt", acp.ToolKindEdit},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			kind := getACPToolKind(tc.tool)
+			locations := getACPToolLocations(&defs.ToolCall{Name: tc.tool, Arguments: tc.args}, executors)
+			if kind != tc.kind || len(locations) != 1 || locations[0].Path != tc.path {
+				t.Fatalf("kind=%s, locations=%+v; want %s at %s", kind, locations, tc.kind, tc.path)
+			}
+		})
+	}
+}
 
 // TestGetACPEditorMCPServers 检查 MCP 服务名称转换、重复后缀和支持类型筛选。
 func TestGetACPEditorMCPServers(t *testing.T) {
@@ -333,6 +355,23 @@ func TestGetACPImageBlock(t *testing.T) {
 			block := getACPImageBlock(&defs.ImageContent{DataURL: tt.dataURL})
 			if block.Image == nil || block.Image.Type != "image" || block.Image.Data != tt.wantData || block.Image.MimeType != tt.wantMimeType {
 				t.Fatalf("getACPImageBlock(%q) = %+v, want image %q %q", tt.dataURL, block.Image, tt.wantMimeType, tt.wantData)
+			}
+		})
+	}
+}
+
+func TestACPEditorSelection(t *testing.T) {
+	for _, tc := range []struct {
+		uri  string
+		kind defs.ContentKind
+	}{{"file:///tmp/a.go#L2:3", defs.ContentReference}, {"file:///tmp/a.go", defs.ContentText}} {
+		t.Run(tc.uri, func(t *testing.T) {
+			parts, err := getACPPromptContent([]acp.ContentBlock{acp.ResourceBlock(acp.EmbeddedResourceResource{TextResourceContents: &acp.TextResourceContents{Uri: tc.uri, Text: "selected"}})})
+			if err != nil || len(parts) != 1 || parts[0].Kind != tc.kind {
+				t.Fatalf("parts=%+v err=%v", parts, err)
+			}
+			if r := parts[0].Reference; r != nil && (r.Source.Location.ConversationID != "" || r.Excerpt != "selected") {
+				t.Fatal(r)
 			}
 		})
 	}

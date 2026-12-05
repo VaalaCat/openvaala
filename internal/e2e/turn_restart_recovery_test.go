@@ -24,6 +24,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
+	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/runtimeserver"
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	storagefile "github.com/VaalaCat/openvaala/pkg/storage/file"
@@ -36,7 +37,7 @@ const (
 	restartInterruptMarker    = "before-interrupted-append"
 )
 
-// TestTurnRestartRecovery 在真实 serve 进程重启后检查四种未结束 Turn 的恢复结果。
+// TestTurnRestartRecovery 在真实 serve 进程重启后检查未结束 Turn 的恢复结果。
 func TestTurnRestartRecovery(t *testing.T) {
 	// 1. 测试子进程用真实 Runtime Server 运行，在保存 interrupted 之前暂停。
 	if configPath := os.Getenv(restartInterruptConfigEnv); configPath != "" {
@@ -52,6 +53,7 @@ func TestTurnRestartRecovery(t *testing.T) {
 		{name: "tool_side_effect_without_result", run: testRestartToolSideEffect},
 		{name: "reply_saved_before_stop_hook_finishes", run: testRestartSavedReply},
 		{name: "partial_reply", run: testRestartPartialReply},
+		{name: "native_child", run: testRestartNativeChild},
 		{name: "shutdown_vs_user_stop", run: testRestartShutdownAndUserStop},
 	} {
 		t.Run(test.name, func(t *testing.T) { test.run(t, binary) })
@@ -73,7 +75,7 @@ func testRestartToolSideEffect(t *testing.T, binary string) {
 	firstRequest := model.next(t)
 	firstRequest.reply <- e2eModelReply{tool: "bash", arguments: fmt.Sprintf(`{"command":%q,"wait_seconds":60}`, command)}
 	toolConn := blocker.waitBlocked(t)
-	turn := waitRestartTurn(t, observer.client, conversation, defs.TurnStatusRunning)
+	turn := waitRestartTurn(t, observer.client, conversation.ID, conversation.RootSessionID, defs.TurnStatusRunning)
 	items := listRestartItems(t, observer.client, conversation)
 	toolCall := findRestartItem(items, func(item *defs.Item) bool { return item.Kind == defs.ItemToolCall && item.TurnID == turn.ID })
 	if toolCall == nil || toolCall.ToolCall == nil || toolCall.ToolCall.CallID == "" {
@@ -129,7 +131,7 @@ func testRestartSavedReply(t *testing.T, binary string) {
 	observer.startTurn(t, "检查审查结果")
 	model.next(t).reply <- e2eModelReply{text: "审查完成"}
 	firstHook := blocker.waitBlocked(t)
-	turn := waitRestartTurn(t, observer.client, conversation, defs.TurnStatusRunning)
+	turn := waitRestartTurn(t, observer.client, conversation.ID, conversation.RootSessionID, defs.TurnStatusRunning)
 	items := listRestartItems(t, observer.client, conversation)
 	savedReply := func(item *defs.Item) bool { return item.TurnID == turn.ID && restartItemText(item) == "审查完成" }
 	if item := findRestartItem(items, savedReply); item == nil || item.ModelCallID == "" || item.ModelCallResult != defs.ModelCallResultReply {
@@ -176,7 +178,7 @@ func testRestartPartialReply(t *testing.T, binary string) {
 	firstRequest := model.next(t)
 	checkPartialRestartRequest(t, firstRequest, prompt, oldOutput)
 	firstRequest.reply <- e2eModelReply{reasoning: oldOutput, text: "尚未完成", hold: true}
-	turn := waitRestartTurn(t, observer.client, conversation, defs.TurnStatusRunning)
+	turn := waitRestartTurn(t, observer.client, conversation.ID, conversation.RootSessionID, defs.TurnStatusRunning)
 	isOldReasoning := func(item *defs.Item) bool {
 		return item.TurnID == turn.ID && item.Kind == defs.ItemReasoning && item.Reasoning != nil && slices.Contains(item.Reasoning.Summary, oldOutput)
 	}
@@ -224,6 +226,77 @@ func testRestartPartialReply(t *testing.T, binary string) {
 	t.Logf("TurnID=%s step=%d cutoff=%s: ModelCallID %s -> %s, model requests=2", turn.ID, newCheckpoint.Step, newCheckpoint.Request.ModelCallThroughItemID, oldCheckpoint.Request.ModelCallID, newCheckpoint.Request.ModelCallID)
 }
 
+// testRestartNativeChild 只打开原对话，检查子任务回到原轮、回报父轮，以及已叫停的子任务不会重跑。
+func testRestartNativeChild(t *testing.T, binary string) {
+	for _, test := range []struct {
+		name      string
+		stopChild bool
+	}{
+		{name: "running"},
+		{name: "user_stopped", stopChild: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// 1. 根轮派出子任务并等待回报，子轮的模型请求保持未完成。
+			model := newE2EModel(t)
+			configPath := writeE2EConfig(t, model.server.URL)
+			serve := startTurnRestartServe(t, binary, configPath, nil)
+			observer, conv := newRestartConversation(t, configPath)
+			observer.startTurn(t, "委派审查并等结果")
+			model.next(t).reply <- e2eModelReply{tool: "spawn_agent", arguments: `{"task_name":"review","message":"检查修改"}`}
+			root, child := model.nextRootAndTask(t, "review")
+			childID := defs.SessionID(child.header.Get("Session-Id"))
+			rootTurn := waitRestartTurn(t, observer.client, conv.ID, conv.RootSessionID, defs.TurnStatusRunning)
+			childTurn := waitRestartTurn(t, observer.client, conv.ID, childID, defs.TurnStatusRunning)
+			wait := e2eModelReply{tool: "wait_agent", arguments: `{"wait_for":"subagent_result","timeout_seconds":30}`}
+			root.reply <- wait
+			waitRestartItem(t, observer.client, conv, func(item *defs.Item) bool { return item.ToolCall != nil && item.ToolCall.Name == "wait_agent" })
+			if test.stopChild {
+				stopped, err := observer.client.StopSession(t.Context(), &runtimeprotocol.StopSessionParams{CollaborationSource: runtimeprotocol.CollaborationSource{ConversationID: conv.ID}, SessionID: childID})
+				if err != nil || stopped.TurnID != childTurn.ID {
+					t.Fatalf("stop child = %+v, %v", stopped, err)
+				}
+				// 子任务已向根轮报告中断，再停服务。
+				model.next(t)
+				waitRestartTurn(t, observer.client, conv.ID, childID, defs.TurnStatusInterrupted)
+			}
+			// 2. 调用本测试临时目录的 serve stop；新进程只打开原根对话。
+			observer.stop()
+			stopServe(t, binary, configPath)
+			stopTurnRestartServe(t, serve, 0)
+			startTurnRestartServe(t, binary, configPath, serve)
+			reopened := openRuntimeObserver(t, configPath, conv.ID)
+			// 3. 子 Agent 继续原请求；根轮可以重新等待并收到它的结果。对照组不再请求子模型。
+			const review = "检查已完成，没有发现问题"
+			if test.stopChild {
+				root = model.next(t)
+				if root.header.Get("Session-Id") != string(conv.RootSessionID) {
+					t.Fatal("stopped child requested model")
+				}
+			} else {
+				root, child = model.nextRootAndTask(t, "review")
+				if child.header.Get("Session-Id") != string(childID) {
+					t.Fatalf("resumed child session = %s, want %s", child.header.Get("Session-Id"), childID)
+				}
+				root.reply <- wait
+				child.reply <- e2eModelReply{text: review}
+				root = model.next(t)
+				if root.header.Get("Session-Id") != string(conv.RootSessionID) || !strings.Contains(fmt.Sprint(root.body["messages"]), review) {
+					t.Fatal("root did not receive child result")
+				}
+			}
+			root.reply <- e2eModelReply{text: "审查结束"}
+			checkRestartTurnFinished(t, reopened, conv, rootTurn.ID, defs.TurnStatusCompleted)
+			status := defs.TurnStatusCompleted
+			if test.stopChild {
+				status = defs.TurnStatusInterrupted
+			}
+			if turn := waitRestartTurn(t, reopened.client, conv.ID, childID, status); turn.ID != childTurn.ID {
+				t.Fatalf("child TurnID = %s, want %s", turn.ID, childTurn.ID)
+			}
+		})
+	}
+}
+
 // testRestartShutdownAndUserStop 对照服务正常退出和用户停止回执后的强杀。
 func testRestartShutdownAndUserStop(t *testing.T, binary string) {
 	for _, test := range []struct {
@@ -245,7 +318,7 @@ func testRestartShutdownAndUserStop(t *testing.T, binary string) {
 			observer, conversation := newRestartConversation(t, configPath)
 			observer.startTurn(t, "检查当前状态")
 			model.next(t).reply <- e2eModelReply{hold: true}
-			turn := waitRestartTurn(t, observer.client, conversation, defs.TurnStatusRunning)
+			turn := waitRestartTurn(t, observer.client, conversation.ID, conversation.RootSessionID, defs.TurnStatusRunning)
 
 			// 2. 用户停止时等成功回执和 Append 前屏障，再强杀；正常关停只发送 SIGTERM。
 			if test.isUserStop {
@@ -340,8 +413,11 @@ func startTurnRestartServe(t *testing.T, binary, configPath string, previous *e2
 func stopTurnRestartServe(t *testing.T, process *e2eProcess, signal syscall.Signal) {
 	t.Helper()
 	process.stopOnce.Do(func() {
-		// 1. 向命令句柄发信号并等待 Wait 返回。
-		err := process.command.Process.Signal(signal)
+		// 1. 非零信号直接发给测试进程；已经通过 serve stop 请求关闭时，只等 Wait 返回。
+		var err error
+		if signal != 0 {
+			err = process.command.Process.Signal(signal)
+		}
 		pid := process.command.Process.Pid
 		select {
 		case <-process.exited:
@@ -363,7 +439,7 @@ func stopTurnRestartServe(t *testing.T, process *e2eProcess, signal syscall.Sign
 		if signal == syscall.SIGKILL && status.Signaled() && status.Signal() == signal && err == nil {
 			return
 		}
-		if signal == syscall.SIGTERM && err == nil && process.exitErr == nil {
+		if (signal == 0 || signal == syscall.SIGTERM) && err == nil && process.exitErr == nil {
 			return
 		}
 		t.Fatalf("stop serve PID %d: signal=%s, send=%v, wait=%v\n%s", pid, signal, err, process.exitErr, log)
@@ -416,12 +492,12 @@ func listRestartItems(t *testing.T, client runtimeclient.Client, conversation de
 }
 
 // waitRestartTurn 等待唯一 Turn 记录出现并核对它的状态。
-func waitRestartTurn(t *testing.T, client runtimeclient.Client, conversation defs.Conversation, status defs.TurnStatus) defs.Turn {
+func waitRestartTurn(t *testing.T, client runtimeclient.Client, conversationID defs.ConversationID, sessionID defs.SessionID, status defs.TurnStatus) defs.Turn {
 	t.Helper()
 	// 1. 一次至多读两轮；出现第二轮或状态不符即结束测试。
 	request := &runtimeclient.ListTurnsRequest{
-		ConversationID: conversation.ID,
-		SessionID:      conversation.RootSessionID,
+		ConversationID: conversationID,
+		SessionID:      sessionID,
 		Limit:          2,
 	}
 	for deadline := time.Now().Add(e2eTimeout); ; time.Sleep(20 * time.Millisecond) {
@@ -583,7 +659,7 @@ func checkRestartTurnFinished(t *testing.T, observer *runtimeObserver, conversat
 	if recoveredTurnID := readTurnFinished(t, observer, status); recoveredTurnID != turnID {
 		t.Fatalf("recovered TurnID = %s, want original %s", recoveredTurnID, turnID)
 	}
-	if turn := waitRestartTurn(t, observer.client, conversation, status); turn.ID != turnID {
+	if turn := waitRestartTurn(t, observer.client, conversation.ID, conversation.RootSessionID, status); turn.ID != turnID {
 		t.Fatalf("persisted TurnID = %s, want original %s", turn.ID, turnID)
 	}
 }
@@ -694,8 +770,12 @@ func runRestartInterruptServer(t *testing.T, configPath string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	projectLogs, err := storagefile.NewLogStorage(storagefile.NewLogStorageOpt(filepath.Join(dataDirectory, "projects")))
+	if err != nil {
+		t.Fatal(err)
+	}
 	barrier := &restartInterruptLogStorage{LogStorage: logs, markerPath: filepath.Join(home, restartInterruptMarker)}
-	rt, err := runtime.NewRuntime(runtime.NewRuntimeOpt(database.Record(), barrier, definitions))
+	rt, err := runtime.NewRuntime(runtime.NewRuntimeOpt(database.Record(), barrier, projectLogs, definitions))
 	if err != nil {
 		t.Fatal(err)
 	}

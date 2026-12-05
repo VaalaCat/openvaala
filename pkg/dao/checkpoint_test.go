@@ -17,7 +17,7 @@ func TestSessionCheckpointLog(t *testing.T) {
 	// 1. 在文件日志和临时对话使用的 SQLite 内存日志上运行同一组操作。
 	for _, tt := range []struct {
 		name string
-		open func(*testing.T) (storage.RecordStorage, storage.LogStorage)
+		open func(*testing.T) (storage.RecordStorage, storage.LogStorage, storage.LogStorage)
 	}{
 		{
 			name: "file",
@@ -25,7 +25,7 @@ func TestSessionCheckpointLog(t *testing.T) {
 		},
 		{
 			name: "sqlite_memory",
-			open: func(t *testing.T) (storage.RecordStorage, storage.LogStorage) {
+			open: func(t *testing.T) (storage.RecordStorage, storage.LogStorage, storage.LogStorage) {
 				db, err := storagesqlite.OpenDatabase(storagesqlite.NewMemoryDatabaseOpt(dao.RecordNamespaces()...))
 				if err != nil {
 					t.Fatal(err)
@@ -35,14 +35,14 @@ func TestSessionCheckpointLog(t *testing.T) {
 						t.Error(err)
 					}
 				})
-				return db.Record(), db.Log()
+				return db.Record(), db.Log(), db.Log()
 			},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
-			records, logs := tt.open(t)
-			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs))
+			records, logs, projectLogs := tt.open(t)
+			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -152,8 +152,8 @@ func TestTurnCheckpointRejectsCorruption(t *testing.T) {
 			ctx := t.Context()
 			const conversationID defs.ConversationID = "conversation"
 			const sessionID defs.SessionID = "session"
-			records, logs := openStorage(t)
-			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs))
+			records, logs, projectLogs := openStorage(t)
+			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -204,8 +204,8 @@ func TestRecoveryReadsAfterIncompleteDelete(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// 1. 保存一轮及待办，再在写成删除记录后注入清理错误。
 			ctx := t.Context()
-			records, logs := openStorage(t)
-			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs))
+			records, logs, projectLogs := openStorage(t)
+			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -228,13 +228,13 @@ func TestRecoveryReadsAfterIncompleteDelete(t *testing.T) {
 			}
 			var failedDelete error
 			if tt.wantErr == dao.ErrSessionDeleted {
-				_, failing, err := dao.NewDAO(dao.NewDAOOpt(records, &failingDeleteLogStorage{LogStorage: logs}))
+				_, failing, err := dao.NewDAO(dao.NewDAOOpt(records, &failingDeleteLogStorage{LogStorage: logs}, projectLogs))
 				if err != nil {
 					t.Fatal(err)
 				}
 				failedDelete = failing.DeleteSession(ctx, conversationID, sessionID)
 			} else {
-				_, failing, err := dao.NewDAO(dao.NewDAOOpt(&failingDeleteRangeStorage{RecordStorage: records}, logs))
+				_, failing, err := dao.NewDAO(dao.NewDAOOpt(&failingDeleteRangeStorage{RecordStorage: records}, logs, projectLogs))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -286,8 +286,8 @@ func TestCheckpointRejectsDuplicateJSONKeys(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			// 1. 注入字段重复的有效 JSON，读取时必须拒绝。
-			records, logs := openStorage(t)
-			query, _, err := dao.NewDAO(dao.NewDAOOpt(records, logs))
+			records, logs, projectLogs := openStorage(t)
+			query, _, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -321,8 +321,8 @@ func TestTurnCheckpointStopHookContinuations(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// 1. 保存并回读合法状态；非法状态分别从写入和读取路径验证。
 			ctx := t.Context()
-			records, logs := openStorage(t)
-			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs))
+			records, logs, projectLogs := openStorage(t)
+			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
 			if err != nil {
 				t.Fatal(err)
 			}

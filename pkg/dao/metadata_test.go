@@ -144,8 +144,8 @@ func TestSaveRecordAppendsMetadataFirst(t *testing.T) {
 	// 2. 保存实体，检查日志种类、不含载荷时间且索引时间与日志一致。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			records, logs := openStorage(t)
-			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs))
+			records, logs, projectLogs := openStorage(t)
+			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -196,7 +196,7 @@ func TestSaveRecordFailures(t *testing.T) {
 	// 2. 保存 Session 后检查错误、metadata 行数和索引未写入。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			records, logs := openStorage(t)
+			records, logs, projectLogs := openStorage(t)
 			var daoRecords storage.RecordStorage = records
 			var daoLogs storage.LogStorage = logs
 			if tt.failAppend {
@@ -205,7 +205,7 @@ func TestSaveRecordFailures(t *testing.T) {
 			if tt.failIndex {
 				daoRecords = &failingSetRecordStorage{RecordStorage: records}
 			}
-			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(daoRecords, daoLogs))
+			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(daoRecords, daoLogs, projectLogs))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -386,6 +386,7 @@ func writeConversation(t *testing.T, mutation dao.Mutation) (defs.Conversation, 
 
 // TestRebuildMetadataIndex 检查从 metadata 重建对话索引。
 func TestRebuildMetadataIndex(t *testing.T) {
+	t.Parallel()
 	// 1. 准备重建到新索引或原索引、清掉过期索引、删除后重新保存 Session、跨页 metadata、归档和中断的删除场景。
 	tests := []struct {
 		name string
@@ -494,8 +495,8 @@ func TestRebuildMetadataIndex(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			root := t.TempDir()
 			logRoot := filepath.Join(root, "conversations")
-			records, logs := openStorageAt(t, filepath.Join(root, "metadata.db"), logRoot)
-			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs))
+			records, logs, projectLogs := openStorageAt(t, filepath.Join(root, "metadata.db"), logRoot)
+			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -513,11 +514,11 @@ func TestRebuildMetadataIndex(t *testing.T) {
 
 			targetRecords, targetLogs := records, storage.LogStorage(nil)
 			if !tt.sameIndex {
-				targetRecords, targetLogs = openStorageAt(t, filepath.Join(root, "rebuilt.db"), logRoot)
+				targetRecords, targetLogs, _ = openStorageAt(t, filepath.Join(root, "rebuilt.db"), logRoot)
 			} else {
-				_, targetLogs = openStorageAt(t, filepath.Join(root, "unused.db"), logRoot)
+				_, targetLogs, _ = openStorageAt(t, filepath.Join(root, "unused.db"), logRoot)
 			}
-			opt := dao.NewDAOOpt(targetRecords, targetLogs)
+			opt := dao.NewDAOOpt(targetRecords, targetLogs, projectLogs)
 			for run := range 2 {
 				// 第一次重建已经删掉目录，第二次不再报告删除。
 				wantDeleted := deleted
@@ -597,8 +598,8 @@ func keepAllConversations(_ *testing.T, _ storage.LogStorage, _ string, ids []de
 // TestRebuildMetadataIndexEmptyRoot 检查空日志根目录的索引重建。
 func TestRebuildMetadataIndexEmptyRoot(t *testing.T) {
 	// 1. 打开空存储后重建，检查数量为零且跳过和删除列表均为非 nil 空列表。
-	records, logs := openStorage(t)
-	result, err := dao.RebuildMetadataIndex(t.Context(), dao.NewDAOOpt(records, logs))
+	records, logs, projectLogs := openStorage(t)
+	result, err := dao.RebuildMetadataIndex(t.Context(), dao.NewDAOOpt(records, logs, projectLogs))
 	if err != nil || result.RebuiltConversations != 0 || result.SkippedConversations == nil || len(result.SkippedConversations) != 0 ||
 		result.DeletedConversations == nil || len(result.DeletedConversations) != 0 {
 		t.Fatalf("RebuildMetadataIndex() = %+v, %v, want empty result", result, err)
@@ -607,6 +608,7 @@ func TestRebuildMetadataIndexEmptyRoot(t *testing.T) {
 
 // TestRebuildMetadataIndexSkipsDamagedConversation 检查索引重建跳过损坏对话并保留目录。
 func TestRebuildMetadataIndexSkipsDamagedConversation(t *testing.T) {
+	t.Parallel()
 	// 1. 准备损坏行、缺记录、目录不符及错误删除记录场景。
 	appendRaw := func(t *testing.T, path string, content string) {
 		t.Helper()
@@ -718,8 +720,8 @@ func TestRebuildMetadataIndexSkipsDamagedConversation(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			root := t.TempDir()
 			logRoot := filepath.Join(root, "conversations")
-			records, logs := openStorageAt(t, filepath.Join(root, "metadata.db"), logRoot)
-			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs))
+			records, logs, projectLogs := openStorageAt(t, filepath.Join(root, "metadata.db"), logRoot)
+			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -727,8 +729,8 @@ func TestRebuildMetadataIndexSkipsDamagedConversation(t *testing.T) {
 			wantGood := getConversationIndex(t, query, good.ID)
 			damagedID := tt.damage(t, mutation, logs, logRoot)
 
-			targetRecords, targetLogs := openStorageAt(t, filepath.Join(root, "rebuilt.db"), logRoot)
-			opt := dao.NewDAOOpt(targetRecords, targetLogs)
+			targetRecords, targetLogs, _ := openStorageAt(t, filepath.Join(root, "rebuilt.db"), logRoot)
+			opt := dao.NewDAOOpt(targetRecords, targetLogs, projectLogs)
 			result, err := dao.RebuildMetadataIndex(t.Context(), opt)
 			if err != nil || result.RebuiltConversations != 1 || len(result.SkippedConversations) != 1 {
 				t.Fatalf("RebuildMetadataIndex() = %+v, %v", result, err)
@@ -757,6 +759,7 @@ func TestRebuildMetadataIndexSkipsDamagedConversation(t *testing.T) {
 
 // TestRebuildMetadataIndexRecovers 检查索引重建修复尾行和漏写索引。
 func TestRebuildMetadataIndexRecovers(t *testing.T) {
+	t.Parallel()
 	// 1. 准备未完成尾行和 Turn 索引写入失败场景。
 	tests := []struct {
 		name  string
@@ -765,8 +768,8 @@ func TestRebuildMetadataIndexRecovers(t *testing.T) {
 		{
 			name: "torn_tail",
 			write: func(t *testing.T, root string) (defs.ConversationID, conversationIndex) {
-				records, logs := openStorageAt(t, filepath.Join(root, "metadata.db"), filepath.Join(root, "conversations"))
-				query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs))
+				records, logs, projectLogs := openStorageAt(t, filepath.Join(root, "metadata.db"), filepath.Join(root, "conversations"))
+				query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -786,13 +789,13 @@ func TestRebuildMetadataIndexRecovers(t *testing.T) {
 		{
 			name: "turn_index_failed",
 			write: func(t *testing.T, root string) (defs.ConversationID, conversationIndex) {
-				records, logs := openStorageAt(t, filepath.Join(root, "metadata.db"), filepath.Join(root, "conversations"))
-				query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs))
+				records, logs, projectLogs := openStorageAt(t, filepath.Join(root, "metadata.db"), filepath.Join(root, "conversations"))
+				query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
 				if err != nil {
 					t.Fatal(err)
 				}
 				conversation, _ := writeConversation(t, mutation)
-				_, failing, err := dao.NewDAO(dao.NewDAOOpt(&failingTurnIndexStorage{RecordStorage: records}, logs))
+				_, failing, err := dao.NewDAO(dao.NewDAOOpt(&failingTurnIndexStorage{RecordStorage: records}, logs, projectLogs))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -819,8 +822,8 @@ func TestRebuildMetadataIndexRecovers(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			root := t.TempDir()
 			id, want := tt.write(t, root)
-			records, logs := openStorageAt(t, filepath.Join(root, "rebuilt.db"), filepath.Join(root, "conversations"))
-			opt := dao.NewDAOOpt(records, logs)
+			records, logs, projectLogs := openStorageAt(t, filepath.Join(root, "rebuilt.db"), filepath.Join(root, "conversations"))
+			opt := dao.NewDAOOpt(records, logs, projectLogs)
 			if result, err := dao.RebuildMetadataIndex(t.Context(), opt); err != nil || result.RebuiltConversations != 1 {
 				t.Fatalf("RebuildMetadataIndex() = %+v, %v", result, err)
 			}
@@ -854,8 +857,8 @@ func TestLatestLoggedTurn(t *testing.T) {
 	for _, status := range []defs.TurnStatus{defs.TurnStatusCompleted, defs.TurnStatusInterrupted} {
 		t.Run(string(status), func(t *testing.T) {
 			ctx := t.Context()
-			records, logs := openStorage(t)
-			opt := dao.NewDAOOpt(records, logs)
+			records, logs, projectLogs := openStorage(t)
+			opt := dao.NewDAOOpt(records, logs, projectLogs)
 			query, mutation, err := dao.NewDAO(opt)
 			if err != nil {
 				t.Fatal(err)
@@ -893,7 +896,7 @@ func TestLatestLoggedTurn(t *testing.T) {
 				t.Fatal(err)
 			}
 			// 1. 终态写入日志但索引失败，再写一个其他 Session 的 Turn。
-			_, failing, err := dao.NewDAO(dao.NewDAOOpt(&failingTurnIndexStorage{RecordStorage: records}, logs))
+			_, failing, err := dao.NewDAO(dao.NewDAOOpt(&failingTurnIndexStorage{RecordStorage: records}, logs, projectLogs))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -935,6 +938,116 @@ func TestLatestLoggedTurn(t *testing.T) {
 			}
 			if got, err := query.GetTurnCheckpoint(ctx, conversation.ID, sessionID, turn.ID); err != nil || !reflect.DeepEqual(got, checkpoint) {
 				t.Fatalf("GetTurnCheckpoint() after index rebuild = %+v, %v; want %+v", got, err, checkpoint)
+			}
+		})
+	}
+}
+
+// TestRebuildMetadataIndexProjects 检查项目日志重放先于对话重放，并且只补当前缺失的位置。
+func TestRebuildMetadataIndexProjects(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name        string
+		archived    bool
+		wantCreated int
+		wantNamed   int
+	}{
+		{name: "active", wantCreated: 1, wantNamed: 2},
+		{name: "archived", archived: true, wantNamed: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			logRoot := filepath.Join(root, "conversations")
+			records, logs, projectLogs := openStorageAt(t, filepath.Join(root, "metadata.db"), logRoot)
+			_, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := t.Context()
+			renamed := defs.WorkLocation{ExecutorID: "local", Directory: "/new/kept"}
+			deleted := defs.WorkLocation{ExecutorID: "local", Directory: "/old/deleted"}
+			for _, location := range []defs.WorkLocation{renamed, deleted} {
+				if _, err := mutation.GetOrCreateProject(ctx, location); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := mutation.DeleteProject(ctx, deleted); err != nil {
+				t.Fatal(err)
+			}
+			if err := mutation.SetProjectName(ctx, renamed, "Kept name"); err != nil {
+				t.Fatal(err)
+			}
+			for _, row := range []struct {
+				id       defs.ConversationID
+				location defs.WorkLocation
+			}{
+				{id: "moved", location: renamed},
+				{id: "missing", location: defs.WorkLocation{ExecutorID: "remote", Directory: "/new/missing"}},
+				{id: "unassigned", location: defs.WorkLocation{}},
+			} {
+				conversation := defs.Conversation{ID: row.id, RootSessionID: defs.NewSessionID()}
+				if tt.archived {
+					conversation.ArchivedAt = 1
+				}
+				if err := mutation.SetSession(ctx, defs.Session{
+					ID:             conversation.RootSessionID,
+					ConversationID: conversation.ID,
+					AgentName:      "assistant",
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if row.id == "moved" {
+					conversation.ExecutorSettings.WorkspaceDirectories = map[string]string{"local": deleted.Directory}
+					if err := mutation.SetConversation(ctx, conversation); err != nil {
+						t.Fatal(err)
+					}
+				}
+				conversation.ExecutorSettings = defs.ExecutorSettings{
+					DefaultExecutorID:    row.location.ExecutorID,
+					WorkspaceDirectories: map[string]string{row.location.ExecutorID: row.location.Directory},
+				}
+				if err := mutation.SetConversation(ctx, conversation); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// 2. 只复用日志，在全新索引里重放并重复运行。
+			records, logs, projectLogs = openStorageAt(t, filepath.Join(root, "rebuilt.db"), logRoot)
+			opt := dao.NewDAOOpt(records, logs, projectLogs)
+			query, _, err := dao.NewDAO(opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var first []dao.Project
+			for run, wantCreated := range []int{tt.wantCreated, 0} {
+				result, err := dao.RebuildMetadataIndex(ctx, opt)
+				if err != nil || result.CreatedProjects != wantCreated || result.RebuiltConversations != 3 || len(result.SkippedConversations) != 0 {
+					t.Fatalf("reindex run %d = %+v, %v", run, result, err)
+				}
+				projects, err := query.ListProjects(ctx, "all")
+				if err != nil {
+					t.Fatal(err)
+				}
+				names := map[string]string{}
+				for _, project := range projects {
+					if project.Directory != "" {
+						names[project.Directory] = project.Name
+					}
+				}
+				if len(names) != tt.wantNamed || names[renamed.Directory] != "Kept name" || !tt.archived && names["/new/missing"] != "missing" {
+					t.Fatalf("reindex run %d: projects = %+v", run, projects)
+				}
+				if run > 0 && !slices.Equal(projects, first) {
+					t.Fatalf("reindex changed project records: %+v then %+v", first, projects)
+				}
+				first = projects
+				page, err := query.ListConversations(ctx, dao.ListConversationsRequest{
+					Project:  &renamed,
+					Archived: tt.archived,
+					Limit:    10,
+				})
+				if err != nil || len(page.Items) != 1 || page.Items[0].Conversation.ID != "moved" {
+					t.Fatalf("replayed project conversations = %+v, %v", page, err)
+				}
 			}
 		})
 	}

@@ -5,7 +5,7 @@ import {
   TooltipContent,
 } from "@/components/ui/tooltip"
 import { OverflowTooltip } from "@/components/base/overflow-tooltip"
-import { useId, useRef, useState } from "react"
+import { useId, useRef, useState, type ReactNode } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { CheckIcon, FolderIcon, ServerIcon, XIcon } from "lucide-react"
 import { useTranslation } from "react-i18next"
@@ -79,18 +79,27 @@ type DirectoryChoice = RecentDirectoryChoice | SubdirectoryChoice
 export function WorkLocationFields({
   executors,
   location,
+  leadingField,
 }: {
   executors: ExecutorDetails[]
   location: WorkLocation
+  leadingField?: ReactNode
 }) {
-  // 1. Executor 选择和目录字段顶部对齐，窄空间自然换行。
+  // 1. 带服务器选择时同排显示三个字段；对话设置中的两个字段允许换行。
   return (
-    <FieldGroup className="flex-row flex-wrap items-start gap-2">
+    <FieldGroup
+      className={cn("flex-row items-start gap-2", !leadingField && "flex-wrap")}
+    >
+      {leadingField}
       {executors.length > 0 && (
         <ExecutorPicker executors={executors} location={location} />
       )}
       {location.executor && (
-        <DirectoryField key={location.executor.id} location={location} />
+        <DirectoryField
+          key={location.executor.id}
+          location={location}
+          compact={!!leadingField}
+        />
       )}
     </FieldGroup>
   )
@@ -308,7 +317,13 @@ function ExecutorPicker({
 }
 
 // 目录可直接输入；候选仅在打开后读取，同层末段名称在前端过滤；上方「最近用过」列出这个 Executor 最近对话的目录。
-function DirectoryField({ location }: { location: WorkLocation }) {
+function DirectoryField({
+  location,
+  compact,
+}: {
+  location: WorkLocation
+  compact: boolean
+}) {
   // 1. 以已保存目录为起点查询一个层级，不保留第二份目录缓存。
   const { t } = useTranslation()
   const connection = useServerConnection()
@@ -359,7 +374,7 @@ function DirectoryField({ location }: { location: WorkLocation }) {
   // 3. 点最近用过的目录直接填入并关闭，点子目录进入下一层；候选失败仍保留输入和局部重试。
   return (
     <Field
-      className="min-w-48 flex-1 gap-1"
+      className={cn("flex-1 gap-1", compact ? "min-w-0" : "min-w-48")}
       data-invalid={!!directoryErrorText}
     >
       <FieldLabel htmlFor={id} className="sr-only text-ui">

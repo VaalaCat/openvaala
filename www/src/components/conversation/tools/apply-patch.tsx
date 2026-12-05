@@ -1,9 +1,14 @@
-import { useTranslation } from "react-i18next"
+import { Fragment } from "react"
+import { Trans, useTranslation } from "react-i18next"
 import { CodeView } from "@/components/base/code-view"
-import { ToolCard } from "@/components/conversation/tool-call-view"
+import {
+  ToolCard,
+  ToolFilePath,
+} from "@/components/conversation/tool-call-view"
 import type { ToolRendererProps } from "@/lib/item-renderers"
 import {
   getPatchFileChanges,
+  getToolFileLocation,
   getStringArrayField,
   getStringField,
 } from "@/lib/tool-arguments"
@@ -13,13 +18,7 @@ export function ApplyPatchTool(props: ToolRendererProps) {
   const { t } = useTranslation()
   const { result } = props
   const patch = getStringField(props.arguments.value, "patch")
-  const summary = getPatchFileChanges(patch ?? "")
-    .map((change) =>
-      change.kind === "delete"
-        ? t("conversation.tool.patch.deleted", { path: change.path })
-        : `${change.path} +${change.addedLines} −${change.deletedLines}`
-    )
-    .join(", ")
+  const changes = getPatchFileChanges(patch ?? "")
   // 结果正文同 pkg/executor/tools 的 applyPatchResult：outcome 是 applied 或 partially_applied；
   // added、updated、deleted 没有对应文件时是 null
   const content = result?.content
@@ -30,13 +29,42 @@ export function ApplyPatchTool(props: ToolRendererProps) {
     (content as { problem?: unknown } | null | undefined)?.problem,
     "code"
   )
+  const summary =
+    changes.length > 0 &&
+    changes.map((change, index) => (
+      <Fragment key={index}>
+        {index > 0 ? ", " : ""}
+        {change.kind === "delete" ? (
+          <Trans
+            i18nKey="conversation.tool.patch.deleted"
+            values={{ path: change.path }}
+            components={{ value: <span className="text-code" /> }}
+          />
+        ) : (
+          <>
+            <span className="text-code">
+              <ToolFilePath
+                path={change.path}
+                location={
+                  changedPaths.includes(change.path)
+                    ? getToolFileLocation(props.fileSource, change.path)
+                    : undefined
+                }
+                workspace={props.workspace}
+              />
+            </span>{" "}
+            +{change.addedLines} −{change.deletedLines}
+          </>
+        )}
+      </Fragment>
+    ))
   return (
     <ToolCard
       {...props}
-      argumentSummary={summary && <span className="text-code">{summary}</span>}
+      argumentSummary={summary}
       displayedArguments={["patch"]}
     >
-      {summary && <pre className="overflow-x-auto text-code">{summary}</pre>}
+      {summary && <pre className="overflow-x-auto text-ui">{summary}</pre>}
       {patch !== undefined && (
         <CodeView
           code={patch}

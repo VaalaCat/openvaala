@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -27,11 +28,7 @@ func TestRPCLogPresentation(t *testing.T) {
 	}
 	// 2. 展示与导出使用同一脱敏数据，不改变原始记录。
 	data := []byte(`{"api_key":"secret","child":{"Authorization":"Bearer credential","token":"private","api_key":""},"message":"keep"}`)
-	maskedJSON, err := marshalJSONView(maskRPCPayload(data))
-	if err != nil {
-		t.Fatal(err)
-	}
-	masked := string(maskedJSON)
+	masked := string(maskRPCPayload(data))
 	for _, secret := range []string{"secret", "credential", "private"} {
 		if strings.Contains(masked, secret) {
 			t.Fatalf("secret visible: %s", masked)
@@ -39,5 +36,57 @@ func TestRPCLogPresentation(t *testing.T) {
 	}
 	if !strings.Contains(masked, "keep") {
 		t.Fatal("normal content lost")
+	}
+}
+
+// TestRPCLogControlsAfterSwitch 检查前一台服务器的控制结果不能暂停或清空新服日志。
+func TestRPCLogControlsAfterSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		clear      bool
+		switches   []string
+		err        error
+		wantPaused bool
+		wantRows   int
+	}{
+		{"pause current", false, nil, nil, true, 1},
+		{"clear current", true, nil, nil, false, 0},
+		{"pause response after switching", false, []string{"b"}, nil, false, 1},
+		{"clear response after round trip", true, []string{"b", localServerID}, nil, false, 1},
+		{"pause error after round trip", false, []string{"b", localServerID}, errors.New("old pause error"), false, 1},
+		{"clear error after switching", true, []string{"b"}, errors.New("old clear error"), false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.RemoteServers = []remoteServer{{ID: "b", URL: "ws://127.0.0.1:8/api/v1/openvaala"}}
+			server, foreground := d.serverConnection, d.foregroundRequest
+			for _, id := range tc.switches {
+				d.forceSwitchServer(id)
+			}
+			d.rpcFrames = []runtimeclient.RPCFrame{{Sequence: 42}}
+			d.rpcRows = pairRPCFrames(d.rpcFrames)
+			if tc.clear {
+				d.handleRPCLogCleared(server, foreground, tc.err)
+			} else {
+				d.handleRPCLogPaused(server, foreground, true, tc.err)
+			}
+			if d.rpcPaused != tc.wantPaused || len(d.rpcFrames) != tc.wantRows || len(d.rpcRows) != tc.wantRows || d.rpcError != nil {
+				t.Fatalf("paused=%t frames=%d rows=%d error=%v", d.rpcPaused, len(d.rpcFrames), len(d.rpcRows), d.rpcError)
+			}
+		})
+	}
+}
+
+// TestRPCPayloadLiterals 检查脱敏不转换数值、不重排键，也不会漏过重复字段。
+func TestRPCPayloadLiterals(t *testing.T) {
+	for _, tc := range []struct{ name, source, want string }{
+		{"numeric lexemes", ` {"z":9007199254740993,"a":[1e-7,-0,9223372036854775807]} `, ` {"z":9007199254740993,"a":[1e-7,-0,9223372036854775807]} `},
+		{"duplicate and escaped keys", `{"z":[{"to\u006ben":"secret","TOKEN":"other"}],"a":-0}`, `{"z":[{"to\u006ben":"••••••","TOKEN":"••••••"}],"a":-0}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := string(maskRPCPayload([]byte(tc.source))); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

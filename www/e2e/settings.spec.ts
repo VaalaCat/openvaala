@@ -1,9 +1,11 @@
 import type { Locator, Page } from "@playwright/test"
 import { ServerConnection } from "../src/lib/api/server-connection"
-import { defaultAppearance } from "../src/lib/appearance/preferences"
+import {
+  defaultAppearance,
+  getThemeColorHex,
+} from "../src/lib/appearance/preferences"
 import {
   expect,
-  expandTurnProcess,
   getComposer,
   getNewConversationLink,
   getMessages,
@@ -80,9 +82,10 @@ test(
     const secondRow = page.locator(`[data-conversation-id="${secondID}"]`)
     const secondLink = secondRow.getByRole("link")
     await renameConversation(page, secondRow, "侧栏保留验证")
-    await page
-      .getByRole("textbox", { name: "搜索对话", exact: true })
-      .fill("侧栏保留验证")
+    const searchButton = page.getByRole("button", { name: "搜索对话", exact: true })
+    const sidebarSearch = page.getByRole("textbox", { name: "搜索对话", exact: true })
+    await searchButton.click()
+    await sidebarSearch.fill("侧栏保留验证")
     await expect(page).toHaveURL(/q=/)
     await page.getByRole("link", { name: "设置", exact: true }).click()
     await expect(
@@ -96,9 +99,9 @@ test(
     })
     await archiveSearch.fill("归档运行验证")
     await expect(page).toHaveURL(/archived_q=/)
-    await expect(
-      page.getByRole("textbox", { name: "搜索对话", exact: true })
-    ).toHaveValue("侧栏保留验证")
+    await searchButton.click()
+    await expect(sidebarSearch).toHaveValue("侧栏保留验证")
+    await sidebarSearch.press("Escape")
     await expect(secondLink).toBeVisible()
     await expect(
       page.getByRole("button", { name: "重新加载配置" })
@@ -153,7 +156,6 @@ test(
     await expect(
       archive.getByRole("link", { name: "归档已改名", exact: true })
     ).toHaveCount(0)
-    await page.getByRole("textbox", { name: "搜索对话", exact: true }).fill("")
     await expect(conversationLink).toBeVisible()
     await sidebarRow.getByRole("button", { name: /的更多操作/ }).click()
     await page.getByRole("menuitem", { name: "归档", exact: true }).click()
@@ -173,8 +175,9 @@ test(
     await expect(
       archive.getByRole("link", { name: "归档已改名", exact: true })
     ).toHaveCount(0)
-    await expect(page).toHaveURL(
-      new RegExp(new URL(serverURL).pathname + "/settings/archived$")
+    await expect(page).toHaveURL((url) =>
+      url.pathname === new URL(serverURL).pathname + "/settings/archived" &&
+      url.searchParams.get("q") === "侧栏保留验证"
     )
   }
 )
@@ -202,7 +205,6 @@ test("fork_running_conversation_shows_the_running_turn_as_interrupted", async ({
   await expect(
     messages.getByRole("button", { name: /执行 1 次工具/ })
   ).toBeVisible()
-  await expandTurnProcess(messages.locator("[data-turn-id]").first())
   await expect(messages.getByText("分叉前已保存的回复")).toBeVisible()
   await expect(
     page.getByRole("button", { name: "中断", exact: true })
@@ -223,7 +225,6 @@ test("fork_running_conversation_shows_the_running_turn_as_interrupted", async ({
     1
   )
   await expect(messages.locator('[data-turn-status="running"]')).toHaveCount(0)
-  await expandTurnProcess(messages.locator("[data-turn-id]").first())
   await expect(messages.getByText("分叉前已保存的回复")).toBeVisible()
   await expect(
     page.getByRole("button", { name: "中断", exact: true })
@@ -259,6 +260,78 @@ test("fork_running_conversation_shows_the_running_turn_as_interrupted", async ({
   ).toHaveCount(1)
   await expect(getMessages(page).getByText("原对话继续完成")).toHaveCount(0)
   await gate.cleanup()
+})
+
+test("process_aggregation_preferences_are_independent", async ({
+  page,
+  fixture,
+}) => {
+  // 1. 第一轮先回复中途正文再调用工具，下一轮委派子 Agent 并收到来信。
+  const progressText = "先报进度，再执行工具"
+  const finalText = "聚合设置测试的最终回复"
+  const helper = "aggregation-helper"
+  await fixture.replies(
+    {
+      text: progressText,
+      tool: "bash",
+      arguments: JSON.stringify({ command: "printf aggregation-settings" }),
+    },
+    { text: finalText },
+    {
+      tool: "spawn_agent",
+      arguments: JSON.stringify({ task_name: helper, message: "核对聚合设置" }),
+    }
+  )
+  await fixture.openApp(page)
+  await startConversation(page, "检查中途回复")
+  const conversationURL = page.url()
+  const messages = getMessages(page)
+  const finalReply = page.getByText(finalText, { exact: true })
+  const progressReply = messages.getByText(progressText, { exact: true })
+  await expect(messages.locator('[data-turn-status="completed"]')).toBeVisible()
+  await startConversation(page, "检查子 Agent 来信")
+  const turns = messages.locator("[data-turn-id]")
+  const progressTurn = turns.filter({ has: finalReply })
+  const letterTurns = turns.filter({ hasNot: finalReply })
+  const groupToggle = { name: /^展开 .*1 条 Agent 消息/ }
+  const progressGroup = progressTurn.getByRole("button", groupToggle)
+  const letterGroup = letterTurns.getByRole("button", groupToggle)
+  const letterSender = letterTurns.getByRole("link", {
+    name: helper,
+    exact: true,
+  })
+  await expect(letterGroup).toBeVisible()
+
+  // 2. 分别切换两个开关；重新打开同一对话，检查哪一类需要展开过程组才能读到。
+  for (const { toggle, progressReplies, subagentMessages } of [
+    { progressReplies: false, subagentMessages: true },
+    { toggle: "中途回复", progressReplies: true, subagentMessages: true },
+    { toggle: "子 Agent 来信", progressReplies: true, subagentMessages: false },
+  ]) {
+    await page.getByRole("link", { name: "设置", exact: true }).click()
+    if (toggle)
+      await page.getByRole("checkbox", { name: toggle, exact: true }).click()
+    await expect(
+      page.getByRole("checkbox", { name: "中途回复", exact: true })
+    ).toHaveAttribute("aria-checked", String(progressReplies))
+    await expect(
+      page.getByRole("checkbox", { name: "子 Agent 来信", exact: true })
+    ).toHaveAttribute("aria-checked", String(subagentMessages))
+    await page.goto(conversationURL)
+    await expect(finalReply).toBeVisible()
+    if (progressReplies) {
+      await expect(progressReply).toBeHidden()
+      await progressGroup.click()
+    }
+    await expect(progressReply).toBeVisible()
+    if (subagentMessages) {
+      await expect(letterSender).toBeHidden()
+      await letterGroup.click()
+    } else {
+      await expect(letterGroup).toHaveCount(0)
+    }
+    await expect(letterSender).toBeVisible()
+  }
 })
 
 // 外观页的字体按钮保持 32px 高，页面不横向溢出。
@@ -298,7 +371,25 @@ test(
       page.getByRole("button", { name: "应用", exact: true })
     ).toHaveCount(0)
 
-    // 2. 两套配色在浅色和深色下立即生效；切明暗保留字体和配色。
+    // 2. 两套配色在浅色和深色下立即生效；浏览器主题色与页面底色一致。
+    async function expectBrowserTheme(colorScheme: "dark" | "light") {
+      const root = page.locator("html")
+      await expect(root).toHaveCSS("color-scheme", colorScheme)
+      await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute(
+        "content",
+        colorScheme
+      )
+      const background = await page
+        .locator("body")
+        .evaluate((body) => getComputedStyle(body).backgroundColor)
+      await expect(root).toHaveCSS("background-color", background)
+      const themeColor = page.locator('meta[name="theme-color"]')
+      await expect(themeColor).toHaveAttribute("content", /^#[0-9a-f]{6}$/)
+      await expect(themeColor).toHaveAttribute(
+        "content",
+        await page.evaluate(getThemeColorHex, background)
+      )
+    }
     await page
       .getByRole("group", { name: "正文字体", exact: true })
       .getByRole("button", { name: "系统字体", exact: true })
@@ -324,11 +415,13 @@ test(
         { name: "深色", dark: true },
         { name: "浅色", dark: false },
       ]) {
+        await page.emulateMedia({ colorScheme: dark ? "light" : "dark" })
         await page.getByRole("button", { name: /^主题/ }).click()
         await page.getByRole("menuitemradio", { name, exact: true }).click()
         await expect(page.locator("html")).toHaveClass(
           dark ? /dark/ : /^(?!.*dark)/
         )
+        await expectBrowserTheme(dark ? "dark" : "light")
         await expect(page.locator("html")).toHaveAttribute(
           "data-theme",
           theme.value
@@ -359,6 +452,7 @@ test(
       await expect(page.locator("html")).toHaveClass(
         colorScheme === "dark" ? /dark/ : /^(?!.*dark)/
       )
+      await expectBrowserTheme(colorScheme)
     }
 
     // 3. 切换语言立即更新导航、文档语言和存储。
@@ -371,6 +465,12 @@ test(
     await expect(
       page.getByRole("tab", { name: "General", selected: true })
     ).toBeVisible()
+    await expect(
+      page.getByRole("checkbox", { name: "Progress replies", exact: true })
+    ).not.toBeChecked()
+    await expect(
+      page.getByRole("checkbox", { name: "Subagent messages", exact: true })
+    ).toBeChecked()
 
     // 4. 恢复默认只重置外观，语言保持英文。
     await page.getByRole("tab", { name: "Appearance", exact: true }).click()
@@ -381,11 +481,11 @@ test(
     await expect(page.locator("html")).toHaveAttribute("data-theme", "stone")
     await expect(page.locator("body")).toHaveCSS(
       "font-family",
-      '"Noto Serif Variable", serif'
+      "system-ui, sans-serif"
     )
     await expect(
       page.getByRole("heading", { name: "Appearance", exact: true })
-    ).toHaveCSS("font-family", '"JetBrains Mono Variable", monospace')
+    ).toHaveCSS("font-family", "system-ui, sans-serif")
     await page.getByRole("tab", { name: "General", exact: true }).click()
     await page.getByRole("button", { name: /^Language/ }).click()
     await page
@@ -532,7 +632,7 @@ test(
       await expect(page.locator("html")).toHaveAttribute("data-theme", "stone")
       await expect(page.locator("body")).toHaveCSS(
         "font-family",
-        '"Noto Serif Variable", serif'
+        "system-ui, sans-serif"
       )
       await secondPage
         .getByRole("group", { name: "主题配色", exact: true })
@@ -567,7 +667,7 @@ test(
     )
     await expect(
       page.getByRole("heading", { name: "外观", exact: true })
-    ).toHaveCSS("font-family", '"JetBrains Mono Variable", monospace')
+    ).toHaveCSS("font-family", "system-ui, sans-serif")
     await fixture.replies({ text: "```text\nappearance_code_42\n```" })
     await getNewConversationLink(page).click()
     await startConversation(page, "字体隔离验证")
@@ -584,7 +684,7 @@ test(
     await expect(page.locator("html")).toHaveAttribute("data-theme", "stone")
     await expect(page.locator("body")).toHaveCSS(
       "font-family",
-      '"Noto Serif Variable", serif'
+      "system-ui, sans-serif"
     )
   }
 )

@@ -195,8 +195,8 @@ func TestConversationManagement(t *testing.T) {
 				archived.stop()
 				kept.stop()
 				f.stopServe(t)
-				if output := f.reindex(t); output != "rebuilt 2 conversations\n" {
-					t.Fatalf("reindex stdout = %q, want only the rebuilt count", output)
+				if output := f.reindex(t); output != "rebuilt 2 conversations\ncreated 0 missing projects\n" {
+					t.Fatalf("reindex stdout = %q, want two rebuilt conversations and no missing projects", output)
 				}
 				f.startServe(t)
 				f.requireListed(t, []defs.ConversationID{kept.conversation.ID}, []defs.ConversationID{archived.conversation.ID})
@@ -241,17 +241,64 @@ func TestConversationManagement(t *testing.T) {
 				kept.stop()
 				f.stopServe(t)
 				f.appendConversationDeleted(t, interruptedID)
-				if output, want := f.reindex(t), fmt.Sprintf("deleted conversation %s\nrebuilt 1 conversations\n", interruptedID); output != want {
+				if output, want := f.reindex(t), fmt.Sprintf("deleted conversation %s\nrebuilt 1 conversations\ncreated 0 missing projects\n", interruptedID); output != want {
 					t.Fatalf("reindex stdout = %q, want %q", output, want)
 				}
 				f.requireDirectoryRemoved(t, interruptedID)
-				if output := f.reindex(t); output != "rebuilt 1 conversations\n" {
-					t.Fatalf("second reindex stdout = %q, want only the rebuilt count", output)
+				if output := f.reindex(t); output != "rebuilt 1 conversations\ncreated 0 missing projects\n" {
+					t.Fatalf("second reindex stdout = %q, want one rebuilt conversation and no missing projects", output)
 				}
 				f.startServe(t)
 				f.requireNotFound(t, deletedID)
 				f.requireNotFound(t, interruptedID)
 				f.requireListed(t, []defs.ConversationID{keptID}, nil)
+			},
+		},
+		{
+			name: "projects",
+			run: func(t *testing.T, f *conversationManagementFixture) {
+				// 1. 两个独立工作目录各存一段对话，通过真实 WebSocket 查询项目。
+				first, second := f.openNewConversation(t), f.openNewConversation(t)
+				for _, observer := range []*runtimeObserver{first, second} {
+					f.runTurn(t, observer, "记录工作", e2eModelReply{text: "好"})
+				}
+				location := runtimeprotocol.ProjectParams(first.conversation.ExecutorSettings.GetConversationWorkLocation())
+				wire := openExternalWire(t, f.config)
+				var listed runtimeprotocol.ListProjectsResult
+				wire.call(t, "project/list", &runtimeprotocol.ListProjectsParams{}, &listed)
+				if len(listed.Projects) != 2 || !slices.ContainsFunc(listed.Projects, func(project runtimeprotocol.Project) bool {
+					return project.Directory == location.Directory && project.Name == filepath.Base(location.Directory) && project.LatestUpdatedAt > 0
+				}) {
+					t.Fatalf("project/list = %+v, want two projects including %s", listed, location.Directory)
+				}
+				wire.call(t, "project/setName", &runtimeprotocol.SetProjectNameParams{
+					ProjectParams: location,
+					Name:          "Renamed workspace",
+				}, nil)
+				// 2. 停服重建再启动，查询项目并删除对话；项目必须继续存在。
+				first.stop()
+				second.stop()
+				f.stopServe(t)
+				if got := f.reindex(t); got != "rebuilt 2 conversations\ncreated 0 missing projects\n" {
+					t.Fatalf("reindex stdout = %q", got)
+				}
+				f.startServe(t)
+				wire = openExternalWire(t, f.config)
+				callWhenIdle(t, func(ctx context.Context) error {
+					return f.control.DeleteConversation(ctx, &runtimeclient.DeleteConversationRequest{ConversationID: first.conversation.ID})
+				})
+				wire.call(t, "project/list", &runtimeprotocol.ListProjectsParams{}, &listed)
+				if len(listed.Projects) != 2 || !slices.ContainsFunc(listed.Projects, func(project runtimeprotocol.Project) bool {
+					return project.Directory == location.Directory && project.Name == "Renamed workspace" && project.LatestUpdatedAt == 0
+				}) {
+					t.Fatalf("project/list after reindex and conversation delete = %+v; want renamed, empty project", listed)
+				}
+				// 3. 空项目可删除，另一个项目保留。
+				wire.call(t, "project/delete", &location, nil)
+				wire.call(t, "project/list", &runtimeprotocol.ListProjectsParams{}, &listed)
+				if len(listed.Projects) != 1 || listed.Projects[0].Directory != second.conversation.ExecutorSettings.GetConversationWorkLocation().Directory {
+					t.Fatalf("project/list after project delete = %+v", listed)
+				}
 			},
 		},
 		{
@@ -673,4 +720,32 @@ func getLoggedItemKeys(items []runtimeprotocol.LoggedItem) []string {
 func getConversationMessageTexts(body map[string]any) []modelMessageText {
 	// 1. 提取消息文字并移除 system 消息。
 	return slices.DeleteFunc(getModelMessageTexts(body), func(message modelMessageText) bool { return message.role == "system" })
+}
+
+func TestConversationReference(t *testing.T) {
+	f := newConversationManagementFixture(t, buildOpenVaala(t))
+	o := f.openNewConversation(t)
+	ref := &defs.ReferenceContent{Source: defs.ReferenceSource{Kind: "reply", ConversationID: o.conversation.ID, SessionID: o.conversation.RootSessionID, ItemID: "reply"}, Excerpt: "review_target", Comment: "why_this_line"}
+	id, err := o.client.SubmitInput(t.Context(), &runtimeclient.SubmitInputRequest{ConversationID: o.conversation.ID, Content: []*defs.Content{{Kind: defs.ContentReference, Reference: ref}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := f.model.next(t)
+	req.reply <- e2eModelReply{text: "ok"}
+	readTurnFinished(t, o, defs.TurnStatusCompleted)
+	if !strings.Contains(fmt.Sprint(req.body), ref.ToText()) {
+		t.Fatalf("model did not receive reference: %v", req.body)
+	}
+	f.stopServe(t)
+	f.startServe(t)
+	for _, logged := range f.listItems(t, o.conversation.ID, o.conversation.RootSessionID) {
+		if logged.Item.ID == id {
+			part := logged.Item.Message.Content[0]
+			if part.Reference == nil || part.Reference.ToText() != ref.ToText() {
+				t.Fatalf("stored reference: %+v", part)
+			}
+			return
+		}
+	}
+	t.Fatal("missing input after restart")
 }

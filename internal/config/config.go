@@ -620,14 +620,21 @@ func (cfg *Config) newModelDefinition(provider *defs.ProviderConfig, modelID str
 		endpoint = strings.TrimRight(provider.BaseURL, "/") + getDefaultEndpointSuffix(protocol)
 	}
 	baseURL, endpointPath := splitProviderURL(endpoint)
-	// 2. 填入模型引用、显示名、用途说明、请求目标和输出设置，模型写了的字段覆盖全局默认；窗口和输出上限不能为负。
+	// 2. 校验模型的工具套件，依次按模型配置、Provider 配置、模型名决定套件。
+	modelProfile := defs.HarnessToolProfile(model.HarnessToolProfile)
+	if modelProfile != "" && !modelProfile.IsKnown() {
+		return nil, fmt.Errorf("model %s: invalid harness_tool_profile %q (must be \"default\" or \"codex\")", modelID, modelProfile)
+	}
+	profile := cmp.Or(modelProfile, defs.HarnessToolProfile(provider.HarnessToolProfile), defs.InferHarnessToolProfile(modelID, model.UpstreamModel))
+	// 3. 填入模型引用、显示名、用途说明、请求目标和输出设置，模型写了的字段覆盖全局默认；窗口和输出上限不能为负。
 	definition := &defs.ModelDefinition{
 		Ref: defs.ModelRef{
 			ProviderID: provider.ID,
 			ModelID:    modelID,
 		},
-		DisplayName: cmp.Or(model.DisplayName, modelID),
-		Description: model.Description,
+		DisplayName:        cmp.Or(model.DisplayName, modelID),
+		Description:        model.Description,
+		HarnessToolProfile: profile,
 		Target: &llmkit.Target{
 			Protocol:     protocol,
 			BaseURL:      baseURL,
@@ -646,7 +653,7 @@ func (cfg *Config) newModelDefinition(provider *defs.ProviderConfig, modelID str
 	if definition.ContextWindow < 0 || definition.MaxOutputTokens < 0 {
 		return nil, fmt.Errorf("model %s: context_window and max_output_tokens must not be negative", modelID)
 	}
-	// 3. 取推理强度列表（模型写了就用模型的）并校验，再定默认推理强度。
+	// 4. 取推理强度列表（模型写了就用模型的）并校验，再定默认推理强度。
 	efforts := defaults.ReasoningEfforts
 	if model.ReasoningEfforts != nil {
 		efforts = model.ReasoningEfforts
@@ -658,7 +665,7 @@ func (cfg *Config) newModelDefinition(provider *defs.ProviderConfig, modelID str
 	if err != nil {
 		return nil, fmt.Errorf("model %s: %w", modelID, err)
 	}
-	// 4. 同样取合并消息角色和输入类型并校验；reasoning_context 只看模型自己写的值，一并校验后写入定义。
+	// 5. 同样取合并消息角色和输入类型并校验；reasoning_context 只看模型自己写的值，一并校验后写入定义。
 	roles := defaults.MergeMessageRoles
 	if model.MergeMessageRoles != nil {
 		roles = model.MergeMessageRoles
@@ -1104,7 +1111,11 @@ func loadProviderDefinition(path string) (*defs.ProviderConfig, error) {
 	if err := validateHeaderTemplates(provider.Headers); err != nil {
 		return nil, fmt.Errorf("headers.%w", err)
 	}
-	// 5. 检查模型列表、模型 ID 和协议；没写 upstream_model 时用模型 ID，写了空白时报错。
+	// 5. 检查 Provider 配置的工具套件。
+	if profile := defs.HarnessToolProfile(provider.HarnessToolProfile); profile != "" && !profile.IsKnown() {
+		return nil, fmt.Errorf("invalid harness_tool_profile %q (must be \"default\" or \"codex\")", profile)
+	}
+	// 6. 检查模型列表、模型 ID 和协议；没写 upstream_model 时用模型 ID，写了空白时报错。
 	if len(provider.Models) == 0 {
 		return nil, errors.New("provider models must not be empty")
 	}

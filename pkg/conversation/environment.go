@@ -265,7 +265,7 @@ func newMemoryEnvironment(memoryWorkspace workspace.Workspace, maxImageBytes int
 		executor.NewExecutionEnvironmentOpt(defs.MemoryExecutorID, prompt.MemoryExecutorDescription, memoryWorkspace, memoryTools...).WithoutCommands())
 }
 
-// newWorkspaceTools 创建同一工作区的 read_file、apply_patch、glob 和 grep 工具；isWalkOnly 为 true 时搜索只遍历工作区，不启动进程。
+// newWorkspaceTools 创建同一工作区的文件读写和搜索工具。
 func newWorkspaceTools(executorWorkspace workspace.Workspace, maxImageBytes int, isWalkOnly bool) ([]executor.Tool, error) {
 	// 1. 创建带图片大小限制的读文件工具、修改文件工具和共用一个搜索器的两个搜索工具。
 	readFileTool, err := tools.NewReadFileTool(tools.NewReadFileToolOpt(executorWorkspace).WithMaxImageBytes(maxImageBytes))
@@ -276,6 +276,15 @@ func newWorkspaceTools(executorWorkspace workspace.Workspace, maxImageBytes int,
 	if err != nil {
 		return nil, err
 	}
+	editFileTool, err := tools.NewEditFileTool(tools.NewEditFileToolOpt(executorWorkspace))
+	if err != nil {
+		return nil, err
+	}
+	writeFileTool, err := tools.NewWriteFileTool(tools.NewWriteFileToolOpt(executorWorkspace))
+	if err != nil {
+		return nil, err
+	}
+	// 2. 按工作区类型创建搜索工具；isWalkOnly 为 true 时只遍历工作区。
 	searchOpt := tools.NewSearchToolsOpt(executorWorkspace)
 	if isWalkOnly {
 		searchOpt.WithWalkOnly()
@@ -284,7 +293,7 @@ func newWorkspaceTools(executorWorkspace workspace.Workspace, maxImageBytes int,
 	if err != nil {
 		return nil, err
 	}
-	return append([]executor.Tool{readFileTool, applyPatchTool}, searchTools...), nil
+	return append([]executor.Tool{readFileTool, applyPatchTool, editFileTool, writeFileTool}, searchTools...), nil
 }
 
 // validateExecutorSettings 校验 Executor ID、默认 Executor 的可用范围，以及 memory 的限制。
@@ -389,6 +398,42 @@ func LoadDraftSkills(ctx context.Context, settings defs.ExecutorSettings, defini
 		return nil, nil, err
 	}
 	return skills, func() { closeWorkspace(ctx, defaultWorkspace) }, nil
+}
+
+// OpenStoredFileWorkspace 按已保存对话的设置只打开选定的文件工作区，不启动 Session；调用方用完关闭。
+func OpenStoredFileWorkspace(ctx context.Context, settings defs.ExecutorSettings, executors []executor.Executor, executorID string) (work workspace.Workspace, selectedID, defaultID string, err error) {
+	available := getAvailableExecutors(settings, executors)
+	// 1. memory 依附默认工作区，不参与默认选择。
+	var defaultRoot string
+	for _, e := range available {
+		d := e.GetDefinition()
+		if d.Kind != defs.ExecutorKindMemory {
+			defaultID = d.ID
+			defaultRoot = cmp.Or(settings.WorkspaceDirectories[d.ID], d.WorkspaceDirectory)
+			break
+		}
+	}
+	selectedID = cmp.Or(executorID, defaultID)
+	// 2. 持久工作区可在原位置重新打开；已释放的 virtual 工作区无法恢复。
+	for _, e := range available {
+		d := e.GetDefinition()
+		if d.ID != selectedID {
+			continue
+		}
+		request := &executor.NewWorkspaceRequest{RootDirectory: cmp.Or(settings.WorkspaceDirectories[d.ID], d.WorkspaceDirectory)}
+		switch d.Kind {
+		case defs.ExecutorKindVirtual:
+			return nil, "", "", errors.New("virtual workspace is no longer open")
+		case defs.ExecutorKindMemory:
+			if defaultID == "" {
+				return nil, "", "", errors.New("memory workspace has no project")
+			}
+			request.MemoryProjectName = getMemoryProjectName(defaultID, defaultRoot)
+		}
+		work, err = e.NewWorkspace(ctx, request)
+		return work, selectedID, defaultID, err
+	}
+	return nil, "", "", fmt.Errorf("unavailable executor %q", selectedID)
 }
 
 // ResolveWorkspaceDirectory 解析 Executor 所在机器上的工作区目录。

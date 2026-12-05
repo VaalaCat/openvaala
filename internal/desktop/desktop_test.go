@@ -11,13 +11,15 @@ import (
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
 // testDesktop 准备无窗口原生视图的业务数据。
 func testDesktop() *Desktop {
 	// 1. 设置与真实 Run 相同的主线程容器，不启动后台任务。
-	return &Desktop{ctx: context.Background(), preferences: defaultPreferences(), translations: loadTranslations(), serverID: "fixture", newAgent: "default", newExecutor: "local", drafts: map[draftKey]*conversationDraft{}, turns: map[defs.TurnID]defs.Turn{}, images: map[string]*imageResource{}, skillCatalogs: map[skillCatalogKey]*skillCatalog{}, itemExpanded: map[string]bool{}, unreadConversations: map[defs.ConversationID]bool{}, connectionState: runtimeclient.ConnectionConnected}
+	server := &serverConnection{profileID: localServerID, serverID: "fixture", connectionState: runtimeclient.ConnectionConnected, projectsLoaded: true, unreadConversations: map[defs.ConversationID]bool{}}
+	return &Desktop{ctx: context.Background(), preferences: defaultPreferences(), translations: loadTranslations(), localServer: remoteServer{ID: localServerID}, serverConnection: server, serverConnections: map[string]*serverConnection{localServerID: server}, sidebarSource: "local", newAgent: "default", newExecutor: "local", parkedDrafts: map[draftKey]*conversationDraft{}, workspace: newDesktopConversation(readingTarget{server: server}, defs.Conversation{}), images: map[string]*imageResource{}, skillCatalogs: map[skillCatalogKey]*skillCatalog{}}
 }
 
 // TestDesktopViews 验证主要工作区在正常和窄窗口中能真实构建。
@@ -32,12 +34,16 @@ func TestDesktopViews(t *testing.T) {
 			d.page = tt.page
 			d.archived = tt.name == "archive"
 			if tt.name == "thread" || tt.name == "thread-dark" {
-				d.conversation = defs.Conversation{ID: "conversation", RootSessionID: "root", Title: "OpenVaala 原生工作台"}
-				d.readingTarget = readingTarget{ConversationID: "conversation", SessionID: "root"}
-				d.readingReady = true
-				d.sessionInfos = []runtime.SessionRuntimeInfo{{Session: defs.Session{ID: "root", ConversationID: "conversation", AgentName: "default"}}}
-				d.turns["turn"] = defs.Turn{ID: "turn", Status: defs.TurnStatusCompleted}
-				d.items = []viewItem{{Ordinal: 1, Item: &defs.Item{ID: "user", Kind: defs.ItemMessage, Message: &defs.Message{From: &defs.Address{Kind: defs.IdentityUser}, Content: []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: "检查原生桌面布局和代码显示"}}}}}}, {Ordinal: 2, Item: &defs.Item{ID: "reasoning", TurnID: "turn", Kind: defs.ItemReasoning, Reasoning: &defs.Reasoning{Summary: []string{"检查布局与基础控件。"}}}}, {Ordinal: 3, Item: &defs.Item{ID: "reply", TurnID: "turn", Kind: defs.ItemMessage, Message: &defs.Message{Content: []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: "原生工作台已经完成\n\n使用连续分隔区域、共享主题与原生输入。\n\n```go\nfunc main() {\n    fmt.Println(\"OpenVaala\")\n}\n```\n\n| 组件 | 状态 |\n| --- | --- |\n| 对话工作区 | 已连接 |\n| 模型服务 | 可配置 |"}}}}}}}
+				d.workspace.record = defs.Conversation{ID: "conversation", RootSessionID: "root", Title: "OpenVaala 原生工作台"}
+				d.getSelectedSessionTab().sessionID = "root"
+				d.getSelectedSessionTab().readingReady = true
+				d.workspace.sessionInfos = []runtime.SessionRuntimeInfo{{Session: defs.Session{ID: "root", ConversationID: "conversation", AgentName: "default"}}}
+				d.getSelectedSessionTab().turns["turn"] = defs.Turn{ID: "turn", Status: defs.TurnStatusCompleted}
+				d.getSelectedSessionTab().items = []viewItem{
+					{Ordinal: 1, Item: &defs.Item{ID: "user", Kind: defs.ItemMessage, Message: &defs.Message{From: &defs.Address{Kind: defs.IdentityUser}, Content: []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: "检查原生桌面布局和代码显示"}}}}}},
+					{Ordinal: 2, Item: &defs.Item{ID: "reasoning", TurnID: "turn", Kind: defs.ItemReasoning, Reasoning: &defs.Reasoning{Summary: []string{"检查布局与基础控件。"}}}},
+					{Ordinal: 3, Item: &defs.Item{ID: "reply", TurnID: "turn", ModelCallID: "model-call", Kind: defs.ItemMessage, Message: &defs.Message{Content: []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: "原生工作台已经完成\n\n使用连续分隔区域、共享主题与原生输入。\n\n```go\nfunc main() {\n    fmt.Println(\"OpenVaala\")\n}\n```\n\n| 组件 | 状态 |\n| --- | --- |\n| 对话工作区 | 已连接 |\n| 模型服务 | 可配置 |"}}}}}},
+				}
 				if tt.name == "thread-dark" {
 					d.preferences.Theme = "dark"
 				}
@@ -63,6 +69,49 @@ func TestDesktopViews(t *testing.T) {
 				if err := png.Encode(file, tester.Image()); err != nil {
 					t.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+// TestDesktopTitleBarWorkLocation 验证工作位置和系统窗口按钮的相对布局。
+func TestDesktopTitleBarWorkLocation(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		bar           ui.TitleBar
+		left, centerY float32
+	}{
+		{"traffic-lights", ui.TitleBar{Height: 36, Left: 68}, 80, 18},
+		{"off-grid-traffic-lights", ui.TitleBar{Height: 36, Left: 69}, 84, 18},
+		{"right-window-buttons", ui.TitleBar{Height: 36, Right: 120}, 12, 18},
+		{"no-window-buttons", ui.TitleBar{}, 12, 18},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// 1. 打开已有对话，模拟窗口按钮占位并测量标题栏。
+			d := testDesktop()
+			d.workspace.record = defs.Conversation{ID: "titlebar", Title: "Title bar layout", ExecutorSettings: defs.ExecutorSettings{
+				DefaultExecutorID: defs.LocalExecutorID,
+				WorkspaceDirectories: map[string]string{
+					defs.LocalExecutorID: "/work/openvaala-oss",
+				},
+			}}
+			d.getSelectedSessionTab().sessionID = ""
+			d.getSelectedSessionTab().readingReady = true
+			tester := ui.NewTester(d.view, 900, 480)
+			tester.SetTitleBar(tt.bar)
+			button, ok := tester.Find(d.t("workspace"))
+			if !ok || button.X != tt.left || button.H != 28 || button.Y+button.H/2 != tt.centerY {
+				t.Fatalf("work location button: %+v; want x=%v, height=28, center y=%v", button, tt.left, tt.centerY)
+			}
+			if tester.HasText("OpenVaala") {
+				t.Fatal("app name is still drawn in the workbench")
+			}
+			// 2. 点击标题栏按钮，打开工作位置设置。
+			if err := tester.Click(d.t("workspace")); err != nil {
+				t.Fatal(err)
+			}
+			if !d.locationOpen {
+				t.Fatal("work location settings did not open")
 			}
 		})
 	}
@@ -109,10 +158,28 @@ func TestDesktopUnsavedChecks(t *testing.T) {
 	}{{"empty", nil, false}, {"text", []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: "draft"}}}, true}, {"image", []*defs.Content{{Kind: defs.ContentImage, Image: &defs.ImageContent{DataURL: "data:image/png;base64,AA=="}}}, true}} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
-			d.drafts[draftKey{"other-server", "other-conversation"}] = &conversationDraft{Content: tt.content}
+			d.parkedDrafts[draftKey{"other-server", "other-conversation"}] = &conversationDraft{Content: tt.content}
 			if got := d.isUnsavedWorkPresent(); got != tt.want {
 				t.Fatalf("unsaved=%v want=%v", got, tt.want)
 			}
 		})
+	}
+}
+
+// testUpdateWindow 将异步窗口回执排队，由测试在 UI 线程上逐一执行。
+type testUpdateWindow struct {
+	*mygo.Window
+	updates chan func()
+}
+
+func (w *testUpdateWindow) Update(fn func()) { w.updates <- fn }
+func (w *testUpdateWindow) dispatch() {
+	for {
+		select {
+		case fn := <-w.updates:
+			fn()
+		default:
+			return
+		}
 	}
 }

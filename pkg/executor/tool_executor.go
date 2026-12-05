@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -17,7 +18,7 @@ import (
 	"github.com/sourcegraph/conc/pool"
 )
 
-// ToolExecutor 是一个 Session 的工具表：列出本轮工具，整批完成路由和前置 hook 准备，再单次执行工具调用。
+// ToolExecutor 是一次 Turn 或协作请求的工具表：列出工具，整批完成路由和前置 hook 准备，再单次执行工具调用。
 type ToolExecutor interface {
 	// GetTools 建出本轮工具表并存下，返回交给模型的工具定义；多个环境提供的工具带 executor 参数。返回内容由调用方持有。
 	GetTools(ctx context.Context) ([]*defs.ToolDefinition, error)
@@ -31,7 +32,7 @@ type ToolExecutor interface {
 	Run(ctx context.Context, call *PreparedToolCall, events chan<- ExecutorEvent)
 }
 
-// toolExecutorImpl 一个 Session 一个实例；执行环境由 Conversation 持有，各 Session 共用。
+// toolExecutorImpl 持有本轮或本次协作请求的工具表；执行环境由 Conversation 持有。
 type toolExecutorImpl struct {
 	opt *ToolExecutorOpt
 	// turnToolRoutes 是最近成功发布的工具表，PrepareCalls 直接按它分发；没有工具表时现建。
@@ -46,8 +47,10 @@ type ToolExecutorOpt struct {
 	SessionTools map[string][]Tool
 	// AgentTools 是不绑执行环境的 Agent 侧工具（含对话协作工具与外部附加工具），不带 executor 参数，不受 ToolNames 过滤。
 	AgentTools []Tool
-	// ToolNames 是内置工具和 Session 工具的可用名单；为空时全部可用。MCP 工具不受它过滤。
+	// ToolNames 是内置工具和 Session 工具的可用名单；为空时按模型的套件筛选。MCP 工具不受它过滤。
 	ToolNames []string
+	// HarnessToolProfile 是模型使用的工具套件，空值等同 default。
+	HarnessToolProfile defs.HarnessToolProfile
 	// MCPServerIDs 是可用的 MCP server；nil 表示全部，[] 表示不用。
 	MCPServerIDs defs.OptionalStringList
 	// Hooks 触发 PreToolUse、PostToolUse；nil 表示没有。没有环境时不触发。
@@ -64,7 +67,7 @@ func NewToolExecutorOpt(manager ExecutionEnvironmentsManager, agentTools ...Tool
 	}
 }
 
-// NewToolExecutor 校验配置并创建 Session 的工具执行器。
+// NewToolExecutor 校验配置并创建工具执行器。
 func NewToolExecutor(opt *ToolExecutorOpt) (ToolExecutor, error) {
 	// 1. 校验配置及各组工具定义。
 	if opt == nil {
@@ -82,6 +85,7 @@ func NewToolExecutor(opt *ToolExecutorOpt) (ToolExecutor, error) {
 	executorOpt := NewToolExecutorOpt(opt.EnvironmentsManager, opt.AgentTools...)
 	executorOpt.SessionTools = maps.Clone(opt.SessionTools)
 	executorOpt.ToolNames = slices.Clone(opt.ToolNames)
+	executorOpt.HarnessToolProfile = opt.HarnessToolProfile
 	executorOpt.MCPServerIDs = slices.Clone(opt.MCPServerIDs)
 	executorOpt.Hooks = opt.Hooks
 	executorOpt.Session = opt.Session
@@ -203,7 +207,7 @@ func (e *toolExecutorImpl) buildToolRoutes(ctx context.Context, environments []E
 			sessionTools = e.opt.SessionTools[environmentID]
 		}
 		selectedTools := slices.DeleteFunc(slices.Concat(environment.GetTools(), sessionTools), func(tool Tool) bool {
-			return len(e.opt.ToolNames) > 0 && !slices.Contains(e.opt.ToolNames, tool.GetDefinition().Name)
+			return !IsToolAllowedForProfile(tool.GetDefinition().Name, e.opt.ToolNames, e.opt.HarnessToolProfile)
 		})
 		environmentTools := slices.Concat(selectedTools, reading.tools)
 		environmentToolNames := make(map[string]struct{}, len(environmentTools))
@@ -297,18 +301,28 @@ func (r *toolRoutes) getDefinitions() ([]*defs.ToolDefinition, error) {
 
 // routeCall 按工具名和 executor 选择提供方，返回调用或分发错误。
 func (r *toolRoutes) routeCall(call *defs.Item) (toolProvider, *defs.Item, *defs.ToolResult) {
-	// 1. Agent 侧工具或声明自有 executor 参数的单来源工具直接转发。
+	// 1. 找到工具路由；找不到时返回本轮的可用工具名。
 	callID := call.ToolCall.CallID
 	route := r.findRoute(call.ToolCall.Name)
 	if route == nil {
-		return toolProvider{}, nil, newToolErrorResult(callID, "tool_not_found", fmt.Errorf("tool %q is not available", call.ToolCall.Name))
+		message := fmt.Sprintf("tool %q is not available", call.ToolCall.Name)
+		if len(r.routes) > 0 {
+			names := make([]string, 0, len(r.routes))
+			for _, route := range r.routes {
+				names = append(names, route.definition.Name)
+			}
+			slices.Sort(names)
+			message += "; available tools: " + strings.Join(names, ", ")
+		}
+		return toolProvider{}, nil, newToolErrorResult(callID, "tool_not_found", errors.New(message))
 	}
+	// 2. Agent 侧工具或声明自有 executor 参数的单来源工具直接转发。
 	provider := route.providers[0]
 	if provider.environment == nil || (len(route.providers) == 1 && route.isExecutorArgumentDeclared()) {
 		return provider, call.Clone(), nil
 	}
 
-	// 2. 取出 executor；有多个提供方且默认环境不提供工具时要求显式指定。
+	// 3. 取出 executor；有多个提供方且默认环境不提供工具时要求显式指定。
 	executorID, arguments, err := takeExecutorArgument(call.ToolCall.Arguments)
 	if err != nil {
 		return toolProvider{}, nil, newToolErrorResult(callID, "invalid_arguments", err)
@@ -337,7 +351,7 @@ func (r *toolRoutes) routeCall(call *defs.Item) (toolProvider, *defs.Item, *defs
 		}
 	}
 
-	// 3. 复制调用并剥离路由参数。
+	// 4. 复制调用并剥离路由参数。
 	routedCall := call.Clone()
 	routedCall.ToolCall.Arguments = arguments
 	return provider, routedCall, nil
@@ -441,7 +455,8 @@ func (e *toolExecutorImpl) executeCall(ctx context.Context, prepared *PreparedTo
 	if recorder.IsContentCaptured() {
 		recorder.RecordArguments(telemetry.DecodeJSONContent([]byte(call.ToolCall.Arguments)))
 	}
-	// 2. 转发工具进度，执行调用副本；工具返回后关闭进度并等待转发结束，再记录结果。
+	// 2. 传入本次工具表使用的套件，转发工具进度并执行调用副本。
+	toolCtx = context.WithValue(toolCtx, harnessToolProfileKey{}, e.opt.HarnessToolProfile)
 	progress := make(chan *ExecutionProgressEvent)
 	var forwarding sync.WaitGroup
 	forwarding.Go(func() {

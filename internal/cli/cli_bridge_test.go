@@ -23,6 +23,7 @@ import (
 )
 
 func TestBridgeCLI(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, id, visibility, dataDirectory string
 		blockOutput                         bool
@@ -32,6 +33,7 @@ func TestBridgeCLI(t *testing.T) {
 		{name: "reject invalid visibility", id: "init", visibility: "invalid"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			control := httptest.NewServer(http.NotFoundHandler())
 			defer control.Close()
 			home := t.TempDir()

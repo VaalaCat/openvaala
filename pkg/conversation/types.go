@@ -285,8 +285,8 @@ type SendMessageParam struct {
 // WaitAgentParam 是 wait_agent 的模型参数，等待当前 Turn 收到新的补充输入。
 type WaitAgentParam struct {
 	// WaitFor 为 subagent_result 时先检查运行后代；省略时沿用普通等待。
-	WaitFor        string `json:"wait_for,omitempty" jsonschema:"description=设为 subagent_result 时若无未读补充且无后代正在运行则立即返回,enum=subagent_result"`
-	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"description=等待秒数；省略或 0 为 30，有效范围 1–600。被 steer 消息或子任务结果通知唤醒，超时也会返回；normal 消息不会唤醒本次等待，不会取消子任务,minimum=0,maximum=600,default=30"`
+	WaitFor        string `json:"wait_for,omitempty" jsonschema:"description=派出子 Agent 后等它们时建议设为 subagent_result；若无未读补充且无后代正在运行则立即返回,enum=subagent_result"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"description=等待秒数；省略或 0 为 30。子任务耗时较长时可设大一些，最多 600 秒；超时不取消子任务，可以再等,minimum=0,maximum=600,default=30"`
 }
 
 // interruptAgentParam 是 interrupt_agent 的模型参数，指定要取消哪个后代 Session 的活动 Turn。
@@ -297,7 +297,7 @@ type interruptAgentParam struct {
 // ListAgentsParam 指定会话列表过滤；SinceHours 为零时包括全部时间。
 type ListAgentsParam struct {
 	SessionID  defs.SessionID         `json:"session_id,omitempty" jsonschema_description:"指定会话 ID"`
-	Statuses   []session.SessionState `json:"statuses,omitempty" jsonschema_description:"会话运行状态"`
+	Statuses   []session.SessionState `json:"statuses,omitempty" jsonschema_description:"会话运行状态筛选，可选值：idle、running、stopping、stopped"`
 	Cwd        string                 `json:"cwd,omitempty" jsonschema_description:"会话工作目录；列表过滤时 * 表示全部目录"`
 	SinceHours *int                   `json:"since_hours,omitempty" jsonschema_description:"最近更新的小时数，省略为 24，0 表示不限"`
 	Labels     map[string]string      `json:"labels,omitempty" jsonschema_description:"会话标签的键值对"`
@@ -364,6 +364,17 @@ type WaitAgentResult struct {
 	Hint   string           `json:"hint,omitempty"`
 	Reason string           `json:"reason"`
 	From   []defs.SessionID `json:"from,omitempty"`
+	// Messages 是外部 Agent 本次读走的消息，读走后不会再送达。
+	Messages []WaitAgentMessage `json:"messages,omitempty"`
+}
+
+// WaitAgentMessage 是一条读走的 Agent 消息或子 Agent 完成通知。
+type WaitAgentMessage struct {
+	From     defs.SessionID `json:"from"`
+	TaskName string         `json:"task_name,omitempty"`
+	// Status 只有完成通知才有。
+	Status defs.TurnStatus `json:"status,omitempty"`
+	Text   string          `json:"text"`
 }
 
 // interruptAgentResult 是 interrupt_agent 的结果：Status 为 cancel_requested 时 TurnID 是被请求取消的活动 Turn，

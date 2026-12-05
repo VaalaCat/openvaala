@@ -129,6 +129,7 @@ export function ArchivedConversationsPage() {
                   )}
                 </div>
                 <ConversationActions
+                  connection={connection}
                   conversation={conversation}
                   name={name}
                   trigger={

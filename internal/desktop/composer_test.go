@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/png"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
+	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/egoist/mygo"
@@ -17,6 +19,145 @@ import (
 )
 
 type unavailableReadingClient struct{ runtimeclient.Client }
+
+// TestComposerPendingInputActions 检查排队项在悬停或键盘聚焦后提供的操作。
+func TestComposerPendingInputActions(t *testing.T) {
+	for _, tt := range []struct {
+		name                          string
+		merged, unsupported, keyboard bool
+		join, prioritize              bool
+	}{
+		{name: "普通排队", join: true, prioritize: true},
+		{name: "键盘进入操作", keyboard: true, join: true, prioritize: true},
+		{name: "已加入本轮", merged: true},
+		{name: "不支持加入本轮", unsupported: true, prioritize: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := testDesktop()
+			d.workspace.record.ID = "conversation"
+			d.getSelectedSessionTab().sessionID = "root"
+			d.workspace.sessionInfos = []runtime.SessionRuntimeInfo{{Session: defs.Session{ID: "root"}, ActiveTurnID: "turn"}}
+			if tt.unsupported {
+				d.getSelectedSessionTab().externalCapabilities = &defs.ExternalCapabilities{SupportsSteer: false}
+			}
+			d.getSelectedSessionTab().pendingInputs = session.SessionPendingInputs{SteerTurnID: "turn", Inputs: []session.PendingInput{{ItemID: "queued", Preview: "排队预览", IsSteer: tt.merged}}}
+			tester := ui.NewTester(func(c *ui.Context) { d.applyAppearance(c); d.composerView(d.getSelectedSessionTab(), c) }, 900, 420)
+			preview, shown := tester.Find("排队预览")
+			if !shown {
+				t.Fatalf("有队列时应默认展开：%q", tester.Texts())
+			}
+			menu, hasMenu := tester.Find("待处理操作")
+			actionsPainted := func() bool {
+				frame := tester.Image()
+				x, y := int(menu.X), int(menu.Y)
+				background := frame.RGBAAt(x-1, y)
+				for dy := 2; dy < int(menu.H)-2; dy++ {
+					for dx := 2; dx < int(menu.W)-2; dx++ {
+						if frame.RGBAAt(x+dx, y+dy) != background {
+							return true
+						}
+					}
+				}
+				return false
+			}
+			if tester.HasText("补充") != tt.merged || !hasMenu || actionsPainted() {
+				t.Fatalf("未交互的队列项状态：%q", tester.Texts())
+			}
+			if tt.keyboard {
+				tester.Key(0, ui.KeyTab)
+				tester.Key(0, ui.KeyTab)
+				if !tester.Focused("取回") {
+					t.Fatalf("Tab 没有到达取回按钮：%q", tester.Texts())
+				}
+			} else {
+				tester.Move(preview.X+4, preview.Y+preview.H/2)
+			}
+			if after, _ := tester.Find("排队预览"); after != preview || !actionsPainted() || !tester.HasText("取回") || tester.HasText("加入本轮") != tt.join {
+				t.Fatalf("行内操作或预览位置不正确：%+v → %+v，%q", preview, after, tester.Texts())
+			}
+			if err := tester.Click("待处理操作"); err != nil {
+				t.Fatal(err)
+			}
+			if !tester.HasText("撤回") || tester.HasText("优先执行") != tt.prioritize || tester.HasText("加入本轮") != tt.join {
+				t.Fatalf("更多操作不正确：%q", tester.Texts())
+			}
+		})
+	}
+}
+
+// TestComposerPendingInputViewport 检查队列折叠、内部滚动和输入框位置。
+func TestComposerPendingInputViewport(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		width int
+	}{
+		{"宽窗口", 1280}, {"窄窗口", 900}, {"内容列收缩", 720},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := testDesktop()
+			d.workspace.record.ID = "conversation"
+			d.getSelectedSessionTab().sessionID = "root"
+			d.getSelectedSessionTab().pendingInputs.Inputs = []session.PendingInput{{ItemID: "1", Preview: "排队一"}, {ItemID: "2", Preview: "排队二"}, {ItemID: "3", Preview: "排队三"}}
+			tester := ui.NewTester(func(c *ui.Context) { d.applyAppearance(c); d.composerView(d.getSelectedSessionTab(), c) }, tt.width, 420)
+			before, _ := tester.Find("消息输入")
+			header, _ := tester.Find("排队 3")
+			// 抽屉四周共用 4 点内缩，顶边和侧边各 1pt；底部只用父布局的分隔线。
+			frame := tester.Image()
+			left, right := int(before.X)+4, int(before.X+before.W)-5
+			middle := tt.width / 2
+			dividerY := int(before.Y) - 9
+			border := frame.RGBAAt(0, dividerY)
+			inside := frame.RGBAAt(middle, dividerY-1)
+			if header.X != float32(left+4) || header.X+header.W != float32(right-3) || header.Y != 4 || dividerY != 120 ||
+				frame.RGBAAt(middle, 0) != border || frame.RGBAAt(left, 14) != border || frame.RGBAAt(right, 14) != border || frame.RGBAAt(left, dividerY) != border || frame.RGBAAt(right, dividerY) != border ||
+				frame.RGBAAt(left, 0) == border || inside == border || inside != frame.RGBAAt(middle, dividerY+1) {
+				t.Errorf("抽屉应沿输入列对齐，并以同色的单线接缝连接输入区：标题=%+v，输入框=%+v", header, before)
+			}
+			firstPreview, _ := tester.Find("排队一")
+			if firstPreview.X != header.X+8+16+8 {
+				t.Errorf("队列预览应继承行内边距、图标位和间距：标题=%+v，预览=%+v", header, firstPreview)
+			}
+			rowY := int(firstPreview.Y + firstPreview.H/2)
+			beforeHover := frame.RGBAAt(left+4, rowY)
+			leftOutside, rightOutside := frame.RGBAAt(left+3, rowY), frame.RGBAAt(right-3, rowY)
+			tester.Move(float32(middle), float32(rowY))
+			hover := tester.Image()
+			if hover.RGBAAt(left+4, rowY) != hover.RGBAAt(right-4, rowY) || hover.RGBAAt(left+4, rowY) == beforeHover ||
+				hover.RGBAAt(left+3, rowY) != leftOutside || hover.RGBAAt(right-3, rowY) != rightOutside {
+				t.Error("悬停底色应距抽屉两侧各 4 点")
+			}
+			d.getSelectedSessionTab().pendingInputs.Inputs = append(d.getSelectedSessionTab().pendingInputs.Inputs, session.PendingInput{ItemID: "4", Preview: "排队四"})
+			tester.Frame()
+			input, _ := tester.Find("消息输入")
+			first, firstShown := tester.Find("排队一")
+			visible := func(label string) bool {
+				r, ok := tester.Find(label)
+				return ok && r.W > 0 && r.H > 0
+			}
+			if !firstShown || visible("排队四") || before != input {
+				t.Fatalf("第 4 条应在滚动区外，且输入框不移动：%+v → %+v；%q", before, input, tester.Texts())
+			}
+			tester.Scroll(first.X+4, first.Y+first.H/2, 0, 28)
+			if after, _ := tester.Find("消息输入"); after != input || visible("排队一") || !visible("排队四") {
+				t.Fatalf("滚动应只移动队列条目：%+v → %+v；%q", input, after, tester.Texts())
+			}
+			if err := tester.Click("排队 4"); err != nil {
+				t.Fatal(err)
+			}
+			if visible("排队四") {
+				t.Fatalf("点击标题后应折叠：%q", tester.Texts())
+			}
+			if after, _ := tester.Find("消息输入"); after.Y != 36+1+8 {
+				t.Fatalf("抽屉收起后应仅占 36 点：输入框=%+v", after)
+			}
+			d.getSelectedSessionTab().workspace.record.ID = "another"
+			tester.Frame()
+			if !tester.HasText("排队一") {
+				t.Fatalf("切换会话后队列应默认展开：%q", tester.Texts())
+			}
+		})
+	}
+}
 
 // TestUnsyncedComposerSubmit 检查键盘发送与按钮同样等待当前目标完成同步。
 func TestUnsyncedComposerSubmit(t *testing.T) {
@@ -29,8 +170,9 @@ func TestUnsyncedComposerSubmit(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			d := testDesktop()
 			d.client = unavailableReadingClient{}
-			d.readingTarget = readingTarget{ConversationID: "conversation", SessionID: "root"}
-			d.conversation = defs.Conversation{ID: "conversation", RootSessionID: "root"}
+			d.workspace.record.ID = "conversation"
+			d.getSelectedSessionTab().sessionID = "root"
+			d.workspace.record = defs.Conversation{ID: "conversation", RootSessionID: "root"}
 			tester := ui.NewTester(d.view, 1280, 820)
 			if err := tester.Click("消息输入"); err != nil {
 				t.Fatal(err)
@@ -41,7 +183,7 @@ func TestUnsyncedComposerSubmit(t *testing.T) {
 			} else {
 				_ = tester.Click("发送")
 			}
-			draft := d.drafts[draftKey{"fixture", "conversation"}]
+			draft := d.getSelectedSessionTab().composer.draft
 			if draft.Pending || draftText(draft.Content) != "preserved unsynced draft" {
 				t.Fatal("unsynced composer submitted or lost draft")
 			}
@@ -67,7 +209,7 @@ func TestComposerInput(t *testing.T) {
 				tester.Key(ui.Shift, ui.KeyEnter)
 				tester.Type("two")
 			}
-			draft := d.drafts[draftKey{"fixture", ""}]
+			draft := d.getSelectedSessionTab().composer.draft
 			if draft.Pending {
 				t.Fatal("IME/newline submitted")
 			}
@@ -87,14 +229,15 @@ func TestComposerSendAfterCompletion(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
 			client := &historyPageClient{}
-			d.client, d.window, d.readingReady = client, &mygo.Window{}, true
-			d.readingTarget = readingTarget{ConversationID: "c1", SessionID: "root"}
+			d.client, d.window, d.getSelectedSessionTab().readingReady = client, &mygo.Window{}, true
+			d.workspace.record.ID = "c1"
+			d.getSelectedSessionTab().sessionID = "root"
 			key := draftKey{d.serverID, "c1"}
 			draft := &conversationDraft{Content: replaceDraftText(nil, "/stat")}
-			d.drafts[key] = draft
+			d.getSelectedSessionTab().composer.draft = draft
 			tester := ui.NewTester(func(c *ui.Context) {
 				text := draftText(draft.Content)
-				d.composerInput(c, key, draft, &text)
+				d.composerInput(d.getSelectedSessionTab(), c, key, draft, &text)
 			}, 400, 100)
 			if err := tester.Click("消息输入"); err != nil {
 				t.Fatal(err)
@@ -152,16 +295,16 @@ func TestMigratedDraftImage(t *testing.T) {
 			if name == "text draft" {
 				draft.Content = replaceDraftText(nil, "keep")
 			}
-			d.drafts[draftKey{"fixture", ""}] = draft
-			d.drafts[draftKey{"fixture", "created"}] = draft
-			delete(d.drafts, draftKey{"fixture", ""})
+			d.getSelectedSessionTab().composer.draft = draft
+			d.parkedDrafts[draftKey{"fixture", "created"}] = draft
+			d.getSelectedSessionTab().composer.draft = nil
 			var data bytes.Buffer
 			if err := png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
 				t.Fatal(err)
 			}
 			attachments, err := prepareImageAttachments(d.ctx, [][]byte{data.Bytes()}, []string{"image.png"})
 			d.acceptImageAttachments(draft, attachments, err)
-			if d.drafts[draftKey{"fixture", ""}] != nil {
+			if d.getSelectedSessionTab().composer.draft != nil {
 				t.Fatal("old draft key recreated")
 			}
 			if !draft.Pending || !isContentPresent(draft.Content) {
@@ -194,7 +337,7 @@ func TestSkillCompletionAtCaret(t *testing.T) {
 				tester.Key(0, ui.KeyRight)
 			}
 			tester.Key(0, ui.KeyTab)
-			got := draftText(d.drafts[draftKey{"fixture", ""}].Content)
+			got := draftText(d.getSelectedSessionTab().composer.draft.Content)
 			if got != tt.want {
 				t.Fatalf("draft=%q want=%q", got, tt.want)
 			}
@@ -272,10 +415,11 @@ func TestComposerRecallPreviousMessage(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
-			d.readingTarget = readingTarget{ConversationID: "conversation", SessionID: "root"}
-			d.conversation = defs.Conversation{ID: "conversation", RootSessionID: "root"}
-			d.readingReady = true
-			d.items = []viewItem{user("first"), user("second")}
+			d.workspace.record.ID = "conversation"
+			d.getSelectedSessionTab().sessionID = "root"
+			d.workspace.record = defs.Conversation{ID: "conversation", RootSessionID: "root"}
+			d.getSelectedSessionTab().readingReady = true
+			d.getSelectedSessionTab().items = []viewItem{user("first"), user("second")}
 			tester := ui.NewTester(d.view, 1280, 820)
 			if err := tester.Click("消息输入"); err != nil {
 				t.Fatal(err)
@@ -284,14 +428,14 @@ func TestComposerRecallPreviousMessage(t *testing.T) {
 			for range tt.ups {
 				tester.Key(0, ui.KeyUp)
 			}
-			if got := draftText(d.drafts[draftKey{"fixture", "conversation"}].Content); got != tt.want {
+			if got := draftText(d.getSelectedSessionTab().composer.draft.Content); got != tt.want {
 				t.Fatalf("draft=%q want %q", got, tt.want)
 			}
 		})
 	}
 }
 
-// TestComposerToolbarOrder 检查输入区工具栏左侧是添加附件，右侧依次为上下文圆环、模型、推理强度、工作位置、压缩和发送；
+// TestComposerToolbarOrder 检查输入区工具栏左侧是添加附件，右侧依次为上下文圆环、模型、推理强度、工作位置和发送；
 // 模型没有推理档位时不显示推理强度，输入区窄于 480 时推理强度和工作位置收进「更多」。
 func TestComposerToolbarOrder(t *testing.T) {
 	// 1. 用真实对话绘制输入区，按可访问名称比较控件的水平位置。
@@ -304,17 +448,19 @@ func TestComposerToolbarOrder(t *testing.T) {
 		want    []string
 		missing []string
 	}{
-		{"reasoning", reasoningModels, 1600, []string{"添加附件", "上下文用量", "模型", "推理强度", "工作位置", "压缩上下文", "发送"}, []string{"更多"}},
-		{"no reasoning levels", plainModels, 1600, []string{"添加附件", "上下文用量", "模型", "工作位置", "压缩上下文", "发送"}, []string{"推理强度", "更多"}},
-		{"narrow folds into more", reasoningModels, 440, []string{"添加附件", "上下文用量", "模型", "更多", "压缩上下文", "发送"}, []string{"推理强度"}},
+		{"reasoning", reasoningModels, 1600, []string{"添加附件", "上下文用量", "模型", "推理强度", "工作位置", "发送"}, []string{"更多"}},
+		{"no reasoning levels", plainModels, 1600, []string{"添加附件", "上下文用量", "模型", "工作位置", "发送"}, []string{"推理强度", "更多"}},
+		{"narrow folds into more", reasoningModels, 440, []string{"添加附件", "上下文用量", "模型", "更多", "发送"}, []string{"推理强度"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
-			d.readingTarget = readingTarget{ConversationID: "conversation", SessionID: "root"}
-			d.conversation = defs.Conversation{ID: "conversation", RootSessionID: "root"}
-			d.readingReady = true
-			d.models = tt.models
-			d.sessionInfos = []runtime.SessionRuntimeInfo{{Session: defs.Session{ID: "root", ConversationID: "conversation", AgentName: "default", Model: defs.ModelSelection{Ref: defs.ModelRef{ProviderID: "p", ModelID: "m"}}}}}
+			d.workspace.record.ID = "conversation"
+			d.getSelectedSessionTab().sessionID = "root"
+			d.workspace.record = defs.Conversation{ID: "conversation", RootSessionID: "root"}
+			d.getSelectedSessionTab().readingReady = true
+			d.getSelectedSessionTab().composer.models = tt.models
+			d.workspace.sessionInfos = []runtime.SessionRuntimeInfo{{Session: defs.Session{ID: "root", ConversationID: "conversation", AgentName: "default", Model: defs.ModelSelection{Ref: defs.ModelRef{ProviderID: "p", ModelID: "m"}}}}}
+			d.workspace.sessionInfos[0].Context = runtime.ContextUsage{Source: runtime.ContextUsageSourceActual, Tokens: 4096, Window: 16384}
 			tester := ui.NewTester(d.view, tt.width, 820)
 			tester.SetLocale("zh-Hans")
 			texts := tester.Texts()
@@ -329,6 +475,13 @@ func TestComposerToolbarOrder(t *testing.T) {
 				}
 				next += found + 1
 			}
+			model, _ := tester.Find("模型")
+			for _, label := range []string{"添加附件", "发送"} {
+				button, ok := tester.Find(label)
+				if !ok || button.H != model.H || button.W != button.H {
+					t.Fatalf("%s=%+v, 模型选择器=%+v", label, button, model)
+				}
+			}
 			for _, name := range tt.missing {
 				if slices.Contains(texts, name) {
 					t.Fatalf("%q must not be shown in %q", name, texts)
@@ -341,11 +494,12 @@ func TestComposerToolbarOrder(t *testing.T) {
 // TestReasoningPicker 检查推理强度下拉：触发器显示「推理：自动」，打开后选项只写档位（自动、低、高）。
 func TestReasoningPicker(t *testing.T) {
 	d := testDesktop()
-	d.readingTarget = readingTarget{ConversationID: "conversation", SessionID: "root"}
-	d.conversation = defs.Conversation{ID: "conversation", RootSessionID: "root"}
-	d.readingReady = true
-	d.models = runtime.ModelList{Models: []*defs.ModelDefinition{{Ref: defs.ModelRef{ProviderID: "p", ModelID: "m"}, ReasoningEfforts: []string{"low", "high"}}}}
-	d.sessionInfos = []runtime.SessionRuntimeInfo{{Session: defs.Session{ID: "root", ConversationID: "conversation", AgentName: "default", Model: defs.ModelSelection{Ref: defs.ModelRef{ProviderID: "p", ModelID: "m"}}}}}
+	d.workspace.record.ID = "conversation"
+	d.getSelectedSessionTab().sessionID = "root"
+	d.workspace.record = defs.Conversation{ID: "conversation", RootSessionID: "root"}
+	d.getSelectedSessionTab().readingReady = true
+	d.getSelectedSessionTab().composer.models = runtime.ModelList{Models: []*defs.ModelDefinition{{Ref: defs.ModelRef{ProviderID: "p", ModelID: "m"}, ReasoningEfforts: []string{"low", "high"}}}}
+	d.workspace.sessionInfos = []runtime.SessionRuntimeInfo{{Session: defs.Session{ID: "root", ConversationID: "conversation", AgentName: "default", Model: defs.ModelSelection{Ref: defs.ModelRef{ProviderID: "p", ModelID: "m"}}}}}
 	tester := ui.NewTester(d.view, 1600, 820)
 	tester.SetLocale("zh-Hans")
 	if !tester.HasText("推理：自动") {
@@ -361,5 +515,168 @@ func TestReasoningPicker(t *testing.T) {
 	}
 	if slices.Contains(tester.Texts(), "推理：低") {
 		t.Fatal("options repeat the 推理： prefix")
+	}
+}
+
+// composerCompactClient 记录真实输入区触发的压缩 RPC。
+type composerCompactClient struct {
+	runtimeclient.Client
+	calls     []defs.ConversationID
+	submitted string
+}
+
+func (c *composerCompactClient) CompactContext(_ context.Context, id defs.ConversationID) (defs.TurnID, error) {
+	c.calls = append(c.calls, id)
+	return "compact", nil
+}
+
+func (c *composerCompactClient) SubmitInput(_ context.Context, request *runtimeclient.SubmitInputRequest) (defs.ItemID, error) {
+	c.submitted = draftText(request.Content)
+	return "submitted", nil
+}
+
+func TestComposerExternalCompact(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		commands []defs.ExternalCommand
+	}{
+		{name: "announced", commands: []defs.ExternalCommand{{Name: "compact", Description: "Agent command"}}},
+		{name: "not announced"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := sessionFooterFixture("root")
+			d.workspace.sessionInfos[0].Session.External = &defs.ExternalSession{AgentType: defs.AgentTypeACP}
+			d.getSelectedSessionTab().externalCommands = tc.commands
+			client := &composerCompactClient{}
+			d.client = client
+			d.window = &mygo.Window{}
+			tester := ui.NewTester(func(c *ui.Context) {
+				d.applyAppearance(c)
+				ui.Column(c).Fill().Children(func() { d.composerView(d.getSelectedSessionTab(), c) })
+			}, 900, 360)
+			if err := tester.Click(d.t("message")); err != nil {
+				t.Fatal(err)
+			}
+			tester.Type("/compact")
+			if tester.HasText(d.t("compact.description")) || tester.HasText("Agent command") != (len(tc.commands) != 0) {
+				t.Errorf("unexpected completion: %v", tester.Texts())
+			}
+			if err := tester.Click(d.t("send")); err != nil {
+				t.Fatal(err)
+			}
+			d.tasks.Wait()
+			if client.submitted != "/compact" || len(client.calls) != 0 {
+				t.Fatalf("input = %q, compact calls = %v", client.submitted, client.calls)
+			}
+			if err := tester.Click(d.t("context.usage")); err != nil {
+				t.Fatal(err)
+			}
+			if tester.HasText(d.t("compact.context")) {
+				t.Fatal("ACP context menu shows native compact")
+			}
+		})
+	}
+}
+
+// TestComposerCompact 验证圆环浮层与斜杠命令使用同一压缩入口；运行和子会话不可压缩。
+func TestComposerCompact(t *testing.T) {
+	for _, tc := range []struct {
+		name, entry             string
+		running, child, unknown bool
+		calls                   int
+	}{{"root popover", "menu", false, false, false, 1}, {"unknown usage", "menu", false, false, true, 1}, {"running menu", "menu", true, false, false, 0}, {"exact command", "slash", false, false, false, 1}, {"completed command", "complete", false, false, false, 1}, {"running command", "slash", true, false, false, 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			kind := "root"
+			if tc.child {
+				kind = "idle"
+			}
+			d := sessionFooterFixture(kind)
+			cl := &composerCompactClient{}
+			d.client = cl
+			d.window = &mygo.Window{}
+			if tc.running {
+				d.workspace.sessionInfos[0].ActiveTurnID = "running"
+			}
+			if tc.unknown {
+				d.workspace.sessionInfos[0].Context = runtime.ContextUsage{}
+			}
+			d.skillCatalogs[skillCatalogKey{ConversationID: d.workspace.record.ID}] = &skillCatalog{}
+			tt := ui.NewTester(func(c *ui.Context) {
+				d.applyAppearance(c)
+				ui.Column(c).Fill().Children(func() { d.composerView(d.getSelectedSessionTab(), c) })
+			}, 900, 360)
+			click := func(label string) {
+				t.Helper()
+				if err := tt.Click(label); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.HasText(d.t("compact.context")) {
+				t.Fatal("standalone compact button")
+			}
+			ring, ok := tt.Find(d.t("context.usage"))
+			model, _ := tt.Find(d.t("model"))
+			if !ok || ring.H != 28 || ring.H != model.H || ring.Y != model.Y {
+				t.Fatalf("ring=%+v model=%+v", ring, model)
+			}
+			switch tc.entry {
+			case "menu":
+				click(d.t("context.usage"))
+				detail := "≈4.1K / 16.4K  (25%)"
+				if tc.unknown {
+					detail = d.t("context.source.unknown")
+				}
+				if !tt.HasText(detail) || tt.HasText(d.t("compact.context")) == tc.child {
+					t.Fatal(tt.Texts())
+				}
+				if !tc.child {
+					if tc.running {
+						if !tt.HasText(d.t("compact.while.running")) {
+							t.Fatal(tt.Texts())
+						}
+						r, _ := tt.Find(d.t("compact.context"))
+						tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
+					} else {
+						click(d.t("compact.context"))
+					}
+				}
+			default:
+				click(d.t("message"))
+				if tc.entry == "complete" {
+					tt.Type("/com")
+					click("/compact")
+				} else {
+					tt.Type("/compact")
+					if !tt.HasText(d.t("compact.description")) {
+						t.Fatal("exact match disappeared before selection")
+					}
+					tt.Key(0, ui.KeyEnter)
+				}
+				d.tasks.Wait()
+				draft := d.getSelectedSessionTab().composer.draft
+				if got := draftText(draft.Content); got != "/compact " || len(cl.calls) != 0 {
+					t.Fatalf("selection: draft=%q calls=%v", got, cl.calls)
+				}
+				tt.Key(0, ui.KeyEnter)
+				if !tc.running && draftText(draft.Content) != "" {
+					t.Fatal("submitted command left in draft")
+				}
+
+				if tc.running && !tt.HasText(d.t("compact.while.running")) {
+					t.Fatal(tt.Texts())
+				}
+			}
+			d.tasks.Wait()
+			if len(cl.calls) != tc.calls || tc.calls == 1 && cl.calls[0] != d.workspace.record.ID {
+				t.Fatal(cl.calls)
+			}
+			if tc.calls != 0 {
+				d.handleCompactResponse(d.getSelectedSessionTab(), nil)
+			}
+			if len(d.pendingToasts) != 0 {
+				t.Fatalf("unexpected compact notification: %+v", d.pendingToasts)
+			}
+
+		})
 	}
 }

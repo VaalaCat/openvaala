@@ -28,6 +28,47 @@ import (
 	"github.com/coder/websocket/wsjson"
 )
 
+func TestWorldAdminErrorHints(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		status        int
+		server, token bool
+		want          []string
+	}{
+		{"missing local token", 0, false, false, []string{"pass --admin-token or configure world.server.admin_token"}},
+		{"missing remote token", 0, true, false, []string{"--admin-token is required with --server", "world.server.admin_token"}},
+		{"connection refused", 0, true, true, []string{"check the --server address or whether the World service is running"}},
+		{"unauthorized", http.StatusUnauthorized, true, true, []string{"401 Unauthorized", "rejected", "check the admin token or node access permissions"}},
+		{"forbidden", http.StatusForbidden, true, true, []string{"403 Forbidden", "rejected", "check the admin token or node access permissions"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("OPENVAALA_WORLD_SERVER_ADMIN_TOKEN", "")
+			args := []string{"world", "token", "ls"}
+			if tc.server {
+				base := "http://" + getFreeServeAddress(t)
+				if tc.status != 0 {
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						http.Error(w, "rejected", tc.status)
+					}))
+					t.Cleanup(server.Close)
+					base = server.URL
+				}
+				args = append(args, "--server", base)
+			}
+			if tc.token {
+				args = append(args, "--admin-token", "fake-token")
+			}
+			_, err := runCLI(t, "", args...)
+			for _, want := range tc.want {
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("error = %v, missing %q", err, want)
+				}
+			}
+		})
+	}
+}
+
 func TestWorldServeListen(t *testing.T) {
 	for _, tc := range []struct {
 		name, file, env, flag, want string

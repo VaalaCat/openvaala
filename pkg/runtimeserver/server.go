@@ -343,6 +343,9 @@ func handleWebUI(c *gin.Context, assets fs.FS, pageRole string) {
 	}
 	c.Header("Cache-Control", cacheControl)
 	c.Header("X-Content-Type-Options", "nosniff")
+	if path.Ext(name) == ".webmanifest" {
+		c.Header("Content-Type", "application/manifest+json")
+	}
 	http.ServeContent(c.Writer, c.Request, name, time.Time{}, bytes.NewReader(content))
 }
 

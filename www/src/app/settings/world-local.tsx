@@ -533,7 +533,7 @@ function WorldEditor({
           "node",
           revokedLabel ??
             (registered
-              ? `${nodeAddress} · ${nodeConnection}`
+              ? `${nodeAddress} ${nodeConnection}`
               : t("worldSettings.unjoined")),
           node.enabled !== base.node.enabled ||
             node.default_target !== base.node.default_target ||
@@ -569,7 +569,7 @@ function WorldEditor({
                     <span className="color-muted">
                       {liveNode?.revoked
                         ? t("worldSettings.revokedHelp")
-                        : identityDetails.join(" · ")}
+                        : identityDetails.join(" ")}
                     </span>
                   </div>
                   <Button
@@ -626,7 +626,7 @@ function WorldEditor({
         {...sectionProps(
           "remoteAccess",
           route
-            ? route + " · " + t("connection.state.connected")
+            ? `${route} ${t("connection.state.connected")}`
             : remote.enabled
               ? t("worldSettings.disconnected")
               : t("worldSettings.notEnabled"),
@@ -814,7 +814,7 @@ function WorldEditor({
         {...sectionProps(
           "server",
           saved.running.server_enabled
-            ? `${t("worldSettings.running")} · ${base.server.domain}`
+            ? `${t("worldSettings.running")} ${base.server.domain}`
             : t("worldSettings.notEnabled"),
           draft.server.enabled !== base.server.enabled ||
             draft.server.domain !== base.server.domain

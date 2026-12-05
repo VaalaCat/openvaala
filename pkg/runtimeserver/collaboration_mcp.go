@@ -1,6 +1,7 @@
 package runtimeserver
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/base64"
@@ -48,6 +49,12 @@ func (s *runtimeServerImpl) handleCollaborationMCP(c *gin.Context) {
 			text := string(finished.Content)
 			if failed := finished.Error; failed != nil {
 				text = failed.Message
+				if failed.Code != "" {
+					text = "[" + failed.Code + "] " + text
+				}
+				if trimmed := bytes.TrimSpace(finished.Content); len(trimmed) != 0 && string(trimmed) != "null" {
+					text += "\nPartial result: " + string(trimmed)
+				}
 			}
 			result := &mcp.CallToolResult{
 				IsError: finished.Error != nil,
@@ -84,12 +91,15 @@ func (s *runtimeServerImpl) handleCollaborationMCP(c *gin.Context) {
 		}
 		return nil
 	}
-	mcp.AddTool(server, &mcp.Tool{Name: "get_agent_options", Description: "按 agent_name 查定义选项，或按 session_id 查后代会话的实际选项。"}, func(ctx context.Context, _ *mcp.CallToolRequest, p struct {
-		AgentName string         `json:"agent_name,omitempty"`
-		SessionID defs.SessionID `json:"session_id,omitempty"`
+	mcp.AddTool(server, &mcp.Tool{Name: "get_agent_options", Description: "查询外部 Agent 的可选选项：传 agent_name 查定义选项，或传 session_id 查后代会话当前选项（两项须恰填其一）。"}, func(ctx context.Context, _ *mcp.CallToolRequest, p struct {
+		AgentName string         `json:"agent_name,omitempty" jsonschema:"外部 Agent 名称；来自 list_agent_definitions，与 session_id 二选一"`
+		SessionID defs.SessionID `json:"session_id,omitempty" jsonschema:"后代会话 ID；来自 list_agents，与 agent_name 二选一"`
 	}) (*mcp.CallToolResult, defs.ExternalOptions, error) {
-		if (p.AgentName == "") == (p.SessionID == "") {
-			return nil, defs.ExternalOptions{}, errors.New("specify agent_name or session_id")
+		if p.AgentName == "" && p.SessionID == "" {
+			return nil, defs.ExternalOptions{}, errors.New("specify either agent_name or session_id (use list_agent_definitions or list_agents to look up)")
+		}
+		if p.AgentName != "" && p.SessionID != "" {
+			return nil, defs.ExternalOptions{}, errors.New("specify only one of agent_name or session_id, not both")
 		}
 		if p.SessionID == "" {
 			opts, err := s.opt.Runtime.GetAgentOptions(ctx, runtime.AgentOptionsRequest{ExternalAgentLocation: runtime.ExternalAgentLocation{AgentName: p.AgentName}})
@@ -101,14 +111,11 @@ func (s *runtimeServerImpl) handleCollaborationMCP(c *gin.Context) {
 		opts, err := instance.GetExternalOptions(ctx, p.SessionID)
 		return nil, opts, err
 	})
-	mcp.AddTool(server, &mcp.Tool{Name: "set_agent_option", Description: "修改指定后代外部会话的选项。"}, func(ctx context.Context, _ *mcp.CallToolRequest, p struct {
-		SessionID defs.SessionID `json:"session_id"`
-		defs.ExternalOptionSelection
-	}) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(server, &mcp.Tool{Name: "set_agent_option", Description: "修改指定后代外部会话的选项；先用 get_agent_options 查询可用的 kind、id 和 value。"}, func(ctx context.Context, _ *mcp.CallToolRequest, p setAgentOptionToolParams) (*mcp.CallToolResult, any, error) {
 		if err := checkDescendant(ctx, p.SessionID); err != nil {
 			return nil, nil, err
 		}
-		return &mcp.CallToolResult{}, nil, instance.SetExternalOption(ctx, p.SessionID, p.ExternalOptionSelection)
+		return &mcp.CallToolResult{}, nil, instance.SetExternalOption(ctx, p.SessionID, defs.ExternalOptionSelection{Kind: p.Kind, ID: p.ID, Value: p.Value})
 	})
 	mcp.AddTool(server, &mcp.Tool{Name: "reload_agent", Description: "按当前定义重新启动指定后代的外部驱动。"}, func(ctx context.Context, _ *mcp.CallToolRequest, p struct {
 		SessionID defs.SessionID `json:"session_id"`
@@ -157,7 +164,7 @@ func registerTerminalMCPTools(server *mcp.Server, rt runtime.Runtime, caller *se
 			}
 			return &runtimeprotocol.TerminalListResult{Terminals: getScopedTerminalItems(subscription.Initial, caller)}, nil
 		})
-	addCollaborationMCPTool(server, "terminal_open", "打开本对话的交互终端。",
+	addCollaborationMCPTool(server, "terminal_open", "打开本对话的交互终端；省略 executor_id 时固定使用 local（不支持 virtual 和 memory），省略 directory 时使用该 Executor 默认目录。",
 		func(ctx context.Context, params terminalOpenToolParams) (*runtimeprotocol.TerminalOpenResult, error) {
 			opened, err := openConversationTerminal(ctx, rt, caller, &runtimeprotocol.TerminalOpenParams{
 				ExecutorID: params.ExecutorID, Directory: params.Directory, Rows: params.Rows, Cols: params.Cols,
@@ -173,13 +180,15 @@ func registerTerminalMCPTools(server *mcp.Server, rt runtime.Runtime, caller *se
 		func(ctx context.Context, params runtimeprotocol.TerminalParams) (*runtimeprotocol.EmptyResult, error) {
 			return closeConversationTerminal(ctx, rt, caller, params.TerminalID)
 		})
-	addCollaborationMCPTool(server, "terminal_send_keys", "向指定终端写入按键文本，换行提交命令。",
+	addCollaborationMCPTool(server, "terminal_send_keys", `向指定终端原样写入按键文本，不会自动补换行；执行命令请自行带上 \n。找不到终端时先用 terminal_list 确认 ID。`,
 		func(ctx context.Context, params terminalSendKeysToolParams) (*runtimeprotocol.EmptyResult, error) {
 			return writeConversationTerminalInput(ctx, rt, caller, params.TerminalID, params.Keys)
 		})
-	addCollaborationMCPTool(server, "terminal_capture", "读取最近若干行终端输出，去除 ANSI 控制序列。",
-		func(ctx context.Context, params runtimeprotocol.TerminalCaptureParams) (string, error) {
-			return captureTerminal(ctx, rt, caller, &params)
+	addCollaborationMCPTool(server, "terminal_capture", "读取终端最近若干行输出（已去除 ANSI 控制序列）；lines 省略或为 0 时返回全部保留输出。",
+		func(ctx context.Context, params terminalCaptureToolParams) (string, error) {
+			return captureTerminal(ctx, rt, caller, &runtimeprotocol.TerminalCaptureParams{
+				TerminalParams: runtimeprotocol.TerminalParams{TerminalID: params.TerminalID}, Lines: params.Lines,
+			})
 		})
 }
 
@@ -189,11 +198,11 @@ func registerSkillMCPTools(server *mcp.Server, rt runtime.Runtime, caller *sessi
 		func(ctx context.Context, _ runtimeprotocol.EmptyParams) ([]skill.SkillInfo, error) {
 			return rt.GetSkills(ctx, getSkillRequest(caller, runtimeprotocol.ListSkillsParams{}))
 		})
-	addCollaborationMCPTool(server, "search_skills", "按名称和说明搜索可用的 Skill。",
+	addCollaborationMCPTool(server, "search_skills", "按不区分大小写的子串匹配名称和说明搜索可用 Skill；query 为空时返回全部。",
 		func(ctx context.Context, params searchSkillsToolParams) ([]skill.SkillInfo, error) {
 			return rt.GetSkills(ctx, getSkillRequest(caller, runtimeprotocol.ListSkillsParams{Query: params.Query}))
 		})
-	addCollaborationMCPTool(server, "get_skill", "读取指定 Skill 的正文或目录中的文件。",
+	addCollaborationMCPTool(server, "get_skill", "读取指定 Skill 的正文或目录内文件；省略 file 时读取 SKILL.md，file 须为相对路径且不能是符号链接。",
 		func(ctx context.Context, params getSkillToolParams) (string, error) {
 			result, err := getSkill(ctx, rt, caller, &runtimeprotocol.GetSkillParams{Name: params.Name, File: params.File})
 			if err != nil {

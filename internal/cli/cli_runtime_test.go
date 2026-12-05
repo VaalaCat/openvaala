@@ -27,6 +27,9 @@ import (
 	"github.com/VaalaCat/openvaala/internal/config"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -52,13 +55,31 @@ func TestServeRuntimeAssembly(t *testing.T) {
 			},
 			check: func(t *testing.T, _ []*runtimeclient.TurnFinished, requests []string) {
 				first, second := requests[0], requests[1]
-				for _, want := range []string{`"name":"bash"`, `"name":"read_file"`, `"name":"apply_patch"`} {
+				for _, want := range []string{`"name":"bash"`, `"name":"read_file"`, `"name":"edit_file"`, `"name":"write_file"`} {
 					if !strings.Contains(first, want) {
 						t.Fatalf("first request lacks %s", want)
 					}
 				}
+				if strings.Contains(first, `"name":"apply_patch"`) {
+					t.Fatal("default profile exposed apply_patch")
+				}
 				if !strings.Contains(second, "workspace-marker") {
 					t.Fatalf("read_file did not read the workspace file: %s", second)
+				}
+			},
+		},
+		{
+			name: "codex_workspace_tools",
+			setup: func(t *testing.T, home, workspace, configDirectory, modelURL string) modelReply {
+				writeTestFiles(t, map[string]string{
+					filepath.Join(configDirectory, "models", "local.yaml"): "id: local\nprotocol: openai_chat\nbase_url: " + modelURL + "\nmodels:\n  default:\n    upstream_model: gpt-5\n",
+					filepath.Join(workspace, "notes.txt"):                  "workspace-marker",
+				})
+				return replyReadFile("notes.txt", "")
+			},
+			check: func(t *testing.T, _ []*runtimeclient.TurnFinished, requests []string) {
+				if first := requests[0]; !strings.Contains(first, `"name":"apply_patch"`) || strings.Contains(first, `"name":"edit_file"`) || strings.Contains(first, `"name":"write_file"`) {
+					t.Fatalf("unexpected Codex tools: %s", first)
 				}
 			},
 		},
@@ -490,14 +511,40 @@ func replyCompacting() modelReply {
 	}
 }
 
-// buildTestBinary 把 openvaala 编译到测试临时目录并返回路径。
-func buildTestBinary(t *testing.T) string {
-	t.Helper()
-	// 1. 执行 go build，编译失败时输出构建结果。
-	binary := filepath.Join(t.TempDir(), "openvaala")
+// TestMain 在所有测试结束后删除共享的 CLI 构建目录。
+func TestMain(m *testing.M) {
+	// 1. 执行测试，再清理测试请求过的构建产物。
+	code := m.Run()
+	if testBinaryDirectory != "" {
+		_ = os.RemoveAll(testBinaryDirectory)
+	}
+	os.Exit(code)
+}
+
+var testBinaryDirectory string
+
+var buildTestBinaryOnce = sync.OnceValues(func() (string, error) {
+	// 1. 将真实 CLI 编译到包测试共用的临时目录。
+	directory, err := os.MkdirTemp("", "openvaala-cli-test-")
+	if err != nil {
+		return "", err
+	}
+	testBinaryDirectory = directory
+	binary := filepath.Join(directory, "openvaala")
 	build := exec.Command("go", "build", "-o", binary, "../../cmd/openvaala")
 	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, output)
+		return "", fmt.Errorf("build: %w\n%s", err, output)
+	}
+	return binary, nil
+})
+
+// buildTestBinary 返回 CLI 测试共用的程序路径。
+func buildTestBinary(t *testing.T) string {
+	t.Helper()
+	// 1. 取出共享构建结果，失败时报告构建错误。
+	binary, err := buildTestBinaryOnce()
+	if err != nil {
+		t.Fatal(err)
 	}
 	return binary
 }
@@ -1123,24 +1170,78 @@ func TestGetRuntimeConnection(t *testing.T) {
 
 func TestRuntimeCommandSandboxConnectionHint(t *testing.T) {
 	for _, tc := range []struct {
-		name, sessionID string
-		wantHint        bool
+		name, sessionID, wantHint string
+		unauthorized              bool
 	}{
-		{"external session", "external-session", true},
-		{"operator", "", false},
+		{"external session", "external-session", "use the openvaala MCP tools", false},
+		{"operator", "", `check OPENVAALA_URL or make sure "openvaala serve" is running`, false},
+		{"wrong token", "", "check OPENVAALA_TOKEN", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
 			t.Setenv("OPENVAALA_SESSION_ID", tc.sessionID)
-			t.Setenv("OPENVAALA_URL", "ws://"+getFreeServeAddress(t)+"/api/v1/openvaala")
+			address := "ws://" + getFreeServeAddress(t) + "/api/v1/openvaala"
+			if tc.unauthorized {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusUnauthorized)
+				}))
+				t.Cleanup(server.Close)
+				address = server.URL + "/api/v1/openvaala"
+			}
+			t.Setenv("OPENVAALA_URL", address)
 			cfg := writeTestConfig(t, "http://127.0.0.1:1", "assistant")
 			_, err := runCLI(t, cfg, "executor", "ls")
 			var opErr *net.OpError
-			if !errors.As(err, &opErr) || strings.Contains(err.Error(), "openvaala MCP") != tc.wantHint {
-				t.Fatalf("connection error = %v, want original network error with hint=%t", err, tc.wantHint)
+			if err == nil || !strings.Contains(err.Error(), tc.wantHint) || tc.unauthorized && !errors.Is(err, runtimeclient.ErrUnauthorized) || !tc.unauthorized && !errors.As(err, &opErr) {
+				t.Fatalf("connection error = %v, want original error with %q", err, tc.wantHint)
 			}
 		})
 	}
+}
+
+// newCLICommandRPCServer 启动用于 CLI 测试的临时 Runtime 连接并响应一次业务调用。
+func newCLICommandRPCServer(t *testing.T, method string, result any, responseErr *runtimeprotocol.JSONRPCError) string {
+	t.Helper()
+	// 1. 建立 WebSocket，完成初始化，然后返回测试指定的 RPC 结果。
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.CloseNow()
+		ctx := r.Context()
+		var message runtimeprotocol.JSONRPCMessage
+		if err := wsjson.Read(ctx, conn, &message); err != nil || message.Method != "initialize" {
+			t.Errorf("initialize method=%q, error=%v", message.Method, err)
+			return
+		}
+		initialized := runtimeprotocol.InitializeResult{ProtocolVersion: runtimeprotocol.ProtocolVersion, ServerID: "test"}
+		if err := wsjson.Write(ctx, conn, map[string]any{"id": message.ID, "result": initialized}); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := wsjson.Read(ctx, conn, &message); err != nil {
+			if method != "" {
+				t.Errorf("waiting for %s: %v", method, err)
+			}
+			return
+		}
+		if message.Method != method {
+			t.Errorf("method = %q, want %q", message.Method, method)
+			return
+		}
+		reply := map[string]any{"id": message.ID, "result": result}
+		if responseErr != nil {
+			delete(reply, "result")
+			reply["error"] = responseErr
+		}
+		if err := wsjson.Write(ctx, conn, reply); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server.URL + "/api/v1/openvaala"
 }
 
 // TestIsSameRuntimeServer 检查 serve 地址和端口匹配。
@@ -1217,7 +1318,11 @@ func TestIsSameRuntimeServer(t *testing.T) {
 
 // TestEnsureRuntimeServerTimeout 检查启动超时分别给出日志位置或直接运行 serve 的诊断提示。
 func TestEnsureRuntimeServerTimeout(t *testing.T) {
-	// 1. 持有真实数据目录锁，模拟另一个尚未就绪的启动进程。
+	// 1. 缩短启动等待；本测试在并行测试开始前恢复默认值。
+	defaultTimeout := runtimeServerStartTimeout
+	runtimeServerStartTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { runtimeServerStartTimeout = defaultTimeout })
+	// 2. 持有真实数据目录锁，模拟另一个尚未就绪的启动进程。
 	for _, logFile := range []string{"", "/tmp/openvaala-test.log"} {
 		t.Run(map[bool]string{true: "without_log", false: "with_log"}[logFile == ""], func(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
@@ -1238,7 +1343,7 @@ func TestEnsureRuntimeServerTimeout(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// 2. 竞争启动进程立即结束但锁仍在，等待期限后返回明确诊断文本。
+			// 3. 竞争启动进程立即结束但锁仍在，等待期限后返回明确诊断文本。
 			_, err = EnsureRuntimeServer(t.Context(), &RuntimeServerStartOpt{Config: cfg, Executable: executable, LogFile: logFile})
 			want := "run `openvaala serve` to see the error"
 			if logFile != "" {

@@ -266,7 +266,7 @@ func TestSessionPersistsAcrossReopen(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		query, mutation, err := dao.NewDAO(dao.NewDAOOpt(database.Record(), logs))
+		query, mutation, err := dao.NewDAO(dao.NewDAOOpt(database.Record(), logs, database.Log()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -317,7 +317,7 @@ func TestExternalSessionRecordRoundTrip(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				return database, dao.NewDAOOpt(database.Record(), logs)
+				return database, dao.NewDAOOpt(database.Record(), logs, database.Log())
 			}
 			record := defs.Session{
 				ID: defs.NewSessionID(), ConversationID: defs.NewConversationID(), AgentName: "codex-acp",
@@ -489,8 +489,8 @@ func TestSessionMutationDeleteSession(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			records, logs := openStorage(t)
-			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs))
+			records, logs, projectLogs := openStorage(t)
+			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -608,14 +608,14 @@ func TestSessionMutationDeleteFailureKeepsSession(t *testing.T) {
 	// 2. 保存 Session、Turn、Item 后删除，检查错误及对应剩余数据。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			records, logs := openStorage(t)
+			records, logs, projectLogs := openStorage(t)
 			if tt.failTurnDeletion {
 				records = &failingDeleteRangeStorage{RecordStorage: records}
 			}
 			if tt.failItemDeletion {
 				logs = &failingDeleteLogStorage{LogStorage: logs}
 			}
-			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs))
+			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
 			if err != nil {
 				t.Fatal(err)
 			}

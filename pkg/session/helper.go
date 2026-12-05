@@ -111,6 +111,12 @@ func newPendingInput(item *defs.Item, isSteer bool) PendingInput {
 			if !content.Text.IsContext {
 				text.WriteString(content.Text.Text)
 			}
+		case defs.ContentReference:
+			if r := content.Reference; r.Source.Location != nil {
+				fmt.Fprintf(&text, " %s:%s ", r.Source.Location.Path, r.Source.LineRange())
+			} else {
+				text.WriteString(" " + r.Excerpt + " ")
+			}
 		case defs.ContentImage:
 			pendingInput.ImageCount++
 		}

@@ -8,6 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/png"
 	"io"
 	"math"
 	"net"
@@ -490,7 +494,7 @@ func (a *desktopAutomation) waitNode(t *testing.T, window int, matches func(desk
 }
 
 // capture 保存真实原生截图与树；未指定验收目录时只留在测试临时目录。
-func (a *desktopAutomation) capture(t *testing.T, window int, name string) {
+func (a *desktopAutomation) capture(t *testing.T, window int, name string) string {
 	t.Helper()
 	// 1. 等待最近输入的绘制；持续流式动画不要求完全停止。
 	if _, err := a.request("idle", map[string]any{"window": window, "timeout": 250}); err != nil && !strings.Contains(err.Error(), "timeout") {
@@ -523,7 +527,9 @@ func (a *desktopAutomation) capture(t *testing.T, window int, name string) {
 	if err := os.WriteFile(filepath.Join(directory, name+".json"), tree, 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("native capture: %s", filepath.Join(directory, name+".png"))
+	path := filepath.Join(directory, name+".png")
+	t.Logf("native capture: %s", path)
+	return path
 }
 
 // TestDesktopGUIQueueAndDraft 验证排队、取回、跨对话草稿及详情观察使用同一真实后台。
@@ -548,10 +554,26 @@ func TestDesktopGUIQueueAndDraft(t *testing.T) {
 			a.press(t, window, "发送")
 			first := model.next(t)
 			a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "停止" })
+			a.setText(t, window, "composer-text", "first queued message")
+			a.press(t, window, "排队")
+			a.waitLabel(t, window, "排队 1")
 			a.setText(t, window, "composer-text", "native queued draft")
 			a.press(t, window, "排队")
-			// 排队栏默认折叠，展开后才逐条列出排队输入。
-			a.press(t, window, "1 条排队")
+			a.waitLabel(t, window, "排队 2")
+			a.waitLabel(t, window, "native queued draft")
+			a.capture(t, window, "queue-two")
+			a.press(t, window, "取回")
+			a.waitNode(t, window, func(n desktopAutomationNode) bool {
+				return n.Key == "composer-text" && n.Value == "first queued message"
+			})
+			a.setText(t, window, "composer-text", "")
+			// 排队栏默认展开；关闭后不能取回，再展开后恢复该操作。
+			a.waitNode(t, window, func(n desktopAutomationNode) bool {
+				return n.Role == "button" && n.Label == "排队 1" && slices.Contains(n.States, "expanded")
+			})
+			a.press(t, window, "排队 1")
+			a.waitNodeAbsent(t, window, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "取回" })
+			a.press(t, window, "排队 1")
 			a.waitNode(t, window, func(n desktopAutomationNode) bool {
 				return n.Role == "text" && strings.Contains(n.Label, "native queued draft")
 			})
@@ -573,7 +595,7 @@ func TestDesktopGUIQueueAndDraft(t *testing.T) {
 			first.reply <- e2eModelReply{text: "queue round finished"}
 			a.waitNode(t, window, func(n desktopAutomationNode) bool { return strings.Contains(n.Label, "queue round finished") })
 			a.waitNode(t, window, func(n desktopAutomationNode) bool {
-				return strings.Contains(n.Description, "default · idle · completed")
+				return strings.Contains(n.Description, "default  idle  completed")
 			})
 			var finalTree struct {
 				Nodes []desktopAutomationNode `json:"nodes"`
@@ -669,7 +691,6 @@ func (a *desktopAutomation) press(t *testing.T, window int, label string) {
 
 // TestDesktopGUIStartupAndCancel 检查连接前草稿保留，以及取消退出后仍能实际发送消息。
 func TestDesktopGUIStartupAndCancel(t *testing.T) {
-	hostname, _ := os.Hostname()
 	// 1. 两条路径均运行真实桌面和后台，只从控件输入与模型请求观察结果。
 	if runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
 		t.Skip("run with xvfb-run or a graphical session")
@@ -709,7 +730,7 @@ func TestDesktopGUIStartupAndCancel(t *testing.T) {
 			text := "native retained " + scenario
 			if scenario == "cold_input" {
 				a.waitNode(t, window, func(n desktopAutomationNode) bool {
-					return n.Role == "button" && fmt.Sprint(n.Key) == "server-status-menu" && n.Label == "切换服务器 · "+hostname+" · 连接中…"
+					return n.Role == "button" && fmt.Sprint(n.Key) == "server-status-menu" && n.Label == "切换服务器  本机  连接中…"
 				})
 				a.setText(t, window, "composer-text", text)
 				if err := pausedServe.command.Process.Signal(syscall.SIGCONT); err != nil {
@@ -890,7 +911,7 @@ func TestDesktopGUIProviders(t *testing.T) {
 				t.Logf("before rapid select: id=%s value=%s", thinking.ID, thinking.Value)
 				a.call(t, "act", map[string]any{"window": window, "id": thinking.ID, "action": "press"}, nil)
 				popup := a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "popup" })
-				option := a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Parent == popup.ID && n.Label == "禁用思考" })
+				option := a.selectOptionRow(t, window, popup, "禁用思考")
 				a.call(t, "input", map[string]any{"window": window, "events": []map[string]any{
 					{"type": "click", "x": option.Bounds.X + option.Bounds.Width/2, "y": option.Bounds.Y + option.Bounds.Height/2},
 				}}, nil)
@@ -1016,7 +1037,7 @@ func (a *desktopAutomation) selectOption(t *testing.T, window int, key, label, v
 	a.call(t, "act", map[string]any{"window": window, "id": node.ID, "action": "scrollIntoView"}, nil)
 	a.call(t, "act", map[string]any{"window": window, "id": node.ID, "action": "press"}, nil)
 	popup := a.waitTopmostPopup(t, window, popupsBefore+1)
-	option := a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Parent == popup.ID && n.Label == label })
+	option := a.selectOptionRow(t, window, popup, label)
 	a.call(t, "input", map[string]any{"window": window, "events": []map[string]any{{"type": "click", "x": option.Bounds.X + option.Bounds.Width/2, "y": option.Bounds.Y + option.Bounds.Height/2}}}, nil)
 	// 2. 等待公开选择值提交并关闭 popup，再允许调用方按应用。
 	deadline := time.Now().Add(e2eTimeout)
@@ -1116,9 +1137,12 @@ func TestDesktopGUIAgentNavigation(t *testing.T) {
 			t.Logf("streaming task %s → root %s → task → root", taskID, conversation.RootSessionID)
 			a.press(t, window, "Session "+taskID)
 			a.waitNode(t, window, func(n desktopAutomationNode) bool { return strings.Contains(n.Label, "task native streaming") })
-			a.press(t, window, "Session "+string(conversation.RootSessionID))
-			a.press(t, window, "Session "+taskID)
-			a.press(t, window, "Session "+string(conversation.RootSessionID))
+			a.press(t, window, "主 Agent")
+			a.waitNode(t, window, func(n desktopAutomationNode) bool { return fmt.Sprint(n.Key) == "composer-text" })
+			a.press(t, window, "native-review")
+			a.waitNode(t, window, func(n desktopAutomationNode) bool { return strings.Contains(n.Label, "task native streaming") })
+			a.press(t, window, "主 Agent")
+			a.waitNode(t, window, func(n desktopAutomationNode) bool { return fmt.Sprint(n.Key) == "composer-text" })
 			chunks <- " task-only-followup"
 			select {
 			case <-taskDeltaProcessed:
@@ -1139,20 +1163,32 @@ func TestDesktopGUIAgentNavigation(t *testing.T) {
 			a.press(t, window, "Session "+taskID)
 			a.waitNode(t, window, func(n desktopAutomationNode) bool { return strings.Contains(n.Label, "task-only-followup") })
 			a.capture(t, window, "task-reading")
-			// 2b. 子 Session 的标题栏是面包屑「主 Agent › 当前」，输入区只有只读说明；点「主 Agent」回到根 Session。
+			// 2b. 主、子标签同时可见，子 Agent 不显示输入控件；按主标签直接回到原来的流式回复。
 			a.waitNode(t, window, func(n desktopAutomationNode) bool {
-				return n.Role == "text" && n.Label == "native-review" && n.Bounds.Y < 80
+				return n.Role == "button" && fmt.Sprint(n.Key) == "crumb-"+string(conversation.RootSessionID)
 			})
-			a.waitNode(t, window, func(n desktopAutomationNode) bool {
-				return n.Role == "text" && strings.HasPrefix(n.Label, "子 Agent 只读")
-			})
+			for _, title := range []string{"主 Agent", "native-review"} {
+				a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == title })
+			}
 			for _, node := range a.getNodes(t, window) {
 				key := fmt.Sprint(node.Key)
 				if key == "composer-text" || key == "model" || key == "work-location" || node.Label == "压缩上下文" || node.Label == "上下文用量" {
 					t.Fatalf("child session still shows composer control %q (%s)", node.Label, key)
 				}
 			}
-			a.press(t, window, "主 Agent")
+			childText := a.waitSettledNode(t, window, func(n desktopAutomationNode) bool {
+				return n.Role == "text" && strings.Contains(n.Label, "task-only-followup")
+			})
+			x0, y0 := childText.Bounds.X+1, childText.Bounds.Y+childText.Bounds.Height/2
+			a.sendInput(t, window, map[string]any{"type": "pointerDown", "x": x0, "y": y0}, map[string]any{"type": "pointerMove", "x": x0 + 80, "y": y0}, map[string]any{"type": "pointerUp", "x": x0 + 80, "y": y0})
+			a.press(t, window, "引用")
+			a.press(t, window, "确认")
+			childQuote := a.waitSettledNode(t, window, func(n desktopAutomationNode) bool {
+				return n.Role == "button" && len(n.Label) > 2 && strings.HasPrefix(childText.Label, n.Label)
+			})
+			a.capture(t, window, "reference-child-to-root")
+			a.press(t, window, "删除引用")
+			a.waitNodeAbsent(t, window, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == childQuote.Label })
 			a.waitNode(t, window, func(n desktopAutomationNode) bool {
 				return n.Role == "textField" && fmt.Sprint(n.Key) == "composer-text"
 			})
@@ -1160,12 +1196,64 @@ func TestDesktopGUIAgentNavigation(t *testing.T) {
 			if slices.ContainsFunc(a.getNodes(t, window), func(n desktopAutomationNode) bool { return strings.HasPrefix(fmt.Sprint(n.Key), "crumb-") }) {
 				t.Fatal("breadcrumbs are still shown on the root session")
 			}
-			// 3. 结束任务后，根 Agent 收到真实结果并继续运行。
+			// 3. 把子页分到右侧，检查分屏后两路仍各自显示新的输出。
+			a.press(t, window, "native-review")
+			splitButton := a.waitNode(t, window, func(n desktopAutomationNode) bool { return fmt.Sprint(n.Key) == "pane-split" })
+			a.clickNode(t, window, splitButton, "")
+			split := a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "menuItem" && n.Label == "向右分屏" })
+			a.capture(t, window, "split-menu-hover")
+			a.call(t, "act", map[string]any{"window": window, "id": split.ID, "action": "press"}, nil)
+			rootChunks <- " root-in-left-pane"
+			chunks <- " task-in-right-pane"
+			rootOutput := a.waitNode(t, window, func(n desktopAutomationNode) bool { return strings.Contains(n.Label, "root-in-left-pane") })
+			taskOutput := a.waitNode(t, window, func(n desktopAutomationNode) bool { return strings.Contains(n.Label, "task-in-right-pane") })
+			rootTab := a.waitNode(t, window, func(n desktopAutomationNode) bool {
+				return n.Role == "button" && n.Label == "主 Agent" && !strings.HasPrefix(fmt.Sprint(n.Key), "crumb-")
+			})
+			taskTab := a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "native-review" })
+			composer := a.waitNode(t, window, func(n desktopAutomationNode) bool { return fmt.Sprint(n.Key) == "composer-text" })
+			if rootTab.Bounds.X >= taskTab.Bounds.X || rootTab.Bounds.Y != taskTab.Bounds.Y || rootOutput.Bounds.X+rootOutput.Bounds.Width > taskOutput.Bounds.X || composer.Bounds.X+composer.Bounds.Width > taskTab.Bounds.X {
+				t.Fatalf("split panes overlap: tabs %v/%v, output %v/%v, composer %v", rootTab.Bounds, taskTab.Bounds, rootOutput.Bounds, taskOutput.Bounds, composer.Bounds)
+			}
+			if nodes := a.getNodes(t, window); len(slices.DeleteFunc(nodes, func(n desktopAutomationNode) bool { return fmt.Sprint(n.Key) != "composer-text" })) != 1 {
+				t.Fatal("split workspace does not have exactly one composer")
+			}
+			var conversationActions []desktopAutomationNode
+			for _, node := range a.getNodes(t, window) {
+				if node.Role == "button" && node.Label == "对话操作" {
+					conversationActions = append(conversationActions, node)
+				}
+			}
+			if len(conversationActions) != 1 || conversationActions[0].Bounds.X >= taskTab.Bounds.X {
+				t.Fatalf("conversation menu is not exclusive to the root pane: %+v", conversationActions)
+			}
+			a.capture(t, window, "light-split-left-right")
+			// 4. 结束任务后，从分屏里的输入框发送一条只属于主会话的消息。
 			close(chunks)
 			close(rootChunks)
-			model.replyAll(t, e2eModelReply{text: "root received task completion"})
-			a.press(t, window, "Session "+string(conversation.RootSessionID))
-			a.waitNode(t, window, func(n desktopAutomationNode) bool { return strings.Contains(n.Label, "root received task completion") })
+			model.next(t).reply <- e2eModelReply{text: "root received task completion"}
+			a.waitNode(t, window, func(n desktopAutomationNode) bool {
+				return strings.Contains(n.Label, "root received task completion") && n.Bounds.X < taskTab.Bounds.X
+			})
+			const rootInput = "message only for the left pane"
+			a.setText(t, window, "composer-text", rootInput)
+			a.press(t, window, "发送")
+			request := model.next(t)
+			if !strings.Contains(getModelLastUserText(request.body), rootInput) {
+				t.Fatalf("model did not receive split followup: %q", getModelLastUserText(request.body))
+			}
+			request.reply <- e2eModelReply{text: "root received split followup"}
+			a.waitNode(t, window, func(n desktopAutomationNode) bool { return strings.Contains(n.Label, "root received split followup") })
+			for _, id := range []defs.SessionID{conversation.RootSessionID, defs.SessionID(taskID)} {
+				items, err := client.ListItems(t.Context(), &runtimeclient.ListItemsRequest{ConversationID: conversation.ID, SessionID: id})
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, err := json.Marshal(items.Items)
+				if err != nil || strings.Contains(string(raw), rootInput) != (id == conversation.RootSessionID) {
+					t.Fatalf("split input in wrong session %s: %v", id, err)
+				}
+			}
 			a.capture(t, window, "root-reading")
 		})
 	}
@@ -1193,7 +1281,7 @@ func TestDesktopGUIFork(t *testing.T) {
 			a.press(t, window, "发送")
 			model.next(t).reply <- e2eModelReply{text: "original completed response"}
 			a.waitNode(t, window, func(n desktopAutomationNode) bool {
-				return strings.Contains(n.Description, "default · idle · completed")
+				return strings.Contains(n.Description, "default  idle  completed")
 			})
 			client, stop := newE2ERuntimeClient(t, config)
 			defer stop()
@@ -1343,23 +1431,19 @@ func TestDesktopGUIAppearance(t *testing.T) {
 			// 回到对话：窄窗口里导航在侧栏抽屉里，用 Esc 返回，不依赖抽屉。
 			a.pressKey(t, window, "Escape")
 			if width < 900 {
-				// 抽屉打开后标题栏在遮罩之外、不在无障碍树里，所以先记下标题栏文字的位置。
-				titleBar := a.waitNode(t, window, func(n desktopAutomationNode) bool {
-					return n.Role == "text" && n.Label == "OpenVaala" && n.Bounds.Y < 36
-				})
 				a.press(t, window, "切换侧栏")
-				// 抽屉从标题栏下缘开始；真实点击标题栏文字落在标题栏上而不是遮罩上，抽屉保持打开。
+				// 抽屉从标题栏下缘开始；真实点击标题栏空白处落在标题栏上而不是遮罩上，抽屉保持打开。
 				search := a.waitNode(t, window, func(n desktopAutomationNode) bool {
-					return n.Role == "textField" && fmt.Sprint(n.Key) == "conversation-search"
+					return n.Role == "button" && fmt.Sprint(n.Key) == "sidebar-search"
 				})
 				const titleBarHeight = 36
-				if search.Bounds.Y < titleBarHeight || titleBar.Bounds.Y+titleBar.Bounds.Height > titleBarHeight {
-					t.Fatalf("drawer content y = %.1f, title bar text = %+v: the drawer must start below the %d high title bar", search.Bounds.Y, titleBar.Bounds, titleBarHeight)
+				if search.Bounds.Y < titleBarHeight {
+					t.Fatalf("drawer content y = %.1f: the drawer must start below the %d high title bar", search.Bounds.Y, titleBarHeight)
 				}
 				a.capture(t, window, appearance.theme+"-narrow-drawer")
-				a.clickNode(t, window, titleBar, "")
+				a.sendInput(t, window, map[string]any{"type": "click", "x": width / 2, "y": titleBarHeight / 2})
 				a.call(t, "idle", map[string]any{"window": window, "timeout": 5000}, nil)
-				if _, found := a.findNodeByKey(t, window, "textField", "conversation-search"); !found {
+				if _, found := a.findNodeByKey(t, window, "button", "sidebar-search"); !found {
 					t.Fatal("clicking the title bar closed the drawer: the scrim covers the title bar")
 				}
 			}
@@ -1425,9 +1509,9 @@ func TestDesktopGUIAppearance(t *testing.T) {
 	}
 }
 
-// TestDesktopGUITerminal 检查状态栏终端按钮打开下方面板、自动新开本机终端，键盘输入经 serve 的 PTY 执行并回显输出，并能关闭标签。
+// TestDesktopGUITerminal 验证中间标签的真实 PTY、重启、关闭和切换对话。
 func TestDesktopGUITerminal(t *testing.T) {
-	// 1. 只在图形测试会话执行；等待连上本机服务，终端才会自动打开。
+	// 1. 只在图形测试会话执行；先创建有归属的对话。
 	if runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
 		t.Skip("run with xvfb-run or a graphical session")
 	}
@@ -1439,50 +1523,70 @@ func TestDesktopGUITerminal(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
 	model := newE2EModel(t)
 	config := writeDesktopE2EConfig(t, model.server.URL)
+	appData := filepath.Join(filepath.Dir(config), ".config", "OpenVaala")
+	if runtime.GOOS == "darwin" {
+		appData = filepath.Join(filepath.Dir(config), "Library", "Application Support", "OpenVaala")
+	}
+	if err := os.MkdirAll(appData, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appData, "preferences.json"), []byte(`{"theme":"dark"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	_, a, window := startDesktopGUI(t, binary, config)
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
 		return n.Role == "popUpButton" && fmt.Sprint(n.Key) == "model" && !slices.Contains(n.States, "disabled")
 	})
-	// 2. 状态栏的「终端」按钮打开下 Dock，面板自动新开一个终端。
-	a.press(t, window, "终端")
-	terminal := a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.Role == "group" && strings.HasPrefix(fmt.Sprint(n.Key), "terminal-") && n.Label == "终端"
+	// 2. 从已打开对话的标签组菜单新建终端，键盘焦点直接进入终端。
+	a.createTerminalConversation(t, window, model, "Terminal conversation B")
+	// 单标签组分屏新开终端；关闭后回到原来的主会话。
+	a.pressPaneMenuItem(t, window, "向下分屏")
+	a.waitFocusedNode(t, window, func(n desktopAutomationNode) bool {
+		return n.Role == "group" && n.Label == "终端" && strings.Contains(n.Value, "$")
 	})
-	a.call(t, "act", map[string]any{"window": window, "id": terminal.ID, "action": "focus"}, nil)
-	a.call(t, "idle", map[string]any{"window": window, "timeout": 5000}, nil)
+	a.press(t, window, "关闭终端")
+	a.waitNodeAbsent(t, window, func(n desktopAutomationNode) bool { return n.Role == "group" && n.Label == "终端" })
+	a.press(t, window, "新对话")
+	a.waitNodeAbsent(t, window, func(n desktopAutomationNode) bool { return n.Label == "新建标签" })
+	a.createTerminalConversation(t, window, model, "Terminal conversation A")
+	a.pressPaneMenuItem(t, window, "新建终端")
+	terminal := a.waitNode(t, window, func(n desktopAutomationNode) bool {
+		return n.Role == "group" && n.Label == "终端"
+	})
+	a.waitFocusedNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "group" && n.Label == "终端" })
 	// 3. 等 shell 提示符出现后输入命令并回车：算术展开让输出行和命令回显不同，只有真实输出才含 native-42。
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.Key == terminal.Key && strings.Contains(n.Value, "$")
+		return n.ID == terminal.ID && strings.Contains(n.Value, "$")
 	})
 	a.call(t, "input", map[string]any{"window": window, "events": []map[string]any{{"type": "text", "text": "echo native-$((40+2))"}}}, nil)
 	a.call(t, "input", map[string]any{"window": window, "events": []map[string]any{{"type": "key", "key": "Enter"}}}, nil)
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.Key == terminal.Key && strings.Contains(n.Value, "native-42")
+		return n.ID == terminal.ID && strings.Contains(n.Value, "native-42")
 	})
 	a.capture(t, window, "terminal")
-	// 3b. 退出 shell 后终端右下角出现「重新启动」；点击后同一个标签里重新出现提示符，旧输出不在了。
+	// 3b. 退出 shell 后终端工具栏出现「重启终端」；点击后同一个标签里重新出现提示符，旧输出不在了。
 	a.typeText(t, window, "exit")
 	a.pressKey(t, window, "Enter")
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.Key == terminal.Key && strings.Contains(n.Value, "进程已退出")
+		return n.ID == terminal.ID && strings.Contains(n.Value, "进程已退出")
 	})
 	a.capture(t, window, "terminal-exited")
-	a.press(t, window, "重新启动")
+	a.press(t, window, "重启终端")
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.Key == terminal.Key && strings.Contains(n.Value, "$") && !strings.Contains(n.Value, "native-42") && !strings.Contains(n.Value, "进程已退出")
+		return n.ID == terminal.ID && strings.Contains(n.Value, "$") && !strings.Contains(n.Value, "native-42") && !strings.Contains(n.Value, "进程已退出")
 	})
-	if slices.ContainsFunc(a.getNodes(t, window), func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "重新启动" }) {
+	if slices.ContainsFunc(a.getNodes(t, window), func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "重启终端" }) {
 		t.Fatal("restart button is still shown for the running terminal")
 	}
 	a.capture(t, window, "terminal-restarted")
 	// 4. 新建第二个标签后关闭第一个（不是最后一个）：应用仍然存活，只剩第二个标签。
-	a.press(t, window, "新建终端")
+	a.pressPaneMenuItem(t, window, "新建终端")
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.Role == "group" && fmt.Sprint(n.Key) == "terminal-2" && n.Label == "终端"
+		return n.Role == "group" && n.Label == "终端" && n.ID != terminal.ID
 	})
 	// 两个标签的位置相同，第二个标题带「 (2)」，第一个不带。
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.Role == "button" && strings.HasPrefix(n.Label, "local · ") && strings.HasSuffix(n.Label, " (2)")
+		return n.Role == "button" && !strings.HasPrefix(n.Label, "local  ") && strings.HasSuffix(n.Label, " (2)")
 	})
 	a.capture(t, window, "terminal-two-tabs")
 	// 关闭按钮按标签顺序出现在原生树里，第一个属于第一个标签。
@@ -1501,7 +1605,7 @@ func TestDesktopGUITerminal(t *testing.T) {
 	}
 	a.call(t, "act", map[string]any{"window": window, "id": closeButtons[0].ID, "action": "press"}, nil)
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.Role == "group" && fmt.Sprint(n.Key) == "terminal-2" && n.Label == "终端"
+		return n.Role == "group" && n.Label == "终端" && n.ID != terminal.ID
 	})
 	// 5. 再取一次原生树：窗口仍能响应，第一个终端已消失，只剩一个关闭按钮。
 	a.call(t, "idle", map[string]any{"window": window, "timeout": 5000}, nil)
@@ -1509,9 +1613,9 @@ func TestDesktopGUITerminal(t *testing.T) {
 	remainingTerminals, remainingCloseButtons := 0, 0
 	for _, node := range tabsTree.Nodes {
 		switch {
-		case node.Role == "group" && fmt.Sprint(node.Key) == "terminal-1":
+		case node.ID == terminal.ID:
 			t.Fatal("closed first terminal is still shown")
-		case node.Role == "group" && strings.HasPrefix(fmt.Sprint(node.Key), "terminal-") && node.Label == "终端":
+		case node.Role == "group" && node.Label == "终端":
 			remainingTerminals++
 		case node.Role == "button" && node.Label == "关闭终端":
 			remainingCloseButtons++
@@ -1521,20 +1625,65 @@ func TestDesktopGUITerminal(t *testing.T) {
 		t.Fatalf("terminals = %d, close buttons = %d", remainingTerminals, remainingCloseButtons)
 	}
 	a.capture(t, window, "terminal-first-closed")
-	// 6. Ctrl+` 对应的「视图 › 打开或聚焦终端」：Dock 关着时打开它并把焦点交给终端标签。
-	// 手测：在真实键盘上按 Ctrl+`，终端有焦点和没有焦点时都应打开或聚焦终端（自动化只能走菜单，按键由 GTK 加速键处理）。
-	a.press(t, window, "终端")
-	deadline := time.Now().Add(e2eTimeout)
-	for slices.ContainsFunc(a.getNodes(t, window), func(n desktopAutomationNode) bool { return fmt.Sprint(n.Key) == "terminal-2" }) {
-		if time.Now().After(deadline) {
-			t.Fatal("terminal dock did not close")
-		}
-		time.Sleep(40 * time.Millisecond)
-	}
+	// 6. 分屏后两侧都可见；离开再回来，同一标签接着使用原来的 shell。
+	a.pressPaneMenuItem(t, window, "向右分屏")
+	composer := a.waitNode(t, window, func(n desktopAutomationNode) bool { return fmt.Sprint(n.Key) == "composer-text" })
+	a.waitNode(t, window, func(n desktopAutomationNode) bool {
+		return n.Role == "group" && n.Label == "终端" && strings.Contains(n.Value, "$") &&
+			n.Bounds.X >= composer.Bounds.X+composer.Bounds.Width
+	})
 	if _, err := a.request("menu", map[string]any{"window": window, "path": []string{"视图", "打开或聚焦终端"}}); err != nil {
 		t.Fatal(err)
 	}
-	a.waitFocusedKey(t, window, "terminal-2")
+	a.waitFocusedNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "group" && n.Label == "终端" })
+	a.typeText(t, window, "echo pane-pid-$$")
+	a.pressKey(t, window, "Enter")
+	pidPattern := regexp.MustCompile(`pane-pid-(\d+)`)
+	pid := pidPattern.FindStringSubmatch(a.waitNode(t, window, func(n desktopAutomationNode) bool {
+		return n.Role == "group" && n.Label == "终端" && pidPattern.MatchString(n.Value)
+	}).Value)[1]
+	a.capture(t, window, "dark-conversation-left-terminal-right")
+	a.press(t, window, "Terminal conversation B")
+	a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "text" && n.Label == "Terminal conversation B" })
+	a.waitNodeAbsent(t, window, func(n desktopAutomationNode) bool { return n.Label == "关闭终端" })
+	a.press(t, window, "Terminal conversation A")
+	terminal = a.waitNode(t, window, func(n desktopAutomationNode) bool {
+		return n.Role == "group" && n.Label == "终端" && strings.Contains(n.Value, "pane-pid-"+pid)
+	})
+	a.call(t, "act", map[string]any{"window": window, "id": terminal.ID, "action": "focus"}, nil)
+	a.typeText(t, window, "echo returned-pid-$$")
+	a.pressKey(t, window, "Enter")
+	a.waitNode(t, window, func(n desktopAutomationNode) bool {
+		return n.ID == terminal.ID && strings.Contains(n.Value, "returned-pid-"+pid)
+	})
+}
+
+// createTerminalConversation 在草稿中发送第一条消息，等待真实对话的标签组可用。
+func (a *desktopAutomation) createTerminalConversation(t *testing.T, window int, model *e2eModel, title string) {
+	t.Helper()
+	a.setText(t, window, "composer-text", title)
+	a.press(t, window, "发送")
+	request := model.next(t)
+	if text := getModelLastUserText(request.body); text != title {
+		t.Fatalf("model received %q, want %q", text, title)
+	}
+	request.reply <- e2eModelReply{text: "Shell and chat share this workspace."}
+	a.waitLabel(t, window, "新建标签")
+	a.waitLabel(t, window, "Shell and chat share this workspace.")
+}
+
+// pressPaneMenuItem 从标签组菜单触发指定操作。
+func (a *desktopAutomation) pressPaneMenuItem(t *testing.T, window int, label string) {
+	t.Helper()
+	trigger := "新建标签"
+	if label == "向右分屏" || label == "向下分屏" {
+		trigger = "分屏"
+	}
+	a.press(t, window, trigger)
+	item := a.waitNode(t, window, func(n desktopAutomationNode) bool {
+		return n.Role == "menuItem" && n.Label == label && !slices.Contains(n.States, "disabled")
+	})
+	a.call(t, "act", map[string]any{"window": window, "id": item.ID, "action": "press"}, nil)
 }
 
 // severableProxy 是桌面和 serve 之间的 TCP 转发：Sever 切断全部已建立的连接并拒绝新连接，Restore 之后新连接重新转发。
@@ -1668,15 +1817,16 @@ func TestDesktopGUITerminalReconnect(t *testing.T) {
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
 		return n.Role == "popUpButton" && fmt.Sprint(n.Key) == "model" && !slices.Contains(n.States, "disabled")
 	})
-	a.press(t, window, "终端")
+	a.createTerminalConversation(t, window, model, "Terminal reconnect conversation")
+	a.pressPaneMenuItem(t, window, "新建终端")
 	terminal := a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.Role == "group" && strings.HasPrefix(fmt.Sprint(n.Key), "terminal-") && n.Label == "终端"
+		return n.Role == "group" && n.Label == "终端"
 	})
 	a.call(t, "act", map[string]any{"window": window, "id": terminal.ID, "action": "focus"}, nil)
 	a.call(t, "idle", map[string]any{"window": window, "timeout": 5000}, nil)
 	screenHas := func(texts ...string) func(desktopAutomationNode) bool {
 		return func(n desktopAutomationNode) bool {
-			return n.Key == terminal.Key && !slices.ContainsFunc(texts, func(text string) bool { return !strings.Contains(n.Value, text) })
+			return n.ID == terminal.ID && !slices.ContainsFunc(texts, func(text string) bool { return !strings.Contains(n.Value, text) })
 		}
 	}
 	// 2. 记下 shell 的进程号，再发一条断线期间才会有输出的命令。
@@ -1685,7 +1835,7 @@ func TestDesktopGUITerminalReconnect(t *testing.T) {
 	a.pressKey(t, window, "Enter")
 	pidPattern := regexp.MustCompile(`pid-(\d+)`)
 	shellPID := pidPattern.FindStringSubmatch(a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.Key == terminal.Key && pidPattern.MatchString(n.Value)
+		return n.ID == terminal.ID && pidPattern.MatchString(n.Value)
 	}).Value)[1]
 	a.typeText(t, window, "echo begin-$((6*7)); sleep 4; echo gap-$((6*7))")
 	a.pressKey(t, window, "Enter")
@@ -1706,7 +1856,7 @@ func TestDesktopGUITerminalReconnect(t *testing.T) {
 	a.waitNode(t, window, screenHas("again-"+shellPID))
 	terminals := 0
 	for _, node := range a.getNodes(t, window) {
-		if node.Role == "group" && strings.HasPrefix(fmt.Sprint(node.Key), "terminal-") && node.Label == "终端" {
+		if node.Role == "group" && node.Label == "终端" {
 			terminals++
 		}
 	}
@@ -1723,7 +1873,7 @@ func TestDesktopGUITerminalReconnect(t *testing.T) {
 	a.waitNode(t, window, func(n desktopAutomationNode) bool { return fmt.Sprint(n.Key) == "command-reset-terminal" })
 	a.pressKey(t, window, "Enter")
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.Key == terminal.Key && strings.Contains(n.Value, "$") && !strings.Contains(n.Value, "gap-42") && !strings.Contains(n.Value, "pid-")
+		return n.ID == terminal.ID && strings.Contains(n.Value, "$") && !strings.Contains(n.Value, "gap-42") && !strings.Contains(n.Value, "pid-")
 	})
 	a.capture(t, window, "terminal-reset")
 }
@@ -1749,12 +1899,13 @@ func TestDesktopGUIConversationSwitch(t *testing.T) {
 			for _, name := range []string{"A", "B"} {
 				if name == "B" {
 					a.press(t, window, "新对话")
+					a.waitNodeAbsent(t, window, func(n desktopAutomationNode) bool { return fmt.Sprint(n.Key) == "pane-new" })
 				}
 				a.setText(t, window, "composer-text", "native target "+name)
 				a.press(t, window, "发送")
 				model.next(t).reply <- e2eModelReply{text: "initial target " + name}
 				a.waitNode(t, window, func(n desktopAutomationNode) bool {
-					return strings.Contains(n.Description, "default · idle · completed")
+					return completedDefaultAgent(n)
 				})
 			}
 			senderA, stopA := newE2ERuntimeClient(t, config)
@@ -1856,6 +2007,94 @@ func TestDesktopGUIConversationSwitch(t *testing.T) {
 			a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "text" && strings.Contains(n.Label, "A-followup") })
 		})
 	}
+	t.Run("restart_preserves_layout_and_pty", func(t *testing.T) {
+		t.Setenv("SHELL", "/bin/sh")
+		model := newE2EModel(t)
+		config := writeDesktopE2EConfig(t, model.server.URL)
+		process, a, window := startDesktopGUI(t, binary, config)
+		a.waitNode(t, window, func(n desktopAutomationNode) bool {
+			return n.Role == "popUpButton" && fmt.Sprint(n.Key) == "model" && !slices.Contains(n.States, "disabled")
+		})
+		const title = "Restore workspace with PTY"
+		a.createTerminalConversation(t, window, model, title)
+		a.pressPaneMenuItem(t, window, "新建终端")
+		a.waitFocusedNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "group" && n.Label == "终端" })
+		a.pressPaneMenuItem(t, window, "向右分屏")
+		a.waitFocusedNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "group" && n.Label == "终端" })
+		a.typeText(t, window, "echo before-restart-$$")
+		a.pressKey(t, window, "Enter")
+		pattern := regexp.MustCompile(`before-restart-(\d+)`)
+		before := a.waitNode(t, window, func(n desktopAutomationNode) bool {
+			return n.Role == "group" && n.Label == "终端" && pattern.MatchString(n.Value)
+		})
+		pid := pattern.FindStringSubmatch(before.Value)[1]
+		client, stop := newE2ERuntimeClient(t, config)
+		defer stop()
+		if err := client.SubscribeTerminals(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		waitTerminalID := func() string {
+			t.Helper()
+			deadline := time.After(e2eTimeout)
+			for {
+				select {
+				case event := <-client.Events():
+					if list, ok := event.(*runtimeclient.TerminalsChanged); ok && len(list.Terminals) == 1 {
+						return list.Terminals[0].TerminalID
+					}
+				case <-deadline:
+					t.Fatal("serve did not list the terminal")
+				}
+			}
+		}
+		terminalID := waitTerminalID()
+		a.capture(t, window, "before-restart")
+		a.call(t, "menu", map[string]any{"path": desktopQuitMenuPath()}, nil)
+		select {
+		case <-process.exited:
+			if process.exitErr != nil {
+				t.Fatal(process.exitErr)
+			}
+		case <-time.After(e2eTimeout):
+			t.Fatal("first desktop did not quit")
+		}
+		// 只重启桌面进程，沿用原配置目录及仍提供 PTY 的 serve。
+		_, a, window = startDesktopGUI(t, binary, config)
+		a.press(t, window, title)
+		after := a.waitNode(t, window, func(n desktopAutomationNode) bool {
+			return n.Role == "group" && n.Label == "终端" && strings.Contains(n.Value, "before-restart-"+pid)
+		})
+		composer := a.waitNode(t, window, func(n desktopAutomationNode) bool { return fmt.Sprint(n.Key) == "composer-text" })
+		if after.Bounds.X != before.Bounds.X || composer.Bounds.X+composer.Bounds.Width > after.Bounds.X {
+			t.Fatalf("split did not survive restart: terminal %v → %v, composer %v", before.Bounds, after.Bounds, composer.Bounds)
+		}
+		a.waitNode(t, window, func(n desktopAutomationNode) bool {
+			return fmt.Sprint(n.Key) == "terminal-reset" && !slices.Contains(n.States, "disabled")
+		})
+		a.clickNode(t, window, after, "")
+		a.waitFocusedNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "group" && n.Label == "终端" })
+		a.typeText(t, window, "echo after-restart-$$")
+		a.pressKey(t, window, "Enter")
+		a.waitNode(t, window, func(n desktopAutomationNode) bool {
+			return n.ID == after.ID && strings.Contains(n.Value, "after-restart-"+pid)
+		})
+		if err := client.UnsubscribeTerminals(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.SubscribeTerminals(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := waitTerminalID(); got != terminalID {
+			t.Fatalf("terminal ID changed: %s → %s", terminalID, got)
+		}
+		a.capture(t, window, "restored-layout")
+	})
+}
+
+// completedDefaultAgent 使用会话行身份和独立状态，不锁定显示分隔符。
+func completedDefaultAgent(n desktopAutomationNode) bool {
+	return strings.HasPrefix(n.Label, "Session ") && strings.Contains(n.Description, "default") &&
+		strings.Contains(n.Description, "idle") && strings.Contains(n.Description, "completed")
 }
 
 // getNodes 读取当前窗口的无障碍树节点。
@@ -2023,7 +2262,7 @@ func TestDesktopGUIConversationActions(t *testing.T) {
 	}{
 		{"sidebar right click", func() {
 			a.rightClickNode(t, window, func(n desktopAutomationNode) bool {
-				return n.Role == "button" && fmt.Sprint(n.Key) == string(conversation.ID)
+				return n.Role == "button" && fmt.Sprint(n.Key) == "{local "+string(conversation.ID)+"}"
 			})
 		}, []string{"重命名", "分叉", "归档", "删除"}, []string{"导出 Markdown"}},
 		{"title menu", func() { a.openTitleMenu(t, window) }, []string{"重命名", "分叉", "导出 Markdown", "归档", "删除"}, nil},
@@ -2083,7 +2322,7 @@ func TestDesktopGUIConversationActions(t *testing.T) {
 	}
 }
 
-// TestDesktopGUIAlignment 检查对话列右侧操作图标的右缘在一条线上，以及设置页文字按钮和上一行文字同在对齐线上。
+// TestDesktopGUIAlignment 检查消息操作与正文左缘对齐，以及设置页文字按钮和上一行文字同在对齐线上。
 func TestDesktopGUIAlignment(t *testing.T) {
 	if runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
 		t.Skip("run with xvfb-run or a graphical session")
@@ -2102,42 +2341,13 @@ func TestDesktopGUIAlignment(t *testing.T) {
 	a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "复制结果" })
 	a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "从这里分叉" })
 	a.capture(t, window, "alignment")
-	// 2. 两个调试按钮与标题栏右缘对齐；用户卡片的分叉按钮留在卡片右上角的内缩操作条。
-	rightEdges := map[string][]float64{}
-	var titleMenu *desktopAutomationNode
-	nodes := a.getNodes(t, window)
-	for index, node := range nodes {
-		if node.Role != "button" || node.Bounds.X < 500 {
-			continue
-		}
-		switch node.Label {
-		case "对话操作":
-			if titleMenu == nil || node.Bounds.X > titleMenu.Bounds.X {
-				titleMenu = &nodes[index]
-			}
-		case "调试信息", "从这里分叉":
-			rightEdges[node.Label] = append(rightEdges[node.Label], node.Bounds.X+node.Bounds.Width)
-		}
-	}
-	if titleMenu == nil {
-		t.Fatal("title menu button missing")
-	}
-	reference := titleMenu.Bounds.X + titleMenu.Bounds.Width
-	// 用户卡片右缘与标题栏共用消息列；操作条内缩 8px，卡片和操作条各有 1px 边框。
-	for _, label := range []string{"调试信息", "从这里分叉"} {
-		if len(rightEdges[label]) < 1 {
-			t.Fatalf("no %q button in the conversation column: %v", label, rightEdges)
-		}
-	}
-	for label, edges := range rightEdges {
-		want := reference
-		if label == "从这里分叉" {
-			want -= 8 + 1 + 1
-		}
-		for _, edge := range edges {
-			if math.Abs(edge-want) > 1 {
-				t.Errorf("%q right edge %.1f, want %.1f: %v", label, edge, want, rightEdges)
-			}
+	// 2. 用户与助手的操作从正文左缘排起；分叉与调试分别紧跟对应的复制按钮。
+	for _, row := range []struct{ title, copy, action string }{{"alignment check", "复制消息", "从这里分叉"}, {"alignment final reply", "复制结果", "调试信息"}} {
+		text := a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "text" && n.Label == row.title })
+		copy := a.waitLabel(t, window, row.copy)
+		action := a.waitLabel(t, window, row.action)
+		if copy.Bounds.X != text.Bounds.X || action.Bounds.Y != copy.Bounds.Y || action.Bounds.X != copy.Bounds.X+copy.Bounds.Width+4 {
+			t.Fatalf("%q alignment: text=%+v copy=%+v next=%+v", row.title, text.Bounds, copy.Bounds, action.Bounds)
 		}
 	}
 	// 3. 设置页「通用」：各设置行的标题文字在同一条左对齐线上，右侧控件（分段、下拉、开关、按钮）右缘在同一条线上。
@@ -2204,6 +2414,16 @@ func writeDesktopWorkLocationFixtures(t *testing.T, config string) string {
 // writeDesktopWindowPreferences 给本测试的桌面写窗口尺寸偏好；窄窗口时侧栏和右 Dock 保存为关闭，免得启动时遮住内容。
 func writeDesktopWindowPreferences(t *testing.T, config string, width, height int, docksOpen bool) {
 	t.Helper()
+	workspace := `"sidebar_width":240`
+	if !docksOpen {
+		workspace += `,"sidebar_open":false,"right":{"open":false,"active_panel":"agent"}`
+	}
+	preferences := fmt.Sprintf(`{"width":%d,"height":%d,"workspace":{%s}}`, width, height, workspace)
+	writeDesktopPreferences(t, config, preferences)
+}
+
+func writeDesktopPreferences(t *testing.T, config, preferences string) {
+	t.Helper()
 	appData := filepath.Join(filepath.Dir(config), ".config", "OpenVaala")
 	if runtime.GOOS == "darwin" {
 		appData = filepath.Join(filepath.Dir(config), "Library", "Application Support", "OpenVaala")
@@ -2211,11 +2431,6 @@ func writeDesktopWindowPreferences(t *testing.T, config string, width, height in
 	if err := os.MkdirAll(appData, 0700); err != nil {
 		t.Fatal(err)
 	}
-	workspace := `"sidebar_width":240`
-	if !docksOpen {
-		workspace += `,"sidebar_open":false,"right":{"open":false,"active_panel":"agent"}`
-	}
-	preferences := fmt.Sprintf(`{"width":%d,"height":%d,"workspace":{%s}}`, width, height, workspace)
 	if err := os.WriteFile(filepath.Join(appData, "preferences.json"), []byte(preferences), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -2301,6 +2516,36 @@ func (a *desktopAutomation) waitTopmostPopup(t *testing.T, window, want int) des
 	}
 }
 
+// selectOptionRows 从当前浮层的滚动列表读取选项与分组标题，不含搜索框。
+func (a *desktopAutomation) selectOptionRows(t *testing.T, window int, popup desktopAutomationNode) []desktopAutomationNode {
+	t.Helper()
+	nodes := a.getNodes(t, window)
+	var rows []desktopAutomationNode
+	for _, list := range nodes {
+		if list.Parent != popup.ID || list.Role != "scroll" {
+			continue
+		}
+		for _, n := range nodes {
+			if n.Parent == list.ID && (n.Role == "listItem" || n.Role == "group" && slices.Contains(n.Actions, "press")) {
+				rows = append(rows, n)
+			}
+		}
+	}
+	return rows
+}
+
+// selectOptionRow 按标签定位浮层中可按下的选项。
+func (a *desktopAutomation) selectOptionRow(t *testing.T, window int, popup desktopAutomationNode, label string) desktopAutomationNode {
+	t.Helper()
+	for _, n := range a.selectOptionRows(t, window, popup) {
+		if n.Label == label && slices.Contains(n.Actions, "press") {
+			return n
+		}
+	}
+	t.Fatalf("popup %s lacks selectable option %q", popup.ID, label)
+	return desktopAutomationNode{}
+}
+
 // listSelectOptions 打开指定键的下拉，返回选项文字（不含搜索框），再按 Esc 关闭。
 func (a *desktopAutomation) listSelectOptions(t *testing.T, window int, key string) []string {
 	t.Helper()
@@ -2311,10 +2556,8 @@ func (a *desktopAutomation) listSelectOptions(t *testing.T, window int, key stri
 	a.call(t, "act", map[string]any{"window": window, "id": node.ID, "action": "press"}, nil)
 	popup := a.waitTopmostPopup(t, window, popupsBefore+1)
 	labels := []string{}
-	for _, candidate := range a.getNodes(t, window) {
-		if candidate.Parent == popup.ID && candidate.Label != "" && candidate.Role != "textField" {
-			labels = append(labels, candidate.Label)
-		}
+	for _, candidate := range a.selectOptionRows(t, window, popup) {
+		labels = append(labels, candidate.Label)
 	}
 	a.pressKey(t, window, "Escape")
 	deadline := time.Now().Add(e2eTimeout)
@@ -2479,19 +2722,19 @@ func TestDesktopGUIWorkLocation(t *testing.T) {
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
 		return n.Role == "textField" && fmt.Sprint(n.Key) == "new-directory" && n.Value == alpha
 	})
-	// 4. 创建对话后，标题栏、工具栏和侧栏都显示 Executor 和目录名。
+	// 4. 创建对话后，标题栏只显示目录名，工作位置底栏保留 Executor。
 	a.sendDesktopMessage(t, window, "work location create")
 	model.next(t).reply <- e2eModelReply{text: "work location reply"}
 	a.waitNode(t, window, func(n desktopAutomationNode) bool { return strings.Contains(n.Label, "work location reply") })
 	titleButton := a.waitNode(t, window, func(n desktopAutomationNode) bool {
 		return n.Role == "button" && fmt.Sprint(n.Key) == "title-work-location"
 	})
-	// 标题栏按钮的悬停说明是完整的 Executor 和目录；侧栏行的第二行是「目录名 · 相对时间」。
+	// 标题栏按钮只显示目录名，悬停说明给出完整路径；侧栏显示时间和完整目录。
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.ID == titleButton.ID && n.Description == "sandbox · "+alpha
+		return n.ID == titleButton.ID && n.Description == "alpha\n"+alpha
 	})
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.Role == "button" && n.Label == "work location create" && strings.HasPrefix(n.Description, "alpha · ")
+		return n.Role == "button" && n.Label == "work location create" && n.Description == "刚刚\n"+alpha
 	})
 	a.capture(t, window, "new-conversation-created")
 	client, stop := newE2ERuntimeClient(t, config)
@@ -2525,7 +2768,7 @@ func TestDesktopGUIWorkLocation(t *testing.T) {
 	a.press(t, window, "MCP")
 	// 失败的服务一行，悬停说明是失败原因（状态点和状态文字在截图里核对）。
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.Label == "broken" && strings.Contains(n.Description, "/nonexistent")
+		return n.Label == "broken@local" && strings.Contains(n.Description, "/nonexistent")
 	})
 	a.capture(t, window, "location-dialog-mcp")
 	a.press(t, window, "Skill")
@@ -2542,7 +2785,7 @@ func TestDesktopGUIWorkLocation(t *testing.T) {
 		return n.Role == "status" && strings.HasPrefix(n.Label, "工作位置已保存")
 	})
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.ID == titleButton.ID && strings.HasPrefix(n.Description, "local · ")
+		return n.ID == titleButton.ID && !strings.Contains(n.Description, "sandbox") && !strings.Contains(n.Description, "local  ")
 	})
 	for slices.ContainsFunc(a.getNodes(t, window), func(n desktopAutomationNode) bool { return n.ID == dialog.ID }) {
 		time.Sleep(30 * time.Millisecond)
@@ -2591,7 +2834,11 @@ func TestDesktopGUIComposerToolbar(t *testing.T) {
 			if _, err := a.request("idle", map[string]any{"window": window, "timeout": 500}); err != nil && !strings.Contains(err.Error(), "timeout") {
 				t.Fatal(err)
 			}
+			modelTrigger := a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "popUpButton" && n.Key == "model" })
+			a.sendInput(t, window, map[string]any{"type": "pointerMove", "x": 1, "y": 1})
 			a.capture(t, window, "toolbar")
+			a.sendInput(t, window, map[string]any{"type": "pointerMove", "x": modelTrigger.Bounds.X + modelTrigger.Bounds.Width/2, "y": modelTrigger.Bounds.Y + modelTrigger.Bounds.Height/2})
+			a.capture(t, window, "toolbar-hover")
 			// 工具栏上的控件：左侧添加图片，右侧模型、推理强度或「更多」、工作位置、发送。
 			var controls []desktopAutomationNode
 			for _, node := range a.getNodes(t, window) {
@@ -2710,6 +2957,12 @@ func (a *desktopAutomation) pressSidebarView(t *testing.T, window int, label str
 // waitFocusedKey 等待键盘焦点落在指定键的控件上；树的 focus 字段是当前有键盘焦点的控件 ID。
 func (a *desktopAutomation) waitFocusedKey(t *testing.T, window int, key string) {
 	t.Helper()
+	a.waitFocusedNode(t, window, func(n desktopAutomationNode) bool { return fmt.Sprint(n.Key) == key })
+}
+
+// waitFocusedNode 等待焦点进入指定的原生控件。
+func (a *desktopAutomation) waitFocusedNode(t *testing.T, window int, match func(desktopAutomationNode) bool) {
+	t.Helper()
 	deadline := time.Now().Add(e2eTimeout)
 	for {
 		var tree struct {
@@ -2718,7 +2971,7 @@ func (a *desktopAutomation) waitFocusedKey(t *testing.T, window int, key string)
 		}
 		a.call(t, "tree", map[string]any{"window": window}, &tree)
 		for _, node := range tree.Nodes {
-			if fmt.Sprint(node.Key) == key && node.ID == tree.Focus {
+			if node.ID == tree.Focus && match(node) {
 				return
 			}
 		}
@@ -2729,7 +2982,7 @@ func (a *desktopAutomation) waitFocusedKey(t *testing.T, window int, key string)
 					focused = fmt.Sprintf("%s %q key=%v", node.Role, node.Label, node.Key)
 				}
 			}
-			t.Fatalf("keyboard focus did not reach %q (focus=%s %s)", key, tree.Focus, focused)
+			t.Fatalf("焦点未到达目标控件：%s %s", tree.Focus, focused)
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
@@ -2743,7 +2996,7 @@ func (a *desktopAutomation) waitConversationTitle(t *testing.T, window int, titl
 	})
 }
 
-// TestDesktopGUIConversationList 检查对话列表：归档后在侧栏「归档」里恢复；标题栏点击改名（Enter 保存、Esc 取消、失焦保存）；搜索的清除按钮、Esc 清空以及上下键加 Enter 打开。
+// TestDesktopGUIConversationList 检查对话列表：归档后在侧栏「归档」里恢复；标题栏点击改名（Enter 保存、Esc 取消、失焦保存）；搜索弹窗的输入、清空、方向键和 Enter 打开。
 func TestDesktopGUIConversationList(t *testing.T) {
 	if runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
 		t.Skip("run with xvfb-run or a graphical session")
@@ -2759,6 +3012,7 @@ func TestDesktopGUIConversationList(t *testing.T) {
 	for _, name := range []string{"list alpha", "list beta"} {
 		if name == "list beta" {
 			a.press(t, window, "新对话")
+			a.waitLabel(t, window, "想一起完成什么？")
 		}
 		a.sendDesktopMessage(t, window, name)
 		model.next(t).reply <- e2eModelReply{text: name + " reply"}
@@ -2775,7 +3029,7 @@ func TestDesktopGUIConversationList(t *testing.T) {
 	a.dismissToast(t, window, "已归档")
 	a.capture(t, window, "conversation-list")
 	a.pressSidebarView(t, window, "显示归档")
-	// 标题栏和其他面板一致：标题在 x=12，两个 28 见方的图标靠右、36 高。
+	// 标题栏和其他面板一致：标题在 x=12，22pt 的栏内按钮靠右。
 	archivedTitle := a.waitNode(t, window, func(n desktopAutomationNode) bool {
 		return n.Role == "text" && n.Label == "归档" && n.Bounds.X < 100
 	})
@@ -2783,7 +3037,7 @@ func TestDesktopGUIConversationList(t *testing.T) {
 	plus := a.waitNode(t, window, func(n desktopAutomationNode) bool {
 		return n.Role == "button" && n.Label == "新对话" && n.Bounds.X < 300
 	})
-	if archivedTitle.Bounds.X != 12 || toggle.Bounds.Width != 28 || plus.Bounds.Width != 28 || plus.Bounds.X <= toggle.Bounds.X || toggle.Bounds.Y != plus.Bounds.Y {
+	if archivedTitle.Bounds.X != 12 || toggle.Bounds.Width != 22 || plus.Bounds.Width != 22 || plus.Bounds.X <= toggle.Bounds.X || toggle.Bounds.Y != plus.Bounds.Y {
 		t.Fatalf("sidebar header layout: title=%+v toggle=%+v plus=%+v", archivedTitle.Bounds, toggle.Bounds, plus.Bounds)
 	}
 	a.waitSidebarRow(t, window, "list alpha", true)
@@ -2831,25 +3085,22 @@ func TestDesktopGUIConversationList(t *testing.T) {
 	a.waitConversationTitle(t, window, "blur saved")
 	a.waitSidebarRow(t, window, "blur saved", true)
 	a.dismissToast(t, window, "已重命名")
-	// 5. 搜索：输入后出现清除按钮、列表只剩匹配项；上下键移动高亮，Enter 打开；Esc 清空。
-	a.waitConversationTitle(t, window, "blur saved")
-	a.focusTextField(t, window, "conversation-search")
-	a.typeText(t, window, "beta")
-	a.waitSidebarRow(t, window, "blur saved", false)
-	a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "清除搜索" })
+	// 5. 搜索弹窗只列出匹配项；键盘打开结果，重新打开时保留搜索词。
+	a.press(t, window, "搜索对话")
+	a.waitFocusedKey(t, window, "term")
+	a.setText(t, window, "term", "beta")
+	a.waitNode(t, window, func(n desktopAutomationNode) bool {
+		return n.Label == "list beta" && n.Role == "button" && n.Parent != ""
+	})
+	a.waitNodeAbsent(t, window, func(n desktopAutomationNode) bool { return n.Label == "blur saved" && n.Role == "button" })
 	a.pressKey(t, window, "Down")
 	a.pressKey(t, window, "Enter")
 	a.waitConversationTitle(t, window, "list beta")
-	a.focusTextField(t, window, "conversation-search")
+	a.press(t, window, "搜索对话")
+	a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Key == "term" && n.Value == "beta" })
+	a.setText(t, window, "term", "")
+	a.waitLabel(t, window, "输入关键词搜索对话")
 	a.pressKey(t, window, "Escape")
-	a.waitSidebarRow(t, window, "blur saved", true)
-	a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.Role == "textField" && fmt.Sprint(n.Key) == "conversation-search" && n.Value == ""
-	})
-	// 清除按钮：再输入一次，点它清空。
-	a.typeText(t, window, "zzz")
-	clearButton := a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "清除搜索" })
-	a.clickNode(t, window, clearButton, "")
 	a.waitSidebarRow(t, window, "blur saved", true)
 	a.capture(t, window, "search-cleared")
 }
@@ -2876,7 +3127,7 @@ func TestDesktopGUIRightPanels(t *testing.T) {
 			return strings.HasPrefix(n.Label, fmt.Sprintf("answer %d", index+1))
 		})
 		a.waitNode(t, window, func(n desktopAutomationNode) bool {
-			return strings.Contains(n.Description, "default · idle · completed")
+			return completedDefaultAgent(n)
 		})
 	}
 	// 3. 上下文面板：事实行 28 一档，原始数据默认收起，点开后展开。
@@ -2890,18 +3141,18 @@ func TestDesktopGUIRightPanels(t *testing.T) {
 		}
 	}
 	for index := 1; index < len(labels); index++ {
-		if got := positions[labels[index]] - positions[labels[index-1]]; got != 28 {
+		if got := positions[labels[index]] - positions[labels[index-1]]; got < 27.5 || got > 28.5 {
 			t.Fatalf("context fact rows %q → %q are %.1f apart, want 28: %v", labels[index-1], labels[index], got, positions)
 		}
 	}
-	raw := a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "disclosure" && n.Label == "原始数据" })
-	if slices.Contains(raw.States, "expanded") {
-		t.Fatal("raw context data is expanded by default")
+	raw := a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "radio" && n.Label == "原始数据" })
+	if slices.Contains(raw.States, "checked") {
+		t.Fatal("raw context data is selected by default")
 	}
 	a.capture(t, window, "context-panel")
-	a.call(t, "act", map[string]any{"window": window, "id": raw.ID, "action": "press"}, nil)
+	a.clickNode(t, window, raw, "")
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.Role == "disclosure" && n.Label == "原始数据" && slices.Contains(n.States, "expanded")
+		return n.Role == "radio" && n.Label == "原始数据" && slices.Contains(n.States, "checked")
 	})
 	// 4. RPC 面板：筛选框一行两个、方向和操作按钮另一行，右 Dock 默认 360 宽，输入框不窄于 120。
 	a.press(t, window, "RPC")
@@ -3045,7 +3296,7 @@ func TestDesktopGUISettingsPages(t *testing.T) {
 		a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == label })
 	}
 	a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "返回对话" })
-	if _, found := a.findNodeByKey(t, window, "textField", "conversation-search"); found {
+	if _, found := a.findNodeByKey(t, window, "button", "sidebar-search"); found {
 		t.Fatal("conversation list is shown while settings are open")
 	}
 	a.capture(t, window, "settings-general")
@@ -3066,6 +3317,19 @@ func TestDesktopGUISettingsPages(t *testing.T) {
 		}
 		a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "重载配置" })
 		a.capture(t, window, "settings-"+page.nav)
+		if page.nav == "模型服务" {
+			provider := a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Key == "provider:local" })
+			a.sendInput(t, window, map[string]any{"type": "pointerMove", "x": provider.Bounds.X + 2, "y": provider.Bounds.Y + provider.Bounds.Height/2})
+			a.capture(t, window, "provider-hover")
+			label := a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "text" && n.Label == "全局默认模型" })
+			a.sendInput(t, window, map[string]any{"type": "pointerMove", "x": label.Bounds.X + 2, "y": label.Bounds.Y + label.Bounds.Height/2})
+			a.capture(t, window, "default-model")
+			trigger := a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "popUpButton" && n.Key == "global-default" })
+			a.clickNode(t, window, trigger, "")
+			a.waitTopmostPopup(t, window, 1)
+			a.capture(t, window, "default-model-options")
+			a.pressKey(t, window, "Escape")
+		}
 	}
 	// 4. Skill 页的项点开才有详情，原始数据默认收起。
 	a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "display-check" })
@@ -3086,7 +3350,7 @@ func TestDesktopGUISettingsPages(t *testing.T) {
 	// 6. Esc 回到对话：侧栏恢复对话列表，右 Dock 恢复。
 	a.pressKey(t, window, "Escape")
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.Role == "textField" && fmt.Sprint(n.Key) == "conversation-search"
+		return n.Role == "button" && fmt.Sprint(n.Key) == "sidebar-search"
 	})
 	a.waitNode(t, window, func(n desktopAutomationNode) bool { return strings.HasPrefix(fmt.Sprint(n.Key), "dock-close-") })
 	if a.hasNodeLabel(t, window, "button", "返回对话") {
@@ -3095,7 +3359,7 @@ func TestDesktopGUISettingsPages(t *testing.T) {
 	// 7. 侧栏收起时打开设置：侧栏临时显示设置导航，回到对话后恢复收起。
 	a.call(t, "menu", map[string]any{"window": window, "path": []string{"视图", "切换侧栏"}}, nil)
 	a.waitNodeAbsent(t, window, func(n desktopAutomationNode) bool {
-		return n.Role == "textField" && fmt.Sprint(n.Key) == "conversation-search"
+		return n.Role == "button" && fmt.Sprint(n.Key) == "sidebar-search"
 	})
 	a.press(t, window, "设置")
 	a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "模型服务" })
@@ -3103,7 +3367,7 @@ func TestDesktopGUISettingsPages(t *testing.T) {
 	a.capture(t, window, "settings-collapsed-sidebar")
 	a.pressKey(t, window, "Escape")
 	a.waitNodeAbsent(t, window, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "返回对话" })
-	if _, found := a.findNodeByKey(t, window, "textField", "conversation-search"); found {
+	if _, found := a.findNodeByKey(t, window, "button", "sidebar-search"); found {
 		t.Fatal("the sidebar stayed open after leaving settings")
 	}
 }
@@ -3168,7 +3432,7 @@ func TestDesktopGUIOnboarding(t *testing.T) {
 
 // TestDesktopGUIConnectionBanner 检查服务停止后对话区顶部的横幅：本地化原因加「重试」；服务重新启动后重试恢复，横幅消失。
 func TestDesktopGUIConnectionBanner(t *testing.T) {
-	hostname, _ := os.Hostname()
+	const serverName = "dev"
 	binary := requireDesktopDisplay(t)
 	model := newE2EModel(t)
 	config := writeDesktopE2EConfig(t, model.server.URL)
@@ -3187,9 +3451,9 @@ func TestDesktopGUIConnectionBanner(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	a.press(t, window, "切换服务器 · "+hostname+" · 已连接")
+	a.press(t, window, "切换服务器  "+serverName+"  已连接")
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.Role == "menuItemRadio" && n.Label == hostname && strings.HasPrefix(n.Description, "127.0.0.1:") && slices.Contains(n.States, "checked")
+		return n.Role == "menuItemRadio" && n.Label == serverName && strings.HasPrefix(n.Description, "已连接\n直连：127.0.0.1:") && slices.Contains(n.States, "checked")
 	})
 	a.waitLabel(t, window, "管理服务器…")
 	a.pressKey(t, window, "Down")
@@ -3231,7 +3495,7 @@ func TestDesktopGUIConnectionBanner(t *testing.T) {
 	// 状态栏的服务器按钮读出连接状态；「重试」只有横幅里的一个，状态栏里没有错误原文。
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
 		return n.Role == "button" && fmt.Sprint(n.Key) == "server-status-menu" &&
-			(n.Label == "切换服务器 · "+hostname+" · 正在重连…" || n.Label == "切换服务器 · "+hostname+" · 连接失败")
+			(n.Label == "切换服务器  "+serverName+"  正在重连…" || n.Label == "切换服务器  "+serverName+"  连接失败")
 	})
 	retries := 0
 	for _, n := range a.getNodes(t, window) {
@@ -3248,12 +3512,12 @@ func TestDesktopGUIConnectionBanner(t *testing.T) {
 	trigger := a.waitNode(t, window, func(n desktopAutomationNode) bool { return fmt.Sprint(n.Key) == "server-status-menu" })
 	a.call(t, "act", map[string]any{"window": window, "id": trigger.ID, "action": "press"}, nil)
 	a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.Role == "menuItemRadio" && n.Label == hostname && strings.HasSuffix(n.Description, " · 已断开")
+		return n.Role == "menuItemRadio" && n.Label == serverName && strings.HasPrefix(n.Description, "已断开，正在重连\n127.0.0.1:")
 	})
 	a.pressKey(t, window, "Down")
 	a.pressKey(t, window, "Enter")
 	offlineRow := a.waitNode(t, window, func(n desktopAutomationNode) bool {
-		return n.Role == "button" && n.Label == hostname && strings.HasSuffix(n.Description, " · 已断开")
+		return n.Role == "button" && n.Label == serverName && strings.HasSuffix(n.Description, "  已断开，正在重连")
 	})
 	a.call(t, "act", map[string]any{"window": window, "id": offlineRow.ID, "action": "press"}, nil)
 	a.waitNodeAbsent(t, window, func(n desktopAutomationNode) bool { return n.Role == "dialog" && n.Label == "管理服务器" })
@@ -3271,7 +3535,7 @@ func TestDesktopGUIConnectionBanner(t *testing.T) {
 		}
 	}
 	waitBannerGone("automatic reconnect")
-	a.waitLabel(t, window, "切换服务器 · "+hostname+" · 已连接")
+	a.waitLabel(t, window, "切换服务器  "+serverName+"  已连接")
 	a.capture(t, window, "connection-recovered")
 	// 4. 再停一次服务，横幅出现后重新启动并点一次「重试」；客户端自己的重连可能更早完成，两者都应让横幅消失。
 	stopServe(t, binary, config)
@@ -3284,7 +3548,7 @@ func TestDesktopGUIConnectionBanner(t *testing.T) {
 		}
 	}
 	waitBannerGone("manual retry")
-	a.waitLabel(t, window, "切换服务器 · "+hostname+" · 已连接")
+	a.waitLabel(t, window, "切换服务器  "+serverName+"  已连接")
 }
 
 // TestDesktopGUICommandPalette 检查命令面板：标题不带冒号，输入过滤后 Enter 执行第一项；命令很多时列表可滚动，最后一项能滚进可见区。
@@ -3367,9 +3631,9 @@ func TestDesktopGUICommandPalette(t *testing.T) {
 	a.waitNodeAbsent(t, window, func(n desktopAutomationNode) bool { return fmt.Sprint(n.Key) == "command-new-conversation" })
 	a.waitNode(t, window, func(n desktopAutomationNode) bool { return fmt.Sprint(n.Key) == "command-search-conversations" })
 	a.pressKey(t, window, "Enter")
-	a.waitFocusedKey(t, window, "conversation-search")
+	a.waitFocusedKey(t, window, "term")
 	a.settle(t, window)
-	a.waitFocusedKey(t, window, "conversation-search")
+	a.waitFocusedKey(t, window, "term")
 }
 
 // TestDesktopGUIEnglishUI 检查英文界面：对话区、命令面板、设置的通用、模型服务和 Hook 页没有中文（用户和服务数据除外）。
@@ -3577,14 +3841,14 @@ func TestDesktopGUIWorldSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.waitLabel(t, window, name+"@"+federationDomain)
-	a.waitLabel(t, window, control.url+" · 已连接")
+	a.waitLabel(t, window, control.url+"  已连接")
 	a.setField(t, window, "直连地址", "wss://studio.example/world/v1/direct")
 	if a.hasNodeLabel(t, window, "button", "保存并重启") {
 		t.Fatal("unadded address appeared in settings draft")
 	}
-	a.press(t, window, "添加 · 直连地址")
+	a.press(t, window, "添加  直连地址")
 	a.waitLabel(t, window, directHint)
-	a.press(t, window, "添加 · 通告目标")
+	a.press(t, window, "添加  通告目标")
 	a.setField(t, window, "描述", "Studio")
 	a.capture(t, window, "desktop-world")
 	a.press(t, window, "放弃")
@@ -3592,9 +3856,9 @@ func TestDesktopGUIWorldSettings(t *testing.T) {
 	a.waitLabel(t, window, directHint)
 	wire := openExternalWire(t, cfg)
 	wire.call(t, "world/sendMessage", map[string]string{"to": "offline", "message": "test"}, nil)
-	a.waitLabel(t, window, control.url+" · 已连接 · 1 条待发送")
+	a.waitLabel(t, window, control.url+"  已连接  1 条待发送")
 	control.stop()
-	a.waitLabel(t, window, control.url+" · 未连接 · 1 条待发送")
+	a.waitLabel(t, window, control.url+"  未连接  1 条待发送")
 	a.press(t, window, "Agent")
 	a.waitLabel(t, window, "新增 Agent")
 }
@@ -3615,5 +3879,719 @@ func TestDesktopWorldLinkWithoutWebPage(t *testing.T) {
 			app.waitLabel(t, window, "bob@"+federationDomain)
 			app.waitLabel(t, window, "复制链接")
 		})
+	}
+}
+
+// TestDesktopGUIFiles 在临时仓库编辑并保存文件，再从原标签处理并发写入和 HEAD 比较。
+func TestDesktopGUIFiles(t *testing.T) {
+	binary := requireDesktopDisplay(t)
+	for _, theme := range []string{"light", "dark"} {
+		t.Run(theme, func(t *testing.T) {
+			model := newE2EModel(t)
+			config := writeDesktopE2EConfig(t, model.server.URL)
+			peer, err := buildFakeACPOnce()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(filepath.Join(filepath.Dir(config), "agents", "reviewer.yaml"), []byte(fmt.Sprintf("name: reviewer\ntype: acp\nacp:\n  command: %q\n", peer)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			root := filepath.Join(t.TempDir(), "greeting-service")
+			if err := os.Mkdir(root, 0755); err != nil {
+				t.Fatal(err)
+			}
+			appendE2EConfig(t, config, fmt.Sprintf("  workspace_directory: %q\n", root))
+			other := writeDesktopWorkLocationFixtures(t, config)
+			const remoteText = "package greeting\n\nconst Message = \"Hello from sandbox\"\n"
+			if err := os.WriteFile(filepath.Join(other, "greeting.go"), []byte(remoteText), 0644); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(root, "greeting.go")
+			write := func(text string) {
+				t.Helper()
+				if err := os.WriteFile(file, []byte(text), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			original := "package greeting\n\nconst Message = \"Hello\"\n"
+			write(original)
+			layers := filepath.Join(root, "src", "messages")
+			if err := os.MkdirAll(layers, 0755); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"format.go", "format_test.go"} {
+				if err := os.WriteFile(filepath.Join(layers, name), []byte("package messages\n"), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			unavailable := filepath.Join(root, "generated-assets")
+			if err := os.Mkdir(unavailable, 0755); err != nil {
+				t.Fatal(err)
+			}
+			commitDesktopFixture(t, root, "greeting.go")
+			const branch = "feat/progress-reply-aggregation"
+			if out, err := exec.Command("git", "-C", root, "branch", "-M", branch).CombinedOutput(); err != nil {
+				t.Fatalf("branch: %s: %v", out, err)
+			}
+			writeDesktopPreferences(t, config, fmt.Sprintf(`{"theme":%q,"workspace":{"right":{"size":228}}}`, theme))
+			_, a, w := startDesktopGUI(t, binary, config)
+			a.waitNode(t, w, func(n desktopAutomationNode) bool {
+				return n.Role == "popUpButton" && fmt.Sprint(n.Key) == "model" && !slices.Contains(n.States, "disabled")
+			})
+			a.setText(t, w, "composer-text", "Review greeting")
+			a.press(t, w, "发送")
+			model.next(t).reply <- e2eModelReply{tool: "read_file", arguments: `{"path":"greeting.go"}`}
+			model.next(t).reply <- e2eModelReply{text: "The greeting is defined here:\n\n```go\nconst Message = \"Hello\"\n```\n\n" + strings.Repeat("A note about the greeting.\n\n", 22)}
+			a.waitLabel(t, w, "A note about the greeting.")
+			a.sendInput(t, w, map[string]any{"type": "wheel", "x": 600, "y": 250, "dx": 0, "dy": -1800})
+			a.waitLabel(t, w, "回到底部")
+			a.clickNode(t, w, a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "disclosure" && n.Label == "执行 1 次工具" }), "left")
+			a.settle(t, w)
+			a.capture(t, w, "conversation-code")
+			a.press(t, w, "回到底部")
+			pick := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "popUpButton" && fmt.Sprint(n.Key) == "model" })
+			a.sendInput(t, w, map[string]any{"type": "pointerMove", "x": pick.Bounds.X + 8, "y": pick.Bounds.Y + pick.Bounds.Height/2})
+			a.capture(t, w, "composer-hover")
+			a.clickNode(t, w, pick, "left")
+			a.settle(t, w)
+			a.capture(t, w, "popup-menu")
+			a.pressKey(t, w, "Escape")
+			work := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return fmt.Sprint(n.Key) == "work-location" && n.Role == "button" })
+			a.clickNode(t, w, work, "left")
+			a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "dialog" })
+			a.capture(t, w, "dialog")
+			a.pressKey(t, w, "Escape")
+			a.capture(t, w, "sidebar-project")
+			a.press(t, w, "文件")
+			a.waitLabel(t, w, "greeting.go")
+			a.waitLabel(t, w, "改动: src/messages/format_test.go")
+			a.press(t, w, "src")
+			a.press(t, w, "messages")
+			fileRow := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "format.go" })
+			a.clickNode(t, w, fileRow, "left")
+			hover := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "format_test.go" })
+			a.sendInput(t, w, map[string]any{"type": "pointerMove", "x": hover.Bounds.X + hover.Bounds.Width - 16, "y": hover.Bounds.Y + hover.Bounds.Height/2})
+			a.settle(t, w)
+			heading := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "text" && n.Label == "改动" })
+			branchLabel := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "text" && n.Label == branch })
+			if heading.Bounds.Height > 20 || branchLabel.Bounds.Height > 20 {
+				t.Fatalf("header wrapped: %+v / %+v", heading.Bounds, branchLabel.Bounds)
+			}
+			a.capture(t, w, "files-panel")
+			a.capture(t, w, "editor-toolbar")
+			// 直接拖动上下两块的接缝，下面的标题必须实际向上移动。
+			splitter := func(n desktopAutomationNode) bool {
+				return n.Role == "splitter" && n.Bounds.Width > n.Bounds.Height && n.Bounds.X > 800
+			}
+			grip := a.waitSettledNode(t, w, splitter)
+			sx, sy := grip.Bounds.X+grip.Bounds.Width/2, grip.Bounds.Y+grip.Bounds.Height/2
+			a.capture(t, w, "split-before")
+			a.sendInput(t, w, map[string]any{"type": "pointerMove", "x": sx, "y": sy}, map[string]any{"type": "pointerDown", "x": sx, "y": sy}, map[string]any{"type": "pointerMove", "x": sx, "y": sy - 120})
+			a.waitNode(t, w, func(n desktopAutomationNode) bool { return splitter(n) && n.Bounds.Y < grip.Bounds.Y-75 })
+			a.sendInput(t, w, map[string]any{"type": "pointerUp", "x": sx, "y": sy - 120})
+			a.capture(t, w, "split-after")
+			// 目录已经列出，展开前在临时仓库中被删除，使用真实 file/list 错误检验重试块。
+			if err := os.Remove(unavailable); err != nil {
+				t.Fatal(err)
+			}
+			a.press(t, w, "generated-assets")
+			a.waitLabel(t, w, "重试")
+			a.capture(t, w, "files-error")
+			if err := os.Mkdir(unavailable, 0755); err != nil {
+				t.Fatal(err)
+			}
+			a.press(t, w, "重试")
+			a.waitNodeAbsent(t, w, func(n desktopAutomationNode) bool { return n.Label == "重试" })
+			a.press(t, w, "关闭")
+			a.press(t, w, "greeting.go")
+			field := func() desktopAutomationNode {
+				return a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "textField" && n.Label == "greeting.go" })
+			}
+			field()
+			a.capture(t, w, "file-tab")
+			key := "ctrl"
+			if runtime.GOOS == "darwin" {
+				key = "cmd"
+			}
+			edit := func(text string) {
+				a.clickNode(t, w, field(), "left")
+				a.pressKey(t, w, key+"+a")
+				a.typeText(t, w, text)
+			}
+			saved := strings.Replace(original, "Hello", "Hello from the editor", 1)
+			edit(saved)
+			a.pressKey(t, w, key+"+s")
+			checkDisk := func(want string) {
+				t.Helper()
+				until := time.Now().Add(5 * time.Second)
+				for {
+					got, err := os.ReadFile(file)
+					if err == nil && string(got) == want {
+						return
+					}
+					if time.Now().After(until) {
+						t.Fatalf("disk=%q, want %q (%v)", got, want, err)
+					}
+					time.Sleep(30 * time.Millisecond)
+				}
+			}
+			checkDisk(saved)
+			draft := strings.Replace(original, "Hello", "Draft greeting", 1)
+			edit(draft)
+			// 拖到栏首，再离开对话。回来时编辑的仍是原缓冲。
+			tabButton := func(label string) desktopAutomationNode {
+				return a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == label && n.Bounds.Y < 80 })
+			}
+			dirty := func(n desktopAutomationNode) bool {
+				return n.Role == "button" && n.Label == "greeting.go" && n.Description == "未保存的更改" && n.Bounds.Y < 80
+			}
+			from, to := a.waitSettledNode(t, w, dirty), tabButton("主 Agent")
+			a.capture(t, w, "dirty-tab")
+			a.sendInput(t, w, map[string]any{"type": "pointerMove", "x": from.Bounds.X + 5, "y": from.Bounds.Y + from.Bounds.Height/2})
+			a.settle(t, w)
+			a.capture(t, w, "dirty-tab-hover")
+			x, y := from.Bounds.X+from.Bounds.Width/2, from.Bounds.Y+from.Bounds.Height/2
+			tx, ty := to.Bounds.X+5, to.Bounds.Y+10
+			a.sendInput(t, w, map[string]any{"type": "pointerMove", "x": x, "y": y}, map[string]any{"type": "pointerDown", "x": x, "y": y}, map[string]any{"type": "pointerMove", "x": tx, "y": ty}, map[string]any{"type": "pointerUp", "x": tx, "y": ty})
+			a.settle(t, w)
+			if a.waitSettledNode(t, w, dirty).Bounds.X >= tabButton("主 Agent").Bounds.X {
+				t.Fatal("dirty file did not move")
+			}
+			a.press(t, w, "新对话")
+			a.waitNodeAbsent(t, w, func(n desktopAutomationNode) bool { return fmt.Sprint(n.Key) == "pane-new" })
+			a.press(t, w, "Review greeting")
+			a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "textField" && n.Value == draft })
+			write(strings.Replace(original, "Hello", "Agent greeting", 1))
+			a.press(t, w, "保存")
+			a.waitLabel(t, w, "磁盘文件已变更")
+			a.capture(t, w, "conflict")
+			a.press(t, w, "对比")
+			a.waitLabel(t, w, "返回编辑")
+			a.press(t, w, "返回编辑")
+			a.press(t, w, "用磁盘版本")
+			a.waitNode(t, w, func(n desktopAutomationNode) bool {
+				return n.Role == "textField" && strings.Contains(n.Value, "Agent greeting")
+			})
+			// 磁盘版本已删除或变成二进制时，覆盖使用刚读到的 revision。
+			for _, deleted := range []bool{true, false} {
+				edit(draft)
+				if deleted {
+					if err := os.Remove(file); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					edit(draft + "\n")
+					write("binary\x00content")
+				}
+				a.press(t, w, "保存")
+				a.press(t, w, "覆盖")
+				if deleted {
+					checkDisk(draft)
+				} else {
+					draft += "\n"
+				}
+			}
+			checkDisk(draft)
+			// 文件已落盘不等于窗口收到了写入回执；等草稿恢复为已保存、改动列表刷新完成后再点击。
+			a.waitSettledNode(t, w, func(n desktopAutomationNode) bool {
+				return n.Role == "button" && n.Label == "greeting.go" && n.Description == "" && n.Bounds.Y < 80
+			})
+			changed := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "改动: greeting.go" })
+			a.clickNode(t, w, changed, "left")
+			a.waitLabel(t, w, "HEAD")
+			a.waitNode(t, w, func(n desktopAutomationNode) bool {
+				return n.Role == "textField" && strings.Contains(n.Value, "Draft greeting")
+			})
+			a.capture(t, w, "diff-tab")
+			// 外部子会话使用另一个工作目录，真实读出根外文件并保留只读选择。
+			outside := t.TempDir()
+			const viewOnly = "Read-only notes from the review session.\n"
+			if err := os.WriteFile(filepath.Join(outside, "review.txt"), []byte(viewOnly), 0644); err != nil {
+				t.Fatal(err)
+			}
+			client, stop := newE2ERuntimeClient(t, config)
+			defer stop()
+			conversations, err := client.ListConversations(t.Context(), &runtimeclient.ListConversationsRequest{})
+			if err != nil || len(conversations.Conversations) != 1 {
+				t.Fatalf("conversations: %+v %v", conversations, err)
+			}
+			wire := openExternalWire(t, config)
+			defer wire.close(t)
+			var child struct {
+				SessionID string `json:"session_id"`
+			}
+			a.press(t, w, "主 Agent")
+			a.sendDesktopMessage(t, w, "Start external review")
+			pending := model.next(t)
+			wire.call(t, "session/spawn", map[string]any{"conversation_id": conversations.Conversations[0].Conversation.ID, "agent_name": "reviewer", "cwd": outside, "executor_id": "sandbox", "task_name": "Review notes", "message": "Read the notes", "notify_on_finish": false}, &child)
+			pending.reply <- e2eModelReply{text: "Review requested"}
+			a.press(t, w, "Agent")
+			a.press(t, w, "Session "+child.SessionID)
+			a.press(t, w, "文件")
+			a.waitLabel(t, w, "文件@sandbox")
+			a.capture(t, w, "cross-executor-files-panel")
+			a.press(t, w, "review.txt")
+			a.waitLabel(t, w, "这个目录不在 Executor 工作区内，只能查看")
+			readonly := a.waitNode(t, w, func(n desktopAutomationNode) bool {
+				return n.Role == "textField" && n.Label == "review.txt" && n.Value == viewOnly
+			})
+			a.clickNode(t, w, readonly, "left")
+			a.typeText(t, w, "cannot edit")
+			a.settle(t, w)
+			a.waitNode(t, w, func(n desktopAutomationNode) bool {
+				return n.Role == "textField" && n.Label == "review.txt" && n.Value == viewOnly
+			})
+			a.capture(t, w, "read-only")
+			// 两个 Executor 有同名文件；从根会话的工具卡片打开 sandbox 的文件，而不是已在另一个标签打开的 local 文件。
+			a.press(t, w, "主 Agent")
+			a.sendDesktopMessage(t, w, "Inspect the sandbox greeting")
+			args, err := json.Marshal(map[string]string{"executor": "sandbox", "path": filepath.Join(other, "greeting.go")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			model.next(t).reply <- e2eModelReply{tool: "read_file", arguments: string(args)}
+			model.next(t).reply <- e2eModelReply{text: "Sandbox inspected"}
+			a.waitLabel(t, w, "Sandbox inspected")
+			a.clickNode(t, w, a.waitSettledNode(t, w, func(n desktopAutomationNode) bool {
+				return n.Role == "disclosure" && n.Label == "执行 1 次工具" && !slices.Contains(n.States, "expanded") && n.Bounds.Y > 70
+			}), "left")
+			source := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool {
+				return n.Label == filepath.Join(other, "greeting.go") && n.Role == "button"
+			})
+			a.sendInput(t, w, map[string]any{"type": "pointerMove", "x": source.Bounds.X + 8, "y": source.Bounds.Y + source.Bounds.Height/2})
+			a.capture(t, w, "tool-path")
+			a.clickNode(t, w, source, "left")
+			a.waitNode(t, w, func(n desktopAutomationNode) bool {
+				return n.Role == "textField" && n.Label == "greeting.go" && n.Value == remoteText
+			})
+			a.waitLabel(t, w, "greeting.go@sandbox")
+			a.capture(t, w, "tool-file")
+			editor := field()
+			a.clickNode(t, w, editor, "left")
+			a.pressKey(t, w, key+"+a")
+			a.clickNode(t, w, a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "评论" }), "left")
+			a.setText(t, w, "reference-input", "Check sandbox declaration")
+			a.clickNode(t, w, a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "确认" }), "left")
+			a.press(t, w, "greeting.go:1-3")
+			a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "text" && n.Label == "greeting.go:1-3@sandbox" })
+			a.capture(t, w, "cross-executor-reference")
+			a.press(t, w, "greeting.go:1-3")
+			a.waitNodeAbsent(t, w, func(n desktopAutomationNode) bool { return n.Role == "popup" })
+			a.press(t, w, "greeting.go@sandbox")
+			field()
+			a.pressPaneMenuItem(t, w, "向右分屏")
+			a.settle(t, w)
+			a.capture(t, w, "split-files")
+			a.press(t, w, "设置")
+			a.waitLabel(t, w, "恢复默认外观")
+			a.capture(t, w, "settings-general")
+		})
+	}
+}
+
+// TestDesktopGUICodeCopy 在代码块外观察复制提示，长行和按钮保持各自的空间。
+func TestDesktopGUICodeCopy(t *testing.T) {
+	binary := requireDesktopDisplay(t)
+	for _, theme := range []string{"light", "dark"} {
+		t.Run(theme, func(t *testing.T) {
+			model := newE2EModel(t)
+			config := writeDesktopE2EConfig(t, model.server.URL)
+			writeDesktopPreferences(t, config, fmt.Sprintf(`{"theme":%q}`, theme))
+			_, a, w := startDesktopGUI(t, binary, config)
+			a.sendDesktopMessage(t, w, "Show the client configuration")
+			model.next(t).reply <- e2eModelReply{text: "The agent connects to this endpoint:\n\n```go\nconst baseURL = \"https://gateway.example.org/api/v1/workspaces/production/agents/default/configuration\"\nclient := NewClient(baseURL)\nif err := client.Connect(ctx); err != nil {\n    return fmt.Errorf(\"connect to workspace: %w\", err)\n}\n```\n\nConnection errors are returned to the caller."}
+			a.waitLabel(t, w, "Connection errors are returned to the caller.")
+			a.sendInput(t, w, map[string]any{"type": "pointerMove", "x": 4, "y": 4})
+			a.capture(t, w, "code-copy-default")
+			body := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool {
+				return n.Role == "text" && strings.HasPrefix(n.Label, "const baseURL")
+			})
+			a.sendInput(t, w, map[string]any{"type": "pointerMove", "x": body.Bounds.X + 6, "y": body.Bounds.Y + 6})
+			button := a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "复制代码" })
+			b := button.Bounds
+			a.sendInput(t, w, map[string]any{"type": "pointerMove", "x": b.X + b.Width/2, "y": b.Y + b.Height/2})
+			a.capture(t, w, "code-copy-hover")
+			tip := a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "tooltip" && n.Label == "复制代码" })
+			a.capture(t, w, "code-copy-tooltip")
+			if tip.Bounds.Y+tip.Bounds.Height >= body.Bounds.Y {
+				t.Fatalf("tooltip overlaps code: %+v body %+v", tip.Bounds, body.Bounds)
+			}
+			scroll := a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.ID == body.Parent })
+			if b.X+b.Width+8 != scroll.Bounds.X+scroll.Bounds.Width {
+				t.Fatalf("copy has a reserved column: scroll=%+v button=%+v", scroll.Bounds, b)
+			}
+
+		})
+	}
+}
+
+// TestDesktopGUIReplyLinks 从真实模型回复打开 PNG 和带行列的文件，验证写入位置。
+func TestDesktopGUIReplyLinks(t *testing.T) {
+	binary := requireDesktopDisplay(t)
+	for _, theme := range []string{"light", "dark"} {
+		t.Run(theme, func(t *testing.T) {
+			model := newE2EModel(t)
+			config := writeDesktopE2EConfig(t, model.server.URL)
+			root := t.TempDir()
+			appendE2EConfig(t, config, fmt.Sprintf("  workspace_directory: %q\n", root))
+			writeDesktopPreferences(t, config, fmt.Sprintf(`{"theme":%q}`, theme))
+			source := strings.Repeat("// preceding line\n", 44) + "const target = 42\n"
+			if err := os.WriteFile(filepath.Join(root, "source.go"), []byte(source), 0600); err != nil {
+				t.Fatal(err)
+			}
+			canvas := image.NewRGBA(image.Rect(0, 0, 160, 96))
+			draw.Draw(canvas, canvas.Bounds(), image.NewUniform(color.RGBA{36, 43, 55, 255}), image.Point{}, draw.Src)
+			for i, h := range []int{20, 40, 32, 54, 68} {
+				r := image.Rect(16+i*27, 80-h, 33+i*27, 80)
+				draw.Draw(canvas, r, image.NewUniform(color.RGBA{101, 157, 216, 255}), image.Point{}, draw.Src)
+			}
+			pngFile, err := os.Create(filepath.Join(root, "graph.png"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := png.Encode(pngFile, canvas); err != nil {
+				t.Fatal(err)
+			}
+			if err := pngFile.Close(); err != nil {
+				t.Fatal(err)
+			}
+			_, a, w := startDesktopGUI(t, binary, config)
+			a.sendDesktopMessage(t, w, "Locate the change")
+			const label = "the manifest declaration and its source configuration, including the deployment defaults for this release"
+			const version = "v0.8.7-dev-34"
+			const pod = "openvaala/openvaala-world-659479f466-pz4wk"
+			longPath := "services/k8s/openvaala/" + strings.Repeat("production-manifests/", 5) + "10-world.yaml"
+			model.next(t).reply <- e2eModelReply{text: "See [drawing](graph.png) and [source.go:45:7](source.go:45:7).\n\n- Version `" + version + "` runs as `" + pod + "`.\n- Compare `" + longPath + "` before changing the manifest. See [" + label + "](source.go#L45).\n\nPlain source.go stays text."}
+			link := func(label string) desktopAutomationNode {
+				return a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "link" && n.Label == label })
+			}
+			graph := link("drawing")
+			if wrapped := link(label); wrapped.Bounds.Height <= graph.Bounds.Height {
+				t.Fatalf("long link did not wrap: %+v", wrapped.Bounds)
+			}
+			for _, token := range []string{pod, version, longPath} {
+				if a.hasNodeLabel(t, w, "link", token) {
+					t.Fatalf("unexpected link: %s", token)
+				}
+			}
+			a.capture(t, w, "links-reply")
+			a.clickNode(t, w, graph, "left")
+			a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "image" && n.Label == "graph.png" })
+			if a.hasNodeLabel(t, w, "button", "保存") {
+				t.Fatal("image file offers save")
+			}
+			a.capture(t, w, "links-image")
+			a.press(t, w, "Locate the change")
+			a.clickNode(t, w, link("source.go:45:7"), "left")
+			e := a.waitNode(t, w, func(n desktopAutomationNode) bool {
+				return n.Role == "textField" && n.Label == "source.go" && n.Value == source
+			})
+			a.capture(t, w, "links-editor")
+			a.call(t, "act", map[string]any{"window": w, "id": e.ID, "action": "focus"}, nil)
+			a.typeText(t, w, "HERE")
+			a.waitNode(t, w, func(n desktopAutomationNode) bool {
+				return n.Role == "textField" && n.Label == "source.go" && n.Value == strings.Replace(source, "const target", "const HEREtarget", 1)
+			})
+		})
+	}
+}
+
+// TestDesktopGUIReferences 从编辑器和回复的原生选区创建引用，真实发送后从历史打开来源。
+func TestDesktopGUIReferences(t *testing.T) {
+	binary := requireDesktopDisplay(t)
+	for _, theme := range []string{"light", "dark"} {
+		t.Run(theme, func(t *testing.T) {
+			model := newE2EModel(t)
+			config := writeDesktopE2EConfig(t, model.server.URL)
+			root := t.TempDir()
+			appendE2EConfig(t, config, fmt.Sprintf("  workspace_directory: %q\n", root))
+			source := "package example\n\nconst Selected = 42\n"
+			if err := os.WriteFile(filepath.Join(root, "example.go"), []byte(source), 0600); err != nil {
+				t.Fatal(err)
+			}
+			commitDesktopFixture(t, root, "example.go")
+			source = strings.Replace(source, "42", "43", 1)
+			if err := os.WriteFile(filepath.Join(root, "example.go"), []byte(source), 0600); err != nil {
+				t.Fatal(err)
+			}
+			writeDesktopPreferences(t, config, fmt.Sprintf(`{"theme":%q}`, theme))
+			_, a, w := startDesktopGUI(t, binary, config)
+			a.sendDesktopMessage(t, w, "Review example")
+			const replyExcerpt = "Select these words for the review."
+			model.next(t).reply <- e2eModelReply{text: "[Example source](example.go)\n\nSelect **these words** for the review.\n\nCompare the previous declaration with the current code before deciding whether the value should change.\n\nKeep the explanation next to the selected lines for review.\n\n```go\nfunc status() string {\n    return \"ready\"\n}\n```"}
+			link := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "link" && n.Label == "Example source" })
+			a.clickNode(t, w, link, "left")
+			editor := a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "textField" && n.Label == "example.go" })
+			// 每次拖选后把按钮的真实边框与抬起坐标比较，包括在同一段内反向拖动。
+			drag := func(name, label string, x, y, endX, endY float64, left bool) {
+				a.sendInput(t, w, map[string]any{"type": "pointerDown", "x": x, "y": y}, map[string]any{"type": "pointerMove", "x": endX, "y": endY}, map[string]any{"type": "pointerUp", "x": endX, "y": endY})
+				button := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == label })
+				b := button.Bounds
+				dx := b.X - endX
+				if left {
+					dx = endX - b.X - b.Width
+				}
+				dy := b.Y - endY
+				a.capture(t, w, "release-"+name)
+				switch name {
+				case "right-edge":
+					if b.X > x+380 || b.X < x+230 {
+						t.Fatalf("right release not clamped to text: %+v", b)
+					}
+				case "below-code":
+					if math.Abs(b.Y-(endY-96+9)) > 2 || math.Abs(dx-9) > 2 {
+						t.Fatalf("below-code release not clamped to code: %+v start %.1f release %.1f", b, y, endY)
+					}
+				default:
+					if math.Abs(dx-9) > 4 || math.Abs(dy-9) > 2 {
+						t.Fatalf("%s: release (%v,%v) gap (%v,%v), button %+v", name, endX, endY, dx, dy, b)
+					}
+				}
+				a.pressKey(t, w, "Escape")
+			}
+			drag("editor", "评论", editor.Bounds.X+57, editor.Bounds.Y+10, editor.Bounds.X+153, editor.Bounds.Y+45, false)
+			a.call(t, "act", map[string]any{"window": w, "id": editor.ID, "action": "focus"}, nil)
+			a.pressKey(t, w, "Right")
+			a.settle(t, w)
+			a.pressKey(t, w, "Ctrl+a")
+			hover := func(label string) desktopAutomationNode {
+				button := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == label })
+				a.sendInput(t, w, map[string]any{"type": "pointerMove", "x": button.Bounds.X + button.Bounds.Width/2, "y": button.Bounds.Y + button.Bounds.Height/2})
+				return button
+			}
+			checkInset := func(action desktopAutomationNode, multiline bool) {
+				box := a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.ID == action.Parent }).Bounds
+				b := action.Bounds
+				right := box.X + box.Width - b.X - b.Width
+				bottom := box.Y + box.Height - b.Y - b.Height
+				top := b.Y - box.Y
+				if right != 4 || bottom != 4 || !multiline && top != 4 || multiline && top <= 4 || b.Width != b.Height {
+					t.Fatalf("uneven action inset for %s: top %v, right %v, bottom %v; bounds %+v", action.Label, top, right, bottom, b)
+				}
+			}
+			quote := func() {
+				b := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "button" && n.Label == "评论" })
+				a.clickNode(t, w, b, "left")
+			}
+			quote()
+			a.waitLabel(t, w, "添加评论")
+			a.pressKey(t, w, "Escape")
+			a.waitNodeAbsent(t, w, func(n desktopAutomationNode) bool { return n.Key == "reference-input" })
+			a.call(t, "act", map[string]any{"window": w, "id": editor.ID, "action": "focus"}, nil)
+			a.pressKey(t, w, "Right")
+			a.settle(t, w)
+			a.pressKey(t, w, "Ctrl+a")
+			hover("评论")
+			a.capture(t, w, "reference-selection-button")
+			quote()
+			field := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Key == "reference-input" })
+			if field.Bounds.Height > 28 {
+				t.Fatalf("selection comment must fit one line: %+v", field.Bounds)
+			}
+			a.setText(t, w, "reference-input", "Initial comment")
+			a.capture(t, w, "reference-selection")
+			a.pressKey(t, w, "End")
+			a.pressKey(t, w, "Shift+Enter")
+			a.typeText(t, w, "Second line")
+			a.waitNode(t, w, func(n desktopAutomationNode) bool {
+				return n.Key == "reference-input" && n.Value == "Initial comment\nSecond line" && n.Bounds.Height > field.Bounds.Height
+			})
+			a.capture(t, w, "reference-selection-multiline")
+			const fourLines = "Initial comment\nSecond line\nThird line\nFourth line"
+			const comment = fourLines + "\nFifth line"
+			a.setText(t, w, "reference-input", fourLines)
+			four := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Key == "reference-input" && n.Value == fourLines })
+			a.setText(t, w, "reference-input", comment)
+			five := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Key == "reference-input" && n.Value == comment })
+			if four.Bounds.Height <= field.Bounds.Height || five.Bounds.Height != four.Bounds.Height {
+				t.Fatalf("comment heights at 1, 4, 5 lines: %v, %v, %v", field.Bounds.Height, four.Bounds.Height, five.Bounds.Height)
+			}
+			a.pressKey(t, w, "Enter")
+			input := func(title, value string) {
+				a.press(t, w, title)
+				a.waitLabel(t, w, "添加评论")
+				nodes := a.getNodes(t, w)
+				for i := len(nodes) - 1; i >= 0; i-- {
+					n := nodes[i]
+					if n.Label == "添加评论" && n.Role == "textField" {
+						if value == "Check the source" && n.Value != comment {
+							t.Fatalf("selection comment was not captured: %q", n.Value)
+						}
+						a.call(t, "act", map[string]any{"window": w, "id": n.ID, "action": "setValue", "text": value}, nil)
+						a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "textField" && n.Value == value })
+						a.settle(t, w)
+						if value == "Check the source" {
+							hover("跳到原文")
+							if a.hasNodeLabel(t, w, "text", "local") {
+								t.Fatal("default executor repeated in source")
+							}
+							a.capture(t, w, "reference-draft-popover")
+						}
+						a.pressKey(t, w, "Escape")
+						return
+					}
+				}
+				t.Fatal("no empty comment")
+			}
+			input("example.go:1-3", "Check the source")
+			reply := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool {
+				return n.Role == "text" && n.Label == replyExcerpt
+			})
+			x, y := reply.Bounds.X+1, reply.Bounds.Y+reply.Bounds.Height/2
+			drag("forward", "引用", x+2, y, x+115, y, false)
+			drag("reverse", "引用", x+190, y, x+40, y, false)
+			second := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool {
+				return n.Role == "text" && strings.HasPrefix(n.Label, "Compare the previous declaration")
+			})
+			drag("multiline", "引用", x+64, y, second.Bounds.X+148, second.Bounds.Y+12, false)
+			drag("right-edge", "引用", x+12, y, reply.Bounds.X+reply.Bounds.Width-2, y, true)
+			code := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool {
+				return n.Role == "text" && strings.HasPrefix(n.Label, "func status() string")
+			})
+			drag("in-code", "引用", code.Bounds.X+6, code.Bounds.Y+7, code.Bounds.X+75, code.Bounds.Y+27, false)
+			drag("below-code", "引用", code.Bounds.X+12, code.Bounds.Y+6, code.Bounds.X+90, code.Bounds.Y+code.Bounds.Height+96, false)
+
+			a.sendInput(t, w, map[string]any{"type": "pointerDown", "x": x, "y": y}, map[string]any{"type": "pointerMove", "x": reply.Bounds.X + reply.Bounds.Width - 1, "y": y}, map[string]any{"type": "pointerUp", "x": reply.Bounds.X + reply.Bounds.Width - 1, "y": y})
+			a.waitLabel(t, w, "引用")
+			a.capture(t, w, "reference-reply-button")
+			hover("引用")
+			a.capture(t, w, "reference-reply-button-hover")
+			a.rightClickAt(t, w, x+40, y)
+			menuQuote := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "menuItem" && n.Label == "引用" })
+			a.clickNode(t, w, menuQuote, "left")
+			a.setText(t, w, "reference-input", "Explain these words")
+			checkInset(hover("确认"), false)
+			a.capture(t, w, "reference-confirm-hover")
+			a.pressKey(t, w, "End")
+			a.pressKey(t, w, "Shift+Enter")
+			a.typeText(t, w, "In the current version")
+			checkInset(hover("确认"), true)
+			a.capture(t, w, "reference-confirm-multiline-hover")
+			a.setText(t, w, "reference-input", "Explain these words")
+			a.press(t, w, "确认")
+			a.press(t, w, "Select these wor…")
+			waitExcerpt := func(panel desktopAutomationNode) {
+				a.waitNode(t, w, func(n desktopAutomationNode) bool {
+					return n.Parent == panel.ID && n.Role == "text" && n.Label == replyExcerpt
+				})
+			}
+			waitExcerpt(a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "popup" }))
+			a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "textField" && n.Value == "Explain these words" })
+			quoteHeading := func(n desktopAutomationNode) bool { return n.Role == "text" && n.Label == "引用" }
+			a.waitNode(t, w, quoteHeading)
+			hover("跳到原文")
+			a.capture(t, w, "reference-draft-popover-reply")
+			a.pressKey(t, w, "Escape")
+
+			a.press(t, w, "文件")
+			a.press(t, w, "改动: example.go")
+			old := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "textField" && n.Label == "旧文本" })
+			a.sendInput(t, w, map[string]any{"type": "click", "x": old.Bounds.X + 10, "y": old.Bounds.Y + 45})
+			quote()
+			a.waitLabel(t, w, "添加评论")
+			a.capture(t, w, "reference-diff-selection")
+			a.press(t, w, "确认")
+			input("example.go:3", "Check HEAD")
+			a.press(t, w, "文件")
+			// 新对话不带原引用，切回后评论仍完整。
+			a.press(t, w, "新对话")
+			a.waitLabel(t, w, "想一起完成什么？")
+			a.waitNodeAbsent(t, w, func(n desktopAutomationNode) bool { return n.Label == "添加评论" })
+			a.press(t, w, "Review example")
+			a.press(t, w, "example.go:3")
+			a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.Value == "Check HEAD" })
+			a.pressKey(t, w, "Escape")
+			a.capture(t, w, "reference-draft")
+			remove := hover("删除引用")
+			checkInset(remove, false)
+			tip := a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "tooltip" && n.Label == "删除引用" })
+			chipBottom := remove.Bounds.Y + remove.Bounds.Height + 4
+			if tip.Bounds.Y-chipBottom != 4 {
+				t.Fatalf("tooltip gap = %v, want 4pt", tip.Bounds.Y-chipBottom)
+			}
+			a.capture(t, w, "reference-chip-remove-hover")
+			a.press(t, w, "发送")
+			req := model.next(t)
+			raw, _ := json.Marshal(req.body)
+			for _, word := range []string{"Check the source", "Explain these words", "Check HEAD", "const Selected = 42"} {
+				if !strings.Contains(string(raw), word) {
+					t.Fatalf("missing %q from model input", word)
+				}
+			}
+			const quotedLine = "Check the selected value before changing it."
+			req.reply <- e2eModelReply{text: "Reviewed\n\n> " + quotedLine}
+			a.waitLabel(t, w, "Reviewed")
+			a.waitLabel(t, w, quotedLine)
+			a.sendInput(t, w, map[string]any{"type": "pointerMove", "x": 4, "y": 4})
+			a.capture(t, w, "reference-history")
+			// 悬停不打开浮层；点击后可移开鼠标、选择文字并复制。
+			fileChip := hover("example.go:1-3")
+			a.waitNodeAbsent(t, w, func(n desktopAutomationNode) bool { return n.Label == "跳到原文" })
+			a.clickNode(t, w, fileChip, "left")
+			a.waitLabel(t, w, "跳到原文")
+			a.clickNode(t, w, fileChip, "left")
+			a.waitNodeAbsent(t, w, func(n desktopAutomationNode) bool { return n.Role == "popup" })
+			a.press(t, w, "Select these wor…")
+			waitExcerpt(a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "popup" }))
+			jump := hover("跳到原文")
+			a.capture(t, w, "reference-history-popup-reply")
+			// 对照同一位置跳转后和淡出后的真实像素。
+			checkFlash := func(name string, x, y float64) {
+				sample := func(label string) color.Color {
+					file, err := os.Open(a.capture(t, w, label))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer file.Close()
+					im, err := png.Decode(file)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return im.At(int(x*float64(im.Bounds().Dx())/1280), int(y*float64(im.Bounds().Dx())/1280))
+				}
+				first := sample(name)
+				time.Sleep(2100 * time.Millisecond)
+				if normal := sample(name + "-rest"); normal == first {
+					t.Fatalf("%s: no transient background at %.1f,%.1f: %v", name, x, y, normal)
+				}
+			}
+			a.clickNode(t, w, jump, "left")
+			a.waitNodeAbsent(t, w, func(n desktopAutomationNode) bool { return n.Role == "popup" })
+			paragraph := a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "text" && n.Label == replyExcerpt })
+			checkFlash("reference-jump-reply", paragraph.Bounds.X+4, paragraph.Bounds.Y+4)
+			a.press(t, w, "example.go:1-3")
+			a.sendInput(t, w, map[string]any{"type": "pointerMove", "x": 4, "y": 4})
+			note := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "text" && n.Label == "Check the source" })
+			start, end, y := note.Bounds.X+1, note.Bounds.X+note.Bounds.Width-1, note.Bounds.Y+note.Bounds.Height/2
+			a.sendInput(t, w, map[string]any{"type": "pointerDown", "x": start, "y": y}, map[string]any{"type": "pointerMove", "x": end, "y": y}, map[string]any{"type": "pointerUp", "x": end, "y": y})
+			mod := "Ctrl+"
+			if runtime.GOOS == "darwin" {
+				mod = "Meta+"
+			}
+			a.pressKey(t, w, mod+"c")
+			jump = hover("跳到原文")
+			a.capture(t, w, "reference-history-popup-selection")
+			a.clickNode(t, w, jump, "left")
+			a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "textField" && n.Value == source })
+
+			dst := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "textField" && n.Label == "example.go" })
+			checkFlash("reference-open-source", dst.Bounds.X+dst.Bounds.Width/2, dst.Bounds.Y+20)
+			a.clickNode(t, w, dst, "left")
+			a.pressKey(t, w, mod+"a")
+			a.pressKey(t, w, mod+"v")
+			a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "textField" && n.Value == "Check the source" })
+		})
+	}
+}
+
+// commitDesktopFixture 为文件和 diff 用例建立 HEAD 基线。
+func commitDesktopFixture(t *testing.T, root, name string) {
+	t.Helper()
+	for _, args := range [][]string{{"init", "-q"}, {"add", name}, {"-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "baseline"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git: %s %v", out, err)
+		}
 	}
 }

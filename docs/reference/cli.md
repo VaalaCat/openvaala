@@ -188,7 +188,14 @@ The session CLI and the local `openvaala` MCP tools provide equivalent collabora
 
 - `openvaala executor ls [--conversation <id>] [--refresh-tools]` (`list_executors`) lists Executors. Within a conversation, the working Executor is marked `(default)`. Refreshing a tool table only affects a native model turn.
 - `openvaala exec --executor <id> [--conversation <id>] [--cwd <path>] -- <command> [args...]` runs one command and prints its output. Relative working directories start at the selected Executor's workspace root.
-- `openvaala executor tool <name> [arguments-json] [--conversation <id>]` invokes the same workspace and command tools the local MCP exposes, using their JSON argument names and defaults. For example, `openvaala executor tool read_file '{"path":"README.md","offset":1,"limit":20}'`. Available tools depend on the source session and its Executors.
+- `openvaala executor tool <name> [arguments-json] [--conversation <id>]` invokes the same workspace and command tools the local MCP exposes, using their JSON argument names and defaults. Available tools depend on the source session's [file tool profile](../configuration/tools.md#file-tools), Agent configuration and Executors.
+
+```bash
+openvaala executor tool read_file '{"path":"README.md"}'
+openvaala executor tool write_file '{"path":"notes.txt","content":"First line\n"}'
+```
+
+The `write_file` example uses the `default` profile. Tool failures show `[code] message` and include any partial result.
 
 ## terminal
 

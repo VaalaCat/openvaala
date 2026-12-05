@@ -4,6 +4,7 @@ import { JsonView } from "@/components/base/json-view"
 import { ImagePreviewStrip } from "@/components/base/image-preview"
 import { ItemNotice, ItemStatus } from "@/components/conversation/item-notice"
 import type { ItemRendererProps } from "@/lib/item-renderers"
+import { getToolResultImages } from "@/lib/conversation-images"
 
 // 调用还没加载的 tool_result（按页加载时调用落在更早的一页）：写一句说明，点开看整条结果；加载到调用后并进工具卡
 export function ToolResultItem({ view }: ItemRendererProps) {
@@ -28,17 +29,9 @@ export function ToolResultItem({ view }: ItemRendererProps) {
             viewStateKey={view.key + ":item"}
           />
           <ImagePreviewStrip
-            images={(view.item.tool_result?.images ?? []).flatMap(
-              (image, index) =>
-                image
-                  ? [
-                      {
-                        key: String(index),
-                        src: image.data_url,
-                        alt: image.alt,
-                      },
-                    ]
-                  : []
+            images={getToolResultImages(
+              view.key,
+              view.item.tool_result?.images
             )}
           />
         </div>

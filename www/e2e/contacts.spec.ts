@@ -1,5 +1,6 @@
 import type { Locator, Page } from "@playwright/test"
 import type {
+  ForwardRequest,
   ListMessagesParams,
   NodeStatus,
   SendMessageRequest,
@@ -59,6 +60,7 @@ async function mockWorld(page: Page, messages: WorldMessage[]) {
   let canceled: string | undefined
   const lists: ListMessagesParams[] = []
   const sends: SendMessageRequest[] = []
+  const forwards: ForwardRequest[] = []
   const publish = await routeWorldRPC(page, async (method, params) => {
     switch (method) {
       case "world/getStatus":
@@ -90,6 +92,11 @@ async function mockWorld(page: Page, messages: WorldMessage[]) {
         })
         messages.push(sent)
         return sent
+      }
+      case "world/forward": {
+        const request = params as ForwardRequest
+        forwards.push(request)
+        return message(300, { peer_addr: request.to })
       }
       case "world/listMessages": {
         const query = params as ListMessagesParams
@@ -129,6 +136,7 @@ async function mockWorld(page: Page, messages: WorldMessage[]) {
   })
   return {
     lists,
+    forwards,
     sends,
     publish,
     pauseEarlier() {
@@ -142,6 +150,48 @@ async function mockWorld(page: Page, messages: WorldMessage[]) {
     canceled: () => canceled,
   }
 }
+
+test("forward the selected conversation from its row menu", async ({
+  page,
+  fixture,
+}) => {
+  const world = await mockWorld(page, [])
+  await fixture.replies({ text: "检查完成，可以转发这条回复。" })
+  await fixture.openApp(page)
+  await startConversation(page, "检查转发入口")
+  const reply = page.getByText("检查完成，可以转发这条回复。", { exact: true })
+  await expect(reply).toBeVisible()
+  const label = "转发到…"
+  const dir = process.env.OPENVAALA_WEB_FILE_ARTIFACTS
+  const shot = async (name: string) => {
+    if (dir)
+      await page.screenshot({
+        animations: "disabled",
+        path: `${dir}/forward-${name}.png`,
+      })
+  }
+  await expect(page.getByRole("button", { name: label })).toHaveCount(0)
+  await shot("default")
+  await reply.hover()
+  await shot("hover")
+  await page.getByRole("button", { name: "「检查转发入口」的更多操作" }).click()
+  const item = page.getByRole("menuitem", { name: label })
+  await item.hover()
+  await shot("menu")
+  await item.click()
+  const dialog = page.getByRole("dialog", { name: label })
+  await expect(dialog).toBeVisible()
+  await dialog.getByText("home", { exact: true }).first().click()
+  await expect(
+    dialog.getByRole("button", { name: "转发", exact: true })
+  ).toBeEnabled()
+  await shot("dialog")
+  await dialog.getByRole("button", { name: "转发", exact: true }).click()
+  await expect(dialog).toBeHidden()
+  expect(world.forwards).toEqual([
+    { to: home, conversation_id: page.url().split("/c/")[1], item_ids: [] },
+  ])
+})
 
 async function openContacts(page: Page, fixture: WebUIFixture) {
   await fixture.openApp(page)
@@ -535,7 +585,9 @@ for (const withoutModels of [false, true]) {
               await alicePage.getByRole("button", { name: "新话题" }).click()
               await send(alicePage, "第二个话题请确认。")
               await expect(
-                getMessageScroller(bobPage).getByText("第二个话题请确认。", { exact: true })
+                getMessageScroller(bobPage).getByText("第二个话题请确认。", {
+                  exact: true,
+                })
               ).toBeVisible()
               await bobPage
                 .locator('[data-sidebar="content"]')
@@ -543,7 +595,7 @@ for (const withoutModels of [false, true]) {
                 .click()
               const recent = bobPage.getByRole("region", { name: "最近联系" })
               const contact = recent.getByRole("button", {
-                name: "alice · home.test",
+                name: "alice home.test",
               })
               await expect(contact).toBeVisible()
               await expect(
@@ -551,9 +603,7 @@ for (const withoutModels of [false, true]) {
               ).toHaveCount(0)
               await captureWorldReview(bobPage, "recent-contacts", contact)
               await contact.click()
-              const heading = bobPage
-                .getByText("alice · home.test", { exact: true })
-                .last()
+              const heading = bobPage.getByText(/^alice\s*home\.test$/).last()
               await expect(heading).toBeVisible()
               for (const text of ["请确认收到。", "第二个话题请确认。"])
                 await expect(

@@ -205,11 +205,7 @@ export function WorldMatrix({
                                 "pl-1.5"
                             )}
                           >
-                            {from.index === to.index ? (
-                              <span className="grid size-5 place-items-center color-muted">
-                                ·
-                              </span>
-                            ) : (
+                            {from.index !== to.index && (
                               <Tooltip>
                                 <TooltipTrigger
                                   render={

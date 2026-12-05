@@ -1,9 +1,15 @@
 package desktop
 
 import (
+	"github.com/VaalaCat/mygo-kit"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+
+	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/egoist/mygo/ui"
 )
 
 // TestPreferencesFailures 检查坏文件不被默认值覆盖，写入失败不丢本次选择。
@@ -77,6 +83,42 @@ func TestPalettePreferences(t *testing.T) {
 	}
 }
 
+// TestProcessAggregationPreferences 检查旧文件和局部设置继承默认值，显式选择能保存并重载。
+func TestProcessAggregationPreferences(t *testing.T) {
+	for _, tt := range []struct {
+		name, content string
+		want          processAggregation
+	}{
+		{"old file", `{"language":"en","notify_on_finish":false}`, processAggregation{Reasoning: true, Tools: true, SubagentMessages: true}},
+		{"partial", `{"process_aggregation":{"tools":false,"progress_replies":true}}`, processAggregation{Reasoning: true, ProgressReplies: true, SubagentMessages: true}},
+		{"explicit off", `{"process_aggregation":{"reasoning":false,"tools":false,"progress_replies":false,"subagent_messages":false}}`, processAggregation{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "preferences.json")
+			if err := os.WriteFile(path, []byte(tt.content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			d := Desktop{preferencesPath: path}
+			if err := d.loadPreferences(); err != nil {
+				t.Fatal(err)
+			}
+			if got := d.preferences.ProcessAggregation; got != tt.want {
+				t.Fatalf("loaded %+v, want %+v", got, tt.want)
+			}
+			if err := d.savePreferences(); err != nil {
+				t.Fatal(err)
+			}
+			reloaded := Desktop{preferencesPath: path}
+			if err := reloaded.loadPreferences(); err != nil {
+				t.Fatal(err)
+			}
+			if got := reloaded.preferences.ProcessAggregation; got != tt.want {
+				t.Fatalf("reloaded %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
 // TestWorkspacePreferences 检查工作台布局默认值、局部覆盖及旧字段被丢弃。
 func TestWorkspacePreferences(t *testing.T) {
 	// 1. 通过真实偏好文件读取，不迁移旧的 sidebar/details 字段。
@@ -88,7 +130,7 @@ func TestWorkspacePreferences(t *testing.T) {
 	}{
 		{"default", ``, true, "agent", false},
 		{"old fields dropped", `{"sidebar":false,"details":false,"details_tab":2}`, true, "agent", false},
-		{"saved layout", `{"workspace":{"sidebar_open":false,"right":{"open":true,"active_panel":"debug"},"bottom":{"open":true}}}`, false, "debug", true},
+		{"saved layout", `{"workspace":{"sidebar_open":false,"right":{"open":true,"active_panel":"debug"},"bottom":{"open":true}}}`, false, "debug", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
@@ -134,5 +176,127 @@ func TestRemoteServerPreferences(t *testing.T) {
 	}
 	if len(d.preferences.RemoteServers) != 1 || d.preferences.RemoteServers[0].ID != "dev" || d.preferences.RemoteServers[0].URL != "ws://10.0.0.5:8790/api/v1/openvaala" || d.preferences.RemoteServers[0].Token != "tok1" {
 		t.Fatalf("RemoteServers = %+v", d.preferences.RemoteServers)
+	}
+}
+
+// TestSidebarPreferences 检查旧文件默认值、四项落盘及文件损坏时窗口内的排序。
+func TestSidebarPreferences(t *testing.T) {
+	for _, tc := range []struct {
+		name, json string
+		broken     bool
+	}{
+		{"old fields", `{"language":"en"}`, false},
+		{"invalid file kept", `{"language":`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			d.preferencesPath = filepath.Join(t.TempDir(), "preferences.json")
+			if err := os.WriteFile(d.preferencesPath, []byte(tc.json), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.loadPreferences(); (err != nil) != tc.broken {
+				t.Fatalf("load error=%v", err)
+			}
+			if d.preferences.SidebarView != "directory" || len(d.preferences.HiddenServers)+len(d.preferences.ProjectExpanded)+len(d.preferences.ProjectManualOrder) != 0 {
+				t.Fatalf("old defaults=%+v", d.preferences)
+			}
+			d.preferences.SidebarView = "time"
+			d.preferences.HiddenServers = []string{"hidden"}
+			d.preferences.ProjectExpanded = map[string]bool{"A": false, "B": true}
+			d.preferences.ProjectManualOrder = []string{"A", "X", "B"}
+			d.moveSidebarProject([]string{"A", "B"}, "B", 0)
+			if want := []string{"B", "X", "A"}; !slices.Equal(d.preferences.ProjectManualOrder, want) {
+				t.Fatalf("window order=%v", d.preferences.ProjectManualOrder)
+			}
+			if tc.broken {
+				data, err := os.ReadFile(d.preferencesPath)
+				if err != nil || string(data) != tc.json || len(d.pendingToasts) != 1 {
+					t.Fatalf("file=%q error=%v preference warnings=%d", data, err, len(d.pendingToasts))
+				}
+				return
+			}
+			loaded := Desktop{preferencesPath: d.preferencesPath}
+			if err := loaded.loadPreferences(); err != nil {
+				t.Fatal(err)
+			}
+			if loaded.preferences.SidebarView != "time" || !slices.Equal(loaded.preferences.HiddenServers, []string{"hidden"}) || !maps.Equal(loaded.preferences.ProjectExpanded, d.preferences.ProjectExpanded) || !slices.Equal(loaded.preferences.ProjectManualOrder, []string{"B", "X", "A"}) {
+				t.Fatalf("reloaded=%+v", loaded.preferences)
+			}
+		})
+	}
+}
+
+// TestConversationLayoutPreferences 重启桌面后恢复独立服务器的布局及可关闭标签。
+func TestConversationLayoutPreferences(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "preferences.json")
+	original := testDesktop()
+	original.preferencesPath = path
+	tests := []struct {
+		server            string
+		outer, inner      kit.SplitDirection
+		terminalSelection bool
+	}{{"red", kit.SplitRow, kit.SplitColumn, true}, {"blue", kit.SplitColumn, kit.SplitRow, false}}
+	for _, tc := range tests {
+		server := &serverConnection{serverID: tc.server}
+		conversation := newDesktopConversation(readingTarget{server: server, ConversationID: "same-id", SessionID: "root"}, defs.Conversation{Title: "Same title", RootSessionID: "root"})
+		original.displayConversation(conversation, server)
+		left := conversation.layout
+		original.openSessionTab(conversation, left, "review-"+defs.SessionID(tc.server))
+		review := conversation.lastSessionTab
+		conversation.splitTab(review, left, left, tc.outer)
+		right := conversation.layout.second
+		terminal := addTerminalTab(original, "pty-"+tc.server, terminalExited)
+		conversation.splitTab(terminal, right, right, tc.inner)
+		conversation.layout.ratio, conversation.layout.second.ratio = 38, 62
+		if !tc.terminalSelection {
+			original.openSessionTab(conversation, left, "another-"+defs.SessionID(tc.server))
+		}
+		// 还没有拿到终端 ID 的叶子不会恢复成另一个新进程。
+		conversation.selectTab(left, 0)
+		pending := addTerminalTab(original, "", terminalOpening)
+		conversation.splitTab(pending, left, left, tc.outer)
+		conversation.selectTab(left, len(left.tabs)-1)
+		conversation.getRootSessionTab().composer.draft = &conversationDraft{Content: replaceDraftText(nil, "memory only")}
+	}
+	defer original.closeTerminalStates()
+	if err := original.savePreferences(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range tests {
+		t.Run(tc.server, func(t *testing.T) {
+			d := testDesktop()
+			d.preferencesPath = path
+			if err := d.loadPreferences(); err != nil {
+				t.Fatal(err)
+			}
+			server := &serverConnection{serverID: tc.server}
+			conversation := newDesktopConversation(readingTarget{server: server, ConversationID: "same-id", SessionID: "root"}, defs.Conversation{Title: "Same title", RootSessionID: "root"})
+			d.restoreLayout(conversation, d.preferences.ConversationLayouts[tc.server]["same-id"])
+			d.displayConversation(conversation, server)
+			defer d.closeTerminalStates()
+			if conversation.layout.direction != tc.outer || conversation.layout.ratio != 38 || conversation.layout.second.direction != tc.inner || conversation.layout.second.ratio != 62 {
+				t.Fatalf("分割方向或比例不一致：%+v / %+v", conversation.layout, conversation.layout.second)
+			}
+			terminal, ok := conversation.layout.second.second.getSelectedTab().(*terminalTab)
+			if !ok || terminal.terminalID != "pty-"+tc.server || terminal.receivedCursor != 0 || terminal.phase != terminalReconnecting || terminal.directory != "/work/repo" || terminal.executorID != "local" {
+				t.Fatalf("终端描述恢复错误：%+v", terminal)
+			}
+			root := conversation.getRootSessionTab()
+			if root.composer.draft != nil {
+				t.Fatal("草稿不应跨进程恢复")
+			}
+			if tc.terminalSelection != (conversation.layout.first.getSelectedTab() == root) {
+				t.Fatal("左组没有恢复原选中项")
+			}
+			tester := ui.NewTester(d.view, 1440, 900)
+			if !tester.HasText("review-"+tc.server) || !tester.HasText("repo") || !tester.HasText(d.t("terminal.close")) || tester.HasText("pending") {
+				t.Fatal(tester.Texts())
+			}
+			d.closeSessionTab(root)
+			d.closeSessionTab(conversation.getSessionTab("same-id", "review-"+defs.SessionID(tc.server)))
+			if conversation.getRootSessionTab() != root || conversation.getSessionTab("same-id", "review-"+defs.SessionID(tc.server)) != nil {
+				t.Fatal("重开标签可关闭性错误")
+			}
+		})
 	}
 }

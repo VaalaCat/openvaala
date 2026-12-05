@@ -19,6 +19,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/executor/tools"
 	"github.com/VaalaCat/openvaala/pkg/mcpclient"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
+	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/VaalaCat/openvaala/pkg/storage"
@@ -37,6 +38,17 @@ type acpSession struct {
 	telemetry *telemetry.Telemetry
 	// record 打开前只有对话 ID，打开后保存 serve 返回的记录和实际 Executor 设置。
 	record defs.Conversation
+	// draftAgentName 是配置指定的根 Agent；draftExternalAgents 是目录中能选的外部 Agent 名。
+	draftAgentName      string
+	draftExternalAgents map[string]bool
+	// externalOptions 是草稿探测或运行会话订阅返回的控件。
+	externalOptions defs.ExternalOptions
+	// externalCommands 是运行会话订阅返回的 Agent 命令。
+	externalCommands []defs.ExternalCommand
+	// draftExternalSelections 只保存用户在草稿里主动选择的值。
+	draftExternalSelections []defs.ExternalOptionSelection
+	// draftOptionsResult 只接收最后一次探测的结果。
+	draftOptionsResult <-chan defs.ExternalOptions
 	// requests 接收 acpAgent 转交的会话请求。
 	requests chan acpMessage
 	// outgoing 是 acpAgent 写 stdout 的输出通道。
@@ -54,9 +66,9 @@ type acpSession struct {
 	// executors 是对话能用的 Executor 和它们的根目录（来自 GetSessionDetails，第一个是默认 Executor）：
 	// 用来生成 executor 设置，并把工具参数里的相对路径拼成绝对位置；取不到时为空，不显示 executor 设置，工具通知不带位置。
 	executors []conversation.ExecutorDetails
-	// models 是 serve 的模型目录：Run 打开对话时取一次，之后每次重新同步时重新取（serve 可能 reload 过配置）。
+	// models 是 serve 的模型目录，草稿期按工作位置查询，落地后随对话同步刷新。
 	models []*defs.ModelDefinition
-	// selectedModel 是根 Session 当前选的模型和推理强度。
+	// selectedModel 是草稿或根 Session 当前选的模型和推理强度。
 	selectedModel defs.ModelSelection
 	// externalAgent 是根会话绑定的外部 Agent 名，原生时为空。
 	externalAgent string
@@ -67,11 +79,9 @@ type acpSession struct {
 	// executorOptionRequestID 是已经改了设置、等对话重新同步后才回复的 executor 设置请求；同步之前又来一个时，
 	// 上一个先用当时的选项回复。
 	executorOptionRequestID json.RawMessage
-	// isOpenDelivered 编辑器是否已经收到 session/new 或 session/load 的回复？之前的同步由 Run 自己取记录和详情，
-	// 之后的每次同步都刷新记录和详情并发 config_option_update。
+	// isOpenDelivered 编辑器是否已经收到 session/new 或 session/load 的回复？回复后才发送配置和标题更新。
 	isOpenDelivered bool
-	// isConversationDropped Client 是否已经放弃这个对话（重新同步时 serve 拒绝打开）？之后的 prompt 先重新打开，
-	// executor 设置改完再重新打开。
+	// isConversationDropped 对话已存在但尚未打开，或 Client 已放弃订阅？下一次 prompt 先打开对话。
 	isConversationDropped bool
 	// isServerConnected 这个会话的 Client 是否已经连上过 serve？还没连上就进入重连时会话结束。
 	isServerConnected bool
@@ -98,7 +108,7 @@ type acpSession struct {
 	tasks sync.WaitGroup
 }
 
-// Run 打开对话、回放历史并回复打开请求，之后串行处理会话请求和 Client 事件，直到断线或 ctx 取消。
+// Run 准备新建草稿或打开已有对话，回复编辑器后串行处理会话请求和 Client 事件。
 func (s *acpSession) Run(ctx context.Context) (err error) {
 	// 1. 初始化显示记录；返回时关闭 done，打开回复还没发出时把错误交给 acpAgent 回复，并让等待中的请求失败。
 	defer close(s.done)
@@ -124,11 +134,11 @@ func (s *acpSession) Run(ctx context.Context) (err error) {
 	if s.client, err = runtimeclient.NewClient(clientOpt); err != nil {
 		return err
 	}
-	clientCtx, stopClient := context.WithCancel(ctx)
+	taskCtx, stopTasks := context.WithCancel(ctx)
 	clientDone := make(chan error, 1)
-	s.tasks.Go(func() { clientDone <- s.client.Run(clientCtx) })
+	s.tasks.Go(func() { clientDone <- s.client.Run(taskCtx) })
 	defer func() {
-		stopClient()
+		stopTasks()
 		s.relayStreams.Range(func(_ string, stream *acpRelayStream) bool {
 			stream.cancel(nil)
 			return true
@@ -136,31 +146,21 @@ func (s *acpSession) Run(ctx context.Context) (err error) {
 		s.tasks.Wait()
 	}()
 
-	// 3. 打开对话（返回前完整历史和生成中的内容已进入 queuedClientEvents），登记编辑器的 MCP，读取会话详情和模型目录。
-	record, err := callClient(ctx, s, func(ctx context.Context) (defs.Conversation, error) {
-		return s.client.OpenConversation(ctx, &runtimeclient.OpenConversationRequest{ConversationID: s.record.ID, WaitForHistory: true})
-	})
-	if err != nil {
+	// 3. 新会话只读取草稿目录；已有对话打开并读取历史。
+	isNew := s.initialRequest.Method == "session/new"
+	if isNew {
+		if err := s.prepareDraft(taskCtx); err != nil {
+			return err
+		}
+	} else if err := s.openConversation(taskCtx); err != nil {
 		return err
 	}
-	s.record = record
-	if len(s.editorMCPServers) > 0 {
-		s.registerClientExecutor(ctx)
-	}
-	s.refreshSessionDetails(ctx)
-	catalog, err := callClient(ctx, s, func(ctx context.Context) (runtime.ModelList, error) {
-		return s.client.ListModels(ctx, &runtime.ListModelsRequest{ConversationID: s.record.ID, SessionID: s.record.RootSessionID})
-	})
-	if err != nil {
-		return err
-	}
-	s.models = catalog.Models
-	// 4. 显示已收到的历史和更新，再让 acpAgent 回复打开请求，等回复进入输出通道。
-	if err := s.handleQueuedClientEvents(ctx); err != nil {
+	// 4. 显示已收到的历史和更新，再等 acpAgent 把打开回复放进输出通道。
+	if err := s.handleQueuedClientEvents(taskCtx); err != nil {
 		return err
 	}
 	var result any = acp.LoadSessionResponse{ConfigOptions: s.getConfigOptions()}
-	if s.initialRequest.Method == "session/new" {
+	if isNew {
 		result = acp.NewSessionResponse{
 			SessionId:     acp.SessionId(s.record.ID),
 			ConfigOptions: s.getConfigOptions(),
@@ -174,42 +174,201 @@ func (s *acpSession) Run(ctx context.Context) (err error) {
 		result:    result,
 		delivered: delivered,
 	}:
-	case <-ctx.Done():
-		return context.Cause(ctx)
+	case <-taskCtx.Done():
+		return context.Cause(taskCtx)
 	}
 	select {
 	case <-delivered:
-	case <-ctx.Done():
-		return context.Cause(ctx)
+	case <-taskCtx.Done():
+		return context.Cause(taskCtx)
 	}
 	// 5. 发送标题和可用命令，然后串行处理会话请求和 Client 事件，断线或取消时返回结束原因。
 	s.isOpenDelivered = true
 	if s.record.Title != "" {
 		s.updateSessionTitle(s.record.Title)
 	}
-	s.refreshAvailableCommands(ctx)
+	s.refreshAvailableCommands(taskCtx)
+	if isNew {
+		s.probeDraftOptions(taskCtx)
+	}
 	for {
-		if err := s.handleQueuedClientEvents(ctx); err != nil {
+		if err := s.handleQueuedClientEvents(taskCtx); err != nil {
 			return err
 		}
 		select {
 		case request := <-s.requests:
-			s.handleRequest(ctx, request)
+			s.handleRequest(taskCtx, request)
+		case options := <-s.draftOptionsResult:
+			s.draftOptionsResult = nil
+			s.externalOptions = options
+			if options.Model != nil && len(options.Model.Options) != 0 {
+				ref := s.selectedModel.Ref
+				s.models = slices.DeleteFunc(s.models, func(model *defs.ModelDefinition) bool {
+					return model.Ref.ProviderID == ref.ProviderID && model.Ref.ModelID != "default"
+				})
+				for _, choice := range options.Model.Options {
+					modelRef := defs.ModelRef{ProviderID: ref.ProviderID, ModelID: choice.Value}
+					if !slices.ContainsFunc(s.models, func(model *defs.ModelDefinition) bool { return model.Ref == modelRef }) {
+						s.models = append(s.models, &defs.ModelDefinition{Ref: modelRef, DisplayName: choice.Label})
+					}
+				}
+			}
+			s.publishConfigOptions()
 		case event, ok := <-s.client.Events():
 			if !ok {
 				// Client 事件流关闭：会话被取消时返回取消原因，否则返回 Client 的结束错误。
-				if ctx.Err() != nil {
-					return context.Cause(ctx)
+				if taskCtx.Err() != nil {
+					return context.Cause(taskCtx)
 				}
 				return <-clientDone
 			}
-			if err := s.handleClientEvent(ctx, event); err != nil {
+			if err := s.handleClientEvent(taskCtx, event); err != nil {
 				return err
 			}
-		case <-ctx.Done():
-			return context.Cause(ctx)
+		case <-taskCtx.Done():
+			return context.Cause(taskCtx)
 		}
 	}
+}
+
+// prepareDraft 读取 Agent、Executor 和模型目录，初始化草稿的选择。
+func (s *acpSession) prepareDraft(ctx context.Context) error {
+	// 1. 记录外部 Agent 名，读取全局 Executor 列表。
+	agents, err := callClient(ctx, s, s.client.ListAgents)
+	if err != nil {
+		return err
+	}
+	s.draftExternalAgents = make(map[string]bool)
+	for _, definition := range agents {
+		if definition.Type.IsExternal() {
+			s.draftExternalAgents[definition.Name] = true
+		}
+	}
+	s.executors, err = callClient(ctx, s, s.client.ListExecutors)
+	if err != nil {
+		return err
+	}
+	// 2. 选定草稿默认 Executor，读取该工作位置的模型。
+	for _, executor := range s.executors {
+		if executor.Kind != defs.ExecutorKindMemory {
+			s.record.ExecutorSettings.DefaultExecutorID = executor.ID
+			break
+		}
+	}
+	return s.loadDraftModels(ctx, s.record.ExecutorSettings.DefaultExecutorID)
+}
+
+// loadDraftModels 读取草稿位置的模型目录，保留仍可用的选择。
+func (s *acpSession) loadDraftModels(ctx context.Context, executorID string) error {
+	// 1. 只传草稿 Agent 和位置，不传会话 ID。
+	request := &runtime.ListModelsRequest{AgentName: s.draftAgentName, ExecutorID: executorID, Cwd: s.record.ExecutorSettings.WorkspaceDirectories[executorID]}
+	catalog, err := callClient(ctx, s, func(ctx context.Context) (runtime.ModelList, error) {
+		return s.client.ListModels(ctx, request)
+	})
+	if err != nil {
+		return err
+	}
+	s.models = catalog.Models
+	// 2. 保留同 Agent 的选择；从冷缓存切到已探测目录后，仍可沿用后端默认模型。
+	defaultRef := catalog.AgentDefaultModel
+	providerID := s.selectedModel.Ref.ProviderID
+	if providerID == "" {
+		providerID = s.draftAgentName
+	}
+	if s.draftExternalAgents[providerID] {
+		defaultRef = defs.ModelRef{ProviderID: providerID, ModelID: "default"}
+		if !slices.ContainsFunc(s.models, func(model *defs.ModelDefinition) bool { return model.Ref == defaultRef }) {
+			s.models = append(s.models, &defs.ModelDefinition{Ref: defaultRef, DisplayName: "default"})
+		}
+	}
+	if slices.ContainsFunc(s.models, func(model *defs.ModelDefinition) bool { return model.Ref == s.selectedModel.Ref }) {
+		return nil
+	}
+	s.selectedModel = defs.ModelSelection{Ref: defaultRef}
+	if index := slices.IndexFunc(s.models, func(model *defs.ModelDefinition) bool { return model.Ref == defaultRef }); index >= 0 {
+		s.selectedModel.ReasoningEffort = s.models[index].DefaultReasoningEffort
+	}
+	return nil
+}
+
+// setDraftConfigOption 更新草稿的模型、推理强度、Executor 或外部选项。
+func (s *acpSession) setDraftConfigOption(ctx context.Context, id, value string) error {
+	// 1. 校验并记录选择；改变工作位置时重新读取模型目录。
+	switch id {
+	case "model":
+		index := slices.IndexFunc(s.models, func(model *defs.ModelDefinition) bool { return model.Ref.String() == value })
+		if index < 0 {
+			return &acpError{-32602, "unknown model"}
+		}
+		model := s.models[index]
+		s.selectedModel = defs.ModelSelection{Ref: model.Ref, ReasoningEffort: model.DefaultReasoningEffort}
+	case "reasoning_effort":
+		for _, model := range s.models {
+			if model.Ref == s.selectedModel.Ref && slices.Contains(model.ReasoningEfforts, value) {
+				s.selectedModel.ReasoningEffort = value
+				return nil
+			}
+		}
+		return &acpError{-32602, "unknown reasoning effort"}
+	case "executor":
+		if !slices.ContainsFunc(s.executors, func(executor conversation.ExecutorDetails) bool {
+			return executor.ID == value && executor.Kind != defs.ExecutorKindMemory
+		}) {
+			return &acpError{-32602, "unknown executor"}
+		}
+		if err := s.loadDraftModels(ctx, value); err != nil {
+			return err
+		}
+		s.record.ExecutorSettings.DefaultExecutorID = value
+	default:
+		selection, err := getACPExternalSelection(s.externalOptions, acp.SessionConfigId(id), string(value))
+		if err != nil {
+			return err
+		}
+		index := slices.IndexFunc(s.draftExternalSelections, func(previous defs.ExternalOptionSelection) bool {
+			return previous.Kind == selection.Kind && previous.ID == selection.ID
+		})
+		if index < 0 {
+			s.draftExternalSelections = append(s.draftExternalSelections, selection)
+		} else {
+			s.draftExternalSelections[index] = selection
+		}
+		s.probeDraftOptions(ctx)
+		return nil
+	}
+	// 2. 模型或位置变更后重新探测外部选项。
+	s.externalOptions = defs.ExternalOptions{}
+	s.draftExternalSelections = nil
+	s.probeDraftOptions(ctx)
+	return nil
+}
+
+// probeDraftOptions 并行读取所选模型及位置对应的外部选项。
+func (s *acpSession) probeDraftOptions(ctx context.Context) {
+	// 1. 不再接旧结果，只为当前选中的外部 Agent 发请求。
+	s.draftOptionsResult = nil
+	model := s.selectedModel.Ref
+	if !s.draftExternalAgents[model.ProviderID] {
+		return
+	}
+	executorID := s.record.ExecutorSettings.DefaultExecutorID
+	request := &runtime.AgentOptionsRequest{
+		ExternalAgentLocation: runtime.ExternalAgentLocation{AgentName: model.ProviderID, ExecutorID: executorID, Cwd: s.record.ExecutorSettings.WorkspaceDirectories[executorID]},
+		Selections:            slices.Clone(s.draftExternalSelections),
+	}
+	if model.ModelID != "default" {
+		request.Selections = append([]defs.ExternalOptionSelection{{Kind: "model", Value: model.ModelID}}, request.Selections...)
+	}
+	// 2. 任务只交付查询结果，草稿和通知由会话循环更新。
+	result := make(chan defs.ExternalOptions, 1)
+	s.draftOptionsResult = result
+	s.tasks.Go(func() {
+		options, err := s.client.GetAgentOptions(ctx, request)
+		if err != nil && ctx.Err() == nil {
+			telemetry.GetLogger(ctx).Warn("ACP draft options skipped", "error", err)
+		}
+		result <- options
+	})
 }
 
 // callClient 执行一次 Client 调用，等待期间收到的 Client 事件按顺序存进 queuedClientEvents。
@@ -280,13 +439,33 @@ func (s *acpSession) handleRequest(ctx context.Context, request acpMessage) {
 		if err != nil {
 			break
 		}
+		if s.record.RootSessionID == "" {
+			// 3. 用草稿的 ID、Agent 和选项创建对话；成功后重试不再创建。
+			create := &runtimeclient.CreateConversationRequest{
+				ConversationID: s.record.ID, AgentName: s.getDraftAgentName(), Model: s.selectedModel,
+				ExecutorSettings: s.record.ExecutorSettings, InitialOptions: s.draftExternalSelections,
+			}
+			record, createErr := callClient(ctx, s, func(ctx context.Context) (defs.Conversation, error) {
+				return s.client.CreateConversation(ctx, create)
+			})
+			if createErr != nil {
+				err = createErr
+				break
+			}
+			s.record = record
+			s.isConversationDropped = true
+			s.draftOptionsResult = nil
+			s.models = nil
+			s.externalOptions, s.draftExternalSelections = defs.ExternalOptions{}, nil
+		}
+		// 4. 打开并订阅对话，在提交输入前登记编辑器的 MCP。
 		if s.isConversationDropped {
-			if err = s.openDroppedConversation(ctx); err != nil {
+			if err = s.openConversation(ctx); err != nil {
 				break
 			}
 		}
 		var inputID defs.ItemID
-		// 3. 以插队模式提交输入（中断正在执行的 Turn 后单独执行），记下等待回复的请求和输入；Turn 结束时再回复。
+		// 5. 以插队模式提交输入并记录待回复的请求；Turn 结束时再回复。
 		inputID, err = callClient(ctx, s, func(ctx context.Context) (defs.ItemID, error) {
 			return s.client.SubmitInput(ctx, &runtimeclient.SubmitInputRequest{
 				ConversationID: s.record.ID,
@@ -301,6 +480,9 @@ func (s *acpSession) handleRequest(ctx context.Context, request acpMessage) {
 		return
 	case "session/cancel":
 		// 4. 中断 Turn，失败时记录警告；cancel 是通知，不回复。
+		if s.record.RootSessionID == "" {
+			return
+		}
 		_, err = callClient(ctx, s, func(ctx context.Context) (defs.TurnID, error) {
 			return s.client.InterruptTurn(ctx, s.record.ID)
 		})
@@ -316,7 +498,12 @@ func (s *acpSession) handleRequest(ctx context.Context, request acpMessage) {
 		// 5. 重复加载：编辑器的 MCP 列表新旧有一边非空时整体替换并重新登记，再发送标题，回复当前设置；聊天记录不重放。
 		if len(params.McpServers) > 0 || len(s.editorMCPServers) > 0 {
 			s.clientDirectory, s.editorMCPServers = params.Cwd, getACPEditorMCPServers(ctx, params.McpServers)
-			s.registerClientExecutor(ctx)
+			if s.record.RootSessionID != "" {
+				if err = s.registerClientExecutor(ctx); err != nil {
+					telemetry.GetLogger(ctx).Warn("ACP client executor registration failed", "error", err)
+					err = nil
+				}
+			}
 		}
 		if s.record.Title != "" {
 			s.updateSessionTitle(s.record.Title)
@@ -334,6 +521,25 @@ func (s *acpSession) handleRequest(ctx context.Context, request acpMessage) {
 			}
 			break
 		}
+		if s.record.RootSessionID == "" {
+			// 6. 值未变时只回复当前选项，不重置草稿或重新探测。
+			options := s.getConfigOptions()
+			id, value := params.ValueId.ConfigId, params.ValueId.Value
+			changed := !slices.ContainsFunc(options, func(option acp.SessionConfigOption) bool {
+				return option.Select.Id == id && option.Select.CurrentValue == value
+			})
+			if changed {
+				if err = s.setDraftConfigOption(ctx, string(id), string(value)); err != nil {
+					break
+				}
+				options = s.publishConfigOptions()
+			}
+			s.respond(request.ID, acp.SetSessionConfigOptionResponse{ConfigOptions: options}, nil)
+			if changed && (id == "model" || id == "executor") {
+				s.refreshAvailableCommands(ctx)
+			}
+			return
+		}
 		// 6. 修改默认 Executor：等对话重新同步后再回复；之前还有在等的请求时，先用当前选项回复它。
 		if params.ValueId.ConfigId == "executor" {
 			if err = s.setDefaultExecutor(ctx, string(params.ValueId.Value)); err != nil {
@@ -343,7 +549,29 @@ func (s *acpSession) handleRequest(ctx context.Context, request acpMessage) {
 			s.executorOptionRequestID = request.ID
 			return
 		}
-		// 7. 修改模型或推理强度：检查选项，更新根 Session 的模型，发送 config_option_update 并回复。
+		// 7. 把外部控件的选择转给 serve，显示订阅报告的实际选项。
+		if s.externalAgent != "" && params.ValueId.ConfigId != "model" {
+			var selection defs.ExternalOptionSelection
+			selection, err = getACPExternalSelection(s.externalOptions, params.ValueId.ConfigId, string(params.ValueId.Value))
+			if err != nil {
+				break
+			}
+			_, err = callClient(ctx, s, func(ctx context.Context) (struct{}, error) {
+				return struct{}{}, s.client.SetSessionOption(ctx, &runtimeprotocol.SetSessionOptionParams{
+					SessionParams: runtimeprotocol.SessionParams{
+						ConversationID: s.record.ID,
+						SessionID:      s.record.RootSessionID,
+					},
+					ExternalOptionSelection: selection,
+				})
+			})
+			if err == nil {
+				err = s.handleQueuedClientEvents(ctx)
+			}
+			result = acp.SetSessionConfigOptionResponse{ConfigOptions: s.getConfigOptions()}
+			break
+		}
+		// 8. 修改根 Session 的模型或原生推理强度。
 		selection := s.selectedModel
 		switch params.ValueId.ConfigId {
 		case "model":
@@ -437,10 +665,12 @@ func (s *acpSession) handleClientEvent(ctx context.Context, event runtimeclient.
 	case *runtimeclient.SessionSynced:
 		if event.External && !event.Restoring {
 			s.handleExternalOptions(event.Options)
+			s.handleExternalCommands(event.Commands)
 		}
 		s.handleSessionSynced(event)
 	case *runtimeclient.SessionExternalStateChanged:
 		s.handleExternalOptions(&event.Options)
+		s.handleExternalCommands(event.Commands)
 	case *runtimeclient.TurnStarted:
 		clear(s.streamingItems)
 		clear(s.displayedItems)
@@ -466,7 +696,7 @@ func (s *acpSession) handleClientEvent(ctx context.Context, event runtimeclient.
 }
 
 // registerClientExecutor 将编辑器的 MCP server 登记为本机执行环境。
-func (s *acpSession) registerClientExecutor(ctx context.Context) {
+func (s *acpSession) registerClientExecutor(ctx context.Context) error {
 	request := &runtimeclient.SetClientExecutorRequest{
 		ConversationID: s.record.ID,
 		MCPServerIDs:   make([]string, 0, len(s.editorMCPServers)),
@@ -480,9 +710,7 @@ func (s *acpSession) registerClientExecutor(ctx context.Context) {
 	_, err := callClient(ctx, s, func(ctx context.Context) (struct{}, error) {
 		return struct{}{}, s.client.SetClientExecutor(ctx, request)
 	})
-	if err != nil {
-		telemetry.GetLogger(ctx).Warn("ACP client executor registration failed", "error", err)
-	}
+	return err
 }
 
 // getACPClientExecutorIdentity 用主机名生成执行环境身份，主机名不可用时由 serve 使用连接 ID。
@@ -602,21 +830,23 @@ func (s *acpSession) handleSessionSynced(event *runtimeclient.SessionSynced) {
 
 // handleConversationSynced 对话重新同步后，刷新编辑器里的用量、标题、设置选项和可用命令。
 func (s *acpSession) handleConversationSynced(ctx context.Context, event *runtimeclient.ConversationSynced) {
-	// 1. 显示各 Session 的用量；打开回复还没发出时到此为止。
-	for _, info := range event.SessionInfos {
-		s.handleStatus(info)
-	}
-	if !s.isOpenDelivered {
-		return
-	}
-	// 2. 更新标题和对话记录，重新读取会话详情和模型目录，发送 config_option_update。
+	// 1. 更新对话记录、用量、根会话详情和模型目录。
 	if s.record.Title != event.Conversation.Title {
 		s.updateSessionTitle(event.Conversation.Title)
 	}
 	s.record = event.Conversation
+	for _, info := range event.SessionInfos {
+		s.handleStatus(info)
+	}
 	s.refreshSessionDetails(ctx)
 	if s.externalAgent == "" {
 		s.refreshModels(ctx)
+	}
+	// 2. 首次加载由打开响应返回选项，之后以更新通知发送。
+	if !s.isOpenDelivered {
+		return
+	}
+	if s.externalAgent == "" {
 		s.publishConfigOptions()
 	}
 	// 3. 刷新命令列表（默认 Executor 的项目和主目录 Skills），再用新设置回复等待中的 executor 设置请求。
@@ -640,25 +870,31 @@ func (s *acpSession) setDefaultExecutor(ctx context.Context, executorID string) 
 	}
 	// 2. 对话被 Client 放弃过时重新打开。
 	if s.isConversationDropped {
-		return s.openDroppedConversation(ctx)
+		return s.openConversation(ctx)
 	}
 	return nil
 }
 
-// openDroppedConversation 重新打开被 Client 放弃的对话。
-func (s *acpSession) openDroppedConversation(ctx context.Context) error {
-	// 1. 请求重新打开对话，失败时保留放弃标记并返回错误。
-	_, err := callClient(ctx, s, func(ctx context.Context) (defs.Conversation, error) {
+// openConversation 打开并订阅对话，登记编辑器的 MCP。
+func (s *acpSession) openConversation(ctx context.Context) error {
+	// 1. 打开并保存对话记录。
+	record, err := callClient(ctx, s, func(ctx context.Context) (defs.Conversation, error) {
 		return s.client.OpenConversation(ctx, &runtimeclient.OpenConversationRequest{ConversationID: s.record.ID, WaitForHistory: true})
 	})
 	if err != nil {
 		return err
 	}
-	// 2. 清除放弃标记；重新打开的对话没有之前的 MCP 登记，编辑器有 MCP server 时重新登记。
-	s.isConversationDropped = false
+	s.record = record
+	// 2. 登记编辑器的 MCP；首次载入已有会话时只记录登记错误。
 	if len(s.editorMCPServers) > 0 {
-		s.registerClientExecutor(ctx)
+		if err := s.registerClientExecutor(ctx); err != nil {
+			if s.isOpenDelivered {
+				return err
+			}
+			telemetry.GetLogger(ctx).Warn("ACP client executor registration failed", "error", err)
+		}
 	}
+	s.isConversationDropped = false
 	return nil
 }
 
@@ -681,13 +917,17 @@ func (s *acpSession) refreshSessionDetails(ctx context.Context) {
 	}
 }
 
-// handleExternalOptions 将驱动报告的模型组和当前值交付给编辑器。
+// handleExternalOptions 将驱动报告的选项交付给编辑器。
 func (s *acpSession) handleExternalOptions(options *defs.ExternalOptions) {
 	s.selectedModel = defs.ModelSelection{Ref: runtimeclient.GetExternalModelRef(s.externalAgent, options)}
 	s.models = nil
-	if options != nil && options.Model != nil {
-		for _, choice := range options.Model.Options {
-			s.models = append(s.models, &defs.ModelDefinition{Ref: defs.ModelRef{ProviderID: s.externalAgent, ModelID: choice.Value}, DisplayName: choice.Label})
+	s.externalOptions = defs.ExternalOptions{}
+	if options != nil {
+		s.externalOptions = *options
+		if options.Model != nil {
+			for _, choice := range options.Model.Options {
+				s.models = append(s.models, &defs.ModelDefinition{Ref: defs.ModelRef{ProviderID: s.externalAgent, ModelID: choice.Value}, DisplayName: choice.Label})
+			}
 		}
 	}
 	if s.isOpenDelivered {
@@ -716,27 +956,59 @@ func (s *acpSession) refreshModels(ctx context.Context) {
 	s.models = catalog.Models
 }
 
-// refreshAvailableCommands 读取对话可用的 Skills，作为可用命令通知编辑器。
+// handleExternalCommands 在订阅的 Agent 命令变化时通知编辑器。
+func (s *acpSession) handleExternalCommands(commands []defs.ExternalCommand) {
+	if slices.Equal(s.externalCommands, commands) {
+		return
+	}
+	s.externalCommands = commands
+	if s.isOpenDelivered {
+		s.publishAvailableCommands(commands)
+	}
+}
+
+// refreshAvailableCommands 将外部 Agent 的命令或原生会话的 Skills 通知编辑器。
 func (s *acpSession) refreshAvailableCommands(ctx context.Context) {
-	// 1. 查询对话的 Skills，失败时记录警告并返回。
+	if s.externalAgent != "" || s.record.RootSessionID == "" && s.draftExternalAgents[s.getDraftAgentName()] {
+		s.publishAvailableCommands(s.externalCommands)
+		return
+	}
+	// 1. 用对话 ID 或草稿的 Agent 和 Executor 设置查询 Skills。
+	request := &runtimeclient.GetSkillsRequest{ConversationID: s.record.ID}
+	if s.record.RootSessionID == "" {
+		request = &runtimeclient.GetSkillsRequest{AgentName: s.getDraftAgentName(), ExecutorSettings: s.record.ExecutorSettings}
+	}
 	skills, err := callClient(ctx, s, func(ctx context.Context) ([]skill.SkillInfo, error) {
-		return s.client.GetSkills(ctx, &runtimeclient.GetSkillsRequest{ConversationID: s.record.ID})
+		return s.client.GetSkills(ctx, request)
 	})
 	if err != nil {
 		telemetry.GetLogger(ctx).Warn("ACP commands skipped", "error", err)
 		return
 	}
-	// 2. 把 Skills 转成可用命令，发送 available_commands_update。
-	commands := make([]acp.AvailableCommand, 0, len(skills))
+	// 2. 把 Skills 转成可用命令。
+	commands := make([]defs.ExternalCommand, 0, len(skills))
 	for _, entry := range skills {
-		commands = append(commands, acp.AvailableCommand{
+		commands = append(commands, defs.ExternalCommand{
 			Name:        entry.Name,
 			Description: entry.Description,
 		})
 	}
+	s.publishAvailableCommands(commands)
+}
+
+// publishAvailableCommands 将当前命令列表交给编辑器的斜杠补全。
+func (s *acpSession) publishAvailableCommands(commands []defs.ExternalCommand) {
+	available := make([]acp.AvailableCommand, 0, len(commands))
+	for _, command := range commands {
+		entry := acp.AvailableCommand{Name: command.Name, Description: command.Description}
+		if command.InputHint != "" {
+			entry.Input = &acp.AvailableCommandInput{Unstructured: &acp.UnstructuredCommandInput{Hint: command.InputHint}}
+		}
+		available = append(available, entry)
+	}
 	s.update(acp.SessionUpdate{AvailableCommandsUpdate: &acp.SessionAvailableCommandsUpdate{
 		SessionUpdate:     "available_commands_update",
-		AvailableCommands: commands,
+		AvailableCommands: available,
 	}})
 }
 
@@ -837,6 +1109,21 @@ func (s *acpSession) displayItem(item *defs.Item, display *acpStreamingItem) {
 		if !isUser && item.ModelCallID == "" {
 			return
 		}
+		if isUser {
+			if !display.completed {
+				for _, part := range item.Message.Content {
+					switch part.Kind {
+					case defs.ContentText, defs.ContentImage:
+						s.update(getACPMessageUpdate(part, true))
+					case defs.ContentReference:
+						for _, block := range part.Reference.ToACP() {
+							s.update(acp.UpdateUserMessage(block))
+						}
+					}
+				}
+			}
+			break
+		}
 		text := ""
 		for _, content := range item.Message.Content {
 			if content.Kind == defs.ContentText {
@@ -848,11 +1135,7 @@ func (s *acpSession) displayItem(item *defs.Item, display *acpStreamingItem) {
 		}
 		if len(text) > display.textBytes {
 			chunk := text[display.textBytes:]
-			if isUser {
-				s.update(acp.UpdateUserMessageText(chunk))
-			} else {
-				s.update(acp.UpdateAgentMessageText(chunk))
-			}
+			s.update(acp.UpdateAgentMessageText(chunk))
 			display.textBytes = len(text)
 		}
 	case defs.ItemReasoning:

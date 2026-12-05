@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,14 +32,15 @@ const (
 	// runtimeServerIdleTimeout 是 TUI、acp、app-server 和 codex 自动拉起的 serve 的空闲退出时间：没有连接且没有 Turn 在执行这么久后 serve 自己退出；
 	// web 拉起的 serve 常驻。
 	runtimeServerIdleTimeout = 10 * time.Second
-	// runtimeServerStartTimeout 是客户端拉起 serve 后等待它就绪的最长时间。
-	runtimeServerStartTimeout = 10 * time.Second
 	// runtimeServerStartPollInterval 是等待 serve 就绪期间检查连接文件和 healthz 的间隔。
 	runtimeServerStartPollInterval = time.Second
 	// runtimeServerExecutableChangedNotice 是连上的本机 serve 不是由当前可执行文件启动时给用户的提示，acp、app-server、codex 和 web 写到 stderr，
 	// TUI 显示在状态行。
 	runtimeServerExecutableChangedNotice = "runtime server was started from a different openvaala executable; run openvaala serve stop to restart it with this one"
 )
+
+// runtimeServerStartTimeout 是客户端拉起 serve 后等待它就绪的最长时间。
+var runtimeServerStartTimeout = 10 * time.Second
 
 // AddURLFlag 注册客户端连接 serve 的 --url 参数。
 func AddURLFlag(flags *pflag.FlagSet) {
@@ -322,7 +322,7 @@ func newRuntime(ctx context.Context, cfg *config.Config, tel *telemetry.Telemetr
 		return nil, nil, err
 	}
 	// 3. 带上遥测和图片大小上限创建 Runtime；创建失败时关闭存储并返回错误。
-	opt := runtime.NewRuntimeOpt(storageOpt.Records, storageOpt.Logs, definitions)
+	opt := runtime.NewRuntimeOpt(storageOpt.Records, storageOpt.Logs, storageOpt.ProjectLogs, definitions)
 	opt.DataDirectory = dataDirectory
 	opt.SessionTokenSecret = tokenSecret
 	opt.ServerURL = connection.URL
@@ -379,7 +379,7 @@ func isDataDirectoryLocked(dataDirectory string) bool {
 	return false
 }
 
-// openStorage 打开元数据索引和对话日志，返回 DAO 配置和关闭索引的函数。
+// openStorage 打开元数据索引、对话日志和项目日志，返回 DAO 配置和关闭索引的函数。
 func openStorage(dataDirectory string) (*dao.DAOOpt, func() error, error) {
 	// 1. 打开 metadata.db。
 	database, err := storagesqlite.OpenDatabase(
@@ -395,7 +395,12 @@ func openStorage(dataDirectory string) (*dao.DAOOpt, func() error, error) {
 	if err != nil {
 		return nil, nil, errors.Join(fmt.Errorf("open conversation log: %w", err), database.Close())
 	}
-	return dao.NewDAOOpt(database.Record(), logs), database.Close, nil
+	// 3. 项目日志与对话目录平行，独立打开。
+	projectLogs, err := storagefile.NewLogStorage(storagefile.NewLogStorageOpt(filepath.Join(dataDirectory, "projects")))
+	if err != nil {
+		return nil, nil, errors.Join(fmt.Errorf("open project log: %w", err), database.Close())
+	}
+	return dao.NewDAOOpt(database.Record(), logs, projectLogs), database.Close, nil
 }
 
 // addRuntimeCommandFlags 注册一次性客户端命令共用的连接参数。
@@ -429,23 +434,24 @@ func withRuntimeClient(ctx context.Context, connection runtimeConnection, run fu
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- client.Run(ctx) }()
+	connected := false
 	defer func() {
 		cancel()
 		if runErr := <-done; errors.Is(err, runtimeclient.ErrConnectionLost) && runErr != nil && !errors.Is(runErr, context.Canceled) {
 			err = runErr
+		}
+		if !connected && err != nil {
+			err = withRuntimeConnectionHint(err, connection.SessionID)
 		}
 	}()
 	// 2. 收到运行实例标识后执行命令，首次连接失败时直接返回。
 	for {
 		event, err := nextRuntimeEvent(ctx, client)
 		if err != nil {
-			var networkErr *net.OpError
-			if connection.SessionID != "" && errors.As(err, &networkErr) {
-				return fmt.Errorf("%w. If the sandbox cannot connect to OpenVaala, use the openvaala MCP tools provided for this session", err)
-			}
 			return err
 		}
 		if changed, ok := event.(*runtimeclient.ConnectionChanged); ok && changed.State == runtimeclient.ConnectionConnected {
+			connected = true
 			return run(ctx, client, changed.ServerID)
 		}
 	}

@@ -114,11 +114,11 @@ test.describe("desktop", () => {
     page,
     fixture,
   }) => {
-    // 1. 新终端开在这条对话的 local 工作目录，标题是「Executor · 目录名」，打开后键盘焦点就在终端里。
+    // 1. 新终端开在这条对话的 local 工作目录，标题是「Executor 目录名」，打开后键盘焦点就在终端里。
     await startConversationWithTerminal(page, fixture)
     const directory = fixture.state.workspaceDirectory
     await expect(getTabButtons(page).last()).toHaveText(
-      `local · ${path.basename(directory)}`
+      `local ${path.basename(directory)}`
     )
     await expect(getTabButtons(page).last()).toHaveAttribute(
       "aria-selected",
@@ -622,7 +622,7 @@ test.describe("narrow", () => {
     )
     await expect(getScreen(page)).toHaveCount(0)
     await tabsButton.click()
-    await drawer.getByRole("button", { name: /^local · / }).click()
+    await drawer.getByRole("button", { name: /^local / }).click()
     await expect(getScreen(page)).toContainText("42")
     await expect(getScreen(page)).toContainText("back-2")
   })

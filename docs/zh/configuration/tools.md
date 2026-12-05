@@ -4,7 +4,7 @@
 
 Agent 的工具分四组：
 
-- **文件工具**：`read_file`、`apply_patch`、`glob`、`grep`
+- **文件工具**：`read_file`、`edit_file`、`write_file`、`apply_patch`、`glob`、`grep`
 - **命令工具**：`bash`、`read_command_output`、`write_stdin`、`stop_command`、`list_commands`
 - **协作工具**：`spawn_agent`、`send_message`、`wait_agent`、`interrupt_agent`、`list_agents`、`read_session_history`
 - **MCP 工具**：名字是 `mcp__<server>__<tool>`，见 [MCP server](extensions.md#mcp-server)
@@ -14,6 +14,8 @@ Agent 的工具分四组：
 没有专门的 skill 工具：Agent 用 `read_file` 读 skill 的 `SKILL.md`。
 
 ## 文件工具
+
+模型的 [`harness_tool_profile`](models.md#模型字段) 决定用哪些工具修改文件。`default` 提供 `edit_file` 和 `write_file`；`codex` 改用 `apply_patch`。两套都有 `read_file`、`glob` 和 `grep`。换模型时可能从下一轮起切换套件；外部 Agent 使用 `default`。Agent 显式配置的 `tools` 列表优先于套件。
 
 ### read_file
 
@@ -26,6 +28,14 @@ Agent 的工具分四组：
 每行返回时前面带着行号。一次结果最多包含 64 KB 的完整行；提前截断时，结果会说明从哪里接着读。不是 UTF-8 文本的文件、超过 64 KB 的单行，都会报错。读文件的同时，`read_file` 会把工作目录到这个文件所在目录之间、还不在 Agent 上下文里的 `AGENTS.md` 一起带上，见[项目说明](extensions.md#项目说明)。
 
 **图片。** PNG、JPEG、GIF 和 WebP 文件按内容识别，作为图片返回（忽略 `offset` 和 `limit`）。接受最大 20 MB、8000 × 8000 像素的文件。超过 [`tools.max_image_kb`](overview.md#tools)（默认 500 KB）的图片会转成 JPEG 并缩小到符合大小；结果里会注明压缩过，并给出原始尺寸。一次请求最多带最近的 20 张图片，更早的换成一段说明，告诉模型需要时重新读取。如果模型不能接收图片（它的 [`capabilities.input`](models.md#模型字段) 里没有 `image`），工具照样运行，但模型看到的是占位文字，不是图片。
+
+### edit_file
+
+局部替换已有普通文件中的文本；修改前先用 `read_file` 读取。`path` 可写相对工作区根目录的路径，也可写工作区内的绝对路径。按顺序传入至少一项 `edits`，每项包含非空的 `old_text` 和替换后的 `new_text`（传空字符串表示删除）。默认要求 `old_text` 只匹配一次；设置 `replace_all: true` 可替换所有匹配。任一项失败都不写文件。结果返回 `path` 和 `replacements`。
+
+### write_file
+
+新建普通文件或覆写它的完整内容，缺失的父目录会自动创建。传入 `path`（相对工作区根目录的路径或工作区内的绝对路径）和 `content`（最多 16 MiB 的 UTF-8 文本，空字符串会写入空文件）。不接受已有目录或符号链接。局部修改已有文件用 `edit_file`。结果返回 `path`、`created` 和 `bytes`。
 
 ### apply_patch
 
@@ -140,8 +150,8 @@ Agent 的 `tools` 列表只在文件和命令工具里挑：
 tools: [read_file, bash, read_command_output, write_stdin, stop_command, list_commands]
 ```
 
-- 合法的名字是 `read_file`、`apply_patch`、`glob`、`grep`、`bash`、`read_command_output`、`write_stdin`、`stop_command` 和 `list_commands`。写了其他名字，对话启动时会报错。
-- 不写 `tools` 表示全部都能用。
+- 合法的名字是 `read_file`、`edit_file`、`write_file`、`apply_patch`、`glob`、`grep`、`bash`、`read_command_output`、`write_stdin`、`stop_command` 和 `list_commands`。写了其他名字，对话启动时会报错。
+- 不写 `tools` 时按模型套件选择文件工具。显式列表可以同时包含两套工具。
 - `bash` 只负责启动命令，最多等 `wait_seconds`；把其他命令工具一起列上，Agent 才能读输出、输入内容、停掉命令。
 - 协作工具总是可用。MCP 工具改用 Agent 的 `mcp_servers` 列表来选。
 

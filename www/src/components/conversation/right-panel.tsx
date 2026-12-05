@@ -1,3 +1,11 @@
+import { useQuery } from "@tanstack/react-query"
+import { gitStatusOptions } from "@/lib/query/files"
+import {
+  FilesPanel,
+  type OpenWorkspaceFile,
+} from "@/components/workspace/files-panel"
+import { useServerConnection } from "@/components/server-connection-provider"
+import { FileNotice } from "@/components/workspace/file-notice"
 import { Skeleton } from "@/components/ui/skeleton"
 import { motion } from "motion/react"
 import { useIsMobile } from "@/hooks/use-mobile"
@@ -26,6 +34,8 @@ import {
 } from "@/lib/appearance/preferences"
 
 const tabLabelKeys = {
+  files: "files.title",
+  changes: "files.changes",
   agents: "conversation.panel.tabs.agents",
   context: "conversation.panel.tabs.context",
   turns: "conversation.panel.tabs.turns",
@@ -36,6 +46,7 @@ const tabLabelKeys = {
 // 对话页右栏：Agent、上下文、Turn、RPC、Item 调试，内容跟随这个页面的 Sync；
 // 上次打开的页签记在本机，进子 Session 页、换对话时保留。桌面放在可拖宽的右栏里，窄屏放在抽屉里
 export function RightPanel({
+  onOpenFile,
   sync,
   isReady,
   showBackground,
@@ -44,6 +55,7 @@ export function RightPanel({
   debugTarget,
   messageRows,
 }: {
+  onOpenFile: OpenWorkspaceFile
   sync: ConversationSync
   showBackground: boolean
   setShowBackground(value: boolean): void
@@ -54,16 +66,28 @@ export function RightPanel({
 }) {
   const { t } = useTranslation()
   const isMobile = useIsMobile()
-  const tab = useStore($rightPanelTab)
+  const selected = useStore($rightPanelTab)
+  const root = {
+    conversation_id: sync.conversationID,
+    session_id: isReady ? sync.getFollowedSessionID() : "",
+    path: "",
+  }
+  const status = useQuery(gitStatusOptions(useServerConnection(), root))
+  const tab =
+    selected === "changes" && status.data?.is_repository === false
+      ? "files"
+      : selected
   const restoring = useStore(sync.$restoring)
   const syncState = useStore(sync.$syncState)
   const externalHistory = useStore(sync.$historyGeneration) > 0
   if (tab === "turns" || tab === "debug")
     isReady =
       isReady && !restoring && (!externalHistory || syncState === "synced")
-  const targetKey = isReady
-    ? sync.conversationID + ":" + sync.getFollowedSessionID()
-    : ""
+  const canShowTab = isReady || tab === "agents" || tab === "rpc"
+  const targetKey =
+    isReady && tab !== "agents"
+      ? sync.conversationID + ":" + sync.getFollowedSessionID()
+      : sync.conversationID
   return (
     <Tabs
       value={tab}
@@ -93,15 +117,19 @@ export function RightPanel({
         }
       >
         <TabsList>
-          {Object.entries(tabLabelKeys).map(([value, labelKey]) => (
-            <TabsTrigger key={value} value={value} className="text-ui">
-              {t(labelKey)}
-            </TabsTrigger>
-          ))}
+          {Object.entries(tabLabelKeys)
+            .filter(
+              ([k]) => k !== "changes" || status.data?.is_repository !== false
+            )
+            .map(([value, labelKey]) => (
+              <TabsTrigger key={value} value={value} className="text-ui">
+                {t(labelKey)}
+              </TabsTrigger>
+            ))}
         </TabsList>
       </TabBar>
-      {!isReady && tab !== "rpc" && <Skeleton className="m-3 h-28" />}
-      {(isReady || tab === "rpc") && (
+      {!canShowTab && <Skeleton className="m-3 h-28" />}
+      {canShowTab && (
         <motion.div
           key={`${tab}:${targetKey}`}
           className="flex min-h-0 min-w-0 flex-1 flex-col"
@@ -109,11 +137,33 @@ export function RightPanel({
           animate={{ opacity: 1 }}
           transition={{ duration: 0.12 }}
         >
+          {isReady && (tab === "files" || tab === "changes") && (
+            <TabsContent value={tab} className="min-h-0">
+              <>
+                {tab === "files" ? (
+                  <FilesPanel location={root} onOpen={onOpenFile} />
+                ) : status.isError ? (
+                  <FileNotice
+                    error={status.error}
+                    onRetry={() => void status.refetch()}
+                  />
+                ) : status.data ? (
+                  <FilesPanel
+                    location={root}
+                    changes={status.data}
+                    onOpen={onOpenFile}
+                  />
+                ) : (
+                  <Skeleton className="m-3 h-12" />
+                )}
+              </>
+            </TabsContent>
+          )}
           <TabsContent
             value="agents"
             className="min-h-0 overflow-y-auto p-3 text-body"
           >
-            {isReady && tab === "agents" && (
+            {tab === "agents" && (
               <AgentsTree
                 key={targetKey}
                 sync={sync}

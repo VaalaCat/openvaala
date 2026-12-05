@@ -1,7 +1,7 @@
 import type { ReactNode } from "react"
 import "./tab-bar.css"
 
-// 面板的标签栏：36px 高的连续面板外观，左边是标签（放一个 TabsList，横向放不下时滚动），右端是操作按钮。
+// 面板的标签栏：32px 高的连续面板外观，左边是标签（放一个 TabsList，横向放不下时滚动），右端是操作按钮。
 // 样式和工作区各区域的标签栏共用 tab-bar.css
 export function TabBar({
   children,

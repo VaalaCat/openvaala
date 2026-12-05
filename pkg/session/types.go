@@ -156,8 +156,12 @@ func (*SessionTurnFinished) isSessionEvent() {}
 
 // ── 外部 Session 对外事件 ──
 
-// SessionExternalBindingUpdated 由外部 Session 在首次就绪或后端更换绑定时发给 Conversation 保存。
-type SessionExternalBindingUpdated struct{ Binding defs.ExternalSession }
+// SessionExternalBindingUpdated 由外部 Session 在就绪、更换绑定或改选后发给 Conversation 保存。
+type SessionExternalBindingUpdated struct {
+	Binding defs.ExternalSession
+	// Saved 在改选时由 Conversation 回复记录的保存结果。
+	Saved chan<- error
+}
 
 func (*SessionExternalBindingUpdated) isSessionEvent() {}
 

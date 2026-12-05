@@ -128,6 +128,7 @@ func (c *injectedModelClient) Call(ctx context.Context, request llmkit.Request, 
 
 // TestRuntimeModelClient 检查新建、恢复、分叉和压缩都使用宿主客户端。
 func TestRuntimeModelClient(t *testing.T) {
+	t.Parallel()
 	// 1. 各场景仅通过注入客户端才能访问受控模型服务。
 	for _, name := range []string{"create", "ephemeral", "reopen", "fork", "ephemeral_fork", "empty_fork", "compact", "auto_compact", "subagent"} {
 		t.Run(name, func(t *testing.T) {
@@ -362,6 +363,7 @@ func (w *isolatedTestWorkspace) Close() error {
 
 // TestRuntimeHookWorkspaceIsolation 检查同名 Executor 的脚本及插件在各工作区分别拷贝。
 func TestRuntimeHookWorkspaceIsolation(t *testing.T) {
+	t.Parallel()
 	// 1. 以真实脚本输出其路径，区分插件和普通 script 的拷贝缓存。
 	for _, plugin := range []bool{false, true} {
 		t.Run(fmt.Sprintf("plugin=%v", plugin), func(t *testing.T) {
@@ -432,6 +434,7 @@ func TestRuntimeHookWorkspaceIsolation(t *testing.T) {
 
 // TestRuntimeEmbeddedSkills 检查宿主工作区的 Skill 正文与共享 Skill，并验证重载重读。
 func TestRuntimeEmbeddedSkills(t *testing.T) {
+	t.Parallel()
 	// 1. 准备两个隔离工作区和一份共享 Skill。
 	store, model := openRuntimeStore(t), newRuntimeModel(t)
 	sharedDirectory := t.TempDir()
@@ -646,27 +649,32 @@ func TestNewRuntime(t *testing.T) {
 		},
 		{
 			name:    "missing_records",
-			opt:     runtime.NewRuntimeOpt(nil, store.opt.Logs, valid.Definitions),
+			opt:     runtime.NewRuntimeOpt(nil, store.opt.Logs, store.opt.ProjectLogs, valid.Definitions),
 			wantErr: true,
 		},
 		{
 			name:    "missing_logs",
-			opt:     runtime.NewRuntimeOpt(store.opt.Records, nil, valid.Definitions),
+			opt:     runtime.NewRuntimeOpt(store.opt.Records, nil, store.opt.ProjectLogs, valid.Definitions),
+			wantErr: true,
+		},
+		{
+			name:    "missing_project_logs",
+			opt:     runtime.NewRuntimeOpt(store.opt.Records, store.opt.Logs, nil, valid.Definitions),
 			wantErr: true,
 		},
 		{
 			name:    "missing_definitions",
-			opt:     runtime.NewRuntimeOpt(store.opt.Records, store.opt.Logs, nil),
+			opt:     runtime.NewRuntimeOpt(store.opt.Records, store.opt.Logs, store.opt.ProjectLogs, nil),
 			wantErr: true,
 		},
 		{
 			name:    "missing_agents",
-			opt:     runtime.NewRuntimeOpt(store.opt.Records, store.opt.Logs, &runtime.Definitions{Models: valid.Definitions.Models}),
+			opt:     runtime.NewRuntimeOpt(store.opt.Records, store.opt.Logs, store.opt.ProjectLogs, &runtime.Definitions{Models: valid.Definitions.Models}),
 			wantErr: true,
 		},
 		{
 			name: "no_models",
-			opt:  runtime.NewRuntimeOpt(store.opt.Records, store.opt.Logs, &runtime.Definitions{Agents: valid.Definitions.Agents}),
+			opt:  runtime.NewRuntimeOpt(store.opt.Records, store.opt.Logs, store.opt.ProjectLogs, &runtime.Definitions{Agents: valid.Definitions.Agents}),
 		},
 		{
 			name:    "zero_unsaved_idle_timeout",
@@ -1120,6 +1128,7 @@ func TestRuntimeSubmitInputTarget(t *testing.T) {
 
 // TestRuntimeAutomaticConversationTitle 检查用户正文自动命名和已有标题保留。
 func TestRuntimeAutomaticConversationTitle(t *testing.T) {
+	t.Parallel()
 	// 1. 列出用户正文自动命名和已有标题保留的测试场景。
 	text := func(value string) *defs.Content {
 		return &defs.Content{
@@ -1233,6 +1242,7 @@ func TestRuntimeAutomaticConversationTitle(t *testing.T) {
 
 // TestRuntimeConversationTitleOutput 检查各查询入口的标题截取且不改原存储。
 func TestRuntimeConversationTitleOutput(t *testing.T) {
+	t.Parallel()
 	// 1. 列出标题长短不同的测试场景。
 	tests := []struct {
 		name  string
@@ -1411,6 +1421,7 @@ func TestRuntimeQueries(t *testing.T) {
 
 // TestRuntimeSessionDetails 检查 Session 已加载配置和模型选择。
 func TestRuntimeSessionDetails(t *testing.T) {
+	t.Parallel()
 	// 1. 列出 Session 已加载配置和模型选择的测试场景。
 	tests := []struct {
 		name string
@@ -2159,7 +2170,7 @@ func TestRuntimeMCPServers(t *testing.T) {
 				oldPID := f.waitPID(t, "fake", 0)
 				f.h.stop(t)
 				waitProcessExited(t, oldPID)
-				f.h = startTestRuntimeWithOpt(t, f.store, f.model, runtime.NewRuntimeOpt(f.store.opt.Records, f.store.opt.Logs, f.newDefinitions("fake")))
+				f.h = startTestRuntimeWithOpt(t, f.store, f.model, runtime.NewRuntimeOpt(f.store.opt.Records, f.store.opt.Logs, f.store.opt.ProjectLogs, f.newDefinitions("fake")))
 				request := &runtime.OpenConversationRequest{ConversationID: f.conversation.ID}
 				if _, err := f.h.rt.OpenConversation(t.Context(), request); err != nil {
 					t.Fatal(err)
@@ -2204,7 +2215,7 @@ func TestRuntimeMCPServers(t *testing.T) {
 				pidDirectory: t.TempDir(),
 				executors:    newMCPTestExecutors(t),
 			}
-			opt := runtime.NewRuntimeOpt(store.opt.Records, store.opt.Logs, f.newDefinitions("fake"))
+			opt := runtime.NewRuntimeOpt(store.opt.Records, store.opt.Logs, store.opt.ProjectLogs, f.newDefinitions("fake"))
 			if tt.unsavedIdleTimeout != 0 {
 				opt.WithUnsavedConversationIdleTimeout(tt.unsavedIdleTimeout)
 			}
@@ -2965,7 +2976,7 @@ func filterSpans(spans []sdktrace.ReadOnlySpan, key, value string) []sdktrace.Re
 
 // runtimeStore 是一份测试用的共用存储：sqlite 记录库、文件日志和用它们建的 DAO。
 type runtimeStore struct {
-	// root 是数据目录：metadata.db 与 conversations/ 都在其中。
+	// root 是数据目录：包含 metadata.db、conversations/ 和 projects/。
 	root     string
 	opt      *dao.DAOOpt
 	query    dao.Query
@@ -2987,7 +2998,11 @@ func openRuntimeStore(t *testing.T) *runtimeStore {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opt := dao.NewDAOOpt(database.Record(), logs)
+	projectLogs, err := storagefile.NewLogStorage(storagefile.NewLogStorageOpt(filepath.Join(root, "projects")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opt := dao.NewDAOOpt(database.Record(), logs, projectLogs)
 	query, mutation, err := dao.NewDAO(opt)
 	if err != nil {
 		t.Fatal(err)
@@ -3009,7 +3024,7 @@ var testModelRef = defs.ModelRef{
 // newTestRuntimeOpt 创建 assistant 与两个受控模型的测试配置。
 func newTestRuntimeOpt(store *runtimeStore, model *runtimeModel) *runtime.RuntimeOpt {
 	// 1. 设置默认 test/test 和可切换的 test/b 模型。
-	return runtime.NewRuntimeOpt(store.opt.Records, store.opt.Logs, &runtime.Definitions{
+	return runtime.NewRuntimeOpt(store.opt.Records, store.opt.Logs, store.opt.ProjectLogs, &runtime.Definitions{
 		Agents: []*agent.AgentDefinition{{
 			Name:         "assistant",
 			Description:  "主 Agent",
@@ -3472,7 +3487,7 @@ func externalRuntimeDefinitions(t *testing.T) *runtime.Definitions {
 func TestExternalAgentListType(t *testing.T) {
 	store := openRuntimeStore(t)
 	definitions := externalRuntimeDefinitions(t)
-	opt := runtime.NewRuntimeOpt(store.opt.Records, store.opt.Logs, definitions)
+	opt := runtime.NewRuntimeOpt(store.opt.Records, store.opt.Logs, store.opt.ProjectLogs, definitions)
 	opt.DataDirectory = t.TempDir()
 	h := startTestRuntimeWithOpt(t, store, nil, opt)
 	agents, err := h.rt.ListAgents(t.Context())
@@ -3534,7 +3549,7 @@ func TestExternalAgentColdOpenAndFork(t *testing.T) {
 			if err := store.mutation.SetConversation(t.Context(), defs.Conversation{ID: root.ConversationID, RootSessionID: root.ID}); err != nil {
 				t.Fatal(err)
 			}
-			opt := runtime.NewRuntimeOpt(store.opt.Records, store.opt.Logs, definitions)
+			opt := runtime.NewRuntimeOpt(store.opt.Records, store.opt.Logs, store.opt.ProjectLogs, definitions)
 			opt.DataDirectory = t.TempDir()
 			h := startTestRuntimeWithOpt(t, store, nil, opt)
 			if _, err := h.rt.OpenConversation(t.Context(), &runtime.OpenConversationRequest{ConversationID: root.ConversationID}); !errors.Is(err, tt.wantError) {
@@ -5116,6 +5131,7 @@ func (w *runtimeTaskWorkspace) OpenFileReader(ctx context.Context, path string) 
 
 // TestRuntimeAppendContextItems 检查注入的 Item 暂存到下一个非压缩 Turn，写在本轮输入之前。
 func TestRuntimeAppendContextItems(t *testing.T) {
+	t.Parallel()
 	// 1. 列出写入顺序、活动 Turn 期间注入、有效消息、无效 Item、压缩 Turn、Session 停止和对话没打开七种场景。
 	tests := []struct {
 		name string
@@ -6058,6 +6074,7 @@ func TestRuntimeEphemeralFork(t *testing.T) {
 
 // TestRuntimeConversationManagement 检查分叉、归档、删除和来源删除后的续聊。
 func TestRuntimeConversationManagement(t *testing.T) {
+	t.Parallel()
 	// 1. 准备分叉时换用的模型 b，列出分叉、归档和删除场景。
 	modelB := defs.ModelSelection{
 		Ref: defs.ModelRef{
@@ -7383,10 +7400,11 @@ func TestRuntimeMaxSteps(t *testing.T) {
 	}
 }
 
-// TestRuntimeReopenRootOnly 重开持久对话只恢复根轮，显式发送到原子 Session 才继续其未完成轮。
-func TestRuntimeReopenRootOnly(t *testing.T) {
+// TestRuntimeReopenUnfinishedTurns 检查重开持久对话时根轮和未完成的原生子轮一起恢复，临时对话不能重开。
+func TestRuntimeReopenUnfinishedTurns(t *testing.T) {
 	for _, ephemeral := range []bool{false, true} {
 		t.Run(fmt.Sprintf("ephemeral_%t", ephemeral), func(t *testing.T) {
+			// 1. 根轮派出子任务，两轮都在等模型回复时停止 Runtime。
 			ctx := t.Context()
 			store, model := openRuntimeStore(t), newRuntimeModel(t)
 			h := startTestRuntime(t, store, model)
@@ -7402,11 +7420,12 @@ func TestRuntimeReopenRootOnly(t *testing.T) {
 			if !ephemeral {
 				childID = h.getChildSessionID(t, conv)
 				original, err = store.query.GetLatestLoggedTurn(ctx, conv.ID, childID)
-				if err != nil || original == nil {
+				if err != nil || original == nil || original.Status != defs.TurnStatusRunning {
 					t.Fatalf("child = %+v, %v", original, err)
 				}
 			}
 			h.stop(t)
+			// 2. 新 Runtime 在打开对话之前不请求模型，临时对话已随进程退出而丢弃。
 			h = startTestRuntime(t, store, model)
 			model.requireNoRequest(t)
 			_, err = h.rt.OpenConversation(ctx, &runtime.OpenConversationRequest{ConversationID: conv.ID})
@@ -7419,19 +7438,12 @@ func TestRuntimeReopenRootOnly(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			request := model.receive(t)
-			model.requireNoRequest(t)
-			request.reply <- runtimeModelResponse{calls: []llmkit.ToolCall{{ID: "list", Name: "list_agents", Arguments: "{}"}}}
-			listed := model.receive(t)
-			if !strings.Contains(fmt.Sprint(listed.body["messages"]), "stopped") {
-				t.Fatalf("list = %v", listed.body["messages"])
-			}
-			model.requireNoRequest(t)
-			listed.reply <- runtimeModelResponse{calls: []llmkit.ToolCall{{ID: "resume", Name: "send_message", Arguments: fmt.Sprintf(`{"session_id":%q,"mode":"steer","message":"follow up"}`, childID)}}}
-			_, child := model.receiveRootAndTask(t, "review")
+			// 3. 只打开持久对话，不另发消息；子任务完成原轮并把结果交给根轮。
+			root, child := model.receiveRootAndTask(t, "review")
+			root.reply <- runtimeModelResponse{calls: []llmkit.ToolCall{{ID: "wait", Name: "wait_agent", Arguments: `{"wait_for":"subagent_result"}`}}}
 			child.reply <- runtimeModelResponse{chunks: []string{"reviewed"}}
 			next := model.receive(t)
-			if !strings.Contains(fmt.Sprint(next.body["messages"]), "follow up") {
+			if !strings.Contains(fmt.Sprint(next.body["messages"]), "reviewed") {
 				t.Fatal(next.body["messages"])
 			}
 			next.reply <- runtimeModelResponse{chunks: []string{"done"}}
@@ -7652,4 +7664,178 @@ func TestRuntimeForkAcrossAgents(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRuntimeProjectsOnConversationSave 检查只有写入共享库的新位置才创建项目。
+func TestRuntimeProjectsOnConversationSave(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		operation  string
+		source     defs.ConversationSource
+		ephemeral  bool
+		wantTarget bool
+	}{
+		{name: "new_local", operation: "submit", wantTarget: true},
+		{name: "new_world", operation: "submit", source: defs.ConversationSourceWorld, wantTarget: true},
+		{name: "ephemeral", operation: "submit", ephemeral: true},
+		{name: "draft_settings", operation: "draft_settings"},
+		{name: "fork_with_history", operation: "fork", wantTarget: true},
+		{name: "running_settings", operation: "running_settings", wantTarget: true},
+		{name: "closed_settings", operation: "closed_settings", wantTarget: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// 1. 两个工作位置均使用本机 Executor，草稿不出现在项目列表。
+			store, model := openRuntimeStore(t), newRuntimeModel(t)
+			h := startTestRuntimeWithOpt(t, store, model, newExecutorRuntimeOpt(store, model, newLocalExecutor(t, "local")))
+			ctx := t.Context()
+			originalDir, targetDir := t.TempDir(), t.TempDir()
+			initialDir := originalDir
+			if tt.operation == "submit" {
+				initialDir = targetDir
+			}
+			conv, err := h.rt.CreateConversation(ctx, &runtime.CreateConversationRequest{
+				AgentName:        "assistant",
+				Source:           tt.source,
+				Ephemeral:        tt.ephemeral,
+				ExecutorSettings: defs.ExecutorSettings{WorkspaceDirectories: map[string]string{"local": initialDir}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if projects, err := h.rt.ListProjects(ctx, "all"); err != nil || len(projects) != 0 {
+				t.Fatalf("draft projects = %+v, %v", projects, err)
+			}
+			if tt.operation != "draft_settings" {
+				sub := h.subscribeSession(t, conv.ID, conv.RootSessionID)
+				h.submit(t, conv.ID, "留一轮历史", "")
+				model.receive(t).reply <- runtimeModelResponse{chunks: []string{"好"}}
+				collectUntil(t, sub.Events, isTurnFinished)
+			}
+			// 2. 已保存的分叉或位置调整会建项目；只调草稿设置不会建。
+			settings := defs.ExecutorSettings{WorkspaceDirectories: map[string]string{"local": targetDir}}
+			if tt.operation == "fork" {
+				if _, err := h.rt.ForkConversation(ctx, &runtime.ForkConversationRequest{
+					ConversationID:   conv.ID,
+					ExecutorSettings: settings,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else if tt.operation != "submit" {
+				if tt.operation == "closed_settings" {
+					if err := h.rt.CloseConversation(ctx, &runtime.CloseConversationRequest{ConversationID: conv.ID}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := h.setExecutorSettings(t, &runtime.SetConversationExecutorSettingsRequest{
+					ConversationID:   conv.ID,
+					ExecutorSettings: settings,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			projects, err := h.rt.ListProjects(ctx, "all")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if found := slices.ContainsFunc(projects, func(project dao.Project) bool {
+				return project.Directory == targetDir && project.ExecutorID == "local" && project.LatestUpdatedAt > 0
+			}); found != tt.wantTarget {
+				t.Fatalf("projects = %+v, want an active project for %s: %v", projects, targetDir, tt.wantTarget)
+			}
+			if !tt.wantTarget && len(projects) != 0 {
+				t.Fatalf("projects = %+v, want none", projects)
+			}
+		})
+	}
+}
+
+// TestRuntimeProjectOnUnarchive 检查取消归档会重建已删除的项目。
+func TestRuntimeProjectOnUnarchive(t *testing.T) {
+	for _, tt := range []struct {
+		name               string
+		closeBeforeRestore bool
+	}{
+		{name: "open"},
+		{name: "closed", closeBeforeRestore: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store, model := openRuntimeStore(t), newRuntimeModel(t)
+			h := startTestRuntimeWithOpt(t, store, model, newExecutorRuntimeOpt(store, model, newLocalExecutor(t, "local")))
+			ctx := t.Context()
+			location := defs.WorkLocation{ExecutorID: "local", Directory: t.TempDir()}
+			conversation, err := h.rt.CreateConversation(ctx, &runtime.CreateConversationRequest{
+				AgentName:        "assistant",
+				ExecutorSettings: defs.ExecutorSettings{WorkspaceDirectories: map[string]string{"local": location.Directory}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sub := h.subscribeSession(t, conversation.ID, conversation.RootSessionID)
+			h.submit(t, conversation.ID, "留一轮历史", "")
+			model.receive(t).reply <- runtimeModelResponse{chunks: []string{"好"}}
+			collectUntil(t, sub.Events, isTurnFinished)
+			if _, err := h.rt.SetConversationArchived(ctx, &runtime.SetConversationArchivedRequest{ConversationID: conversation.ID, Archived: true}); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.rt.DeleteProject(ctx, location); err != nil {
+				t.Fatal(err)
+			}
+			if projects, err := h.rt.ListProjects(ctx, "all"); err != nil || len(projects) != 0 {
+				t.Fatalf("after deleting project = %+v, %v", projects, err)
+			}
+			if tt.closeBeforeRestore {
+				if err := h.rt.CloseConversation(ctx, &runtime.CloseConversationRequest{ConversationID: conversation.ID}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if restored, err := h.rt.SetConversationArchived(ctx, &runtime.SetConversationArchivedRequest{ConversationID: conversation.ID}); err != nil || restored.ArchivedAt != 0 {
+				t.Fatalf("unarchive = %+v, %v", restored, err)
+			}
+			if projects, err := h.rt.ListProjects(ctx, "all"); err != nil || len(projects) != 1 || projects[0].Directory != location.Directory || !projects[0].HasConversations {
+				t.Fatalf("after unarchive = %+v, %v", projects, err)
+			}
+		})
+	}
+}
+
+// TestRuntimeProjectSaveErrorKeepsConversation 检查项目日志写失败不会撤销首次保存的对话。
+func TestRuntimeProjectSaveErrorKeepsConversation(t *testing.T) {
+	for _, source := range []defs.ConversationSource{defs.ConversationSourceLocal, defs.ConversationSourceWorld} {
+		t.Run(string(source), func(t *testing.T) {
+			store, model := openRuntimeStore(t), newRuntimeModel(t)
+			opt := newExecutorRuntimeOpt(store, model, newLocalExecutor(t, "local"))
+			writeErr := errors.New("project log unavailable")
+			opt.ProjectLogs = &unwritableProjectLog{err: writeErr}
+			h := startTestRuntimeWithOpt(t, store, model, opt)
+			ctx := t.Context()
+			conversation, err := h.rt.CreateConversation(ctx, &runtime.CreateConversationRequest{
+				AgentName: "assistant",
+				Source:    source,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = h.rt.SubmitInput(ctx, newSubmitInputRequest(conversation.ID, "保存到项目", ""))
+			if !errors.Is(err, writeErr) {
+				t.Fatalf("SubmitInput() = %v, want %v", err, writeErr)
+			}
+			page, err := h.rt.ListConversations(ctx, &dao.ListConversationsRequest{
+				Source: "all",
+				Limit:  10,
+			})
+			if err != nil || len(page.Items) != 1 || page.Items[0].Conversation.ID != conversation.ID {
+				t.Fatalf("ListConversations() = %+v, %v, want saved conversation %s", page, err, conversation.ID)
+			}
+		})
+	}
+}
+
+// unwritableProjectLog 只注入项目日志的写入错误，不替换对话存储。
+type unwritableProjectLog struct {
+	storage.LogStorage
+	err error
+}
+
+func (l *unwritableProjectLog) Append(context.Context, storage.StreamPath, storage.StreamID, ...json.RawMessage) ([]storage.LogEntryInfo, error) {
+	return nil, l.err
 }

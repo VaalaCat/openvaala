@@ -4,6 +4,10 @@ import { useStore } from "@nanostores/react"
 import { AlertCircleIcon, CheckCircle2Icon, PlusIcon } from "lucide-react"
 import type { ParseKeys } from "i18next"
 import { useTranslation } from "react-i18next"
+import {
+  useSelectServer,
+  useSidebarServerPool,
+} from "@/components/server-connection-provider"
 import { ServerListLabel } from "@/components/server-list-label"
 import { SecretInput } from "@/components/base/secret-input"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -30,7 +34,6 @@ import {
   getServerDisplay,
   parseServerInput,
   removeServer,
-  connectToServer,
   testServerConnection,
   upsertServer,
   type ParseServerInputError,
@@ -93,7 +96,9 @@ export function ServerManagerDialog({
   const { t } = useTranslation()
   const { state, route } = useStore(connection?.$status ?? $noConnection) ?? {}
   const activeServerURL = useStore($activeServerURL)
-  const activeURL = activeServerURL || pageURL
+  const activeURL = connection?.entry.url ?? (activeServerURL || pageURL)
+  const selectServer = useSelectServer()
+  const sidebarServers = useSidebarServerPool()
 
   const [mode, setMode] = useState(initialMode)
   const [form, setForm] = useState<FormState>(emptyForm)
@@ -177,7 +182,12 @@ export function ServerManagerDialog({
   }
 
   function handleSwitch(url: string) {
-    connectToServer(url, pageURL, connection)
+    if (
+      connection?.entry.url === url &&
+      connection.$state.get() === "reconnecting"
+    )
+      connection.reconnect()
+    else selectServer(url)
     handleOpenChange(false)
     onSwitch?.()
   }
@@ -227,6 +237,10 @@ export function ServerManagerDialog({
                       <ServerListLabel
                         server={server}
                         disconnected={isActive && state === "reconnecting"}
+                        projectListUnsupported={sidebarServers.some(
+                          ({ entry, projectListUnsupported }) =>
+                            entry.url === server.url && projectListUnsupported
+                        )}
                         route={isActive ? route : undefined}
                       />
                       {isActive && (

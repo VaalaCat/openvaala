@@ -88,6 +88,7 @@ func (e historyEntry) item() *defs.Item {
 
 // TestLoadContextHistory 检查上下文历史中的摘要、分叉和模型切换。
 func TestLoadContextHistory(t *testing.T) {
+	t.Parallel()
 	// 1. 准备摘要覆盖、排除轮次、继承摘要、模型切换前的推理和跨页历史场景。
 	// 摘要之后追加 300 条，倒读必须跨页才能到达摘要。
 	pagedEntries := []historyEntry{{id: "a"}, {id: "b"}, {
@@ -361,6 +362,7 @@ func TestLoadContextHistory(t *testing.T) {
 
 // TestLoadContextHistoryModelFailures 检查失败模型调用从请求历史中排除。
 func TestLoadContextHistoryModelFailures(t *testing.T) {
+	t.Parallel()
 	// 1. 准备失败调用、成功回复、摘要、分叉和用户中断场景。
 	message := func(id defs.ItemID, modelCallID defs.ModelCallID, text string) *defs.Item {
 		kind := defs.IdentityUser
@@ -513,7 +515,7 @@ func TestLoadContextHistoryModelFailures(t *testing.T) {
 	// 2. 分别在保存后和重新打开时读取上下文，构建模型请求并检查原始日志未变。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			records, _ := openStorage(t)
+			records, _, projectLogs := openStorage(t)
 			logDirectory := t.TempDir()
 			conversationID := defs.NewConversationID()
 			sessionID := defs.NewSessionID()
@@ -522,7 +524,7 @@ func TestLoadContextHistoryModelFailures(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs))
+				query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
 				if err != nil {
 					t.Fatal(err)
 				}

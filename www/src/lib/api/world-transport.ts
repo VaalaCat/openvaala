@@ -5,7 +5,7 @@ type Bytes = Uint8Array<ArrayBuffer>
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 const protocol = encoder.encode("openvaala-world-e2ee/v2")
-const messageLimit = 16 * 1024 * 1024
+const messageLimit = 32 * 1024 * 1024
 
 export type WorldTarget = {
   name?: string

@@ -23,6 +23,8 @@ type ProviderConfig struct {
 	ID string `yaml:"id" json:"id"`
 	// Protocol 是模型没写 protocol 时用的协议：openai_chat、openai_responses 或 claude；省略为 openai_responses。
 	Protocol string `yaml:"protocol,omitempty" json:"protocol,omitempty"`
+	// HarnessToolProfile 是模型未单独配置时继承的套件；省略时按模型名推断。
+	HarnessToolProfile string `yaml:"harness_tool_profile,omitempty" json:"harness_tool_profile,omitempty"`
 	// BaseURL 带版本前缀，例如 https://api.openai.com/v1；各协议默认在后面拼 /chat/completions、/responses、/messages。
 	BaseURL string `yaml:"base_url" json:"base_url"`
 	// Endpoints 按协议写完整请求地址，写了的协议不再用 BaseURL 拼，可以是别的 host。
@@ -36,6 +38,8 @@ type ProviderConfig struct {
 
 // ProviderModelConfig 将本地模型别名映射为上游模型名，给出用途说明和请求参数；省略的请求参数取 config.yaml 的 models.defaults。
 type ProviderModelConfig struct {
+	// HarnessToolProfile 覆盖 Provider 的工具套件设置。
+	HarnessToolProfile string `yaml:"harness_tool_profile,omitempty" json:"harness_tool_profile,omitempty"`
 	// Protocol 省略时用 Provider 的 protocol。
 	Protocol      string `yaml:"protocol,omitempty" json:"protocol,omitempty"`
 	UpstreamModel string `yaml:"upstream_model,omitempty" json:"upstream_model,omitempty"`

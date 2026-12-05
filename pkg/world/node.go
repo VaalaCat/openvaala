@@ -89,19 +89,21 @@ type worldNodeImpl struct {
 
 // WorldNodeOpt 保存本机身份、通告目标、控制面地址与独立记录库。
 type WorldNodeOpt struct {
-	Records          storage.RecordStorage
-	Identity         NodeIdentity
-	NodeName         string
-	Domain           string
-	ServerURL        string
-	WebURL           string
-	RemoteAccessName string
-	Relays           []string
-	DirectURLs       []string
-	DefaultTarget    string
-	AdvertiseTargets []worldserver.AdvertisedTarget
-	DefaultWait      time.Duration
-	Telemetry        *telemetry.Telemetry
+	Records                 storage.RecordStorage
+	Identity                NodeIdentity
+	NodeName                string
+	Domain                  string
+	ServerURL               string
+	WebURL                  string
+	RemoteAccessName        string
+	Relays                  []string
+	DirectURLs              []string
+	DefaultTarget           string
+	AdvertiseTargets        []worldserver.AdvertisedTarget
+	DefaultWait             time.Duration
+	Telemetry               *telemetry.Telemetry
+	reconcileInterval       time.Duration
+	inboundHandshakeTimeout time.Duration
 }
 
 // NewWorldNodeOpt 设置节点的必需依赖。
@@ -153,6 +155,12 @@ func NewWorldNode(opt *WorldNodeOpt) (WorldNode, error) {
 	}
 	if config.DefaultWait <= 0 {
 		config.DefaultWait = 2 * time.Minute
+	}
+	if config.reconcileInterval == 0 {
+		config.reconcileInterval = 15 * time.Second
+	}
+	if config.inboundHandshakeTimeout == 0 {
+		config.inboundHandshakeTimeout = inboundChannelTimeout
 	}
 	// 2. 创建由节点循环独占的连接、收信队列与等待者集合。
 	return &worldNodeImpl{
@@ -248,7 +256,7 @@ func (n *worldNodeImpl) Run(ctx context.Context, host WorldHost, rpc WorldRPCSer
 	for _, base := range n.opt.Relays[1:] {
 		n.tasks.Go(func() { RunRelayAttachments(ctx, base, n.opt.Identity, relayEvents) })
 	}
-	tick := time.NewTicker(15 * time.Second)
+	tick := time.NewTicker(n.opt.reconcileInterval)
 	defer tick.Stop()
 	for {
 		select {
@@ -310,7 +318,7 @@ func (n *worldNodeImpl) handleNodeEvent(ctx context.Context, event nodeEvent) er
 		return n.handleControl(ctx, e)
 	case directAccepted:
 		n.tasks.Go(func() {
-			handshake, cancel := context.WithTimeout(ctx, inboundChannelTimeout)
+			handshake, cancel := context.WithTimeout(ctx, n.opt.inboundHandshakeTimeout)
 			defer cancel()
 			accepted, err := AcceptSecureChannel(handshake, e.transport, n.opt.Identity)
 			if err == nil {
@@ -319,7 +327,7 @@ func (n *worldNodeImpl) handleNodeEvent(ctx context.Context, event nodeEvent) er
 		})
 	case RelayIncoming:
 		n.tasks.Go(func() {
-			handshake, cancel := context.WithTimeout(ctx, inboundChannelTimeout)
+			handshake, cancel := context.WithTimeout(ctx, n.opt.inboundHandshakeTimeout)
 			defer cancel()
 			accepted, err := AcceptRelayChannel(handshake, e.AcceptURL, n.opt.Identity)
 			if err == nil {
@@ -573,7 +581,7 @@ func (n *worldNodeImpl) dialPeer(ctx context.Context, to Address) *peerChannel {
 			key, entries = member.PublicKey, member.Entries
 		}
 		if err == nil {
-			channel, err = n.peerDialer.DialPeer(link.ctx, to.NodeAddress(), key, entries, &n.opt.Identity, ChannelPurposeWorld)
+			channel, _, err = n.peerDialer.DialPeer(link.ctx, to.NodeAddress(), key, entries, &n.opt.Identity, ChannelPurposeWorld)
 		}
 		if !n.post(link.ctx, channelNegotiated{link: link, secure: channel, peerKey: key, err: err}) && channel != nil {
 			channel.Close()

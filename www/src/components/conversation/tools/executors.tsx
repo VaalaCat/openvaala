@@ -1,4 +1,5 @@
-import { useTranslation } from "react-i18next"
+import { SummaryParts } from "@/components/base/summary-parts"
+import { Trans, useTranslation } from "react-i18next"
 import { OverflowTooltip } from "@/components/base/overflow-tooltip"
 import {
   KnownValueLabel,
@@ -31,17 +32,21 @@ export function ListExecutorsTool(props: ToolRendererProps) {
     typeof content === "object" &&
     Object.hasOwn(content, "executors")
   const summary = [
-    getToolArgumentPreview(props.call.name, props.arguments.value, t),
+    ...getToolArgumentPreview(props.call.name, props.arguments.value, t),
     hasResults &&
       t("conversation.tool.executor.count", { count: executors.length }),
-    defaultID && t("conversation.tool.executor.defaultID", { id: defaultID }),
+    defaultID && (
+      <Trans
+        i18nKey="conversation.tool.executor.defaultID"
+        values={{ id: defaultID }}
+        components={{ value: <span className="text-code" /> }}
+      />
+    ),
   ]
-    .filter(Boolean)
-    .join(" · ")
 
   // 2. 列出每个 Executor 的环境信息与 MCP 连接结果。
   return (
-    <ToolCard {...props} argumentSummary={summary}>
+    <ToolCard {...props} argumentSummary={<SummaryParts parts={summary} />}>
       {hasResults ? (
         <ul className="min-w-0 divide-y">
           {executors.map((executor) => {
@@ -51,7 +56,7 @@ export function ListExecutorsTool(props: ToolRendererProps) {
             const servers = getArrayField(executor, "mcp_servers")
             return (
               <li key={id} className="flex min-w-0 flex-col gap-1 py-2">
-                <OverflowTooltip className="truncate text-table">
+                <OverflowTooltip className="truncate text-code">
                   {id}
                 </OverflowTooltip>
                 <ToolMeta
@@ -86,7 +91,7 @@ export function ListExecutorsTool(props: ToolRendererProps) {
                         <li key={serverID} className="min-w-0 py-1">
                           <ToolMeta
                             items={[
-                              <OverflowTooltip className="block max-w-48 truncate">
+                              <OverflowTooltip className="block max-w-48 truncate text-code">
                                 {serverID}
                               </OverflowTooltip>,
                               status && (

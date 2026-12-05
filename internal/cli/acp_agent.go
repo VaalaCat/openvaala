@@ -21,7 +21,7 @@ import (
 	acp "github.com/coder/acp-go-sdk"
 )
 
-// acpAgent 服务一个编辑器的 stdio 连接：主循环串行处理编辑器请求，Client#0 列出和新建对话，每个打开的会话由一个 acpSession 用自己的 Client 处理。
+// acpAgent 服务一个编辑器的 stdio 连接：主循环串行处理编辑器请求，Client#0 列出对话，每个会话由一个 acpSession 用自己的 Client 处理。
 type acpAgent struct {
 	config    *config.Config
 	server    runtimeConnection
@@ -29,7 +29,7 @@ type acpAgent struct {
 	input     io.ReadCloser
 	output    io.WriteCloser
 	version   string
-	// client 是 Client#0，负责 session/list 和 session/new 的新建；Run 开始时创建，在 tasks 里运行。
+	// client 是 Client#0，负责 session/list；Run 开始时创建，在 tasks 里运行。
 	client runtimeclient.Client
 	// isLocalServer 连上的是不是本机 serve？Run 在 Client#0 第一次连上时按 server_id 算出，之后只读；与 serve 断开时整体退出，不再重算。
 	isLocalServer bool
@@ -310,7 +310,7 @@ func (a *acpAgent) handleRequest(ctx context.Context, request acpMessage) {
 
 // openSession 为 session/new 或 session/load 打开会话：已打开的会话直接转交请求，否则创建 acpSession 并启动。
 func (a *acpAgent) openSession(ctx context.Context, request acpMessage, params acp.LoadSessionRequest) error {
-	// 1. session/load 命中已打开的会话时把请求交给它；session/new 先用 Client#0 创建对话，cwd 能换成 serve 路径时作为 local 目录。
+	// 1. session/load 命中已打开的会话时直接转交；session/new 预分配对话 ID，并记录映射到 serve 的 local 目录。
 	record := defs.Conversation{ID: defs.ConversationID(params.SessionId)}
 	if request.Method == "session/load" {
 		// 加载的对话用已保存的目录；请求的 cwd 只用来判断编辑器平台，并作为本机 stdio MCP 的工作目录。
@@ -334,15 +334,11 @@ func (a *acpAgent) openSession(ctx context.Context, request acpMessage, params a
 			return nil
 		}
 	} else {
-		request := &runtimeclient.CreateConversationRequest{AgentName: a.config.Run.AgentName}
+		record.ID = defs.NewConversationID()
 		if serverPath, ok := a.getServerPath(params.Cwd); ok {
-			request.ExecutorSettings.WorkspaceDirectories = map[string]string{defs.LocalExecutorID: serverPath}
+			record.ExecutorSettings.WorkspaceDirectories = map[string]string{defs.LocalExecutorID: serverPath}
 		} else {
 			telemetry.GetLogger(ctx).Info("workspace directory is not mapped; the runtime server uses its default directory", "directory", params.Cwd)
-		}
-		var err error
-		if record, err = a.client.CreateConversation(ctx, request); err != nil {
-			return err
 		}
 	}
 	// 2. 创建 acpSession，登记为正在加载并启动；Run 返回后通知主循环。
@@ -354,6 +350,7 @@ func (a *acpAgent) openSession(ctx context.Context, request acpMessage, params a
 		requests:         make(chan acpMessage),
 		opened:           a.opened,
 		initialRequest:   request,
+		draftAgentName:   a.config.Run.AgentName,
 		done:             make(chan struct{}),
 		clientDirectory:  params.Cwd,
 		httpHeaders:      a.config.GetHTTPHeaders(),

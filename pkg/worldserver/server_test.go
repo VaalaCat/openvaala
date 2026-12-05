@@ -487,6 +487,9 @@ func expectWorldSocketClose(t *testing.T, socket *websocket.Conn, status websock
 }
 
 func TestWorldRelayPairLifecycle(t *testing.T) {
+	originalTimeout := relayPairTimeout
+	relayPairTimeout = time.Second
+	t.Cleanup(func() { relayPairTimeout = originalTimeout })
 	server := serveWorldForTest(t)
 	nodeID, key := registerWorldNode(t, server, "target", "relay-user", nil)
 	home := connectWorldNode(t, server, nodeID, key)
@@ -525,7 +528,7 @@ func TestWorldRelayPairLifecycle(t *testing.T) {
 			acceptPath := "accept?connection_id=" + incoming.ConnectionID
 			switch scenario {
 			case "late accept":
-				ctx, cancel := context.WithTimeout(t.Context(), 13*time.Second)
+				ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 				defer cancel()
 				_, _, err := dial.Read(ctx)
 				var closeErr websocket.CloseError

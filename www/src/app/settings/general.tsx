@@ -22,9 +22,10 @@ export function GeneralSettingsPage() {
   const aggregationOptions = [
     ["reasoning", "conversation.reasoning.title"],
     ["tools", "settings.processAggregation.tools"],
-    ["agentMessages", "settings.processAggregation.agentMessages"],
+    ["progressReplies", "settings.processAggregation.progressReplies"],
+    ["subagentMessages", "settings.processAggregation.subagentMessages"],
   ] as const
-  // 2. 按表单顺序显示语言和三项过程聚合开关。
+  // 2. 按表单顺序显示语言和过程聚合开关。
   return (
     <SettingsLayout section="general">
       <FieldGroup className="max-w-lg gap-4">

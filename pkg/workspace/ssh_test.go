@@ -391,7 +391,7 @@ func isProcessGone(pid int) bool {
 func startSSHCommandWithFailedTerminate(t *testing.T, f *workspaceFixture) (workspace.Process, <-chan processExit, int, string) {
 	// 1. 启动 sleep 并读取真实进程组号，登记测试结束后的强制终止。
 	t.Helper()
-	// 命令由 setsid 启动，bash 的 $$ 是新进程组号。
+	// 命令在独立进程组启动，bash 的 $$ 是该进程组号。
 	process, err := f.workspace.StartProcess(t.Context(), &workspace.ProcessRequest{
 		Command:   "echo $$ > command.pgid; sleep 30",
 		Directory: f.root,
@@ -1108,12 +1108,12 @@ func TestSSHWorkspaceAgentCancellation(t *testing.T) {
 	}
 }
 
-// TestSSHWorkspaceLoginShells 验证不同登录 shell 下命令传递及终止。
+// TestSSHWorkspaceLoginShells 验证不同登录环境下命令传递、输入及终止。
 func TestSSHWorkspaceLoginShells(t *testing.T) {
-	// 1. 逐个登录 shell 运行子测试。
+	// 1. 逐个登录环境运行子测试。
 	for _, loginShell := range []string{"sh", "bash", "zsh", "fish"} {
 		t.Run(loginShell, func(t *testing.T) {
-			// 1. 没装这个 shell 时跳过，否则用它创建测试服务端和 SSH 工作区。
+			// 1. 找到登录 shell，创建测试服务端和 SSH 工作区。
 			if _, err := exec.LookPath(loginShell); err != nil {
 				t.Skipf("%s is not installed", loginShell)
 			}
@@ -1132,23 +1132,29 @@ func TestSSHWorkspaceLoginShells(t *testing.T) {
 			// 2. 分别用普通会话和 TTY 执行含引号、反斜杠的命令，再验证终止命令。
 			command := `printf '%s\n' "it's" 'a\b' > out.txt`
 			for _, tty := range []bool{false, true} {
-				code, err := runProcess(t, f, &workspace.ProcessRequest{
+				request := &workspace.ProcessRequest{
 					Command:   command,
 					Directory: root,
 					TTY:       tty,
-				}, false)
+				}
+				if !tty {
+					request.Stdin = strings.NewReader("stdin\n")
+					request.Command = `read -r input && test "$input" = stdin || exit 2` + "\n" + command
+				}
+				code, err := runProcess(t, f, request, false)
 				if err != nil || code != 0 {
 					t.Fatalf("tty=%v code = %d, err = %v", tty, code, err)
 				}
 				if content, err := os.ReadFile(filepath.Join(root, "out.txt")); err != nil || string(content) != "it's\na\\b\n" {
 					t.Fatalf("tty=%v content = %q, err = %v", tty, content, err)
 				}
-			}
-			if code, err := runProcess(t, f, &workspace.ProcessRequest{
-				Command:   "sleep 30",
-				Directory: root,
-			}, true); code != -1 || err != nil {
-				t.Fatalf("terminate code = %d, err = %v", code, err)
+				if code, err := runProcess(t, f, &workspace.ProcessRequest{
+					Command:   "sleep 30",
+					Directory: root,
+					TTY:       tty,
+				}, true); code != -1 || err != nil {
+					t.Fatalf("terminate tty=%v code = %d, err = %v", tty, code, err)
+				}
 			}
 		})
 	}

@@ -923,3 +923,88 @@ type optionsProbeResult struct {
 	done    chan struct{}
 	options defs.ExternalOptions
 }
+
+// ── 会话文件请求与结果 ──
+
+// ListFilesParams 指定要浏览的一层目录，空路径表示会话工作目录。
+type ListFilesParams struct {
+	Location defs.FileLocation `json:"location"`
+}
+
+// FileEntry 是目录内的直接子项。
+type FileEntry struct {
+	Name        string `json:"name"`
+	IsDirectory bool   `json:"is_directory"`
+}
+
+// ListFilesResult 返回会话的实际位置和目录条目。
+type ListFilesResult struct {
+	ExecutorID string      `json:"executor_id"`
+	Cwd        string      `json:"cwd"`
+	Entries    []FileEntry `json:"entries"`
+}
+
+// ReadFileParams 的 Ref 为空时读取磁盘，HEAD 时读取提交。
+type ReadFileParams struct {
+	Location defs.FileLocation `json:"location"`
+	Ref      string            `json:"ref,omitempty"`
+}
+
+// FileImage 是通过文件头识别出的原始图片字节。
+type FileImage struct {
+	MIME string `json:"mime"`
+	Data []byte `json:"data"`
+}
+
+// ReadFileResult 返回实际位置、保存限制和内容；过大或二进制时不传正文。
+type ReadFileResult struct {
+	Image      *FileImage `json:"image,omitempty"`
+	ExecutorID string     `json:"executor_id"`
+	Cwd        string     `json:"cwd"`
+	ReadOnly   bool       `json:"read_only"`
+	Content    string     `json:"content"`
+	IsBinary   bool       `json:"is_binary"`
+	TooLarge   bool       `json:"too_large"`
+	Revision   string     `json:"revision"`
+}
+
+// WriteFileParams 带回打开时或用户确认覆盖时读到的磁盘 revision。
+type WriteFileParams struct {
+	Location     defs.FileLocation `json:"location"`
+	Content      string            `json:"content"`
+	BaseRevision string            `json:"base_revision"`
+}
+
+// WriteFileResult 返回本次保存内容的 SHA-256。
+type WriteFileResult struct {
+	Revision string `json:"revision"`
+}
+
+// MissingFileRevision 用于用户确认重新创建已删除的文件；有文件时绝不匹配。
+const MissingFileRevision = "missing"
+
+// ErrFileChanged 表示磁盘内容已不是客户端编辑的版本。
+var ErrFileChanged = errors.New("file changed on disk")
+
+// ── 会话 Git 状态请求与结果 ──
+
+// GitStatusParams 选择工作目录，Location.Path 必须为空。
+type GitStatusParams struct {
+	Location defs.FileLocation `json:"location"`
+}
+
+// GitStatusResult 只列出工作目录内 HEAD 到磁盘的变化，未跟踪文件单列。
+type GitStatusResult struct {
+	ExecutorID   string          `json:"executor_id"`
+	Cwd          string          `json:"cwd"`
+	IsRepository bool            `json:"is_repository"`
+	Branch       string          `json:"branch"`
+	Files        []GitFileChange `json:"files"`
+}
+
+// GitFileChange 的两个路径均相对会话工作目录；OldPath 仅用于改名。
+type GitFileChange struct {
+	Path    string `json:"path"`
+	OldPath string `json:"old_path,omitempty"`
+	Kind    string `json:"kind"`
+}

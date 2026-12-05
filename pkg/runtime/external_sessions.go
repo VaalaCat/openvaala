@@ -261,7 +261,9 @@ func (r *runtimeImpl) openImportedConversation(ctx context.Context, root defs.Se
 			var restored defs.Conversation
 			restored, err = run.getRecord(ctx)
 			if err == nil {
-				return restored, nil
+				// 独立根已保存并恢复；项目失败不删除对话。
+				_, err = r.mutation.GetOrCreateProject(ctx, restored.ExecutorSettings.GetConversationWorkLocation())
+				return restored, err
 			}
 		}
 		run.cancel()

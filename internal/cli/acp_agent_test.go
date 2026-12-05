@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/VaalaCat/openvaala/internal/config"
+	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/runtimeserver"
@@ -241,6 +242,18 @@ func saveACPSession(t *testing.T, wire *acpWire, model *acpModel, id acp.Session
 // newACPConfig 写入并加载 ACP 测试配置。
 func newACPConfig(t *testing.T, modelURL string) (*config.Config, string) {
 	t.Helper()
+	// 1. 写入配置并加载，返回配置和 config.yaml 路径。
+	path := writeACPConfig(t, modelURL)
+	cfg, err := config.LoadConfig(&config.LoadConfigOpt{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg, path
+}
+
+// writeACPConfig 在临时目录写入 ACP 测试配置，返回配置文件路径。
+func writeACPConfig(t *testing.T, modelURL string) string {
+	t.Helper()
 	// 1. 在临时目录写入应用、Agent 和模型配置：default 支持图片，second 带两档推理强度。
 	directory := t.TempDir()
 	files := map[string]string{
@@ -257,13 +270,7 @@ func newACPConfig(t *testing.T, modelURL string) (*config.Config, string) {
 			t.Fatal(err)
 		}
 	}
-	// 2. 加载配置，返回配置和 config.yaml 路径。
-	path := filepath.Join(directory, "config.yaml")
-	cfg, err := config.LoadConfig(&config.LoadConfigOpt{Path: path})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return cfg, path
+	return filepath.Join(directory, "config.yaml")
 }
 
 // acpTestToken、acpTestServerID 是进程内 Runtime Server 使用的固定 token 和 server_id；连接信息里的本机 server_id 也是它，
@@ -629,7 +636,7 @@ func TestACPProtocolRequests(t *testing.T) {
 	}
 }
 
-// TestACPNoModelConfigured 检查没配置模型时 session/new 返回配置模型的提示，acpAgent 仍能处理后续请求。
+// TestACPNoModelConfigured 检查没配置模型时仍能创建草稿，首条 prompt 返回配置模型的提示。
 func TestACPNoModelConfigured(t *testing.T) {
 	// 1. 列出没有配置文件和模型目录为空两种场景。
 	const wantMessage = "no model is configured; run openvaala to set up a model provider"
@@ -643,7 +650,7 @@ func TestACPNoModelConfigured(t *testing.T) {
 			files: map[string]string{"config.yaml": "run:\n  agent_name: default\n", "models/.keep": ""},
 		},
 	}
-	// 2. 启动 acpAgent，检查 session/new 返回 -32603 和配置模型的提示，再确认 session/list 仍能成功。
+	// 2. 新建草稿，检查首条 prompt 返回 -32603 和配置模型的提示。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
@@ -663,12 +670,10 @@ func TestACPNoModelConfigured(t *testing.T) {
 			}
 			wire := startACPHost(t, cfg)
 			wire.initialize(t)
-			result := wire.response(t, wire.send(t, "session/new", acp.NewSessionRequest{
-				Cwd:        t.TempDir(),
-				McpServers: []acp.McpServer{},
-			}))
+			id := wire.newSession(t, t.TempDir())
+			result := wire.response(t, wire.prompt(t, id, "hello"))
 			if result.Error == nil || result.Error.Code != -32603 || !strings.Contains(result.Error.Message, wantMessage) {
-				t.Fatalf("session/new = %+v, want a -32603 error containing %q", result, wantMessage)
+				t.Fatalf("session/prompt = %+v, want a -32603 error containing %q", result, wantMessage)
 			}
 			wire.call(t, "session/list", map[string]any{}, nil)
 		})
@@ -703,6 +708,8 @@ func TestACPListAndDirectories(t *testing.T) {
 				if scenario == "windows_client_mapping" {
 					sessionDirectory = windowsClientRoot + `\app`
 				}
+			case "pagination":
+				seedACPPaginationHistory(t, cfg.GetDataDirectory(), first, 54)
 			}
 			wire := startACPHostWithServer(t, cfg, configureServer)
 			wire.initialize(t)
@@ -711,7 +718,7 @@ func TestACPListAndDirectories(t *testing.T) {
 			switch scenario {
 			case "new_session_local_directory":
 				record, err := wire.runtime.GetConversation(t.Context(), &runtime.GetConversationRequest{ConversationID: defs.ConversationID(id)})
-				want := defs.ExecutorSettings{WorkspaceDirectories: map[string]string{defs.LocalExecutorID: first}}
+				want := defs.ExecutorSettings{DefaultExecutorID: defs.LocalExecutorID, WorkspaceDirectories: map[string]string{defs.LocalExecutorID: first}}
 				if err != nil || !reflect.DeepEqual(record.ExecutorSettings, want) {
 					t.Fatalf("executor_settings = %+v, %v; want the cwd as the local directory %+v", record.ExecutorSettings, err, want)
 				}
@@ -795,9 +802,10 @@ func TestACPListAndDirectories(t *testing.T) {
 				count := 3
 				if scenario == "pagination" {
 					count = 55
-				}
-				for index := 1; index < count; index++ {
-					saveACPSession(t, wire, model, wire.newSession(t, first))
+				} else {
+					for index := 1; index < count; index++ {
+						saveACPSession(t, wire, model, wire.newSession(t, first))
+					}
 				}
 				saveACPSession(t, wire, model, wire.newSession(t, second))
 				seen := map[acp.SessionId]bool{}
@@ -824,6 +832,47 @@ func TestACPListAndDirectories(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// seedACPPaginationHistory 写入分页测试用的历史对话和根会话。
+func seedACPPaginationHistory(t *testing.T, dataDirectory, directory string, count int) {
+	t.Helper()
+	// 1. 打开 Runtime Server 使用的存储和 DAO。
+	if err := ensureDataDirectory(dataDirectory); err != nil {
+		t.Fatal(err)
+	}
+	opt, closeStorage, err := openStorage(dataDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := closeStorage(); err != nil {
+			t.Error(err)
+		}
+	}()
+	_, mutation, err := dao.NewDAO(opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 2. 按归属目录写入历史记录。
+	for range count {
+		record := defs.Conversation{
+			ID:            defs.NewConversationID(),
+			RootSessionID: defs.NewSessionID(),
+			ExecutorSettings: defs.ExecutorSettings{
+				DefaultExecutorID:    defs.LocalExecutorID,
+				WorkspaceDirectories: map[string]string{defs.LocalExecutorID: directory},
+			},
+		}
+		if err := mutation.SetSession(t.Context(), defs.Session{
+			ID: record.RootSessionID, ConversationID: record.ID, AgentName: "assistant",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := mutation.SetConversation(t.Context(), record); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

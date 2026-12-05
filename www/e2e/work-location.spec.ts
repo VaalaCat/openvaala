@@ -5,13 +5,93 @@ import type { ListConversationsParams } from "../src/lib/api/protocol.gen"
 import {
   chooseDefaultWorkLocation,
   expect,
+  getComposer,
   getMessages,
   getNewConversationLink,
   recordRequests,
+  startConversation,
   startConversationAtCurrentLocation,
   test,
   type WebUIFixture,
 } from "./fixture"
+
+test.describe("narrow composer", () => {
+  test.use({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+  })
+  test("saved conversations leave work location to settings", async ({
+    page,
+    fixture,
+  }) => {
+    const directory = path.join(
+      fixture.state.workspaceDirectory,
+      "openvaala-oss-release-workspace-with-a-long-name"
+    )
+    await mkdir(directory, { recursive: true })
+    const model = "Production Reasoning Model With a Long Name"
+    await page.routeWebSocket(/\/api\/v1\/openvaala/, (socket) => {
+      const server = socket.connectToServer()
+      const requests = new Set<number>()
+      socket.onMessage((raw) => {
+        const r = JSON.parse(String(raw))
+        if (r.method === "model/list") requests.add(r.id)
+        server.send(raw)
+      })
+      server.onMessage((raw) => {
+        const r = JSON.parse(String(raw))
+        if (requests.delete(r.id) && r.result) {
+          for (const m of r.result.models) {
+            m.display_name = model
+            m.reasoning_efforts = ["high"]
+            m.default_reasoning_effort = "high"
+          }
+          socket.send(JSON.stringify(r))
+        } else socket.send(raw)
+      })
+    })
+    await fixture.openApp(page)
+    await chooseDefaultWorkLocation(page)
+    await getDirectory(page).fill(directory)
+    await page.keyboard.press("Escape")
+    const shot = async (name: string) => {
+      const dir = process.env.OPENVAALA_WEB_FILE_ARTIFACTS
+      if (dir)
+        await page.screenshot({
+          animations: "disabled",
+          path: path.join(dir, name + ".png"),
+        })
+    }
+    const picker = page.getByRole("button", { name: "模型", exact: true })
+    await expect(picker).toContainText(model)
+    await shot("draft-mobile")
+    await getComposer(page).fill("检查狭窄的底栏")
+    await page.getByRole("button", { name: "发送", exact: true }).tap()
+    await expect(page).toHaveURL(/\/c\/[^/]+$/)
+    const footer = page.locator("[data-message-footer]")
+    for (const [width, name] of [
+      [390, "mobile"],
+      [1280, "desktop"],
+    ] as const) {
+      await page.setViewportSize({ width, height: 800 })
+      await expect(footer).not.toContainText(path.basename(directory))
+      await expect(footer.getByRole("button", { name: /local / })).toHaveCount(
+        0
+      )
+      await expect(
+        footer.getByText(model, { exact: true }).first()
+      ).toBeVisible()
+      const controls = footer.locator(".model-selection-value:visible").last()
+      const b = (await controls.boundingBox())!,
+        c = (await footer
+          .getByRole("button", { name: /上下文/ })
+          .boundingBox())!
+      expect(b.x + b.width).toBeLessThanOrEqual(c.x)
+      await shot("conversation-" + name)
+    }
+  })
+})
 
 // 目录输入框
 function getDirectory(page: Page): Locator {
@@ -73,6 +153,270 @@ async function openFromList(page: Page, title: string): Promise<void> {
     getMessages(page).getByText(title, { exact: true })
   ).toBeVisible()
 }
+
+test("sidebar groups conversations, opens directory drafts, and switches list views", async ({
+  page,
+  fixture,
+}) => {
+  // 1. 用已有的两个目录和默认目录建对话，目录组只显示最新的五条。
+  const manual = path.join(fixture.state.workspaceDirectory, "manual")
+  const project = path.join(
+    fixture.state.workspaceDirectory,
+    "projects",
+    "project-one"
+  )
+  const defaultTitle = "整理临时想法"
+  const projectTitle = "排查部署脚本"
+  const manualTitles = [
+    "侧栏：记录最新的改动",
+    "侧栏：整理目录索引",
+    "侧栏：同步参考设计",
+    "侧栏：排查部署脚本",
+    "侧栏：更新交互测试",
+    "侧栏：修复截断并检查对话标题的可见范围",
+  ]
+  const shotDirectory = process.env.SIDEBAR_GROUPING_SHOTS
+  async function capture(state: string, target: Locator) {
+    if (!shotDirectory) return
+    await mkdir(shotDirectory, { recursive: true })
+    await target.screenshot({
+      path: path.join(shotDirectory, `${state}.png`),
+      animations: "disabled",
+    })
+  }
+
+  if (shotDirectory) {
+    await page.setViewportSize({ width: 1280, height: 760 })
+    await fixture.seed({ conversations: 50, longConversationTurns: 0 })
+  }
+  await fixture.openApp(page)
+  await startConversation(page, defaultTitle)
+  await openNewConversation(page)
+  await startConversationIn(page, "local", project, projectTitle)
+  for (const title of manualTitles) {
+    await openNewConversation(page)
+    await startConversationIn(page, "local", manual, title)
+  }
+  await openNewConversation(page)
+  await page.mouse.move(900, 30)
+
+  const sidebar = page.locator('[data-sidebar="sidebar"]:visible')
+  const conversationsHeading = sidebar.getByRole("heading", {
+    name: "对话",
+    exact: true,
+  })
+  const manualToggle = page.getByRole("button", {
+    name: "manual",
+    exact: true,
+  })
+  const projectToggle = page.getByRole("button", {
+    name: "project-one",
+    exact: true,
+  })
+  const manualGroup = sidebar
+    .getByRole("listitem")
+    .filter({ has: manualToggle })
+  const projectGroup = sidebar
+    .getByRole("listitem")
+    .filter({ has: projectToggle })
+  const oldest = manualGroup.getByRole("link", {
+    name: manualTitles[0],
+    exact: true,
+  })
+  const newest = manualGroup.getByRole("link", {
+    name: manualTitles.at(-1),
+    exact: true,
+  })
+  const showMore = manualGroup.getByRole("button", {
+    name: "显示更多",
+    exact: true,
+  })
+  const sidebarFrame = page.locator('[data-slot="sidebar-container"]')
+  await expect(sidebarFrame).toHaveCSS("width", "256px")
+  await expect(manualToggle).toHaveCSS("height", "40px")
+  await expect(conversationsHeading.locator("..")).toHaveCSS("height", "32px")
+  await expect(newest).toHaveCSS("height", "32px")
+  await expect(
+    projectGroup.getByRole("link", { name: projectTitle, exact: true })
+  ).toBeVisible()
+  await expect(
+    sidebar.getByRole("link", { name: defaultTitle, exact: true })
+  ).toBeVisible()
+  await expect(oldest).toHaveCount(0)
+  await expect(showMore).toBeVisible()
+  await capture("directory", sidebarFrame)
+
+  // 2. 一行平时显示时间；悬停、打开菜单和键盘聚焦时显示原位操作。
+  const row = newest.locator("..")
+  const time = row.locator("time")
+  const action = row.getByRole("button", { name: /的更多操作$/ })
+  await expect(time).toBeVisible()
+  await expect(action.locator("svg")).toBeHidden()
+  expect((await newest.boundingBox())!.width).toBeGreaterThan(190)
+  await newest.hover()
+  await expect(time).toBeHidden()
+  await expect(action.locator("svg")).toBeVisible()
+  await capture("hover", sidebarFrame)
+  await action.click()
+  await expect(
+    page.getByRole("menuitem", { name: "改名", exact: true })
+  ).toBeVisible()
+  await page.mouse.move(900, 30)
+  await expect(time).toBeHidden()
+  await page.keyboard.press("Escape")
+  await expect(action).toBeFocused()
+  await expect(time).toBeHidden()
+
+  // 3. 折叠时仍保留正在看的对话；折叠跨刷新保留，显示更多不跨刷新。
+  await newest.click()
+  await manualToggle.click()
+  await expect(manualToggle).toHaveAttribute("aria-expanded", "false")
+  await expect(newest).toBeVisible()
+  await expect(showMore).toHaveCount(0)
+  await page.reload()
+  await expect(manualToggle).toHaveAttribute("aria-expanded", "false")
+  await expect(newest).toBeVisible()
+  await manualToggle.click()
+  await showMore.click()
+  await expect(oldest).toBeVisible()
+  await page.reload()
+  await expect(showMore).toBeVisible()
+  await expect(oldest).toHaveCount(0)
+  await manualToggle.click()
+
+  // 4. 切换时间视图，刷新后保留；切回目录后组仍折叠。
+  const settings = sidebar.getByRole("button", {
+    name: "对话显示设置",
+    exact: true,
+  })
+  await settings.click()
+  await expect(
+    page.getByRole("menuitemradio", { name: "按目录", checked: true })
+  ).toBeVisible()
+  await page.getByRole("menuitemradio", { name: "按时间" }).click()
+  await expect(
+    sidebar.getByRole("heading", { name: "今天", exact: true })
+  ).toBeVisible()
+  await expect(manualToggle).toHaveCount(0)
+  await page.mouse.move(900, 30)
+  await capture("time", sidebarFrame)
+  await page.reload()
+  await expect(
+    sidebar.getByRole("heading", { name: "今天", exact: true })
+  ).toBeVisible()
+  await settings.click()
+  await page.getByRole("menuitemradio", { name: "按目录" }).click()
+  await expect(manualToggle).toHaveAttribute("aria-expanded", "false")
+
+  // 5. 搜索独立于侧栏；点按钮、点外部或按 Esc 都能关闭。
+  const searchButton = sidebar.getByRole("button", {
+    name: "搜索对话",
+    exact: true,
+  })
+  const panel = page.getByRole("dialog", { name: "搜索对话", exact: true })
+  const search = panel.getByRole("textbox", { name: "搜索对话", exact: true })
+  const indicator = searchButton.locator(
+    '[data-slot="conversation-search-indicator"]'
+  )
+  await expect(panel).toBeHidden()
+  await searchButton.click()
+  await expect(search).toBeFocused()
+  const searchHint = panel.getByText("输入标题关键词，搜索已连接的服务器", {
+    exact: true,
+  })
+  await expect(searchHint).toBeVisible()
+  await expect(panel.getByRole("link")).toHaveCount(0)
+  await searchButton.click()
+  await expect(panel).toBeHidden()
+  await searchButton.click()
+  await conversationsHeading.click()
+  await expect(panel).toBeHidden()
+  await searchButton.click()
+  await search.press("Escape")
+  await expect(panel).toBeHidden()
+  await expect(searchButton).toBeFocused()
+  await searchButton.click()
+  await search.fill("找不到的对话标题")
+  await expect(panel.getByText("没有匹配的对话", { exact: true })).toBeVisible()
+  await expect(searchHint).toBeHidden()
+  await search.fill("侧栏：")
+  const results = panel.getByRole("link", { name: /^侧栏：/ })
+  await expect(results).toHaveCount(manualTitles.length)
+  await expect(results.first()).toHaveAccessibleName(manualTitles.at(-1)!)
+  await expect(
+    results.first().getByText("manual", { exact: true })
+  ).toBeVisible()
+  await expect(projectToggle).toBeVisible()
+  await expect(manualToggle).toHaveAttribute("aria-expanded", "false")
+  await expect(oldest).toHaveCount(0)
+  await expect(indicator).toBeVisible()
+  if (shotDirectory) {
+    const { x, width } = (await panel.boundingBox())!
+    await page.screenshot({
+      path: path.join(shotDirectory, "search.png"),
+      clip: { x: 0, y: 0, width: Math.ceil(x + width) + 8, height: 760 },
+      animations: "disabled",
+    })
+  }
+  await results.last().click()
+  await expect(panel).toBeHidden()
+  await expect(
+    getMessages(page).getByText(manualTitles[0], { exact: true })
+  ).toBeVisible()
+  await expect(indicator).toBeVisible()
+  await searchButton.click()
+  await expect(search).toHaveValue("侧栏：")
+  await expect(results).toHaveCount(manualTitles.length)
+  await panel.getByRole("button", { name: "清除搜索", exact: true }).click()
+  await expect(search).toHaveValue("")
+  await expect(searchHint).toBeVisible()
+  await expect(indicator).toHaveCount(0)
+  await search.fill("侧栏：")
+  await expect(results).toHaveCount(manualTitles.length)
+  await search.press("Escape")
+
+  // 6. 组头连续换目录覆盖手填的位置，但保留搜索参数和已输入的消息草稿。
+  const createManual = sidebar.getByRole("link", {
+    name: "在「manual」新建对话",
+    exact: true,
+  })
+  const createProject = sidebar.getByRole("link", {
+    name: "在「project-one」新建对话",
+    exact: true,
+  })
+  await manualToggle.hover()
+  await createManual.click()
+  await expect(getDirectory(page)).toHaveValue(manual)
+  expect(new URL(page.url()).searchParams.get("q")).toBe("侧栏：")
+  await getComposer(page).fill("尚未发送的草稿")
+  await getDirectory(page).fill("手填目录")
+  await getDirectory(page).press("Escape")
+  const locationBefore = page.url()
+  await projectToggle.hover()
+  await createProject.click()
+  await expect(page).toHaveURL(locationBefore)
+  await expect(getDirectory(page)).toHaveValue(project)
+  await expect(getComposer(page)).toHaveValue("尚未发送的草稿")
+  await expect(manualToggle).toHaveAttribute("aria-expanded", "false")
+  await manualToggle.click()
+
+  // 7. 手机抽屉中操作常显，点对话后关闭抽屉。
+  await page.emulateMedia({ colorScheme: "dark" })
+  await expect(page.locator("html")).toHaveClass(/dark/)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.getByRole("button", { name: "切换侧栏", exact: true }).click()
+  await expect(createManual).toBeVisible()
+  await expect(action.locator("svg")).toBeVisible()
+  await expect(time).toBeHidden()
+  await capture("mobile", sidebar)
+  await action.click()
+  await expect(
+    page.getByRole("menuitem", { name: "改名", exact: true })
+  ).toBeVisible()
+  await page.keyboard.press("Escape")
+  await newest.click()
+  await expect(sidebar).toHaveCount(0)
+})
 
 // 让页面发出的 conversation/list 在 limit 匹配时返回错误，其他请求照常转发；返回的 injected 在注入错误后完成
 async function failConversationList(

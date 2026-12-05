@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/agent"
@@ -129,6 +130,10 @@ var openvaalaMethods = map[string]methodHandler{
 	"conversation/open":                   newMethodHandler(handleConversationOpen),
 	"conversation/read":                   newMethodHandler(handleConversationRead),
 	"conversation/list":                   newMethodHandler(handleConversationList),
+	"project/list":                        newMethodHandler(handleProjectList),
+	"project/create":                      newMethodHandler(handleProjectCreate),
+	"project/setName":                     newMethodHandler(handleProjectSetName),
+	"project/delete":                      newMethodHandler(handleProjectDelete),
 	"conversation/setTitle":               newMethodHandler(handleConversationSetTitle),
 	"conversation/fork":                   newMethodHandler(handleConversationFork),
 	"conversation/setArchived":            newMethodHandler(handleConversationSetArchived),
@@ -158,6 +163,10 @@ var openvaalaMethods = map[string]methodHandler{
 	"agent/delete":                        newMethodHandler(handleAgentDelete),
 	"executor/list":                       newMethodHandler(handleExecutorList),
 	"executor/resolveDirectory":           newMethodHandler(handleExecutorResolveDirectory),
+	"file/list":                           newMethodHandler(handleListFiles),
+	"file/read":                           newMethodHandler(handleReadFile),
+	"file/write":                          newMethodHandler(handleWriteFile),
+	"git/status":                          newMethodHandler(handleGetGitStatus),
 	"executor/listDirectories":            newMethodHandler(handleExecutorListDirectories),
 	"executor/config/list":                newMethodHandler(handleExecutorConfigList),
 	"executor/set":                        newMethodHandler(handleExecutorSet),
@@ -214,6 +223,7 @@ func handleInitialize(_ context.Context, connection *serverConnection, params *r
 func handleConversationCreate(ctx context.Context, connection *serverConnection, params *runtimeprotocol.CreateConversationParams) (*runtimeprotocol.ConversationResult, error) {
 	// 1. 提交 Agent、模型、Executor 设置和环境；设置无效时返回 -32602；WithoutExecutors 的对话不装配 Executor 和 Skill。
 	record, err := connection.runtime.CreateConversation(ctx, &runtime.CreateConversationRequest{
+		ConversationID:   params.ConversationID,
 		AgentName:        params.AgentName,
 		InitialOptions:   params.InitialOptions,
 		Model:            params.Model,
@@ -269,6 +279,7 @@ func handleConversationList(ctx context.Context, connection *serverConnection, p
 	// 2. 按请求筛选和游标读取一页记录，不要求对话已打开；未指定条数时使用默认值。
 	page, err := connection.runtime.ListConversations(ctx, &dao.ListConversationsRequest{
 		Directories: params.Directories,
+		Project:     (*defs.WorkLocation)(params.Project),
 		Source:      params.Source,
 		SearchTerm:  params.SearchTerm,
 		Order:       order,
@@ -284,6 +295,60 @@ func handleConversationList(ctx context.Context, connection *serverConnection, p
 		Conversations: getNonNilSlice(page.Items),
 		NextCursor:    page.Next,
 	}, nil
+}
+
+// handleProjectList 返回全部项目和筛选后的活跃时间。
+func handleProjectList(ctx context.Context, connection *serverConnection, params *runtimeprotocol.ListProjectsParams) (*runtimeprotocol.ListProjectsResult, error) {
+	// 1. 校验来源，查询项目。
+	switch params.Source {
+	case "", "local", "world", "all":
+	default:
+		return nil, newJSONRPCError(runtimeprotocol.ErrorCodeInvalidParams, "invalid source filter")
+	}
+	projects, err := connection.runtime.ListProjects(ctx, params.Source)
+	if err != nil {
+		return nil, err
+	}
+	// 2. 转换为协议结果，空列表仍编码为空数组。
+	result := &runtimeprotocol.ListProjectsResult{Projects: make([]runtimeprotocol.Project, len(projects))}
+	for i, project := range projects {
+		result.Projects[i] = runtimeprotocol.Project(project)
+	}
+	return result, nil
+}
+
+// handleProjectCreate 返回指定工作位置已有或新建的项目。
+func handleProjectCreate(ctx context.Context, connection *serverConnection, params *runtimeprotocol.ProjectParams) (*runtimeprotocol.Project, error) {
+	// 1. 交给 Runtime 解析工作位置并创建项目。
+	project, err := connection.runtime.CreateProject(ctx, defs.WorkLocation(*params))
+	if err != nil {
+		return nil, err
+	}
+	// 2. 返回项目记录。
+	result := runtimeprotocol.Project(project)
+	return &result, nil
+}
+
+// handleProjectSetName 修改项目名称。
+func handleProjectSetName(ctx context.Context, connection *serverConnection, params *runtimeprotocol.SetProjectNameParams) (*runtimeprotocol.EmptyResult, error) {
+	// 1. 将空名字映射为无效参数；其他错误按原样返回。
+	err := connection.runtime.SetProjectName(ctx, defs.WorkLocation(params.ProjectParams), params.Name)
+	if errors.Is(err, dao.ErrProjectNameRequired) {
+		return nil, newJSONRPCError(runtimeprotocol.ErrorCodeInvalidParams, err.Error())
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &runtimeprotocol.EmptyResult{}, nil
+}
+
+// handleProjectDelete 删除没有对话的项目。
+func handleProjectDelete(ctx context.Context, connection *serverConnection, params *runtimeprotocol.ProjectParams) (*runtimeprotocol.EmptyResult, error) {
+	// 1. 请求删除空项目，失败时返回原因。
+	if err := connection.runtime.DeleteProject(ctx, defs.WorkLocation(*params)); err != nil {
+		return nil, err
+	}
+	return &runtimeprotocol.EmptyResult{}, nil
 }
 
 // handleConversationSetTitle 保存对话标题。
@@ -1780,4 +1845,28 @@ func getNextRemoteAccessURL(c *serverConnection) (string, error) {
 
 func handleResetToken(_ context.Context, c *serverConnection, _ *runtimeprotocol.EmptyParams) (*runtimeprotocol.ResetTokenResult, error) {
 	return c.server.resetToken(c)
+}
+
+// ListFiles 列出会话目录中的文件和子目录。
+func handleListFiles(ctx context.Context, c *serverConnection, p *runtime.ListFilesParams) (*runtime.ListFilesResult, error) {
+	return c.runtime.ListFiles(ctx, p)
+}
+
+// ReadFile 读取会话文件及其保存基线。
+func handleReadFile(ctx context.Context, c *serverConnection, p *runtime.ReadFileParams) (*runtime.ReadFileResult, error) {
+	file, err := c.runtime.ReadFile(ctx, p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, &runtimeprotocol.JSONRPCError{Code: runtimeprotocol.ErrorCodeRuntime, Message: err.Error(), Data: &runtimeprotocol.JSONRPCErrorData{Code: "file_not_found"}}
+	}
+	return file, err
+}
+
+// WriteFile 比较磁盘基线并保存文本。
+func handleWriteFile(ctx context.Context, c *serverConnection, p *runtime.WriteFileParams) (*runtime.WriteFileResult, error) {
+	return c.runtime.WriteFile(ctx, p)
+}
+
+// GetGitStatus 列出会话工作目录的 Git 改动。
+func handleGetGitStatus(ctx context.Context, c *serverConnection, p *runtime.GitStatusParams) (*runtime.GitStatusResult, error) {
+	return c.runtime.GetGitStatus(ctx, p)
 }

@@ -183,23 +183,52 @@ func FormatMemoryIndex(index defs.MemoryIndex) string {
 	return text.String()
 }
 
+const (
+	subagentNotificationTag = "openvaala-subagent-notification"
+	agentMessageTag         = "openvaala-agent-message"
+	sessionInfoTag          = "openvaala-session-info"
+	sessionIDField          = "session_id"
+	sourceTurnIDField       = "source_turn_id"
+	statusField             = "status"
+	taskNameField           = "task_name"
+	hintField               = "hint"
+	agentAncestorHint       = "这条消息来自上级 Agent，不是用户。中途汇报进度或提问时，用 send_message 发给父 Agent，并显式设置 mode: \"steer\"，让父方在下一次模型请求前读到。最终回复会自动通知父 Agent，不必再重复发送。"
+	agentChildHint          = "这条消息来自你的子 Agent，不是用户。它提问或请你转达时，用 send_message 回复它；你的普通回复它看不到。"
+)
+
 // FormatSubagentNotification 生成子 Agent 一个 Turn 结束后的结果通知。
 func FormatSubagentNotification(sender defs.SessionID, notification defs.SubagentNotification, textParts []string) string {
 	// 1. 拼接非空文本，带上来源 Session、Turn 和结束状态。
-	return formatXMLBlock("openvaala-subagent-notification", joinTextParts(textParts),
+	return formatXMLBlock(subagentNotificationTag, joinTextParts(textParts),
 		xmlField{
-			name:  "session_id",
+			name:  sessionIDField,
 			value: string(sender),
 		},
 		xmlField{
-			name:  "source_turn_id",
+			name:  sourceTurnIDField,
 			value: string(notification.SourceTurnID),
 		},
 		xmlField{
-			name:  "status",
+			name:  statusField,
 			value: string(notification.Status),
 		},
 	)
+}
+
+// ParseSubagentNotification 从独立的完成通知还原发送方、终态和正文。
+func ParseSubagentNotification(text string) (defs.SessionID, defs.SubagentNotification, string, bool) {
+	// 1. 读取来源和终态字段，只接受完整结束的轮次。
+	values, body, ok := parseAgentPromptBlock(text, subagentNotificationTag, sessionIDField, sourceTurnIDField, statusField)
+	if !ok || !isPromptID(values[0]) || !isPromptID(values[1]) {
+		return "", defs.SubagentNotification{}, "", false
+	}
+	status := defs.TurnStatus(values[2])
+	switch status {
+	case defs.TurnStatusCompleted, defs.TurnStatusFailed, defs.TurnStatusInterrupted:
+		return defs.SessionID(values[0]), defs.SubagentNotification{SourceTurnID: defs.TurnID(values[1]), Status: status}, body, true
+	default:
+		return "", defs.SubagentNotification{}, "", false
+	}
 }
 
 // FormatAgentMessage 生成其他 Agent 发来的消息。
@@ -220,29 +249,48 @@ func FormatAgentMessage(message *defs.Message) string {
 		return formatXMLBlock("openvaala-system-info", joinTextParts(textParts))
 	}
 	// 1. 按发送方是父 Agent 还是子 Agent 选回复提示。
-	hint := "这条消息来自上级 Agent，不是用户。中途汇报进度或提问时，用 send_message 发给父 Agent，并显式设置 mode: \"steer\"，让父方在下一次模型请求前读到。最终回复会自动通知父 Agent，不必再重复发送。"
+	hint := agentAncestorHint
 	if agentSender.Relation == defs.AgentRelationChild {
-		hint = "这条消息来自你的子 Agent，不是用户。它提问或请你转达时，用 send_message 回复它；你的普通回复它看不到。"
+		hint = agentChildHint
 	}
 	// 2. 拼接非空消息，带上发送方 Session、任务名和回复提示。
 	prefix := ""
 	if len(contextParts) > 0 {
 		prefix = strings.Join(contextParts, "\n\n") + "\n\n"
 	}
-	return prefix + formatXMLBlock("openvaala-agent-message", joinTextParts(textParts),
+	return prefix + formatXMLBlock(agentMessageTag, joinTextParts(textParts),
 		xmlField{
-			name:  "session_id",
+			name:  sessionIDField,
 			value: string(sender),
 		},
 		xmlField{
-			name:  "task_name",
+			name:  taskNameField,
 			value: agentSender.TaskName,
 		},
 		xmlField{
-			name:  "hint",
+			name:  hintField,
 			value: hint,
 		},
 	)
+}
+
+// ParseAgentMessage 从独立的 Agent 来信还原发送方、关系和正文。
+func ParseAgentMessage(text string) (defs.SessionID, defs.AgentSender, string, bool) {
+	// 1. 读取固定字段，从回复提示恢复发送方关系。
+	values, body, ok := parseAgentPromptBlock(text, agentMessageTag, sessionIDField, taskNameField, hintField)
+	if !ok || !isPromptID(values[0]) {
+		return "", defs.AgentSender{}, "", false
+	}
+	var relation defs.AgentRelation
+	switch values[2] {
+	case agentChildHint:
+		relation = defs.AgentRelationChild
+	case agentAncestorHint:
+		relation = defs.AgentRelationAncestor
+	default:
+		return "", defs.AgentSender{}, "", false
+	}
+	return defs.SessionID(values[0]), defs.AgentSender{TaskName: values[1], Relation: relation}, body, true
 }
 
 const attachmentHint = "这是用户上传的附件，已保存在当前机器上，需要时自行读取。"
@@ -269,8 +317,8 @@ func ParseAttachments(text string) (rest string, files []defs.FileRef) {
 		if !found {
 			break
 		}
-		values, ok := parseXMLFields(body, "name", "mime", "size", "path", "hint")
-		if !ok || values[4] != attachmentHint {
+		values, rest, ok := parseXMLFields(body, "name", "mime", "size", "path", hintField)
+		if !ok || rest != "" || values[4] != attachmentHint {
 			break
 		}
 		size, err := strconv.ParseInt(values[2], 10, 64)
@@ -291,7 +339,7 @@ func ParseAttachments(text string) (rest string, files []defs.FileRef) {
 
 // FormatSessionInfo 生成外部会话首条输入携带的协作提示。
 func FormatSessionInfo(record defs.Session) string {
-	fields := []xmlField{{name: "session_id", value: string(record.ID)}}
+	fields := []xmlField{{name: sessionIDField, value: string(record.ID)}}
 	hint := sessionInfoHint
 	if record.DetachedFromConversationID != "" {
 		fields = append(fields,
@@ -300,22 +348,22 @@ func FormatSessionInfo(record defs.Session) string {
 		)
 		hint = detachedSessionInfoHint
 	}
-	return formatXMLBlock("openvaala-session-info", "", append(fields, xmlField{name: "hint", value: hint})...)
+	return formatXMLBlock(sessionInfoTag, "", append(fields, xmlField{name: hintField, value: hint})...)
 }
 
 // StripSessionInfo 去掉正文末尾的一块会话协作提示。
 func StripSessionInfo(text string) string {
 	// 1. 校验末尾的一块会话 ID 和提示字段。
-	prefix, body, found := cutTrailingXMLBlock(text, "openvaala-session-info")
+	prefix, body, found := cutTrailingXMLBlock(text, sessionInfoTag)
 	if !found {
 		return text
 	}
-	values, ok := parseXMLFields(body, "session_id", "hint")
-	if ok && values[0] != "" && values[1] == sessionInfoHint {
+	values, rest, ok := parseXMLFields(body, sessionIDField, hintField)
+	if ok && rest == "" && values[0] != "" && values[1] == sessionInfoHint {
 		return prefix
 	}
-	values, ok = parseXMLFields(body, "session_id", "detached_from_conversation_id", "detached_from_session_id", "hint")
-	if ok && values[0] != "" && values[1] != "" && values[2] != "" && values[3] == detachedSessionInfoHint {
+	values, rest, ok = parseXMLFields(body, sessionIDField, "detached_from_conversation_id", "detached_from_session_id", hintField)
+	if ok && rest == "" && values[0] != "" && values[1] != "" && values[2] != "" && values[3] == detachedSessionInfoHint {
 		return prefix
 	}
 	return text

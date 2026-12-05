@@ -72,7 +72,7 @@ func newTerminalCloseCommand() *cobra.Command {
 		Use: "close <terminal-id>", Args: cobra.ExactArgs(1),
 		RunE: buildCLIHandlerWithArguments(func(cmd *cobra.Command, app *AppArgs, args []string) error {
 			return runRuntimeCommand(cmd.Context(), app, func(ctx context.Context, client runtimeclient.Client, _ runtimeConnection, _ string) error {
-				return client.CloseTerminal(ctx, args[0])
+				return withTerminalLookupHint(client.CloseTerminal(ctx, args[0]))
 			})
 		}),
 	}
@@ -83,7 +83,7 @@ func newTerminalSendCommand() *cobra.Command {
 		Use: "send <terminal-id> <keys>", Args: cobra.ExactArgs(2),
 		RunE: buildCLIHandlerWithArguments(func(cmd *cobra.Command, app *AppArgs, args []string) error {
 			return runRuntimeCommand(cmd.Context(), app, func(ctx context.Context, client runtimeclient.Client, _ runtimeConnection, _ string) error {
-				return client.SendTerminalInput(ctx, args[0], []byte(args[1]))
+				return withTerminalLookupHint(client.SendTerminalInput(ctx, args[0], []byte(args[1])))
 			})
 		}),
 	}
@@ -99,7 +99,7 @@ func newTerminalCaptureCommand() *cobra.Command {
 				TerminalParams: runtimeprotocol.TerminalParams{TerminalID: args[0]}, Lines: lines,
 			})
 			if err != nil {
-				return err
+				return withTerminalLookupHint(err)
 			}
 			_, err = io.WriteString(app.Stdout, captured.Text)
 			return err

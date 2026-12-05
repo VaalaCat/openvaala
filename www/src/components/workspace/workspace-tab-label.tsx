@@ -5,6 +5,10 @@ import { BrandIcon } from "@/components/base/brand-icon"
 import type { ComponentProps } from "react"
 import {
   BotIcon,
+  CircleIcon,
+  XIcon,
+  FileCodeIcon,
+  FileDiffIcon,
   GitBranchIcon,
   MessageSquareIcon,
   TerminalIcon,
@@ -15,6 +19,8 @@ import type { TabWorkspace } from "@/lib/workspace/tab-workspace"
 import type { TabWorkspaceTab } from "@/lib/workspace/types"
 
 const tabIcons = {
+  file: FileCodeIcon,
+  diff: FileDiffIcon,
   main: MessageSquareIcon,
   "sub-agent": BotIcon,
   "side-conversation": GitBranchIcon,
@@ -39,7 +45,10 @@ export function WorkspaceTabIcon({
     sessionID ?? ""
   ]?.session
   const agents = useQuery(agentCatalogOptions(useServerConnection()))
-  if (kind !== "terminal" && session?.external)
+  if (
+    (kind === "main" || kind === "side-conversation" || kind === "sub-agent") &&
+    session?.external
+  )
     return (
       <span
         data-tab-closable={props["data-tab-closable"]}
@@ -77,4 +86,36 @@ export function WorkspaceTabTitle({
   })
   useStore(workspace.$terminalTitles)
   return workspace.getTabTitle(tabID)
+}
+
+// 文件标签沿用原关闭按钮；未保存时同一位置显示实心圆，悬停或键盘聚焦时显示关闭图标。
+export function WorkspaceTabCloseIcon({
+  workspace,
+  tabID,
+}: {
+  workspace: TabWorkspace
+  tabID: string
+}) {
+  const file = workspace.getFileDocument(tabID)
+  return file ? <FileCloseIcon file={file} /> : <XIcon className="size-4" />
+}
+function FileCloseIcon({
+  file,
+}: {
+  file: NonNullable<ReturnType<TabWorkspace["getFileDocument"]>>
+}) {
+  const { t } = useTranslation()
+  const dirty = useStore(file.$dirty)
+  return (
+    <>
+      {dirty && (
+        <CircleIcon
+          role="img"
+          aria-label={t("files.unsaved")}
+          className="file-dirty-dot size-1.5 fill-current"
+        />
+      )}
+      <XIcon className="size-4" />
+    </>
+  )
 }

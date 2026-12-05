@@ -1231,6 +1231,7 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
       )
       assert.equal(h.sync.$turns.get().t1?.status, "completed")
       assert.deepEqual(h.getInvalidatedKeys(), [
+        [serverID, "files", "conv-1", "root"],
         [serverID, "contextUsage"],
         [serverID, "turns"],
         [serverID, "conversations"],

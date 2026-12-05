@@ -98,7 +98,7 @@ export function OutputBlock({
             {isExpanded ? t("outputBlock.collapse") : t("outputBlock.expand")}
           </Button>
         )}
-        <CopyButton value={copyValue} />
+        <CopyButton value={copyValue} className="color-muted" />
       </div>
       <div
         ref={viewportRef}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/executor/tools"
+	"github.com/VaalaCat/openvaala/pkg/prompt"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
 )
 
@@ -115,7 +116,7 @@ func TestApplyPatch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := tool.GetDefinition().Description; got != "使用 Begin Patch 格式新增、按完整行上下文更新或删除工作目录内的普通文件；结果列出实际修改的路径。" {
+			if got := tool.GetDefinition().Description; got != prompt.ApplyPatchDescription {
 				t.Fatalf("description = %q", got)
 			}
 			arguments, err := json.Marshal(map[string]string{"patch": tt.patch})
@@ -210,6 +211,14 @@ func TestApplyPatchChangeStartLines(t *testing.T) {
 				Name:      "apply_patch",
 				Arguments: string(arguments),
 			})
+			if tt.failWritePath != "" {
+				const want = `patch stopped on "other.txt": write failed; earlier paths were already applied (see changed paths in result)`
+				if result.Error == nil || result.Error.Code != "commit_failed" || result.Error.Message != want {
+					t.Fatalf("error = %+v, want commit_failed: %s", result.Error, want)
+				}
+			} else if result.Error != nil {
+				t.Fatal(result.Error)
+			}
 			var content struct {
 				Outcome          string           `json:"outcome"`
 				Updated          []string         `json:"updated"`
@@ -462,6 +471,71 @@ func TestGetPatchFileChanges(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("changes = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestApplyPatchDiagnostics 验证格式错误、目标错误及 CRLF 更新。
+func TestApplyPatchDiagnostics(t *testing.T) {
+	// 1. 列出错误码、操作线索和成功写回的换行格式。
+	const begin, end = "*** Begin Patch\n", "*** End Patch\n"
+	tests := []struct {
+		name, patch, errorCode, message, changed string
+	}{
+		{"begin", "Begin Patch\n*** Add File: new.txt\n" + end, "invalid_arguments", `line 1 must be "*** Begin Patch", got "Begin Patch"`, ""},
+		{"end", begin + "*** Add File: new.txt\nEnd Patch", "invalid_arguments", `last line must be "*** End Patch", got "End Patch"`, ""},
+		{"move", begin + "*** Update File: note.txt\n*** Move to: new.txt\n" + end, "invalid_arguments", `line 3: unsupported header "*** Move to: new.txt"`, ""},
+		{"block header", begin + "*** Update File: note.txt\n-old\n" + end, "invalid_arguments", `line 3: expected "@@" block header, got "-old"`, ""},
+		{"blank context", begin + "*** Update File: note.txt\n@@\n\n" + end, "invalid_arguments", `line 4: update line must start with " ", "-", or "+" (use a single space for blank context lines)`, ""},
+		{"absolute", begin + "*** Add File: /new.txt\n" + end, "invalid_arguments", `path "/new.txt" must be relative to the workspace root`, ""},
+		{"outside", begin + "*** Add File: ../new.txt\n" + end, "invalid_arguments", `path "../new.txt" escapes the workspace root`, ""},
+		{"duplicate", begin + "*** Add File: a\n*** Delete File: ./a\n" + end, "invalid_arguments", `duplicate target path "a"`, ""},
+		{"conflict", begin + "*** Add File: a\n*** Delete File: a/b\n" + end, "invalid_arguments", `conflicting paths "a" and "a/b"`, ""},
+		{"existing", begin + "*** Add File: note.txt\n" + end, "patch_failed", `add target "note.txt" already exists; use "*** Update File: note.txt" to modify it`, ""},
+		{"missing update", begin + "*** Update File: missing.txt\n@@\n-old\n" + end, "patch_failed", `update target "missing.txt" does not exist; use "*** Add File: missing.txt" to create it`, ""},
+		{"missing delete", begin + "*** Delete File: missing.txt\n" + end, "patch_failed", `delete target "missing.txt" does not exist`, ""},
+		{"context", begin + "*** Update File: note.txt\n@@\n-missing\n" + end, "patch_failed", `update target "note.txt" block 1: expected lines not found; call read_file to check the current content`, ""},
+		{"crlf", begin + "*** Update File: note.txt\n@@\n-old\n+new\n keep\n" + end, "", "", "new\r\nkeep\r\n"},
+	}
+	// 2. 执行公开工具并检查工作区内容；格式错误同时检查导出错误类型。
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "note.txt")
+			const original = "old\r\nkeep\r\n"
+			if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			tool, err := tools.NewApplyPatchTool(tools.NewApplyPatchToolOpt(newTestWorkspace(t, root)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.errorCode == "invalid_arguments" {
+				if _, err := tools.GetPatchFileChanges(tt.patch); !errors.Is(err, tools.ErrInvalidPatch) {
+					t.Fatalf("error = %v, want ErrInvalidPatch", err)
+				}
+			}
+			arguments, err := json.Marshal(map[string]string{"patch": tt.patch})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := runTool(t, tool, &defs.ToolCall{
+				CallID:    "patch",
+				Name:      "apply_patch",
+				Arguments: string(arguments),
+			})
+			wantContent := tt.changed
+			if tt.errorCode != "" {
+				wantContent = original
+				if result.Error == nil || result.Error.Code != tt.errorCode || !strings.Contains(result.Error.Message, tt.message) || strings.Contains(result.Error.Message, "local workspace") {
+					t.Fatalf("error = %+v, want %s containing %q", result.Error, tt.errorCode, tt.message)
+				}
+			} else if result.Error != nil {
+				t.Fatal(result.Error)
+			}
+			if content, err := os.ReadFile(path); err != nil || string(content) != wantContent {
+				t.Fatalf("content = %q, error = %v, want %q", content, err, wantContent)
 			}
 		})
 	}

@@ -1,7 +1,8 @@
-// 命令 protocolgen 把 pkg/runtimeprotocol 的线上协议类型生成为前端使用的 TypeScript 文件。
+// 命令 protocolgen 把 pkg/runtimeprotocol 的线上协议类型生成 TypeScript 或 Swift 文件。
 package main
 
 import (
+	"flag"
 	"fmt"
 	"go/constant"
 	"go/types"
@@ -14,6 +15,7 @@ import (
 	"github.com/coder/guts"
 	"github.com/coder/guts/bindings"
 	"github.com/coder/guts/config"
+	"golang.org/x/tools/go/packages"
 
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/externalagent"
@@ -50,6 +52,14 @@ var nonWireTypes = []string{
 // guts 只生成被引用到的类型，所以靠这个结构体的字段让它们被生成；结构体本身不写进输出。
 // 方法表新增这样的类型时，writeTables 会报 not generated，到这里补一个字段。
 type ExternalTableTypes struct {
+	GitStatusParams              runtime.GitStatusParams
+	GitStatusResult              runtime.GitStatusResult
+	ListFilesParams              runtime.ListFilesParams
+	ListFilesResult              runtime.ListFilesResult
+	ReadFileParams               runtime.ReadFileParams
+	ReadFileResult               runtime.ReadFileResult
+	WriteFileParams              runtime.WriteFileParams
+	WriteFileResult              runtime.WriteFileResult
 	WorldStatus                  world.NodeStatus
 	WorldPeers                   world.ListPeersResult
 	WorldSendMessage             world.SendMessageRequest
@@ -96,20 +106,30 @@ type ExternalTableTypes struct {
 }
 
 func main() {
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: protocolgen <output path>")
+	// 1. 选择生成语言，默认生成 TypeScript。
+	language := flag.String("lang", "ts", "output language: ts or swift")
+	flag.Parse()
+	if flag.NArg() != 1 || (*language != "ts" && *language != "swift") {
+		fmt.Fprintln(os.Stderr, "usage: protocolgen [-lang ts|swift] <output path>")
 		os.Exit(2)
 	}
-	if err := writeProtocolTypes(os.Args[1]); err != nil {
+	// 2. 生成并写入目标文件。
+	if err := writeProtocolTypes(*language, flag.Arg(0)); err != nil {
 		fmt.Fprintln(os.Stderr, "protocolgen:", err)
 		os.Exit(1)
 	}
 }
 
 // writeProtocolTypes 生成协议类型并写入 outputPath。
-func writeProtocolTypes(outputPath string) error {
-	// 1. 生成完整的 TypeScript 源码。
-	source, err := generateProtocolTypes()
+func writeProtocolTypes(language, outputPath string) error {
+	// 1. 生成完整源码。
+	var source string
+	var err error
+	if language == "swift" {
+		source, err = generateSwiftProtocol()
+	} else {
+		source, err = generateProtocolTypes()
+	}
 	if err != nil {
 		return err
 	}
@@ -147,19 +167,8 @@ func generateProtocolTypes() (string, error) {
 	if err := golang.ExcludeCustom(nonWireTypes...); err != nil {
 		return "", fmt.Errorf("exclude non-wire types: %w", err)
 	}
-	if err := golang.IncludeGenerate(packagePrefix + "runtimeprotocol"); err != nil {
-		return "", fmt.Errorf("include runtimeprotocol: %w", err)
-	}
-	if err := golang.IncludeGenerate("github.com/VaalaCat/openvaala/internal/protocolgen"); err != nil {
-		return "", fmt.Errorf("include protocolgen: %w", err)
-	}
-	if err := golang.IncludeReference("github.com/VaalaCat/openvaala/internal/config", ""); err != nil {
+	if err := loadProtocolPackages(golang); err != nil {
 		return "", err
-	}
-	for _, name := range referencedPackages {
-		if err := golang.IncludeReference(packagePrefix+name, ""); err != nil {
-			return "", fmt.Errorf("include reference %s: %w", name, err)
-		}
 	}
 
 	// 2. 转成 TypeScript，枚举写成联合类型，按名字排序后序列化。
@@ -167,7 +176,7 @@ func generateProtocolTypes() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("convert to typescript: %w", err)
 	}
-	ts.ApplyMutations(config.ExportTypes, config.EnumAsTypes, config.SimplifyOmitEmpty, addReferencedEnumUnions(golang))
+	ts.ApplyMutations(config.ExportTypes, config.EnumAsTypes, config.SimplifyOmitEmpty, addReferencedEnumUnions(golang), omitProjectFieldComments)
 	declarations, err := ts.SerializeInOrder(sortSupportedNodes)
 	if err != nil {
 		return "", fmt.Errorf("serialize typescript: %w", err)
@@ -182,6 +191,56 @@ func generateProtocolTypes() (string, error) {
 	}
 	writeErrorCodes(&source)
 	return source.String(), nil
+}
+
+// omitProjectFieldComments 保持协议 Project 不转写 dao.Project 的字段注释。
+func omitProjectFieldComments(ts *guts.Typescript) {
+	// 1. 保留 Project 自己的类型注释，只移除从 DAO 类型继承的字段注释。
+	node, _ := ts.Node("Project")
+	if project, ok := node.(*bindings.Interface); ok {
+		for _, field := range project.Fields {
+			field.SupportComments = bindings.SupportComments{}
+		}
+	}
+}
+
+// loadProtocolPackages 批量加载 Go 包并向 guts 注册要生成或引用的包。
+func loadProtocolPackages(golang *guts.GoParser) error {
+	// 1. 从一个小包取出 guts 用于定位声明的文件集。
+	const bootstrapPackage = "errors"
+	if err := golang.IncludeReference(bootstrapPackage, ""); err != nil {
+		return fmt.Errorf("get guts file set: %w", err)
+	}
+	fileSet := golang.Pkgs[bootstrapPackage].Fset
+	delete(golang.Pkgs, bootstrapPackage)
+	delete(golang.Reference, bootstrapPackage)
+	delete(golang.Prefix, bootstrapPackage)
+
+	// 2. 在同一个文件集里加载所有协议包和引用包。
+	const protocolPackage = packagePrefix + "runtimeprotocol"
+	const generatorPackage = "github.com/VaalaCat/openvaala/internal/protocolgen"
+	paths := []string{protocolPackage, generatorPackage, "github.com/VaalaCat/openvaala/internal/config"}
+	for _, name := range referencedPackages {
+		paths = append(paths, packagePrefix+name)
+	}
+	loaded, err := packages.Load(&packages.Config{
+		Mode: packages.NeedTypes | packages.NeedName | packages.NeedTypesInfo |
+			packages.NeedTypesSizes | packages.NeedSyntax,
+		Fset: fileSet,
+	}, paths...)
+	if err != nil {
+		return fmt.Errorf("load protocol packages: %w", err)
+	}
+
+	// 3. 注册全部协议声明，其他包只生成被引用的声明。
+	for _, pkg := range loaded {
+		if len(pkg.Errors) != 0 {
+			return fmt.Errorf("load protocol package %s: %w", pkg.PkgPath, pkg.Errors[0])
+		}
+		golang.Pkgs[pkg.PkgPath] = pkg
+		golang.Reference[pkg.PkgPath] = pkg.PkgPath != protocolPackage && pkg.PkgPath != generatorPackage
+	}
+	return nil
 }
 
 // addReferencedEnumUnions 把被引用包里带常量的命名类型补成常量值的联合类型。

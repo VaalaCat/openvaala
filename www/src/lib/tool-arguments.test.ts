@@ -1,9 +1,11 @@
+import { summaryText } from "./summary-text"
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
   getArrayField,
+  getToolFileSource,
+  getToolFileLocation,
   getBooleanField,
-  getFileLanguage,
   getFirstStringField,
   getNumberField,
   getPatchFileChanges,
@@ -141,6 +143,19 @@ test("getToolArgumentPreview uses only meaningful built-in arguments", () => {
       want: ".../src/lib/a.ts",
     },
     {
+      name: "edit_file",
+      value: {
+        path: "/repo/www/src/lib/a.ts",
+        edits: [{ old_text: "a", new_text: "b" }],
+      },
+      want: ".../src/lib/a.ts",
+    },
+    {
+      name: "write_file",
+      value: { content: "file body", path: "/repo/www/src/lib/a.ts" },
+      want: ".../src/lib/a.ts",
+    },
+    {
       name: "bash",
       value: { command: "pnpm test\npnpm build" },
       want: "pnpm test",
@@ -172,12 +187,12 @@ test("getToolArgumentPreview uses only meaningful built-in arguments", () => {
     {
       name: "glob",
       value: { pattern: "**/*.go\nignored", path: "src" },
-      want: "**/*.go · src",
+      want: "**/*.go src",
     },
     {
       name: "grep",
       value: { pattern: "**/*.go\nignored", path: "src" },
-      want: "**/*.go",
+      want: "**/*.go src",
     },
     ...["read_command_output", "stop_command"].map((name) => ({
       name,
@@ -213,7 +228,11 @@ test("getToolArgumentPreview uses only meaningful built-in arguments", () => {
   ]
   for (const { name, value, want } of cases) {
     const original = structuredClone(value)
-    assert.equal(getToolArgumentPreview(name, value), want, name)
+    assert.equal(
+      getToolArgumentPreview(name, value).map(summaryText).join(" "),
+      want,
+      name
+    )
     assert.deepEqual(value, original, name + " keeps raw parameters")
   }
 })
@@ -406,17 +425,6 @@ test("stripAnsi keeps only the text", () => {
     assert.equal(stripAnsi(text), want, name)
 })
 
-test("getFileLanguage uses the extension or the file name", () => {
-  const cases: { path: string; want: string }[] = [
-    { path: "pkg/agent/agent.go", want: "go" },
-    { path: "www/src/a.test.ts", want: "ts" },
-    { path: "/repo/Dockerfile", want: "dockerfile" },
-    { path: ".gitignore", want: ".gitignore" },
-  ]
-  for (const { path, want } of cases)
-    assert.equal(getFileLanguage(path), want, path)
-})
-
 test("normalizeToolName recognizes only registered tools from OpenVaala", () => {
   const cases = [
     ["mcp__openvaala__list_executors", "list_executors"],
@@ -543,4 +551,83 @@ test("parseAgentOptionGroups reads known option groups from the result", () => {
   ]
   for (const { content, want } of cases)
     assert.deepEqual(parseAgentOptionGroups(content), want)
+})
+
+test("tool file locations require the original executor and its session directory", () => {
+  const session = {
+    conversation_id: "side",
+    id: "child",
+    agent_name: "assistant",
+  }
+  const turn = {
+    id: "turn",
+    status: "completed" as const,
+    session_id: "child",
+    conversation_id: "side",
+    executors: [{ id: "remote", workspace_directory: "/src" }],
+  }
+  const executors = [
+    { id: "remote", kind: "local" as const, workspace_directory: "/src" },
+  ]
+  const external = {
+    ...session,
+    external: {
+      agent_type: "acp" as const,
+      cwd: "/outside",
+      executor_id: "remote",
+    },
+  }
+  const result = { executor: "remote" }
+  const acp = { content: { path: "/outside/a", content: "1: a" } }
+  for (const [s, t, settings, r, path, want] of [
+    [session, turn, {}, result, "/src/a", "a"],
+    [session, turn, {}, result, "dir/../a", "a"],
+    [session, turn, {}, result, "/src2/a", undefined],
+    [session, turn, {}, result, "../a", undefined],
+    [session, turn, {}, result, "C:\\src\\a", undefined],
+    [session, turn, {}, result, "dir/", undefined],
+    [
+      session,
+      turn,
+      { workspace_directories: { remote: "/different" } },
+      result,
+      "a",
+      undefined,
+    ],
+    [session, undefined, {}, result, "a", undefined],
+    [session, turn, {}, {}, "a", undefined],
+    [external, undefined, {}, acp, "/outside/a", "a"],
+    [external, undefined, {}, acp, "a", undefined],
+    [external, undefined, {}, acp, "/src/a", undefined],
+    [
+      external,
+      undefined,
+      {},
+      { content: [{ type: "text", text: "{}" }] },
+      "/outside/a",
+      undefined,
+    ],
+  ] as const) {
+    const source = getToolFileSource(
+      s,
+      t,
+      settings,
+      executors,
+      r,
+      undefined,
+      "read_file"
+    )
+    assert.deepEqual(
+      getToolFileLocation(source, path),
+      want
+        ? {
+            conversation_id: "side",
+            session_id: "child",
+            executor_id: "remote",
+            path: want,
+          }
+        : undefined,
+      path
+    )
+  }
 })

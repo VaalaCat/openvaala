@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/VaalaCat/mygo-kit"
 	"github.com/VaalaCat/openvaala/internal/cli"
@@ -13,7 +15,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
-	"github.com/VaalaCat/openvaala/pkg/session"
+	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
@@ -34,152 +36,446 @@ func (d *Desktop) getActiveServerTarget() (target *remoteServer, isLocal bool) {
 	if d.preferences.ActiveServer == "" && d.defaultRemote != nil {
 		return d.defaultRemote, false
 	}
+	d.localServer.ID = localServerID
 	return &d.localServer, true
 }
 
-// getActiveServerLabel 返回状态栏和横幅里显示的当前服务器名称。
-func (d *Desktop) getActiveServerLabel() string {
+const maxSidebarConnections = 3
+
+// updateServerConnections 按右侧档案和侧栏可见顺序更新连接池。
+func (d *Desktop) updateServerConnections() {
+	// 1. 选中档案优先，余下按可见档案顺序补位。
 	target, _ := d.getActiveServerTarget()
-	name, _ := getServerDisplay(*target)
-	return name
+	desired := d.getDesiredServerProfiles()
+	if d.serverConnections == nil {
+		d.serverConnections = make(map[string]*serverConnection)
+	}
+	keep := make(map[string]bool, len(desired))
+	for _, profile := range desired {
+		if server := d.serverConnections[profile.ID]; server != nil && (profile.ID == localServerID || server.url == profile.URL && server.token == profile.Token) {
+			keep[profile.ID] = true
+		}
+	}
+	// 2. 释放旧前台并取消退出池的客户端。
+	previous := d.serverConnection
+	replaceForeground := previous != d.serverConnections[target.ID] || !keep[target.ID]
+	var seq uint64
+	if replaceForeground {
+		d.readingSequence = max(d.readingSequence, d.getSelectedReadingTarget().Request) + 1
+		seq = d.readingSequence
+		d.cancelOpeningConversation()
+
+	}
+	for id, server := range d.serverConnections {
+		if !keep[id] {
+			if server.cancel != nil {
+				server.cancel()
+			}
+			if server.done != nil {
+				d.retiringConnections = append(d.retiringConnections, server.done)
+			}
+			delete(d.serverConnections, id)
+		}
+	}
+	d.retiringConnections = slices.DeleteFunc(d.retiringConnections, func(done <-chan struct{}) bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	})
+	// 3. 补位，拨号任务等待已取消的客户端退出。
+	for _, profile := range desired {
+		if keep[profile.ID] {
+			continue
+		}
+		server := &serverConnection{profileID: profile.ID, url: profile.URL, token: profile.Token,
+			connectionState: runtimeclient.ConnectionConnecting, unreadConversations: make(map[defs.ConversationID]bool)}
+		d.serverConnections[profile.ID] = server
+		if profile.ID == target.ID && d.startTargetError != nil && d.serverOverride == nil && d.preferences.ActiveServer == "" {
+			server.connectionError = d.startTargetError
+			continue
+		}
+		if d.window != nil {
+			d.startServerConnection(server, d.retiringConnections)
+		}
+	}
+	if replaceForeground {
+		d.releaseDisplayedConversation()
+		d.displayConversation(newDesktopConversation(readingTarget{server: d.serverConnections[target.ID], Request: seq}, defs.Conversation{}), d.serverConnections[target.ID])
+		d.installForegroundServer(d.serverConnections[target.ID])
+		if d.serverConnection.connectionState == runtimeclient.ConnectionConnected {
+			d.activateForegroundServer(d.serverConnection, false)
+		}
+	}
+	if d.sidebarSearchOpen {
+		d.refreshSidebarSearch()
+	}
 }
 
-// connect 异步连接当前选定的本机或远端 serve，启动独立上下文的 Client 与事件读取任务。
-func (d *Desktop) connect() {
-	// 1. 发现服务或重连进行中不再重复发起；普通重连使用同一 Client，不再创建连接。
-	if d.connecting {
-		return
-	}
-	if d.client != nil && !d.clientStopped {
-		d.connecting = true
-		client := d.client
-		connCtx := d.clientCtx
-		if connCtx == nil {
-			connCtx = d.ctx
-		}
-		generation := d.connectGeneration
-		d.tasks.Go(func() {
-			err := client.Reconnect(connCtx)
-			d.window.Update(func() {
-				if d.closed || d.connectGeneration != generation {
-					return
-				}
-				d.connecting = false
-				if err != nil && !errors.Is(err, connCtx.Err()) {
-					d.connectionError = err
-				}
-			})
-		})
-		return
-	}
-	// 2. 启动参数解析失败时直接暴露错误，不静默切回本机。
-	if d.startTargetError != nil && d.serverOverride == nil && d.preferences.ActiveServer == "" {
-		d.connectionError = d.startTargetError
-		d.connectionState = runtimeclient.ConnectionConnecting
-		return
-	}
-	// 3. 为本次连接建立独立上下文，切服时可立即取消而不影响窗口生命周期。
-	if d.clientCancel != nil {
-		d.clientCancel()
-	}
-	connCtx, connCancel := context.WithCancel(d.ctx)
-	d.clientCtx = connCtx
-	d.clientCancel = connCancel
-	d.connectGeneration++
-	generation := d.connectGeneration
-	d.connecting = true
-	d.connectionError = nil
-	target, isLocal := d.getActiveServerTarget()
-	targetURL, targetToken := target.URL, target.Token
+// isPooledServer 本次连接是否仍属于窗口连接池？
+func (d *Desktop) isPooledServer(server *serverConnection) bool {
+	return !d.closed && server != nil && d.serverConnections[server.profileID] == server
+}
+
+// startServerConnection 解析档案，运行客户端并把事件投递到窗口。
+func (d *Desktop) startServerConnection(server *serverConnection, retiring []<-chan struct{}) {
+	// 1. 建立独立生命周期，等待退池客户端退出。
+	ctx, cancel := context.WithCancel(d.ctx)
+	done := make(chan struct{})
+	server.ctx, server.cancel, server.done = ctx, cancel, done
+	server.connecting = true
+	retiring = slices.Clone(retiring)
+	profileID, runtimeURL, token := server.profileID, server.url, server.token
 	d.tasks.Go(func() {
-		var (
-			runtimeURL string
-			token      string
-			serverID   string
-			err        error
-		)
-		if isLocal {
-			var connection cli.RuntimeServerConnection
-			connection, err = cli.EnsureRuntimeServer(connCtx, &d.opt.RuntimeServerStart)
-			if err == nil {
-				runtimeURL, token, serverID = connection.URL, connection.Token, connection.ServerID
+		defer close(done)
+		for _, retired := range retiring {
+			select {
+			case <-ctx.Done():
+				return
+			case <-retired:
 			}
-		} else {
-			runtimeURL, token = targetURL, targetToken
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		// 2. 本机先发现 serve，再为本档案构造唯一客户端。
+		var err error
+		var serverID string
+		if profileID == localServerID {
+			var connection cli.RuntimeServerConnection
+			connection, err = cli.EnsureRuntimeServer(ctx, &d.opt.RuntimeServerStart)
+			runtimeURL, token, serverID = connection.URL, connection.Token, connection.ServerID
 		}
 		var client runtimeclient.Client
 		if err == nil {
 			opt := runtimeclient.NewClientOpt(runtimeURL, token)
-			opt.FailRequestsWhenDisconnected = true
-			opt.DisableSubmitInputRetry = true
-			opt.RPCFrameCapacity = 2000
+			opt.FailRequestsWhenDisconnected, opt.DisableSubmitInputRetry, opt.RPCFrameCapacity = true, true, 2000
 			client, err = runtimeclient.NewClient(opt)
 		}
 		d.window.Update(func() {
-			if d.closed || d.connectGeneration != generation {
-				connCancel()
+			if !d.isPooledServer(server) {
 				return
 			}
-			d.connecting = false
-			d.connectionError = err
+			server.connecting, server.connectionError, server.client = false, err, client
 			if err != nil {
+				server.clientStopped = true
+				if opening := d.opening; opening != nil && opening.tab.workspace.server == server {
+					d.handleReadingFailed(opening.tab.getReadingTarget(), err)
+				}
 				return
 			}
-			d.connectedServer = cli.RuntimeServerConnection{URL: runtimeURL, Token: token}
-			if isLocal {
+			server.connectedServer = cli.RuntimeServerConnection{URL: runtimeURL, Token: token}
+			if profileID == localServerID {
 				d.localServer.URL = runtimeURL
 			}
-			d.client = client
-			d.clientStopped = false
-			d.clientNeedsReading = d.readingTarget.ConversationID != ""
-			d.setServerIdentity(serverID)
-			d.tasks.Go(func() {
-				err := client.Run(connCtx)
-				d.window.Update(func() {
-					if d.closed || d.client != client || d.connectGeneration != generation {
-						return
-					}
-					d.clientStopped = true
-					if err != nil && !errors.Is(err, connCtx.Err()) {
-						d.connectionError = err
-					}
-				})
+			d.setServerIdentity(server, serverID)
+		})
+		if err != nil {
+			return
+		}
+		// 3. 等待 Run 和事件读取一起结束。
+		stopped := make(chan error, 1)
+		go func() { stopped <- client.Run(ctx) }()
+		for event := range client.Events() {
+			foreground := server.foregroundEvents.Load()
+			d.window.Update(func() {
+				d.handleServerEvent(server, foreground, event)
 			})
-			d.tasks.Go(func() {
-				for event := range client.Events() {
-					d.window.Update(func() {
-						if !d.closed && d.client == client && d.connectGeneration == generation {
-							d.handleClientEvent(event)
-						}
-					})
+		}
+		runErr := <-stopped
+		d.window.Update(func() {
+			if d.isPooledServer(server) {
+				server.clientStopped = true
+				if runErr != nil && ctx.Err() == nil {
+					server.connectionError = runErr
+					if opening := d.opening; opening != nil && opening.tab.workspace.server == server {
+						d.handleReadingFailed(opening.tab.getReadingTarget(), runErr)
+					}
 				}
-			})
+			}
 		})
 	})
 }
 
-// loadServerIdentity 在握手后用节点状态更新服务器档案。
-func (d *Desktop) loadServerIdentity(runtimeName string) {
-	client, ctx := d.client, d.clientCtx
+// connect 重试右侧档案，普通断线复用原客户端。
+func (d *Desktop) connect() {
+	server := d.serverConnection
+	if server.connecting {
+		return
+	}
+	if server.client == nil || server.clientStopped {
+		if d.startTargetError != nil && d.preferences.ActiveServer == "" {
+			return
+		}
+		if server.cancel != nil {
+			server.cancel()
+		}
+		if server.done != nil {
+			d.retiringConnections = append(d.retiringConnections, server.done)
+		}
+		delete(d.serverConnections, server.profileID)
+		d.updateServerConnections()
+		return
+	}
+	// 1. 重连请求只更新发出请求的那一条连接。
+	server.connecting = true
+	server.connectionRequest++
+	ctx, client, request := server.ctx, server.client, server.connectionRequest
+	d.tasks.Go(func() {
+		err := client.Reconnect(ctx)
+		d.window.Update(func() {
+			if !d.isPooledServer(server) || server.connectionRequest != request {
+				return
+			}
+			server.connecting = false
+			if err != nil && ctx.Err() == nil {
+				server.connectionError = err
+			}
+		})
+	})
+}
+
+// isForegroundServerRequest 本次响应是否仍属于所选服务器及原来的选择批次？
+func (d *Desktop) isForegroundServerRequest(server *serverConnection, foreground uint64) bool {
+	// 1. 同一档案重新选中也会使用新批次。
+	return !d.closed && d.serverConnection == server && d.foregroundRequest == foreground
+}
+
+// loadServerIdentity 更新右侧档案的名称和节点地址。
+func (d *Desktop) loadServerIdentity(server *serverConnection) {
+	// 1. 使用前台请求编号接收节点地址。
+	client, ctx, request := server.client, d.foregroundCtx, d.foregroundRequest
 	d.tasks.Go(func() {
 		status, err := client.GetWorldStatus(ctx)
 		d.window.Update(func() {
-			if d.closed || d.client != client {
+			if !d.isForegroundServerRequest(server, request) {
 				return
 			}
-			server, local := d.getActiveServerTarget()
-			previous := *server
-			input, _ := parseRemoteServerInput(server.URL, "")
-			if local || (server.Name == "" && (input.WorldTarget == nil || input.WorldTarget.Name == "")) {
-				server.Name = runtimeName
+			profile, local := d.getActiveServerTarget()
+			previous := *profile
+			input, _ := parseRemoteServerInput(profile.URL, "")
+			if local || (profile.Name == "" && (input.WorldTarget == nil || input.WorldTarget.Name == "")) {
+				profile.Name = server.name
 			}
-			if err == nil && (server.NodeAddr == nil || *server.NodeAddr != status.NodeAddr) {
-				server.NodeAddr = &status.NodeAddr
+			if err == nil && (profile.NodeAddr == nil || *profile.NodeAddr != status.NodeAddr) {
+				profile.NodeAddr = &status.NodeAddr
 			}
-			if !local && *server != previous {
+			if !local && *profile != previous {
 				d.savePreferencesWithToast()
 			}
 		})
+	})
+}
+
+// receiveServerLists 在绘制前接收本连接的列表；请求期间失效的结果不写入。
+func (d *Desktop) receiveServerLists(server *serverConnection) {
+	select {
+	case result := <-server.agentsRead:
+		server.agentsRead = nil
+		if !server.agentsRequested {
+			d.loadAgents(server)
+		} else {
+			server.agentsError = result.err
+			if result.err == nil {
+				server.agents = result.value
+			} else {
+				d.showFailure(result.err)
+			}
+			if server == d.serverConnection && d.page == "agents" {
+				d.loadAgentSettings()
+			}
+		}
+	default:
+	}
+	select {
+	case result := <-server.executorsRead:
+		server.executorsRead = nil
+		if !server.executorsRequested {
+			d.loadExecutors(server)
+		} else {
+			server.executorsError = result.err
+			if result.err == nil {
+				server.executors = result.value
+			} else {
+				d.showFailure(result.err)
+			}
+		}
+	default:
+	}
+	select {
+	case result := <-server.recentRead:
+		server.recentRead = nil
+		if !server.recentRequested {
+			d.loadRecentConversations(server)
+		} else if result.err != nil {
+			telemetry.GetLogger(d.ctx).Warn("load recent conversations failed", "error", result.err)
+		} else {
+			recent := make([]defs.Conversation, 0, len(result.value.Conversations))
+			for _, entry := range result.value.Conversations {
+				recent = append(recent, entry.Conversation)
+			}
+			server.recentConversations = recent
+			if server == d.serverConnection {
+				d.handleRecentConversationsLoaded(recent)
+			}
+		}
+	default:
+	}
+	select {
+	case result := <-server.archivedRead:
+		server.archivedRead = nil
+		if !server.archivedRequested {
+			if server == d.serverConnection && d.archived {
+				d.loadArchivedConversations(true)
+			}
+		} else {
+			server.conversationError = result.err
+			if result.err == nil {
+				if server.archivedFromStart {
+					server.conversations = nil
+				}
+				for _, entry := range result.value.Conversations {
+					if i := slices.IndexFunc(server.conversations, func(prev dao.ConversationListEntry) bool { return prev.Conversation.ID == entry.Conversation.ID }); i >= 0 {
+						server.conversations[i] = entry
+					} else {
+						server.conversations = append(server.conversations, entry)
+					}
+				}
+				server.conversationCursor = result.value.NextCursor
+			}
+		}
+	default:
+	}
+}
+
+// activateForegroundServer 加载右侧工作台并登记右侧订阅。
+func (d *Desktop) activateForegroundServer(server *serverConnection, firstPageLoaded bool) {
+	tab := d.workspace.getRootSessionTab()
+	// 1. 旧订阅释放后再加载工作台。
+	if server.client == nil {
+		return
+	}
+	if release := server.foregroundRelease; release != nil {
+		ctx, request := d.foregroundCtx, d.foregroundRequest
+		d.tasks.Go(func() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-release:
+			}
+			d.window.Update(func() { d.handleForegroundReleased(server, request, release) })
+		})
+		return
+	}
+	if server.foregroundEvents.Load() == 0 {
+		server.foregroundEvents.Store(d.foregroundRequest)
+	}
+	d.loadServerIdentity(server)
+	if opening := d.opening; opening != nil && opening.tab.workspace.server == server {
+		d.startOpeningSubscription(opening)
+	}
+	if d.archived {
+		d.loadArchivedConversations(true)
+	}
+	d.loadRecentConversations(server)
+	d.handleRecentConversationsLoaded(server.recentConversations)
+	if !firstPageLoaded {
+		if d.opening == nil {
+			d.loadModels(tab, tab.getReadingTarget())
+		}
+		d.loadExecutors(server)
+		d.loadAgents(server)
+	}
+	if d.page == "world" && (!d.isWorldDirty() || d.worldRestarting) {
+		d.loadWorldSettings()
+	}
+	if d.page != "world" {
+		d.loadSettingsPage(d.page)
+	}
+	client, ctx := server.client, d.foregroundCtx
+	d.tasks.Go(func() { _ = client.SubscribeTerminals(ctx) })
+	for tab := range d.serverTerminalTabs(server) {
+		d.attachTerminal(tab)
+	}
+	if d.workspace.server == server {
+		d.syncRunningTerminals(d.workspace)
+	}
+}
+
+// handleForegroundReleased 在已完成清理的连接上恢复当前阅读。
+func (d *Desktop) handleForegroundReleased(server *serverConnection, request uint64, release <-chan struct{}) {
+	if !d.isForegroundServerRequest(server, request) || server.foregroundRelease != release {
+		return
+	}
+	server.foregroundRelease = nil
+	if server.connectionState == runtimeclient.ConnectionConnected {
+		d.activateForegroundServer(server, false)
+	}
+}
+
+// installForegroundServer 交接右侧工作台，提交服务器身份后退订原服务器的阅读和终端。
+func (d *Desktop) installForegroundServer(server *serverConnection) {
+	// 1. 清除旧工作台的附属任务，终端保留屏幕并等待下次接入。
+	previous := d.serverConnection
+	if d.cancelForeground != nil {
+		d.cancelForeground()
+	}
+	if d.cancelWorldSettings != nil {
+		d.cancelWorldSettings()
+		d.cancelWorldSettings = nil
+	}
+	d.resetServerTools()
+	// 2. 新工作台使用独立的前台请求批次；连接池继续持有侧栏订阅。
+	d.foregroundRequest++
+	d.foregroundCtx, d.cancelForeground = context.WithCancel(d.ctx)
+	d.serverConnection = server
+	if previous != nil {
+		d.handleTerminalsDisconnected(previous)
+	}
+}
+
+// releaseDisplayedConversation 停止旧前台阅读和终端订阅，保留工作区。
+func (d *Desktop) releaseDisplayedConversation() {
+	if server := d.serverConnection; server != nil {
+		d.releaseServerSubscriptions(server, true, cancelConversationReading(d.workspace)...)
+	}
+}
+
+// releaseServerSubscriptions 等待该次打开请求退出后归还后台阅读；离开前台时同时退订终端。
+func (d *Desktop) releaseServerSubscriptions(server *serverConnection, terminals bool, opened ...<-chan struct{}) {
+	// 1. 作废队列中的旧事件，串行归还该连接的订阅。
+	if terminals || server != d.serverConnection {
+		server.foregroundEvents.Store(0)
+	}
+	if server.client == nil || server.ctx == nil || server.clientStopped {
+		return
+	}
+	prior := server.foregroundRelease
+	done := make(chan struct{})
+	server.foregroundRelease = done
+	client, parentCtx := server.client, server.ctx
+	d.tasks.Go(func() {
+		defer close(done)
+		for _, wait := range append([]<-chan struct{}{prior}, opened...) {
+			if wait != nil {
+				select {
+				case <-wait:
+				case <-parentCtx.Done():
+					return
+				}
+			}
+		}
+		// 2. 使用独立期限退订，不阻塞窗口或下一台服务器的读取。
+		ctx, cancel := context.WithTimeout(parentCtx, 2*time.Second)
+		defer cancel()
+		var tasks sync.WaitGroup
+		if terminals {
+			tasks.Go(func() { _ = client.UnsubscribeTerminals(ctx) })
+		}
+		_ = client.CloseConversation(ctx)
+		tasks.Wait()
 	})
 }
 
@@ -194,80 +490,49 @@ func (d *Desktop) switchServer(serverID string) {
 	d.forceSwitchServer(serverID)
 }
 
-// forceSwitchServer 取消旧连接、清空旧服务器业务状态并连接到新目标，同时保留按 serverID 隔离的输入草稿。
-func (d *Desktop) forceSwitchServer(serverID string) {
-	// 1. 停止当前连接并使旧异步回调失效。
-	if d.clientCancel != nil {
-		d.clientCancel()
-		d.clientCancel = nil
-	}
-	d.clientCtx = nil
-	d.connectGeneration++
-	d.serverOverride = nil
-	d.startTargetError = nil
-	// 2. 更新并持久化当前选定的服务器。
-	d.preferences.ActiveServer = serverID
-	d.resetServerState()
+// forceSwitchServer 选中档案，更新连接池并持久化选择。
+func (d *Desktop) forceSwitchServer(profileID string) {
+	// 1. 档案菜单显式切换服务器，未指定阅读目标。
+	d.setServerProfile(profileID)
+	d.updateServerConnections()
 	d.savePreferencesWithToast()
-	if d.window != nil {
-		d.connect()
-	}
 }
 
-// resetServerState 清空属于上一台服务器的运行时列表与阅读状态，保留按 serverID 分桶的 d.drafts。
-func (d *Desktop) resetServerState() {
-	// 1. 取消正在进行的阅读拉取并释放当前终端屏幕。
-	if d.cancelReading != nil {
-		d.cancelReading()
-		d.cancelReading = nil
+// setServerProfile 记录已选档案并在侧栏显示它。
+func (d *Desktop) setServerProfile(profileID string) {
+	// 1. 切换档案并清除启动时的覆盖设置。
+	if d.serverOverride != nil && d.serverOverride.ID != profileID {
+		d.serverOverride = nil
 	}
-	d.closeTerminalStates()
-	// 2. 重置连接状态、会话、配置与面板数据。
+	d.startTargetError = nil
+	switch profileID {
+	case "startup-remote":
+	case "config-remote":
+		d.preferences.ActiveServer = ""
+	default:
+		d.preferences.ActiveServer = profileID
+	}
+	if profileID == "" {
+		profile, _ := d.getActiveServerTarget()
+		profileID = profile.ID
+	}
+	d.preferences.HiddenServers = slices.DeleteFunc(d.preferences.HiddenServers, func(hidden string) bool { return hidden == profileID })
+}
+
+// resetServerTools 离开服务器时清理工作台附属的设置和列表。
+func (d *Desktop) resetServerTools() {
+	// 1. 收起编辑表单。
 	d.worldSaved = nil
-	d.worldChangeOpen = false
-	d.worldRestarting = false
-	d.worldSaving = false
-	d.connectedServer = cli.RuntimeServerConnection{}
-	d.client = nil
-	d.connecting = false
-	d.clientStopped = false
-	d.clientNeedsReading = false
-	d.connectionState = runtimeclient.ConnectionConnecting
-	d.connectionError = nil
-	d.serverID = ""
-	d.conversations = nil
-	d.conversationCursor = dao.RecordCursor[defs.ConversationID]{}
-	d.conversationLoading = false
-	d.conversationError = nil
-	d.conversationRequest++
-	d.conversationHighlight = ""
-	d.runningKnown = false
-	d.runningConversations = nil
-	d.unreadConversations = make(map[defs.ConversationID]bool)
-	d.readingTarget = readingTarget{}
-	d.conversation = defs.Conversation{}
+	d.worldChangeOpen, d.worldRestarting, d.worldSaving = false, false, false
+	d.newLocationPinned = false
+	// 2. 服务端工具与配置只属于旧服务器。
+	d.locationOpen, d.locationSaving = false, false
+	d.titleEditingID = ""
+	d.setNewLocation(defs.LocalExecutorID, "")
+	d.newAgent, d.newModel, d.newEffort = "default", "", ""
 	d.previousConversation = defs.Conversation{}
-	d.sessionInfos = nil
-	d.externalModel = defs.ModelRef{}
-	d.externalOptions, d.externalCommands, d.externalCapabilities = nil, nil, nil
 	d.draftProbe, d.draftOptions, d.importDialog = nil, nil, nil
 	d.draftCatalogLocation = runtime.ExternalAgentLocation{}
-	d.externalMoreOpen, d.backgroundExpanded = false, false
-	d.modelRequest++
-	d.items = nil
-	d.toolProgress = nil
-	d.itemCursor = 0
-	d.readingReady = false
-	d.historyRestoring = false
-	d.historyLoading = false
-	d.historyError = nil
-	d.pendingInputs = session.SessionPendingInputs{}
-	d.turns = make(map[defs.TurnID]defs.Turn)
-	d.models = runtime.ModelList{}
-	d.modelLoading = false
-	d.modelsLoaded = false
-	d.executors = nil
-	d.executorsLoading = false
 	d.executorConfigs = nil
 	d.executorConfigsLoading = false
 	d.executorConfigsError = nil
@@ -282,34 +547,21 @@ func (d *Desktop) resetServerState() {
 	d.executorTestSuccess = ""
 	d.executorTestError = nil
 	d.executorTestRequest++
-	d.recentConversations = nil
-	d.recentConversationsRequest++
 	d.directoryError = nil
 	d.directoryRequest++
 	d.directoryListing = directoryListing{}
-	d.agents = nil
-	d.agentsError = nil
 	d.skillCatalogs = make(map[skillCatalogKey]*skillCatalog)
 	d.configuredSkills = nil
-	d.itemExpanded = make(map[string]bool)
-	d.inspectedItem = ""
-	d.inspectedTurn = ""
-	d.contextUsage = nil
-	d.sessionDetails = nil
-	d.contextLoading = false
-	d.sessionDetailsLoading = false
-	d.turnsLoading = false
-	d.detailsError = nil
-	d.turnCursor = dao.RecordCursor[defs.TurnID]{}
-	d.turnPage = nil
+	d.rpcError = nil
 	d.rpcFrames = nil
 	d.rpcRows = nil
 	d.rpcLoading = false
+	d.rpcPaused = false
 	d.rpcSelected = 0
 	d.providers = nil
 	d.defaultModel = defs.ModelRef{}
 	d.modelDefaults = defs.ModelDefaults{}
-	d.agentRows, d.agentModels, d.agentDraft = nil, nil, nil
+	d.agentCommands, d.agentModels, d.agentDraft = nil, nil, nil
 	d.agentPresets, d.agentPresetQuery = nil, ""
 	d.agentBaseline = agentSettingsDraft{}
 	d.agentSaving, d.agentError = false, nil
@@ -318,6 +570,9 @@ func (d *Desktop) resetServerState() {
 	d.providerLoading = false
 	d.providerSaving = false
 	d.providerError = nil
+	d.catalogProviders, d.catalogModels = nil, nil
+	d.catalogRequested, d.catalogError, d.modelsFetching = false, nil, false
+	d.selectedCatalog, d.providerModelSearch, d.manualModel = "", "", ""
 	d.hooks = nil
 	d.mcpServers = nil
 	d.mcpLoading = false
@@ -325,224 +580,343 @@ func (d *Desktop) resetServerState() {
 	d.settingsError = nil
 	d.settingsLoading = false
 	d.settingsRequest++
-	d.terminals = nil
-	d.selectedTerminal = ""
-	d.runningTerminals = nil
-	d.terminalsKnown = false
-	d.openingTerminalRequests = 0
-	d.closingTerminalIDs = nil
+}
+
+// handleServerEvent 按连接的前台身份交付排队事件，侧栏始终接收连接和运行状态。
+func (d *Desktop) handleServerEvent(server *serverConnection, foreground uint64, event runtimeclient.ClientEvent) {
+	switch event.(type) {
+	case *runtimeclient.ConnectionChanged, *runtimeclient.RunningConversationsChanged:
+	case *runtimeclient.TerminalsChanged, *runtimeclient.TerminalOutput, *runtimeclient.TerminalExited:
+		// 同服换对话只切换阅读订阅，不改变仍在接收输出的终端。
+		if foreground == 0 || server != d.serverConnection {
+			return
+		}
+	default:
+		if foreground == 0 || server.foregroundEvents.Load() != foreground {
+			return
+		}
+	}
+	d.handleClientEvent(server, event)
 }
 
 // handleClientEvent 按真实事件归属更新连接、列表和当前阅读内容。
-func (d *Desktop) handleClientEvent(event runtimeclient.ClientEvent) {
-	// 1. 应用连接与全局状态。
+func (d *Desktop) handleClientEvent(server *serverConnection, event runtimeclient.ClientEvent) {
+	// 1. 连接和运行列表由发出事件的服务器接收。
+	if !d.isPooledServer(server) {
+		return
+	}
 	switch event := event.(type) {
 	case *runtimeclient.ConnectionChanged:
-		d.connectionState = event.State
-		d.connectionError = event.Err
+		server.connectionState, server.connectionError, server.worldRoute = event.State, event.Err, event.WorldRoute
 		if event.State == runtimeclient.ConnectionConnected {
-			d.setServerIdentity(event.ServerID)
-			d.loadServerIdentity(event.ServerInfo.Name)
-			if d.clientNeedsReading {
-				d.clientNeedsReading = false
-				d.openConversation(d.readingTarget.ConversationID, d.readingTarget.SessionID)
-			}
-			d.loadConversations(true)
-			d.loadRecentConversations()
-			d.loadModels(d.readingTarget)
-			d.loadExecutors()
-			d.loadAgents()
-			if d.page == "world" && (!d.isWorldDirty() || d.worldRestarting) {
-				d.loadWorldSettings()
-			}
-			if d.page == "agents" {
-				d.loadAgentSettings()
-			}
-			client := d.client
-			d.tasks.Go(func() { _ = client.SubscribeRunningConversations(d.ctx) })
-			d.tasks.Go(func() { _ = client.SubscribeTerminals(d.ctx) })
-			d.attachReconnectingTerminals()
-		} else {
-			d.handleTerminalsDisconnected()
-		}
-	case *runtimeclient.TerminalsChanged:
-		d.handleTerminalsChanged(event)
-	case *runtimeclient.TerminalOutput:
-		d.handleTerminalOutput(event)
-	case *runtimeclient.TerminalExited:
-		d.handleTerminalExited(event)
-	case *runtimeclient.RunningConversationsChanged:
-		// 从运行集合中消失的非阅读对话，视为其 Turn 已结束。
-		if d.runningKnown && event.IsKnown {
-			for _, id := range d.runningConversations {
-				if id != d.readingTarget.ConversationID && !slices.Contains(event.ConversationIDs, id) {
-					d.handleConversationFinished(id, "")
+			server.agentsRequested, server.executorsRequested, server.archivedRequested, server.recentRequested = false, false, false, false
+			d.setServerIdentity(server, event.ServerID)
+			server.name = event.ServerInfo.Name
+			server.runningKnown, server.runningLocations, server.runningConversations = false, nil, nil
+			server.refreshPagesOnConnect = true
+			d.loadSidebarProjects(server)
+			if server.client != nil {
+				client, ctx := server.client, server.ctx
+				if ctx == nil {
+					ctx = d.ctx
 				}
+				d.tasks.Go(func() { _ = client.SubscribeRunningConversations(ctx) })
 			}
+			if opening := d.opening; opening != nil && opening.tab.workspace.server == server {
+				d.startOpeningSubscription(opening)
+			}
+			if server == d.serverConnection {
+				d.activateForegroundServer(server, false)
+			}
+		} else {
+			if opening := d.opening; opening != nil && opening.tab.workspace.server == server && event.Err != nil {
+				d.handleReadingFailed(opening.tab.getReadingTarget(), event.Err)
+			}
+			// 离线的旧响应不再写入列表；已有页等重连更新。
+			server.projectsRequest++
+			server.projectsLoading = false
+			for _, page := range server.projectPages {
+				page.request++
+				page.loading = false
+			}
+			if page := server.timePage; page != nil {
+				page.request++
+				page.loading = false
+			}
+			server.searchPage = nil
+			server.runningKnown, server.runningLocations = false, nil
+			d.handleTerminalsDisconnected(server)
 		}
-		d.runningKnown = event.IsKnown
-		d.runningConversations = event.ConversationIDs
+		return
+	case *runtimeclient.RunningConversationsChanged:
+		d.handleSidebarRunning(server, event)
+		return
+	}
+	// 2. 后台只接收正在打开的对话事件，不接管前台终端。
+	if server != d.serverConnection {
+		if opening := d.opening; opening != nil && opening.tab.workspace.server == server {
+			d.handleConversationEvent(server, event)
+		}
+		return
+	}
+	switch event := event.(type) {
+	case *runtimeclient.TerminalsChanged:
+		d.handleTerminalsChanged(server, event)
+	case *runtimeclient.TerminalOutput:
+		d.handleTerminalOutput(server, event)
+	case *runtimeclient.TerminalExited:
+		d.handleTerminalExited(server, event)
 	case *runtimeclient.RPCLogChanged:
 		if d.shownRightPanel == panelRPC {
 			d.loadRPCFrames()
 		}
-	case *runtimeclient.ConversationSynced:
-		if event.ConversationID != d.readingTarget.ConversationID {
-			return
-		}
-		d.conversation = event.Conversation
-		d.sessionInfos = event.SessionInfos
-		if d.readingTarget.SessionID == "" {
-			d.readingTarget.SessionID = event.Conversation.RootSessionID
-		}
-	case *runtimeclient.SessionSynced:
-		if !d.isReading(event.ConversationID, event.SessionID) {
-			return
-		}
-		if event.External {
-			d.externalOptions, d.externalCommands, d.externalCapabilities = event.Options, event.Commands, event.Capabilities
-			d.externalModel = runtimeclient.GetExternalModelRef(d.getSessionInfo().Session.AgentName, event.Options)
-		}
-		d.pendingInputs = event.PendingInputs
-		readPage := !d.readingReady
-		d.historyRestoring = event.HistoryAction == runtimeclient.HistoryWait
-		switch event.HistoryAction {
-		case runtimeclient.HistoryWait:
-			d.readingReady = false
-			d.historyLoading = false
-			d.historyError = nil
-			return
-		case runtimeclient.HistoryReplace:
-			readPage = true
-			// 即使新旧库尾序相同，旧分页、轮次和滚动位置也属于上一次订阅。
-			d.readingTarget.Request++
-			d.resetHistoryPage()
-			clear(d.turns)
-			clear(d.toolProgress)
-		}
-		d.readingReady = true
-		d.mergeSavedItems(event.Items, false)
-		d.items = slices.DeleteFunc(d.items, func(view viewItem) bool { return view.Ordinal == 0 })
-		for _, stream := range event.StreamingItems {
-			d.mergeStreamingItem(stream.Item, stream.ItemIndex, false)
-		}
-		if readPage {
-			d.historyLoading = false
-			d.loadHistory()
-			d.loadModels(d.readingTarget)
-			d.loadPanel(d.getShownRightPanelID())
-		}
-	case *runtimeclient.ItemsSaved:
-		if d.isReading(event.ConversationID, event.SessionID) {
-			d.mergeSavedItems(event.Items, true)
-			if event.SessionID == d.conversation.RootSessionID && !slices.ContainsFunc(d.conversations, func(entry dao.ConversationListEntry) bool { return entry.Conversation.ID == event.ConversationID }) && !d.conversationLoading {
-				d.loadConversations(true)
+	default:
+		// 3. 订阅事件始终交给正在打开的阅读内容；工作台仍使用已显示的身份。
+		d.handleConversationEvent(server, event)
+	}
+}
+
+// handleConversationEvent 按当前订阅合并快照、实时条目和运行变化。
+func (d *Desktop) handleConversationEvent(server *serverConnection, event runtimeclient.ClientEvent) {
+	tab := d.workspace.lastSessionTab
+	// 1. 匹配打开编号之后才接收该订阅后续的增量。
+	reading := d.workspace.getRootSessionTab()
+	opening := d.opening
+	if opening != nil && opening.tab.workspace.server != server {
+		opening = nil
+	}
+	if opening != nil {
+		reading = opening.tab
+		if !opening.conversationSynced || opening.openError != nil {
+			switch event.(type) {
+			case *runtimeclient.ConversationSynced, *runtimeclient.ConversationSyncFailed:
+			default:
+				return
 			}
 		}
-	case *runtimeclient.ItemChanged:
-		if d.isReading(event.ConversationID, event.SessionID) {
-			d.applyItemChange(event)
-		}
-	case *runtimeclient.TurnStarted:
-		if d.isReading(event.ConversationID, event.SessionID) {
-			d.turns[event.TurnID] = defs.Turn{ID: event.TurnID, Status: defs.TurnStatusRunning}
-		}
-	case *runtimeclient.TurnFinished:
-		d.handleConversationFinished(event.ConversationID, event.Error)
-		if !d.isReading(event.ConversationID, event.SessionID) {
+	}
+	// 2. 就绪快照启动首屏查询；其余事件就地合并。
+	switch event := event.(type) {
+	case *runtimeclient.ConversationSynced:
+		if event.ConversationID != reading.workspace.record.ID {
 			return
 		}
-		turn := d.turns[event.TurnID]
+		if opening != nil {
+			if event.OpenRequest != opening.tab.readingRequest || opening.openError != nil {
+				return
+			}
+			opening.conversationSynced = true
+		}
+		reading.workspace.record = event.Conversation
+		reading.workspace.sessionInfos = event.SessionInfos
+		if reading.sessionID == "" {
+			reading.sessionID = event.Conversation.RootSessionID
+		}
+	case *runtimeclient.SessionSynced:
+		reading = reading.workspace.getSessionTab(event.ConversationID, event.SessionID)
+		if reading == nil {
+			return
+		}
+
+		if event.External {
+			reading.externalOptions, reading.externalCommands, reading.externalCapabilities = event.Options, event.Commands, event.Capabilities
+		}
+		reading.pendingInputs = event.PendingInputs
+		readPage := !reading.readingReady || event.HistoryAction == runtimeclient.HistoryReplace
+		if opening != nil {
+			opening.firstPage = nil
+		} else {
+			reading.historyRestoring = event.HistoryAction == runtimeclient.HistoryWait
+		}
+		switch event.HistoryAction {
+		case runtimeclient.HistoryWait:
+			if opening == nil {
+				reading.readingReady, reading.historyLoading, reading.historyError = false, false, nil
+			}
+			return
+		case runtimeclient.HistoryReplace:
+			if opening == nil {
+				reading.readingRequest++
+				reading.resetHistoryPage()
+			}
+			reading.items = nil
+			clear(reading.toolProgress)
+			clear(reading.turns)
+		}
+		reading.mergeSavedItems(event.Items, false)
+		reading.items = slices.DeleteFunc(reading.items, func(view viewItem) bool { return view.Ordinal == 0 })
+		for _, stream := range event.StreamingItems {
+			reading.mergeStreamingItem(stream.Item, stream.ItemIndex, false)
+		}
+		if opening != nil {
+			d.loadOpeningPage(opening)
+			return
+		}
+		reading.readingReady = true
+		if readPage {
+			reading.historyLoading = false
+			d.loadHistory(reading)
+			d.loadModels(reading, reading.getReadingTarget())
+			if tab == reading {
+				d.loadPanel(d.getShownRightPanelID(), reading)
+			}
+		}
+	case *runtimeclient.ItemsSaved:
+		reading = reading.workspace.getSessionTab(event.ConversationID, event.SessionID)
+		if reading == nil {
+			return
+		}
+		reading.mergeSavedItems(event.Items, opening == nil)
+		if event.SessionID == reading.workspace.record.RootSessionID && d.getSidebarConversation(server, event.ConversationID).ID == "" {
+			d.refreshSidebarServer(server, getSidebarWorkLocation(reading.workspace.record))
+		}
+	case *runtimeclient.ItemChanged:
+		reading = reading.workspace.getSessionTab(event.ConversationID, event.SessionID)
+		if reading == nil {
+			return
+		}
+		reading.applyItemChange(event, opening == nil)
+	case *runtimeclient.TurnStarted:
+		reading = reading.workspace.getSessionTab(event.ConversationID, event.SessionID)
+		if reading == nil {
+			return
+		}
+		reading.turns[event.TurnID] = defs.Turn{ID: event.TurnID, Status: defs.TurnStatusRunning}
+	case *runtimeclient.TurnFinished:
+		reading = reading.workspace.getSessionTab(event.ConversationID, event.SessionID)
+		if reading == nil {
+			return
+		}
+		d.handleConversationFinished(server, event.ConversationID, event.Error)
+		if opening == nil && reading == tab && d.getShownRightPanelID() == panelFiles {
+			d.refreshFiles(reading)
+		}
+
+		turn := reading.turns[event.TurnID]
 		turn.ID = event.TurnID
 		turn.Status = event.Status
 		turn.Error = event.Error
-		d.turns[event.TurnID] = turn
-		d.loadTurnRecords(d.readingTarget, []defs.TurnID{event.TurnID})
-		d.loadConversations(true)
-	case *runtimeclient.SessionPendingInputsChanged:
-		if d.isReading(event.ConversationID, event.SessionID) {
-			d.pendingInputs = event.PendingInputs
+		reading.turns[event.TurnID] = turn
+		if opening == nil {
+			d.loadTurnRecords(reading, []defs.TurnID{event.TurnID})
 		}
+		d.refreshSidebarServer(server, getSidebarWorkLocation(reading.workspace.record))
+	case *runtimeclient.SessionPendingInputsChanged:
+		reading = reading.workspace.getSessionTab(event.ConversationID, event.SessionID)
+		if reading == nil {
+			return
+		}
+		reading.pendingInputs = event.PendingInputs
 	case *runtimeclient.SessionExternalStateChanged:
-		if d.isReading(event.ConversationID, event.SessionID) {
-			d.externalOptions, d.externalCommands, d.externalCapabilities = &event.Options, event.Commands, &event.Capabilities
-			d.externalModel = runtimeclient.GetExternalModelRef(d.getSessionInfo().Session.AgentName, &event.Options)
-			d.loadModels(d.readingTarget)
+		reading = reading.workspace.getSessionTab(event.ConversationID, event.SessionID)
+		if reading == nil {
+			return
+		}
+		reading.externalOptions, reading.externalCommands, reading.externalCapabilities = &event.Options, event.Commands, &event.Capabilities
+		if opening == nil {
+			d.loadModels(reading, reading.getReadingTarget())
 		}
 	case *runtimeclient.SessionStatusChanged:
-		if event.ConversationID != d.readingTarget.ConversationID {
+		if event.ConversationID != reading.workspace.record.ID {
 			return
 		}
 		found := false
-		for i := range d.sessionInfos {
-			if d.sessionInfos[i].Session.ID == event.Info.Session.ID {
-				d.sessionInfos[i] = event.Info
+		for i := range reading.workspace.sessionInfos {
+			if reading.workspace.sessionInfos[i].Session.ID == event.Info.Session.ID {
+				reading.workspace.sessionInfos[i] = event.Info
 				found = true
 				break
 			}
 		}
 		if !found {
-			d.sessionInfos = append(d.sessionInfos, event.Info)
+			reading.workspace.sessionInfos = append(reading.workspace.sessionInfos, event.Info)
 		}
 	case *runtimeclient.ConversationTitleChanged:
-		if event.ConversationID == d.conversation.ID {
-			d.conversation.Title = event.Title
+		if event.ConversationID == reading.workspace.record.ID {
+			reading.workspace.record.Title = event.Title
 		}
-		for i := range d.conversations {
-			if d.conversations[i].Conversation.ID == event.ConversationID {
-				d.conversations[i].Conversation.Title = event.Title
+		for i := range server.recentConversations {
+			if server.recentConversations[i].ID == event.ConversationID {
+				server.recentConversations[i].Title = event.Title
+			}
+		}
+		for i := range server.conversations {
+			if server.conversations[i].Conversation.ID == event.ConversationID {
+				server.conversations[i].Conversation.Title = event.Title
 			}
 		}
 	case *runtimeclient.ConversationSyncFailed:
-		if event.ConversationID == d.readingTarget.ConversationID {
-			d.handleReadingFailed(d.readingTarget, event.Err)
+		if event.SessionID != "" {
+			reading = reading.workspace.getSessionTab(event.ConversationID, event.SessionID)
+			if reading != nil {
+				reading.historyError = event.Err
+				reading.readingReady = false
+				reading.historyLoading = false
+				reading.historyRestoring = false
+				if opening != nil && reading == opening.tab {
+					opening.openError = event.Err
+				}
+			}
+			return
+		}
+		if event.ConversationID == reading.workspace.record.ID && (opening == nil || event.OpenRequest == opening.tab.readingRequest) {
+			if opening != nil {
+				d.handleReadingFailed(opening.tab.getReadingTarget(), event.Err)
+			} else {
+				for page := range reading.workspace.sessionTabs {
+					page.historyError = event.Err
+					page.readingReady = false
+					page.historyRestoring = false
+					page.historyLoading = false
+				}
+			}
 		}
 	case *runtimeclient.ToolProgress:
-		if d.isReading(event.ConversationID, event.SessionID) {
-			d.applyToolProgress(event)
+		reading = reading.workspace.getSessionTab(event.ConversationID, event.SessionID)
+		if reading == nil {
+			return
 		}
+		reading.applyToolProgress(event)
 	case *runtimeclient.HookRunChanged:
-		if d.isReading(event.ConversationID, event.SessionID) {
-			d.applyHookRun(event)
+		reading = reading.workspace.getSessionTab(event.ConversationID, event.SessionID)
+		if reading == nil {
+			return
 		}
+		reading.applyHookRun(event)
 	}
 }
 
 // handleConversationFinished 窗口在后台时把对话标为未读，并发系统通知；点击通知聚焦窗口并打开该对话。
-func (d *Desktop) handleConversationFinished(conversationID defs.ConversationID, failure string) {
+func (d *Desktop) handleConversationFinished(server *serverConnection, conversationID defs.ConversationID, failure string) {
 	// 1. 窗口在前台时用户已经看到结果，不标记也不通知。
 	if d.window == nil || d.window.IsFocused() {
 		return
 	}
 	// 手测（macOS 真机）：设置 → 通用里关闭「完成时发送系统通知」，发一条要跑十几秒的消息后切到别的应用，完成时不应弹出系统通知，
 	// 但侧栏该对话仍有未读蓝点；再打开开关重复一遍，应弹出通知，点击通知回到该对话。
-	d.unreadConversations[conversationID] = true
+	server.unreadConversations[conversationID] = true
 	if !d.preferences.NotifyOnFinish {
 		return
 	}
 	// 2. 标题和根 Session 优先取侧栏已有记录。
-	conv := d.conversation
-	if conv.ID != conversationID {
-		conv = defs.Conversation{ID: conversationID}
-		if index := slices.IndexFunc(d.conversations, func(entry dao.ConversationListEntry) bool { return entry.Conversation.ID == conversationID }); index >= 0 {
-			conv = d.conversations[index].Conversation
-		}
+	conv := d.getSidebarConversation(server, conversationID)
+	if conv.ID == "" {
+		conv.ID = conversationID
 	}
 	body := failure
 	if body == "" {
 		body = d.t("completed")
 	}
-	notification := mygo.NewNotification(mygo.NotificationOptions{ID: "conversation-" + string(conversationID), Title: conversationTitle(conv), Body: body})
+	notification := mygo.NewNotification(mygo.NotificationOptions{ID: "conversation-" + server.profileID + "-" + string(conversationID), Title: conversationTitle(conv), Body: body})
 	notification.OnClick(func() {
 		d.window.Update(func() {
-			if d.closed {
+			if !d.isPooledServer(server) {
 				return
 			}
 			d.window.Restore()
 			d.window.Show()
 			d.window.Focus()
-			d.navigate("")
-			d.openConversation(conv.ID, conv.RootSessionID)
+			d.openSidebarConversation(server, conv)
 		})
 	})
 	// 3. 系统通知是辅助提示，不可用或被拒绝时不打扰用户。
@@ -553,32 +927,40 @@ func (d *Desktop) handleConversationFinished(conversationID defs.ConversationID,
 	})
 }
 
-// setServerIdentity 首次识别本机服务时迁移连接前的新对话草稿。
-func (d *Desktop) setServerIdentity(serverID string) {
-	// 1. 只迁移尚无服务器身份的草稿，已知服务器之间保持隔离。
+// setServerIdentity 更新握手身份并迁移连接前的前台草稿。
+func (d *Desktop) setServerIdentity(server *serverConnection, serverID string) {
+	// 1. 首次收到身份时迁移本档案的临时草稿。
 	if serverID == "" {
 		return
 	}
-	if d.serverID == "" {
-		unknown := draftKey{}
-		if draft := d.drafts[unknown]; draft != nil {
-			d.drafts[draftKey{ServerID: serverID}] = draft
-			delete(d.drafts, unknown)
+	if server == d.serverConnection && server.serverID != "" && server.serverID != serverID && d.workspace.record.ID == "" {
+		root := d.workspace.getRootSessionTab()
+		if root.composer.draft != nil {
+			d.parkedDrafts[draftKey{ServerID: server.serverID}] = root.composer.draft
+		}
+		key := draftKey{ServerID: serverID}
+		root.composer.draft = d.parkedDrafts[key]
+		delete(d.parkedDrafts, key)
+	} else if server.serverID == "" {
+		provisional := draftKey{ServerID: server.profileID}
+		if draft := d.parkedDrafts[provisional]; draft != nil {
+			d.parkedDrafts[draftKey{ServerID: serverID}] = draft
+			delete(d.parkedDrafts, provisional)
 		}
 	}
-	d.serverID = serverID
+	server.serverID = serverID
 }
 
 // isReading 事件是否属于此刻阅读的 Session？
-func (d *Desktop) isReading(conversationID defs.ConversationID, sessionID defs.SessionID) bool {
-	return d.readingTarget.ConversationID == conversationID && d.readingTarget.SessionID == sessionID
+func (tab *sessionTab) isReading(conversationID defs.ConversationID, sessionID defs.SessionID) bool {
+	return tab.workspace.record.ID == conversationID && tab.sessionID == sessionID
 }
 
 // getSessionInfo 返回当前阅读 Session 的服务端信息。
-func (d *Desktop) getSessionInfo() runtime.SessionRuntimeInfo {
+func (tab *sessionTab) getSessionInfo() runtime.SessionRuntimeInfo {
 	// 1. 从对话订阅记录查找阅读目标。
-	for _, info := range d.sessionInfos {
-		if info.Session.ID == d.readingTarget.SessionID {
+	for _, info := range tab.workspace.sessionInfos {
+		if info.Session.ID == tab.sessionID {
 			return info
 		}
 	}
@@ -638,9 +1020,8 @@ func (d *Desktop) getConnectionTooltip() string {
 // getConnectionMessage 返回连接问题的本地化原因；没有错误只是在重连时说明正在重连。
 func (d *Desktop) getConnectionMessage() string {
 	err := d.connectionError
-	_, isLocal := d.getActiveServerTarget()
-	if !isLocal {
-		name := d.getActiveServerLabel()
+	if d.profileID != localServerID {
+		name := d.getServerProfileName(d.serverConnection)
 		switch {
 		case err == nil:
 			return fmt.Sprintf(d.t("connection.banner.remote.reconnecting"), name)

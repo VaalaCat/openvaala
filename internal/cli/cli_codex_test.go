@@ -75,7 +75,8 @@ func TestCodexCommandRouting(t *testing.T) {
 		{
 			name:      "desktop_extra_directory",
 			arguments: []string{"codex", "app", "one", "two"},
-			wantError: "accepts at most 1 arg(s), received 2",
+			wantError: "accepts at most 1 arg(s), received 2\n" +
+				`Usage: openvaala codex app [directory] [flags]; run "openvaala codex app --help" for details`,
 		},
 	}
 	// 2. 执行命令，检查命中子命令和传递的参数。

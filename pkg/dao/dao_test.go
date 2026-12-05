@@ -16,7 +16,7 @@ import (
 // TestNewDAO 检查 DAO 创建时的存储配置。
 func TestNewDAO(t *testing.T) {
 	// 1. 准备有效存储及缺少存储的配置。
-	records, logs := openStorage(t)
+	records, logs, projectLogs := openStorage(t)
 	tests := []struct {
 		name    string
 		opt     *dao.DAOOpt
@@ -28,17 +28,22 @@ func TestNewDAO(t *testing.T) {
 		},
 		{
 			name:    "missing_records",
-			opt:     dao.NewDAOOpt(nil, logs),
+			opt:     dao.NewDAOOpt(nil, logs, projectLogs),
 			wantErr: true,
 		},
 		{
 			name:    "missing_logs",
-			opt:     dao.NewDAOOpt(records, nil),
+			opt:     dao.NewDAOOpt(records, nil, projectLogs),
 			wantErr: true,
 		},
 		{
-			name: "valid_pair",
-			opt:  dao.NewDAOOpt(records, logs),
+			name:    "missing_project_logs",
+			opt:     dao.NewDAOOpt(records, logs, nil),
+			wantErr: true,
+		},
+		{
+			name: "valid",
+			opt:  dao.NewDAOOpt(records, logs, projectLogs),
 		},
 	}
 	// 2. 检查创建错误以及有效配置返回读写接口。
@@ -134,8 +139,8 @@ func TestStoredPayloadOmitsUpdatedAt(t *testing.T) {
 	// 2. 保存带时间的实体，读取原始载荷并检查没有 updated_at 字段。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			records, logs := openStorage(t)
-			_, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs))
+			records, logs, projectLogs := openStorage(t)
+			_, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -158,15 +163,15 @@ func getStoredPayload(t *testing.T, records storage.RecordStorage, namespace str
 }
 
 // openStorage 在临时目录打开测试索引和日志存储。
-func openStorage(t *testing.T) (storage.RecordStorage, storage.LogStorage) {
+func openStorage(t *testing.T) (storage.RecordStorage, storage.LogStorage, storage.LogStorage) {
 	t.Helper()
-	// 1. 创建临时目录，再打开 metadata.db 和 conversations 日志目录。
+	// 1. 创建临时目录，再打开索引和两种日志目录。
 	root := t.TempDir()
 	return openStorageAt(t, filepath.Join(root, "metadata.db"), filepath.Join(root, "conversations"))
 }
 
-// openStorageAt 打开指定路径的测试索引和对话日志。
-func openStorageAt(t *testing.T, databasePath, logRoot string) (storage.RecordStorage, storage.LogStorage) {
+// openStorageAt 打开指定路径的测试索引和两种日志。
+func openStorageAt(t *testing.T, databasePath, logRoot string) (storage.RecordStorage, storage.LogStorage, storage.LogStorage) {
 	t.Helper()
 	// 1. 声明全部 DAO 记录分组，打开 SQLite 并登记关闭。
 	database, err := storagesqlite.OpenDatabase(storagesqlite.NewDatabaseOpt(databasePath, dao.RecordNamespaces()...))
@@ -178,20 +183,24 @@ func openStorageAt(t *testing.T, databasePath, logRoot string) (storage.RecordSt
 			t.Error(err)
 		}
 	})
-	// 2. 打开指定日志根目录，返回记录和日志存储。
+	// 2. 打开对话和项目日志目录，返回测试存储。
 	logs, err := storagefile.NewLogStorage(storagefile.NewLogStorageOpt(logRoot))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return database.Record(), logs
+	projectLogs, err := storagefile.NewLogStorage(storagefile.NewLogStorageOpt(filepath.Join(filepath.Dir(logRoot), "projects")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return database.Record(), logs, projectLogs
 }
 
 // openDAO 打开测试 DAO 及其底层记录存储。
 func openDAO(t *testing.T) (dao.Query, dao.Mutation, storage.RecordStorage) {
 	t.Helper()
-	// 1. 打开两个底层存储，再创建读写接口。
-	records, logs := openStorage(t)
-	query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs))
+	// 1. 打开记录、对话日志和项目日志，再创建读写接口。
+	records, logs, projectLogs := openStorage(t)
+	query, mutation, err := dao.NewDAO(dao.NewDAOOpt(records, logs, projectLogs))
 	if err != nil {
 		t.Fatal(err)
 	}

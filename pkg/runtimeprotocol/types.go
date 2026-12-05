@@ -84,6 +84,8 @@ type ClientInfo struct {
 
 // CreateConversationParams 是 conversation/create 的参数。
 type CreateConversationParams struct {
+	// ConversationID 在调用方预先生成时填写，空时服务端生成；调用方保证不重复。
+	ConversationID defs.ConversationID            `json:"conversation_id,omitempty"`
 	InitialOptions []defs.ExternalOptionSelection `json:"initial_options,omitempty"`
 	AgentName      string                         `json:"agent_name"`
 	Model          defs.ModelSelection            `json:"model,omitzero"`
@@ -237,6 +239,7 @@ type ConversationParams struct {
 // ListConversationsParams 是 conversation/list 的参数；archived 为 true 时只列归档的对话，省略或 false 时只列没归档的。
 type ListConversationsParams struct {
 	Directories []string                              `json:"directories,omitempty"`
+	Project     *ProjectParams                        `json:"project,omitempty"`
 	SearchTerm  string                                `json:"search_term,omitempty"`
 	Source      string                                `json:"source,omitempty"`
 	Order       storage.Order                         `json:"order,omitzero"`
@@ -244,6 +247,27 @@ type ListConversationsParams struct {
 	Limit       int                                   `json:"limit,omitempty"`
 	Archived    bool                                  `json:"archived,omitempty"`
 }
+
+// ── 项目请求参数 ──
+
+// ListProjectsParams 的 Source 为 local、world 或 all，只筛选项目活跃时间。
+type ListProjectsParams struct {
+	Source string `json:"source,omitempty"`
+}
+
+// ProjectParams 用 Executor 和目录指定项目；在 conversation/list 中目录为空匹配未归属对话。
+type ProjectParams struct {
+	ExecutorID string `json:"executor_id"`
+	Directory  string `json:"directory"`
+}
+
+// SetProjectNameParams 指定要修改的项目和新名字。
+type SetProjectNameParams struct {
+	ProjectParams
+	Name string `json:"name"`
+}
+
+// ── 对话请求参数 ──
 
 // ForkConversationParams 是 conversation/fork 的参数。
 type ForkConversationParams struct {
@@ -437,6 +461,18 @@ type ListConversationsResult struct {
 	Conversations []dao.ConversationListEntry           `json:"conversations"`
 	NextCursor    dao.RecordCursor[defs.ConversationID] `json:"next_cursor,omitzero"`
 }
+
+// ── 项目请求结果 ──
+
+// ListProjectsResult 包含全部项目和可能存在的未归属组。
+type ListProjectsResult struct {
+	Projects []Project `json:"projects"`
+}
+
+// Project 是项目列表的一条；Directory 为空表示未归属。
+type Project dao.Project
+
+// ── OpenVaala 请求结果 ──
 
 // ListAgentsResult 是 agent/list 的结果：配置里的全部 Agent，按配置顺序。
 type ListAgentsResult struct {

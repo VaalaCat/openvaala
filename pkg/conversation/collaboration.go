@@ -126,6 +126,12 @@ func (c *conversationImpl) waitAgent(ctx context.Context, source defs.Session, p
 		if len(items) > 0 {
 			return newWaitAgentResult(items), nil
 		}
+		// 重开对话时，先等需要恢复的后代登记，再判断是否还有任务在执行。
+		select {
+		case <-c.rootStarted:
+		case <-waitCtx.Done():
+			return WaitAgentResult{}, waitCtx.Err()
+		}
 		hasRunningDescendant := false
 		for _, target := range c.runningSessions.Values() {
 			if !c.isDescendant(source.ID, target.GetID()) {
@@ -198,8 +204,11 @@ func (c *conversationImpl) ListAgents(ctx context.Context, sourceID defs.Session
 	if filter.SinceHours != nil {
 		hours = *filter.SinceHours
 	}
-	if hours < 0 || filter.Limit < 0 {
-		return ListAgentsResult{}, errors.New("invalid session list filter")
+	if hours < 0 {
+		return ListAgentsResult{}, errors.New("since_hours must be >= 0 (0 means no time limit)")
+	}
+	if filter.Limit < 0 {
+		return ListAgentsResult{}, errors.New("limit must be >= 0 (default 20, max 100)")
 	}
 	filter.SinceHours = &hours
 	filter.Limit = min(cmp.Or(filter.Limit, 20), 100)

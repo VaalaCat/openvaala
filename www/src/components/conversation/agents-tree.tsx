@@ -104,7 +104,7 @@ export function AgentsTree({
   }, [infos, showBackground])
   const hasSubAgents = infos.length > 1
   return (
-    <div className="flex min-w-0 flex-col gap-2">
+    <div className="sidebar-agents-tree flex min-w-0 flex-col gap-2">
       <ul className="flex min-w-0 flex-col">
         {tree.map((node) => (
           <SessionTreeItem
@@ -160,7 +160,8 @@ function SessionTreeItem({
   const detached = session.detached_conversation_id
   const isRoot = !session.parent_session_id
   const serverID = connection.getServerID()
-  const isFollowed = session.id === sync.getFollowedSessionID()
+  const isFollowed =
+    sync.hasInitialData() && session.id === sync.getFollowedSessionID()
   // serve 新增的状态用中性色
   const tone = (state && sessionStates[state]?.tone) ?? "neutral"
   const isLinked = useIsSessionLinked(sync)

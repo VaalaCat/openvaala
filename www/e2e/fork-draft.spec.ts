@@ -1,9 +1,11 @@
+import { mkdtemp } from "node:fs/promises"
+import path from "node:path"
 import {
   expect,
   getMessages,
   getNewConversationLink,
   recordRequests,
-  startConversation,
+  chooseDefaultWorkLocation,
   startConversationAtCurrentLocation,
   test,
 } from "./fixture"
@@ -15,11 +17,22 @@ test("sidebar_fork_draft_survives_reload_and_copies_history_on_send", async ({
   const requests = recordRequests(page)
   await fixture.replies({ text: "来源对话的历史回复" })
   await fixture.openApp(page)
-  await startConversation(page, "分叉草稿来源")
+  // 在独立项目里数来源和分叉，不把同一 worker 留下的分页对话计入。
+  const project = await mkdtemp(
+    path.join(fixture.state.workspaceDirectory, "fork-test-")
+  )
+  await chooseDefaultWorkLocation(page)
+  const directory = page.getByRole("combobox", {
+    name: "工作目录",
+    exact: true,
+  })
+  await directory.fill(project)
+  await directory.press("Escape")
+  await startConversationAtCurrentLocation(page, "分叉草稿来源")
   const sourceID = page.url().split("/c/")[1]
   const messages = getMessages(page)
   await expect(messages.locator('[data-turn-status="completed"]')).toBeVisible()
-  const rows = page.locator("[data-conversation-id]")
+  const rows = page.locator(`[data-project-directory="${project}"] [data-conversation-id]`)
   const sourceRow = rows.filter({
     has: page.getByRole("link", { name: "分叉草稿来源", exact: true }),
   })

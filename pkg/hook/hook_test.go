@@ -1191,6 +1191,11 @@ func TestNewHookMatcher(t *testing.T) {
 			values:  []string{"apply_patch"},
 			want:    true,
 		},
+		{name: "alias Write matches write_file", pattern: "Write", values: []string{"write_file"}, want: true},
+		{name: "alias Edit matches edit_file", pattern: "Edit", values: []string{"edit_file"}, want: true},
+		{name: "alias Write excludes edit_file", pattern: "Write", values: []string{"edit_file"}},
+		{name: "alias Edit excludes write_file", pattern: "Edit", values: []string{"write_file"}},
+		{name: "regexp does not expand aliases", pattern: "^(Write|Edit)$", values: []string{"apply_patch", "write_file", "edit_file"}},
 		{
 			name:    "alias Read matches read_file",
 			pattern: "Read",

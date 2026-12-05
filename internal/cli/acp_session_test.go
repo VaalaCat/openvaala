@@ -417,6 +417,7 @@ func TestACPTurnStreaming(t *testing.T) {
 			// 2. 创建会话；foreign_turn 场景直接经 Runtime 提交一轮并让模型挂起，检查新 prompt 中断它后单独执行。
 			id := wire.newSession(t, directory)
 			if scenario == "foreign_turn" {
+				saveACPSession(t, wire, model, id)
 				record, err := wire.runtime.GetConversation(t.Context(), &runtime.GetConversationRequest{ConversationID: defs.ConversationID(id)})
 				if err != nil {
 					t.Fatal(err)
@@ -725,6 +726,8 @@ func TestACPHistoryReplay(t *testing.T) {
 			directory := t.TempDir()
 			id := wire.newSession(t, directory)
 			if scenario == "resync_sends_missing_suffix" {
+				saveACPSession(t, wire, model, id)
+				wire.updates = nil
 				// 4. resync_sends_missing_suffix：先订阅 Runtime，每段增量确认 Runtime 收到后再发下一段。
 				record, err := wire.runtime.GetConversation(t.Context(), &runtime.GetConversationRequest{ConversationID: defs.ConversationID(id)})
 				if err != nil {
@@ -913,6 +916,7 @@ func TestACPContentAndSkills(t *testing.T) {
 			}
 			switch scenario {
 			case "skill_body_failure":
+				saveACPSession(t, wire, model, id)
 				if err := os.Remove(skillPath); err != nil {
 					t.Fatal(err)
 				}
@@ -1124,45 +1128,94 @@ func TestACPModelListAfterCatalogChange(t *testing.T) {
 	}
 }
 
-// TestACPStorageFailure 检查输入保存失败时 prompt 报错且不请求模型，别的会话照常工作，排除故障后原会话能重试成功。
+// TestACPStorageFailure 检查创建后首次提交失败时，重试使用同一个根 Session。
 func TestACPStorageFailure(t *testing.T) {
-	// 1. 创建新会话，在它还没创建的日志目录位置写一个普通文件，让第一次保存输入失败。
-	t.Setenv("HOME", t.TempDir())
-	model := newACPModel(t)
-	cfg, _ := newACPConfig(t, model.server.URL)
-	wire := startACPHost(t, cfg)
-	wire.initialize(t)
-	id := wire.newSession(t, t.TempDir())
-	homeDirectory, _ := os.UserHomeDir()
-	logDirectory := filepath.Join(homeDirectory, ".local", "share", "openvaala", "conversations", string(id))
-	if err := os.MkdirAll(filepath.Dir(logDirectory), 0700); err != nil {
-		t.Fatal(err)
+	for _, stage := range []string{"submit", "open"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			model := newACPModel(t)
+			cfg, _ := newACPConfig(t, model.server.URL)
+			wire := startACPHostWithServer(t, cfg, func(opt *runtimeserver.RuntimeServerOpt) {
+				opt.Runtime = &acpFirstPromptFailureRuntime{Runtime: opt.Runtime, stage: stage}
+			})
+			wire.initialize(t)
+			id := wire.newSession(t, t.TempDir())
+			result := wire.response(t, wire.prompt(t, id, "cannot send yet"))
+			if result.Error == nil || !strings.Contains(result.Error.Message, "fixture first prompt failure") {
+				t.Fatalf("first prompt error = %+v", result.Error)
+			}
+			request := &runtime.GetConversationRequest{ConversationID: defs.ConversationID(id)}
+			before, err := wire.runtime.GetConversation(t.Context(), request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saveACPSession(t, wire, model, id)
+			after, err := wire.runtime.GetConversation(t.Context(), request)
+			if err != nil || after.RootSessionID != before.RootSessionID {
+				t.Fatalf("retry record = %+v, %v; want root %s", after, err, before.RootSessionID)
+			}
+		})
 	}
-	if err := os.WriteFile(logDirectory, []byte("blocked"), 0600); err != nil {
-		t.Fatal(err)
+}
+
+// acpFirstPromptFailureRuntime 拒绝一次打开或提交，以便检查 ACP 重试。
+type acpFirstPromptFailureRuntime struct {
+	runtime.Runtime
+	stage  string
+	failed atomic.Bool
+}
+
+func (r *acpFirstPromptFailureRuntime) SubmitInput(ctx context.Context, req *runtime.SubmitInputRequest) (defs.ItemID, error) {
+	if r.stage == "submit" && !r.failed.Swap(true) {
+		return "", errors.New("fixture first prompt failure")
 	}
-	// 2. 提交输入，检查返回 -32603 且没有请求模型。
-	result := wire.response(t, wire.prompt(t, id, "cannot persist"))
-	if result.Error == nil || result.Error.Code != -32603 {
-		t.Fatalf("storage error = %+v", result)
+	return r.Runtime.SubmitInput(ctx, req)
+}
+
+func (r *acpFirstPromptFailureRuntime) OpenConversation(ctx context.Context, req *runtime.OpenConversationRequest) (defs.Conversation, error) {
+	if r.stage == "open" && !r.failed.Swap(true) {
+		return defs.Conversation{}, errors.New("fixture first prompt failure")
 	}
-	select {
-	case <-model.requests:
-		t.Fatal("model called after failed input persistence")
-	default:
+	return r.Runtime.OpenConversation(ctx, req)
+}
+
+// TestACPFirstPromptModelCatalog 检查正式对话的模型目录不可用时，首条消息仍能发送。
+func TestACPFirstPromptModelCatalog(t *testing.T) {
+	for _, failCatalog := range []bool{false, true} {
+		t.Run(fmt.Sprintf("catalog_failure=%t", failCatalog), func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			model := newACPModel(t)
+			cfg, _ := newACPConfig(t, model.server.URL)
+			catalog := &acpSessionCatalogRuntime{failCatalog: failCatalog}
+			wire := startACPHostWithServer(t, cfg, func(opt *runtimeserver.RuntimeServerOpt) {
+				catalog.Runtime = opt.Runtime
+				opt.Runtime = catalog
+			})
+			wire.initialize(t)
+			id := wire.newSession(t, t.TempDir())
+			saveACPSession(t, wire, model, id)
+			if count := catalog.sessionCatalogCalls.Load(); count != 1 {
+				t.Fatalf("first prompt queried the session catalog %d times, want 1", count)
+			}
+		})
 	}
-	// 3. 在另一个新会话完成一轮。
-	other := wire.newSession(t, t.TempDir())
-	promptID := wire.prompt(t, other, "still works")
-	model.next(t).reply <- acpModelReply{text: "yes"}
-	assertACPPromptResult(t, wire.response(t, promptID), acp.StopReasonEndTurn)
-	// 4. 删掉挡路的文件，再向原会话提交输入，检查成功。
-	if err := os.Remove(logDirectory); err != nil {
-		t.Fatal(err)
+}
+
+// acpSessionCatalogRuntime 记录正式会话的目录请求，可让这些请求失败。
+type acpSessionCatalogRuntime struct {
+	runtime.Runtime
+	failCatalog         bool
+	sessionCatalogCalls atomic.Int32
+}
+
+func (r *acpSessionCatalogRuntime) ListModels(ctx context.Context, req *runtime.ListModelsRequest) (runtime.ModelList, error) {
+	if req.ConversationID != "" {
+		r.sessionCatalogCalls.Add(1)
+		if r.failCatalog {
+			return runtime.ModelList{}, errors.New("fixture session catalog unavailable")
+		}
 	}
-	promptID = wire.prompt(t, id, "retry")
-	model.next(t).reply <- acpModelReply{text: "saved"}
-	assertACPPromptResult(t, wire.response(t, promptID), acp.StopReasonEndTurn)
+	return r.Runtime.ListModels(ctx, req)
 }
 
 // TestACPUnknownUsageAndExecutorLocation 检查上下文用量未知时不发 usage_update，工具位置按所选 Executor 的目录拼出。
@@ -1346,12 +1399,14 @@ func TestACPConfigOptions(t *testing.T) {
 func TestACPSetExecutorOption(t *testing.T) {
 	// 1. 列出正常修改、忙碌和连续请求三种场景。
 	tests := []struct {
-		name   string
-		isBusy bool
+		name    string
+		isBusy  bool
+		isDraft bool
 		// isRepeated 是否在第一个请求等重新同步时紧接着再发一个，把默认 Executor 改回 local？
 		isRepeated bool
 	}{
 		{name: "switch_after_resync"},
+		{name: "draft_switch", isDraft: true},
 		{
 			name:   "busy",
 			isBusy: true,
@@ -1381,6 +1436,29 @@ func TestACPSetExecutorOption(t *testing.T) {
 				t.Fatalf("new session executor option = %q of %v, want local of a list with extra", current, values)
 			}
 			id := created.SessionId
+			if tt.isDraft {
+				var response acp.SetSessionConfigOptionResponse
+				wire.call(t, "session/set_config_option", map[string]any{"sessionId": id, "configId": "executor", "value": "extra"}, &response)
+				if current, _ := getACPSelectOption(response.ConfigOptions, "executor"); current != "extra" {
+					t.Fatalf("draft executor = %q, want extra", current)
+				}
+				if _, err := wire.runtime.GetConversation(t.Context(), &runtime.GetConversationRequest{ConversationID: defs.ConversationID(id)}); !errors.Is(err, runtime.ErrConversationNotFound) {
+					t.Fatalf("draft created a conversation: %v", err)
+				}
+				for {
+					wire.next(t)
+					update := wire.updates[len(wire.updates)-1].Update.AvailableCommandsUpdate
+					if update != nil && slices.ContainsFunc(update.AvailableCommands, func(command acp.AvailableCommand) bool { return command.Name == "extra-skill" }) {
+						break
+					}
+				}
+				saveACPSession(t, wire, model, id)
+				record, err := wire.runtime.GetConversation(t.Context(), &runtime.GetConversationRequest{ConversationID: defs.ConversationID(id)})
+				if err != nil || record.ExecutorSettings.DefaultExecutorID != "extra" {
+					t.Fatalf("saved executor settings = %+v, %v", record.ExecutorSettings, err)
+				}
+				return
+			}
 			promptID := 0
 			if tt.isBusy {
 				promptID = wire.prompt(t, id, "hold")
@@ -1389,6 +1467,8 @@ func TestACPSetExecutorOption(t *testing.T) {
 					hold: true,
 				}
 				waitACPAgentChunk(t, wire)
+			} else {
+				saveACPSession(t, wire, model, id)
 			}
 			if tt.isRepeated {
 				// 连续发两个设置请求，检查两个都有回复，最后的默认 Executor 是 local。
@@ -1421,7 +1501,7 @@ func TestACPSetExecutorOption(t *testing.T) {
 				if result.Error == nil || result.Error.Code != -32001 || result.Error.Message != "session is busy" {
 					t.Fatalf("busy set_config_option = %+v, want -32001 session is busy", result)
 				}
-				if record.ExecutorSettings.DefaultExecutorID != "" {
+				if record.ExecutorSettings.DefaultExecutorID != defs.LocalExecutorID {
 					t.Fatalf("busy change saved settings %+v", record.ExecutorSettings)
 				}
 				wire.notify(t, "session/cancel", acp.CancelNotification{SessionId: id})
@@ -1794,8 +1874,17 @@ func getACPSelectOption(options []acp.SessionConfigOption, id string) (string, [
 			continue
 		}
 		var values []string
-		for _, value := range *option.Select.Options.Ungrouped {
-			values = append(values, string(value.Value))
+		if options := option.Select.Options.Ungrouped; options != nil {
+			for _, value := range *options {
+				values = append(values, string(value.Value))
+			}
+		}
+		if groups := option.Select.Options.Grouped; groups != nil {
+			for _, group := range *groups {
+				for _, value := range group.Options {
+					values = append(values, string(value.Value))
+				}
+			}
 		}
 		return string(option.Select.CurrentValue), values
 	}

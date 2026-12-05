@@ -267,9 +267,10 @@ func TestAppServerFlags(t *testing.T) {
 			wantError: "--stdio conflicts with --listen",
 		},
 		{
-			name:      "proxy_subcommand",
-			args:      []string{"app-server", "proxy"},
-			wantError: `unknown command "proxy" for "openvaala app-server"`,
+			name: "proxy_subcommand",
+			args: []string{"app-server", "proxy"},
+			wantError: `unknown command "proxy" for "openvaala app-server"` + "\n" +
+				`Usage: openvaala app-server [flags]; run "openvaala app-server --help" for details`,
 		},
 	}
 	// 2. 仅执行参数解析，检查监听结果、忽略参数或错误。

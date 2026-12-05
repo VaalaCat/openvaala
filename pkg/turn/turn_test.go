@@ -39,6 +39,7 @@ import (
 
 // TestTurnCheckpointBeforeIO 检查模型、整批工具准备和前置 hook 都在 checkpoint 写成后才运行。
 func TestTurnCheckpointBeforeIO(t *testing.T) {
+	t.Parallel()
 	checkpointWriteErr := errors.New("checkpoint write failed")
 	checkpointMixedErr := errors.Join(context.Canceled, fmt.Errorf("checkpoint rollback: %w", checkpointWriteErr))
 	for _, tt := range []struct {
@@ -286,6 +287,7 @@ func TestTurnSummaryCheckpointBeforeIO(t *testing.T) {
 
 // TestTurnRun 检查输入、输出、运行状态和保存失败后的记录。
 func TestTurnRun(t *testing.T) {
+	t.Parallel()
 	// 1. 准备正常回复、模型错误及不同阶段的日志追加失败。
 	tests := []struct {
 		name         string
@@ -396,7 +398,7 @@ data: [DONE]
 					successfulLimit: tt.failLogAfter,
 				}
 				var err error
-				stores.query, stores.mutation, err = dao.NewDAO(dao.NewDAOOpt(stores.records, failingLogs))
+				stores.query, stores.mutation, err = dao.NewDAO(dao.NewDAOOpt(stores.records, failingLogs, stores.database.Log()))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -514,6 +516,7 @@ data: [DONE]
 
 // TestTurnFinalModelCallID 检查多段回复、空回复和工具 hook 结束时最终调用的保存及重读。
 func TestTurnFinalModelCallID(t *testing.T) {
+	t.Parallel()
 	// 1. 准备带中途正文和工具的调用，以及不同的最终输出。
 	progressEvents := []llmkit.Event{
 		{
@@ -663,7 +666,7 @@ func TestTurnItemsSaved(t *testing.T) {
 					successfulLimit: tt.failLogAfter,
 				}
 				var err error
-				stores.query, stores.mutation, err = dao.NewDAO(dao.NewDAOOpt(stores.records, failingLogs))
+				stores.query, stores.mutation, err = dao.NewDAO(dao.NewDAOOpt(stores.records, failingLogs, stores.database.Log()))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -938,7 +941,7 @@ func TestTurnModelRetryTermination(t *testing.T) {
 					stores.query, stores.mutation, err = dao.NewDAO(dao.NewDAOOpt(stores.records, &failingLogStorage{
 						LogStorage:      stores.logs,
 						successfulLimit: 1,
-					}))
+					}, stores.database.Log()))
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -1186,6 +1189,7 @@ func TestTurnTerminalStatus(t *testing.T) {
 
 // TestTurnPersistsUsage 检查不同结束状态下的累计用量保存。
 func TestTurnPersistsUsage(t *testing.T) {
+	t.Parallel()
 	// 1. 准备两次工具调用和上报用量的模型响应。
 	toolCallsStep := []llmkit.Event{
 		{
@@ -1791,7 +1795,7 @@ func TestTurnModelCallGroupingSurvivesReload(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		query, mutation, err := dao.NewDAO(dao.NewDAOOpt(database.Record(), logs))
+		query, mutation, err := dao.NewDAO(dao.NewDAOOpt(database.Record(), logs, database.Log()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2467,7 +2471,7 @@ func openTurnStorageAt(t *testing.T, root string) turnTestStorage {
 	if err != nil {
 		t.Fatal(err)
 	}
-	query, mutation, err := dao.NewDAO(dao.NewDAOOpt(database.Record(), logs))
+	query, mutation, err := dao.NewDAO(dao.NewDAOOpt(database.Record(), logs, database.Log()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2531,6 +2535,7 @@ func turnUserMessage(text string) *defs.Item {
 
 // TestTurnLoadsCompactedHistory 检查加载摘要、保留原文及无效摘要错误。
 func TestTurnLoadsCompactedHistory(t *testing.T) {
+	t.Parallel()
 	// 1. 准备无摘要、多次摘要、跨页和覆盖范围缺失的历史样例。
 	for _, tt := range []struct {
 		name                                string
@@ -2714,7 +2719,7 @@ func TestTurnPersistsContextSummary(t *testing.T) {
 				LogStorage: store.logs,
 				failKind:   tt.failKind,
 			}
-			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(store.records, logs))
+			query, mutation, err := dao.NewDAO(dao.NewDAOOpt(store.records, logs, store.database.Log()))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3018,7 +3023,7 @@ func TestTurnCompactionPersistsInOrder(t *testing.T) {
 		started:    make(chan struct{}),
 		release:    make(chan struct{}),
 	}
-	query, mutation, err := dao.NewDAO(dao.NewDAOOpt(store.records, logs))
+	query, mutation, err := dao.NewDAO(dao.NewDAOOpt(store.records, logs, store.database.Log()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3329,6 +3334,7 @@ func newTurnEnvironments(t *testing.T, executors []defs.TurnExecutor) []executor
 
 // TestTurnExecutorsChange 检查 Executor 变化记录、模型通知和保存顺序。
 func TestTurnExecutorsChange(t *testing.T) {
+	t.Parallel()
 	// 1. 准备不同模型、默认环境和工作区路径的变化组合。
 	modelA := &defs.ModelDefinition{
 		Ref: defs.ModelRef{
@@ -5023,7 +5029,7 @@ func TestTurnResumeToolBatch(t *testing.T) {
 					opt.Mutation = &failingTurnMutation{Mutation: store.mutation, failTerminal: true}
 				case "tool_result":
 					wantWriteError = "injected log failure"
-					_, opt.Mutation, err = dao.NewDAO(dao.NewDAOOpt(store.records, &failingLogStorage{LogStorage: store.logs}))
+					_, opt.Mutation, err = dao.NewDAO(dao.NewDAOOpt(store.records, &failingLogStorage{LogStorage: store.logs}, store.database.Log()))
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -5309,6 +5315,7 @@ func readResumeLog(t *testing.T, opt *turn.TurnOpt) []dao.LoggedItem {
 
 // TestTurnResumeCompaction 从摘要正文落盘前后的日志继续同一轮，核对模型实际收到的请求和落盘结果。
 func TestTurnResumeCompaction(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name                        string
 		manual, saved, removedModel bool

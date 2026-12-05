@@ -1,10 +1,10 @@
 import { useQueryClient } from "@tanstack/react-query"
 import {
-  useRunningTerminalsSync,
   useServerConnection,
+  useSharedConversationWorkspaces,
 } from "@/components/server-connection-provider"
 import {
-  getConversationWorkspaces,
+  createConversationWorkspaces,
   type ConversationWorkspaces,
 } from "@/lib/workspace/conversation-workspaces"
 
@@ -12,11 +12,13 @@ import {
 export function useConversationWorkspaces(): ConversationWorkspaces {
   const connection = useServerConnection()
   const queryClient = useQueryClient()
-  const runningTerminals = useRunningTerminalsSync().$terminals
-  return getConversationWorkspaces(
-    connection.getServerID(),
-    connection,
-    queryClient,
-    runningTerminals
+  const serverID = connection.getServerID()
+  return useSharedConversationWorkspaces(serverID, (runningTerminals) =>
+    createConversationWorkspaces(
+      serverID,
+      connection,
+      queryClient,
+      runningTerminals
+    )
   )
 }

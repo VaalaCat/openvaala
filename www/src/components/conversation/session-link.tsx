@@ -11,14 +11,18 @@ import { getSessionName } from "@/lib/session-tree"
 import { cn } from "@/lib/utils"
 
 // 对话里一个 Session 的链接，点击进入它的页面：子 Agent 显示任务名（没有时用 Agent 名），根 Session 叫「主 Agent」；
-// 还不在 $sessions 里的 Session 显示 ID；没有页面可去时只显示名字
+// 还不在 $sessions 里的 Session 显示调用方提供的名字或 ID；没有页面可去时只显示名字
 export function SessionLink({
   sync,
   sessionID,
+  fallbackName,
+  label,
   className,
 }: {
   sync: ConversationSync
   sessionID: SessionID
+  fallbackName?: string
+  label?: string
   className?: string
 }) {
   const { t } = useTranslation()
@@ -27,14 +31,26 @@ export function SessionLink({
   const isLinked = useIsSessionLinked(sync)
   const serverID = connection.getServerID()
   const isRoot = !!info && !info.session.parent_session_id
-  const name = info
-    ? getSessionName(info, t("conversation.session.root"))
-    : sessionID
+  const name =
+    label ??
+    (info
+      ? getSessionName(info, t("conversation.session.root"))
+      : fallbackName || sessionID)
+  const machineName =
+    !label && (info ? !isRoot && !info.session.task_name : !fallbackName)
   const detached = info?.session.detached_conversation_id
   if (!isLinked && !detached)
     return (
       <OverflowTooltip
-        render={<span className={cn("max-w-48 min-w-0 truncate", className)} />}
+        render={
+          <span
+            className={cn(
+              "max-w-48 min-w-0 truncate",
+              machineName && "text-code",
+              className
+            )}
+          />
+        }
       >
         {name}
       </OverflowTooltip>
@@ -50,7 +66,11 @@ export function SessionLink({
                 ? getConversationPath(serverID, sync.conversationID)
                 : getSessionPath(serverID, sync.conversationID, sessionID)
           }
-          className={cn("max-w-48 min-w-0 truncate text-link", className)}
+          className={cn(
+            "max-w-48 min-w-0 text-link truncate",
+            machineName && "text-code",
+            className
+          )}
         />
       }
     >

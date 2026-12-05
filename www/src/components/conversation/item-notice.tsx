@@ -79,6 +79,7 @@ export function ItemHeader({
   title,
   titleTooltip = true,
   summary,
+  summaryInteractive,
   status,
   tone,
   open,
@@ -90,6 +91,7 @@ export function ItemHeader({
   icon: ComponentProps<typeof MorphIcon>["icon"]
   title: ReactNode
   titleTooltip?: boolean
+  summaryInteractive?: boolean
   summary?: ReactNode
   status?: ReactNode
   tone?: "warning" | "destructive"
@@ -199,7 +201,7 @@ export function ItemHeader({
       )}
       {status}
       {summary &&
-        (onOpenChange ? (
+        (onOpenChange && !summaryInteractive ? (
           <Button
             variant="ghost"
             tabIndex={-1}

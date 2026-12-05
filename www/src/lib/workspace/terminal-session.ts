@@ -34,7 +34,7 @@ export type TerminalSessionSnapshot = {
   phase: TerminalSessionPhase
   // exited 时的结束原因：退出码、serve 返回的错误或终端已不存在；其他阶段为空
   exitReason: string
-  // 标题：shell 用转义序列设的标题，没有时是「Executor · 目录名」
+  // 标题：shell 用转义序列设的标题，没有时是「Executor 目录名」
   title: string
   // 窄屏按键条的 Ctrl 是否按下？按下后下一个输入的字符变成控制字节
   isControlPending: boolean
@@ -166,7 +166,7 @@ export class TerminalSession {
   }
 
   // 把 xterm 接进容器并让它跟随容器大小和页面主题；返回取消的函数。同一个终端可以反复接入不同的容器，屏幕内容不丢
-  attach(container: HTMLElement): () => void {
+  attach(container: HTMLElement, onMounted: () => void): () => void {
     // 1. 字体加载完成后才接入，免得按备用字体量出错的字符宽度。
     let isDetached = false
     let frame = 0
@@ -187,6 +187,7 @@ export class TerminalSession {
       if (this.terminal.element) container.append(this.terminal.element)
       else this.terminal.open(container)
       this.container = container
+      onMounted()
       sizeObserver.observe(container)
       themeObserver.observe(document.documentElement, {
         attributes: true,
@@ -239,20 +240,27 @@ export class TerminalSession {
     this.publish()
   }
 
-  // 关闭标签页时调用：销毁 xterm，结束 serve 上还在运行的终端；连接断开时发不出去，重连后标签页会随运行中的终端回来
-  async close(): Promise<void> {
-    // 1. 不再接收任何事件，销毁 xterm。
+  // 停掉浏览器里的订阅并销毁 xterm，保留 serve 上的终端。
+  release(): void {
+    // 1. 停掉终端通知、连接状态和外观订阅，取消待执行的重画。
     this.stopListening?.()
     this.stopListening = undefined
-    const wasOpening = this.phase === "opening"
-    let hasTerminal = this.phase === "running" || this.phase === "reconnecting"
     this.stopAppearance()
     clearTimeout(this.redrawTimer)
+    // 2. 标记浏览器终端已经关闭，清掉监听并销毁 xterm。
     this.container = undefined
     this.phase = "exited"
     this.isClosed = true
     this.listeners.clear()
     this.terminal.dispose()
+  }
+
+  // 关闭标签页：释放浏览器终端，并结束 serve 上还在运行的终端。
+  async close(): Promise<void> {
+    // 1. 记下终端的阶段，释放浏览器终端。
+    const wasOpening = this.phase === "opening"
+    let hasTerminal = this.phase === "running" || this.phase === "reconnecting"
+    this.release()
     // 2. 打开还没有回复时，等回复记下刚打开的终端 ID。
     if (wasOpening) {
       await this.openRequest
@@ -440,6 +448,7 @@ export class TerminalSession {
   // 先把行数减一，隔 100ms 再改回，让全屏程序收到两次尺寸变化后重画
   private requestRedraw(): void {
     // 1. 减一行。
+    if (this.phase !== "running") return
     const { rows, cols } = this.terminal
     this.connection.notify("terminal/resize", {
       terminal_id: this.terminalID,
@@ -538,12 +547,12 @@ export class TerminalSession {
     }
   }
 
-  // 没有 shell 设的标题时的标题：「Executor · 目录名」，serve 打开终端后以它实际使用的位置为准
+  // 没有 shell 设的标题时的标题：「Executor 目录名」，serve 打开终端后以它实际使用的位置为准
   private getDefaultTitle(): string {
     const executorID = this.openedExecutorID || this.executorID || "local"
     const directory = this.openedDirectory || this.directory
-    const name = directory.split(/[\\/]/).findLast(Boolean) ?? directory
-    return name ? `${executorID} · ${name}` : executorID
+    const name = directory.split(/[\\/]/).filter(Boolean).pop() ?? directory
+    return name ? `${executorID} ${name}` : executorID
   }
 }
 

@@ -18,6 +18,30 @@ import (
 	schemavalidator "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
+// IsToolAllowedForProfile 内置工具是否在 Agent 的工具名单或模型的工具套件中？
+func IsToolAllowedForProfile(name string, toolNames []string, profile defs.HarnessToolProfile) bool {
+	// 1. 显式名单优先，否则按套件筛选文件修改工具。
+	if len(toolNames) > 0 {
+		return slices.Contains(toolNames, name)
+	}
+	if profile == defs.HarnessToolProfileCodex {
+		return name != "edit_file" && name != "write_file"
+	}
+	return name != "apply_patch"
+}
+
+type harnessToolProfileKey struct{}
+
+// GetHarnessToolProfile 读取执行本次工具调用的工具套件。
+func GetHarnessToolProfile(ctx context.Context) defs.HarnessToolProfile {
+	// 1. 执行上下文没有套件时使用通用套件。
+	profile, _ := ctx.Value(harnessToolProfileKey{}).(defs.HarnessToolProfile)
+	if profile == "" {
+		return defs.HarnessToolProfileDefault
+	}
+	return profile
+}
+
 // GetConversationAttachmentDirectory 按目标 Executor 种类解析附件目录。SSH 从已有工作区读取 home，本机直接使用数据目录。
 func GetConversationAttachmentDirectory(ctx context.Context, ws workspace.Workspace, definition *defs.ExecutorDefinition, dataDirectory string, conversationID defs.ConversationID) (string, error) {
 	root := dataDirectory

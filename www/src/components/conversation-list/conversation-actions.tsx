@@ -1,10 +1,12 @@
+import { worldStatusOptions } from "@/lib/query/world"
 import { useState, type ReactElement } from "react"
-import { useMutation } from "@tanstack/react-query"
+import { useMutation, useQuery } from "@tanstack/react-query"
 import { useStore } from "@nanostores/react"
 import {
   ArchiveIcon,
   ArchiveRestoreIcon,
   GitForkIcon,
+  ForwardIcon,
   MoreHorizontalIcon,
   PencilIcon,
   Trash2Icon,
@@ -25,6 +27,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { useSidebar } from "@/components/ui/sidebar"
+import type { ServerConnection } from "@/lib/api/server-connection"
 import type { Conversation } from "@/lib/api/protocol.gen"
 import { notifyFailure, notifySuccess } from "@/lib/notify"
 import {
@@ -32,32 +35,45 @@ import {
   deleteConversationOptions,
   getForkSourceModel,
 } from "@/lib/query/conversation"
-import { getConversationListSearch, getServerPath } from "@/lib/paths"
+import {
+  getConversationListSearch,
+  getServerPath,
+  getConversationPath,
+} from "@/lib/paths"
 
 // 对话行的「⋯」菜单：改名、分叉、归档或取消归档、删除；改名和删除的对话框跟着菜单一起挂载
 export function ConversationActions({
   conversation,
+  connection,
   name,
   trigger,
 }: {
   conversation: Conversation
+  connection: ServerConnection
   // 对话的显示名，没有标题时是「新对话」
   name: string
   trigger: ReactElement
 }) {
   const { t } = useTranslation()
-  const connection = useServerConnection()
+  const foreground = useServerConnection() === connection
   const connected = useStore(connection.$state) === "connected"
   const navigate = useNavigate()
   const { search } = useLocation()
   const { setOpenMobile } = useSidebar()
   const workspaces = useConversationWorkspaces()
   const [dialog, setDialog] = useState<"rename" | "delete">()
+  const [menuOpen, setMenuOpen] = useState(false)
+  const world = useQuery({
+    ...worldStatusOptions(connection),
+    enabled: menuOpen && connected,
+  })
   const archive = useMutation(archiveConversationOptions(connection))
   const isArchived = !!conversation.archived_at
   function handleFork() {
     const serverID = connection.getServerID()
-    const sync = workspaces.getWorkspace(conversation.id)?.getRootSync()
+    const sync = foreground
+      ? workspaces.getWorkspace(conversation.id)?.getRootSync()
+      : undefined
     const params = new URLSearchParams(getConversationListSearch(search))
     params.set("fork_from", conversation.id)
     setOpenMobile(false)
@@ -93,14 +109,17 @@ export function ConversationActions({
   }
   return (
     <>
-      <DropdownMenu>
+      <DropdownMenu onOpenChange={setMenuOpen}>
         <DropdownMenuTrigger
           render={trigger}
           aria-label={t("conversationList.actions.more", { name })}
         >
           <MoreHorizontalIcon />
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="min-w-40">
+        <DropdownMenuContent
+          align="end"
+          className="sidebar-action-menu min-w-40"
+        >
           <DropdownMenuGroup>
             <DropdownMenuItem
               className="text-ui"
@@ -109,6 +128,28 @@ export function ConversationActions({
               <PencilIcon />
               {t("common.actions.rename")}
             </DropdownMenuItem>
+            {world.data?.enabled && (
+              <DropdownMenuItem
+                className="text-ui"
+                onClick={() => {
+                  setOpenMobile(false)
+                  const params = new URLSearchParams(
+                    getConversationListSearch(search)
+                  )
+                  params.set("forward", "1")
+                  void navigate({
+                    pathname: getConversationPath(
+                      connection.getServerID(),
+                      conversation.id
+                    ),
+                    search: params.toString(),
+                  })
+                }}
+              >
+                <ForwardIcon />
+                {t("world.forward")}
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem className="text-ui" onClick={handleFork}>
               <GitForkIcon />
               {t("conversationList.actions.fork")}
@@ -141,6 +182,7 @@ export function ConversationActions({
         </DropdownMenuContent>
       </DropdownMenu>
       <RenameConversationDialog
+        connection={connection}
         conversationID={conversation.id}
         title={conversation.title ?? ""}
         open={dialog === "rename"}
@@ -151,6 +193,7 @@ export function ConversationActions({
         }}
       />
       <DeleteConversationDialog
+        connection={connection}
         conversation={conversation}
         name={name}
         open={dialog === "delete"}
@@ -163,17 +206,19 @@ export function ConversationActions({
 // 删除对话的确认框；失败时留在框内显示原因。删除的正是当前打开的对话时，回到新对话页
 function DeleteConversationDialog({
   conversation,
+  connection,
   name,
   open,
   onOpenChange,
 }: {
   conversation: Conversation
+  connection: ServerConnection
   name: string
   open: boolean
   onOpenChange(open: boolean): void
 }) {
   const { t } = useTranslation()
-  const connection = useServerConnection()
+  const foreground = useServerConnection() === connection
   const connected = useStore(connection.$state) === "connected"
   const navigate = useNavigate()
   const { search } = useLocation()
@@ -188,6 +233,7 @@ function DeleteConversationDialog({
       onSuccess: () => {
         handleOpenChange(false)
         notifySuccess(t("conversationList.delete.success", { name }))
+        if (!foreground) return
         const isOpened =
           workspaces.$currentConversationID.get() === conversation.id
         workspaces.forget(conversation.id)

@@ -1,16 +1,101 @@
 package conversation
 
 import (
+	"context"
+	"encoding/json"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/VaalaCat/llmkit"
+	"github.com/VaalaCat/openvaala/pkg/agent"
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/executor"
+	"github.com/VaalaCat/openvaala/pkg/externalagent"
 	"github.com/VaalaCat/openvaala/pkg/prompt"
 	"github.com/VaalaCat/openvaala/pkg/session"
+	"github.com/VaalaCat/openvaala/pkg/terminal"
 )
+
+type waitToolSession struct {
+	session.Session
+	items []*defs.Item
+}
+
+func (s *waitToolSession) GetUnreadSteer(context.Context) ([]*defs.Item, error) {
+	return s.items, nil
+}
+
+type waitToolExternalSession struct {
+	externalagent.ExternalSession
+	state *waitToolSession
+}
+
+func (s *waitToolExternalSession) GetUnreadSteer(ctx context.Context) ([]*defs.Item, error) {
+	return s.state.GetUnreadSteer(ctx)
+}
+
+func (s *waitToolExternalSession) ReadSteer(context.Context) ([]*defs.Item, error) {
+	items := s.state.items
+	s.state.items = nil
+	return items, nil
+}
+
+// TestWaitAgentToolMessages 验证外部工具交付来信正文，普通等待和原生工具不消费来信。
+func TestWaitAgentToolMessages(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		external bool
+	}{
+		{name: "external", external: true},
+		{name: "native"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := defs.Session{ID: defs.NewSessionID()}
+			child := defs.Session{ID: defs.NewSessionID(), TaskName: "audit"}
+			progress := newAgentMessage(child, root.ID, defs.AgentRelationChild, "first")
+			finished := newAgentMessage(child, root.ID, defs.AgentRelationChild, "final")
+			finished.Message.SubagentNotification = &defs.SubagentNotification{Status: defs.TurnStatusCompleted}
+			state := &waitToolSession{items: []*defs.Item{progress, finished}}
+			c := &conversationImpl{}
+			if tc.external {
+				c.runningSessions.Store(root.ID, &conversationExternalSession{ExternalSession: &waitToolExternalSession{state: state}})
+			} else {
+				c.runningSessions.Store(root.ID, state)
+			}
+			p := &WaitAgentParam{WaitFor: waitReasonSubagentResult}
+			peek, err := c.waitAgent(t.Context(), root, p)
+			if err != nil || len(peek.Messages) != 0 || len(state.items) != 2 {
+				t.Fatalf("peek = %+v, %v", peek, err)
+			}
+			tools, err := newCollaborationTools(c, root, &ConversationDefinitions{}, &agent.AgentDefinition{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			idx := slices.IndexFunc(tools, func(tool executor.Tool) bool { return tool.GetDefinition().Name == "wait_agent" })
+			if idx < 0 {
+				t.Fatal("wait_agent is missing")
+			}
+			result := tools[idx].Execute(t.Context(), &defs.Item{ToolCall: &defs.ToolCall{CallID: "wait", Arguments: `{"wait_for":"subagent_result"}`}}, nil).Result
+			var got WaitAgentResult
+			if err := json.Unmarshal(result.Content, &got); err != nil || result.Error != nil {
+				t.Fatalf("decode %s (%+v): %v", result.Content, result.Error, err)
+			}
+			if got.Reason != waitReasonSubagentResult || got.Text != "final" || !slices.Equal(got.From, []defs.SessionID{child.ID}) {
+				t.Fatalf("result = %+v", got)
+			}
+			if tc.external {
+				want := []WaitAgentMessage{{From: child.ID, TaskName: "audit", Text: "first"}, {From: child.ID, TaskName: "audit", Status: defs.TurnStatusCompleted, Text: "final"}}
+				if !slices.Equal(got.Messages, want) || len(state.items) != 0 {
+					t.Fatalf("messages = %+v; remaining = %d", got.Messages, len(state.items))
+				}
+			} else if len(got.Messages) != 0 || len(state.items) != 2 {
+				t.Fatalf("native messages = %+v; remaining = %d", got.Messages, len(state.items))
+			}
+		})
+	}
+}
 
 // TestCollaborationToolDefinitions 检查模型收到的协作工具说明和参数，每个参数都有说明。
 func TestCollaborationToolDefinitions(t *testing.T) {
@@ -42,14 +127,15 @@ func TestCollaborationToolDefinitions(t *testing.T) {
 			"排队输入和它的子任务继续运行；可通过 wait_agent 或 list_agents 查看后续结果与状态。",
 		"list_agents": "默认查询当前工作目录最近 24 小时内更新的非后台后代，最多 20 条。agents 中每项的 session 保存身份与父子关系，status 保存活动 Turn、排队数量和最近 Turn 状态，" +
 			"usage 是已保存 Turn 的累计 token 用量，context_window 是该 Session 所选模型的上下文窗口。" +
-			"使用 session.id 选择通信、等待或中断的目标；这是查询时的工作快照，不等待任务完成、不领取结果正文，也不启动历史任务。",
+			"使用 session.id 选择通信或中断的目标；这是查询时的工作快照，不等待任务完成、不领取结果正文，也不启动历史任务。要等子 Agent 的消息或结果，用 wait_agent。",
 		"read_session_history": "需要子任务的详细执行过程时，读取指定后代在 fork 之后自身已保存的消息、工具调用与结果。" +
 			"从最新内容向更早历史分页，每页 Items 按时间正序返回；使用非零 next_cursor 继续，为 0 时结束。" +
 			"返回资料省略加密推理、provider RawJSON 和图片 base64；查询不启动执行，也不影响结果通知。",
-		"wait_agent": "暂停当前工作，直到收到 steer 消息（Agent 消息或用户补充输入）、子任务结果通知或超时。排入下一轮的 Agent 回报也会唤醒等待。" +
+		"wait_agent": "暂停当前工作，直到收到补充消息、子任务结果通知或超时。" +
 			"返回 reason：user_steer、subagent_result、agent_message 或 timeout（同时存在时按此顺序），from 为发送消息的 Agent SessionID，text 为子任务最终正文。" +
 			"可选 wait_for: \"subagent_result\" 优先返回已有未读补充；没有未读补充且没有运行中的后代时立即返回 no_running_subagents，可用 list_agents 查看状态。" +
-			"消息正文会在下一次模型请求中读入；省略参数默认等待 30 秒，超时不会取消子任务。",
+			"结果带 messages 时，里面是已经交给你的消息，之后不会再送达。等子 Agent 的进度或结果时，优先用 wait_agent，不需要反复调用 list_agents 或 read_session_history 查询。" +
+			"要回复某个子 Agent，把它消息里的 from 填进 send_message 的 session_id。省略参数默认等待 30 秒，超时不会取消子任务。",
 	}
 	for _, tt := range []struct {
 		name   string
@@ -106,6 +192,11 @@ func TestCollaborationToolDefinitions(t *testing.T) {
 					t.Fatalf("refresh_tools description = %q", description)
 				}
 			}
+			if tt.name == "list_agents" {
+				if got := properties["statuses"].(map[string]any)["description"]; got != "会话运行状态筛选，可选值：idle、running、stopping、stopped" {
+					t.Fatalf("statuses description = %q", got)
+				}
+			}
 			if tt.name == "spawn_agent" && properties["fork_turns"].(map[string]any)["default"] != "none" {
 				t.Fatal("model schema does not default fork_turns to none")
 			}
@@ -132,6 +223,7 @@ func TestCollaborationToolParameters(t *testing.T) {
 	for _, tt := range []struct {
 		name, tool, args string
 		wantCode         string
+		wantMessage      string
 	}{
 		{
 			name:     "missing_task_name",
@@ -180,6 +272,8 @@ func TestCollaborationToolParameters(t *testing.T) {
 			tool: "list_agents",
 			args: `{}`,
 		},
+		{name: "list_negative_hours", tool: "list_agents", args: `{"since_hours":-1}`, wantCode: "collaboration_error", wantMessage: "since_hours must be >= 0 (0 means no time limit)"},
+		{name: "list_negative_limit", tool: "list_agents", args: `{"since_hours":0,"limit":-1}`, wantCode: "collaboration_error", wantMessage: "limit must be >= 0 (default 20, max 100)"},
 		{
 			name:     "bad_mode",
 			tool:     "send_message",
@@ -248,6 +342,9 @@ func TestCollaborationToolParameters(t *testing.T) {
 			}
 			if gotCode != tt.wantCode {
 				t.Fatalf("result=%+v, want code %q", result, tt.wantCode)
+			}
+			if tt.wantMessage != "" && result.Error.Message != tt.wantMessage {
+				t.Fatalf("message=%q, want %q", result.Error.Message, tt.wantMessage)
 			}
 			next.reply <- modelResponse{text: "done"}
 			if finished, _ := h.waitTurnFinished(t, id); finished.Err != nil {
@@ -333,6 +430,119 @@ func TestListAgentsToolReportsUsageAndContextWindow(t *testing.T) {
 			}
 		})
 	}
+}
+
+type collaborationToolSession struct {
+	session.Session
+	terminalManager terminal.TerminalManager
+}
+
+// GetTerminalManager 返回测试会话使用的命令集合。
+func (s *collaborationToolSession) GetTerminalManager() terminal.TerminalManager {
+	// 1. 返回已创建的后台命令管理器。
+	return s.terminalManager
+}
+
+func TestCollaborationToolsHarnessToolProfile(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		agentType defs.AgentType
+		profile   defs.HarnessToolProfile
+		toolNames []string
+		want      []string
+	}{
+		{name: "native_codex", profile: defs.HarnessToolProfileCodex, want: []string{"apply_patch"}},
+		{name: "native_default", profile: defs.HarnessToolProfileDefault, want: []string{"edit_file", "write_file"}},
+		{name: "external_default", agentType: defs.AgentTypeACP, want: []string{"edit_file", "write_file"}},
+		{name: "external_whitelist", agentType: defs.AgentTypeACP, toolNames: []string{"apply_patch"}, want: []string{"apply_patch"}},
+		{name: "native_whitelist", profile: defs.HarnessToolProfileCodex, toolNames: []string{"write_file"}, want: []string{"write_file"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store, model := openConversationDAO(t), newConversationModel(t)
+			opt := conversationOpt(store, model)
+			opt.Definitions.Executors = newTestExecutorProvider(newTestExecutors("local"))
+			opt.Definitions.Agents[0].ToolNames = tt.toolNames
+			agentName := "assistant"
+			if tt.agentType.IsExternal() {
+				agentName = "external"
+				opt.Definitions.Agents = append(opt.Definitions.Agents, &agent.AgentDefinition{
+					Name: agentName, Type: tt.agentType, ToolNames: tt.toolNames, ACP: &defs.ACPCommand{Command: "test-acp"},
+				})
+			}
+			opt.Definitions.Models[0].HarnessToolProfile = tt.profile
+			created, err := CreateConversation(t.Context(), defs.NewConversationID(), agentName, defs.ModelSelection{}, defs.ExecutorSettings{}, defs.ExecutorSettings{}, opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := created.(*conversationImpl)
+			sessionID := c.GetRootSessionID()
+			if tt.agentType.IsExternal() {
+				// 1. 提供外部会话的后台命令管理器，不启动 ACP 进程。
+				manager, err := terminal.NewTerminalManager(terminal.NewTerminalManagerOpt())
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.runningSessions.Store(sessionID, &collaborationToolSession{terminalManager: manager})
+			} else {
+				// 1. 启动原生 Turn，核对发给模型的工具、Session 详情和 list_executors。
+				h := startTestConversation(t, store, model, c)
+				id := h.input(t, session.SessionInputModeNormal, "list your executor tools")
+				opening := receiveModelRequest(t, model)
+				if got := fileMutationToolNames(requestToolNames(opening)); !slices.Equal(got, tt.want) {
+					t.Fatalf("model tools = %v, want %v", got, tt.want)
+				}
+				details, err := c.GetSessionDetails(t.Context(), sessionID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := fileMutationToolNames(details.Tools); !slices.Equal(got, tt.want) {
+					t.Fatalf("Session details tools = %v, want %v", got, tt.want)
+				}
+				opening.reply <- modelResponse{calls: []llmkit.ToolCall{{ID: "list", Name: "list_executors", Arguments: `{}`}}}
+				next := receiveModelRequest(t, model)
+				var result listExecutorsResult
+				decodeRequestToolResult(t, next, "list", &result)
+				if len(result.Executors) != 1 {
+					t.Fatalf("list_executors executors = %+v", result.Executors)
+				}
+				if got := fileMutationToolNames(result.Executors[0].Tools); !slices.Equal(got, tt.want) {
+					t.Fatalf("list_executors tools = %v, want %v", got, tt.want)
+				}
+				next.reply <- modelResponse{text: "listed"}
+				h.waitTurnFinished(t, id)
+			}
+			// 2. 协作调用按来源会话使用对应工具套件。
+			collaboration, err := c.GetCollaborationTools(t.Context(), sessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			definitions, err := collaboration.GetTools(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var names []string
+			for _, definition := range definitions {
+				names = append(names, definition.Name)
+			}
+			if got := fileMutationToolNames(names); !slices.Equal(got, tt.want) {
+				t.Fatalf("collaboration tools = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// fileMutationToolNames 返回按名排序的文件修改工具名。
+func fileMutationToolNames(names []string) []string {
+	// 1. 收集两个套件的文件修改工具。
+	var fileTools []string
+	for _, name := range names {
+		switch name {
+		case "apply_patch", "edit_file", "write_file":
+			fileTools = append(fileTools, name)
+		}
+	}
+	slices.Sort(fileTools)
+	return fileTools
 }
 
 // TestListExecutorsTool 检查在线摘要、Agent 白名单和主动刷新后的工具调用。

@@ -1,3 +1,4 @@
+import { useDefaultExecutorID } from "@/lib/item-renderers"
 import type { ParseKeys } from "i18next"
 import { Webhook } from "lucide"
 import { useTranslation } from "react-i18next"
@@ -30,6 +31,7 @@ const hookRunStatuses = {
 export function HookRunItem({ view }: ItemRendererProps) {
   const { t, i18n } = useTranslation()
   const run = view.item.hook_run
+  const defaultID = useDefaultExecutorID()
   if (!run) return null
   const { tone, labelKey } = hookRunStatuses[run.status]
   const fields: [label: string, value: string | undefined][] = [
@@ -74,7 +76,12 @@ export function HookRunItem({ view }: ItemRendererProps) {
           )}
           <DetailSection label={t("conversation.hook.source")}>
             <OverflowTooltip render={<p />} className="truncate text-table">
-              {run.source_path}@{run.executor_id}
+              {run.source_path}
+              {run.executor_id && run.executor_id !== defaultID ? (
+                <span className="color-muted">@{run.executor_id}</span>
+              ) : (
+                ""
+              )}
             </OverflowTooltip>
           </DetailSection>
         </div>

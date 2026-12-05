@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"cmp"
 	"embed"
 	"fmt"
 	"reflect"
@@ -34,29 +35,37 @@ func (d *Desktop) loadAgentSettings() {
 		return
 	}
 	client, request := d.client, d.settingsRequest
+	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
+	d.loadAgents(server)
+	if server.agentsRead != nil {
+		return
+	}
+	if server.agentsError != nil {
+		d.settingsError = server.agentsError
+		return
+	}
+	agents := server.agents
 	d.settingsLoading = true
 	d.tasks.Go(func() {
-		agents, err := client.ListAgents(d.ctx)
-		rows := make([]agentSettingsRow, 0, len(agents))
+		var err error
+		commands := make(map[string]string)
 		for _, info := range agents {
-			row := agentSettingsRow{info: info}
 			if err == nil && info.Type.IsExternal() {
 				var definition defs.AgentConfig
-				definition, err = client.GetAgent(d.ctx, info.Name)
+				definition, err = client.GetAgent(ctx, info.Name)
 				if err == nil && definition.ACP != nil {
-					row.command = definition.ACP.Command
+					commands[info.Name] = definition.ACP.Command
 				}
 			}
-			rows = append(rows, row)
 		}
 		var models []*defs.ModelDefinition
 		var presets []agent.AgentPreset
 		if err == nil {
-			presets, err = client.ListAgentPresets(d.ctx)
+			presets, err = client.ListAgentPresets(ctx)
 		}
 		if err == nil {
 			var list runtime.ModelList
-			list, err = client.ListModels(d.ctx, &runtime.ListModelsRequest{})
+			list, err = client.ListModels(ctx, &runtime.ListModelsRequest{})
 			models = slices.DeleteFunc(list.Models, func(model *defs.ModelDefinition) bool {
 				return slices.ContainsFunc(agents, func(info runtime.AgentInfo) bool {
 					return info.Type.IsExternal() && info.Name == model.Ref.ProviderID
@@ -64,12 +73,12 @@ func (d *Desktop) loadAgentSettings() {
 			})
 		}
 		d.window.Update(func() {
-			if d.closed || d.settingsRequest != request {
+			if !d.isForegroundServerRequest(server, foreground) || d.settingsRequest != request {
 				return
 			}
 			d.settingsLoading, d.settingsError = false, err
 			if err == nil {
-				d.agentRows, d.agentModels = rows, models
+				d.agentCommands, d.agentModels = commands, models
 				d.agentPresets = presets
 			}
 		})
@@ -81,21 +90,21 @@ func (d *Desktop) agentsSettingsView(c *ui.Context) {
 	if d.agentDraft != nil {
 		d.agentFormView(c)
 	}
-	if len(d.agentRows) == 0 {
+	if len(d.agents) == 0 {
 		return
 	}
 	kit.SettingSection(c, d.t("settings.agents"), func() {
-		for _, row := range d.agentRows {
-			description := row.command
-			if !row.info.Type.IsExternal() && row.info.DefaultModel != (defs.ModelRef{}) {
-				description = row.info.DefaultModel.String()
+		for _, info := range d.agents {
+			description := d.agentCommands[info.Name]
+			if !info.Type.IsExternal() && info.DefaultModel != (defs.ModelRef{}) {
+				description = info.DefaultModel.String()
 			}
-			icon := agentBrandIcon(row.info.Icon)
-			if kit.ListRow(c.Key("agent:"+row.info.Name), kit.ListRowOpt{
-				Title: row.info.Name, Description: description, Icon: icon,
-				Selected: d.agentDraft != nil && d.agentDraft.editingName == row.info.Name,
-			}).Label(row.info.Name).FillWidth().Clicked() {
-				d.openAgentSettings(row.info.Name)
+			icon := agentBrandIcon(info.Icon)
+			if kit.ListRow(c.Key("agent:"+info.Name), kit.ListRowOpt{
+				Title: info.Name, Description: description, Icon: icon,
+				Selected: d.agentDraft != nil && d.agentDraft.editingName == info.Name,
+			}).Label(info.Name).FillWidth().Clicked() {
+				d.openAgentSettings(info.Name)
 			}
 		}
 	})
@@ -231,7 +240,8 @@ func (d *Desktop) agentPresetView(c *ui.Context, draft *agentSettingsDraft) {
 		picker := ui.ComboboxBase(c.Key("agent-preset"), query)
 		input := picker.Input.Label(label).Placeholder(d.t("agent.preset.placeholder")).Disabled(len(d.agentPresets) == 0 || d.agentSaving)
 		theme.TextRole(input, kit.TextUI).Width(settingInputWidth).Height(theme.Metrics.ControlHeight).
-			Padding(0, theme.Space(2)).Background(theme.Colors.Input).Border(1, theme.Colors.Border).Radius(theme.Metrics.Radius)
+			Padding(0, theme.Space(2)).Background(theme.Colors.Input).Border(1, theme.Colors.Border)
+		kit.StyleControlFocus(c, input)
 		picker.Popup(func(panel ui.Element) {
 			panel.Width(settingInputWidth).MaxHeight(320).Padding(theme.Space(1)).Margin(theme.Space(1), 0, 0, 0).
 				Background(theme.Colors.Elevated).Border(1, theme.Colors.Border).Radius(theme.Metrics.RadiusLarge)
@@ -257,9 +267,9 @@ func (d *Desktop) agentPresetView(c *ui.Context, draft *agentSettingsDraft) {
 				if preset.Name != name {
 					continue
 				}
-				used := make([]string, 0, len(d.agentRows))
-				for _, row := range d.agentRows {
-					used = append(used, row.info.Name)
+				used := make([]string, 0, len(d.agents))
+				for _, info := range d.agents {
+					used = append(used, info.Name)
 				}
 				filled := newAgentSettingsDraft(defs.AgentConfig{
 					Name: agent.GetAgentPresetName(preset.Name, used), Type: defs.AgentTypeACP, Description: preset.Description,
@@ -299,10 +309,11 @@ func (d *Desktop) agentModelRow(c *ui.Context, key, label string, model **defs.A
 
 // saveAgentSettings 提交完整定义，成功后更新列表与草稿基线。
 func (d *Desktop) saveAgentSettings(draft *agentSettingsDraft) {
+	tab := d.workspace.getRootSessionTab()
 	value := draft.definition
 	value.Type = defs.AgentType(draft.kind)
 	value.Name = strings.TrimSpace(value.Name)
-	if draft.editingName == "" && slices.ContainsFunc(d.agentRows, func(row agentSettingsRow) bool { return row.info.Name == value.Name }) {
+	if draft.editingName == "" && slices.ContainsFunc(d.agents, func(info runtime.AgentInfo) bool { return info.Name == value.Name }) {
 		d.agentError = fmt.Errorf(d.t("agent.name.already.exists"), value.Name)
 		return
 	}
@@ -336,18 +347,22 @@ func (d *Desktop) saveAgentSettings(draft *agentSettingsDraft) {
 	}
 	d.agentSaving, d.agentError = true, nil
 	client := d.client
+	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 	d.tasks.Go(func() {
-		_, err := client.SetAgent(d.ctx, value)
+		_, err := client.SetAgent(ctx, value)
 		d.window.Update(func() {
-			if d.closed {
+			if err == nil && d.isPooledServer(server) {
+				server.agentsRequested = false
+				d.loadAgents(server)
+			}
+			if !d.isForegroundServerRequest(server, foreground) {
 				return
 			}
 			d.agentSaving, d.agentError = false, err
 			if err == nil {
 				d.setAgentDraft(value, value.Name)
 				d.loadAgentSettings()
-				d.loadAgents()
-				d.loadModels(d.readingTarget)
+				d.loadModels(tab, tab.getReadingTarget())
 				d.showSuccess(d.t("agent.saved"), value.Name)
 			}
 		})

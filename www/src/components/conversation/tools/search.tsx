@@ -1,13 +1,19 @@
+import { SummaryParts } from "@/components/base/summary-parts"
+import { Fragment } from "react"
 import { useTranslation } from "react-i18next"
 import { ListEmpty } from "@/components/base/list-empty"
 import { OutputBlock } from "@/components/base/output-block"
 import { DetailSection } from "@/components/conversation/item-notice"
-import { ToolCard } from "@/components/conversation/tool-call-view"
+import {
+  ToolCard,
+  ToolFilePath,
+} from "@/components/conversation/tool-call-view"
 import type { ToolRendererProps } from "@/lib/item-renderers"
 import {
   getArrayField,
   getBooleanField,
   getNumberField,
+  getToolFileLocation,
   getStringArrayField,
   getStringField,
   getToolArgumentPreview,
@@ -27,15 +33,18 @@ export function FileSearchTool(props: ToolRendererProps) {
     typeof content === "object" &&
     Object.hasOwn(content, resultField)
   const lines = isGlob
-    ? getStringArrayField(content, "paths")
-    : getArrayField(content, "matches").map(
-        (match) =>
-          `${getStringField(match, "path")}:${getNumberField(match, "line")}: ${getStringField(match, "text") ?? ""}`
-      )
+    ? getStringArrayField(content, "paths").map((path) => ({
+        path,
+        suffix: "",
+      }))
+    : getArrayField(content, "matches").map((match) => ({
+        path: getStringField(match, "path") ?? "",
+        suffix: `:${getNumberField(match, "line")}: ${getStringField(match, "text") ?? ""}`,
+      }))
 
   // 2. 在标题显示命中数与截断提示，展开显示结果。
   const summary = [
-    getToolArgumentPreview(call.name, props.arguments.value),
+    ...getToolArgumentPreview(call.name, props.arguments.value),
     hasResults &&
       t(
         isGlob
@@ -46,17 +55,25 @@ export function FileSearchTool(props: ToolRendererProps) {
     getBooleanField(content, "truncated") &&
       t("conversation.tool.search.truncated"),
   ]
-    .filter(Boolean)
-    .join(" · ")
-  const text = lines.join("\n")
+  const text = lines.map((line) => line.path + line.suffix).join("\n")
   return (
-    <ToolCard {...props} argumentSummary={summary}>
+    <ToolCard {...props} argumentSummary={<SummaryParts parts={summary} />}>
       {hasResults ? (
         <DetailSection label={t("conversation.tool.result")}>
           {lines.length ? (
             <OutputBlock copyValue={text} viewStateKey={viewKey + ":matches"}>
               <pre className="code-padding text-code-reading whitespace-pre">
-                {text}
+                {lines.map(({ path, suffix }, i) => (
+                  <Fragment key={i}>
+                    {i > 0 && "\n"}
+                    <ToolFilePath
+                      path={path}
+                      location={getToolFileLocation(props.fileSource, path)}
+                      workspace={props.workspace}
+                    />
+                    {suffix}
+                  </Fragment>
+                ))}
               </pre>
             </OutputBlock>
           ) : (

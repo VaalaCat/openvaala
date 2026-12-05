@@ -2,7 +2,7 @@ import { OverflowTooltip } from "@/components/base/overflow-tooltip"
 import type { ParseKeys } from "i18next"
 import AnsiModule from "ansi-to-react"
 import { useStore } from "@nanostores/react"
-import { useTranslation } from "react-i18next"
+import { Trans, useTranslation } from "react-i18next"
 import { OutputBlock } from "@/components/base/output-block"
 import {
   KnownValueLabel,
@@ -176,7 +176,7 @@ export function ListCommandsTool(props: ToolRendererProps) {
               key={command.command_id || index}
               className="flex min-w-0 items-center gap-2"
             >
-              <span className="shrink-0 text-table color-muted">
+              <span className="shrink-0 text-code color-muted">
                 {command.command_id}
               </span>
               <OverflowTooltip
@@ -252,16 +252,20 @@ function CommandStatus({
       <ToolMeta
         items={[
           // 已退出的命令由退出码说明结果，不再写「已退出」
-          result.status === "running"
-            ? t("conversation.tool.command.background", {
-                id: result.command_id,
-              })
-            : result.status !== "exited" && (
-                <KnownValueLabel
-                  labelKeys={commandStatusKeys}
-                  value={result.status}
-                />
-              ),
+          result.status === "running" ? (
+            <Trans
+              i18nKey="conversation.tool.command.background"
+              values={{ id: result.command_id }}
+              components={{ value: <span className="text-code" /> }}
+            />
+          ) : (
+            result.status !== "exited" && (
+              <KnownValueLabel
+                labelKeys={commandStatusKeys}
+                value={result.status}
+              />
+            )
+          ),
           result.exit_code !== null && (
             <span
               data-status-tone={
@@ -281,7 +285,13 @@ function CommandStatus({
           ),
           result.has_more && t("conversation.tool.command.hasMore"),
           result.truncated && t("conversation.tool.command.truncated"),
-          cwd && t("conversation.tool.command.cwd", { cwd }),
+          cwd && (
+            <Trans
+              i18nKey="conversation.tool.command.cwd"
+              values={{ cwd: cwd }}
+              components={{ value: <span className="text-code" /> }}
+            />
+          ),
         ]}
       />
       {result.error && (

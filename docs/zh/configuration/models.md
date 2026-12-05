@@ -90,6 +90,7 @@ OpenVaala 和模型 Provider 之间支持三种协议，此外还支持客户端
 - `endpoints`：可选，按协议写完整的请求地址，写了的协议就不再用 `base_url` 拼。可以指向另一个主机。每个值都必须是带实际路径的 `http(s)` 地址（不能只写主机或 `/`），其他限制和 `base_url` 相同。
 - `api_key`：发给 Provider 的 key，以明文保存。不需要 key 的本地服务留空即可。
 - `headers`：可选，只发给这个 Provider 的请求头，随它的模型请求和模型列表请求一起发出。`config.yaml` 的 `http.headers` 里有同名条目时，以这里的为准，写成 `""` 就不再发。值里可以用[`http`](overview.md#http)一节介绍的 `${OPENVAALA_...}` 变量。
+- `harness_tool_profile`：可选，没单独设置的模型继承此文件工具套件：`default`（`edit_file` 和 `write_file`）或 `codex`（`apply_patch`）。
 - `models`：必填，至少一项。键是模型 id（字母、数字、`-`、`_`、`.`）。不需要任何设置的模型可以写成 `name: {}`。
 
 例如，给某个网关多加一个请求头，并且不给它发 `Session-Id`：
@@ -107,6 +108,7 @@ headers:
 
 - `upstream_model`：发给 Provider 的模型名。默认是模型 id。
 - `protocol`：只为这个模型覆盖 Provider 的协议。
+- `harness_tool_profile`：只为这个模型覆盖 Provider 的文件工具套件。优先用单模型设置，其次用 Provider 顶层设置，都不写时按模型 ID 和 `upstream_model` 推断（不区分大小写）。任一名称包含 `gpt-` 或 `codex`，且两个名称都不含 `gpt-4` 或 `oss` 时，用 `codex`；其他情况用 `default`。不从 `models.defaults` 继承。见[文件工具](tools.md#文件工具)。
 - `display_name`：模型选择里显示的名字。默认是模型 id。
 - `description`：给 Agent 选子 Agent 模型时看的用途说明，会附在 `spawn_agent` 的模型清单里。可以写擅长的任务、速度和成本取舍；不写时不显示说明，也不从 `models.defaults` 继承。不改变现有的模型继承和默认选择规则。
 - `context_window`：模型的上下文窗口，单位 token。自动压缩以它为准，请填真实的值。

@@ -1,11 +1,19 @@
 import type { IJsonModel } from "flexlayout-react"
-import type { ConversationID, ItemID, SessionID } from "../api/protocol.gen"
+import type {
+  ConversationID,
+  FileLocation,
+  GitFileChange,
+  ItemID,
+  SessionID,
+} from "../api/protocol.gen"
 
 // ── TabWorkspace 标签页 ──
 
 // TabWorkspaceTab 是一个标签页要怎么打开；也是 localStorage 里存的内容。
 // 主对话、子 Agent 属于所在工作区的对话，所以标签页里不记对话 ID。
 export type TabWorkspaceTab =
+  | { kind: "file"; location: FileLocation }
+  | { kind: "diff"; location: FileLocation; change: GitFileChange }
   | { kind: "main" }
   | { kind: "sub-agent"; sessionID: SessionID }
   | {
@@ -24,6 +32,9 @@ export type TabWorkspaceTab =
       // terminalID 是 serve 上终端的 ID，打开成功后才有；刷新后凭它接回原来的终端
       terminalID?: string
     }
+
+// 回复跳转只在目标标签等待消息挂载时存在。
+export type ReplyTarget = { itemID: ItemID; excerpt: string }
 
 // ── TabWorkspace 保存内容 ──
 

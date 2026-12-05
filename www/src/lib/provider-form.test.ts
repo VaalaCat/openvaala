@@ -41,6 +41,26 @@ function config(
   }
 }
 
+test("tool profiles survive saving a provider and renaming a model", () => {
+  for (const [provider, model] of [
+    ["codex", "default"],
+    ["default", undefined],
+    [undefined, "codex"],
+    [undefined, undefined],
+  ]) {
+    const draft = fromProviderConfig({
+      ...config({ original: model ? { harness_tool_profile: model } : {} }),
+      harness_tool_profile: provider,
+    })
+    const saved = toProviderConfig(
+      changeProviderModelAlias(draft, "original", "renamed")
+    )
+    assert.equal(saved.harness_tool_profile, provider)
+    assert.deepEqual(Object.keys(saved.models ?? {}), ["renamed"])
+    assert.equal(saved.models?.renamed?.harness_tool_profile, model)
+  }
+})
+
 test("model fields round trip with inheritance, false and explicit empty lists", () => {
   const cases: {
     name: string

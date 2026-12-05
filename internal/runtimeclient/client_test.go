@@ -105,6 +105,210 @@ func isRaceEnabled() bool {
 	})
 }
 
+// TestClientProjects 通过真实 serve 检查项目操作、对话筛选和分页。
+func TestClientProjects(t *testing.T) {
+	// 1. 准备同目录的两种 Executor、空项目、归档项目及未归属对话。
+	h := startClientHarness(t, clientTestToken)
+	ctx := t.Context()
+	local := defs.WorkLocation{ExecutorID: defs.LocalExecutorID, Directory: "/projects/shared"}
+	virtual := defs.WorkLocation{ExecutorID: "openvaala", Directory: local.Directory}
+	empty := defs.WorkLocation{ExecutorID: defs.LocalExecutorID, Directory: "/projects/empty"}
+	archived := defs.WorkLocation{ExecutorID: defs.LocalExecutorID, Directory: "/projects/archived"}
+	unassigned := defs.WorkLocation{}
+	for _, location := range []defs.WorkLocation{local, virtual, empty, archived} {
+		if _, err := h.mutation.GetOrCreateProject(ctx, location); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, row := range []struct {
+		id         defs.ConversationID
+		location   defs.WorkLocation
+		source     defs.ConversationSource
+		archivedAt int64
+	}{
+		{id: "a-virtual", location: virtual, source: defs.ConversationSourceWorld},
+		{id: "b-local", location: local},
+		{id: "c-virtual", location: virtual, source: defs.ConversationSourceWorld},
+		{id: "d-unassigned", location: unassigned},
+		{id: "e-archived", location: archived, archivedAt: 1},
+	} {
+		sessionID := defs.NewSessionID()
+		if err := h.mutation.SetSession(ctx, defs.Session{ID: sessionID, ConversationID: row.id, AgentName: "assistant"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.mutation.SetConversation(ctx, defs.Conversation{
+			ID:            row.id,
+			RootSessionID: sessionID,
+			Source:        row.source,
+			ArchivedAt:    row.archivedAt,
+			ExecutorSettings: defs.ExecutorSettings{
+				DefaultExecutorID:    row.location.ExecutorID,
+				WorkspaceDirectories: map[string]string{row.location.ExecutorID: row.location.Directory},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 2. 检查各来源返回相同的项目与占用情况，只改变活跃时间。
+	for _, tt := range []struct {
+		name, source string
+		wantActivity []defs.WorkLocation
+	}{
+		{name: "default", wantActivity: []defs.WorkLocation{local, unassigned}},
+		{name: "local", source: "local", wantActivity: []defs.WorkLocation{local, unassigned}},
+		{name: "world", source: "world", wantActivity: []defs.WorkLocation{virtual}},
+		{name: "all", source: "all", wantActivity: []defs.WorkLocation{local, virtual, unassigned}},
+	} {
+		t.Run("list_projects/"+tt.name, func(t *testing.T) {
+			projects, err := h.client.ListProjects(t.Context(), tt.source)
+			if err != nil || len(projects) != 5 {
+				t.Fatalf("ListProjects(%q) = %+v, %v", tt.source, projects, err)
+			}
+			wantOccupied := map[defs.WorkLocation]bool{local: true, virtual: true, unassigned: true, empty: false, archived: false}
+			for _, project := range projects {
+				location := defs.WorkLocation{ExecutorID: project.ExecutorID, Directory: project.Directory}
+				occupied, found := wantOccupied[location]
+				if !found || project.HasConversations != occupied || (project.LatestUpdatedAt > 0) != slices.Contains(tt.wantActivity, location) {
+					t.Fatalf("unexpected project for source %q: %+v", tt.source, project)
+				}
+				delete(wantOccupied, location)
+			}
+		})
+	}
+
+	// 3. 检查不筛选、两个同目录项目、未归属、归档及下一页游标。
+	for _, tt := range []struct {
+		name    string
+		project *defs.WorkLocation
+		archive bool
+		limit   int
+		pages   [][]defs.ConversationID
+	}{
+		{name: "no_project", pages: [][]defs.ConversationID{{"a-virtual", "b-local", "c-virtual", "d-unassigned"}}},
+		{name: "local", project: &local, pages: [][]defs.ConversationID{{"b-local"}}},
+		{name: "virtual_cursor", project: &virtual, limit: 1, pages: [][]defs.ConversationID{{"a-virtual"}, {"c-virtual"}}},
+		{name: "unassigned", project: &unassigned, pages: [][]defs.ConversationID{{"d-unassigned"}}},
+		{name: "archived", project: &archived, archive: true, pages: [][]defs.ConversationID{{"e-archived"}}},
+	} {
+		t.Run("list_conversations/"+tt.name, func(t *testing.T) {
+			// 1. 逐页读取并检查对话和游标。
+			request := &runtimeclient.ListConversationsRequest{Project: tt.project, Source: "all", Archived: tt.archive, Limit: tt.limit}
+			for i, wantIDs := range tt.pages {
+				result, err := h.client.ListConversations(t.Context(), request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var gotIDs []defs.ConversationID
+				for _, entry := range result.Conversations {
+					gotIDs = append(gotIDs, entry.Conversation.ID)
+				}
+				if !slices.Equal(gotIDs, wantIDs) || (result.NextCursor != (dao.RecordCursor[defs.ConversationID]{})) != (i+1 < len(tt.pages)) {
+					t.Fatalf("page %d = %v, next cursor %+v; want %v", i+1, gotIDs, result.NextCursor, wantIDs)
+				}
+				request.Cursor = result.NextCursor
+			}
+			// 2. 核对线上项目参数是否省略，或是否同时带有 Executor 和目录。
+			frames := h.proxy.getUpstreamFrames()
+			var frame struct{ Params map[string]json.RawMessage }
+			if err := json.Unmarshal([]byte(frames[len(frames)-1]), &frame); err != nil {
+				t.Fatal(err)
+			}
+			project, sent := frame.Params["project"]
+			if tt.project == nil {
+				if sent {
+					t.Fatalf("unexpected project param: %s", project)
+				}
+				return
+			}
+			var fields map[string]string
+			wantFields := map[string]string{"executor_id": tt.project.ExecutorID, "directory": tt.project.Directory}
+			if err := json.Unmarshal(project, &fields); err != nil || !reflect.DeepEqual(fields, wantFields) {
+				t.Fatalf("project param = %s, want %v; decode error: %v", project, wantFields, err)
+			}
+		})
+	}
+
+	// 4. 检查改名和删除结果，包括服务端返回的原始错误码与文本。
+	for _, tt := range []struct {
+		name        string
+		location    defs.WorkLocation
+		projectName string
+		delete      bool
+		wantCode    int
+		wantMessage string
+	}{
+		{name: "empty_name", location: virtual, wantCode: -32602, wantMessage: "project name is required"},
+		{name: "rename", location: virtual, projectName: "Renamed"},
+		{name: "delete_nonempty", location: virtual, delete: true, wantCode: -32000, wantMessage: "project still has conversations"},
+		{name: "delete_empty", location: empty, delete: true},
+		{name: "delete_archived_only", location: archived, delete: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var err error
+			if tt.delete {
+				err = h.client.DeleteProject(t.Context(), tt.location)
+			} else {
+				err = h.client.SetProjectName(t.Context(), tt.location, tt.projectName)
+			}
+			if tt.wantCode != 0 {
+				var responseErr *runtimeclient.ResponseError
+				if !errors.As(err, &responseErr) || responseErr.Code != tt.wantCode || responseErr.Message != tt.wantMessage {
+					t.Fatalf("error = %v, want %d / %s", err, tt.wantCode, tt.wantMessage)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			projects, err := h.client.ListProjects(t.Context(), "all")
+			if err != nil {
+				t.Fatal(err)
+			}
+			index := slices.IndexFunc(projects, func(project runtimeprotocol.Project) bool {
+				return project.ExecutorID == tt.location.ExecutorID && project.Directory == tt.location.Directory
+			})
+			if tt.delete {
+				if index != -1 {
+					t.Fatalf("deleted project still listed: %+v", projects[index])
+				}
+			} else if index == -1 || projects[index].Name != tt.projectName {
+				t.Fatalf("project %v not listed as %q: %+v", tt.location, tt.projectName, projects)
+			}
+		})
+	}
+	// 5. 创建后重复登记同一目录，并检查无效目录的协议错误。
+	directory := t.TempDir()
+	var created runtimeprotocol.Project
+	for _, tt := range []struct {
+		name, directory string
+		wantCode        int
+	}{
+		{name: "new", directory: directory},
+		{name: "existing", directory: directory + "/."},
+		{name: "missing", directory: filepath.Join(directory, "missing"), wantCode: -32602},
+	} {
+		t.Run("create_project/"+tt.name, func(t *testing.T) {
+			project, err := h.client.CreateProject(t.Context(), defs.WorkLocation{ExecutorID: defs.LocalExecutorID, Directory: tt.directory})
+			if tt.wantCode != 0 {
+				var responseErr *runtimeclient.ResponseError
+				if !errors.As(err, &responseErr) || responseErr.Code != tt.wantCode {
+					t.Fatalf("CreateProject(%q) = %v, want error %d", tt.directory, err, tt.wantCode)
+				}
+				return
+			}
+			if err != nil || project.Directory != directory || project.ExecutorID != defs.LocalExecutorID ||
+				project.Name != filepath.Base(directory) || project.CreatedAt == 0 || project.HasConversations {
+				t.Fatalf("CreateProject(%q) = %+v, %v", tt.directory, project, err)
+			}
+			if tt.name == "existing" && project != created {
+				t.Fatalf("CreateProject(existing) = %+v, want %+v", project, created)
+			}
+			created = project
+		})
+	}
+}
+
 // TestClient 检查真实客户端请求、事件、断线恢复和历史读取。
 func TestClient(t *testing.T) {
 	// 1. 列出正常对话、同步、断线、工具、配置及存储查询的场景。
@@ -113,6 +317,43 @@ func TestClient(t *testing.T) {
 		run  func(t *testing.T, h *clientHarness)
 	}{
 		{
+			name: "session_file_escaped_frame",
+			run: func(t *testing.T, h *clientHarness) {
+				ctx := t.Context()
+				conv := h.openNewConversation(t)
+				loc := defs.FileLocation{ConversationID: conv.ID, SessionID: conv.RootSessionID}
+				list, err := h.client.ListFiles(ctx, &runtime.ListFilesParams{Location: loc})
+				if err != nil {
+					t.Fatal(err)
+				}
+				loc.Path = "escaped.txt"
+				name := filepath.Join(list.Cwd, loc.Path)
+				if err = os.WriteFile(name, []byte("original"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				original, err := h.client.ReadFile(ctx, &runtime.ReadFileParams{Location: loc})
+				if err != nil {
+					t.Fatal(err)
+				}
+				// 四百万个控制字符每个编码成六字节，实际经 WebSocket 双向传输。
+				text := strings.Repeat("\x01", 4<<20)
+				p := runtime.WriteFileParams{Location: loc, Content: text, BaseRevision: original.Revision}
+				saved, err := h.client.WriteFile(ctx, &p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := h.client.ReadFile(ctx, &runtime.ReadFileParams{Location: loc})
+				if err != nil || got.Content != text || got.Revision != saved.Revision {
+					t.Fatalf("escaped bytes=%d err=%v", len(got.Content), err)
+				}
+				p.Content = "stale"
+				_, err = h.client.WriteFile(ctx, &p)
+				var rpc *runtimeclient.ResponseError
+				if !errors.As(err, &rpc) || rpc.Data == nil || rpc.Data.Code != "file_changed" {
+					t.Fatalf("stale write = %T %v", err, err)
+				}
+			},
+		}, {
 			name: "open_and_stream",
 			run: func(t *testing.T, h *clientHarness) {
 				// 1. 打开对话，提交输入并返回两段模型文本。
@@ -322,12 +563,12 @@ func TestClient(t *testing.T) {
 			},
 		},
 		{
-			// 编码后超过 serve 读取上限（16 MiB）的请求不发出也不重发：立即返回普通错误，连接保持，之后的正常提交照常执行。
+			// 编码后超过 serve 读取上限（32 MiB）的请求不发出也不重发：立即返回普通错误，连接保持，之后的正常提交照常执行。
 			name: "oversized_submit_fails_without_resend",
 			run: func(t *testing.T, h *clientHarness) {
-				// 1. 提交编码后超过 16 MiB 的内容。
+				// 1. 提交编码后超过 32 MiB 的内容。
 				conversation := h.openNewConversation(t)
-				oversized := strings.Repeat("a", 16<<20)
+				oversized := strings.Repeat("a", 32<<20)
 				submitCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 				_, err := h.client.SubmitInput(submitCtx, &runtimeclient.SubmitInputRequest{
@@ -1276,36 +1517,36 @@ func TestClient(t *testing.T) {
 			},
 		},
 		{
-			// 3 轮各带一张 6 MiB（base64 后）的图片：历史按字节截断后每页都装得下 Client 的读取上限，重新打开能读到全部图片。
+			// 大图历史按字节分页，重新打开后 Client 能读到全部图片。
 			name: "large_history_loads",
 			run: func(t *testing.T, h *clientHarness) {
-				// 1. 完成三轮，每轮提交 6 MiB 图片。
+				// 1. 用首轮保存对话，关闭运行实例，再向 Session 日志追加 3 张累计超过分页上限的图片。
 				conversation := h.openNewConversation(t)
+				h.completeRounds(t, conversation, "准备图片历史")
+				if err := h.client.CloseConversation(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.runtime.CloseConversation(t.Context(), &runtime.CloseConversationRequest{ConversationID: conversation.ID}); err != nil {
+					t.Fatal(err)
+				}
 				var dataURLs []string
+				var items []*defs.Item
 				for _, fill := range []string{"A", "B", "C"} {
-					dataURL := "data:image/png;base64," + strings.Repeat(fill, 6<<20)
+					dataURL := "data:image/png;base64," + strings.Repeat(fill, 3<<20)
 					dataURLs = append(dataURLs, dataURL)
-					_, err := h.client.SubmitInput(t.Context(), &runtimeclient.SubmitInputRequest{
-						ConversationID: conversation.ID,
-						Mode:           session.SessionInputModeNormal,
-						Content: []*defs.Content{
-							{
-								Kind: defs.ContentText,
-								Text: &defs.TextContent{Text: "请看这张图"},
-							},
-							{
-								Kind:  defs.ContentImage,
-								Image: &defs.ImageContent{DataURL: dataURL},
-							},
+					items = append(items, &defs.Item{
+						ID: defs.NewItemID(), Kind: defs.ItemMessage,
+						Message: &defs.Message{
+							From:    &defs.Address{Kind: defs.IdentityUser},
+							Content: []*defs.Content{{Kind: defs.ContentImage, Image: &defs.ImageContent{DataURL: dataURL}}},
 						},
 					})
-					if err != nil {
-						t.Fatal(err)
-					}
-					h.model.receive(t).reply <- clientModelResponse{chunks: []string{"好"}}
-					h.collectEvents(t, isTurnFinished)
+				}
+				if _, err := h.mutation.AppendItems(t.Context(), conversation.ID, conversation.RootSessionID, items...); err != nil {
+					t.Fatal(err)
 				}
 				// 2. 重新打开读取历史，核对全部图片按原顺序完整返回。
+				framesBeforeOpen := len(h.proxy.getUpstreamFrames())
 				if _, err := h.client.OpenConversation(t.Context(), &runtimeclient.OpenConversationRequest{ConversationID: conversation.ID}); err != nil {
 					t.Fatal(err)
 				}
@@ -1323,7 +1564,16 @@ func TestClient(t *testing.T) {
 					}
 				}
 				if !slices.Equal(images, dataURLs) {
-					t.Fatalf("history has %d images, want the 3 submitted images in order", len(images))
+					t.Fatalf("history has %d images, want the 3 stored images in order", len(images))
+				}
+				pages := 0
+				for _, frame := range h.proxy.getUpstreamFrames()[framesBeforeOpen:] {
+					if strings.Contains(frame, `"method":"session/items/list"`) {
+						pages++
+					}
+				}
+				if pages != 2 {
+					t.Fatalf("session/items/list frames = %d, want 2", pages)
 				}
 			},
 		},
@@ -2720,13 +2970,13 @@ func startClientHarness(t *testing.T, token string, configure ...func(*runtimese
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, mutation, err := dao.NewDAO(dao.NewDAOOpt(database.Record(), logs))
+	_, mutation, err := dao.NewDAO(dao.NewDAOOpt(database.Record(), logs, database.Log()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	// 2. 启动受控模型和带两个模型、两个 Executor 的 Runtime。
 	model := newClientModel(t)
-	opt := runtime.NewRuntimeOpt(database.Record(), logs, &runtime.Definitions{
+	opt := runtime.NewRuntimeOpt(database.Record(), logs, database.Log(), &runtime.Definitions{
 		Agents: []*agent.AgentDefinition{{
 			Name:         "assistant",
 			Description:  "主 Agent",
@@ -4773,6 +5023,113 @@ func TestClientRunningConversations(t *testing.T) {
 	}
 }
 
+// TestClientReleaseForegroundSubscriptions 检查在线和断线时释放阅读及终端列表，重连只恢复运行中对话订阅。
+func TestClientReleaseForegroundSubscriptions(t *testing.T) {
+	// 1. 分别在连接仍可用和连接已断开时释放前台订阅。
+	for _, tt := range []struct {
+		name      string
+		isOffline bool
+		wantRPCs  []string
+	}{
+		{name: "online", wantRPCs: []string{"conversation/unsubscribe", "session/unsubscribe", "terminal/unsubscribe"}},
+		{name: "offline", isOffline: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := startClientHarness(t, clientTestToken)
+			ctx := t.Context()
+			// 1. 建立三个订阅，保持被阅读对话的 Turn 在运行。
+			if err := h.client.SubscribeRunningConversations(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.client.SubscribeTerminals(ctx); err != nil {
+				t.Fatal(err)
+			}
+			h.waitTerminals(t, func(terminals []runtimeprotocol.TerminalItem) bool { return len(terminals) == 0 })
+			conversation := h.openNewConversation(t)
+			h.submit(t, conversation, "keep running")
+			modelRequest := h.model.receive(t)
+			isConversationRunning := func(event runtimeclient.ClientEvent) bool {
+				changed, ok := event.(*runtimeclient.RunningConversationsChanged)
+				return ok && changed.IsKnown && slices.Contains(changed.ConversationIDs, conversation.ID)
+			}
+			h.collectEvents(t, isConversationRunning)
+
+			// 2. 释放前台订阅，核对原连接上的请求；离线时不发送请求。
+			resumeProxy := sync.OnceFunc(h.proxy.resume)
+			if tt.isOffline {
+				h.proxy.pause()
+				defer resumeProxy()
+				h.proxy.cut()
+				h.collectEvents(t, isConnectionState(runtimeclient.ConnectionReconnecting))
+			}
+			firstReleaseFrame := len(h.proxy.getUpstreamFrames())
+			releaseCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			if err := h.client.CloseConversation(releaseCtx); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.client.UnsubscribeTerminals(releaseCtx); err != nil {
+				t.Fatal(err)
+			}
+			var releaseRPCs []string
+			for _, frame := range h.proxy.getUpstreamFrames()[firstReleaseFrame:] {
+				var request runtimeprotocol.JSONRPCRequest
+				if err := json.Unmarshal([]byte(frame), &request); err != nil {
+					t.Fatal(err)
+				}
+				releaseRPCs = append(releaseRPCs, request.Method)
+				switch request.Method {
+				case "conversation/unsubscribe", "session/unsubscribe":
+					var target runtimeprotocol.SessionParams
+					if err := json.Unmarshal(request.Params, &target); err != nil {
+						t.Fatal(err)
+					}
+					if target.ConversationID != conversation.ID || (request.Method == "session/unsubscribe" && target.SessionID != conversation.RootSessionID) {
+						t.Fatalf("unsubscribe %s target = %+v", request.Method, target)
+					}
+				}
+			}
+			if !slices.Equal(releaseRPCs, tt.wantRPCs) {
+				t.Fatalf("release RPCs = %v, want %v", releaseRPCs, tt.wantRPCs)
+			}
+
+			// 3. 断线重连后收到仍在运行的对话，Turn 完成后继续收到空集合。
+			firstReconnectFrame := len(h.proxy.getUpstreamFrames())
+			if tt.isOffline {
+				resumeProxy()
+			} else {
+				h.proxy.cut()
+			}
+			h.collectEvents(t, isConnectionState(runtimeclient.ConnectionConnected))
+			h.collectEvents(t, isConversationRunning)
+			modelRequest.reply <- clientModelResponse{chunks: []string{"done"}}
+			events := h.collectEvents(t, func(event runtimeclient.ClientEvent) bool {
+				changed, ok := event.(*runtimeclient.RunningConversationsChanged)
+				return ok && changed.IsKnown && len(changed.ConversationIDs) == 0
+			})
+			for _, event := range events {
+				switch event.(type) {
+				case *runtimeclient.ConversationSynced, *runtimeclient.SessionSynced, *runtimeclient.TerminalsChanged:
+					t.Fatalf("foreground subscription event after reconnect: %+v", event)
+				}
+			}
+
+			// 4. 核对新连接只恢复运行中对话订阅，不重新打开阅读目标。
+			var reconnectRPCs []string
+			for _, frame := range h.proxy.getUpstreamFrames()[firstReconnectFrame:] {
+				var request runtimeprotocol.JSONRPCRequest
+				if err := json.Unmarshal([]byte(frame), &request); err != nil {
+					t.Fatal(err)
+				}
+				reconnectRPCs = append(reconnectRPCs, request.Method)
+			}
+			if !slices.Equal(reconnectRPCs, []string{runtimeprotocol.InitializeMethod, "conversation/running/subscribe"}) {
+				t.Fatalf("reconnect RPCs = %v", reconnectRPCs)
+			}
+		})
+	}
+}
+
 // TestClientContentSessionID 检查快照和全部跟随内容事件保留真实 Session 身份。
 func TestClientContentSessionID(t *testing.T) {
 	// 1. 表驱动覆盖快照及七类线上内容通知。
@@ -4915,6 +5272,7 @@ func waitProtocolEvent(t *testing.T, client runtimeclient.Client, matches func(r
 
 // TestClientRequestPolicies 检查两个独立选项的全部组合及同 InputID 重试。
 func TestClientRequestPolicies(t *testing.T) {
+	t.Parallel()
 	// 1. 分别检查发出前断线与发出后失去响应。
 	for _, disconnected := range []bool{false, true} {
 		for _, disableRetry := range []bool{false, true} {
@@ -5020,6 +5378,7 @@ func TestClientRequestPolicies(t *testing.T) {
 
 // TestClientManualReconnect 检查跳过退避、连接中合并和已连接不重建连接。
 func TestClientManualReconnect(t *testing.T) {
+	t.Parallel()
 	// 1. 两种场景均通过真实 WebSocket 检查额外连接数量。
 	for _, action := range []string{"connected_noop", "skip_backoff_and_merge"} {
 		t.Run(action, func(t *testing.T) {
@@ -5071,6 +5430,7 @@ func TestClientManualReconnect(t *testing.T) {
 
 // TestClientRunningSubscriptionRecovery 检查全局订阅失败、通知早于任务结果及快速关闭时的恢复。
 func TestClientRunningSubscriptionRecovery(t *testing.T) {
+	t.Parallel()
 	// 1. 用线上响应顺序覆盖错误和快照竞争，正常查询不依赖全局集合成功。
 	for _, mode := range []string{"request_error", "changed_after_response", "closed_after_response"} {
 		t.Run(mode, func(t *testing.T) {
@@ -5137,6 +5497,7 @@ func TestClientRunningSubscriptionRecovery(t *testing.T) {
 
 // TestClientRejectedProtocolControls 检查终止性协议错误不会被手动重连或观察操作复活。
 func TestClientRejectedProtocolControls(t *testing.T) {
+	t.Parallel()
 	// 1. initialize 拒绝后事件流关闭；所有新增公开控制入口返回已停止。
 	for _, operation := range []string{"reconnect", "running", "frames", "clear", "pause"} {
 		t.Run(operation, func(t *testing.T) {
@@ -5207,6 +5568,7 @@ func TestClientSessionSwitchQueuedEvents(t *testing.T) {
 
 // TestClientInitializeTimeout 检查 WebSocket 已连接但初始化不回应时会超时，并可手动跳过退避恢复。
 func TestClientInitializeTimeout(t *testing.T) {
+	t.Parallel()
 	// 1. 第一条连接不回复 initialize，第二条按正常协议初始化。
 	for _, mode := range []string{"manual_after_timeout"} {
 		t.Run(mode, func(t *testing.T) {
@@ -5246,6 +5608,7 @@ func TestClientInitializeTimeout(t *testing.T) {
 
 // TestExternalClientRestore 验证重连到同尾序的新库时，TUI 得到新页，桌面阅读器继续自行翻页。
 func TestExternalClientRestore(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name                      string
 		external, restoring, skip bool
@@ -5325,6 +5688,7 @@ func TestExternalClientRestore(t *testing.T) {
 
 // TestExternalInitialRestoreFailure 验证首次快照前的 RPC 错误既能区分恢复失败，也保留原错误。
 func TestExternalInitialRestoreFailure(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name, method, reason string
 		external, restoreErr bool
@@ -5334,12 +5698,17 @@ func TestExternalInitialRestoreFailure(t *testing.T) {
 		{"native_subscribe", "session/subscribe", "session has stopped", false, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			var subscribed atomic.Bool
 			client, _ := startProtocolClient(t, runtimeclient.ClientOpt{}, func(ctx context.Context, conn *websocket.Conn, req runtimeprotocol.JSONRPCRequest) bool {
 				reply := runtimeprotocol.JSONRPCMessage{ID: req.ID}
 				switch req.Method {
 				case tt.method:
 					reply.Error = &runtimeprotocol.JSONRPCError{Code: runtimeprotocol.ErrorCodeRuntime, Message: tt.reason}
+				case "conversation/unsubscribe":
+					subscribed.Store(false)
+					return false
 				case "conversation/subscribe":
+					subscribed.Store(true)
 					record := defs.Session{ID: "s1"}
 					if tt.external {
 						record.External = &defs.ExternalSession{}
@@ -5359,6 +5728,9 @@ func TestExternalInitialRestoreFailure(t *testing.T) {
 				return ok && c.State == runtimeclient.ConnectionConnected
 			})
 			_, err := client.OpenConversation(t.Context(), &runtimeclient.OpenConversationRequest{ConversationID: "c1", SessionID: "s1"})
+			if subscribed.Load() {
+				t.Fatal("failed open left a conversation subscription")
+			}
 			var rpcErr *runtimeclient.ResponseError
 			if !errors.As(err, &rpcErr) || rpcErr.Message != tt.reason || errors.Is(err, runtimeclient.ErrExternalSessionRestore) != tt.restoreErr {
 				t.Fatalf("open error=%v", err)
@@ -5368,6 +5740,7 @@ func TestExternalInitialRestoreFailure(t *testing.T) {
 }
 
 func TestWorldRPCUpdatesAndErrors(t *testing.T) {
+	t.Parallel()
 	client, connections := startProtocolClient(t, runtimeclient.ClientOpt{}, func(ctx context.Context, conn *websocket.Conn, req runtimeprotocol.JSONRPCRequest) bool {
 		if req.Method != "world/cancelMessage" {
 			return false
@@ -5416,6 +5789,181 @@ func TestWorldRPCUpdatesAndErrors(t *testing.T) {
 			}).(*runtimeclient.WorldMessageUpdated)
 			if event.Notification.Event != tc.event || string(event.Notification.Data) != tc.data {
 				t.Fatalf("world update = %+v", event.Notification)
+			}
+		})
+	}
+}
+
+// TestClientConversationSessions 检查同一连接上独立的会话内容、共享信息和重连目标。
+func TestClientConversationSessions(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"close_child", "child_restore_rejected", "child_history_restored", "switch_conversation"} {
+		t.Run(scenario, func(t *testing.T) {
+			// 1. 用真实 WebSocket 记录订阅目标，并在第二次连接时让外部子会话进入历史恢复。
+			ctx := t.Context()
+			var connections, shared, childReads, sharedReleases, childReleases atomic.Int32
+			requests := make(chan string, 64)
+			client, sockets := startProtocolClient(t, runtimeclient.ClientOpt{}, func(ctx context.Context, conn *websocket.Conn, req runtimeprotocol.JSONRPCRequest) bool {
+				var target runtimeprotocol.SessionParams
+				if err := json.Unmarshal(req.Params, &target); err != nil {
+					t.Error(err)
+					return false
+				}
+				var result any
+				switch req.Method {
+				case "initialize":
+					connections.Add(1)
+					return false
+				case "conversation/open":
+					result = runtimeprotocol.ConversationResult{Conversation: defs.Conversation{ID: target.ConversationID, RootSessionID: "root"}}
+				case "conversation/subscribe":
+					shared.Add(1)
+					result = runtimeprotocol.SubscribeConversationResult{Sessions: []runtime.SessionRuntimeInfo{{Session: defs.Session{ID: "root"}}, {Session: defs.Session{ID: "child", External: &defs.ExternalSession{}}}}}
+				case "session/subscribe":
+					restoring := target.SessionID == "child" && childReads.Add(1) == 2 && connections.Load() == 2
+					snapshot := runtimeprotocol.SubscribeSessionResult{Restoring: restoring}
+					if target.ConversationID == "A" && target.SessionID == "root" {
+						snapshot.LastSavedOrdinal = storage.Ordinal(connections.Load())
+					}
+					result = snapshot
+				case "session/items/list":
+					var page runtimeprotocol.ListItemsParams
+					if err := json.Unmarshal(req.Params, &page); err != nil {
+						t.Error(err)
+					}
+					if page.SessionID != "root" || page.Cursor != storage.Ordinal(connections.Load()-1) {
+						t.Errorf("unexpected history request: %+v", page)
+					}
+					result = runtimeprotocol.ListItemsResult{Items: []runtimeprotocol.LoggedItem{{Ordinal: page.Cursor + 1, Item: &defs.Item{ID: "saved"}}}}
+				case "session/unsubscribe":
+					if target.SessionID == "child" {
+						childReleases.Add(1)
+					}
+					return false
+				case "conversation/unsubscribe":
+					sharedReleases.Add(1)
+					return false
+				default:
+					return false
+				}
+				requests <- req.Method + ":" + string(target.ConversationID) + ":" + string(target.SessionID)
+				if err := wsjson.Write(ctx, conn, runtimeprotocol.JSONRPCMessage{ID: req.ID, Result: result}); err != nil {
+					t.Error(err)
+				}
+				return true
+			})
+			waitProtocolEvent(t, client, isConnectionState(runtimeclient.ConnectionConnected))
+			socket := <-sockets
+			open := func(cid defs.ConversationID, sid defs.SessionID) {
+				t.Helper()
+				_, err := client.OpenConversationSession(ctx, &runtimeclient.OpenConversationRequest{ConversationID: cid, SessionID: sid, OpenRequest: 7})
+				if err != nil {
+					t.Fatal(err)
+				}
+				waitProtocolEvent(t, client, isSessionSynced)
+			}
+			notify := func(method, sub string, sid defs.SessionID, fields map[string]any) {
+				t.Helper()
+				fields["conversation_id"] = "A"
+				fields["subscription"] = sub
+				fields["session_id"] = sid
+				if err := wsjson.Write(ctx, socket, map[string]any{"jsonrpc": "2.0", "method": method, "params": fields}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			delta := func(sid defs.SessionID, text string) {
+				notify("item/delta", "session", sid, map[string]any{"delta": agent.AgentItemDelta{Text: text}})
+			}
+			nextDelta := func(sid defs.SessionID, text string) {
+				t.Helper()
+				e := waitProtocolEvent(t, client, func(e runtimeclient.ClientEvent) bool { _, ok := e.(*runtimeclient.ItemChanged); return ok }).(*runtimeclient.ItemChanged)
+				if e.ConversationID != "A" || e.SessionID != sid || e.Delta.Text != text {
+					t.Fatalf("delta = %+v, want %s %s", e, sid, text)
+				}
+			}
+			open("A", "")
+			open("A", "child")
+			if shared.Load() != 1 {
+				t.Fatalf("shared subscriptions = %d", shared.Load())
+			}
+			// 2. 两个 Session 交错出流，在同一事件流里按发送顺序保留身份和正文。
+			for _, id := range []defs.SessionID{"root", "child", "root"} {
+				delta(id, string(id))
+				nextDelta(id, string(id))
+			}
+			switch scenario {
+			case "close_child":
+				if err := client.CloseConversationSession(ctx, "A", "child"); err != nil {
+					t.Fatal(err)
+				}
+				if childReleases.Load() != 1 || sharedReleases.Load() != 0 {
+					t.Fatalf("unsubscribed child=%d shared=%d", childReleases.Load(), sharedReleases.Load())
+				}
+			case "switch_conversation":
+				if err := client.CloseConversation(ctx); err != nil {
+					t.Fatal(err)
+				}
+				open("B", "root")
+				for len(requests) > 0 {
+					<-requests
+				}
+				socket.CloseNow()
+				waitProtocolEvent(t, client, isSessionSynced)
+				var got []string
+				for len(requests) > 0 {
+					got = append(got, <-requests)
+				}
+				if !slices.Equal(got, []string{"conversation/open:B:", "conversation/subscribe:B:", "session/subscribe:B:root"}) {
+					t.Fatalf("reconnected targets = %v", got)
+				}
+				return
+			default:
+				socket.CloseNow()
+				socket = <-sockets
+				synced := map[defs.SessionID]bool{}
+				for len(synced) < 2 {
+					e := waitProtocolEvent(t, client, isSessionSynced).(*runtimeclient.SessionSynced)
+					synced[e.SessionID] = true
+					if e.SessionID == "root" && (e.HistoryAction != runtimeclient.HistoryAppend || len(e.Items) != 1 || e.Items[0].Ordinal != 2) {
+						t.Fatalf("root did not resume from its own cursor: %+v", e)
+					}
+					if e.Restoring != (e.SessionID == "child") {
+						t.Fatalf("reconnected snapshot = %+v", e)
+					}
+				}
+				delta("root", "before")
+				nextDelta("root", "before")
+				if scenario == "child_restore_rejected" {
+					notify("subscription/closed", "session", "child", map[string]any{"reason": "peer refused child"})
+					failed := waitProtocolEvent(t, client, func(e runtimeclient.ClientEvent) bool { _, ok := e.(*runtimeclient.ConversationSyncFailed); return ok }).(*runtimeclient.ConversationSyncFailed)
+					if failed.ConversationID != "A" || failed.SessionID != "child" || failed.OpenRequest != 7 || !errors.Is(failed.Err, runtimeclient.ErrExternalSessionRestore) {
+						t.Fatalf("failed = %+v", failed)
+					}
+				} else {
+					notify("subscription/closed", "session", "child", map[string]any{"reason": runtime.ErrSessionHistoryRestored.Error()})
+					e := waitProtocolEvent(t, client, isSessionSynced).(*runtimeclient.SessionSynced)
+					if e.SessionID != "child" || e.HistoryAction != runtimeclient.HistoryReplace {
+						t.Fatalf("restored snapshot = %+v", e)
+					}
+					delta("child", "restored")
+					nextDelta("child", "restored")
+				}
+			}
+			// 3. 子会话关闭或恢复之后，根仍能出流，标题和 Agent 树继续从同一份共享订阅更新。
+			if scenario != "child_history_restored" {
+				delta("child", "ignored")
+			}
+			delta("root", "after")
+			nextDelta("root", "after")
+			notify("conversation/titleUpdated", "conversation", "", map[string]any{"title": "updated"})
+			notify("session/statusUpdated", "conversation", "child", map[string]any{"info": runtime.SessionRuntimeInfo{Session: defs.Session{ID: "child"}}})
+			title := waitProtocolEvent(t, client, func(e runtimeclient.ClientEvent) bool {
+				_, ok := e.(*runtimeclient.ConversationTitleChanged)
+				return ok
+			}).(*runtimeclient.ConversationTitleChanged)
+			status := waitProtocolEvent(t, client, func(e runtimeclient.ClientEvent) bool { _, ok := e.(*runtimeclient.SessionStatusChanged); return ok }).(*runtimeclient.SessionStatusChanged)
+			if title.Title != "updated" || status.Info.Session.ID != "child" || shared.Load() != connections.Load() {
+				t.Fatalf("shared=%d connections=%d title=%+v status=%+v", shared.Load(), connections.Load(), title, status)
 			}
 		})
 	}

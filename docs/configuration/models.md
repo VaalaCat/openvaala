@@ -90,6 +90,7 @@ Use these exact names in `protocol` and as keys of `endpoints`:
 - `endpoints` — optional full request URLs per protocol, used instead of `base_url` for that protocol. They may point to another host. Each value must be an `http(s)` URL with a real path (not just a host or `/`), and the same restrictions as `base_url` apply.
 - `api_key` — the key sent to the provider, stored in plain text. Leave it empty for local servers that need none.
 - `headers` — optional request headers sent only to this provider, with its model requests and its model list. A name that also appears in `http.headers` in `config.yaml` replaces that entry, and `""` stops sending it. Values can use the `${OPENVAALA_...}` variables described under [`http`](overview.md#http).
+- `harness_tool_profile` — optional file tool profile for models that do not set their own: `default` (`edit_file` and `write_file`) or `codex` (`apply_patch`).
 - `models` — required, at least one entry. Keys are model ids (letters, digits, `-`, `_`, `.`). A model with no settings can be written as `name: {}`.
 
 For example, an extra header for one gateway, and no `Session-Id` for it:
@@ -107,6 +108,7 @@ Every field is optional. Fields you leave out come from `models.defaults` in `co
 
 - `upstream_model` — the model name sent to the provider. Defaults to the model id.
 - `protocol` — overrides the provider's protocol for this model only.
+- `harness_tool_profile` — overrides the provider's file tool profile for this model only. OpenVaala uses the model setting first, then the provider setting, then infers the profile from the model ID and `upstream_model` (case-insensitive). It picks `codex` if either name contains `gpt-` or `codex` and neither contains `gpt-4` or `oss`; otherwise it picks `default`. This field is not inherited from `models.defaults`. See [File tools](tools.md#file-tools).
 - `display_name` — the name shown in model pickers. Defaults to the model id.
 - `description` — guidance for agents choosing a subagent's model, appended to the model list in `spawn_agent`. Describe suitable tasks and speed or cost trade-offs. Omit it to show no description; it is not inherited from `models.defaults`. Existing model inheritance and default-selection rules stay unchanged.
 - `context_window` — the model's context window in tokens. Automatic compaction is based on it, so set it to the real value.

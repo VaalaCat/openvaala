@@ -36,6 +36,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/VaalaCat/openvaala/pkg/storage/sqlite"
 	"github.com/VaalaCat/openvaala/pkg/world"
+	acp "github.com/coder/acp-go-sdk"
 	"github.com/coder/websocket"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -138,7 +139,12 @@ func newExternalHost(t *testing.T, args ...string) (world.WorldHost, ovruntime.R
 		Type: defs.AgentTypeACP,
 		ACP:  &defs.ACPCommand{Command: peer, Args: append([]string{"-record", audit}, args...)},
 	}
-	opt := ovruntime.NewRuntimeOpt(db.Record(), db.Log(), &ovruntime.Definitions{
+	projectDB, err := sqlite.OpenDatabase(sqlite.NewMemoryDatabaseOpt())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { projectDB.Close() })
+	opt := ovruntime.NewRuntimeOpt(db.Record(), db.Log(), projectDB.Log(), &ovruntime.Definitions{
 		Agents:    []*agent.AgentDefinition{definition},
 		Executors: executor.NewConfigExecutorProvider([]executor.Executor{local}),
 	})
@@ -1230,13 +1236,6 @@ func TestInboundACPExternalLoad(t *testing.T) {
 	for _, scenario := range []string{"new_and_select", "cold_load"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newExternalFixture(t, "-history-count", "12")
-			cfg, err := os.ReadFile(f.config)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err = os.WriteFile(f.config, bytes.Replace(cfg, []byte("agent_name: assistant"), []byte("agent_name: codex-acp"), 1), 0600); err != nil {
-				t.Fatal(err)
-			}
 			if scenario == "cold_load" {
 				c := f.create(t, "default")
 				f.stopServe(t)
@@ -1268,43 +1267,159 @@ func TestInboundACPExternalLoad(t *testing.T) {
 				return
 			}
 			editor := startACPWire(t, f.binary, f.config)
-			var result struct {
-				SessionID     string
-				ConfigOptions []struct {
-					ID, CurrentValue string
-					Options          []struct{ Value string }
+			cwd := t.TempDir()
+			newParams := acp.NewSessionRequest{Cwd: cwd, McpServers: []acp.McpServer{}}
+			var result acp.NewSessionResponse
+			editor.call(t, "session/new", newParams, &result)
+			id := result.SessionId
+			cid := defs.ConversationID(id)
+			if id == "" || !slices.ContainsFunc(result.ConfigOptions, func(option acp.SessionConfigOption) bool {
+				if option.Select == nil || option.Select.Id != "model" || option.Select.Options.Grouped == nil {
+					return false
 				}
+				groups := *option.Select.Options.Grouped
+				return slices.ContainsFunc(groups, func(group acp.SessionConfigSelectGroup) bool { return group.Group == "local" }) &&
+					slices.ContainsFunc(groups, func(group acp.SessionConfigSelectGroup) bool {
+						return group.Group == "codex-acp" && len(group.Options) == 1 && group.Options[0].Value == "codex-acp/default"
+					})
+			}) {
+				t.Fatalf("draft model groups = %+v", result.ConfigOptions)
 			}
-			editor.call(t, "session/new", map[string]any{"cwd": t.TempDir(), "mcpServers": []any{}}, &result)
-			if result.SessionID == "" {
-				t.Fatal("missing session id")
-			}
-			checkModel := func(want string) {
+			checkDraft := func() {
 				t.Helper()
-				for _, opt := range result.ConfigOptions {
-					if opt.ID != "model" {
-						continue
-					}
-					if opt.CurrentValue != want || len(opt.Options) == 0 {
-						t.Fatalf("model = %+v, want %s", opt, want)
-					}
-					for _, v := range opt.Options {
-						if !strings.HasPrefix(v.Value, "codex-acp/") {
-							t.Fatal(v)
-						}
-					}
-					return
+				if _, err := f.control.GetConversation(t.Context(), cid); err == nil {
+					t.Fatal("draft created a Runtime conversation")
 				}
-				t.Fatal("missing model")
 			}
-			checkModel("codex-acp/small")
-			params := map[string]any{"sessionId": result.SessionID, "configId": "model", "value": "codex-acp/large"}
-			editor.call(t, "session/set_config_option", params, &result)
-			checkModel("codex-acp/large")
-			params["value"] = "local/default"
-			resp := editor.wire.response(t, editor.request(t, "session/set_config_option", params))
+			checkDraft()
+			selectOption := func(configID, value string) acp.SetSessionConfigOptionResponse {
+				t.Helper()
+				var changed acp.SetSessionConfigOptionResponse
+				editor.call(t, "session/set_config_option", map[string]any{"sessionId": id, "configId": configID, "value": value}, &changed)
+				return changed
+			}
+			selectOption("model", "codex-acp/default")
+			waitOptions := func(model acp.SessionConfigValueId) {
+				t.Helper()
+				editor.wire.next(t, "external draft options", func(frame codexWireMessage) bool {
+					if frame.Method != "session/update" {
+						return false
+					}
+					u := getACPUpdate(t, frame).ConfigOptionUpdate
+					return u != nil && slices.ContainsFunc(u.ConfigOptions, func(option acp.SessionConfigOption) bool {
+						if option.Select == nil || option.Select.Id != "model" || option.Select.CurrentValue != model || option.Select.Options.Grouped == nil {
+							return false
+						}
+						return slices.ContainsFunc(*option.Select.Options.Grouped, func(group acp.SessionConfigSelectGroup) bool {
+							return group.Group == "codex-acp" && slices.ContainsFunc(group.Options, func(choice acp.SessionConfigSelectOption) bool { return choice.Value == "codex-acp/large" })
+						})
+					}) && slices.ContainsFunc(u.ConfigOptions, func(option acp.SessionConfigOption) bool {
+						return option.Select != nil && option.Select.Id == "external:mode:mode"
+					})
+				})
+			}
+			waitOptions("codex-acp/default")
+			selectOption("model", "codex-acp/large")
+			waitOptions("codex-acp/large")
+			selectOption("external:mode:mode", "code")
+			for _, option := range []struct{ id, value string }{{"model", "codex-acp/large"}, {"executor", "local"}, {"external:mode:mode", "code"}} {
+				response := selectOption(option.id, option.value)
+				if !slices.ContainsFunc(response.ConfigOptions, func(option acp.SessionConfigOption) bool {
+					return option.Select != nil && option.Select.Id == "external:mode:mode" && option.Select.CurrentValue == "code"
+				}) {
+					t.Fatalf("reselecting %s cleared the mode", option.id)
+				}
+			}
+			checkDraft()
+			var promptResult acp.PromptResponse
+			editor.call(t, "session/prompt", acp.PromptRequest{SessionId: id, Prompt: []acp.ContentBlock{acp.TextBlock("hello from the editor")}}, &promptResult)
+			if promptResult.StopReason != acp.StopReasonEndTurn {
+				t.Fatalf("prompt stop reason = %q", promptResult.StopReason)
+			}
+			created, err := f.control.GetConversation(t.Context(), cid)
+			if err != nil || created.ID != cid {
+				t.Fatalf("conversation = %+v, %v; want %s", created, err, cid)
+			}
+			root, err := f.control.GetSessionByID(t.Context(), created.RootSessionID)
+			if err != nil || root.AgentName != "codex-acp" {
+				t.Fatalf("root = %+v, %v; want codex-acp", root, err)
+			}
+			data, err := os.ReadFile(f.audit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// 核对正式会话进程在首条 prompt 前收到所选模式和具体模型，不把草稿探测算作应用。
+			start := bytes.LastIndex(data, []byte(`"conversation":"`+string(cid)+`"`))
+			if start < 0 {
+				t.Fatalf("missing external process for conversation %s", cid)
+			}
+			backendSessionID := root.External.SessionID
+			modelSet := bytes.Index(data[start:], []byte(fmt.Sprintf(`"configId":"backend-model","sessionId":%q,"value":"large"`, backendSessionID)))
+			modeSet := bytes.Index(data[start:], []byte(`"modeId":"code"`))
+			if modelSet < 0 || modeSet <= modelSet {
+				t.Fatalf("external initial options: model offset %d, mode offset %d", modelSet, modeSet)
+			}
+			resp := editor.wire.response(t, editor.request(t, "session/set_config_option", map[string]any{"sessionId": id, "configId": "model", "value": "local/default"}))
 			if resp.Error == nil || resp.Error.Message != "cannot switch agent in an existing session" {
 				t.Fatalf("cross-agent selection: %+v", resp.Error)
+			}
+			var abandoned acp.NewSessionResponse
+			editor.call(t, "session/new", newParams, &abandoned)
+			editor.wire.close(t)
+			editor = startACPWire(t, f.binary, f.config)
+			editor.call(t, "session/load", acp.LoadSessionRequest{SessionId: id, Cwd: cwd, McpServers: []acp.McpServer{}}, nil)
+			var listed acp.ListSessionsResponse
+			editor.call(t, "session/list", acp.ListSessionsRequest{}, &listed)
+			if len(listed.Sessions) != 1 || listed.Sessions[0].SessionId != id || abandoned.SessionId == id {
+				t.Fatalf("list = %+v; want only %s, not draft %s", listed.Sessions, id, abandoned.SessionId)
+			}
+		})
+	}
+}
+
+func TestInboundACPExternalCompactCommand(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		command string
+	}{
+		{name: "announced", command: "compact"},
+		{name: "not_announced"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newExternalFixture(t, "-slash-command", tt.command)
+			conversation := f.create(t, "default")
+			editor := startACPWire(t, f.binary, f.config)
+			id := acp.SessionId(conversation.ID)
+			editor.call(t, "session/load", acp.LoadSessionRequest{
+				SessionId:  id,
+				Cwd:        t.TempDir(),
+				McpServers: []acp.McpServer{},
+			}, nil)
+			frame := editor.wire.next(t, "available commands", func(m codexWireMessage) bool {
+				return m.Method == "session/update" && getACPUpdate(t, m).AvailableCommandsUpdate != nil
+			})
+			commands := getACPUpdate(t, frame).AvailableCommandsUpdate.AvailableCommands
+			var names []string
+			for _, command := range commands {
+				names = append(names, command.Name)
+			}
+			want := []string{"status"}
+			if tt.command != "" {
+				want = append(want, tt.command)
+			}
+			if !slices.Equal(names, want) {
+				t.Fatalf("commands = %v, want %v", names, want)
+			}
+			var response acp.PromptResponse
+			editor.call(t, "session/prompt", acp.PromptRequest{
+				SessionId: id,
+				Prompt:    []acp.ContentBlock{acp.TextBlock("/compact")},
+			}, &response)
+			if response.StopReason != acp.StopReasonEndTurn {
+				t.Fatalf("stop reason = %q", response.StopReason)
+			}
+			if got := waitExternalPrompt(t, f.audit, "/compact"); got[0] != "/compact" {
+				t.Fatalf("ACP prompt = %q", got)
 			}
 		})
 	}
@@ -1365,6 +1480,152 @@ func TestAppServerExternalModel(t *testing.T) {
 		if read.Thread.Model != tt.model {
 			t.Fatalf("thread/read model %q, want %q", read.Thread.Model, tt.model)
 		}
+	}
+}
+
+// TestExternalOptionRestoration 验证重建索引、重启服务与重载驱动后恢复会话选择。
+func TestExternalOptionRestoration(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		args     []string
+		wantMode string
+	}{
+		{name: "available", wantMode: "code"},
+		{name: "removed", args: []string{"-removed-mode-on-load"}, wantMode: "plan"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newExternalFixture(t, tt.args...)
+			c, err := f.control.CreateConversation(t.Context(), &runtimeclient.CreateConversationRequest{
+				AgentName: "codex-acp",
+				InitialOptions: []defs.ExternalOptionSelection{
+					{Kind: "mode", ID: "mode", Value: "plan"},
+					{Kind: "config", ID: "effort", Value: "low"},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := runtimeprotocol.SessionParams{ConversationID: c.ID, SessionID: c.RootSessionID}
+			for _, sel := range []defs.ExternalOptionSelection{
+				{Kind: "mode", ID: "mode", Value: "code"},
+				{Kind: "model", Value: "large"},
+			} {
+				if err := f.control.SetSessionOption(t.Context(), &runtimeprotocol.SetSessionOptionParams{
+					SessionParams:           target,
+					ExternalOptionSelection: sel,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.stopServe(t)
+			f.reindex(t)
+			if err := os.Truncate(f.audit, 0); err != nil {
+				t.Fatal(err)
+			}
+			f.startServe(t)
+			observer := openRuntimeObserver(t, f.config, c.ID)
+			wire := openExternalWire(t, f.config)
+			for _, restart := range []string{"serve restart", "driver reload"} {
+				if restart == "driver reload" {
+					if err := os.Truncate(f.audit, 0); err != nil {
+						t.Fatal(err)
+					}
+					wire.call(t, "session/reload", target, nil)
+				}
+				var ready *runtimeclient.SessionSynced
+				for ready == nil {
+					switch e := observer.next(t).(type) {
+					case *runtimeclient.SessionSynced:
+						if !e.Restoring {
+							ready = e
+						}
+					case *runtimeclient.ConversationSyncFailed:
+						t.Fatal(e.Err)
+					}
+				}
+				if o := ready.Options; o == nil || o.Model == nil || o.Model.CurrentValue != "large" || o.Mode == nil || o.Mode.CurrentValue != tt.wantMode || o.Thought == nil || o.Thought.CurrentValue != "low" {
+					t.Fatalf("%s: restored options = %+v", restart, o)
+				}
+				var calls []string
+				data, err := os.ReadFile(f.audit)
+				if err != nil {
+					t.Fatal(err)
+				}
+				scanner := bufio.NewScanner(bytes.NewReader(data))
+				for scanner.Scan() {
+					var row struct {
+						Method string
+						Params struct{ ConfigID, ModeID, Value string }
+					}
+					if err := json.Unmarshal(scanner.Bytes(), &row); err != nil {
+						t.Fatal(err)
+					}
+					switch row.Method {
+					case "session/load":
+						calls = append(calls, "load")
+					case "session/set_mode":
+						calls = append(calls, "mode="+row.Params.ModeID)
+					case "session/set_config_option":
+						calls = append(calls, row.Params.ConfigID+"="+row.Params.Value)
+					}
+				}
+				if err := scanner.Err(); err != nil {
+					t.Fatal(err)
+				}
+				want := []string{"load", "backend-model=large"}
+				if tt.wantMode == "code" {
+					want = append(want, "mode=code")
+				}
+				want = append(want, "effort=low")
+				if !slices.Equal(calls, want) {
+					t.Fatalf("%s: calls = %v, want %v", restart, calls, want)
+				}
+			}
+		})
+	}
+}
+
+// TestInboundACPExternalModeChange 验证编辑器加载后能读写外部会话的模式。
+func TestInboundACPExternalModeChange(t *testing.T) {
+	for _, tt := range []struct {
+		id   string
+		args []string
+	}{
+		{id: "external:mode:mode"},
+		{id: "external:config:workflow", args: []string{"-config-mode"}},
+	} {
+		t.Run(tt.id, func(t *testing.T) {
+			f := newExternalFixture(t, tt.args...)
+			c := f.create(t, "default")
+			editor := startACPWire(t, f.binary, f.config)
+			var loaded acp.LoadSessionResponse
+			editor.call(t, "session/load", acp.LoadSessionRequest{
+				SessionId:  acp.SessionId(c.ID),
+				Cwd:        t.TempDir(),
+				McpServers: []acp.McpServer{},
+			}, &loaded)
+			for id, value := range map[string]string{tt.id: "code", "external:config:effort": "low", "external:config:secondary": "small"} {
+				if !slices.ContainsFunc(loaded.ConfigOptions, func(o acp.SessionConfigOption) bool {
+					return o.Select != nil && string(o.Select.Id) == id && string(o.Select.CurrentValue) == value
+				}) {
+					t.Fatalf("load response lacks %s=%s", id, value)
+				}
+			}
+			editor.call(t, "session/set_config_option", map[string]any{"sessionId": c.ID, "configId": tt.id, "value": "plan"}, nil)
+			editor.wire.next(t, "changed external mode", func(m codexWireMessage) bool {
+				if m.Method != "session/update" {
+					return false
+				}
+				u := getACPUpdate(t, m).ConfigOptionUpdate
+				return u != nil && slices.ContainsFunc(u.ConfigOptions, func(o acp.SessionConfigOption) bool {
+					return o.Select != nil && string(o.Select.Id) == tt.id && o.Select.CurrentValue == "plan"
+				})
+			})
+			audit, err := os.ReadFile(f.audit)
+			if err != nil || !strings.Contains(string(audit), `"modeId":"plan"`) && !strings.Contains(string(audit), `"value":"plan"`) {
+				t.Fatalf("missing mode change: %s (%v)", audit, err)
+			}
+		})
 	}
 }
 
@@ -1448,7 +1709,7 @@ func TestExternalSessionCLI(t *testing.T) {
 		wantErr bool
 	}{
 		{[]string{"session", "ls"}, "session ls requires a source session or --conversation", true},
-		{[]string{"session", "wait"}, "session wait requires a source session or session id", true},
+		{[]string{"session", "wait"}, "session wait requires a source session or <session-id>", true},
 		{[]string{"session", "spawn", "--agent", "codex-acp", "say hello"}, "OK", false},
 		{[]string{"session", "spawn", "--model", "codex-acp/large", "root model"}, "OK", false},
 		{[]string{"session", "spawn", "--agent", "missing", "say hello"}, "use --model / model", true},

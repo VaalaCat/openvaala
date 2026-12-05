@@ -5,12 +5,14 @@ import { MorphIcon } from "morphicons/react"
 import { motion, useIsPresent } from "motion/react"
 import type { ParseKeys } from "i18next"
 import { useTranslation } from "react-i18next"
+import { sidebarIconButtonProps } from "@/components/base/sidebar-icon-button"
 import { StatusDot } from "@/components/base/status-dot"
 import { ServerListLabel } from "@/components/server-list-label"
 import { ServerManagerDialog } from "@/components/server-manager-dialog"
 import {
   useServerConnection,
-  usePageServers,
+  useSidebarServerPool,
+  useSelectServer,
 } from "@/components/server-connection-provider"
 import { Button } from "@/components/ui/button"
 import {
@@ -28,12 +30,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip"
 import type { ConnectionState } from "@/lib/api/server-connection"
-import {
-  $activeServerURL,
-  getPageServerURL,
-  getServerDisplay,
-  connectToServer,
-} from "@/lib/api/servers"
+import { getPageServerURL, getServerDisplay } from "@/lib/api/servers"
 import { cn } from "@/lib/utils"
 import { formatWorldConnectionRoute } from "@/lib/api/world-transport"
 
@@ -70,20 +67,21 @@ export function ServerConnectionControl({
   const connection = useServerConnection()
   const { state, reason, route } = useStore(connection.$status)
   const pending = useStore(connection.$isManualReconnectPending)
-  const entries = usePageServers()
-  const activeServerURL = useStore($activeServerURL)
+  const servers = useSidebarServerPool()
+  const entries = servers.map(({ entry }) => entry)
+  const selectServer = useSelectServer()
   const isPresent = useIsPresent()
   const [menuOpen, setMenuOpen] = useState(false)
   const [managerOpen, setManagerOpen] = useState(false)
 
   const pageURL = getPageServerURL(window.location)
-  const activeURL = activeServerURL || pageURL
+  const activeURL = connection.entry.url
   const activeName = getServerDisplay(
     entries.find((s) => s.url === activeURL) ?? connection.entry
   ).name
 
   const { tone, labelKey } = connectionStatuses[state]
-  const tooltipLabel = `${activeName} · ${t(labelKey)}`
+  const tooltipLabel = `${activeName} ${t(labelKey)}`
 
   return (
     <>
@@ -107,7 +105,9 @@ export function ServerConnectionControl({
                     <Button
                       variant="ghost"
                       size="icon"
+                      {...sidebarIconButtonProps}
                       className={cn(
+                        sidebarIconButtonProps.className,
                         "relative text-ui transition-colors",
                         className
                       )}
@@ -160,24 +160,43 @@ export function ServerConnectionControl({
           >
             <DropdownMenuRadioGroup
               value={activeURL}
-              onValueChange={(url: string) =>
-                connectToServer(url, pageURL, connection)
-              }
+              onValueChange={(url) => {
+                if (url !== activeURL) selectServer(url)
+              }}
             >
-              {entries.map((server) => {
+              {servers.map((sidebarServer) => {
+                const {
+                  entry: server,
+                  state: serverState,
+                  projectListUnsupported,
+                } = sidebarServer
                 const disconnected =
                   server.url === activeURL && state === "reconnecting"
                 return (
                   <DropdownMenuRadioItem
                     key={server.url}
                     value={server.url}
+                    onClick={
+                      server.url === activeURL
+                        ? () => {
+                            if (connection.$state.get() !== "connected")
+                              connection.reconnect()
+                            else selectServer(server.url)
+                          }
+                        : undefined
+                    }
                     closeOnClick={!disconnected}
                     disabled={disconnected && pending}
                     className="text-ui"
                   >
                     <ServerListLabel
                       server={server}
-                      disconnected={disconnected}
+                      disconnected={
+                        serverState === "reconnecting" ||
+                        serverState === "unauthorized" ||
+                        serverState === "incompatible"
+                      }
+                      projectListUnsupported={projectListUnsupported}
                       route={server.url === activeURL ? route : undefined}
                     />
                   </DropdownMenuRadioItem>

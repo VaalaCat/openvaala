@@ -1,6 +1,6 @@
 import { rm, writeFile } from "node:fs/promises"
 import path from "node:path"
-import type { Locator } from "@playwright/test"
+import type { Locator, Page } from "@playwright/test"
 import {
   expect,
   expectShimmer,
@@ -13,6 +13,21 @@ import {
   startConversation,
   test,
 } from "./fixture"
+
+async function captureTypography(page: Page, name: string) {
+  const dir = process.env.OPENVAALA_WEB_FILE_ARTIFACTS
+  if (!dir) return
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme })
+    await expect(page.locator("html")).toHaveClass(
+      colorScheme === "dark" ? /dark/ : /^(?!.*dark)/
+    )
+    await page.screenshot({
+      animations: "disabled",
+      path: path.join(dir, `type-${name}-${colorScheme}.png`),
+    })
+  }
+}
 
 // 元素和它所在代码块的文字颜色：两者不同说明这段文字单独着了色
 async function getColors(element: Locator) {
@@ -1123,7 +1138,7 @@ test("process_summary_counts_tools_and_shimmers_only_while_its_group_runs", asyn
     await expect(summary).toHaveCount(1)
     await expect(title).toBeVisible()
     await expect(title.locator("[data-rotating-text-label]")).toHaveText(
-      "执行 1 次工具，思考 1 次"
+      "执行 1 次工具 思考 1 次"
     )
     await expect(
       action.locator("xpath=..").locator("[data-rotating-text-label]")
@@ -1161,6 +1176,19 @@ test("process_summary_counts_tools_and_shimmers_only_while_its_group_runs", asyn
       await expect(header).toHaveCSS("padding-right", "0px")
     }
     await expectRunningGroup()
+    await expect(
+      action
+        .locator("[data-rotating-text-character]")
+        .filter({ hasText: "执" })
+        .first()
+    ).toHaveCSS("font-size", "14px")
+    await expect(
+      action
+        .locator("[data-rotating-text-character]")
+        .filter({ hasText: "f" })
+        .first()
+    ).toHaveCSS("font-family", /JetBrains Mono/)
+    await captureTypography(page, "process")
     await page.setViewportSize({ width: 390, height: 844 })
     await expectRunningGroup()
     await page.emulateMedia({ reducedMotion: "reduce" })
@@ -1188,7 +1216,7 @@ test("process_summary_counts_tools_and_shimmers_only_while_its_group_runs", asyn
       const completedTitle = header.locator("[data-process-counts]")
       await expect(
         completedTitle.locator("[data-rotating-text-label]")
-      ).toHaveText("执行 3 次工具，思考 1 次")
+      ).toHaveText("执行 3 次工具 思考 1 次")
       await expect(completedTitle).toHaveCSS("animation-name", "none")
       for (const text of [
         "读取",
@@ -1565,7 +1593,7 @@ test("aggregate_preview_streams_without_restarting_rotation", async ({
 
     // 2. 不完整 JSON 不猜参数，完整后追加末尾路径；计数原位让出空间，已有字素不重建。
     await expect(rotationLabel).toHaveText(`准备读取 ${shortPath}`)
-    await expect(countsLabel).toHaveText("执行 1 次工具，思考 1 次")
+    await expect(countsLabel).toHaveText("执行 1 次工具 思考 1 次")
     for (const character of reasoningCharacters)
       expect(await character.evaluate((node) => node.isConnected)).toBe(true)
     expect(await firstLayer!.evaluate((node) => node.isConnected)).toBe(true)
@@ -1604,7 +1632,7 @@ test("aggregate_preview_streams_without_restarting_rotation", async ({
 
     // 3. 工具开始执行后，计数继续增加，已有字素仍是原来的节点。
     await expect(rotationLabel).toHaveText(`执行 ${command}`)
-    await expect(countsLabel).toHaveText("执行 2 次工具，思考 2 次")
+    await expect(countsLabel).toHaveText("执行 2 次工具 思考 2 次")
     for (const character of reasoningCharacters)
       if (await character.evaluate((node) => node.textContent !== "1"))
         expect(await character.evaluate((node) => node.isConnected)).toBe(true)
@@ -1634,7 +1662,7 @@ test("aggregate_preview_streams_without_restarting_rotation", async ({
 
     // 5. 刷新后只显示计数，没有动画。
     await page.reload()
-    await expect(countsLabel).toHaveText("执行 2 次工具，思考 2 次")
+    await expect(countsLabel).toHaveText("执行 2 次工具 思考 2 次")
     expect(
       await counts.evaluate(
         (node) => node.getAnimations({ subtree: true }).length
@@ -1821,6 +1849,93 @@ test("single_tool_debug_keeps_call_result_association_and_disclosure_independent
   }
 })
 
+test("file tool paths use the same typography as read_file", async ({
+  page,
+  fixture,
+}) => {
+  const files = [
+    {
+      tool: "write_file",
+      title: "写入",
+      args: { path: "style-new.txt", content: "old" },
+    },
+    {
+      tool: "edit_file",
+      title: "修改",
+      args: {
+        path: "style-new.txt",
+        edits: [{ old_text: "old", new_text: "new" }],
+      },
+    },
+    { tool: "read_file", title: "读取", args: { path: "style-new.txt" } },
+  ]
+  await fixture.replies(
+    ...files.map(({ tool, args }) => ({
+      tool,
+      arguments: JSON.stringify(args),
+    })),
+    { text: "路径样式验证完成" }
+  )
+  await fixture.openApp(page)
+  await startConversation(page, "核对文件路径样式")
+  const turn = getMessages(page).locator("[data-turn-id]")
+  await expect(turn.locator('[data-turn-status="completed"]')).toBeVisible()
+  await expandTurnProcess(turn)
+  const typography = async (title: string) => {
+    const header = turn
+      .locator("[data-item-header]")
+      .filter({ has: page.getByText(title, { exact: true }) })
+    const summary = header.locator("[data-item-summary]")
+    await expect(summary).toHaveText("style-new.txt")
+    return summary.evaluate((node) => {
+      const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT)
+      const text = walker.nextNode()
+      const { fontFamily, fontSize, lineHeight } = getComputedStyle(
+        text!.parentElement!
+      )
+      return { fontFamily, fontSize, lineHeight }
+    })
+  }
+  const read = await typography("读取")
+  for (const { title } of files.slice(0, 2))
+    expect(await typography(title), title).toEqual(read)
+  expect(read.fontFamily).toContain("JetBrains Mono")
+  await captureTypography(page, "files")
+})
+
+test("patterns and terminal parameters use code type without styling counts", async ({
+  page,
+  fixture,
+}) => {
+  const calls = [
+    ["glob", { pattern: "*.txt", path: fixture.state.workspaceDirectory }],
+    ["grep", { pattern: "readme", path: "." }],
+    [
+      "terminal_open",
+      { directory: fixture.state.workspaceDirectory, executor_id: "local" },
+    ],
+  ] as const
+  await fixture.replies(
+    ...calls.map(([tool, args]) => ({ tool, arguments: JSON.stringify(args) })),
+    { text: "查找与终端已完成" }
+  )
+  await fixture.openApp(page)
+  await startConversation(page, "核对搜索与终端参数")
+  const turn = getMessages(page).locator("[data-turn-id]").last()
+  await expect(turn.getByText("查找与终端已完成")).toBeVisible()
+  await expandTurnProcess(turn)
+  const summaries = turn.locator("[data-item-summary]")
+  for (const value of ["*.txt", "readme", "local"])
+    await expect(summaries.getByText(value, { exact: true })).toHaveCSS(
+      "font-family",
+      /JetBrains Mono/
+    )
+  await expect(
+    summaries.getByText(/\d+ 条路径|\d+ 处匹配/).first()
+  ).not.toHaveCSS("font-family", /JetBrains Mono/)
+  await captureTypography(page, "search-terminal")
+})
+
 test("tool_argument_summary_is_inline_without_tooltip", async ({
   page,
   fixture,
@@ -1917,6 +2032,7 @@ test("tool_argument_summary_is_inline_without_tooltip", async ({
     ]
     for (const item of tools)
       await expect(item.summary).toContainText(item.summaryText)
+    await captureTypography(page, "delegation")
     await page.clock.install()
     await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000))
     for (const width of [1280, 390]) {
@@ -1965,9 +2081,11 @@ test("tool_argument_summary_is_inline_without_tooltip", async ({
       ).toBe(true)
     }
 
-    // 3. 点击摘要直接展开完整实参；单独的来源链接不属于展开按钮。
+    // 3. 可跳转的路径和展开按钮分开；其他摘要仍可直接展开实参。
     for (const item of tools) {
-      await item.summary.click()
+      if (await item.summary.getByRole("button").count())
+        await item.toggle.click()
+      else await item.summary.click()
       await page.clock.runFor(300)
       await expect(item.toggle).toHaveAttribute("aria-expanded", "true")
       await expect(

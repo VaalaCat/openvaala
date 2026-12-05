@@ -485,12 +485,12 @@ func mergeOutcomes(outcomes []*HookOutcome) *HookOutcome {
 // ── 事件匹配 ──
 
 // toolNameAliases 是 matcher 里认的工具别名，对应 OpenVaala 的真名。
-var toolNameAliases = map[string]string{
-	"Bash":  "bash",
-	"Write": "apply_patch",
-	"Edit":  "apply_patch",
-	"Read":  "read_file",
-	"Agent": "spawn_agent",
+var toolNameAliases = map[string][]string{
+	"Bash":  {"bash"},
+	"Write": {"write_file", "apply_patch"},
+	"Edit":  {"edit_file", "apply_patch"},
+	"Read":  {"read_file"},
+	"Agent": {"spawn_agent"},
 }
 
 // exactNamePattern 匹配只由字母、数字、_、- 和 | 组成的 matcher。
@@ -518,8 +518,8 @@ func NewHookMatcher(pattern string) (*HookMatcher, error) {
 		matcher.names = map[string]struct{}{}
 		for _, name := range strings.Split(pattern, "|") {
 			matcher.names[name] = struct{}{}
-			if alias, ok := toolNameAliases[name]; ok {
-				matcher.names[alias] = struct{}{}
+			for _, toolName := range toolNameAliases[name] {
+				matcher.names[toolName] = struct{}{}
 			}
 		}
 	default:

@@ -1,14 +1,11 @@
+import { SummaryParts } from "@/components/base/summary-parts"
 import { useTranslation } from "react-i18next"
 import { OverflowTooltip } from "@/components/base/overflow-tooltip"
 import { SessionLink } from "@/components/conversation/session-link"
 import { ToolCard, ToolMeta } from "@/components/conversation/tool-call-view"
 import type { AgentInfo } from "@/lib/api/protocol.gen"
 import type { ToolRendererProps } from "@/lib/item-renderers"
-import {
-  getStringField,
-  getToolArgumentPreview,
-  parseAgentOptionGroups,
-} from "@/lib/tool-arguments"
+import { getStringField, parseAgentOptionGroups } from "@/lib/tool-arguments"
 import { formatModelRef } from "@/lib/utils"
 
 // 列出 Agent 的名称、类型、默认模型和说明。
@@ -19,7 +16,7 @@ export function AgentDefinitionList({ agents }: { agents: AgentInfo[] }) {
     <ul className="min-w-0 divide-y">
       {agents.map((agent) => (
         <li key={agent.name} className="flex min-w-0 flex-col gap-1 py-2">
-          <OverflowTooltip className="truncate text-table">
+          <OverflowTooltip className="truncate text-code">
             {agent.name}
           </OverflowTooltip>
           <ToolMeta
@@ -28,7 +25,7 @@ export function AgentDefinitionList({ agents }: { agents: AgentInfo[] }) {
                 ? t("settings.agents.native")
                 : agent.type?.toUpperCase(),
               agent.default_model && (
-                <OverflowTooltip className="block max-w-48 truncate">
+                <OverflowTooltip className="block max-w-48 truncate text-code">
                   {formatModelRef(agent.default_model)}
                 </OverflowTooltip>
               ),
@@ -78,7 +75,6 @@ export function GetAgentOptionsTool(props: ToolRendererProps) {
   const { t } = useTranslation()
   const {
     arguments: { value },
-    call,
     result,
     sync,
   } = props
@@ -91,7 +87,6 @@ export function GetAgentOptionsTool(props: ToolRendererProps) {
   return (
     <ToolCard
       {...props}
-      argumentSummary={getToolArgumentPreview(call.name, value)}
       target={sessionID && <SessionLink sync={sync} sessionID={sessionID} />}
       resultSummary={
         groups &&
@@ -106,15 +101,20 @@ export function GetAgentOptionsTool(props: ToolRendererProps) {
               className="flex flex-col gap-1 py-2"
             >
               <OverflowTooltip className="truncate text-table">
-                {group.label || group.id}
+                {group.label || <span className="text-code">{group.id}</span>}
               </OverflowTooltip>
               <ul className="min-w-0 pl-2 text-caption color-subtle">
                 {group.options?.map((option) => (
                   <li key={option.value} className="wrap-anywhere">
-                    {option.label || option.value}
-                    {option.value === group.current_value && (
-                      <> · {t("conversation.tool.options.selected")}</>
-                    )}
+                    <SummaryParts
+                      parts={[
+                        option.label || (
+                          <span className="text-code">{option.value}</span>
+                        ),
+                        option.value === group.current_value &&
+                          t("conversation.tool.options.selected"),
+                      ]}
+                    />
                     {option.description && <> — {option.description}</>}
                   </li>
                 ))}
@@ -133,7 +133,6 @@ export function ChangeAgentTool(props: ToolRendererProps) {
   const { t } = useTranslation()
   const {
     arguments: { value },
-    call,
     state,
     sync,
   } = props
@@ -141,7 +140,6 @@ export function ChangeAgentTool(props: ToolRendererProps) {
   return (
     <ToolCard
       {...props}
-      argumentSummary={getToolArgumentPreview(call.name, value)}
       target={sessionID && <SessionLink sync={sync} sessionID={sessionID} />}
       displayedArguments={["session_id"]}
       resultSummary={state === "succeeded" && t("conversation.tool.completed")}

@@ -18,9 +18,20 @@
 
 :root {
   color-scheme: light;
+  --text-accent: #5c78e2;
+  --project-row-focused: color-mix(in srgb, var(--foreground) 12%, var(--background));
+  --git-created: #669f59;
+  --git-modified: #a48819;
+  --git-renamed: #5c78e2;
+  --git-deleted: #d36151;
   --background: oklch(1 0 0);
+  /* 文字按对比度从高到低：正文和交互高亮、组名与未选中对话标题、其他次要文字、时间和说明。 */
   --foreground: oklch(0.147 0.004 49.25);
+  --foreground-supporting: oklch(0.391 0.002 68);
+  /* 文件导航等次级列表的主标签，对齐 Zed text.muted；说明文字仍用 --muted-foreground。 */
+  --foreground-muted: oklch(0.461079 0.003196 286.274);
   --foreground-subtle: rgb(113 113 113);
+  --muted-foreground: rgb(135 135 135);
   --card: oklch(1 0 0);
   --card-foreground: oklch(0.147 0.004 49.25);
   --popover: oklch(1 0 0);
@@ -30,7 +41,6 @@
   --secondary: oklch(0.97 0.001 106.424);
   --secondary-foreground: oklch(0.216 0.006 56.043);
   --muted: oklch(0.97 0.001 106.424);
-  --muted-foreground: rgb(135 135 135);
   --accent: oklch(0.955 0.002 106.424);
   --accent-foreground: oklch(0.216 0.006 56.043);
   --destructive: oklch(0.54 0.22 27.325);
@@ -65,9 +75,17 @@
 
 .dark {
   color-scheme: dark;
+  --text-accent: #74ade8;
+  --git-created: #a1c181;
+  --git-modified: #dec184;
+  --git-renamed: #74ade8;
+  --git-deleted: #d07277;
   --background: oklch(0.147 0.004 49.25);
   --foreground: oklch(0.985 0.001 106.423);
+  --foreground-supporting: oklch(0.817 0 0);
+  --foreground-muted: oklch(0.753312 0.019793 265.943);
   --foreground-subtle: rgb(161 161 161);
+  --muted-foreground: rgb(135 135 135);
   --card: oklch(0.216 0.006 56.043);
   --card-foreground: oklch(0.985 0.001 106.423);
   --popover: oklch(0.24 0.006 56.043);
@@ -77,7 +95,6 @@
   --secondary: oklch(0.268 0.007 34.298);
   --secondary-foreground: oklch(0.985 0.001 106.423);
   --muted: oklch(0.268 0.007 34.298);
-  --muted-foreground: rgb(135 135 135);
   --accent: oklch(0.29 0.007 56.043);
   --accent-foreground: oklch(0.985 0.001 106.423);
   --destructive: oklch(0.704 0.191 22.216);
@@ -147,6 +164,7 @@
   --color-card-foreground: var(--card-foreground);
   --color-card: var(--card);
   --color-foreground: var(--foreground);
+  --color-foreground-muted: var(--foreground-muted);
   --color-background: var(--background);
   --radius-sm: calc(var(--radius) * 0.6);
   --radius-md: calc(var(--radius) * 0.8);
@@ -165,10 +183,54 @@
     @apply bg-background text-foreground;
   }
   html {
-    @apply font-serif;
+    @apply bg-background font-serif;
     overscroll-behavior: none;
   }
 }
+
+/* outline 按钮可独立浮在内容上；输入边线的半透明色不能作为按钮表面。 */
+.dark .group\/button[class~="dark:bg-input/30"] {
+  background-color: var(--popover);
+}
+.dark .group\/button[class~="dark:bg-input/30"]:is(:hover, [aria-expanded="true"]) {
+  background-color: var(--muted);
+}
+
+/* 评论框获得焦点时，保留文件、diff 或回复中正在评论的那段文字。 */
+@property --reference-flash {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: 0%;
+}
+:root { --reference-flash-color: color-mix(in srgb, var(--info) 32%, transparent); }
+::highlight(reference-source) {background-color:color-mix(in srgb,var(--info) var(--reference-flash),transparent)}
+.cm-line.reference-source-line {animation:reference-source-line 1.8s ease-out;}
+@keyframes reference-source-line {0%,55% {background-color:var(--reference-flash-color)} to {background-color:transparent}}
+::highlight(reference-selection) {
+  background-color: var(--reference-flash-color);
+}
+
+/* 固定的应用框和挂在 body 下的手机左栏各自预留系统安全区。 */
+:root { --safe-area-bottom: env(safe-area-inset-bottom, 0px); }
+#root,
+.app-viewport,
+[data-sidebar="sidebar"][data-mobile="true"] {
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
+    max(0px, calc(var(--safe-area-bottom) - var(--viewport-covered-bottom, 0px))) env(safe-area-inset-left, 0px);
+}
+.app-viewport [data-slot="sidebar-container"][data-side="left"] {
+  left: env(safe-area-inset-left, 0px);
+  padding-block: env(safe-area-inset-top, 0px) env(safe-area-inset-bottom, 0px);
+}
+
+[data-keyboard-overlay]
+  :is(.app-viewport, [data-sidebar="sidebar"][data-mobile="true"]) {
+  padding-bottom: max(
+    var(--safe-area-bottom),
+    var(--keyboard-inset-height, env(keyboard-inset-height, 0px))
+  );
+}
+
 :root {
   --appearance-body: "Noto Serif Variable", serif;
   --appearance-heading: "JetBrains Mono Variable", monospace;
@@ -254,6 +316,9 @@
   font-variant-numeric: tabular-nums;
 }
 @utility text-link {
+  &:is(button:not(:disabled), a[href]) {
+    cursor: pointer;
+  }
   @apply underline decoration-solid decoration-1 underline-offset-2;
   @variant hover {
     color: var(--link-interaction-color, var(--primary));
@@ -290,6 +355,9 @@
 }
 @utility color-subtle {
   color: var(--foreground-subtle);
+}
+@utility color-supporting {
+  color: var(--foreground-supporting);
 }
 @utility color-primary {
   color: var(--primary);
@@ -332,6 +400,19 @@
 }
 .markdown-view > :not(:first-child) {
   margin-block-start: var(--reading-paragraph-spacing, 12px);
+}
+.markdown-view [data-streamdown="table-wrapper"] {
+  @apply gap-1 border-0 bg-transparent p-0;
+}
+[data-streamdown="table"] {
+  white-space: nowrap;
+}
+/* 普通表格和全屏表格的图标按钮沿用代码块复制按钮的尺寸与交互色。 */
+[data-streamdown="table-wrapper"] button:has(> svg) {
+  @apply inline-flex size-7 items-center justify-center rounded-none color-muted hover:bg-muted hover:text-foreground focus-visible:outline-ring dark:hover:bg-muted/50;
+}
+[data-streamdown="table-wrapper"] button > svg {
+  @apply size-4;
 }
 .json-row {
   min-height: var(--code-line-height, 20px);
@@ -609,27 +690,208 @@
   ) {
   translate: none;
 }
-/* 会话选中态持续保留，悬停背景比选中背景更轻。 */
-.conversation-list-button {
-  transition:
-    width 200ms ease,
-    height 200ms ease,
-    padding 200ms ease,
-    background-color 120ms ease;
+/* 区段头、项目组头和对话行的末尾共用一条对齐线。 */
+:is(
+  .conversation-list-section-heading,
+  .project-header,
+  .conversation-list-row
+) {
+  padding-inline-end: --spacing(1);
 }
-.conversation-list-title {
-  transition: color 120ms ease;
+
+/* 侧栏里的文字不抢占指针，输入框仍保留文本选择。 */
+:is([data-sidebar="sidebar"], .sidebar-agents-tree) {
+  cursor: default;
+  user-select: none;
+
+  :is(button, a[href], [role="button"], [role="link"]):where(
+    :not([data-sidebar="rail"])
+  ) {
+    cursor: pointer;
+  }
 }
-.conversation-list-button:hover,
-.conversation-list-button:focus-visible {
-  background-color: color-mix(in oklch, var(--sidebar-accent) 60%, transparent);
+:is([data-sidebar="sidebar"], .sidebar-agents-tree, .sidebar-action-menu)
+  :is(:disabled, [aria-disabled="true"], [data-disabled]) {
+  cursor: default;
 }
-.conversation-list-button[data-active] {
-  background-color: var(--sidebar-accent);
+[data-sidebar="sidebar"] :is(input, textarea) {
+  cursor: text;
+  user-select: text;
 }
-.conversation-list-button:is(:hover, :focus-visible, [data-active])
+[data-sidebar="rail"] {
+  cursor: col-resize;
+}
+.sidebar-action-menu
+  :is([role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]):not(
+    [data-disabled],
+    [aria-disabled="true"]
+  ) {
+  cursor: pointer;
+}
+
+/* 图标保留 32px 命中区，状态底色和焦点框共用 24px 直角方块。 */
+.sidebar-icon-button {
+  @apply relative isolate size-8 cursor-pointer touch-manipulation;
+  background-color: transparent;
+  translate: none;
+  -webkit-tap-highlight-color: transparent;
+
+  &::before {
+    @apply pointer-events-none absolute inset-0 -z-10 m-auto size-6 content-[''];
+  }
+  &:focus-visible {
+    border-color: transparent;
+    box-shadow: none;
+    outline: none;
+
+    &::before {
+      outline: 1px solid var(--sidebar-ring);
+      outline-offset: -1px;
+    }
+  }
+  &:not(:disabled, [aria-disabled="true"], [data-disabled]) {
+    @media (hover: hover) {
+      &:hover::before {
+        background-color: color-mix(
+          in oklch,
+          var(--sidebar-accent),
+          var(--sidebar-accent-foreground) 4%
+        );
+      }
+    }
+    &:is(:active, [data-touch-pressed], [aria-expanded="true"])::before {
+      background-color: color-mix(
+        in oklch,
+        var(--sidebar-accent),
+        var(--sidebar-accent-foreground) 9%
+      );
+    }
+    &:is(:hover, :active, [data-touch-pressed], [aria-expanded="true"]) {
+      color: var(--sidebar-accent-foreground);
+    }
+  }
+}
+.sidebar-icon-button:is(:disabled, [aria-disabled="true"], [data-disabled]) {
+  cursor: default;
+}
+.sidebar-icon-button[data-sidebar="trigger"] {
+  @apply md:size-7;
+}
+
+/* 单行对话的命中区到行末；两行对话和组头在外侧多留 4px。 */
+.conversation-list-row.conversation-list-row-compact {
+  margin-inline-end: --spacing(1);
+  padding-inline-end: 0;
+}
+
+/* 按钮角标位于按钮自身的逻辑末端。 */
+button:has(> .button-corner-indicator) {
+  position: relative;
+}
+
+.button-corner-indicator {
+  @apply pointer-events-none absolute end-1 top-1 size-1 rounded-full bg-current color-subtle;
+}
+
+/* 对话选中态持续保留，悬停背景比选中背景更轻。 */
+.conversation-list-row {
+  transition: background-color 120ms ease;
+  /* 时间和按钮共用固定列；只换显示内容，不挪动标题或按钮。 */
+  @media (width >= 48rem) and (not (pointer: coarse)) {
+    --conversation-action-visibility: hidden;
+    --conversation-time-display: block;
+  }
+  &:is(
+    :hover,
+    :focus-within,
+    :has(.conversation-list-action[aria-expanded="true"])
+  ) {
+    background-color: color-mix(
+      in oklch,
+      var(--sidebar-accent) 60%,
+      transparent
+    );
+    --conversation-action-visibility: visible;
+    --conversation-time-visibility: hidden;
+  }
+  &:has(.conversation-list-button[data-active]) {
+    background-color: var(--sidebar-accent);
+  }
+  .conversation-list-button {
+    background-color: transparent;
+  }
+  .conversation-list-action {
+    grid-area: 1 / 2;
+    justify-self: end;
+    & > svg {
+      visibility: var(--conversation-action-visibility, visible);
+    }
+  }
+  .conversation-list-time {
+    grid-area: 1 / 2;
+    justify-self: end;
+    margin-inline-end: --spacing(1);
+    display: var(--conversation-time-display, none);
+    visibility: var(--conversation-time-visibility, visible);
+  }
+}
+
+.conversation-search-row:is(:hover, :focus-within, :has([aria-current="page"]))
   .conversation-list-title {
   color: var(--foreground);
+}
+
+/* 模型下拉和对话搜索共用搜索框和选项的留白。 */
+[data-slot="input-group"].popup-search-field {
+  @apply mx-1 mt-1 h-8 w-auto shrink-0 border-input/30 bg-input/30 shadow-none;
+}
+
+[data-slot="input-group"].popup-search-field:focus-within {
+  @apply border-input/30 ring-0;
+}
+
+.popup-search-results {
+  @apply px-1;
+}
+
+.popup-search-option {
+  @apply border-0 ps-2;
+}
+
+/* 侧栏提示沿用显示设置和搜索浮层的底色、描边与阴影。 */
+[data-slot="tooltip-content"].sidebar-tooltip {
+  @apply flex-col items-stretch gap-1 rounded-none bg-popover p-2 text-popover-foreground shadow-md ring-1 ring-foreground/10;
+  max-width: min(--spacing(80), var(--available-width));
+
+  > [data-side] {
+    display: none;
+  }
+}
+
+/* 拖动占位覆盖组头全宽，插入线居中于组间空白。 */
+[data-project-dragging] > .project-header {
+  background-color: var(--sidebar-accent);
+}
+[data-project-insertion]::after {
+  @apply pointer-events-none absolute start-8 end-1 h-0.5 bg-ring content-[''];
+}
+[data-project-insertion="before"]::after {
+  top: calc(--spacing(-1) - 1px);
+}
+[data-project-insertion="after"]::after {
+  bottom: calc(--spacing(-1) - 1px);
+}
+/* 项目按钮保留键盘焦点和菜单打开态；触屏不隐藏。 */
+@media (width >= 48rem) and (not (pointer: coarse)) {
+  .project-header:not(
+      :hover,
+      :focus-within,
+      :has([aria-expanded="true"].project-action)
+    )
+    .project-action
+    > svg {
+    visibility: hidden;
+  }
 }
 
 /* Base UI 的嵌套模态框共用最外层遮罩。让被覆盖的父框也在这层遮罩下面。 */
@@ -754,6 +1016,10 @@ textarea,
     )::-webkit-scrollbar {
       width: 8px;
       height: 8px;
+    }
+    [data-scroll-density="thin"]::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
     }
     ::-webkit-scrollbar-track,
     ::-webkit-scrollbar-corner {

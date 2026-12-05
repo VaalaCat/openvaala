@@ -24,6 +24,8 @@ type globalSubscription[T any] struct {
 	retryTimer     *time.Timer
 	failedAttempts int
 	cancelRequest  context.CancelFunc
+	// unsubscribeDone 在最近一次退订任务结束时关闭。
+	unsubscribeDone <-chan struct{}
 }
 
 // globalSubscriptionOpt 指定一种全局订阅的协议方法和交付给调用方的事件，构造后只读。
@@ -68,6 +70,31 @@ func (s *globalSubscription[T]) handleSubscribeRequested(ctx context.Context, in
 	input.reply <- struct{}{}
 }
 
+// handleUnsubscribeRequested 清除全局订阅意图和重试，已连接时发送退订请求。
+func (s *globalSubscription[T]) handleUnsubscribeRequested(ctx context.Context, reply chan<- error) {
+	// 1. 停止恢复、重试及正在进行的订阅。
+	s.wants = false
+	s.reset()
+	s.failedAttempts = 0
+	// 2. 已断线时直接回复；在线时依次退订。
+	connection := s.client.connection
+	if connection == nil || connection.isClosed() {
+		reply <- nil
+		return
+	}
+	previousDone, done := s.unsubscribeDone, make(chan struct{})
+	s.unsubscribeDone = done
+	s.client.tasks.Go(func() {
+		defer close(done)
+		if previousDone != nil {
+			<-previousDone
+		}
+		requestCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+		defer cancel()
+		reply <- connection.call(requestCtx, s.opt.UnsubscribeMethod, &runtimeprotocol.EmptyParams{}, nil)
+	})
+}
+
 // handleConnectionLost 当前连接断开：作废本连接的订阅，已启用时交付未知状态。
 func (s *globalSubscription[T]) handleConnectionLost(ctx context.Context, reason error) {
 	s.reset()
@@ -102,10 +129,14 @@ func (s *globalSubscription[T]) start(ctx context.Context) {
 	generation, connection := s.generation, c.connection
 	requestCtx, cancel := context.WithTimeout(ctx, dialTimeout)
 	s.cancelRequest = cancel
-	// 2. 重试先清理可能残留的旧订阅，再订阅；请求不占用事件循环。
+	// 2. 等待正在进行的退订后订阅；重试先清理可能残留的旧订阅。
 	retry := s.failedAttempts > 0
+	unsubscribeDone := s.unsubscribeDone
 	c.tasks.Go(func() {
 		defer cancel()
+		if unsubscribeDone != nil {
+			<-unsubscribeDone
+		}
 		var result T
 		var err error
 		if retry {

@@ -13,6 +13,7 @@ import (
 
 // TestTurnQueryAndMutationSetGetAndList 检查 Turn 保存、读取及 Session 内分页。
 func TestTurnQueryAndMutationSetGetAndList(t *testing.T) {
+	t.Parallel()
 	// 1. 准备 Key 与写入时间升降序样例。
 	tests := []struct {
 		name    string
@@ -135,6 +136,7 @@ func TestTurnQueryAndMutationSetGetAndList(t *testing.T) {
 
 // TestGetSessionUsage 检查 Session 用量汇总。
 func TestGetSessionUsage(t *testing.T) {
+	t.Parallel()
 	// 1. 准备空用量、多页 Turn 及另一 Session 的用量。
 	usageOf := func(input, output int) defs.TokenUsage {
 		return defs.TokenUsage{

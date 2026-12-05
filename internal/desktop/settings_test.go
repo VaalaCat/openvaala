@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -14,9 +15,106 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/hook"
+	"github.com/VaalaCat/openvaala/pkg/runtime"
+	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/skill"
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
+
+// TestProjectWriteAfterDialogDismissal 检查关闭弹窗后完成的项目改名或删除仍会更新侧栏。
+func TestProjectWriteAfterDialogDismissal(t *testing.T) {
+	for _, tc := range []struct{ kind, want string }{
+		{"rename-project", "Renamed project"},
+		{"delete-project", ""},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.Language = "en"
+			d.window = &mygo.Window{}
+			server := d.serverConnection
+			project := runtimeprotocol.Project{Name: "Old project", ExecutorID: "local", Directory: "/project"}
+			client := &projectRefreshClient{}
+			if tc.want != "" {
+				updated := project
+				updated.Name = tc.want
+				client.projects = []runtimeprotocol.Project{updated}
+			}
+			server.client = client
+			server.projects = []runtimeprotocol.Project{project}
+			location := defs.WorkLocation{ExecutorID: project.ExecutorID, Directory: project.Directory}
+			server.projectPages = map[defs.WorkLocation]*sidebarConversationPage{location: {loaded: true}}
+			request := confirmation{Kind: tc.kind, Server: server, Location: location, Name: project.Name}
+			d.confirm, d.confirmOpen, d.confirmPending, d.confirmRequest = request, true, true, 1
+			tester := ui.NewTester(func(c *ui.Context) {
+				d.applyAppearance(c)
+				d.sidebarView(c)
+				d.confirmationView(c)
+			}, 860, 600)
+			tester.Key(0, ui.KeyEscape)
+			if d.confirmOpen || !tester.HasText(project.Name) {
+				t.Fatalf("expected closed dialog and old project while waiting: %v", tester.Texts())
+			}
+			// 无头测试直接交付窗口回调，再交付刷新请求读取的项目。
+			d.handleConfirmationWriteResult(server, request, 1, d.foregroundRequest, nil)
+			d.tasks.Wait()
+			if !client.listed || server.projectPages[location] != nil {
+				t.Fatal("successful write did not refresh projects and invalidate the project page")
+			}
+			d.handleSidebarProjects(server, server.projectsRequest, client.projects, nil)
+			tester.Frame()
+			if d.confirmOpen || tester.HasText(project.Name) || tc.want != "" && !tester.HasText(tc.want) {
+				t.Fatalf("sidebar did not reflect successful write: %v", tester.Texts())
+			}
+		})
+	}
+}
+
+type projectRefreshClient struct {
+	conversationListClient
+	projects []runtimeprotocol.Project
+	listed   bool
+}
+
+func (c *projectRefreshClient) ListProjects(context.Context, string) ([]runtimeprotocol.Project, error) {
+	c.listed = true
+	return c.projects, nil
+}
+
+// TestGeneralSettingsProcessAggregation 检查通用设置各开关独立生效并立即保存。
+func TestGeneralSettingsProcessAggregation(t *testing.T) {
+	for _, tt := range []struct {
+		label string
+		want  processAggregation
+	}{
+		{"思考", processAggregation{Tools: true, SubagentMessages: true}},
+		{"工具调用", processAggregation{Reasoning: true, SubagentMessages: true}},
+		{"中途回复", processAggregation{Reasoning: true, Tools: true, ProgressReplies: true, SubagentMessages: true}},
+		{"子 Agent 来信", processAggregation{Reasoning: true, Tools: true}},
+	} {
+		t.Run(tt.label, func(t *testing.T) {
+			d := testDesktop()
+			d.preferencesPath = filepath.Join(t.TempDir(), "preferences.json")
+			tester := ui.NewTester(func(c *ui.Context) {
+				d.applyAppearance(c)
+				ui.Column(c).Fill().Children(func() { d.generalSettingsView(c) })
+			}, 760, 940)
+			if err := tester.Click("聚合" + tt.label); err != nil {
+				t.Fatal(err)
+			}
+			if got := d.preferences.ProcessAggregation; got != tt.want {
+				t.Fatalf("settings changed to %+v, want %+v", got, tt.want)
+			}
+			reloaded := Desktop{preferencesPath: d.preferencesPath}
+			if err := reloaded.loadPreferences(); err != nil {
+				t.Fatal(err)
+			}
+			if got := reloaded.preferences.ProcessAggregation; got != tt.want {
+				t.Fatalf("saved %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
 
 // TestNavigateWorkspace 检查进入设置页时右 Dock 暂时收起、侧栏暂时显示，回到对话后各自恢复；临时状态不写进偏好文件，原本的开关状态不被改动。
 func TestNavigateWorkspace(t *testing.T) {
@@ -117,7 +215,8 @@ func TestSettingsNavigation(t *testing.T) {
 	} {
 		t.Run(tt.page, func(t *testing.T) {
 			d := testDesktop()
-			d.conversations = []dao.ConversationListEntry{{Conversation: defs.Conversation{ID: "c1", Title: "侧栏对话"}}}
+			d.preferences.SidebarView = "time"
+			d.timePage = &sidebarConversationPage{loaded: true, entries: []dao.ConversationListEntry{{Conversation: defs.Conversation{ID: "c1", Title: "侧栏对话"}}}}
 			d.page = tt.page
 			tester := ui.NewTester(d.view, 1280, 820)
 			tester.SetLocale("zh-Hans")
@@ -135,7 +234,8 @@ func TestSettingsNavigation(t *testing.T) {
 	for _, leave := range []string{"back button", "escape"} {
 		t.Run(leave, func(t *testing.T) {
 			d := testDesktop()
-			d.conversations = []dao.ConversationListEntry{{Conversation: defs.Conversation{ID: "c1", Title: "侧栏对话"}}}
+			d.preferences.SidebarView = "time"
+			d.timePage = &sidebarConversationPage{loaded: true, entries: []dao.ConversationListEntry{{Conversation: defs.Conversation{ID: "c1", Title: "侧栏对话"}}}}
 			d.page = "general"
 			tester := ui.NewTester(d.view, 1280, 820)
 			tester.SetLocale("zh-Hans")
@@ -343,7 +443,7 @@ func TestExecutorSettingsSSHForm(t *testing.T) {
 	// 3. 测试通过反馈在表单原位展示；点已有 SSH 项进入编辑态后底部出现删除按钮。
 	d.executorTestSuccess = "/home/coder/workspace"
 	tester.Frame()
-	if !tester.HasText("已连接 · /home/coder/workspace") {
+	if !tester.HasText("已连接：/home/coder/workspace") {
 		t.Fatalf("test success message missing in %q", tester.Texts())
 	}
 	d.executorDraft = nil
@@ -393,6 +493,96 @@ func TestKeyValueRowDeletion(t *testing.T) {
 			tester.Key(0, ui.KeyEnter)
 			if !tester.Focused(d.t(tt.addLabel)) {
 				t.Fatalf("expected focus on %s after removing the last row", d.t(tt.addLabel))
+			}
+		})
+	}
+}
+
+// settingsModelClient 将设置更新后的目录返回给实际请求的 Session。
+type settingsModelClient struct{ sidebarReleaseClient }
+
+func (*settingsModelClient) SetAgent(context.Context, defs.AgentConfig) (runtime.SetDefinitionsResult, error) {
+	return runtime.SetDefinitionsResult{}, nil
+}
+func (*settingsModelClient) SetProvider(context.Context, defs.ProviderConfig, defs.ModelRef) (runtime.SetDefinitionsResult, error) {
+	return runtime.SetDefinitionsResult{}, nil
+}
+func (*settingsModelClient) ReloadConfig(context.Context) (runtime.SetDefinitionsResult, error) {
+	return runtime.SetDefinitionsResult{}, nil
+}
+func (*settingsModelClient) ListProviders(context.Context) ([]defs.ProviderConfig, defs.ModelRef, defs.ModelDefaults, error) {
+	return nil, defs.ModelRef{}, defs.ModelDefaults{}, nil
+}
+func (*settingsModelClient) ListModels(_ context.Context, r *runtime.ListModelsRequest) (runtime.ModelList, error) {
+	return runtime.ModelList{Models: []*defs.ModelDefinition{{DisplayName: "new for " + string(r.SessionID)}}}, nil
+}
+
+// TestSettingsRefreshRootModels 在子标签进入设置保存或重载，回主标签后看到更新的目录。
+func TestSettingsRefreshRootModels(t *testing.T) {
+	for _, action := range []string{"provider", "agent", "configuration"} {
+		t.Run(action, func(t *testing.T) {
+			d := testDesktop()
+			openIdleConversation(d, "")
+			d.workspace.sessionInfos[0].Session.AgentName = "main"
+			d.openSessionTab(d.workspace, d.workspace.layout, "review")
+			win := &testUpdateWindow{&mygo.Window{}, make(chan func(), 16)}
+			d.window = win
+			d.client = &settingsModelClient{}
+			switch action {
+			case "provider":
+				d.providerDraft = providerToDraft(defs.ProviderConfig{ID: "p", Protocol: "openai_chat", BaseURL: "https://example.org"})
+				d.saveProvider()
+			case "agent":
+				d.setAgentDraft(defs.AgentConfig{Name: "main"}, "main")
+				d.saveAgentSettings(d.agentDraft)
+			default:
+				d.reloadConfiguration()
+			}
+			for range 2 {
+				d.tasks.Wait()
+				win.dispatch()
+			}
+			d.openSessionTab(d.workspace, d.workspace.layout, "root")
+			models := d.getSelectedSessionTab().composer.models.Models
+			if len(models) != 1 || models[0].DisplayName != "new for root" {
+				t.Fatalf("根标签模型目录：%v", models)
+			}
+		})
+	}
+}
+
+// TestDeleteBackgroundWorkspace 删除离开的会话后退出不再提示该会话的草稿，失败时保留草稿和布局。
+func TestDeleteBackgroundWorkspace(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		t.Run(fmt.Sprint("failed=", failed), func(t *testing.T) {
+			d := testDesktop()
+			server := d.serverConnection
+			openIdleConversation(d, "")
+			a := d.workspace
+			d.displayConversation(a, server)
+			a.getRootSessionTab().composer.draft = &conversationDraft{Content: replaceDraftText(nil, "draft")}
+			b := newDesktopConversation(readingTarget{server: server, ConversationID: "B", SessionID: "root-B"}, defs.Conversation{ID: "B", RootSessionID: "root-B"})
+			d.displayConversation(b, server)
+			d.preferencesPath = filepath.Join(t.TempDir(), "preferences.json")
+			if err := d.savePreferences(); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			if failed {
+				err = fmt.Errorf("delete failed")
+			}
+			d.handleConfirmationWriteResult(server, confirmation{Kind: "delete-conversation", Conversation: a.record, Server: server}, 0, 0, err)
+			if d.isUnsavedWorkPresent() != failed {
+				t.Fatal("退出时草稿状态不对")
+			}
+			restored := testDesktop()
+			restored.preferencesPath = d.preferencesPath
+			if err := restored.loadPreferences(); err != nil {
+				t.Fatal(err)
+			}
+			_, ok := restored.preferences.ConversationLayouts[server.serverID][a.record.ID]
+			if ok != failed {
+				t.Fatal("磁盘布局状态不对")
 			}
 		})
 	}

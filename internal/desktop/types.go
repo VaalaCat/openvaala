@@ -2,27 +2,203 @@ package desktop
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/VaalaCat/mygo-kit"
+	"github.com/VaalaCat/openvaala/internal/cli"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
+	"github.com/VaalaCat/openvaala/pkg/conversation"
+	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
+	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
+	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/VaalaCat/openvaala/pkg/storage"
+	"github.com/VaalaCat/openvaala/pkg/world"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 )
 
-// ---- Desktop 阅读与编辑目标 ----
+// ---- Session 阅读请求 ----
 
 type readingTarget struct {
-	ServerID       string
+	server         *serverConnection
 	ConversationID defs.ConversationID
 	SessionID      defs.SessionID
 	Request        uint64
 }
+
+// ---- Desktop 对话与分屏状态 ----
+
+// desktopConversation 持有对话共享信息和中间区布局。
+type desktopConversation struct {
+	server         *serverConnection
+	record         defs.Conversation
+	sessionInfos   []runtime.SessionRuntimeInfo
+	layout         *desktopPane
+	selectedPane   *desktopPane // 最近进入的组。
+	lastSessionTab *sessionTab  // 切到终端时继续供会话面板使用。
+	layoutChanged  bool
+}
+
+// desktopPane 是分屏树的节点；分支持有方向、百分比和两个节点，叶子持有标签及选中项。
+type desktopPane struct {
+	direction        kit.SplitDirection
+	ratio            float32
+	first, second    *desktopPane
+	tabs             []desktopTab
+	selectedTabIndex int
+}
+
+type desktopTab interface{ isDesktopTab() }
+
+// ---- Session 阅读状态 ----
+
+// sessionTab 接收一个会话的订阅、分页结果及阅读操作。
+type sessionTab struct {
+	files                 sessionFiles
+	workspace             *desktopConversation
+	readingCtx            context.Context
+	cancelReading         context.CancelFunc
+	openDone              <-chan struct{}
+	sessionID             defs.SessionID
+	readingRequest        uint64
+	composer              *sessionComposer
+	externalOptions       *defs.ExternalOptions
+	externalCommands      []defs.ExternalCommand
+	externalCapabilities  *defs.ExternalCapabilities
+	items                 []viewItem
+	toolProgress          map[string]string
+	pendingInputs         session.SessionPendingInputs
+	turns                 map[defs.TurnID]defs.Turn
+	readingReady          bool
+	historyPageSeams      map[defs.ItemID]bool
+	itemCursor            storage.Ordinal
+	historyRestoring      bool
+	historyLoading        bool
+	historyError          error
+	replyJump             *defs.ReferenceContent
+	replyLocated          bool
+	messageList           *ui.ListState
+	messageViewport       ui.Rect
+	itemExpanded          map[string]bool
+	inspectedItem         string
+	inspectedTurn         defs.TurnID
+	inspectedJSONTab      int
+	contextJSONTab        int
+	contextUsage          *runtime.SessionContextUsage
+	sessionDetails        *conversation.SessionDetails
+	contextLoading        bool
+	sessionDetailsLoading bool
+	turnsLoading          bool
+	turnList              *ui.ListState
+	detailsError          error
+	sessionDetailsOpen    bool
+	turnCursor            dao.RecordCursor[defs.TurnID]
+	turnIDs               []defs.TurnID
+	messageMenuItem       viewItem
+	turnJumpRequested     defs.TurnID
+	backgroundExpanded    bool
+}
+
+// ---- Session 文件面板 ----
+
+type sessionFiles struct {
+	treePercent    float32
+	selectedPath   string
+	selectedChange bool
+	directories    map[string]*fileDirectory // 已展开的层；收起即移除。
+	status         runtime.GitStatusResult
+	statusError    error
+	statusRequest  uint64
+}
+type fileDirectory struct {
+	result  runtime.ListFilesResult
+	err     error
+	loading bool
+}
+
+// ---- 工作区文件标签 ----
+
+type fileTab struct {
+	referencePointer referencePointer
+	workspace        *desktopConversation
+	location         defs.FileLocation
+	state            editor.State
+	referenceLines   *editor.LineBackground
+	referenceSince   time.Time
+	disk             runtime.ReadFileResult // 最近已接受的磁盘基线。
+	image            ui.ImageSource
+	preview          kit.ImagePreviewState
+	conflict         *runtime.ReadFileResult
+	comparison       *editor.DiffState
+	loaded, busy     bool
+	err              error
+	checkedVersion   uint64
+	dirty            bool
+}
+type diffTab struct {
+	workspace   *desktopConversation
+	location    defs.FileLocation
+	change      runtime.GitFileChange
+	state       *editor.DiffState
+	unavailable string
+	cwd         string // 此次 git/status 的工作目录；恢复布局后由首次读取确定。
+	err         error
+	request     uint64
+	loaded      bool
+}
+
+// ---- Conversation 打开请求 ----
+
+// conversationOpening 在交接完成前持有目标根标签和待提交的首屏。
+type conversationOpening struct {
+	tab                *sessionTab
+	requestedSessionID defs.SessionID
+	conversationSynced bool
+	firstPage          <-chan conversationFirstPage
+	openError          error
+}
+
+// ---- Session 输入区状态 ----
+
+// sessionComposer 保存主标签输入区的模型选项和交互状态。
+type sessionComposer struct {
+	draft                  *conversationDraft
+	compacting             bool
+	modelRequest           uint64
+	models                 runtime.ModelList
+	modelLoading           bool
+	modelsLoaded           bool
+	externalMoreOpen       bool
+	recalledOffset         int
+	recalledMessage        string
+	composerCaret          int
+	composerRequestedCaret int
+	composerCaretRequested bool
+	composerHandle         ui.Handle
+	composerFocusRequested bool
+}
+
+// ---- Conversation 首屏结果 ----
+
+// conversationFirstPage 是根会话的首屏历史与可发送的模型选项。
+type conversationFirstPage struct {
+	history    runtimeclient.ListItemsResult
+	historyErr error
+	turns      []defs.Turn
+	models     runtime.ModelList
+	modelErr   error
+	detailsErr error
+}
+
+// ---- Composer 草稿 ----
+
 type draftKey struct {
 	ServerID       string
 	ConversationID defs.ConversationID
@@ -43,6 +219,8 @@ type draftFile struct {
 	err     error
 }
 
+// ---- Session 消息行 ----
+
 type viewItem struct {
 	Item      *defs.Item
 	Ordinal   storage.Ordinal
@@ -50,19 +228,26 @@ type viewItem struct {
 	Streaming bool
 	ArrivedAt time.Time
 }
+
+// ---- Desktop 确认请求 ----
+
 type confirmation struct {
-	Kind         string
-	Conversation defs.Conversation
-	ItemID       defs.ItemID
-	TurnID       defs.TurnID
-	ProviderID   string
-	Provider     defs.ProviderConfig
-	ExecutorID   string
-	Executor     defs.ExecutorConfig
-	CatalogID    string
-	Page         string
-	Name         string
-	ServerID     string
+	closingWorkspace *desktopConversation
+	closingTab       desktopTab
+	Kind             string
+	Conversation     defs.Conversation
+	ItemID           defs.ItemID
+	TurnID           defs.TurnID
+	ProviderID       string
+	Provider         defs.ProviderConfig
+	ExecutorID       string
+	Executor         defs.ExecutorConfig
+	CatalogID        string
+	Page             string
+	Name             string
+	ServerID         string
+	Server           *serverConnection
+	Location         defs.WorkLocation
 }
 
 // ---- Executor 编辑原文 ----
@@ -180,11 +365,6 @@ type keyValueSectionOpt struct {
 
 // ---- Agent 设置 ----
 
-type agentSettingsRow struct {
-	info    runtime.AgentInfo
-	command string
-}
-
 type agentSettingsDraft struct {
 	definition                                                     defs.AgentConfig
 	editingName, kind, command, args, tools, skills, mcp, maxSteps string
@@ -194,6 +374,7 @@ type agentSettingsDraft struct {
 // ---- Provider 编辑原文 ----
 
 type providerDraft struct {
+	HarnessToolProfile                  string
 	ID, Protocol, BaseURL, APIKey       string
 	EditingID, DefaultModelKey, IDError string
 	Endpoints                           map[string]string
@@ -203,6 +384,7 @@ type providerDraft struct {
 }
 
 type providerModelDraft struct {
+	HarnessToolProfile                                                                                                                                       string
 	Description                                                                                                                                              string
 	Key, Alias, UpstreamModel, DisplayName, Protocol, ContextWindow, MaxOutputTokens, Thinking, ReasoningEfforts, DefaultReasoningEffort, Inputs, MergeRoles string
 	InheritReasoning, InheritInputs, InheritMerge                                                                                                            bool
@@ -211,21 +393,21 @@ type providerModelDraft struct {
 
 // ---- Desktop 派生消息行 ----
 
-// messageRow 是消息列表中的一行，Index 指向 Desktop.items 中该行的 Item；
-// MergedErrors 是同一 Turn 内紧邻的后续模型错误在 Desktop.items 中的下标，它们和第一条错误合成一行。
+// messageRow 是消息列表中的一行，Index 指向首条 Item；过程组包含首条，合并错误只含后续错误。
 type messageRow struct {
-	Key          string
-	Index        int
-	MergedErrors []int
+	Key                 string
+	Index               int
+	ProcessGroupIndexes []int
+	MergedErrors        []int
 }
 
 // ---- Sidebar 派生行 ----
 
 // sidebarRow 是侧栏列表中的一行：Group 非空时是分组标题，否则是 Conversation 行。
 type sidebarRow struct {
-	Key          string
-	Group        string
-	Conversation defs.Conversation
+	Key   string
+	Group string
+	Entry dao.ConversationListEntry
 }
 
 // ---- Conversation 标题栏 ----
@@ -236,16 +418,9 @@ type sessionCrumb struct {
 	Name      string
 }
 
-// readingRequested 由主线程切换目标时交付，读取任务顺序打开订阅。
-type readingRequested struct {
-	Context context.Context
-	Target  readingTarget
-	Client  runtimeclient.Client
-}
-
 // ---- Terminal 运行状态 ----
 
-// terminalPhase 是下 Dock 一个终端标签所处的阶段。
+// terminalPhase 是终端标签所处的阶段。
 type terminalPhase int
 
 const (
@@ -259,30 +434,27 @@ const (
 	terminalExited
 )
 
-// terminalTab 是下 Dock 的一个终端标签，由 Desktop 在主线程持有。
+// terminalTab 是对话分屏树中的终端页，由窗口线程持有。
 type terminalTab struct {
-	// Key 是桌面端本地的稳定键，用于界面元素和打开结果匹配，不是服务端的终端 ID。
-	Key string
-	// TerminalID 是 serve 返回的终端 ID；打开完成前为空。
-	TerminalID string
-	// ExecutorID、Directory 是终端所在的 Executor 与起始目录；打开成功后以 serve 返回的为准。
-	ExecutorID string
-	Directory  string
-	State      *kit.TerminalState
-	Phase      terminalPhase
-	// OpenRequest 是最近一次 terminal/open 请求的序号；迟到的旧请求结果不套用到新请求上。
-	OpenRequest uint64
-	// ReceivedCursor 是已经写进 State 的输出位置；断线重连从这里续读，新屏幕是 0。
-	ReceivedCursor uint64
-	// IsReplaying 是否正在回放接入时已有的输出？回放期间以及结束后的 100ms 内，终端的输入和尺寸变化不发给 serve。
-	IsReplaying bool
-	// WasTruncated 这次回放是否遇到过 serve 已丢弃的输出？
-	WasTruncated bool
-	// AttachedRows、AttachedCols 是最近一次接入时 serve 上 PTY 的行列数；回放结束时与屏幕尺寸比较。
-	AttachedRows, AttachedCols int
-	// Handle 绑定终端元素，打开成功后用它把键盘焦点交给终端。
-	Handle         ui.Handle
-	FocusRequested bool
+	workspace *desktopConversation
+	// terminalID 是 serve 返回的终端 ID；打开完成前为空。
+	terminalID string
+	// executorID、directory 是终端所在的 Executor 与起始目录；打开成功后以 serve 返回的为准。
+	executorID    string
+	directory     string
+	state         *kit.TerminalState
+	phase         terminalPhase
+	attachRequest uint64
+	attachPending bool
+	// receivedCursor 是已经写进 state 的输出位置；断线重连从这里续读，新屏幕是 0。
+	receivedCursor uint64
+	// isReplaying 是否正在回放接入时已有的输出？回放期间以及结束后的 100ms 内，终端的输入和尺寸变化不发给 serve。
+	isReplaying bool
+	// wasTruncated 这次回放是否遇到过 serve 已丢弃的输出？
+	wasTruncated bool
+	// attachedRows、attachedCols 是最近一次接入时 serve 上 PTY 的行列数；回放结束时与屏幕尺寸比较。
+	attachedRows, attachedCols int
+	focusRequested             bool
 }
 
 // ---- Desktop 元素本地状态键 ----
@@ -296,11 +468,23 @@ type commandOutputScrollKey struct{}
 // patchScrollKey 是补丁块在元素上保存滚动状态的键。
 type patchScrollKey struct{}
 
-// jsonTreeKey 是 JSON 视图在元素上保存解析树的键。
-type jsonTreeKey struct{}
-
 // jsonSourceKey 是 JSON 视图在元素上保存上次解析原文的键。
 type jsonSourceKey struct{}
+
+type rpcMaskedSourceKey struct{}
+
+// rpcMaskedSource 保存当前日志查看器的脱敏源码。
+type rpcMaskedSource struct {
+	Raw    string
+	Masked json.RawMessage
+}
+
+// jsonSourceCache 保存未变化的业务值和已编码源码。
+type jsonSourceCache struct {
+	Set    bool
+	Value  any
+	Source string
+}
 
 // settingsPageKey 是设置页在根元素上保存已显示页面的键。
 type settingsPageKey struct{}
@@ -325,12 +509,23 @@ type toolSummaryCacheKey struct{}
 
 // toolSummaryCache 保存工具折叠态所需的摘要和失败标记，避免每帧重复解析 JSON。
 type toolSummaryCache struct {
-	Name, Arguments string
-	ResultContent   string
-	ResultHasError  bool
-	HasResult       bool
-	Summary         string
-	Failed          bool
+	Parts             []kit.ActivityPart
+	FilePaths         []toolFilePath
+	RequestedExecutor string
+	Title, Language   string
+	Status            defs.ToolCallStatus
+	Streaming         bool
+	Name, Arguments   string
+	ResultContent     string
+	ResultHasError    bool
+	HasResult         bool
+	Failed            bool
+}
+
+// toolFilePath 保存调用参数里的原始路径及工具结果已知的打开限制。
+type toolFilePath struct {
+	path     string
+	openable bool
 }
 
 // toolDetailCacheKey 是工具展开详情缓存已解析参数与结果对象的键。
@@ -342,6 +537,8 @@ type toolDetailCache struct {
 	ResultContent string
 	Args          map[string]any
 	Content       map[string]any
+	HistoryJSON   json.RawMessage
+	SessionStatus []json.RawMessage
 }
 
 // diffCacheKey 是补丁视图缓存拆行结果的键。
@@ -354,5 +551,97 @@ type diffCache struct {
 	Lines   []kit.PatchLine
 }
 
-// jsonRawSourceKey 是 JSON 视图在元素上保存上次 json.RawMessage 原文的键。
-type jsonRawSourceKey struct{}
+// ---- Desktop 服务器连接 ----
+
+// serverConnection 保存一个档案的客户端及其侧栏数据，由窗口主线程管理。
+type serverConnection struct {
+	profileID         string
+	serverID          string
+	name              string
+	url, token        string
+	ctx               context.Context
+	cancel            context.CancelFunc
+	done              <-chan struct{}
+	foregroundRelease <-chan struct{}
+	// foregroundEvents 标记事件投递时所属的右侧选择批次；0 表示只接收全局事件。
+	foregroundEvents                                        atomic.Uint64
+	client                                                  runtimeclient.Client
+	connectedServer                                         cli.RuntimeServerConnection
+	connectionState                                         runtimeclient.ConnectionState
+	connectionError                                         error
+	worldRoute                                              world.PeerRoute
+	connecting, clientStopped                               bool
+	connectionRequest                                       uint64
+	projects                                                []runtimeprotocol.Project
+	projectsRequest                                         uint64
+	projectsLoading, projectsLoaded, projectListUnsupported bool
+	refreshPagesOnConnect                                   bool
+	projectsError                                           error
+	projectPages                                            map[defs.WorkLocation]*sidebarConversationPage
+	timePage, searchPage                                    *sidebarConversationPage
+	runningKnown                                            bool
+	runningConversations                                    []defs.ConversationID
+	runningLocations                                        map[defs.ConversationID]*runningSidebarConversation
+	unreadConversations                                     map[defs.ConversationID]bool
+
+	// 终端列表和未完成的打开、关闭请求都属于这条连接。
+	runningTerminals        []runtimeprotocol.TerminalItem
+	terminalsKnown          bool
+	openingTerminalRequests int
+	closingTerminalIDs      []string
+
+	// 当前连接的目录及分页。请求返回前保留最近一次成功的内容。
+	agents              []runtime.AgentInfo
+	agentsRead          <-chan serverListResult[[]runtime.AgentInfo]
+	agentsRequested     bool
+	agentsError         error
+	executors           []conversation.ExecutorDetails
+	executorsRead       <-chan serverListResult[[]conversation.ExecutorDetails]
+	executorsRequested  bool
+	executorsError      error
+	recentConversations []defs.Conversation
+	recentRead          <-chan serverListResult[runtimeclient.ListConversationsResult]
+	recentRequested     bool
+	conversations       []dao.ConversationListEntry
+	conversationCursor  dao.RecordCursor[defs.ConversationID]
+	conversationError   error
+	archivedRead        <-chan serverListResult[runtimeclient.ListConversationsResult]
+	archivedRequested   bool
+	archivedFromStart   bool
+}
+
+// serverListResult 将一次目录或分页 RPC 的结果交给窗口线程。
+type serverListResult[T any] struct {
+	value T
+	err   error
+}
+
+// ---- Sidebar 项目和分页 ----
+
+type sidebarProject struct {
+	server  *serverConnection
+	project runtimeprotocol.Project
+}
+
+type sidebarConversationPage struct {
+	entries                     []dao.ConversationListEntry
+	next                        dao.RecordCursor[defs.ConversationID]
+	request                     uint64
+	loading, loaded, retryReset bool
+	err                         error
+}
+
+type sidebarConversation struct {
+	server *serverConnection
+	entry  dao.ConversationListEntry
+}
+
+type runningSidebarConversation struct {
+	conversation defs.Conversation
+}
+
+// sidebarProjectRowID 区分不同档案为同一 Runtime 项目绘制的组头。
+type sidebarProjectRowID struct {
+	profileID  string
+	projectKey string
+}

@@ -5,17 +5,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/VaalaCat/mygo-kit"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
+	"github.com/VaalaCat/openvaala/pkg/world"
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
 	"github.com/egoist/mygo/ui"
 )
 
 const serverTestTimeout = 10 * time.Second
+
+// Lucide 的 waypoints 和 eye-off 分别表示中继路径与隐藏的服务器。
+var (
+	serverRelayIcon  = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m10.586 5.414-5.172 5.172"/><path d="m18.586 13.414-5.172 5.172"/><path d="M6 12h12"/><circle cx="12" cy="20" r="2"/><circle cx="12" cy="4" r="2"/><circle cx="20" cy="12" r="2"/><circle cx="4" cy="12" r="2"/></svg>`))
+	serverHiddenIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>`))
+)
 
 // applyStartTarget 把命令行 --url 或 config.yaml 的 client.url 解析成启动远端目标。
 func (d *Desktop) applyStartTarget() {
@@ -54,10 +62,11 @@ func (d *Desktop) applyStartTarget() {
 		d.serverOverride = target
 		return
 	}
+	target.ID = "config-remote"
 	d.defaultRemote = target
 }
 
-// serverMenuView 用与管理弹窗相同的双行条目显示服务器，方向键在条目间移动。
+// serverMenuView 用单行条目切换服务器，方向键在条目间移动。
 func (d *Desktop) serverMenuView(c *ui.Context, trigger ui.Element) {
 	wasOpen := d.serverMenuOpen
 	if trigger.Clicked() || !wasOpen && (trigger.Shortcut(0, ui.KeyDown) || trigger.Shortcut(0, ui.KeyUp)) {
@@ -65,30 +74,18 @@ func (d *Desktop) serverMenuView(c *ui.Context, trigger ui.Element) {
 	}
 	var selectedRow ui.Element
 	kit.Popover(c, trigger, &d.serverMenuOpen, func() {
-		active, _ := d.getActiveServerTarget()
-		serverRow := func(id string, server *remoteServer) {
-			selected := server == active
-			row := d.serverRowView(c.Key(id), server, selected, nil).Role(ui.RoleMenuItemRadio).Checked(selected)
+		for _, profile := range d.getServerProfiles() {
+			selected := profile.ID == d.profileID
+			row := d.serverRowView(c.Key(profile.ID), &profile, selected, true, nil).Role(ui.RoleMenuItemRadio)
 			if selected {
 				selectedRow = row
 			}
 			if row.Clicked() {
 				d.serverMenuOpen = false
-				d.connectToServer(id, selected)
+				d.connectToServer(profile.ID, selected)
 			}
 		}
-		serverRow(localServerID, &d.localServer)
-		if d.serverOverride != nil {
-			serverRow(d.serverOverride.ID, d.serverOverride)
-		}
-		if d.defaultRemote != nil {
-			serverRow("", d.defaultRemote)
-		}
-		for i := range d.preferences.RemoteServers {
-			server := &d.preferences.RemoteServers[i]
-			serverRow(server.ID, server)
-		}
-		kit.Separator(c)
+		kit.MenuSeparator(c)
 		if kit.ListRow(c.Key("manage"), kit.ListRowOpt{Title: d.t("server.manage.ellipsis")}).Role(ui.RoleMenuItem).Clicked() {
 			d.serverMenuOpen = false
 			d.openServersDialog()
@@ -100,20 +97,122 @@ func (d *Desktop) serverMenuView(c *ui.Context, trigger ui.Element) {
 	}
 }
 
-// serverRowView 在切换器和管理列表显示同一台服务器的名字、地址和断线状态。
-func (d *Desktop) serverRowView(c *ui.Context, server *remoteServer, selected bool, trailing func()) ui.Element {
+// serverRowView 在切换器显示紧凑条目，在管理列表显示完整地址和状态。
+func (d *Desktop) serverRowView(c *ui.Context, server *remoteServer, selected, menu bool, trailing func()) ui.Element {
+	// 1. 读取本档案的地址和池内状态；已连接的 World 档案显示实际拨号路径。
+	t := kit.GetTheme(c)
 	name, address := getServerDisplay(*server)
-	if selected && d.isServerDisconnected() {
-		address = cmp.Or(address, name) + " · " + d.t("server.disconnected")
+	baseURL := server.URL
+	input, _ := parseRemoteServerInput(baseURL, "")
+	if target := input.WorldTarget; target != nil {
+		baseURL = slices.Concat(target.Entries.DirectURLs, target.Entries.Relays)[0]
+	}
+	var host string
+	if endpoint, err := url.Parse(baseURL); err == nil {
+		host = endpoint.Host
+	}
+	if input.WorldTarget == nil {
+		address = cmp.Or(host, address)
+	}
+	connection := d.serverConnections[server.ID]
+	dot := t.Colors.Muted
+	var icon *ui.SVG
+	var status, route string
+	switch {
+	case slices.Contains(d.preferences.HiddenServers, server.ID):
+		status, icon = d.t("server.hidden"), serverHiddenIcon
+	case connection == nil:
+		status = d.t("sidebar.server.limit")
+	case connection.clientStopped:
+		status = d.t("server.disconnected")
+	case connection.connectionState == runtimeclient.ConnectionConnected:
+		dot = t.Colors.Success
+		if connection.worldRoute.URL != "" {
+			endpoint, _ := url.Parse(connection.worldRoute.URL)
+			host = endpoint.Host
+			route = d.formatWorldConnectionRoute(connection.worldRoute)
+			if connection.worldRoute.RelayEntry != "" {
+				icon = serverRelayIcon
+			}
+		}
+		if connection.projectListUnsupported {
+			status = d.t("sidebar.server.unsupported")
+		}
+	case connection.connectionState == runtimeclient.ConnectionConnecting:
+		status, dot = d.t("server.connecting"), t.Colors.Warning
+	case connection.connectionState == runtimeclient.ConnectionReconnecting:
+		status, dot = d.t("server.reconnecting"), t.Colors.Warning
+	default:
+		status = d.t("server.disconnected")
+	}
+	// 2. 切换菜单单行对齐名称、地址和图标；完整信息放在悬停提示里。
+	if menu {
+		var tip []string
+		if dot == t.Colors.Success {
+			tip = append(tip, d.t("connected"))
+			if route == "" && host != "" {
+				route = fmt.Sprintf(d.t("connection.route.direct"), host)
+			}
+		}
+		if status != "" {
+			tip = append(tip, status)
+		}
+		if endpoint := cmp.Or(route, host); endpoint != "" {
+			tip = append(tip, endpoint)
+		}
+		row := ui.ButtonBase(c).Label(name).Height(t.Space(6)).Padding(0, t.Space(2)).
+			Gap(t.Space(2)).AlignItems(ui.Center).Shrink(0)
+		kit.StyleSelectableRow(c, row, selected)
+		row.Children(func() {
+			ui.Row(c).Size(kit.IconSizeLarge, kit.IconSizeLarge).Shrink(0).Center().Children(func() {
+				kit.StatusDot(c, dot)
+			})
+			kit.RowTitle(c, name).SingleLine().Ellipsis("…").Width(3 * t.Space(8)).Shrink(0)
+			kit.RowDescription(c, host).SingleLine().Ellipsis("…").MaxWidth(5 * t.Space(8)).Grow(1).Shrink(1).MinWidth(0)
+			ui.Row(c).Size(kit.IconSizeLarge, kit.IconSizeLarge).Shrink(0).Center().Children(func() {
+				if icon != nil {
+					ui.Icon(c, icon).Size(kit.IconSizeLarge, kit.IconSizeLarge).TextColor(t.Colors.Muted)
+				}
+			})
+			if selected {
+				ui.Icon(c, kit.IconCheck).Size(kit.IconSizeDefault, kit.IconSizeDefault).Shrink(0).TextColor(t.Colors.Muted)
+			} else {
+				ui.Box(c).Size(kit.IconSizeDefault, kit.IconSizeDefault).Shrink(0)
+			}
+		})
+		kit.Tooltip(c, row, strings.Join(tip, "\n")).AttachTo(row, ui.AnchorRight, ui.AnchorLeft).Margin(0, 0, 0, t.Space(1))
+		return row
+	}
+	// 3. 管理列表仍使用带操作按钮的两行条目。
+	address = cmp.Or(route, address)
+	if status != "" {
+		address = strings.TrimSpace(address + "  " + status)
 	}
 	return kit.ListRow(c, kit.ListRowOpt{
 		Title: name, Description: address, Selected: selected, Trailing: trailing,
 	}).Description(address)
 }
 
+// formatWorldConnectionRoute 显示实际直连地址，或中继实例及不同的入口。
+func (d *Desktop) formatWorldConnectionRoute(route world.PeerRoute) string {
+	// 1. 只显示主机和端口；实例与入口相同时只展示一次。
+	if route.URL == "" {
+		return ""
+	}
+	endpoint, _ := url.Parse(route.URL)
+	if route.RelayEntry == "" {
+		return fmt.Sprintf(d.t("connection.route.direct"), endpoint.Host)
+	}
+	entry, _ := url.Parse(route.RelayEntry)
+	if endpoint.Host == entry.Host {
+		return fmt.Sprintf(d.t("connection.route.relay"), endpoint.Host)
+	}
+	return fmt.Sprintf(d.t("connection.route.relayInstance"), endpoint.Host, entry.Host)
+}
+
 // connectToServer 点已断开的当前行时重新连接，点另一行时切换服务器。
 func (d *Desktop) connectToServer(id string, selected bool) {
-	if !selected {
+	if !selected || slices.Contains(d.preferences.HiddenServers, id) {
 		d.switchServer(id)
 	} else if d.isServerDisconnected() {
 		d.connect()
@@ -192,12 +291,11 @@ func (d *Desktop) serversDialogView(c *ui.Context) {
 // serverListView 绘制「管理服务器」列表视图：本机默认项、远端列表、行内删除确认和底部操作。
 func (d *Desktop) serverListView(c *ui.Context) {
 	t := kit.GetTheme(c)
-	active, _ := d.getActiveServerTarget()
 	// 1. 点击服务器行连接，远端档案的编辑和删除留在行尾。
-	ui.Column(c).Gap(0).Dividers(1, t.Colors.BorderSubtle).Children(func() {
+	kit.WithListSeparators(c, ui.Column(c).Gap(0)).Children(func() {
 		serverRow := func(id string, server *remoteServer, editable bool) {
-			selected := server == active
-			row := d.serverRowView(c.Key("server-row-"+id), server, selected, func() {
+			selected := id == d.profileID
+			row := d.serverRowView(c.Key("server-row-"+id), server, selected, false, func() {
 				if selected {
 					kit.Badge(c, d.t("server.current"), kit.BadgeAccent)
 				}
@@ -219,7 +317,8 @@ func (d *Desktop) serverListView(c *ui.Context) {
 				d.connectToServer(id, selected)
 			}
 		}
-		serverRow(localServerID, &d.localServer, false)
+		local := d.getLocalServerProfile()
+		serverRow(localServerID, &local, false)
 		saved := d.preferences.RemoteServers
 		for i := range saved {
 			serverRow(saved[i].ID, &saved[i], true)
@@ -391,10 +490,8 @@ func (d *Desktop) saveServerForm(switchNow bool) {
 		d.switchServer(id)
 		return
 	}
-	// 如果编辑的是当前正在连接的远端，也重新连接以应用新地址或新 Token。
-	if d.serverOverride == nil && d.preferences.ActiveServer == id {
-		d.forceSwitchServer(id)
-	}
+	// 档案改名复用连接，只有连接参数改变才替换。
+	d.updateServerConnections()
 	d.serverFormOpen = false
 }
 
@@ -406,13 +503,19 @@ func (d *Desktop) deleteRemoteServer(id string) {
 	}
 	removed := d.preferences.RemoteServers[index]
 	d.preferences.RemoteServers = slices.Delete(d.preferences.RemoteServers, index, index+1)
+	d.preferences.HiddenServers = slices.DeleteFunc(d.preferences.HiddenServers, func(hidden string) bool { return hidden == id })
+	if profiles := d.getServerProfiles(); !slices.ContainsFunc(profiles, func(profile remoteServer) bool { return !slices.Contains(d.preferences.HiddenServers, profile.ID) }) {
+		d.preferences.HiddenServers = nil
+	}
 	wasActive := d.serverOverride == nil && d.preferences.ActiveServer == id
 	d.savePreferencesWithToast()
 	name, _ := getServerDisplay(removed)
 	d.showSuccess(d.t("server.deleted"), name)
 	if wasActive {
 		d.serversDialogOpen = false
-		d.switchServer(localServerID)
+		d.forceSwitchServer(localServerID)
+	} else {
+		d.updateServerConnections()
 	}
 }
 
@@ -506,4 +609,167 @@ func testRemoteServerConnection(ctx context.Context, input remoteServerInput) er
 		return ctx.Err()
 	}
 	return runtimeclient.ErrConnectionLost
+}
+
+// getLocalServerProfile 返回当前界面语言下的本机档案。
+func (d *Desktop) getLocalServerProfile() remoteServer {
+	// 1. 没有显式名称时使用本机译名。
+	local := d.localServer
+	local.ID = localServerID
+	local.Name = cmp.Or(local.Name, d.t("server.local"))
+	return local
+}
+
+// getServerProfiles 返回管理列表的稳定档案顺序。
+func (d *Desktop) getServerProfiles() []remoteServer {
+	// 1. 本机、启动档案、已保存档案。
+	profiles := []remoteServer{d.getLocalServerProfile()}
+	if d.serverOverride != nil {
+		profiles = append(profiles, *d.serverOverride)
+	}
+	if d.defaultRemote != nil {
+		profiles = append(profiles, *d.defaultRemote)
+	}
+	return append(profiles, d.preferences.RemoteServers...)
+}
+
+// getDesiredServerProfiles 选出右侧档案以及未隐藏的补位档案。
+func (d *Desktop) getDesiredServerProfiles() []remoteServer {
+	// 1. 右侧常驻，然后按档案顺序取至上限。
+	target, _ := d.getActiveServerTarget()
+	desired := []remoteServer{*target}
+	for _, profile := range d.getServerProfiles() {
+		if len(desired) == maxSidebarConnections {
+			break
+		}
+		if profile.ID != target.ID && !slices.Contains(d.preferences.HiddenServers, profile.ID) {
+			desired = append(desired, profile)
+		}
+	}
+	return desired
+}
+
+// getServerProfileName 返回用户起的名字、握手名字或档案地址。
+func (d *Desktop) getServerProfileName(server *serverConnection) string {
+	// 1. 从档案取最新的名称，后台无需读 World 设置。
+	for _, profile := range d.getServerProfiles() {
+		if profile.ID == server.profileID {
+			name, _ := getServerDisplay(profile)
+			return cmp.Or(profile.Name, server.name, name)
+		}
+	}
+	return cmp.Or(server.name, server.profileID)
+}
+
+// getSidebarServerStatus 返回该档案在管理菜单或侧栏中的提示。
+func (d *Desktop) getSidebarServerStatus(profile remoteServer, search, management bool) string {
+	// 1. 上限、旧版本、断线分别显示。
+	server := d.serverConnections[profile.ID]
+	name, _ := getServerDisplay(profile)
+	if server == nil {
+		if !slices.Contains(d.preferences.HiddenServers, profile.ID) {
+			if search {
+				return fmt.Sprintf(d.t("sidebar.search.limit"), name)
+			}
+			if management {
+				return d.t("sidebar.server.limit")
+			}
+			return fmt.Sprintf(d.t("sidebar.server.namedLimit"), name)
+		}
+		return ""
+	}
+	name = d.getServerProfileName(server)
+	if server.projectListUnsupported {
+		if management {
+			return d.t("sidebar.server.unsupported")
+		}
+		return ""
+	}
+	if server.connectionState != runtimeclient.ConnectionConnected {
+		if server.connectionError == nil && !server.clientStopped && server.connectionState == runtimeclient.ConnectionConnecting {
+			return fmt.Sprintf(d.t("sidebar.server.connecting"), name)
+		}
+		if search {
+			return fmt.Sprintf(d.t("sidebar.search.offline"), name)
+		}
+		return fmt.Sprintf(d.t("sidebar.server.offline"), name)
+	}
+	return ""
+}
+
+// sidebarDisplayMenu 绘制视图、来源、服务器可见性和排序复位。
+func (d *Desktop) sidebarDisplayMenu(c *ui.Context, trigger ui.Element, archiveAction string) {
+	// 1. 切换视图或来源，保持当前阅读。
+	if trigger.Clicked() {
+		d.sidebarMenuOpen = !d.sidebarMenuOpen
+	}
+	trigger.Expanded(d.sidebarMenuOpen)
+	kit.Popover(c, trigger, &d.sidebarMenuOpen, func() {
+		if archiveAction != "" {
+			if kit.ListRow(c.Key("archive"), kit.ListRowOpt{Title: archiveAction}).Role(ui.RoleMenuItem).Clicked() {
+				d.sidebarMenuOpen = false
+				d.toggleSidebarArchive()
+			}
+			kit.MenuSeparator(c)
+		}
+		for _, view := range []string{"directory", "time"} {
+			checked := d.preferences.SidebarView == view
+			if kit.ListRow(c.Key(view), kit.ListRowOpt{Title: d.t("sidebar.view." + view), Selected: checked}).Role(ui.RoleMenuItemRadio).Checked(checked).Clicked() && !checked {
+				d.preferences.SidebarView = view
+				d.savePreferencesWithToast()
+				d.scheduleSidebarPages(false, nil, nil)
+			}
+		}
+		kit.MenuSeparator(c)
+		for _, source := range []string{"local", "world", "all"} {
+			checked := d.sidebarSource == source
+			if kit.ListRow(c.Key(source), kit.ListRowOpt{Title: d.t("sidebar.source." + source), Selected: checked}).Role(ui.RoleMenuItemRadio).Checked(checked).Clicked() && !checked {
+				d.sidebarSource = source
+				for _, server := range d.serverConnections {
+					server.projectsRequest++
+					server.projects, server.projectsLoading, server.projectsLoaded, server.projectsError = nil, false, false, nil
+					server.projectPages, server.timePage = nil, nil
+					d.loadSidebarProjects(server)
+				}
+				if d.sidebarSearchOpen {
+					d.refreshSidebarSearch()
+				}
+			}
+		}
+		// 2. 保留至少一个勾选档案；右侧不受隐藏影响。
+		kit.MenuSeparator(c)
+		profiles := d.getServerProfiles()
+		visible := 0
+		for _, profile := range profiles {
+			if !slices.Contains(d.preferences.HiddenServers, profile.ID) {
+				visible++
+			}
+		}
+		for _, profile := range profiles {
+			checked := !slices.Contains(d.preferences.HiddenServers, profile.ID)
+			name, _ := getServerDisplay(profile)
+			if server := d.serverConnections[profile.ID]; server != nil {
+				name = d.getServerProfileName(server)
+			}
+			status := d.getSidebarServerStatus(profile, false, true)
+			row := kit.ListRow(c.Key("server:"+profile.ID), kit.ListRowOpt{Title: name, Description: status, Selected: checked, Disabled: checked && visible == 1}).Role(ui.RoleMenuItemCheckBox).Checked(checked)
+			if row.Clicked() {
+				if checked {
+					d.preferences.HiddenServers = append(d.preferences.HiddenServers, profile.ID)
+				} else {
+					d.preferences.HiddenServers = slices.DeleteFunc(d.preferences.HiddenServers, func(id string) bool { return id == profile.ID })
+				}
+				d.updateServerConnections()
+				d.scheduleSidebarPages(false, nil, nil)
+				d.savePreferencesWithToast()
+			}
+		}
+		if len(d.preferences.ProjectManualOrder) != 0 {
+			kit.MenuSeparator(c)
+			if kit.ListRow(c.Key("reset-order"), kit.ListRowOpt{Title: d.t("sidebar.order.reset")}).Role(ui.RoleMenuItem).Clicked() {
+				d.preferences.ProjectManualOrder = nil
+				d.savePreferencesWithToast()
+			}
+		}
+	}).Role(ui.RoleMenu).FocusGroup(ui.Vertical).MinWidth(230)
 }

@@ -53,6 +53,16 @@ type Address struct {
 	Target string `json:"target,omitempty"`
 }
 
+// ── 节点拨号 ──
+
+// PeerRoute 记录一次拨号实际连上的地址；URL 为空表示尚未连上。
+type PeerRoute struct {
+	// URL 是直连地址或命中的中继实例地址。
+	URL string
+	// RelayEntry 是该实例所属的中继入口；直连时为空。
+	RelayEntry string
+}
+
 // ── 节点身份密钥 ──
 
 // NodeIdentity 保存本机持久身份，私钥仅用于本地签名和密钥协商。
@@ -86,13 +96,13 @@ type wireMessage struct {
 
 // MessageRunOptions 指定远端对话、Session 和本次派活的运行参数。
 type MessageRunOptions struct {
-	ConversationID  string                         `json:"conversation_id,omitempty"`
-	SessionID       string                         `json:"session_id,omitempty"`
-	Mode            string                         `json:"mode,omitempty" jsonschema:"enum=normal,enum=steer"`
-	Model           string                         `json:"model,omitempty"`
-	ReasoningEffort string                         `json:"reasoning_effort,omitempty"`
-	Cwd             string                         `json:"cwd,omitempty"`
-	InitialOptions  []defs.ExternalOptionSelection `json:"initial_options,omitempty"`
+	ConversationID  string                         `json:"conversation_id,omitempty" jsonschema:"description=可选；指定已有远端对话，ID 来自 inspect_world_peer"`
+	SessionID       string                         `json:"session_id,omitempty" jsonschema:"description=可选；指定已有远端对话内的会话，省略时使用主会话；按 thread_id 续聊时使用线程绑定的会话"`
+	Mode            string                         `json:"mode,omitempty" jsonschema:"enum=normal,enum=steer,description=可选；normal（默认）安排新 Turn，steer 补充正在运行的 Turn"`
+	Model           string                         `json:"model,omitempty" jsonschema:"description=可选；远端模型，格式为 provider_id/model_id，可用模型见 inspect_world_peer"`
+	ReasoningEffort string                         `json:"reasoning_effort,omitempty" jsonschema:"description=可选；远端模型的推理强度，可选值见 inspect_world_peer 返回的模型信息"`
+	Cwd             string                         `json:"cwd,omitempty" jsonschema:"description=可选；新建远端对话的工作目录，远端默认目录见 inspect_world_peer"`
+	InitialOptions  []defs.ExternalOptionSelection `json:"initial_options,omitempty" jsonschema:"description=可选；首次启动远端外部 Agent 时使用的选项"`
 }
 
 // ── 节点存储记录 ──
@@ -265,11 +275,11 @@ type ThreadPage listPage[ThreadBinding]
 // ── World 控制请求与结果 ──
 
 type InspectNodeRequest struct {
-	To        string `json:"to"`
-	AgentName string `json:"agent_name,omitempty"`
-	Search    string `json:"search,omitempty"`
-	Cwd       string `json:"cwd,omitempty"`
-	Limit     int    `json:"limit,omitempty"`
+	To        string `json:"to" jsonschema:"description=目标节点地址，来自 list_world_peers"`
+	AgentName string `json:"agent_name,omitempty" jsonschema:"description=可选；指定要查询默认模型的 Agent 名称（不筛选返回的 Agent 列表）"`
+	Search    string `json:"search,omitempty" jsonschema:"description=可选；按关键词筛选远端本地对话"`
+	Cwd       string `json:"cwd,omitempty" jsonschema:"description=可选；按工作目录筛选远端本地对话"`
+	Limit     int    `json:"limit,omitempty" jsonschema:"description=可选；返回远端对话条数上限"`
 }
 
 type ReadConversationRequest struct {

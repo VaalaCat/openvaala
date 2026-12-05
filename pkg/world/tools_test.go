@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +16,50 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
 	"github.com/coder/websocket"
 )
+
+func TestWorldToolDescriptions(t *testing.T) {
+	// 1. 从实际工具表读取各字段的说明及默认值。
+	tools, err := (&worldNodeImpl{}).GetTools(t.Context(), "source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	definitions := make(map[string]*defs.ToolDefinition)
+	for _, tool := range tools {
+		definition := tool.GetDefinition()
+		definitions[definition.Name] = definition
+	}
+	for _, tc := range []struct {
+		tool               string
+		fields             []string
+		field, description string
+	}{
+		{"send_world_message", []string{"to", "message", "thread_id", "subject", "wait", "conversation_id", "session_id", "mode", "model", "reasoning_effort", "cwd", "initial_options"}, "wait", "是否在本轮等待远端回复，默认 true；设为 false 立即返回，后续用 get_world_message 查状态"},
+		{"get_world_message", []string{"message_id", "thread_id"}, "message_id", "单条消息 ID（来自 send_world_message）；与 thread_id 至少填一个，同时传入时优先"},
+		{"inspect_world_peer", []string{"to", "agent_name", "search", "cwd", "limit"}, "agent_name", "可选；指定要查询默认模型的 Agent 名称（不筛选返回的 Agent 列表）"},
+		{"read_world_conversation", []string{"thread_id", "to", "conversation_id", "session_id", "cursor", "limit"}, "thread_id", "定位方式 1：本对话与远端通信产生的 thread_id（自动定位该线程绑定的远端会话，session_id 不生效）"},
+		{"interrupt_world_session", []string{"thread_id", "to", "conversation_id", "session_id"}, "thread_id", "定位方式 1：本对话与远端通信产生的 thread_id（中断该线程绑定的远端会话，session_id 不生效）"},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			schema := decodeWorld[struct {
+				Properties map[string]struct {
+					Description string
+					Default     any
+				}
+			}](t, definitions[tc.tool].InputSchema)
+			for _, field := range tc.fields {
+				if strings.TrimSpace(schema.Properties[field].Description) == "" {
+					t.Errorf("missing description for %s", field)
+				}
+			}
+			if got := schema.Properties[tc.field].Description; got != tc.description {
+				t.Errorf("%s description = %q, want %q", tc.field, got, tc.description)
+			}
+			if tc.tool == "send_world_message" && schema.Properties["wait"].Default != true {
+				t.Error("wait does not default to true")
+			}
+		})
+	}
+}
 
 func testWorldCall(name string, args any) *defs.Item {
 	// 1. 使用 Agent 交给工具的标准 Item。
@@ -117,26 +162,27 @@ func TestWorldGetMessageScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		field, value string
-		notFound     bool
+		name, messageID, threadID, errorCode string
 	}{
-		{"message_id", "own", false},
-		{"message_id", "inbound", true},
-		{"message_id", "other", true},
-		{"thread_id", thread, false},
+		{"single message", "own", "", ""},
+		{"inbound hidden", "inbound", "", "world_message_not_found"},
+		{"other conversation hidden", "other", "", "world_message_not_found"},
+		{"thread listing", "", thread, ""},
+		{"message takes precedence", "own", "unused", ""},
+		{"missing lookup", "", "", "invalid_arguments"},
 	} {
-		t.Run(tc.field+"/"+tc.value, func(t *testing.T) {
-			result := tools[2].Execute(t.Context(), testWorldCall("get_world_message", map[string]string{tc.field: tc.value}), nil).Result
-			if tc.notFound {
-				if result.Error == nil || result.Error.Code != "world_message_not_found" {
-					t.Fatalf("result = %+v, want message not found", result)
+		t.Run(tc.name, func(t *testing.T) {
+			result := tools[2].Execute(t.Context(), testWorldCall("get_world_message", map[string]string{"message_id": tc.messageID, "thread_id": tc.threadID}), nil).Result
+			if tc.errorCode != "" {
+				if result.Error == nil || result.Error.Code != tc.errorCode {
+					t.Fatalf("result = %+v, want %s", result, tc.errorCode)
 				}
 				return
 			}
 			if result.Error != nil {
 				t.Fatal(result.Error)
 			}
-			if tc.field == "thread_id" {
+			if tc.messageID == "" {
 				messages := decodeWorld[[]WorldMessage](t, result.Content)
 				if len(messages) != 1 || messages[0].MessageID != "own" || messages[0].Direction != WorldMessageDirectionOutbound {
 					t.Fatalf("thread messages = %+v", messages)
@@ -245,6 +291,15 @@ func TestWorldControlTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitWorld(t, func() bool { return b.model.calls.Load() == 1 })
+	const thread = "control-thread"
+	message := WorldMessage{MessageID: "control-message", ThreadID: thread, Kind: "message", Direction: WorldMessageDirectionOutbound, ConversationID: "source", PeerAddr: "bob@" + testDomain}
+	if err := putRecord(ctx, a.opt.Records, worldMessages, message.MessageID, 1, message); err != nil {
+		t.Fatal(err)
+	}
+	binding := ThreadBinding{ThreadID: thread, PeerAddr: "alice@" + testDomain, ConversationID: string(record.ID), TargetSessionID: string(record.RootSessionID)}
+	if err := putRecord(ctx, b.opt.Records, worldThreads, thread, 1, binding); err != nil {
+		t.Fatal(err)
+	}
 	tools, err := a.node.GetTools(ctx, "source")
 	if err != nil {
 		t.Fatal(err)
@@ -280,7 +335,12 @@ func TestWorldControlTools(t *testing.T) {
 				}
 			}
 		}},
-		{"interrupt", "interrupt_world_session", map[string]any{"to": "bob", "conversation_id": record.ID, "session_id": record.RootSessionID}, "", func(raw json.RawMessage) {
+		{"read thread ignores session_id", "read_world_conversation", map[string]any{"thread_id": thread, "session_id": "ignored"}, "", func(raw json.RawMessage) {
+			if got := decodeWorld[ReadConversationResult](t, raw); got.SessionID != record.RootSessionID {
+				t.Fatalf("read thread = %+v", got)
+			}
+		}},
+		{"interrupt thread ignores session_id", "interrupt_world_session", map[string]any{"thread_id": thread, "session_id": "ignored"}, "", func(raw json.RawMessage) {
 			got := decodeWorld[InterruptSessionResult](t, raw)
 			if got.Status != "cancel_requested" || got.TurnID == "" || got.SessionID != record.RootSessionID {
 				t.Fatalf("interrupt = %+v", got)

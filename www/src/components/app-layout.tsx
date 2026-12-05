@@ -2,18 +2,14 @@ import { OverflowTooltip } from "@/components/base/overflow-tooltip"
 import {
   Fragment,
   Suspense,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
 } from "react"
-import {
-  Navigate,
-  Outlet,
-  useLocation,
-  useMatch,
-  useParams,
-} from "react-router"
+import { Outlet, useLocation, useMatch } from "react-router"
+import { sidebarIconButtonProps } from "@/components/base/sidebar-icon-button"
 import { NavigationButton } from "@/components/base/navigation-button"
 import { useTranslation } from "react-i18next"
 import { useQuery } from "@tanstack/react-query"
@@ -54,7 +50,10 @@ import {
   type PageNavigation,
 } from "@/components/base/page-layout"
 import { ConversationList } from "@/components/conversation-list/conversation-list"
-import { useServerConnection } from "@/components/server-connection-provider"
+import {
+  useRecordSidebarServerName,
+  useServerConnection,
+} from "@/components/server-connection-provider"
 import { ServerConnectionControl } from "@/components/server-connection-control"
 import { WorldIconWithStatus } from "@/components/world/contact-list"
 import {
@@ -75,6 +74,7 @@ import { conversationOptions } from "@/lib/query/conversation"
 import { WorldStatusContext, useWorldConnection } from "@/lib/query/world"
 import { cn } from "@/lib/utils"
 import {
+  getConversationWorkLocation,
   getWorkLocationSettings,
   type NewConversationLocationState,
 } from "@/lib/work-location"
@@ -83,7 +83,6 @@ import {
 // 自己排版的整页（对话页）用 PageActions 把控件放进顶栏右侧
 export function AppLayout() {
   const { t } = useTranslation()
-  const { serverID: routeServerID } = useParams()
   const connection = useServerConnection()
   const location = useLocation()
   const conversationRoute = useMatch("/s/:serverID/c/:conversationID/*")
@@ -92,7 +91,6 @@ export function AppLayout() {
   const [navigation, setNavigation] = useState<PageNavigation | null>(null)
   const [pageActionsTarget, setPageActionsTarget] =
     useState<HTMLDivElement | null>(null)
-  const activeServerID = connection.getServerID()
   const worldStatusState = useWorldConnection(connection)
   const page = navigation?.locationKey === location.key ? navigation : undefined
   const title = page?.title ?? t("common.loading")
@@ -102,7 +100,25 @@ export function AppLayout() {
     document.title = title + " OpenVaala"
   }, [title])
   useLayoutEffect(() => {
-    // 1. 页面框跟随软键盘和浏览器栏留下的可见区域，手动缩放时保留布局。
+    // 1. 独立窗口支持键盘覆盖时，由 CSS 预留键盘空间。
+    const keyboard = (
+      navigator as Navigator & {
+        virtualKeyboard?: { overlaysContent: boolean }
+      }
+    ).virtualKeyboard
+    if (keyboard && window.matchMedia("(display-mode: standalone)").matches) {
+      const previous = keyboard.overlaysContent
+      keyboard.overlaysContent = true
+      if (keyboard.overlaysContent) {
+        const root = document.documentElement
+        root.dataset.keyboardOverlay = ""
+        return () => {
+          delete root.dataset.keyboardOverlay
+          keyboard.overlaysContent = previous
+        }
+      }
+    }
+    // 2. 其余页面框使用可见视口的实际高度和偏移。
     const viewport = window.visualViewport
     if (!viewport || !viewportRef.current) return
     const container = viewportRef.current
@@ -110,23 +126,26 @@ export function AppLayout() {
       if (viewport.scale !== 1) return
       container.style.height = `${viewport.height}px`
       container.style.top = `${viewport.offsetTop}px`
+      // 可见视口已避开的底部区域不再计入安全区。
+      container.style.setProperty(
+        "--viewport-covered-bottom",
+        `${Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop)}px`
+      )
     }
     updateViewport()
     viewport.addEventListener("resize", updateViewport)
     viewport.addEventListener("scroll", updateViewport)
-    // 2. 离开应用布局时停止跟随可见区域。
+    // 3. 离开应用布局时停止跟随可见区域。
     return () => {
       viewport.removeEventListener("resize", updateViewport)
       viewport.removeEventListener("scroll", updateViewport)
     }
   }, [])
-  if (routeServerID && routeServerID !== activeServerID)
-    return <Navigate to={getServerPath(activeServerID)} replace />
   return (
     <LayoutGroup id="app-navigation">
       <SidebarProvider
         ref={viewportRef}
-        className="fixed inset-x-0 top-0 h-dvh min-h-0"
+        className="app-viewport fixed inset-x-0 top-0 h-dvh min-h-0"
         open={isSidebarOpen}
         onOpenChange={(open) => $isSidebarOpen.set(open)}
       >
@@ -142,7 +161,8 @@ export function AppLayout() {
                 render={
                   <SidebarTrigger
                     aria-label={t("common.actions.toggleSidebar")}
-                    className="shrink-0 max-md:size-8"
+                    {...sidebarIconButtonProps}
+                    className={`${sidebarIconButtonProps.className} shrink-0`}
                   />
                 }
               />
@@ -180,7 +200,7 @@ export function AppLayout() {
                             <TooltipTrigger
                               render={
                                 <BreadcrumbLink
-                                  className="inline-flex max-w-48 min-w-0 items-center gap-1 text-link color-muted"
+                                  className="inline-flex max-w-48 min-w-0 text-link items-center gap-1 color-muted"
                                   render={<NavigationButton to={ancestor.to} />}
                                 />
                               }
@@ -202,7 +222,7 @@ export function AppLayout() {
                             data-slot="breadcrumb-link"
                             render={
                               <BreadcrumbLink
-                                className="max-w-48 truncate text-link color-muted"
+                                className="max-w-48 text-link truncate color-muted"
                                 render={<NavigationButton to={ancestor.to} />}
                               />
                             }
@@ -334,13 +354,27 @@ function AppSidebar({
   const newConversationState: NewConversationLocationState | undefined =
     viewedConversation.data
       ? {
-          preset: getWorkLocationSettings(viewedConversation.data.conversation),
+          preset: getWorkLocationSettings(
+            getConversationWorkLocation(viewedConversation.data.conversation)
+          ),
         }
       : undefined
   const servers = useStore($servers)
   const serveName = getServerDisplay(
     servers.find((s) => s.url === connection.entry.url) ?? connection.entry
   ).name
+  const recordSidebarServerName = useRecordSidebarServerName()
+  const serverNameRef = useCallback(
+    (element: HTMLSpanElement | null) => {
+      if (!element || !recordSidebarServerName(serveName)) return
+      element.dataset.serverNameChanged = ""
+      const [animation] = element.getAnimations()
+      const clear = () => delete element.dataset.serverNameChanged
+      if (animation) void animation.finished.then(clear, clear)
+      else clear()
+    },
+    [recordSidebarServerName, serveName]
+  )
   // 收起的桌面左栏靠 tooltip 显示名字；手机抽屉里不包 tooltip，
   // 否则抽屉打开时获得焦点的按钮带着隐藏的 tooltip，第一次 Esc 只关掉它
   const getTooltip = (label: string) =>
@@ -357,7 +391,6 @@ function AppSidebar({
               {(!isMobile || openMobile) && (
                 <ServerConnectionControl
                   key="sidebar-server"
-                  className="hover:bg-transparent aria-expanded:bg-transparent dark:hover:bg-transparent"
                   layoutId={isMobile ? "server-connection" : undefined}
                   showTooltip={!isMobile}
                 />
@@ -365,13 +398,19 @@ function AppSidebar({
             </AnimatePresence>
           </div>
           <SidebarMenuButton
-            className="min-w-0 flex-1 pl-0 text-ui hover:bg-transparent active:bg-transparent group-data-[collapsible=icon]:hidden"
+            className="min-w-0 flex-1 pl-0 text-ui group-data-[collapsible=icon]:hidden hover:bg-transparent active:bg-transparent"
             render={
               <NavigationButton to={getServerPath(connection.getServerID())} />
             }
             onClick={() => setOpenMobile(false)}
           >
-            <span className="truncate">{serveName}</span>
+            <span
+              key={serveName}
+              ref={serverNameRef}
+              className="truncate motion-safe:data-[server-name-changed]:animate-in motion-safe:data-[server-name-changed]:duration-150 motion-safe:data-[server-name-changed]:fade-in-0 motion-safe:data-[server-name-changed]:slide-in-from-bottom-1"
+            >
+              {serveName}
+            </span>
           </SidebarMenuButton>
         </div>
       </SidebarHeader>
@@ -433,7 +472,10 @@ function AppSidebar({
             )}
           </SidebarMenu>
         </SidebarGroup>
-        <ConversationList worldStatus={worldStatus} />
+        <ConversationList
+          worldStatus={worldStatus}
+          viewedConversation={viewedConversation.data?.conversation}
+        />
       </SidebarContent>
       <SidebarFooter>
         <SidebarMenu>

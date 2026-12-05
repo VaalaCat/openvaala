@@ -27,8 +27,10 @@ type Relay struct {
 	stopped     chan struct{}
 }
 
-// ChannelFrameLimit 包含 16 MiB 明文、序号和 GCM 认证标签。
-const ChannelFrameLimit = (16 << 20) + 8 + 16
+// ChannelFrameLimit 包含 32 MiB 明文、序号和 GCM 认证标签。
+const ChannelFrameLimit = (32 << 20) + 8 + 16
+
+var relayPairTimeout = 10 * time.Second
 
 type relayAttachment struct {
 	local     chan<- string
@@ -224,7 +226,7 @@ func (r *Relay) handleDial(parent context.Context, dial *websocket.Conn, target 
 			}
 		}
 	})
-	pairCtx, stop := context.WithTimeout(ctx, 10*time.Second)
+	pairCtx, stop := context.WithTimeout(ctx, relayPairTimeout)
 	defer stop()
 	pair := relayPair{pairCtx, make(chan *websocket.Conn)}
 	var nonce [16]byte

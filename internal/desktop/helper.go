@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -22,6 +23,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
+	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/VaalaCat/openvaala/pkg/world"
@@ -43,17 +45,8 @@ func tokenNumber(n int) string {
 	return fmt.Sprint(n)
 }
 
-// marshalJSONView 把值编码成缩进 JSON 供 JSON 视图显示和复制：不转义 HTML 字符；json.RawMessage 直接用原字节缩进，保留模型给出的原样参数。
+// marshalJSONView 把桌面业务值编码成保留字段顺序的 JSON。
 func marshalJSONView(value any) ([]byte, error) {
-	// 1. 原始 JSON 不经过 Marshal（它会把 & 转成 \u0026），只做缩进。
-	if raw, ok := value.(json.RawMessage); ok {
-		var indented bytes.Buffer
-		if err := json.Indent(&indented, raw, "", "  "); err != nil {
-			return nil, err
-		}
-		return indented.Bytes(), nil
-	}
-	// 2. 其余值用不转义 HTML 的编码器，去掉末尾换行。
 	var buffer bytes.Buffer
 	encoder := json.NewEncoder(&buffer)
 	encoder.SetEscapeHTML(false)
@@ -61,7 +54,7 @@ func marshalJSONView(value any) ([]byte, error) {
 	if err := encoder.Encode(value); err != nil {
 		return nil, err
 	}
-	return bytes.TrimRight(buffer.Bytes(), "\n"), nil
+	return bytes.TrimSuffix(buffer.Bytes(), []byte("\n")), nil
 }
 
 // getOutputHeight 返回输出框的高度：边框、标题栏、上下内边距加每行 20 的行高，超过 maxHeight 时由框内滚动。
@@ -342,7 +335,7 @@ func getWorkLocationLabel(executorID, directory string, maxDirectory int) string
 	if maxDirectory > 0 && len(name) > maxDirectory {
 		name = append(name[:maxDirectory-1], '…')
 	}
-	return executorID + " · " + string(name)
+	return executorID + "  " + string(name)
 }
 
 // getWorkLocation 返回对话的工作位置：默认 Executor（为空时是 local）和它在这个对话里的目录；没有记录目录时目录为空串。
@@ -353,6 +346,15 @@ func getWorkLocation(conv defs.Conversation) (executorID, directory string) {
 		executorID = defs.LocalExecutorID
 	}
 	return executorID, conv.ExecutorSettings.WorkspaceDirectories[executorID]
+}
+
+// executorSuffix 仅在来源与会话默认 Executor 不同时返回 @executor。
+func (w *desktopConversation) executorSuffix(id string) string {
+	defaultID, _ := getWorkLocation(w.record)
+	if id == "" || id == defaultID {
+		return ""
+	}
+	return "@" + id
 }
 
 // getRecentDirectories 返回 executorID 最近用过的目录：默认 Executor 是它的对话的工作目录；
@@ -830,4 +832,165 @@ func newRemoteServerID(existing []remoteServer) string {
 			return candidate
 		}
 	}
+}
+
+// getSidebarProjectKey 编码服务器和工作位置；未归属不区分 Executor。
+func getSidebarProjectKey(serverID string, location defs.WorkLocation) string {
+	// 1. 编码独立路径分量。
+	if location.Directory == "" {
+		location.ExecutorID = ""
+	}
+	key, _ := json.Marshal([3]string{serverID, location.ExecutorID, location.Directory})
+	return string(key)
+}
+
+// sortSidebarProjects 复制并排序可见项目，未归属始终排在最后。
+func sortSidebarProjects(projects []sidebarProject, manualOrder []string) []sidebarProject {
+	// 1. 按手动位置比较已排过的项目，其余按活跃度比较。
+	ranks := make(map[string]int, len(manualOrder))
+	for i, key := range manualOrder {
+		ranks[key] = i + 1
+	}
+	result := slices.Clone(projects)
+	slices.SortStableFunc(result, func(a, b sidebarProject) int {
+		if a.project.Directory == "" && b.project.Directory == "" {
+			return 0
+		}
+		if a.project.Directory == "" {
+			return 1
+		}
+		if b.project.Directory == "" {
+			return -1
+		}
+		if n := cmp.Compare(ranks[a.key()], ranks[b.key()]); n != 0 {
+			return n
+		}
+		return cmp.Compare(cmp.Or(b.project.LatestUpdatedAt, b.project.CreatedAt), cmp.Or(a.project.LatestUpdatedAt, a.project.CreatedAt))
+	})
+	return result
+}
+
+// mergeVisibleProjectOrder 重新填入可见位置，并保留隐藏和离线项目的位置。
+func mergeVisibleProjectOrder(savedOrder, reorderedVisible []string) []string {
+	// 1. 同一个项目只占一个位置，重复键保留首次出现的位置。
+	savedOrder = uniqueProjectOrder(savedOrder)
+	reorderedVisible = uniqueProjectOrder(reorderedVisible)
+	saved := make(map[string]bool, len(savedOrder))
+	for _, key := range savedOrder {
+		saved[key] = true
+	}
+	visible := make(map[string]bool, len(reorderedVisible))
+	slots := make([]string, 0, len(savedOrder)+len(reorderedVisible))
+	for _, key := range reorderedVisible {
+		visible[key] = true
+		if !saved[key] {
+			slots = append(slots, key)
+		}
+	}
+	slots = append(slots, savedOrder...)
+	// 2. 按重排结果依次填回可见位置。
+	index := 0
+	for i, key := range slots {
+		if visible[key] {
+			slots[i] = reorderedVisible[index]
+			index++
+		}
+	}
+	return slots
+}
+
+// uniqueProjectOrder 按首次出现的顺序保留项目键。
+func uniqueProjectOrder(order []string) []string {
+	seen := make(map[string]bool, len(order))
+	keys := make([]string, 0, len(order))
+	for _, key := range order {
+		if !seen[key] {
+			seen[key] = true
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+// location 返回项目所在位置；未归属用空位置查询。
+func (p sidebarProject) location() defs.WorkLocation {
+	if p.project.Directory == "" {
+		return defs.WorkLocation{}
+	}
+	return defs.WorkLocation{ExecutorID: p.project.ExecutorID, Directory: p.project.Directory}
+}
+
+// key 返回持久化项目键，同一 Runtime 的档案共用该键。
+func (p sidebarProject) key() string { return getSidebarProjectKey(p.server.serverID, p.location()) }
+
+// getSidebarWorkLocation 返回对话用于项目匹配的位置。
+func getSidebarWorkLocation(conv defs.Conversation) defs.WorkLocation {
+	location := conv.ExecutorSettings.GetConversationWorkLocation()
+	if location.Directory == "" {
+		return defs.WorkLocation{}
+	}
+	return location
+}
+
+// isSidebarConversationVisible 对话是否未归档且属于当前来源？
+func isSidebarConversationVisible(conv defs.Conversation, source string) bool {
+	return conv.ArchivedAt == 0 && (source == "" || source == "all" || source == string(cmp.Or(conv.Source, defs.ConversationSourceLocal)))
+}
+
+// getSidebarProjectParent 返回项目父目录，保留根目录和远端原有的分隔符。
+func getSidebarProjectParent(directory string) string {
+	// 1. 去掉尾部分隔符并分出最后一级。
+	path := strings.TrimRight(directory, `/\`)
+	separator := strings.LastIndexAny(path, `/\`)
+	if separator < 0 {
+		return ""
+	}
+	if separator == 0 || (separator == 2 && path[1] == ':') {
+		return path[:separator+1]
+	}
+	return path[:separator]
+}
+
+// truncateSidebarWorkPath 保留能放下的最长路径后缀；最后一级也放不下时从右侧省略。
+func truncateSidebarWorkPath(path string, fits func(string) bool) string {
+	// 1. 先测完整路径，再逐段去掉前缀。
+	if fits(path) {
+		return path
+	}
+	trimmed := strings.TrimRight(path, `/\`)
+	lastSegment := cmp.Or(trimmed, path)
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] != '/' && trimmed[i] != '\\' {
+			continue
+		}
+		lastSegment = trimmed[i+1:]
+		if suffix := "…" + trimmed[i:]; fits(suffix) {
+			return suffix
+		}
+	}
+	if fits(lastSegment) {
+		return lastSegment
+	}
+	if !fits("…") {
+		return ""
+	}
+	// 2. 最后一段按字符找能放入的前缀。
+	characters := []rune(lastSegment)
+	n := sort.Search(len(characters), func(i int) bool { return !fits(string(characters[:i+1]) + "…") })
+	return string(characters[:n]) + "…"
+}
+
+// getProjectOperationError 将项目写入错误转成对话框的提示。
+func (d *Desktop) getProjectOperationError(err error) error {
+	// 1. 仅匹配项目接口的约定错误，其余保留服务端原文。
+	var rpcErr *runtimeclient.ResponseError
+	if errors.As(err, &rpcErr) {
+		switch {
+		case rpcErr.Code == runtimeprotocol.ErrorCodeInvalidParams && rpcErr.Message == "project name is required":
+			return errors.New(d.t("sidebar.project.nameRequired"))
+		case rpcErr.Code == runtimeprotocol.ErrorCodeRuntime && rpcErr.Message == "project still has conversations":
+			return errors.New(d.t("sidebar.project.deleteBlocked"))
+		}
+	}
+	return fmt.Errorf(d.t("sidebar.project.operationFailed"), err)
 }

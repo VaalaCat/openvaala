@@ -285,8 +285,9 @@ func (f *webUIFixture) handleRestart(w http.ResponseWriter, _ *http.Request) {
 
 // seedRequest 是 POST /seed 的请求：Conversations 个各一轮的对话，再加一个 LongConversationTurns 轮的长对话。
 type seedRequest struct {
-	Conversations         int `json:"conversations"`
-	LongConversationTurns int `json:"longConversationTurns"`
+	Conversations         int    `json:"conversations"`
+	LongConversationTurns int    `json:"longConversationTurns"`
+	Directory             string `json:"directory"`
 }
 
 // handleSeed 经 runtimeclient 建对话并提交输入，等所有 Turn 结束后返回长对话的 ID：
@@ -322,7 +323,7 @@ func (f *webUIFixture) handleSeed(w http.ResponseWriter, r *http.Request) {
 	// 2. 建短对话和长对话；同一对话里排队的普通输入各开一轮。
 	turnsByConversation := map[defs.ConversationID]int{}
 	for index := range request.Conversations {
-		id, err := createConversation(ctx, client, []string{fmt.Sprintf("预置对话 %03d", index+1)})
+		id, err := createConversation(ctx, client, request.Directory, []string{fmt.Sprintf("预置对话 %03d", index+1)})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -333,7 +334,7 @@ func (f *webUIFixture) handleSeed(w http.ResponseWriter, r *http.Request) {
 	for index := range longInputs {
 		longInputs[index] = fmt.Sprintf("长对话第 %d 轮", index+1)
 	}
-	longConversationID, err := createConversation(ctx, client, longInputs)
+	longConversationID, err := createConversation(ctx, client, request.Directory, longInputs)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -428,9 +429,13 @@ func (f *webUIFixture) handleInput(w http.ResponseWriter, r *http.Request) {
 }
 
 // createConversation 用 default Agent 建一个对话，按顺序提交 inputs。
-func createConversation(ctx context.Context, client runtimeclient.Client, inputs []string) (defs.ConversationID, error) {
+func createConversation(ctx context.Context, client runtimeclient.Client, directory string, inputs []string) (defs.ConversationID, error) {
 	// 1. 建对话，逐条以普通方式提交。
-	conversation, err := client.CreateConversation(ctx, &runtimeclient.CreateConversationRequest{AgentName: "default"})
+	request := &runtimeclient.CreateConversationRequest{AgentName: "default"}
+	if directory != "" {
+		request.ExecutorSettings.WorkspaceDirectories = map[string]string{"local": directory}
+	}
+	conversation, err := client.CreateConversation(ctx, request)
 	if err != nil {
 		return "", err
 	}

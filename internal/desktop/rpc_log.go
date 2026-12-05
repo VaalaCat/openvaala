@@ -1,6 +1,8 @@
 package desktop
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -28,15 +30,16 @@ func (d *Desktop) loadRPCFrames() {
 	}
 	d.rpcLoading = true
 	client := d.client
+	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 	d.tasks.Go(func() {
-		frames, err := client.GetRPCFrames(d.ctx)
+		frames, err := client.GetRPCFrames(ctx)
 		d.window.Update(func() {
-			if d.closed {
+			if !d.isForegroundServerRequest(server, foreground) {
 				return
 			}
 			d.rpcLoading = false
 			if err != nil {
-				d.detailsError = err
+				d.rpcError = err
 				return
 			}
 			d.rpcFrames, d.rpcRows = frames, pairRPCFrames(frames)
@@ -48,7 +51,7 @@ func (d *Desktop) loadRPCFrames() {
 func (d *Desktop) rpcLogView(c *ui.Context) {
 	// 1. 工具栏两行各 36 高：第一行是两个筛选框，第二行是方向下拉加图标按钮，360 宽的 Dock 里输入框也不会被挤窄。
 	t := kit.GetTheme(c)
-	ui.Column(c).Shrink(0).Gap(0).BorderWidth(0, 0, 1, 0).BorderColor(t.Colors.BorderSubtle).Children(func() {
+	ui.Column(c).Shrink(0).Gap(0).Children(func() {
 		ui.Row(c).Height(t.Metrics.HeaderHeight).Shrink(0).Padding(0, t.Space(3)).Gap(t.Space(2)).AlignItems(ui.Center).Children(func() {
 			kit.TextInput(c.Key("rpc-method"), &d.rpcMethod).Label(d.t("rpc.method.filter")).Placeholder(d.t("method")).Grow(1).MinWidth(0)
 			kit.TextInput(c.Key("rpc-conversation"), &d.rpcConversation).Label(d.t("rpc.conversation.filter")).Placeholder(d.t("conversation.id")).Grow(1).MinWidth(0)
@@ -59,6 +62,7 @@ func (d *Desktop) rpcLogView(c *ui.Context) {
 			d.rpcActionsView(c)
 		})
 	})
+	kit.Divider(c, kit.DividerHorizontal)
 	filtered := []rpcRow{}
 	for _, row := range d.rpcRows {
 		if d.rpcMethod != "" && !strings.Contains(strings.ToLower(row.Method), strings.ToLower(d.rpcMethod)) {
@@ -72,62 +76,65 @@ func (d *Desktop) rpcLogView(c *ui.Context) {
 		}
 		filtered = append(filtered, row)
 	}
+	if len(filtered) == 0 {
+		key := "rpc.none"
+		if d.rpcMethod != "" || d.rpcDirection != "" || d.rpcConversation != "" {
+			key = "rpc.noMatches"
+		}
+		kit.EmptyState(c, d.t(key), "")
+		return
+	}
+	var selected *rpcRow
+	for i := range filtered {
+		if filtered[i].Frame.Sequence == d.rpcSelected {
+			selected = &filtered[i]
+			break
+		}
+	}
 	d.rpcList.Key = func(i int) any { return filtered[i].Frame.Sequence }
-	// 2. 面板窄于 560 时每行只留方向、方法和时间；宽度取上一帧列表的实际宽度，首帧未知按窄处理。
-	// 列表缓存已构建的行，宽窄切换时换列表键让它重建，否则缓存里的行会保留旧布局（方法名被挤成「…」）。
+	// 2. 选中的帧借用剩余高度；帧列表与详情各自滚动，不相互嵌套。
 	isWide := d.rpcListWidth >= rpcWideWidth
 	list := ui.List(c.Key(fmt.Sprintf("rpc-frames-%t", isWide)), &d.rpcList, len(filtered), func(i int) {
-		row := filtered[i]
-		d.rpcRowView(c, row, isWide)
-		if d.rpcSelected == row.Frame.Sequence {
-			ui.Column(c).Padding(t.Space(1), t.Space(3), t.Space(2), t.Space(3)).Children(func() { d.jsonView(c, row.Frame.Sequence, "RPC", maskRPCPayload(row.Frame.Payload)) })
+		d.rpcRowView(c, filtered[i], isWide)
+	})
+	if selected == nil {
+		panelListViewport(list, 0)
+	} else {
+		_, h := c.Size()
+		list.Height(min(float32(min(len(filtered), 5))*t.Metrics.ControlHeight, h/4)).Shrink(0).Padding(0)
+		root := ui.Column(c.Key(selected.Frame.Sequence)).Grow(1).MinHeight(0)
+		raw := string(selected.Frame.Payload)
+		source := ui.Local(root, rpcMaskedSourceKey{}, func() rpcMaskedSource { return rpcMaskedSource{} })
+		if source.Raw != raw || source.Masked == nil {
+			*source = rpcMaskedSource{Raw: raw, Masked: maskRPCPayload(selected.Frame.Payload)}
 		}
-	}).Grow(1).Padding(t.Space(1), 0)
+		root.Children(func() { d.jsonView(c, "payload", "RPC", source.Masked, kit.JSONOpt{HeightMode: kit.JSONFill}) })
+	}
 	d.rpcListWidth = list.Bounds().W
 }
 
 // rpcActionsView 绘制 RPC 工具栏第二行的图标按钮：暂停或继续记录、清空、导出；暂停和清空直接更新 Client。
 func (d *Desktop) rpcActionsView(c *ui.Context) {
-	t := kit.GetTheme(c)
 	disabled := d.client == nil || d.clientStopped
 	label, icon := d.t("pause"), kit.IconCirclePause
 	if d.rpcPaused {
 		label, icon = d.t("resume"), kit.IconPlay
 	}
-	pause := kit.IconButtonTip(c.Key("rpc-pause"), icon, label).Disabled(disabled)
-	if d.rpcPaused {
-		pause.TextColor(t.Colors.Accent)
-	}
+	pause := kit.IconButtonWith(c.Key("rpc-pause"), icon, label, kit.IconButtonOpt{Active: d.rpcPaused, Tooltip: label}).Disabled(disabled)
 	if pause.Clicked() {
 		paused, client := !d.rpcPaused, d.client
+		server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 		d.tasks.Go(func() {
-			err := client.SetRPCLogPaused(d.ctx, paused)
-			d.window.Update(func() {
-				if d.closed {
-					return
-				}
-				if err != nil {
-					d.detailsError = err
-					return
-				}
-				d.rpcPaused = paused
-			})
+			err := client.SetRPCLogPaused(ctx, paused)
+			d.window.Update(func() { d.handleRPCLogPaused(server, foreground, paused, err) })
 		})
 	}
 	if kit.IconButtonTip(c.Key("rpc-clear"), kit.IconTrash, d.t("clear")).Disabled(disabled).Clicked() {
 		client := d.client
+		server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 		d.tasks.Go(func() {
-			err := client.ClearRPCFrames(d.ctx)
-			d.window.Update(func() {
-				if d.closed {
-					return
-				}
-				if err != nil {
-					d.detailsError = err
-					return
-				}
-				d.rpcFrames, d.rpcRows = nil, nil
-			})
+			err := client.ClearRPCFrames(ctx)
+			d.window.Update(func() { d.handleRPCLogCleared(server, foreground, err) })
 		})
 	}
 	if kit.IconButtonTip(c.Key("rpc-export"), kit.IconDownload, d.t("export.jsonl")).Clicked() {
@@ -135,28 +142,50 @@ func (d *Desktop) rpcActionsView(c *ui.Context) {
 	}
 }
 
+// handleRPCLogPaused 更新当前前台的暂停状态。
+func (d *Desktop) handleRPCLogPaused(server *serverConnection, foreground uint64, paused bool, err error) {
+	if !d.isForegroundServerRequest(server, foreground) {
+		return
+	}
+	if err != nil {
+		d.rpcError = err
+		return
+	}
+	d.rpcPaused = paused
+}
+
+// handleRPCLogCleared 清掉当前前台的日志行。
+func (d *Desktop) handleRPCLogCleared(server *serverConnection, foreground uint64, err error) {
+	if !d.isForegroundServerRequest(server, foreground) {
+		return
+	}
+	if err != nil {
+		d.rpcError = err
+		return
+	}
+	d.rpcFrames, d.rpcRows = nil, nil
+}
+
 // rpcWideWidth 是 RPC 行显示 ID、大小和耗时所需的最小面板宽度。
 const rpcWideWidth = 560
 
-// rpcRowView 绘制 20 高的 RPC 行：方向、方法、右侧时间；宽面板再加 #id、大小和耗时。
+// rpcRowView 绘制 28 高的 RPC 行：方向、方法、右侧时间；宽面板再加 #id、大小和耗时。
 func (d *Desktop) rpcRowView(c *ui.Context, row rpcRow, wide bool) {
 	// 1. 发送用强调色，接收用语法紫；出错帧的方法名用危险色。
 	t := kit.GetTheme(c)
-	label := fmt.Sprintf("%d %s %s · %d B", row.Frame.Sequence, row.Frame.Direction, row.Method, len(row.Frame.Payload))
+	label := fmt.Sprintf("%d %s %s  %d B", row.Frame.Sequence, row.Frame.Direction, row.Method, len(row.Frame.Payload))
 	if row.Latency > 0 {
-		label += fmt.Sprintf(" · %d ms", row.Latency.Milliseconds())
+		label += fmt.Sprintf("  %d ms", row.Latency.Milliseconds())
 	}
-	button := ui.ButtonBase(c.Key(row.Frame.Sequence)).Height(t.Space(5)).Padding(0, t.Space(3)).Gap(t.Space(2)).AlignItems(ui.Center).Radius(0).Label(label)
+	button := ui.ButtonBase(c.Key(row.Frame.Sequence)).Height(t.Metrics.ControlHeight).Padding(0, t.Space(3)).Gap(t.Space(2)).AlignItems(ui.Center).Radius(0).Label(label)
 	t.TextRole(button, kit.TextCode)
-	if d.rpcSelected == row.Frame.Sequence || button.Hovered() {
-		button.Background(t.Colors.Hover)
-	}
+	kit.StylePanelListRow(c, button, d.rpcSelected == row.Frame.Sequence)
 	button.Children(func() {
 		glyph, glyphColor := "↑", t.Colors.Accent
 		if row.Frame.Direction != runtimeclient.RPCSent {
 			glyph, glyphColor = "↓", t.Syntax.Keyword
 		}
-		ui.Text(c, glyph).Width(t.Space(3)).Shrink(0).TextColor(glyphColor)
+		ui.Text(c, glyph).Width(t.Space(4)).TextAlign(ui.Center).Shrink(0).TextColor(glyphColor)
 		method := t.Colors.Text
 		if row.IsError {
 			method = t.Colors.Danger
@@ -216,34 +245,47 @@ func pairRPCFrames(frames []runtimeclient.RPCFrame) []rpcRow {
 	return rows
 }
 
-// maskRPCPayload 递归遮罩凭据，保留错误和聊天内容原文。
-func maskRPCPayload(data []byte) any {
-	var value any
-	if json.Unmarshal(data, &value) != nil {
-		return string(data)
+// maskRPCPayload 只替换凭据字符串的源码范围，保留其他字段的顺序和字面量。
+func maskRPCPayload(data []byte) json.RawMessage {
+	if !json.Valid(data) {
+		return json.RawMessage(`"Invalid RPC payload"`)
 	}
-	var mask func(any)
-	mask = func(value any) {
-		switch value := value.(type) {
-		case map[string]any:
-			for key, entry := range value {
-				lower := strings.ToLower(key)
-				if lower == "api_key" || lower == "token" || lower == "authorization" {
-					if text, ok := entry.(string); ok && text != "" {
-						value[key] = "••••••"
-					}
-				} else {
-					mask(entry)
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var out bytes.Buffer
+	var copied int64
+	var scan func(bool)
+	scan = func(secret bool) {
+		start := decoder.InputOffset()
+		token, _ := decoder.Token()
+		switch value := token.(type) {
+		case json.Delim:
+			for decoder.More() {
+				key := ""
+				if value == '{' {
+					name, _ := decoder.Token()
+					key = strings.ToLower(name.(string))
 				}
+				scan(key == "api_key" || key == "token" || key == "authorization")
 			}
-		case []any:
-			for _, entry := range value {
-				mask(entry)
+			_, _ = decoder.Token()
+		case string:
+			if secret && value != "" {
+				for data[start] != '"' {
+					start++
+				}
+				out.Write(data[copied:start])
+				out.WriteString(`"••••••"`)
+				copied = decoder.InputOffset()
 			}
 		}
 	}
-	mask(value)
-	return value
+	scan(false)
+	if copied == 0 {
+		return data
+	}
+	out.Write(data[copied:])
+	return out.Bytes()
 }
 
 // exportRPC 由用户明确选择文件位置，取消不报保存失败。
@@ -255,15 +297,16 @@ func (d *Desktop) exportRPC() {
 			ConnectionID, Sequence uint64
 			Time                   time.Time
 			Direction              runtimeclient.RPCDirection
-			Payload                any
+			Payload                json.RawMessage
 		}{frame.ConnectionID, frame.Sequence, frame.Time, frame.Direction, maskRPCPayload(frame.Payload)})
 		data.Write(line)
 		data.WriteByte('\n')
 	}
 	content := data.String()
 	win := d.window
+	parent, _ := win.(*mygo.Window)
 	d.tasks.Go(func() {
-		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: win, DefaultPath: "openvaala-rpc.jsonl"})
+		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: parent, DefaultPath: "openvaala-rpc.jsonl"})
 		if err == nil && path != "" {
 			err = os.WriteFile(path, []byte(content), 0600)
 		}

@@ -1,4 +1,12 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { ReferenceCard } from "../reference-card"
+import { ReferenceSelection } from "../reference-selection"
+import {
+  useContext,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react"
 import { MessageSquare } from "lucide"
 import { CollapsibleMessageBody } from "@/components/base/collapsible-message-body"
 import { AttachmentStrip } from "../attachment-strip"
@@ -15,8 +23,10 @@ import { MarkdownView } from "@/components/conversation/markdown-view"
 import { SessionLink } from "@/components/conversation/session-link"
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible"
 import { getContentText } from "@/lib/api/conversation-items"
+import type { ConversationSync } from "@/lib/api/conversation-sync"
 import type { Content, TurnStatus } from "@/lib/api/protocol.gen"
 import {
+  ToolWorkspaceContext,
   getMessageSource,
   useItemDisclosure,
   type ItemRendererProps,
@@ -50,8 +60,8 @@ const subagentStatuses = {
 // 其他 Agent 转来的消息写明来源，子 Agent 的结束通知带上它那一轮的终态
 export function MessageItem({ view, sync }: ItemRendererProps) {
   // 1. 用户和模型正文直接显示，其他来源显示来信预览。
-  const { t } = useTranslation()
   const disclosure = useItemDisclosure()
+  const workspace = useContext(ToolWorkspaceContext)?.workspace
   const message = view.item.message
   if (!message) return null
   // Go 的 nil 切片编码成 null
@@ -65,27 +75,86 @@ export function MessageItem({ view, sync }: ItemRendererProps) {
   if (source === "reply")
     return (
       <div className="flex min-w-0 flex-col gap-2">
-        <MarkdownView
-          text={text}
-          isStreaming={view.isStreaming}
-          viewStateKey={view.key}
-        />
-        <MessageImages contents={contents} />
+        <ReferenceSelection
+          workspace={workspace}
+          read={(sel) => {
+            const excerpt = sel.toString()
+            return excerpt && view.item.id
+              ? [
+                  {
+                    source: {
+                      kind: "reply",
+                      conversation_id: sync.conversationID,
+                      session_id: sync.getFollowedSessionID(),
+                      item_id: view.item.id,
+                    },
+                    excerpt,
+                    comment: "",
+                  },
+                ]
+              : []
+          }}
+        >
+          <MarkdownView
+            text={text}
+            reply
+            isStreaming={view.isStreaming}
+            viewStateKey={view.key}
+          />
+        </ReferenceSelection>
+        <MessageImages contents={contents} messageKey={view.key} />
       </div>
     )
   // 2. 其他 Agent 的来源、状态与展开入口放在公共标题。
-  const status = message.subagent_notification?.status
-  const senderID = message.from?.id
+  return (
+    <AgentMessageCard
+      sync={sync}
+      senderID={message.from?.id}
+      taskName={message.agent_sender?.task_name}
+      status={message.subagent_notification?.status}
+      text={text}
+      contents={contents}
+      viewStateKey={view.key}
+      open={disclosure?.open ?? false}
+      isChosen={disclosure?.isChosen ?? false}
+      onOpenChange={disclosure?.onOpenChange}
+    />
+  )
+}
+
+// 对话来信与等待工具的详情共用发送方、终态和正文展示。
+export function AgentMessageCard({
+  sync,
+  senderID,
+  taskName,
+  senderLabel,
+  status,
+  text,
+  contents = [],
+  viewStateKey,
+  open = true,
+  isChosen = true,
+  onOpenChange,
+}: {
+  sync: ConversationSync
+  senderID?: string
+  taskName?: string
+  senderLabel?: string
+  status?: TurnStatus
+  text: string
+  contents?: Content[]
+  viewStateKey: string
+  open?: boolean
+  isChosen?: boolean
+  onOpenChange?: (open: boolean) => void
+}) {
+  const { t } = useTranslation()
   return (
     <AgentMessageBody
       title={
         <span className="inline-flex max-w-full min-w-0 items-center gap-2">
           <span className="shrink-0">{t("conversation.message.from")}</span>
-          {!senderID && (
-            <span className="min-w-0 truncate">
-              {message.agent_sender?.task_name}
-            </span>
-          )}
+          {!senderID && <span className="min-w-0 truncate">{taskName}</span>}
         </span>
       }
       source={
@@ -93,6 +162,8 @@ export function MessageItem({ view, sync }: ItemRendererProps) {
           <SessionLink
             sync={sync}
             sessionID={senderID}
+            fallbackName={taskName}
+            label={senderLabel}
             className="agent-message-source color-subtle"
           />
         )
@@ -108,10 +179,10 @@ export function MessageItem({ view, sync }: ItemRendererProps) {
       tone={status ? subagentStatuses[status].tone : undefined}
       text={text}
       contents={contents}
-      viewStateKey={view.key}
-      open={disclosure?.open ?? false}
-      isChosen={disclosure?.isChosen ?? false}
-      onOpenChange={disclosure?.onOpenChange}
+      viewStateKey={viewStateKey}
+      open={open}
+      isChosen={isChosen}
+      onOpenChange={onOpenChange}
     />
   )
 }
@@ -187,7 +258,7 @@ function AgentMessageBody({
           {isChosen && (
             <div className="process-disclosure-content flex flex-col gap-2">
               <MarkdownView text={text} viewStateKey={viewStateKey} />
-              <MessageImages contents={contents} />
+              <MessageImages contents={contents} messageKey={viewStateKey} />
             </div>
           )}
         </CollapsibleContent>
@@ -211,11 +282,17 @@ function UserMessage({
   const typedText = getContentText(typed)
   return (
     <div className="ml-auto flex max-w-[85%] min-w-0 flex-col gap-2 bg-muted px-3 py-2">
+      <div className="flex flex-wrap gap-2 empty:hidden">
+        {contents.map(
+          (c, i) =>
+            c.reference && <ReferenceCard key={i} reference={c.reference} />
+        )}
+      </div>
       <CollapsibleMessageBody
         viewStateKey={"user-message:" + viewStateKey}
         afterBody={
           typed.some((item) => item.file || item.image) && (
-            <AttachmentStrip contents={typed} />
+            <AttachmentStrip contents={typed} messageKey={viewStateKey} />
           )
         }
       >
@@ -249,7 +326,13 @@ function UserMessage({
 }
 
 // 消息里的图片，缩略图排成一行
-function MessageImages({ contents }: { contents: Content[] }) {
+function MessageImages({
+  contents,
+  messageKey,
+}: {
+  contents: Content[]
+  messageKey: string
+}) {
   const images = contents.flatMap((each) => (each.image ? [each.image] : []))
   if (images.length === 0) return null
   return (
@@ -257,6 +340,7 @@ function MessageImages({ contents }: { contents: Content[] }) {
       {images.map((image, index) => (
         <ImagePreview
           key={index}
+          imageKey={`${messageKey}:message:${index}`}
           src={image.data_url}
           alt={image.alt ?? ""}
           className="max-h-40 max-w-full border object-contain"

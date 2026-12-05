@@ -38,6 +38,7 @@ import (
 
 // TestNewRuntimeServer 检查服务配置的必需依赖。
 func TestNewRuntimeServer(t *testing.T) {
+	t.Parallel()
 	// 1. 创建存储和 Runtime，列出服务配置的校验场景。
 	store := openServerStore(t)
 	rt, err := runtime.NewRuntime(newTestRuntimeOpt(store, newServerModel(t), t.TempDir()))
@@ -415,7 +416,7 @@ func TestRuntimeServerRun(t *testing.T) {
 			},
 		},
 		{
-			// 10 MiB 的请求帧在 16 MiB 上限内：正常应答，连接不被关闭。
+			// 10 MiB 的请求帧在 32 MiB 上限内：正常应答，连接不被关闭。
 			name: "large_request_frame",
 			run: func(t *testing.T, h *serverHarness) {
 				client := h.dial(t)
@@ -425,7 +426,7 @@ func TestRuntimeServerRun(t *testing.T) {
 					"conversation_id": conversation.ID,
 					"content":         textContent(strings.Repeat("x", 10<<20)),
 				}, nil)
-				h.model.receive(t).reply <- serverModelResponse{chunks: []string{"收到"}}
+				// 提交已应答，直接用下一次 RPC 检查同一连接。
 				client.callResult(t, "conversation/read", map[string]any{"conversation_id": conversation.ID}, nil)
 			},
 		},
@@ -849,10 +850,11 @@ const testToken = "lan-secret-token"
 
 // serverStore 是测试 Runtime 的共用库：records、logs 交给 Runtime，query、mutation 供测试直接读写。
 type serverStore struct {
-	records  storage.RecordStorage
-	logs     storage.LogStorage
-	query    dao.Query
-	mutation dao.Mutation
+	records     storage.RecordStorage
+	logs        storage.LogStorage
+	projectLogs storage.LogStorage
+	query       dao.Query
+	mutation    dao.Mutation
 }
 
 // openServerStore 创建服务测试使用的记录库、日志和 DAO。
@@ -870,22 +872,23 @@ func openServerStore(t *testing.T) *serverStore {
 	if err != nil {
 		t.Fatal(err)
 	}
-	query, mutation, err := dao.NewDAO(dao.NewDAOOpt(database.Record(), logs))
+	query, mutation, err := dao.NewDAO(dao.NewDAOOpt(database.Record(), logs, database.Log()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return &serverStore{
-		records:  database.Record(),
-		logs:     logs,
-		query:    query,
-		mutation: mutation,
+		records:     database.Record(),
+		logs:        logs,
+		projectLogs: database.Log(),
+		query:       query,
+		mutation:    mutation,
 	}
 }
 
 // newTestRuntimeOpt 创建服务测试的 Agent、模型和 Executor 配置。
 func newTestRuntimeOpt(store *serverStore, model *serverModel, defaultDirectory string) *runtime.RuntimeOpt {
 	// 1. 配置 assistant、默认模型和可切换模型 B，以及本机 local 和虚拟 a。
-	opt := runtime.NewRuntimeOpt(store.records, store.logs, &runtime.Definitions{
+	opt := runtime.NewRuntimeOpt(store.records, store.logs, store.projectLogs, &runtime.Definitions{
 		Agents: []*agent.AgentDefinition{{
 			Name:         "assistant",
 			Description:  "主 Agent",

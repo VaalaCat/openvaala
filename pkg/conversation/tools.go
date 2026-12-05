@@ -8,6 +8,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/executor/tools"
+	"github.com/VaalaCat/openvaala/pkg/externalagent"
 	"github.com/VaalaCat/openvaala/pkg/mcpclient"
 	"github.com/VaalaCat/openvaala/pkg/prompt"
 	"github.com/VaalaCat/openvaala/pkg/terminal"
@@ -157,7 +158,21 @@ func newCollaborationTools(c *conversationImpl, source defs.Session, definitions
 		},
 		func(ctx context.Context, call *defs.Item, param *WaitAgentParam) *executor.ToolExecutionResult {
 			result, err := c.waitAgent(ctx, source, param)
-			return encodeToolResult(call.ToolCall.CallID, result, err)
+			if err != nil {
+				return encodeToolResult(call.ToolCall.CallID, result, err)
+			}
+			instance, _ := c.runningSessions.Load(source.ID)
+			if external, ok := instance.(externalagent.ExternalSession); ok {
+				items, err := external.ReadSteer(ctx)
+				if err != nil {
+					return encodeToolResult(call.ToolCall.CallID, result, err)
+				}
+				if len(items) > 0 {
+					result = newWaitAgentResult(items)
+					result.Messages = newWaitAgentMessages(items)
+				}
+			}
+			return encodeToolResult(call.ToolCall.CallID, result, nil)
 		})
 	if err != nil {
 		return nil, err
@@ -168,16 +183,17 @@ func newCollaborationTools(c *conversationImpl, source defs.Session, definitions
 			Name:        "list_executors",
 			Description: prompt.ListExecutorsDescription,
 		},
-		func(_ context.Context, call *defs.Item, param *listExecutorsParam) *executor.ToolExecutionResult {
+		func(ctx context.Context, call *defs.Item, param *listExecutorsParam) *executor.ToolExecutionResult {
 			environments, defaultID := c.environmentsManager.GetEnvironments()
 			details := newExecutorDetails(environments, c.config.Load().executors)
+			profile := executor.GetHarnessToolProfile(ctx)
 			listed := make([]listedExecutorInfo, 0, len(environments))
 			for index, environment := range environments {
 				servers := environment.GetMCPServers()
 				info := listedExecutorInfo{
 					ExecutorDetails: details[index],
 					IsDynamic:       environment.IsDynamic(),
-					Tools:           getEnvironmentToolNames(environment, servers, definition),
+					Tools:           getEnvironmentToolNames(environment, servers, definition, profile),
 				}
 				for _, server := range servers {
 					info.MCPServers = append(info.MCPServers, listedMCPServerInfo{
@@ -256,7 +272,10 @@ func (c *conversationImpl) GetCollaborationTools(ctx context.Context, id defs.Se
 	opt.SessionTools = sessionTools
 	opt.ToolNames = definition.ToolNames
 	opt.MCPServerIDs = definition.MCPServerIDs
+	opt.HarnessToolProfile = defs.HarnessToolProfileDefault
 	if !definition.Type.IsExternal() {
+		model, _, _ := defs.GetSelectedModel(config.models, source.Model, definition.Model)
+		opt.HarnessToolProfile = model.GetHarnessToolProfile()
 		opt.Hooks = config.hooks
 	}
 	return executor.NewToolExecutor(opt)

@@ -1,11 +1,26 @@
+import { flushSync } from "react-dom"
 import { useIsMobile } from "@/hooks/use-mobile"
 import {
   Tooltip,
   TooltipTrigger,
   TooltipContent,
 } from "@/components/ui/tooltip"
-import { useState } from "react"
-import { XIcon } from "lucide-react"
+import {
+  useContext,
+  useState,
+  useLayoutEffect,
+  useEffectEvent,
+  useRef,
+  type ReactNode,
+  type PointerEvent as ReactPointerEvent,
+} from "react"
+import {
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  MinusIcon,
+  PlusIcon,
+  XIcon,
+} from "lucide-react"
 import { useTranslation } from "react-i18next"
 import { Button } from "@/components/ui/button"
 import {
@@ -16,13 +31,13 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog"
 import { cn } from "@/lib/utils"
+import {
+  ImagePreviewSequenceContext,
+  type PreviewableImage,
+} from "@/lib/image-preview-sequence"
 
 // 图片排成一行，超出容器宽度时横向滚动；每张缩略图保留预览和重试操作。
-export function ImagePreviewStrip({
-  images,
-}: {
-  images: { key: string; src: string; alt?: string }[]
-}) {
+export function ImagePreviewStrip({ images }: { images: PreviewableImage[] }) {
   // 1. 按传入顺序显示限高缩略图，空列表不占位置。
   if (images.length === 0) return null
   return (
@@ -32,7 +47,7 @@ export function ImagePreviewStrip({
     >
       {images.map((image) => (
         <div key={image.key} className="max-w-full shrink-0">
-          <ImagePreview src={image.src} alt={image.alt} />
+          <ImagePreview imageKey={image.key} src={image.src} alt={image.alt} />
         </div>
       ))}
     </div>
@@ -44,21 +59,49 @@ export function ImagePreview({
   src,
   alt = "",
   className,
+  imageKey,
 }: {
   src: string
   alt?: string
   className?: string
+  imageKey?: string
 }) {
   const { t } = useTranslation()
   const isMobile = useIsMobile()
-  const [isOpen, setIsOpen] = useState(false)
-  const [isActualSize, setIsActualSize] = useState(false)
+  const getImages = useContext(ImagePreviewSequenceContext)
+  const [preview, setPreview] = useState<{
+    images: PreviewableImage[]
+    index: number
+  }>()
+  const displayedImage = preview?.images[preview.index] ?? { src, alt }
+  const hasNavigation = (preview?.images.length ?? 0) > 1
+
+  // 1. 在已打开的图片序列内移动，首尾保持不动。
+  function showAdjacentImage(direction: -1 | 1) {
+    setPreview((preview) => {
+      if (!preview) return preview
+      const index = preview.index + direction
+      if (index < 0 || index >= preview.images.length) return preview
+      return { images: preview.images, index }
+    })
+  }
+
   return (
     <Dialog
-      open={isOpen}
+      open={!!preview}
       onOpenChange={(open) => {
-        setIsOpen(open)
-        if (open) setIsActualSize(false)
+        // 1. 打开时从缩略图位置开始；关闭时丢弃本次序列。
+        if (!open) {
+          setPreview(undefined)
+          return
+        }
+        const images = imageKey ? (getImages?.() ?? []) : []
+        const index = images.findIndex((image) => image.key === imageKey)
+        setPreview(
+          index < 0
+            ? { images: [{ key: imageKey ?? "", src, alt }], index: 0 }
+            : { images, index }
+        )
       }}
     >
       <PreviewImage
@@ -70,66 +113,87 @@ export function ImagePreview({
       <DialogContent
         showCloseButton={false}
         className="flex h-dvh max-h-dvh w-screen max-w-none flex-col gap-0 p-0 text-body sm:h-[90dvh] sm:max-w-[90vw]"
+        onKeyDown={(event) => {
+          if (!hasNavigation) return
+          if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+            event.preventDefault()
+            showAdjacentImage(event.key === "ArrowLeft" ? -1 : 1)
+          }
+        }}
       >
-        <div className="flex shrink-0 items-center gap-2 border-b px-3 py-2">
-          <DialogTitle className="mr-auto min-w-0 truncate text-section">
-            {t("imagePreview.title")}
-          </DialogTitle>
-          <Button
-            className="text-ui"
-            variant="outline"
-            aria-pressed={!isActualSize}
-            onClick={() => setIsActualSize(false)}
-          >
-            {t("imagePreview.fit")}
-          </Button>
-          <Button
-            className="text-ui"
-            variant="outline"
-            aria-pressed={isActualSize}
-            onClick={() => setIsActualSize(true)}
-          >
-            {t("imagePreview.actualSize")}
-          </Button>
-          <Tooltip disabled={isMobile}>
-            <TooltipTrigger
-              render={
-                <DialogClose
-                  render={
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      aria-label={t("imagePreview.close")}
-                    />
-                  }
-                />
-              }
-            >
-              <XIcon />
-            </TooltipTrigger>
-            <TooltipContent className="text-caption">
-              {t("imagePreview.close")}
-            </TooltipContent>
-          </Tooltip>
-        </div>
-        <div data-image-scroll className="min-h-0 flex-1 overflow-auto">
+        <ImageViewer
+          key={preview?.index}
+          src={displayedImage.src}
+          alt={displayedImage.alt ?? ""}
+          title={
+            <DialogTitle className="truncate text-section">
+              {t("imagePreview.title")}
+            </DialogTitle>
+          }
+          close={
+            <Tooltip disabled={isMobile}>
+              <TooltipTrigger
+                render={
+                  <DialogClose
+                    render={
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        aria-label={t("imagePreview.close")}
+                      />
+                    }
+                  />
+                }
+              >
+                <XIcon />
+              </TooltipTrigger>
+              <TooltipContent className="text-caption">
+                {t("imagePreview.close")}
+              </TooltipContent>
+            </Tooltip>
+          }
+          previous={
+            hasNavigation && (
+              <Button
+                variant="outline"
+                size="icon"
+                className="absolute top-1/2 left-2 z-10 -translate-y-1/2 rounded-none bg-popover text-popover-foreground"
+                aria-label={t("imagePreview.previous")}
+                disabled={preview?.index === 0}
+                focusableWhenDisabled
+                onClick={() => showAdjacentImage(-1)}
+              >
+                <ChevronLeftIcon />
+              </Button>
+            )
+          }
+          next={
+            hasNavigation && (
+              <Button
+                variant="outline"
+                size="icon"
+                className="absolute top-1/2 right-2 z-10 -translate-y-1/2 rounded-none bg-popover text-popover-foreground"
+                aria-label={t("imagePreview.next")}
+                disabled={preview?.index === (preview?.images.length ?? 0) - 1}
+                focusableWhenDisabled
+                onClick={() => showAdjacentImage(1)}
+              >
+                <ChevronRightIcon />
+              </Button>
+            )
+          }
+        />
+        {hasNavigation && preview && (
           <div
-            className={cn(
-              "flex min-h-full min-w-full items-center justify-center p-4",
-              isActualSize ? "w-max" : "h-full"
-            )}
+            role="status"
+            className="shrink-0 pb-3 text-center text-caption color-muted tabular-nums"
           >
-            <PreviewImage
-              src={src}
-              alt={alt}
-              className={
-                isActualSize
-                  ? "max-w-none shrink-0"
-                  : "max-h-full max-w-full object-contain"
-              }
-            />
+            {t("imagePreview.position", {
+              index: preview.index + 1,
+              count: preview.images.length,
+            })}
           </div>
-        </div>
+        )}
       </DialogContent>
     </Dialog>
   )
@@ -141,10 +205,14 @@ function PreviewImage({
   alt,
   className,
   isThumbnail = false,
+  width,
+  onLoad,
 }: {
   src: string
   alt: string
   className: string
+  width?: number
+  onLoad?: (img: HTMLImageElement) => void
   isThumbnail?: boolean
 }) {
   const { t } = useTranslation()
@@ -171,6 +239,9 @@ function PreviewImage({
     <img
       src={src}
       alt={alt}
+      draggable={false}
+      style={{ width }}
+      onLoad={(e) => onLoad?.(e.currentTarget)}
       className={className}
       onError={() => setFailedSource(src)}
     />
@@ -189,5 +260,229 @@ function PreviewImage({
     </DialogTrigger>
   ) : (
     image
+  )
+}
+
+type Point = { x: number; y: number }
+function contactGeometry(points: Map<number, Point>) {
+  const [a, b] = points.values()
+  return b
+    ? {
+        x: (a.x + b.x) / 2,
+        y: (a.y + b.y) / 2,
+        span: Math.hypot(b.x - a.x, b.y - a.y),
+      }
+    : { ...a, span: 0 }
+}
+
+// 文件标签与消息弹窗共用缩放比例；未指定比例时随窗口适配。
+export function ImageViewer({
+  src,
+  alt,
+  title,
+  close,
+  previous,
+  next,
+}: {
+  src: string
+  alt: string
+  title: ReactNode
+  close?: ReactNode
+  previous?: ReactNode
+  next?: ReactNode
+}) {
+  const { t } = useTranslation()
+  const viewport = useRef<HTMLDivElement>(null)
+  const [scale, setScale] = useState<number | null>(null)
+  const [size, setSize] = useState({ w: 0, h: 0 })
+  const [area, setArea] = useState({ w: 0, h: 0 })
+  const fit =
+    size.w && area.w
+      ? Math.min(1, (area.w - 24) / size.w, (area.h - 24) / size.h)
+      : 1
+  const ratio = scale ?? fit
+  const contacts = useRef(new Map<number, Point>())
+  const tap = useRef<Point | null>(null)
+  const lastTap = useRef<{ time: number; point: Point } | null>(null)
+  // 将两指中心（或鼠标位置）对应的像素移到新的中心。
+  function zoom(value: number | null, from?: Point, to?: Point) {
+    const vp = viewport.current,
+      img = vp?.querySelector("img")
+    if (!vp || !img || !size.w) return
+    const rect = img.getBoundingClientRect(),
+      box = vp.getBoundingClientRect()
+    const center = from ?? {
+      x: box.left + vp.clientWidth / 2,
+      y: box.top + vp.clientHeight / 2,
+    }
+    const dest = to ?? center
+    const u = (center.x - rect.left) / rect.width,
+      v = (center.y - rect.top) / rect.height
+    flushSync(() =>
+      setScale(
+        value === null
+          ? null
+          : Math.max(Math.min(0.1, fit), Math.min(16, value))
+      )
+    )
+    if (value === null) {
+      vp.scrollTo(0, 0)
+      return
+    }
+    const r = img.getBoundingClientRect()
+    vp.scrollBy(r.left + u * r.width - dest.x, r.top + v * r.height - dest.y)
+  }
+  const wheel = useEffectEvent((event: WheelEvent) => {
+    event.preventDefault()
+    const delta =
+      event.deltaY *
+      (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? area.h : 1)
+    zoom(ratio * Math.exp(-delta * 0.002), {
+      x: event.clientX,
+      y: event.clientY,
+    })
+  })
+  useLayoutEffect(() => {
+    const vp = viewport.current!
+    const resize = () => setArea({ w: vp.clientWidth, h: vp.clientHeight })
+    resize()
+    const ro = new ResizeObserver(resize)
+    ro.observe(vp)
+    const onWheel = (e: WheelEvent) => wheel(e)
+    vp.addEventListener("wheel", onWheel, { passive: false })
+    return () => {
+      ro.disconnect()
+      vp.removeEventListener("wheel", onWheel)
+    }
+  }, [])
+  function release(e: ReactPointerEvent) {
+    if (!contacts.current.delete(e.pointerId)) return
+    const p = tap.current
+    tap.current = null
+    if (e.type !== "pointerup" || !p) return
+    const prev = lastTap.current
+    const time = e.timeStamp
+    if (
+      prev &&
+      time - prev.time < 350 &&
+      Math.hypot(p.x - prev.point.x, p.y - prev.point.y) < 24
+    ) {
+      lastTap.current = null
+      zoom(scale === 1 ? null : 1, p)
+    } else lastTap.current = { time, point: p }
+  }
+  return (
+    <>
+      <header className="flex h-9 shrink-0 items-center gap-1 border-b bg-background px-2">
+        <div className="mr-auto min-w-0">{title}</div>
+        <div className="flex shrink-0 items-center color-muted">
+          <Button
+            variant="ghost"
+            size="sm"
+            className="px-1 text-ui"
+            aria-pressed={scale === null}
+            onClick={() => zoom(null)}
+          >
+            {t("imagePreview.fit")}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="px-1 text-ui"
+            aria-pressed={scale === 1}
+            onClick={() => zoom(1)}
+          >
+            {t("imagePreview.actualSize")}
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label={t("imagePreview.zoomOut")}
+            onClick={() => zoom(ratio / 1.25)}
+          >
+            <MinusIcon />
+          </Button>
+          <span className="text-token tabular-nums">
+            {Math.round(ratio * 100)}%
+          </span>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label={t("imagePreview.zoomIn")}
+            onClick={() => zoom(ratio * 1.25)}
+          >
+            <PlusIcon />
+          </Button>
+        </div>
+        {close}
+      </header>
+      <div className="relative flex min-h-0 flex-1 items-center">
+        {previous}
+        <div
+          ref={viewport}
+          data-image-scroll
+          className="h-full min-w-0 flex-1 touch-none [scrollbar-width:none] overflow-auto overscroll-contain select-none"
+          onPointerDown={(e) => {
+            if (
+              e.button !== 0 ||
+              !size.w ||
+              (e.target as HTMLElement).closest("button")
+            )
+              return
+            const p = { x: e.clientX, y: e.clientY }
+            contacts.current.set(e.pointerId, p)
+            tap.current = contacts.current.size === 1 ? p : null
+            if (!tap.current) lastTap.current = null
+            e.currentTarget.setPointerCapture(e.pointerId)
+          }}
+          onPointerMove={(e) => {
+            const points = contacts.current
+            if (!points.has(e.pointerId)) return
+            const before = contactGeometry(points)
+            points.set(e.pointerId, { x: e.clientX, y: e.clientY })
+            const after = contactGeometry(points)
+            if (
+              tap.current &&
+              Math.hypot(after.x - tap.current.x, after.y - tap.current.y) < 3
+            )
+              return
+            tap.current = null
+            lastTap.current = null
+            zoom(
+              ratio *
+                (before.span && after.span ? after.span / before.span : 1),
+              before,
+              after
+            )
+          }}
+          onPointerUp={release}
+          onPointerCancel={release}
+          onLostPointerCapture={release}
+        >
+          <div
+            className="grid min-h-full min-w-full place-items-center"
+            style={
+              scale === null
+                ? undefined
+                : {
+                    width: size.w * ratio + area.w,
+                    height: size.h * ratio + area.h,
+                  }
+            }
+          >
+            <PreviewImage
+              src={src}
+              alt={alt}
+              width={size.w ? size.w * ratio : undefined}
+              onLoad={(img) =>
+                setSize({ w: img.naturalWidth, h: img.naturalHeight })
+              }
+              className={size.w ? "max-w-none" : "max-h-full max-w-full"}
+            />
+          </div>
+        </div>
+        {next}
+      </div>
+    </>
   )
 }

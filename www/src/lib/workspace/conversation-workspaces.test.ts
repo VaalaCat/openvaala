@@ -5,10 +5,11 @@ import { atom } from "nanostores"
 import { i18n, initializeI18n } from "../../i18n"
 import type { MethodParams, TerminalItem } from "../api/protocol.gen"
 import type { ServerConnection } from "../api/server-connection"
+import { $appearance } from "../appearance/preferences"
 import {
   ConversationWorkspaces,
+  createConversationWorkspaces,
   createMemoryStorage,
-  getConversationWorkspaces,
   getWorkspaceStorageKey,
 } from "./conversation-workspaces"
 import type { TabWorkspace } from "./tab-workspace"
@@ -31,8 +32,17 @@ class FakeConnection {
           conversation: { id, root_session_id: "root-" + id },
         })
       }
-      case "conversation/subscribe":
-        return Promise.resolve({ title: "", sessions: [] })
+      case "conversation/subscribe": {
+        const { conversation_id } =
+          params as MethodParams["conversation/subscribe"]
+        return Promise.resolve({
+          title: "",
+          sessions:
+            conversation_id === "side-1"
+              ? [{ session: { id: "root-side-1" }, active_turn_id: "turn-1" }]
+              : [],
+        })
+      }
       case "session/subscribe":
         return Promise.resolve({
           last_saved_ordinal: 0,
@@ -340,6 +350,69 @@ test("leaving keeps a workspace with a terminal", async () => {
         first.getTerminalSession(tabID)?.getSnapshot().phase,
         "running"
       )
+  }
+})
+
+test("stopping a connection releases its browser workspaces without closing server work", async (t) => {
+  const cases = [
+    { name: "visible workspace", nextConversationID: undefined },
+    { name: "background workspace", nextConversationID: "c2" },
+  ]
+  for (const { name, nextConversationID } of cases) {
+    await t.test(name, async (t) => {
+      const { workspaces, connection, storage } = createWorkspaces()
+      const appearance = $appearance.get()
+      t.after(() => $appearance.set(appearance))
+      const workspace = workspaces.open("c1")
+      workspace.openSubAgent("sub-1")
+      const sideTabID = await workspace.openSideConversation("问题")
+      const terminalTabID = await workspace.openTerminal()
+      if (nextConversationID) workspaces.open(nextConversationID)
+      await settle()
+      const terminal = workspace.getTerminalSession(terminalTabID)!.terminal
+      assert.equal(workspaces.getWorkspace("c1"), workspace)
+      assert.equal(
+        workspace.getConversationSync(sideTabID)!.$sessions.get()["root-side-1"]
+          .active_turn_id,
+        "turn-1"
+      )
+
+      // 停止连接后再更改外观。
+      const dispose = t.mock.method(terminal, "dispose")
+      const layout = readSaved(storage)
+      const beforeStop = connection.calls.length
+      const fontSize = terminal.options.fontSize!
+      workspaces.release()
+      $appearance.set({
+        ...appearance,
+        terminal: { ...appearance.terminal, fontSize: fontSize + 1 },
+      })
+      await settle()
+
+      // xterm 不再随外观调整而变化；连接停止只退订，不发关闭或中断请求，不保存布局。
+      assert.equal(terminal.options.fontSize, fontSize)
+      assert.equal(dispose.mock.callCount(), 1)
+      assert.deepEqual(readSaved(storage), layout)
+      const requests = connection.calls.slice(beforeStop)
+      assert.ok(
+        requests.every(
+          ({ method }) =>
+            method === "conversation/unsubscribe" ||
+            method === "session/unsubscribe"
+        )
+      )
+      for (const id of ["c1", "side-1", nextConversationID]) {
+        if (id)
+          assert.ok(
+            requests.some(
+              ({ method, params }) =>
+                method === "conversation/unsubscribe" && isAbout(params, id)
+            )
+          )
+      }
+      assert.equal(workspaces.getWorkspace("c1"), undefined)
+      assert.equal(workspaces.$currentConversationID.get(), undefined)
+    })
   }
 })
 
@@ -675,7 +748,7 @@ test("a disabled localStorage still gives a working workspace", () => {
     },
   })
   try {
-    const workspace = getConversationWorkspaces(
+    const workspace = createConversationWorkspaces(
       "disabled-storage",
       new FakeConnection() as unknown as ServerConnection,
       new QueryClient(),

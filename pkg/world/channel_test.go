@@ -151,15 +151,15 @@ func TestWorldChannelFrameLimit(t *testing.T) {
 			// 2. 正常场景并发收发；其余场景检查传输上的密文帧。
 			message := []byte("hello from alice, for bob only")
 			if scenario == "duplex" {
-				message = bytes.Repeat([]byte{0xaf}, 16<<20)
+				message = bytes.Repeat([]byte{0xaf}, 32<<20)
 				sendErr := make(chan error, 1)
 				a.alterWrite = func(frame []byte) {
-					if len(frame) != (16<<20)+24 {
+					if len(frame) != (32<<20)+24 {
 						t.Errorf("frame size %d", len(frame))
 					}
 				}
 				go func() { sendErr <- dial.WriteMessage(ctx, message) }()
-				reply := bytes.Repeat([]byte{0xbc}, 16<<20)
+				reply := bytes.Repeat([]byte{0xbc}, 32<<20)
 				if err = accept.channel.WriteMessage(ctx, reply); err != nil {
 					t.Fatal(err)
 				}

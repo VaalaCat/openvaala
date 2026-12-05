@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"path/filepath"
@@ -101,13 +102,13 @@ func (d *fakeDriver) InterruptTurn(ctx context.Context) error {
 	d.interrupts <- struct{}{}
 	return nil
 }
-func (d *fakeDriver) SetOption(ctx context.Context, sel defs.ExternalOptionSelection) error {
+func (d *fakeDriver) SetOption(ctx context.Context, sel defs.ExternalOptionSelection) (defs.ExternalOptionSelection, error) {
 	d.options <- sel
 	select {
 	case err := <-d.optionResult:
-		return err
+		return sel, err
 	case <-ctx.Done():
-		return ctx.Err()
+		return defs.ExternalOptionSelection{}, ctx.Err()
 	}
 }
 
@@ -321,6 +322,113 @@ func TestExternalSessionReplay(t *testing.T) {
 	}
 }
 
+func TestExternalSessionReplayAgentInput(t *testing.T) {
+	for _, relation := range []defs.AgentRelation{defs.AgentRelationChild, defs.AgentRelationAncestor} {
+		t.Run(string(relation), func(t *testing.T) {
+			h := newHarness(t, newRecord(), "", nil)
+			input := message(defs.IdentityAgent, "question from another Agent")
+			input.Message.From.ID = string(defs.NewSessionID())
+			input.Message.AgentSender = &defs.AgentSender{Relation: relation}
+			send(t, h.updates, ExternalSessionEvent(stream("", 0, input)))
+			send(t, h.updates, ExternalSessionEvent(stream("", 1, message(defs.IdentityAgent, "answer"))))
+			send(t, h.updates, ExternalSessionEvent(ready()))
+			if restored := awaitRestore(t, h); restored.Err != nil {
+				t.Fatal(restored.Err)
+			}
+			rows := h.history(t)
+			if len(rows) != 2 {
+				t.Fatalf("history has %d items, want the input and reply", len(rows))
+			}
+			got, reply := rows[0].Item, rows[1].Item
+			if got.ModelCallID != "" || reply.ModelCallID == "" || got.TurnID != reply.TurnID ||
+				got.Message.To == nil || got.Message.To.ID != string(h.record.ID) ||
+				got.Message.AgentSender == nil || got.Message.AgentSender.Relation != relation {
+				t.Fatalf("input %+v, reply %+v", got, reply)
+			}
+		})
+	}
+}
+
+func TestExternalSessionPendingOpeningInput(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		ready bool
+	}{
+		{name: "ready driver", ready: true},
+		{name: "waiting for driver"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. 分别在驱动就绪前后提交输入，只有还在等驱动的输入可取回。
+			h := newHarness(t, newRecord(), "", nil)
+			if tc.ready {
+				send(t, h.updates, ExternalSessionEvent(ready()))
+				awaitRestore(t, h)
+			}
+			id := h.input(t, "opening input")
+			if !tc.ready {
+				pending := nextEvent[*session.SessionPendingInputsUpdated](t, h).PendingInputs
+				if len(pending.Inputs) != 1 || pending.Inputs[0].ItemID != id {
+					t.Fatalf("waiting input = %+v, want %s", pending, id)
+				}
+				send(t, h.updates, ExternalSessionEvent(ready()))
+			}
+			// 2. 开场输入归入新轮，向订阅方发布的待处理列表为空。
+			start := recv(t, h.provider.driver.starts)
+			start.reply <- nil
+			pending := nextEvent[*session.SessionPendingInputsUpdated](t, h).PendingInputs
+			if len(pending.Inputs) != 0 || pending.SteerTurnID != start.id {
+				t.Fatalf("opening input = %+v, want empty queue for turn %s", pending, start.id)
+			}
+		})
+	}
+}
+
+func TestExternalSessionAutonomousTurn(t *testing.T) {
+	for _, withReply := range []bool{true, false} {
+		t.Run(fmt.Sprintf("reply=%t", withReply), func(t *testing.T) {
+			h := newHarness(t, newRecord(), "", nil)
+			send(t, h.updates, ExternalSessionEvent(ready()))
+			awaitRestore(t, h)
+			id := defs.NewTurnID()
+			send(t, h.updates, ExternalSessionEvent(&ExternalTurnStartedEvent{TurnID: id}))
+			if start := nextEvent[*session.SessionTurnStarted](t, h); start.TurnID != id {
+				t.Fatalf("started turn = %s, want %s", start.TurnID, id)
+			}
+			queuedID := h.input(t, "next user input")
+			pending := nextEvent[*session.SessionPendingInputsUpdated](t, h).PendingInputs
+			if len(pending.Inputs) != 1 || pending.Inputs[0].ItemID != queuedID {
+				t.Fatalf("input was not queued: %+v", pending)
+			}
+			select {
+			case prompt := <-h.provider.driver.starts:
+				t.Fatalf("prompt sent before autonomous turn finished: %+v", prompt)
+			default:
+			}
+			if withReply {
+				send(t, h.updates, ExternalSessionEvent(stream(id, 0, message(defs.IdentityAgent, "background reply"))))
+				if saved := nextEvent[*session.SessionItemsSaved](t, h); saved.TurnID != id || len(saved.Items) != 1 || saved.Items[0].Item.TurnID != id {
+					t.Fatalf("saved reply = %+v", saved)
+				}
+			}
+			send(t, h.updates, ExternalSessionEvent(&ExternalTurnFinishedEvent{TurnID: id, Status: defs.TurnStatusCompleted}))
+			finished := nextEvent[*session.SessionTurnFinished](t, h)
+			if finished.TurnID != id || len(finished.InputItemIDs) != 0 || (len(finished.Outputs) == 1) != withReply {
+				t.Fatalf("finished autonomous turn = %+v", finished)
+			}
+			q, _ := h.GetHistoryDAO()
+			stored, found, err := q.GetTurn(t.Context(), h.record.ID, id)
+			if err != nil || !found || stored.Status != defs.TurnStatusCompleted || (stored.ItemsRange.FirstOrdinal != 0) != withReply || stored.ItemsRange.FirstOrdinal != stored.ItemsRange.LastOrdinal {
+				t.Fatalf("saved autonomous turn = %+v, found=%v, err=%v", stored, found, err)
+			}
+			prompt := recv(t, h.provider.driver.starts)
+			prompt.reply <- nil
+			if prompt.id == id || !slices.ContainsFunc(prompt.items, func(item *defs.Item) bool { return item.ID == queuedID }) {
+				t.Fatalf("queued input delivered to wrong turn: %+v", prompt)
+			}
+		})
+	}
+}
+
 func TestExternalSessionInput(t *testing.T) {
 	for _, outcome := range []string{"success", "send error", "process exit", "exit after write", "reopen fails"} {
 		t.Run(outcome, func(t *testing.T) {
@@ -512,8 +620,14 @@ func TestExternalSessionAppendContextItems(t *testing.T) {
 }
 
 func TestExternalSessionLifecycle(t *testing.T) {
-	for _, name := range []string{"groups", "no final text", "steer fallback", "interrupt timeout", "idle reload", "running reload", "retry failed reload", "option before response", "unsupported", "unread agent message", "steer delivered", "start fails before steer", "tool updates by call id", "shutdown during turn", "duplicate run", "crash drafts", "timeout drafts"} {
+	const interruptTimeout = 100 * time.Millisecond
+	for _, name := range []string{"groups", "no final text", "steer fallback", "user steer interrupts", "interrupt timeout", "idle reload", "running reload", "retry failed reload", "option before response", "unsupported", "unread agent message", "read agent message", "steer delivered", "start fails before steer", "tool updates by call id", "shutdown during turn", "duplicate run", "crash drafts", "timeout drafts"} {
 		t.Run(name, func(t *testing.T) {
+			if name == "interrupt timeout" || name == "timeout drafts" {
+				originalTimeout := externalSessionInterruptTimeout
+				externalSessionInterruptTimeout = interruptTimeout
+				t.Cleanup(func() { externalSessionInterruptTimeout = originalTimeout })
+			}
 			next := newFakeProvider()
 			h := newHarness(t, newRecord(), "", nil)
 			d := h.provider.driver
@@ -551,6 +665,11 @@ func TestExternalSessionLifecycle(t *testing.T) {
 					t.Fatal("option lost")
 				}
 				d.optionResult <- nil
+				binding := nextEvent[*session.SessionExternalBindingUpdated](t, h)
+				if !slices.Equal(binding.Binding.OptionSelections, []defs.ExternalOptionSelection{sel}) {
+					t.Fatalf("accepted selections = %+v", binding.Binding.OptionSelections)
+				}
+				binding.Saved <- nil
 				if err := recv(t, result); err != nil {
 					t.Fatal(err)
 				}
@@ -619,7 +738,7 @@ func TestExternalSessionLifecycle(t *testing.T) {
 				if len(rows) != 3 || rows[1].Item.ToolCall == nil || rows[2].Item.Message == nil {
 					t.Fatalf("out of order %v", rows)
 				}
-			case "unread agent message":
+			case "unread agent message", "read agent message":
 				got := make(chan []*defs.Item, 1)
 				go func() {
 					items, _ := h.WaitSteer(t.Context())
@@ -634,14 +753,33 @@ func TestExternalSessionLifecycle(t *testing.T) {
 				if len(unread) != 1 || unread[0].ID != queued.ID {
 					t.Fatalf("unread %+v", unread)
 				}
+				q, _ := h.GetHistoryDAO()
+				checkpoint, err := q.GetSessionCheckpoint(t.Context(), h.record.ConversationID, h.record.ID)
+				if err != nil || checkpoint == nil || checkpoint.TurnInputs == nil || checkpoint.TurnInputs.TurnID != start.id || len(checkpoint.TurnInputs.SteerInputs) != 1 || len(checkpoint.PendingAgentMessages) != 0 {
+					t.Fatalf("agent steer did not stay on its turn: %+v, %v", checkpoint, err)
+				}
 				select {
 				case <-d.interrupts:
 					t.Fatal("agent message interrupted")
 				default:
 				}
+				wantNextID := queued.ID
+				if name == "read agent message" {
+					read, err := h.ReadSteer(t.Context())
+					if err != nil || len(read) != 1 || read[0].ID != queued.ID || read[0].Message.Content[0].Text.Text != "report" {
+						t.Fatalf("read %+v, %v", read, err)
+					}
+					if again, err := h.ReadSteer(t.Context()); err != nil || len(again) != 0 {
+						t.Fatalf("read again %+v, %v", again, err)
+					}
+					if rows := h.history(t); len(rows) != 1 || rows[0].Item.ID != start.items[0].ID {
+						t.Fatalf("unexpected input history %+v", rows)
+					}
+					wantNextID = h.input(t, "next question")
+				}
 				send(t, h.updates, ExternalSessionEvent(&ExternalTurnFinishedEvent{TurnID: start.id, Status: defs.TurnStatusCompleted}))
 				second := recv(t, d.starts)
-				if len(second.items) != 1 || second.items[0].ID != queued.ID {
+				if len(second.items) != 1 || second.items[0].ID != wantNextID {
 					t.Fatal(second.items)
 				}
 				second.reply <- nil
@@ -664,6 +802,9 @@ func TestExternalSessionLifecycle(t *testing.T) {
 					second.reply <- nil
 				} else {
 					steer := recv(t, d.steers)
+					if read, err := h.ReadSteer(t.Context()); err != nil || len(read) != 0 {
+						t.Fatalf("already borrowed by driver: %+v, %v", read, err)
+					}
 					send(t, h.updates, ExternalSessionEvent(&ExternalTurnFinishedEvent{TurnID: start.id, Status: defs.TurnStatusCompleted}))
 					steer.reply <- nil
 					end := nextEvent[*session.SessionTurnFinished](t, h)
@@ -700,18 +841,22 @@ func TestExternalSessionLifecycle(t *testing.T) {
 				} else if end.FinalModelCallID != "" || turn.Usage != (defs.TokenUsage{}) {
 					t.Fatalf("last tool %+v", turn)
 				}
-			case "steer fallback", "interrupt timeout":
+			case "steer fallback", "user steer interrupts", "interrupt timeout":
+				since := time.Now()
 				if name == "steer fallback" {
 					id := h.input(t, "instead")
 					if err := h.SteerInput(t.Context(), id, start.id); err != nil {
+						t.Fatal(err)
+					}
+				} else if name == "user steer interrupts" {
+					if _, err := h.HandleInput(t.Context(), &session.SessionInput{Mode: session.SessionInputModeSteer, Item: message(defs.IdentityUser, "instead")}); err != nil {
 						t.Fatal(err)
 					}
 				} else if id, err := h.InterruptTurn(t.Context()); err != nil || id != start.id {
 					t.Fatalf("interrupt %s %v", id, err)
 				}
 				recv(t, d.interrupts)
-				since := time.Now()
-				if name == "steer fallback" {
+				if name != "interrupt timeout" {
 					send(t, h.updates, ExternalSessionEvent(&ExternalTurnFinishedEvent{TurnID: start.id, Status: defs.TurnStatusInterrupted}))
 				}
 				end := nextEvent[*session.SessionTurnFinished](t, h)
@@ -719,7 +864,7 @@ func TestExternalSessionLifecycle(t *testing.T) {
 				if end.Status != defs.TurnStatusInterrupted || len(rows) < 2 || rows[1].Item.Kind != defs.ItemTurnInterrupted {
 					t.Fatalf("interrupted %+v", end)
 				}
-				if name == "steer fallback" {
+				if name != "interrupt timeout" {
 					second := recv(t, d.starts)
 					if len(second.items) != 1 || second.items[0].Message.Content[0].Text.Text != "instead" {
 						t.Fatalf("next %+v", second)
@@ -733,7 +878,7 @@ func TestExternalSessionLifecycle(t *testing.T) {
 					}
 
 					recv(t, d.exited)
-					if time.Since(since) < 4500*time.Millisecond {
+					if time.Since(since) < interruptTimeout {
 						t.Fatal("early timeout")
 					}
 				}

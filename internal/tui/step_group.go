@@ -590,7 +590,7 @@ func getToolMainArgument(call defs.ToolCall, statuses *sessionStatuses) string {
 	switch call.Name {
 	case "bash":
 		argument = getFirstLine(getStringArgument(call.Arguments, "command"))
-	case "read_file":
+	case "read_file", "edit_file", "write_file":
 		argument = getStringArgument(call.Arguments, "path")
 	case "glob", "grep":
 		argument = getFirstLine(getStringArgument(call.Arguments, "pattern"))

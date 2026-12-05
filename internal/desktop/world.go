@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/url"
@@ -27,7 +28,7 @@ func (d *Desktop) loadWorldSettings() {
 	if d.cancelWorldSettings != nil {
 		d.cancelWorldSettings()
 	}
-	ctx, cancel := context.WithCancel(d.clientCtx)
+	ctx, cancel := context.WithCancel(cmp.Or(d.foregroundCtx, d.ctx))
 	d.cancelWorldSettings = cancel
 	d.worldStatus = world.NodeStatus{}
 	d.worldQR = nil
@@ -162,9 +163,9 @@ func (d *Desktop) worldSettingsView(c *ui.Context) {
 			if live.Connected {
 				label = d.t("connected")
 			}
-			detail = live.ServerURL + " · " + label
+			detail = live.ServerURL + "  " + label
 			if live.PendingOutboxCount > 0 {
-				detail += " · " + fmt.Sprintf(d.t("world.pendingMessages"), live.PendingOutboxCount)
+				detail += "  " + fmt.Sprintf(d.t("world.pendingMessages"), live.PendingOutboxCount)
 			}
 		}
 		action := d.t("world.change")
@@ -194,7 +195,7 @@ func (d *Desktop) worldSettingsView(c *ui.Context) {
 			d.settingInputRow(c, "world-machine-name", d.t("world.machineName"), "", &remote.Name, settingInputOpt{})
 			for _, relay := range d.worldStatus.RemoteAccessRelays {
 				if relay.Connected {
-					kit.InlineHint(c, strings.Replace(relay.URL, "ws", "http", 1)+" · "+d.t("connected"), false)
+					kit.InlineHint(c, strings.Replace(relay.URL, "ws", "http", 1)+"  "+d.t("connected"), false)
 					break
 				}
 			}
@@ -222,7 +223,7 @@ func (d *Desktop) worldSettingsView(c *ui.Context) {
 			}
 			label := page
 			if world.IsLocalPageURL(page) && page != "" {
-				label += " · " + d.t("world.localOnly")
+				label += "  " + d.t("world.localOnly")
 			}
 			kit.SettingRow(c, d.t("world.webURL"), label, func() {
 				if kit.Button(c, d.t("world.editPage")).Clicked() {
@@ -339,7 +340,7 @@ func (d *Desktop) worldSettingsView(c *ui.Context) {
 			kit.SettingRow(c, d.t("world.visibility"), "", func() {
 				controls(c, func() {
 					choice(c.Key("world-target-visibility"), d.t("world.visibility"), &d.worldNewTarget.Visibility, visibility)
-					if kit.Button(c.Key("target-add"), d.t("world.add")).Label(d.t("world.add") + " · " + d.t("world.targets")).Clicked() {
+					if kit.Button(c.Key("target-add"), d.t("world.add")).Label(d.t("world.add") + "  " + d.t("world.targets")).Clicked() {
 						n.AdvertiseTargets = append(n.AdvertiseTargets, d.worldNewTarget)
 					}
 				})
@@ -369,7 +370,7 @@ func (d *Desktop) worldSettingsView(c *ui.Context) {
 				controls(c, func() {
 					kit.TextInput(c.Key("new-address"), &d.worldNewDirectURL).Label(d.t("world.direct")).Grow(1).Shrink(1).MinWidth(0)
 					url := strings.TrimSpace(d.worldNewDirectURL)
-					if kit.Button(c.Key("url-add"), d.t("world.add")).Label(d.t("world.add") + " · " + d.t("world.direct")).Disabled(url == "").Clicked() {
+					if kit.Button(c.Key("url-add"), d.t("world.add")).Label(d.t("world.add") + "  " + d.t("world.direct")).Disabled(url == "").Clicked() {
 						n.DirectURLs = append(n.DirectURLs, url)
 						d.worldNewDirectURL = ""
 					}
