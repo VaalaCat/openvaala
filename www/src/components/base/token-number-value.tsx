@@ -52,7 +52,7 @@ export function TokenNumberValue({
         render={
           <Button
             variant="ghost"
-            className={cn("h-5 p-0 text-token text-help", className)}
+            className={cn("h-5 p-0 text-token text-help selection-value", className)}
           />
         }
       >

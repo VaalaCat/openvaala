@@ -91,7 +91,7 @@ function WorldAdmin() {
               <Button
                 variant={isLocal ? "secondary" : "ghost"}
                 aria-pressed={isLocal}
-                className="text-ui"
+                className="text-ui selection-value"
                 onClick={() => setExternal(false)}
               >
                 <ServerIcon data-icon="inline-start" />
@@ -100,7 +100,7 @@ function WorldAdmin() {
               <Button
                 variant={external ? "secondary" : "ghost"}
                 aria-pressed={external}
-                className="text-ui"
+                className="text-ui selection-value"
                 onClick={() => setExternal(true)}
               >
                 <ExternalLinkIcon data-icon="inline-start" />

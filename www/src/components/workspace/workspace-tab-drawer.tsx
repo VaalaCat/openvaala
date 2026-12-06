@@ -47,7 +47,7 @@ export function WorkspaceTabDrawer({
               <li key={tabID} className="flex items-center pr-2">
                 <Button
                   variant="ghost"
-                  className="h-10 min-w-0 flex-1 justify-start gap-2 px-4 text-ui"
+                  className="h-10 min-w-0 flex-1 justify-start gap-2 px-4 text-ui selection-value"
                   aria-current={isSelected ? "true" : undefined}
                   onClick={() => {
                     workspace.selectTab(tabID)

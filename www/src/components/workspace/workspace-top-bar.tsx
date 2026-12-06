@@ -95,7 +95,7 @@ export function WorkspaceTopBar({
         {/* 宽屏有标签栏，窄屏才用这个按钮拉起标签页列表 */}
         <Button
           variant="ghost"
-          className="shrink-0 gap-1 px-2 text-ui md:hidden"
+          className="shrink-0 gap-1 px-2 text-ui selection-value md:hidden"
           aria-label={t("workspace.tabs.open")}
           onClick={onOpenTabDrawer}
         >

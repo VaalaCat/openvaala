@@ -802,7 +802,7 @@ function WorldEditor({
               key={mode}
               value={mode}
               disabled={mode === "domain" && !draft.server.enabled}
-              className="text-ui aria-pressed:bg-primary aria-pressed:text-primary-foreground"
+              className="text-ui selection-value aria-pressed:bg-primary aria-pressed:text-primary-foreground"
             >
               {modeLabels[mode]}
             </ToggleGroupItem>

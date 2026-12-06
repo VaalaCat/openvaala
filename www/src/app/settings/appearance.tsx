@@ -95,7 +95,7 @@ export function AppearanceSettingsPage() {
                     <Button
                       id="appearance-mode"
                       variant="outline"
-                      className="text-ui"
+                      className="text-ui selection-value"
                     />
                   }
                 />
@@ -114,10 +114,10 @@ export function AppearanceSettingsPage() {
                       $appearance.set({ ...$appearance.get(), theme })
                   }}
                 >
-                  <ToggleGroupItem value="stone" className="text-ui">
+                  <ToggleGroupItem value="stone" className="text-ui selection-value">
                     {t("settings.appearance.stone")}
                   </ToggleGroupItem>
-                  <ToggleGroupItem value="blue" className="text-ui">
+                  <ToggleGroupItem value="blue" className="text-ui selection-value">
                     {t("settings.appearance.blue")}
                   </ToggleGroupItem>
                 </ToggleGroup>
@@ -156,7 +156,7 @@ export function AppearanceSettingsPage() {
                       <ToggleGroupItem
                         key={value}
                         value={value}
-                        className="text-ui"
+                        className="text-ui selection-value"
                       >
                         {label}
                       </ToggleGroupItem>

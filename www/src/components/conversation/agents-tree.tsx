@@ -246,7 +246,7 @@ function SessionTreeItem({
                 aria-current={isFollowed ? "page" : undefined}
                 className={cn(
                   buttonVariants({ variant: "ghost" }),
-                  "h-auto min-h-8 w-full min-w-0 flex-col items-stretch justify-center gap-0 border-0 text-ui aria-[current=page]:bg-muted"
+                  "h-auto min-h-8 w-full min-w-0 flex-col items-stretch justify-center gap-0 border-0 text-ui selection-value aria-[current=page]:bg-muted"
                 )}
                 style={rowStyle}
               />

@@ -119,7 +119,7 @@ export function PendingInputs({ sync }: { sync: ConversationSync }) {
                 >
                   <ChevronRightIcon className="transition-transform duration-200 ease-out group-data-panel-open/pending-trigger:rotate-90" />
                   {t("conversation.pending.title")}{" "}
-                  <span className="shrink-0 color-muted tabular-nums">
+                  <span className="shrink-0 selection-value color-muted tabular-nums">
                     <RotatingText
                       text={pendingCount}
                       transitionKey={pendingCount}
@@ -133,7 +133,7 @@ export function PendingInputs({ sync }: { sync: ConversationSync }) {
                         animate={{ opacity: 1 }}
                         exit={{ opacity: 0 }}
                         transition={{ duration: 0.16 }}
-                        className="flex min-w-0 flex-1 items-center gap-2 font-normal color-muted"
+                        className="flex min-w-0 flex-1 items-center gap-2 selection-value color-muted"
                       >
                         {nextInput.is_steer && (
                           <span className="shrink-0 text-caption">

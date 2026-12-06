@@ -230,7 +230,7 @@ export function ServerManagerDialog({
                   >
                     <Button
                       variant="ghost"
-                      className="h-auto min-w-0 flex-1 justify-start py-2 text-ui"
+                      className="h-auto min-w-0 flex-1 justify-start py-2 text-ui selection-value"
                       aria-description={t("connection.servers.connect")}
                       onClick={() => handleSwitch(server.url)}
                     >

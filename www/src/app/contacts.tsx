@@ -754,7 +754,7 @@ function MessageLogList() {
             type="button"
             variant={direction === value ? "secondary" : "ghost"}
             aria-pressed={direction === value}
-            className="text-ui"
+            className="text-ui selection-value"
             onClick={() => setDirection(value)}
           >
             {t(label)}

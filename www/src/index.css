@@ -945,7 +945,8 @@ textarea,
   font-weight: 400;
 }
 
-/* 模型和思考强度的值与选项使用普通文字，操作按钮的字重不变。 */
+/* 选值触发器、抽屉和列表候选项、数值摘要统一使用常规字重。 */
+.selection-value,
 .model-selection-value,
 .model-selection-option {
   font-weight: 400;

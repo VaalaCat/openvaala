@@ -38,7 +38,7 @@ export function GeneralSettingsPage() {
               <Button
                 id="interface-language"
                 variant="outline"
-                className="text-ui"
+                className="text-ui selection-value"
               />
             }
           />

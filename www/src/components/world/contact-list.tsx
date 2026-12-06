@@ -99,7 +99,7 @@ export function WorldContactList({
                 type="button"
                 variant="ghost"
                 className={cn(
-                  "h-10 w-full min-w-0 justify-start gap-2 px-2 text-ui",
+                  "h-10 w-full min-w-0 justify-start gap-2 px-2 text-ui selection-value",
                   nodeSelected && "bg-muted hover:bg-muted"
                 )}
                 aria-pressed={nodeSelected}
@@ -136,7 +136,7 @@ export function WorldContactList({
                           type="button"
                           variant="ghost"
                           className={cn(
-                            "w-full min-w-0 justify-start gap-2 pr-2 pl-8 text-ui",
+                            "w-full min-w-0 justify-start gap-2 pr-2 pl-8 text-ui selection-value",
                             selected === address && "bg-muted hover:bg-muted"
                           )}
                           aria-pressed={selected === address}
@@ -173,7 +173,7 @@ export function WorldContactList({
                   <Button
                     variant="ghost"
                     type="button"
-                    className="w-full justify-start gap-2 px-2 text-ui"
+                    className="w-full justify-start gap-2 px-2 text-ui selection-value"
                     aria-pressed={address === selected}
                     onClick={() => onSelect(address)}
                     disabled={disabled}

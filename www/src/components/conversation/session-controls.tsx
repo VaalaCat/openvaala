@@ -104,7 +104,7 @@ export function ContextUsageButton({
         render={
           <Button
             variant="ghost"
-            className="shrink-0 px-1 text-ui transition-colors"
+            className="shrink-0 px-1 text-ui selection-value transition-colors"
             disabled={!sessionInfo}
           />
         }

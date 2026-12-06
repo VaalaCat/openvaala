@@ -359,7 +359,7 @@ export function ServerConnectionProvider({
             <Button
               key={server.url}
               variant="outline"
-              className="h-auto min-w-0 justify-start py-2 text-ui"
+              className="h-auto min-w-0 justify-start py-2 text-ui selection-value"
               onClick={() => {
                 setActiveServerURL(server.url, pageURL)
                 setSidebarServerVisible(server.url, true)

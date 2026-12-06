@@ -161,7 +161,7 @@ export function WorkLocationFields({
           <Button
             type="button"
             variant="outline"
-            className="h-8 w-full justify-between rounded-none text-ui"
+            className="h-8 w-full justify-between rounded-none text-ui selection-value"
             aria-label={t("workLocation.title")}
             aria-invalid={!!directoryErrorText}
             aria-describedby={directoryErrorText ? directoryErrorID : undefined}
@@ -184,7 +184,7 @@ export function WorkLocationFields({
               render={
                 <span
                   dir="rtl"
-                  className="min-w-0 truncate text-left text-code color-subtle"
+                  className="min-w-0 truncate text-left color-subtle"
                 />
               }
             >
@@ -312,7 +312,7 @@ function ExecutorPicker({
             <Button
               type="button"
               variant="outline"
-              className="max-w-48 min-w-0 text-ui"
+              className="max-w-48 min-w-0 text-ui selection-value"
               aria-label={t("workLocation.executor")}
             />
           }
@@ -361,7 +361,7 @@ function ExecutorPicker({
                   key={executor.id}
                   type="button"
                   variant="ghost"
-                  className="h-auto min-h-8 w-full min-w-0 justify-start px-2 py-2 text-table"
+                  className="h-auto min-h-8 w-full min-w-0 justify-start px-2 py-2 text-table selection-value"
                   aria-pressed={executor.id === location.executorID}
                   onClick={() => {
                     location.chooseExecutor(executor.id)
@@ -415,7 +415,9 @@ function ExecutorPicker({
             variant="outline"
             className={cn(
               "min-w-0 text-ui",
-              inDrawer ? "w-full justify-start" : "max-w-48"
+              inDrawer
+                ? "w-full justify-start pr-2 [&>svg:last-child]:ml-auto"
+                : "max-w-48"
             )}
           />
         }
@@ -572,6 +574,7 @@ function DirectoryField({
                     render={<ComboboxTrigger />}
                     aria-label={t("workLocation.directorySuggestions")}
                     size="icon-xs"
+                    className={cn(showLabel && "w-8!")}
                   />
                 }
               />

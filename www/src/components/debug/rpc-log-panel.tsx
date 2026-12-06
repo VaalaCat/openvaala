@@ -195,14 +195,14 @@ export function RpcLogPanel({
               if (next) setDirection(next)
             }}
           >
-            <ToggleGroupItem value="all" className="text-ui">
+            <ToggleGroupItem value="all" className="text-ui selection-value">
               {t("rpcLog.direction.all")}
             </ToggleGroupItem>
-            <ToggleGroupItem value="sent" className="text-ui">
+            <ToggleGroupItem value="sent" className="text-ui selection-value">
               <RpcDirection direction="sent" />
               {t("rpcLog.direction.sent")}
             </ToggleGroupItem>
-            <ToggleGroupItem value="received" className="text-ui">
+            <ToggleGroupItem value="received" className="text-ui selection-value">
               <RpcDirection direction="received" />
               {t("rpcLog.direction.received")}
             </ToggleGroupItem>

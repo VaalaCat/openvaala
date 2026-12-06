@@ -36,7 +36,7 @@ export function ConfigurationLayout({
   const details = summary && (
     <span
       id={summaryID}
-      className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-x-2 gap-y-1 text-right text-caption wrap-anywhere whitespace-normal color-muted"
+      className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-x-2 gap-y-1 text-right text-caption selection-value wrap-anywhere whitespace-normal color-muted"
     >
       {summary}
     </span>

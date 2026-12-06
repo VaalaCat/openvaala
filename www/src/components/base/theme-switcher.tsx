@@ -21,7 +21,7 @@ const modes = Object.keys(themes) as AppearanceMode[]
 
 // 菜单按钮显示当前主题，读屏读作「主题 + 当前主题」；render 换成调用方的按钮外观，例如左栏菜单按钮
 export function ThemeSwitcher({
-  render = <Button className="text-ui" variant="ghost" />,
+  render = <Button className="text-ui selection-value" variant="ghost" />,
 }: {
   render?: ReactElement
 }) {
