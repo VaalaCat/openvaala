@@ -411,7 +411,7 @@ test("new_draft_edits_work_location_in_one_drawer_and_keeps_import_available", a
         name: "工作目录",
         exact: true,
       })
-      await expect(summary).toHaveText(`local · ${recent}`)
+      await expect(summary).toHaveText(`local:${recent}`)
       await expect(importButton).toBeVisible()
       await expect(executor).toBeHidden()
       await expect(directory).toBeHidden()
@@ -454,7 +454,7 @@ test("new_draft_edits_work_location_in_one_drawer_and_keeps_import_available", a
       await directory.fill(root)
       await page.keyboard.press("Escape")
       await drawer.getByRole("button", { name: "关闭工作位置" }).click()
-      await expect(summary).toHaveText(`local · ${root}`)
+      await expect(summary).toHaveText(`local:${root}`)
       await importButton.click()
       await expect(
         page.getByRole("dialog", { name: "导入 default 会话" })
@@ -463,9 +463,25 @@ test("new_draft_edits_work_location_in_one_drawer_and_keeps_import_available", a
 
       // 2. 提交校验失败时，错误出现在关起的摘要行下方。
       await summary.click()
-      await directory.fill(root + "/missing-work-location/")
+      const missingDirectory =
+        root + "/long-parent-directory-that-does-not-fit/missing-work-location/"
+      await directory.fill(missingDirectory)
       await page.keyboard.press("Escape")
       await drawer.getByRole("button", { name: "关闭工作位置" }).click()
+      await expect(summary).toHaveText(`local:${missingDirectory}`)
+      const prefix = (await summary
+        .getByText("local:", { exact: true })
+        .boundingBox())!
+      const path = summary.getByText(missingDirectory, { exact: true })
+      const [pathBox, clipBox] = await Promise.all([
+        path.boundingBox(),
+        path.locator("..").boundingBox(),
+      ])
+      expect(clipBox!.x).toBeCloseTo(prefix.x + prefix.width)
+      expect(pathBox!.x).toBeLessThan(clipBox!.x)
+      expect(pathBox!.x + pathBox!.width).toBeCloseTo(
+        clipBox!.x + clipBox!.width
+      )
       await getComposer(page).fill("无效工作目录")
       await page.getByRole("button", { name: "发送", exact: true }).click()
       await expect(summary).toHaveAttribute("aria-invalid", "true")

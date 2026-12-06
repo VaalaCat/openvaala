@@ -1386,7 +1386,31 @@ test("projects, search, and recent conversations share two Runtime connections",
         name: "工作位置",
         exact: true,
       })
-      await expect(summary).toContainText("studio · ")
+      await expect(summary).toHaveText(`local@studio:${remote}`)
+      await expect(selector).toBeHidden()
+      await summary.click()
+      const longDirectory = path.join(
+        remote,
+        "long-parent-directory-that-does-not-fit",
+        "openvaala-oss"
+      )
+      await page.getByRole("combobox", { name: "工作目录" }).fill(longDirectory)
+      await page.keyboard.press("Escape")
+      await page.getByRole("button", { name: "关闭工作位置" }).click()
+      await expect(summary).toHaveText(`local@studio:${longDirectory}`)
+      const prefix = (await summary
+        .getByText("local@studio:", { exact: true })
+        .boundingBox())!
+      const summaryDirectory = summary.getByText(longDirectory, { exact: true })
+      const [pathBox, clipBox] = await Promise.all([
+        summaryDirectory.boundingBox(),
+        summaryDirectory.locator("..").boundingBox(),
+      ])
+      expect(clipBox!.x).toBeCloseTo(prefix.x + prefix.width)
+      expect(pathBox!.x).toBeLessThan(clipBox!.x)
+      expect(pathBox!.x + pathBox!.width).toBeCloseTo(
+        clipBox!.x + clipBox!.width
+      )
       await expect(selector).toBeHidden()
       await summary.click()
       await expect(directory).toBeVisible()
@@ -1403,7 +1427,9 @@ test("projects, search, and recent conversations share two Runtime connections",
       await selector.click()
       await page.getByRole("option", { name: localName, exact: true }).click()
       await expect(page).toHaveURL(localHome)
-      await expect(summary).toContainText(`${localName} · `)
+      await expect(
+        summary.getByText(`local@${localName}:`, { exact: true })
+      ).toBeVisible()
       await page.setViewportSize({ width: 1280, height: 720 })
       await expect(selector.getByText(localName, { exact: true })).toBeVisible()
       await getComposer(page).fill("仅在本机留下的草稿")

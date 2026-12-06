@@ -423,14 +423,6 @@ function NewConversationDraft({
       </SelectContent>
     </Select>
   )
-  const workLocationSummary = [
-    showServerField && serverName,
-    executorID,
-    location.directory.trim() || location.executor?.workspace_directory,
-  ]
-    .filter(Boolean)
-    .join(" · ")
-
   return (
     // 页面占满内容区域，输入框贴着底部。
     <div className="flex min-h-0 flex-1 flex-col">
@@ -472,7 +464,8 @@ function NewConversationDraft({
                   }
                   executors={executorList}
                   location={location}
-                  mobileSummary={isMobile ? workLocationSummary : undefined}
+                  inDrawer={isMobile}
+                  summaryServerName={showServerField ? serverName : undefined}
                 />
               </div>
               {agent && (

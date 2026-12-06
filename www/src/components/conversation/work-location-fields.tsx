@@ -87,16 +87,17 @@ export function WorkLocationFields({
   executors,
   location,
   leadingField,
-  mobileSummary,
+  inDrawer = false,
+  summaryServerName,
 }: {
   executors: ExecutorDetails[]
   location: WorkLocation
   leadingField?: ReactNode
-  mobileSummary?: string
+  inDrawer?: boolean
+  summaryServerName?: string
 }) {
   const { t } = useTranslation()
   const directoryErrorID = useId()
-  const inDrawer = mobileSummary !== undefined
   const directoryErrorDetail = getRpcErrorDetail(location.directoryError)
   const directoryErrorText = !location.directoryError
     ? undefined
@@ -146,6 +147,13 @@ export function WorkLocationFields({
   if (!inDrawer) return fields
 
   // 2. 收起时显示工作位置与目录校验结果。
+  const executorID = location.executorID
+  const prefix =
+    executorID && summaryServerName
+      ? `${executorID}@${summaryServerName}`
+      : executorID || summaryServerName
+  const directory =
+    location.directory.trim() || location.executor?.workspace_directory
   return (
     <Drawer>
       <DrawerTrigger
@@ -165,8 +173,27 @@ export function WorkLocationFields({
           className="color-muted"
           aria-hidden
         />
-        <span className="min-w-0 flex-1 truncate text-left">
-          {mobileSummary || t("workLocation.title")}
+        <span className="flex min-w-0 flex-1 items-center text-left">
+          {prefix && (
+            <span className="shrink-0">
+              {directory ? `${prefix}:` : prefix}
+            </span>
+          )}
+          {directory && (
+            <OverflowTooltip
+              render={
+                <span
+                  dir="rtl"
+                  className="min-w-0 truncate text-left text-code color-subtle"
+                />
+              }
+            >
+              <bdi dir="ltr">{directory}</bdi>
+            </OverflowTooltip>
+          )}
+          {!prefix && !directory && (
+            <span className="truncate">{t("workLocation.title")}</span>
+          )}
         </span>
         <ChevronDownIcon
           data-icon="inline-end"
