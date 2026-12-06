@@ -1,0 +1,1 @@
+import{Ds as e}from"./server-connection-provider-Dy1k_0cT.js";function t(t,n){return e({queryKey:[t.getServerID(),`skills`,n],queryFn:()=>t.call(`skill/list`,`conversationID`in n?{conversation_id:n.conversationID}:{agent_name:n.agentName,executor_settings:n.executorSettings})})}export{t};
