@@ -40,7 +40,7 @@ func TestPaneSplitMenu(t *testing.T) {
 			label := "review"
 			if tc.single {
 				d.workspace.record.ExecutorSettings = defs.ExecutorSettings{DefaultExecutorID: "remote", WorkspaceDirectories: map[string]string{"remote": "/work/docs"}}
-				label = "remote  docs"
+				label = "docs"
 			} else {
 				d.openSessionTab(d.workspace, d.workspace.layout, "review")
 			}

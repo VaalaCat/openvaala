@@ -219,7 +219,7 @@ func TestSplitDirectoryInput(t *testing.T) {
 	}
 }
 
-// TestGetWorkLocationLabel 检查按钮文字是 Executor 加目录名，目录名过长时截断。
+// TestGetWorkLocationLabel 检查按钮文字的冒号分隔和目录名截断。
 func TestGetWorkLocationLabel(t *testing.T) {
 	for _, tt := range []struct {
 		name, executor, directory string
@@ -227,11 +227,12 @@ func TestGetWorkLocationLabel(t *testing.T) {
 		want                      string
 	}{
 		{"no directory", "local", "", 16, "local"},
-		{"directory name", "local", "/work/project", 16, "local  project"},
-		{"truncated", "sandbox", "/work/a-very-long-directory-name", 10, "sandbox  a-very-lo…"},
-		{"not truncated at limit", "local", "/work/0123456789", 10, "local  0123456789"},
-		{"unlimited", "local", "/work/a-very-long-directory-name", 0, "local  a-very-long-directory-name"},
-		{"chinese name", "local", "/work/中文项目目录名字很长很长", 6, "local  中文项目目…"},
+		{"no executor", "", "/work/iaas", 16, "iaas"},
+		{"directory name", "local", "/work/iaas", 16, "local:iaas"},
+		{"truncated", "sandbox", "/work/a-very-long-directory-name", 10, "sandbox:a-very-lo…"},
+		{"not truncated at limit", "local", "/work/0123456789", 10, "local:0123456789"},
+		{"unlimited", "local", "/work/a-very-long-directory-name", 0, "local:a-very-long-directory-name"},
+		{"chinese name", "local", "/work/中文项目目录名字很长很长", 6, "local:中文项目目…"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := getWorkLocationLabel(tt.executor, tt.directory, tt.max); got != tt.want {

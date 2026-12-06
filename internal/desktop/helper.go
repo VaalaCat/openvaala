@@ -325,9 +325,9 @@ func splitDirectoryInput(input string) (parent, prefix string) {
 	return path[:separator+1], path[separator+1:]
 }
 
-// getWorkLocationLabel 返回工作位置按钮上的文字：Executor 加目录名；目录名超过 maxDirectory 个字符时截断（maxDirectory 为 0 不截断）。
+// getWorkLocationLabel 返回工作位置按钮上的文字，按 maxDirectory 截断目录名。
 func getWorkLocationLabel(executorID, directory string, maxDirectory int) string {
-	// 1. 没有目录时只显示 Executor。
+	// 1. 取出目录名；没有目录时只显示 Executor，maxDirectory 为 0 时不截断。
 	if directory == "" {
 		return executorID
 	}
@@ -335,7 +335,16 @@ func getWorkLocationLabel(executorID, directory string, maxDirectory int) string
 	if maxDirectory > 0 && len(name) > maxDirectory {
 		name = append(name[:maxDirectory-1], '…')
 	}
-	return executorID + "  " + string(name)
+	return formatWorkLocation(executorID, string(name))
+}
+
+// formatWorkLocation 将 Executor 和目录文字拼成工作位置。
+func formatWorkLocation(executorID, directory string) string {
+	// 1. 两项都有时用冒号拼接，否则只显示非空的一项。
+	if executorID == "" || directory == "" {
+		return executorID + directory
+	}
+	return executorID + ":" + directory
 }
 
 // getWorkLocation 返回对话的工作位置：默认 Executor（为空时是 local）和它在这个对话里的目录；没有记录目录时目录为空串。

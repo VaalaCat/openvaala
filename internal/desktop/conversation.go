@@ -1280,10 +1280,7 @@ func (d *Desktop) workLocationButton(tab *sessionTab, c *ui.Context, composer ui
 	// 1. 按钮文字截断目录名，悬停显示完整目录和（已有对话的）Agent。
 	executorID, directory := d.getWorkLocationExecutor()
 	button := kit.ToolButton(c.Key("work-location"), kit.IconFolder, getWorkLocationLabel(executorID, directory, 16), true).Label(d.t("workspace"))
-	hint := executorID
-	if directory != "" {
-		hint += "  " + directory
-	}
+	hint := formatWorkLocation(executorID, directory)
 	if tab.workspace.record.ID != "" {
 		hint += "\n" + fmt.Sprintf(d.t("agent.hint"), tab.getSessionInfo().Session.AgentName)
 	}
