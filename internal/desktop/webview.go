@@ -44,7 +44,7 @@ func (d *WebViewDesktop) Run(ctx context.Context) error {
 		return nil
 	}
 	if !mygo.WebViewAvailable() {
-		return errors.New("system WebView is unavailable; on Linux install WebKitGTK (libwebkit2gtk-4.1-0), or use `openvaala app --native`")
+		return errors.New("system WebView is unavailable; on Linux install WebKitGTK (libwebkit2gtk-4.1-0), or omit --webview to open the default native interface")
 	}
 	// 2. 指定了 --url / client.url 时直接加载远端 WebUI，否则复用或启动本机 serve。
 	var runtimeURL, token string

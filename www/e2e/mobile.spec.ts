@@ -322,19 +322,27 @@ for (const { width, colorScheme } of [
     await page.setViewportSize({ width, height: 844 })
     await page.emulateMedia({ colorScheme })
     await fixture.openApp(page)
-    const executor = page.getByLabel("Executor", { exact: true })
-    const directory = page.getByRole("combobox", {
-      name: "工作目录",
-      exact: true,
-    })
+    const mobile = width < 768
+    const summary = page.getByRole("button", { name: "工作位置", exact: true })
     const model = page.getByLabel("模型", { exact: true })
-    for (const control of [executor, directory, model]) {
+    for (const control of mobile ? [model, summary] : [model]) {
       await expect(control).toHaveCSS("font-size", "14px")
       await expect(control).toHaveCSS("line-height", "20px")
       await expect(control).toHaveCSS("height", "32px")
     }
     await expect(getComposer(page)).toHaveCSS("font-size", "14px")
     await expect(getComposer(page)).toHaveCSS("line-height", "24px")
+    if (mobile) await summary.click()
+    const executor = page.getByLabel("Executor", { exact: true })
+    const directory = page.getByRole("combobox", {
+      name: "工作目录",
+      exact: true,
+    })
+    for (const control of [executor, directory]) {
+      await expect(control).toHaveCSS("font-size", "14px")
+      await expect(control).toHaveCSS("line-height", "20px")
+      await expect(control).toHaveCSS("height", "32px")
+    }
 
     // 2. 展开的下拉选项、模型搜索和模型名称跟随入口，分组说明仍为辅助字号。
     await executor.click()
@@ -344,6 +352,10 @@ for (const { width, colorScheme } of [
         .or(page.getByRole("button", { name: /^local/ }))
     ).toHaveCSS("font-size", "14px")
     await page.keyboard.press("Escape")
+    if (mobile)
+      await page
+        .getByRole("button", { name: "关闭工作位置", exact: true })
+        .click()
     await model.click()
     const search = page.getByLabel("搜索模型", { exact: true })
     const option = page
@@ -369,6 +381,116 @@ for (const { width, colorScheme } of [
     ).toBe(true)
   })
 }
+
+test("new_draft_edits_work_location_in_one_drawer_and_keeps_import_available", async ({
+  page,
+  fixture,
+}) => {
+  const root = fixture.state.workspaceDirectory
+  const recent = root + "/projects/project-one"
+  await fixture.seed({
+    conversations: 0,
+    longConversationTurns: 1,
+    directory: recent,
+  })
+  await fixture.withExternalAgent(
+    [],
+    async () => {
+      await fixture.openApp(page)
+      const summary = page.getByRole("button", {
+        name: "工作位置",
+        exact: true,
+      })
+      const importButton = page.getByRole("button", { name: "导入已有会话" })
+      const drawer = page.getByRole("dialog", { name: "工作位置", exact: true })
+      const executor = page.getByRole("combobox", {
+        name: "Executor",
+        exact: true,
+      })
+      const directory = page.getByRole("combobox", {
+        name: "工作目录",
+        exact: true,
+      })
+      await expect(summary).toHaveText(`local · ${recent}`)
+      await expect(importButton).toBeVisible()
+      await expect(executor).toBeHidden()
+      await expect(directory).toBeHidden()
+      const [summaryBox, importBox] = await Promise.all([
+        summary.boundingBox(),
+        importButton.boundingBox(),
+      ])
+      expect(summaryBox!.height).toBe(32)
+      expect(importBox!.height).toBe(32)
+      expect(importBox!.width).toBe(32)
+      expect(importBox!.x - (summaryBox!.x + summaryBox!.width)).toBe(8)
+      expect(importBox!.y).toBe(summaryBox!.y)
+      expect(importBox!.x + importBox!.width).toBeLessThanOrEqual(
+        viewport.width
+      )
+
+      // 1. Executor 选项在同一层可选；目录可以逐层进入，也可点最近用过的路径。
+      await summary.click()
+      for (const id of ["sandbox", "local"]) {
+        await executor.click()
+        await expect(
+          page.getByRole("dialog", { name: "Executor", exact: true })
+        ).toHaveCount(0)
+        await page
+          .getByRole("option", { name: new RegExp(`^${id}( |$)`) })
+          .click()
+        await expect(executor).toHaveText(id)
+      }
+      await directory.fill(root + "/p")
+      await page.getByRole("option", { name: "projects/", exact: true }).click()
+      await expect(directory).toHaveValue(root + "/projects/")
+      await page
+        .getByRole("option", { name: "project-one/", exact: true })
+        .click()
+      await expect(directory).toHaveValue(recent + "/")
+      await directory.fill(root + "/projects/")
+      await page.getByRole("option", { name: recent, exact: true }).click()
+      await expect(directory).toHaveValue(recent)
+      await expect(page.getByRole("listbox")).toHaveCount(0)
+      await directory.fill(root)
+      await page.keyboard.press("Escape")
+      await drawer.getByRole("button", { name: "关闭工作位置" }).click()
+      await expect(summary).toHaveText(`local · ${root}`)
+      await importButton.click()
+      await expect(
+        page.getByRole("dialog", { name: "导入 default 会话" })
+      ).toBeVisible()
+      await page.keyboard.press("Escape")
+
+      // 2. 提交校验失败时，错误出现在关起的摘要行下方。
+      await summary.click()
+      await directory.fill(root + "/missing-work-location/")
+      await page.keyboard.press("Escape")
+      await drawer.getByRole("button", { name: "关闭工作位置" }).click()
+      await getComposer(page).fill("无效工作目录")
+      await page.getByRole("button", { name: "发送", exact: true }).click()
+      await expect(summary).toHaveAttribute("aria-invalid", "true")
+      await expect(summary).toHaveAccessibleDescription(/工作目录不可用/)
+      await expect(drawer).toBeHidden()
+      await expect(
+        page.getByRole("alert").filter({ hasText: /工作目录不可用/ })
+      ).toBeVisible()
+
+      // 3. 横屏时滚动字段区，标题和关闭按钮仍留在视口内。
+      await page.setViewportSize({ width: 667, height: 320 })
+      await summary.click()
+      const directoryError = drawer.getByRole("alert")
+      await expect(directoryError).not.toBeInViewport()
+      await executor.hover()
+      await page.mouse.wheel(0, 320)
+      await expect(directory).toBeInViewport({ ratio: 1 })
+      await expect(directoryError).toBeInViewport({ ratio: 1 })
+      await expect(drawer.getByRole("heading")).toBeInViewport({ ratio: 1 })
+      await drawer.getByRole("button", { name: "关闭工作位置" }).click()
+    },
+    false,
+    "default"
+  )
+})
 
 for (const { name, device, ipadDesktopMode, limitsFocusZoom } of [
   {

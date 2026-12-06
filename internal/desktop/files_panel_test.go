@@ -39,6 +39,46 @@ func TestChangedFileSource(t *testing.T) {
 	}
 }
 
+// TestChangedFileRowStatus 检查改动行的状态位、路径对齐和点击行为。
+func TestChangedFileRowStatus(t *testing.T) {
+	for _, tc := range []struct{ kind, status string }{
+		{"modified", "M"}, {"added", "A"}, {"deleted", "D"}, {"renamed", "R"}, {"untracked", "?"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			const changedPath = "internal/main.go"
+			d := testDesktop()
+			tab := d.workspace.lastSessionTab
+			d.workspace.record.ID, tab.sessionID = "project", "root"
+			tab.files.status = runtime.GitStatusResult{IsRepository: true, Files: []runtime.GitFileChange{{Kind: tc.kind, Path: changedPath}}}
+			tester := ui.NewTester(func(c *ui.Context) { d.applyAppearance(c); d.filesPanel(c, tab) }, 360, 600)
+
+			// 1. 状态从行首内边距开始，后面只隔一个间距就是路径，行尾没有第二个状态。
+			row, hasRow := tester.Find(d.t("files.changes") + ": " + changedPath)
+			status, hasStatus := tester.Find(tc.status)
+			path, hasPath := tester.Find(changedPath)
+			if !hasRow || !hasStatus || !hasPath || status.X != row.X+6 || status.W != 16 || path.X != status.X+status.W+6 {
+				t.Fatalf("unexpected row layout: row=%+v, status=%+v, path=%+v", row, status, path)
+			}
+			marks := 0
+			for _, text := range tester.Texts() {
+				if text == tc.status {
+					marks++
+				}
+			}
+			if marks != 1 {
+				t.Fatalf("expected one %q status, got %d", tc.status, marks)
+			}
+
+			// 2. 点击状态位也打开并选中对应改动。
+			tester.ClickAt(status.X+status.W/2, status.Y+status.H/2)
+			diff, ok := d.workspace.selectedPane.getSelectedTab().(*diffTab)
+			if !ok || diff.location.Path != changedPath || !tab.files.selectedChange || tab.files.selectedPath != changedPath {
+				t.Fatalf("opened diff: %+v; selected change: %t %q", diff, tab.files.selectedChange, tab.files.selectedPath)
+			}
+		})
+	}
+}
+
 // TestFilesPanelHorizontalScroll 各列表独立滚动，含缩进的行与改动路径都能滚到末尾。
 func TestFilesPanelHorizontalScroll(t *testing.T) {
 	for _, theme := range []string{"light", "dark"} {

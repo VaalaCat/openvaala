@@ -259,15 +259,15 @@ See [Configuration](../configuration/overview.md#check-your-configuration).
 The desktop app's executable contains the full CLI above, plus:
 
 ```bash
-openvaala                 # opens the desktop window (WebView)
-openvaala app             # same
-openvaala app --native    # opens the native interface instead
-openvaala --native        # same
+openvaala                  # opens the native desktop interface
+openvaala app              # same
+openvaala app --webview     # opens the WebView instead
+openvaala --webview         # same
 ```
 
 The packaged app names that executable `openvaala` (`OpenVaala` on macOS). `go install github.com/VaalaCat/openvaala/cmd/openvaala-desktop@latest` installs the same commands as a binary named `openvaala-desktop`. See [Install](../getting-started/install.md).
 
-In the desktop build, `tui` starts the terminal UI. `--url` is not accepted for the desktop window, which always uses the local runtime server. See [Desktop](../guides/desktop.md).
+In the desktop build, `tui` starts the terminal UI. An explicit `--url` takes precedence. Without it, the native interface restores the last selected server (including the local runtime server); if none was selected, it uses `client.url` or falls back to the local runtime server. WebView uses `--url`, then `client.url`, then the local runtime server. See [Desktop](../guides/desktop.md).
 
 ## Environment variables
 

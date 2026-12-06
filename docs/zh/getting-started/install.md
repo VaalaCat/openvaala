@@ -36,11 +36,11 @@ go install github.com/VaalaCat/openvaala/cmd/openvaala@latest
 
 ```bash
 go install github.com/VaalaCat/openvaala/cmd/openvaala-desktop@latest
-openvaala-desktop                 # WebView 窗口
-openvaala-desktop app --native    # 原生界面
+openvaala-desktop                  # 原生界面
+openvaala-desktop app --webview     # WebView 窗口
 ```
 
-发布版本的 tag 包含已经构建好的 Web 页面，所以用 `@latest` 或指定发布版本安装上面两个程序后，都可以直接使用 Web 界面，不需要 Node.js 或 pnpm。开发分支不把生成的页面放进 Git，因此 `@main` 不带 Web 界面，这个桌面端程序也打不开 WebView；要使用开发版的 Web 界面，请按下面的说明从源码构建。在本仓库的检出目录里，用 `go install ./cmd/openvaala` 或 `go install ./cmd/openvaala-desktop` 安装你当前检出的版本。
+发布版本的 tag 包含已经构建好的 Web 页面，所以用 `@latest` 或指定发布版本安装上面两个程序后，都可以直接使用 Web 界面，不需要 Node.js 或 pnpm。开发分支不把生成的页面放进 Git，因此 `@main` 无法给浏览器或 WebView 提供本机的 Web 界面。这不影响原生界面，也不影响用 WebView 连接提供 Web 界面的远端服务。要从开发版提供 Web 界面，请按下面的说明从源码构建。在本仓库的检出目录里，用 `go install ./cmd/openvaala` 或 `go install ./cmd/openvaala-desktop` 安装你当前检出的版本。
 
 需要 Go 1.27.3 或更高版本。
 

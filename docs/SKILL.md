@@ -15,7 +15,7 @@ description: 用户问 OpenVaala 本身怎么工作、怎么安装、运行或�
 - 第一次运行、添加模型 Provider：`getting-started/quickstart.md`、`configuration/models.md`
 - 终端界面的命令和按键：`guides/terminal.md`
 - Web 界面、远程访问、HTTPS 反向代理、手机上使用：`guides/web.md`
-- 桌面端（WebView、原生界面）：`guides/desktop.md`
+- 桌面端（原生界面、WebView）：`guides/desktop.md`
 - Zed 等 ACP 编辑器：`guides/editors.md`
 - Codex 终端界面、Codex 桌面版、app-server：`guides/codex.md`
 - 子 Agent、插队和排队、分叉与回退、上下文压缩、对话存储、迁移对话：`guides/conversations.md`

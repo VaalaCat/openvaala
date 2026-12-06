@@ -33,13 +33,13 @@ func TestDesktopWebView(t *testing.T) {
 		nativeArguments []string
 	}{
 		{
-			name:            "default_and_root_native",
-			nativeArguments: []string{"--native"},
+			name:         "root_native_and_webview",
+			webArguments: []string{"--webview"},
 		},
 		{
-			name:            "app_and_app_native",
-			webArguments:    []string{"app"},
-			nativeArguments: []string{"app", "--native"},
+			name:            "app_native_and_webview",
+			webArguments:    []string{"app", "--webview"},
+			nativeArguments: []string{"app"},
 		},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {

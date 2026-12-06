@@ -15,7 +15,7 @@ import (
 
 // desktopCommandFlags 保存桌面入口选择的界面模式。
 type desktopCommandFlags struct {
-	Native bool
+	WebView bool
 }
 
 // main 接收退出信号，执行完整命令树并输出退出错误。
@@ -32,7 +32,7 @@ func main() {
 	}
 }
 
-// newDesktopCommand 组装完整 CLI 命令树，注册默认 WebView 和原生界面选项。
+// newDesktopCommand 组装完整 CLI 命令树，注册默认原生界面和 WebView 选项。
 func newDesktopCommand() *cobra.Command {
 	// 1. 保留原命令树，将无参数入口设为桌面模式选择。
 	flags := &desktopCommandFlags{}
@@ -40,17 +40,17 @@ func newDesktopCommand() *cobra.Command {
 		Stdout: os.Stdout,
 		Stderr: os.Stderr,
 	})
-	command.Short = "OpenVaala desktop, terminal UI and runtime server"
+	command.Short = "OpenVaala native desktop, terminal UI and runtime server"
 	command.RunE = flags.runAppCommand
-	command.Flags().BoolVar(&flags.Native, "native", false, "use the native interface instead of the WebView")
+	command.Flags().BoolVar(&flags.WebView, "webview", false, "use the WebView instead of the native interface")
 	// 2. 注册 app 命令及其界面选项，其他命令继续使用原处理函数。
 	appCommand := &cobra.Command{
 		Use:   "app",
-		Short: "Open the Web UI in a desktop window (or use --native)",
+		Short: "Open the native desktop interface (or use --webview)",
 		Args:  cobra.NoArgs,
 		RunE:  flags.runAppCommand,
 	}
-	appCommand.Flags().BoolVar(&flags.Native, "native", false, "use the native interface instead of the WebView")
+	appCommand.Flags().BoolVar(&flags.WebView, "webview", false, "use the WebView instead of the native interface")
 	cli.AddURLFlag(appCommand.Flags())
 	command.AddCommand(appCommand)
 	return command
@@ -75,7 +75,7 @@ func (f *desktopCommandFlags) runAppCommand(command *cobra.Command, _ []string) 
 		ConfigFlags: configFlags,
 		IdleTimeout: 0,
 	}
-	if f.Native || strings.Contains(startTarget.URL, "#world=") {
+	if !f.WebView || strings.Contains(startTarget.URL, "#world=") {
 		var headers map[string]string
 		if cfg != nil {
 			headers = cfg.GetHTTPHeaders()

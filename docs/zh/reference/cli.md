@@ -259,15 +259,15 @@ openvaala config check
 桌面端的可执行文件包含上面完整的 CLI，另外还有：
 
 ```bash
-openvaala                 # 打开桌面窗口（WebView）
-openvaala app             # 同上
-openvaala app --native    # 改为打开原生界面
-openvaala --native        # 同上
+openvaala                  # 打开原生界面
+openvaala app              # 同上
+openvaala app --webview     # 改为打开 WebView
+openvaala --webview         # 同上
 ```
 
 安装包里的这个可执行文件叫 `openvaala`（macOS 上是 `OpenVaala`）。`go install github.com/VaalaCat/openvaala/cmd/openvaala-desktop@latest` 装上的是同一套命令，程序名叫 `openvaala-desktop`。见[安装](../getting-started/install.md)。
 
-在桌面端版本里，`tui` 启动终端界面。桌面窗口不接受 `--url`，它总是用本机的 Runtime 服务。见[桌面端](../guides/desktop.md)。
+在桌面端版本里，`tui` 启动终端界面。显式传入的 `--url` 优先。未传时，原生界面恢复上次选择的服务器（包括本机 Runtime 服务）；从未选过时才使用 `client.url`，没有配置则连接本机 Runtime 服务。WebView 依次使用 `--url`、`client.url`、本机 Runtime 服务。见[桌面端](../guides/desktop.md)。
 
 ## 环境变量
 

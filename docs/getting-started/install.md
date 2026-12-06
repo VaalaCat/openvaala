@@ -36,11 +36,11 @@ The same command with `cmd/openvaala-desktop` installs a separate binary named `
 
 ```bash
 go install github.com/VaalaCat/openvaala/cmd/openvaala-desktop@latest
-openvaala-desktop                 # WebView window
-openvaala-desktop app --native    # native interface
+openvaala-desktop                  # native interface
+openvaala-desktop app --webview     # WebView window
 ```
 
-Published version tags include the built web UI, so `@latest` and an explicit release version of either binary work with the web UI, without Node.js or pnpm. The development branch keeps generated pages out of Git: `@main` does not include the web UI, so that desktop binary cannot open the WebView either. To run the web UI from a development checkout, build from source as described below. In a checkout of this repository, install the version you have with `go install ./cmd/openvaala` or `go install ./cmd/openvaala-desktop`.
+Published version tags include the built web UI, so `@latest` and an explicit release version of either binary work with the web UI, without Node.js or pnpm. The development branch keeps generated pages out of Git, so `@main` cannot serve the local web UI to a browser or WebView. This does not affect the native interface or a WebView connected to a remote server that provides the web UI. To serve the web UI from a development checkout, build from source as described below. In a checkout of this repository, install the version you have with `go install ./cmd/openvaala` or `go install ./cmd/openvaala-desktop`.
 
 Go 1.27.3 or later is required.
 

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"image"
+	"image/color"
+	"image/draw"
 	"image/png"
 	"slices"
 	"testing"
@@ -19,6 +21,91 @@ import (
 )
 
 type unavailableReadingClient struct{ runtimeclient.Client }
+
+// TestComposerRemoveChip 检查草稿删除按钮的占位、对比度和交互。
+func TestComposerRemoveChip(t *testing.T) {
+	const pictureName = "thumbnail.png"
+	const fileName = "a-long-file-name-that-must-not-run-under-the-remove-button.txt"
+	for _, tt := range []struct {
+		name, theme, label, cardLabel string
+		kind                          defs.ContentKind
+		imageColor                    color.Color
+		keyboard                      bool
+	}{
+		{"浅色主题黑图片", "light", "移除 " + pictureName, pictureName, defs.ContentImage, color.Black, false},
+		{"深色主题白图片", "dark", "移除 " + pictureName, pictureName, defs.ContentImage, color.White, true},
+		{"长文件名", "light", "移除 " + fileName, "文件卡片", defs.ContentFile, nil, true},
+		{"引用", "light", "删除引用", "引用标题", defs.ContentReference, nil, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.Theme = tt.theme
+			part := &defs.Content{Kind: tt.kind}
+			switch tt.kind {
+			case defs.ContentImage:
+				bitmap := image.NewRGBA(image.Rect(0, 0, 40, 40))
+				draw.Draw(bitmap, bitmap.Bounds(), image.NewUniform(tt.imageColor), image.Point{}, draw.Src)
+				part.Image = &defs.ImageContent{DataURL: "test-thumbnail", Alt: pictureName}
+				d.images[part.Image.DataURL] = &imageResource{Source: ui.NewBitmap(bitmap)}
+			case defs.ContentFile:
+				part.File = &defs.FileRef{Name: fileName}
+			case defs.ContentReference:
+				part.Reference = &defs.ReferenceContent{Excerpt: "引用标题"}
+			}
+			draft := &conversationDraft{Content: []*defs.Content{part}}
+			tester := ui.NewTester(func(c *ui.Context) {
+				d.applyAppearance(c)
+				if tt.kind == defs.ContentFile {
+					d.attachmentCard(d.getSelectedSessionTab(), c, part, draft, nil).Label(tt.cardLabel)
+					return
+				}
+				d.attachmentsView(d.getSelectedSessionTab(), c, draft)
+			}, 320, 120)
+			card, foundCard := tester.Find(tt.cardLabel)
+			remove, foundRemove := tester.Find(tt.label)
+			if !foundCard || !foundRemove || remove.W != 18 || remove.H != 18 {
+				t.Fatalf("卡片或删除按钮尺寸不正确：%+v / %+v；%q", card, remove, tester.Texts())
+			}
+			switch tt.kind {
+			case defs.ContentImage:
+				if card.W != 40 || card.H != 40 || remove.Y-card.Y != 3 || card.X+card.W-remove.X-remove.W != 3 {
+					t.Fatalf("删除按钮应在缩略图内侧右上角：%+v / %+v", card, remove)
+				}
+				tester.Move(card.X+4, card.Y+card.H/2)
+				frame := tester.Image()
+				x, y := int(remove.X+9), int(remove.Y+9)
+				if background := frame.RGBAAt(x, y-7); background == frame.RGBAAt(x, y) || background == frame.RGBAAt(x, y+12) {
+					t.Fatal("缩略图、按钮底色与叉号应可区分")
+				}
+			case defs.ContentFile:
+				fileNameBounds, foundName := tester.Find(fileName)
+				if !foundName || fileNameBounds.W <= 0 || fileNameBounds.X+fileNameBounds.W > remove.X || remove.Y != card.Y+(card.H-remove.H)/2 {
+					t.Fatalf("删除按钮应垂直居中，不遮挡文件名：%+v / %+v / %+v", card, fileNameBounds, remove)
+				}
+			case defs.ContentReference:
+				if remove.X != card.X+card.W+4 || remove.Y != card.Y+(card.H-remove.H)/2 {
+					t.Fatalf("删除按钮应与引用标题保持 4pt 间距并垂直居中：%+v / %+v", card, remove)
+				}
+			}
+			if tt.keyboard {
+				tester.Move(0, 0)
+				tester.Key(0, ui.KeyTab)
+				if tt.kind == defs.ContentImage {
+					tester.Key(0, ui.KeyTab)
+				}
+				if !tester.Focused(tt.label) {
+					t.Fatalf("Tab 应到达 %q", tt.label)
+				}
+				tester.Key(0, ui.KeyEnter)
+			} else if err := tester.Click(tt.label); err != nil {
+				t.Fatal(err)
+			}
+			if len(draft.Content) != 0 || d.imagePreviewOpen {
+				t.Fatal("删除操作应移除草稿条目，不打开原图")
+			}
+		})
+	}
+}
 
 // TestComposerPendingInputActions 检查排队项在悬停或键盘聚焦后提供的操作。
 func TestComposerPendingInputActions(t *testing.T) {

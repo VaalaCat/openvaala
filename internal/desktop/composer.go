@@ -447,7 +447,7 @@ func (d *Desktop) pendingInputsView(tab *sessionTab, c *ui.Context, key draftKey
 		inset := t.MenuPadding()
 		queue := ui.Column(c.Key(key)).Grow(1).Shrink(1).MinWidth(0).MaxWidth(conversationColumnWidth).
 			Padding(inset-1, inset-1, inset, inset-1).Gap(0)
-		queue.Background(t.Colors.Editor).Radius(t.Metrics.Radius, t.Metrics.Radius, 0, 0).BorderWidth(1, 1, 0, 1).BorderColor(t.Colors.Border)
+		queue.Background(t.Colors.Editor).Radius(t.Metrics.RadiusLarge, t.Metrics.RadiusLarge, 0, 0).BorderWidth(1, 1, 0, 1).BorderColor(t.Colors.Border)
 		collapsed := ui.Local(queue, "collapsed", func() bool { return false })
 		queue.Children(func() {
 			// 2. 标题沿用过程行的图标和文字列。

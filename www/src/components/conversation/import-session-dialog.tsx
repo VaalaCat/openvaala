@@ -47,7 +47,7 @@ export function ImportSessionDialog({
           render={
             <Button
               type="button"
-              variant="ghost"
+              variant="outline"
               size="icon"
               aria-label={t("externalSession.importExisting")}
               onClick={async () => {

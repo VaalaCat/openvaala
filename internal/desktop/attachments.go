@@ -184,14 +184,17 @@ func (d *Desktop) attachmentStrip(tab *sessionTab, c *ui.Context, content []*def
 	})
 }
 
+// attachmentCard 绘制图片缩略图或文件卡片，并处理草稿附件的删除。
 func (d *Desktop) attachmentCard(tab *sessionTab, c *ui.Context, part *defs.Content, draft *conversationDraft, state *draftFile) ui.Element {
 	t := kit.GetTheme(c)
-	// 节点快照可以异步读取。键只记录附件身份，不引用仍在读取或上传的内容。
+	// 1. 用附件身份作为节点键，草稿未发送时提供删除按钮。
 	key := fmt.Sprintf("attachment-%p", part)
+	canRemove := draft != nil && !draft.Pending
 	var card ui.Element
-	var name string
+	var remove ui.Element
+	// 2. 图片的删除按钮叠在缩略图内，文件的删除按钮在名称右侧独立占位。
 	if part.Image != nil {
-		name = cmp.Or(part.Image.Alt, d.t("image.files"))
+		name := cmp.Or(part.Image.Alt, d.t("image.files"))
 		card = ui.ButtonBase(c.Key(key)).Size(40, 40).Padding(0).Radius(t.Metrics.Radius).Clip().Background(t.Colors.InsetControl).Border(1, t.Colors.Border).Label(name)
 		kit.StyleControlFocus(c, card)
 		image := d.getImageResource(part.Image.DataURL, name)
@@ -201,13 +204,19 @@ func (d *Desktop) attachmentCard(tab *sessionTab, c *ui.Context, part *defs.Cont
 			} else {
 				ui.Icon(c, kit.IconImagePlus).Size(16, 16)
 			}
+			if canRemove {
+				label := fmt.Sprintf(d.t("remove.file"), name)
+				remove = draftChipRemoveButton(c, label).Absolute().Top(2).Right(2).
+					Background(t.Colors.Editor).TextColor(t.Colors.Text)
+				kit.Tooltip(c, remove, label)
+			}
 		})
 		if card.Clicked() {
 			d.openImagePreview(tab, conversationImage{attachment: part.Image, source: part.Image.DataURL, alt: part.Image.Alt}, draft == nil)
 		}
 	} else {
 		file := part.File
-		name = file.Name
+		name := file.Name
 		card = ui.Row(c.Key(key)).Role(ui.RoleListItem).Label(name).Height(40).Shrink(0).MaxWidth(200).Padding(0, 8).Gap(8).AlignItems(ui.Center).Radius(t.Metrics.Radius).Background(t.Colors.InsetControl).Border(1, t.Colors.Border)
 		hint := file.Path
 		if state != nil && state.err != nil {
@@ -220,28 +229,41 @@ func (d *Desktop) attachmentCard(tab *sessionTab, c *ui.Context, part *defs.Cont
 				ui.Icon(c, fileIcon(file.MIME)).Size(16, 16)
 			}
 			ui.Column(c).MinWidth(0).Shrink(1).Children(func() {
-				t.TextRole(ui.Text(c, name).SingleLine(), kit.TextUI)
+				t.TextRole(ui.Text(c, name).SingleLine().MinWidth(0).Ellipsis("…"), kit.TextUI)
 				detail := attachmentSize(file.Size)
 				ink := t.Colors.Muted
 				if state != nil && state.err != nil {
 					detail, ink = hint, t.Colors.Danger
 				}
-				t.TextRole(ui.Text(c, detail).SingleLine(), kit.TextCaption).TextColor(ink)
+				t.TextRole(ui.Text(c, detail).SingleLine().MinWidth(0).Ellipsis("…"), kit.TextCaption).TextColor(ink)
 			})
+			if canRemove {
+				label := fmt.Sprintf(d.t("remove.file"), name)
+				remove = draftChipRemoveButton(c, label)
+				kit.Tooltip(c, remove, label)
+			}
 		})
 		if hint != "" {
 			kit.Tooltip(c, card, hint)
 		}
 	}
-	if draft != nil && !draft.Pending && (card.Hovered() || card.FocusWithin()) {
-		card.Children(func() {
-			if kit.IconButtonTip(c, kit.IconX, fmt.Sprintf(d.t("remove.file"), name)).Absolute().Top(t.Space(1)).Right(t.Space(1)).Clicked() {
-				draft.Content = slices.DeleteFunc(draft.Content, func(item *defs.Content) bool { return item == part })
-				delete(draft.Files, part)
-			}
-		})
+	// 3. 悬停或聚焦时显示删除按钮，点击后从草稿移除附件及上传记录。
+	if canRemove {
+		kit.RevealListRowActions(card, remove)
+		if remove.Clicked() {
+			draft.Content = slices.DeleteFunc(draft.Content, func(item *defs.Content) bool { return item == part })
+			delete(draft.Files, part)
+		}
 	}
 	return card.Transition(composerTransition)
+}
+
+// draftChipRemoveButton 绘制草稿附件和引用共用的删除按钮。
+func draftChipRemoveButton(c *ui.Context, label string) ui.Element {
+	// 1. 在 18 点见方的控件内居中绘制 12 点叉号。
+	button := kit.SurfaceButton(c, label).Padding(0).Size(18, 18).Shrink(0).Center()
+	button.Children(func() { ui.Icon(c, kit.IconX).Size(kit.IconSizeSmall, kit.IconSizeSmall) })
+	return button
 }
 
 func draftImageBytes(content []*defs.Content) int {

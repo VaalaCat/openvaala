@@ -297,7 +297,7 @@ func (d *Desktop) referenceChip(c *ui.Context, tab *sessionTab, part *defs.Conte
 		}
 	}
 	inset := t.Space(1)
-	chip := ui.Row(c).Role(ui.RoleGroup).Padding(inset-1).Height(40).MaxWidthPercent(100).MinWidth(0).AlignItems(ui.Center).Radius(t.Metrics.Radius).Border(1, t.Colors.Border).Background(t.Colors.InsetControl)
+	chip := ui.Row(c).Role(ui.RoleGroup).Padding(inset-1).Gap(inset).Height(40).MaxWidthPercent(100).MinWidth(0).AlignItems(ui.Center).Radius(t.Metrics.RadiusLarge).Border(1, t.Colors.Border).Background(t.Colors.InsetControl)
 	open := ui.Local(chip, "open", func() bool { return false })
 	chip.Children(func() {
 		button := kit.SurfaceButton(c, title).Height(t.Space(8)).Shrink(1).MinWidth(0).Description(r.Comment)
@@ -317,8 +317,7 @@ func (d *Desktop) referenceChip(c *ui.Context, tab *sessionTab, part *defs.Conte
 			return
 		}
 		label := d.t("reference.remove")
-		remove := kit.SurfaceButton(c, label).Padding(0).Size(t.Space(8), t.Space(8)).Shrink(0).Center()
-		remove.Children(func() { ui.Icon(c, kit.IconX).Size(kit.IconSizeDefault, kit.IconSizeDefault) })
+		remove := draftChipRemoveButton(c, label).Margin(0, inset, 0, 0)
 		kit.Tooltip(c, remove, label).Margin(inset+t.Space(1), 0, 0, 0)
 		if remove.Clicked() {
 			draft.Content = slices.DeleteFunc(draft.Content, func(p *defs.Content) bool { return p == part })

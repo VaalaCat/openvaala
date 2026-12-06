@@ -7,7 +7,13 @@ import {
 import { OverflowTooltip } from "@/components/base/overflow-tooltip"
 import { useId, useRef, useState, type ReactNode } from "react"
 import { useQuery } from "@tanstack/react-query"
-import { CheckIcon, FolderIcon, ServerIcon, XIcon } from "lucide-react"
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  FolderIcon,
+  ServerIcon,
+  XIcon,
+} from "lucide-react"
 import { useTranslation } from "react-i18next"
 import { RequestError } from "@/components/base/request-error"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -29,6 +35,7 @@ import {
   Drawer,
   DrawerClose,
   DrawerContent,
+  DrawerHeader,
   DrawerTitle,
   DrawerTrigger,
 } from "@/components/ui/drawer"
@@ -80,28 +87,122 @@ export function WorkLocationFields({
   executors,
   location,
   leadingField,
+  mobileSummary,
 }: {
   executors: ExecutorDetails[]
   location: WorkLocation
   leadingField?: ReactNode
+  mobileSummary?: string
 }) {
-  // 1. 带服务器选择时同排显示三个字段；对话设置中的两个字段允许换行。
-  return (
+  const { t } = useTranslation()
+  const directoryErrorID = useId()
+  const inDrawer = mobileSummary !== undefined
+  const directoryErrorDetail = getRpcErrorDetail(location.directoryError)
+  const directoryErrorText = !location.directoryError
+    ? undefined
+    : directoryErrorDetail
+      ? t("workLocation.directoryInvalid", { detail: directoryErrorDetail })
+      : getRpcErrorMessage(location.directoryError, t)
+
+  // 1. 手机抽屉纵向排列字段；原横排布局保持不变。
+  const executorPicker = executors.length > 0 && (
+    <ExecutorPicker
+      executors={executors}
+      location={location}
+      inDrawer={inDrawer}
+    />
+  )
+  const fields = (
     <FieldGroup
-      className={cn("flex-row items-start gap-2", !leadingField && "flex-wrap")}
+      className={cn(
+        inDrawer
+          ? "min-h-0 gap-4 overflow-y-auto p-3 pt-0"
+          : "flex-row items-start gap-2",
+        !inDrawer && !leadingField && "flex-wrap"
+      )}
     >
       {leadingField}
-      {executors.length > 0 && (
-        <ExecutorPicker executors={executors} location={location} />
+      {inDrawer && executorPicker ? (
+        <Field className="gap-1">
+          <FieldLabel className="text-ui">
+            {t("workLocation.executor")}
+          </FieldLabel>
+          {executorPicker}
+        </Field>
+      ) : (
+        executorPicker
       )}
       {location.executor && (
         <DirectoryField
           key={location.executor.id}
           location={location}
-          compact={!!leadingField}
+          compact={!!leadingField || inDrawer}
+          showLabel={inDrawer}
+          errorText={directoryErrorText}
         />
       )}
     </FieldGroup>
+  )
+  if (!inDrawer) return fields
+
+  // 2. 收起时显示工作位置与目录校验结果。
+  return (
+    <Drawer>
+      <DrawerTrigger
+        render={
+          <Button
+            type="button"
+            variant="outline"
+            className="h-8 w-full justify-between rounded-none text-ui"
+            aria-label={t("workLocation.title")}
+            aria-invalid={!!directoryErrorText}
+            aria-describedby={directoryErrorText ? directoryErrorID : undefined}
+          />
+        }
+      >
+        <FolderIcon
+          data-icon="inline-start"
+          className="color-muted"
+          aria-hidden
+        />
+        <span className="min-w-0 flex-1 truncate text-left">
+          {mobileSummary || t("workLocation.title")}
+        </span>
+        <ChevronDownIcon
+          data-icon="inline-end"
+          className="color-muted"
+          aria-hidden
+        />
+      </DrawerTrigger>
+      {directoryErrorText && (
+        <FieldError
+          id={directoryErrorID}
+          className="mt-1 text-caption wrap-anywhere"
+        >
+          {directoryErrorText}
+        </FieldError>
+      )}
+      <DrawerContent className="text-body">
+        <DrawerHeader className="flex-row items-center justify-between gap-2 p-3">
+          <DrawerTitle className="text-section">
+            {t("workLocation.title")}
+          </DrawerTitle>
+          <DrawerClose
+            render={
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label={t("workLocation.close")}
+              />
+            }
+          >
+            <XIcon />
+          </DrawerClose>
+        </DrawerHeader>
+        {fields}
+      </DrawerContent>
+    </Drawer>
   )
 }
 
@@ -135,13 +236,15 @@ export function ExecutorOptionDetails({
   )
 }
 
-// 宽布局使用搜索 Combobox，窄布局在 Drawer 中显示同一组选项。
+// 使用搜索 Combobox 或独立的 Executor 抽屉选择运行位置。
 function ExecutorPicker({
   executors,
   location,
+  inDrawer,
 }: {
   executors: ExecutorDetails[]
   location: WorkLocation
+  inDrawer: boolean
 }) {
   // 1. 搜索和弹层开关留在选择器内，选择结果由工作位置持有。
   const { t } = useTranslation()
@@ -168,7 +271,7 @@ function ExecutorPicker({
   )
 
   // 2. Drawer 直接提供搜索和选项。
-  if (!isDesktop)
+  if (!isDesktop && !inDrawer)
     return (
       <Drawer
         open={open}
@@ -283,7 +386,10 @@ function ExecutorPicker({
           <Button
             type="button"
             variant="outline"
-            className="max-w-48 min-w-0 text-ui"
+            className={cn(
+              "min-w-0 text-ui",
+              inDrawer ? "w-full justify-start" : "max-w-48"
+            )}
           />
         }
       >
@@ -320,9 +426,13 @@ function ExecutorPicker({
 function DirectoryField({
   location,
   compact,
+  showLabel,
+  errorText,
 }: {
   location: WorkLocation
   compact: boolean
+  showLabel: boolean
+  errorText?: string
 }) {
   // 1. 以已保存目录为起点查询一个层级，不保留第二份目录缓存。
   const { t } = useTranslation()
@@ -345,13 +455,6 @@ function DirectoryField({
   const subdirectoryChoices = (directories.data?.directories ?? [])
     .filter((name) => name.startsWith(keyword))
     .map((name): SubdirectoryChoice => ({ kind: "subdirectory", name }))
-  const directoryErrorDetail = getRpcErrorDetail(location.directoryError)
-  const directoryErrorText = !location.directoryError
-    ? undefined
-    : directoryErrorDetail
-      ? t("workLocation.directoryInvalid", { detail: directoryErrorDetail })
-      : getRpcErrorMessage(location.directoryError, t)
-
   // 2. 最近对话读不到时不显示「最近用过」；用户打过字后才按输入前缀过滤，预填值和点选的值显示全部。
   const recentConversations = useQuery(recentConversationsOptions(connection))
   const recentChoices = getRecentDirectories(
@@ -375,9 +478,12 @@ function DirectoryField({
   return (
     <Field
       className={cn("flex-1 gap-1", compact ? "min-w-0" : "min-w-48")}
-      data-invalid={!!directoryErrorText}
+      data-invalid={!!errorText}
     >
-      <FieldLabel htmlFor={id} className="sr-only text-ui">
+      <FieldLabel
+        htmlFor={id}
+        className={cn("text-ui", !showLabel && "sr-only")}
+      >
         {t("workLocation.directory")}
       </FieldLabel>
       <Combobox<DirectoryChoice>
@@ -419,7 +525,7 @@ function DirectoryField({
           ref={input}
           showTrigger={false}
           aria-label={t("workLocation.directory")}
-          aria-invalid={!!directoryErrorText}
+          aria-invalid={!!errorText}
           placeholder={
             location.executor?.workspace_directory ||
             t("workLocation.directoryPlaceholder")
@@ -529,8 +635,10 @@ function DirectoryField({
           </ComboboxList>
         </ComboboxContent>
       </Combobox>
-      {directoryErrorText && (
-        <FieldError className="text-caption">{directoryErrorText}</FieldError>
+      {errorText && (
+        <FieldError className="text-caption wrap-anywhere">
+          {errorText}
+        </FieldError>
       )}
     </Field>
   )

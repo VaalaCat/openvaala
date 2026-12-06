@@ -157,7 +157,7 @@ export function ImagePreview({
               <Button
                 variant="outline"
                 size="icon"
-                className="absolute top-1/2 left-2 z-10 -translate-y-1/2 rounded-none bg-popover text-popover-foreground"
+                className="absolute inset-y-0 left-2 z-10 my-auto rounded-none bg-popover text-popover-foreground"
                 aria-label={t("imagePreview.previous")}
                 disabled={preview?.index === 0}
                 focusableWhenDisabled
@@ -172,7 +172,7 @@ export function ImagePreview({
               <Button
                 variant="outline"
                 size="icon"
-                className="absolute top-1/2 right-2 z-10 -translate-y-1/2 rounded-none bg-popover text-popover-foreground"
+                className="absolute inset-y-0 right-2 z-10 my-auto rounded-none bg-popover text-popover-foreground"
                 aria-label={t("imagePreview.next")}
                 disabled={preview?.index === (preview?.images.length ?? 0) - 1}
                 focusableWhenDisabled

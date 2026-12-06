@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef } from "react"
+import { useId, useLayoutEffect, useMemo, useRef } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useStore } from "@nanostores/react"
 import { useTranslation } from "react-i18next"
@@ -30,7 +30,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
+import { Field, FieldLabel } from "@/components/ui/field"
 import { getServerDisplay } from "@/lib/api/servers"
+import { useIsMobile } from "@/hooks/use-mobile"
 import { usePageNavigation } from "@/hooks/use-page-navigation"
 import { isExecutorAvailable, useWorkLocation } from "@/hooks/use-work-location"
 import type {
@@ -99,10 +101,13 @@ function NewConversationDraft({
   forkBefore: string | null
 }) {
   const { t } = useTranslation()
+  const isMobile = useIsMobile()
+  const serverFieldID = useId()
   const connection = useServerConnection()
   const serverID = connection.getServerID()
   const servers = usePageServers()
   const selectServer = useSelectServer()
+  const showServerField = servers.length > 1 && !forkFrom
   const serverName = getServerDisplay(
     servers.find(({ url }) => url === connection.entry.url) ?? connection.entry
   ).name
@@ -388,6 +393,44 @@ function NewConversationDraft({
     return true
   }
 
+  const serverSelect = showServerField && (
+    <Select
+      value={connection.entry.url}
+      onValueChange={(url) => {
+        if (url) selectServer(url)
+      }}
+    >
+      <SelectTrigger
+        id={serverFieldID}
+        aria-label={t("conversationList.newServer")}
+        className={
+          isMobile ? "w-full min-w-0 text-ui" : "max-w-1/3 min-w-0 text-ui"
+        }
+      >
+        <SelectValue className="min-w-0">
+          <ServerIcon aria-hidden />
+          <span className="truncate">{serverName}</span>
+        </SelectValue>
+      </SelectTrigger>
+      <SelectContent align="start" alignItemWithTrigger={false}>
+        <SelectGroup>
+          {servers.map((entry) => (
+            <SelectItem key={entry.url} value={entry.url} className="text-ui">
+              {getServerDisplay(entry).name}
+            </SelectItem>
+          ))}
+        </SelectGroup>
+      </SelectContent>
+    </Select>
+  )
+  const workLocationSummary = [
+    showServerField && serverName,
+    executorID,
+    location.directory.trim() || location.executor?.workspace_directory,
+  ]
+    .filter(Boolean)
+    .join(" · ")
+
   return (
     // 页面占满内容区域，输入框贴着底部。
     <div className="flex min-h-0 flex-1 flex-col">
@@ -416,44 +459,20 @@ function NewConversationDraft({
               <div className="min-w-0 flex-1">
                 <WorkLocationFields
                   leadingField={
-                    servers.length > 1 &&
-                    !forkFrom && (
-                      <Select
-                        value={connection.entry.url}
-                        onValueChange={(url) => {
-                          if (url) selectServer(url)
-                        }}
-                      >
-                        <SelectTrigger
-                          aria-label={t("conversationList.newServer")}
-                          className="max-w-1/3 min-w-0 text-ui"
-                        >
-                          <SelectValue className="min-w-0">
-                            <ServerIcon aria-hidden />
-                            <span className="truncate">{serverName}</span>
-                          </SelectValue>
-                        </SelectTrigger>
-                        <SelectContent
-                          align="start"
-                          alignItemWithTrigger={false}
-                        >
-                          <SelectGroup>
-                            {servers.map((entry) => (
-                              <SelectItem
-                                key={entry.url}
-                                value={entry.url}
-                                className="text-ui"
-                              >
-                                {getServerDisplay(entry).name}
-                              </SelectItem>
-                            ))}
-                          </SelectGroup>
-                        </SelectContent>
-                      </Select>
+                    isMobile && serverSelect ? (
+                      <Field className="gap-1">
+                        <FieldLabel htmlFor={serverFieldID} className="text-ui">
+                          {t("conversationList.newServer")}
+                        </FieldLabel>
+                        {serverSelect}
+                      </Field>
+                    ) : (
+                      serverSelect
                     )
                   }
                   executors={executorList}
                   location={location}
+                  mobileSummary={isMobile ? workLocationSummary : undefined}
                 />
               </div>
               {agent && (

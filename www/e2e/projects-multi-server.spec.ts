@@ -1039,7 +1039,9 @@ test("project drag order spans servers, survives refresh, and can be reset", asy
       }
       async function touchSource() {
         // 短划可以滚动侧栏；每次手势前将来源重新定位，等按钮稳定且能接收指针。
-        await remoteHeading.evaluate((button) => button.scrollIntoView({ block: "center", behavior: "instant" }))
+        await remoteHeading.evaluate((button) =>
+          button.scrollIntoView({ block: "center", behavior: "instant" })
+        )
         await remoteHeading.click({ trial: true })
         return centerOf(remoteHeading)
       }
@@ -1354,27 +1356,21 @@ test("projects, search, and recent conversations share two Runtime connections",
       const directory = page
         .getByRole("combobox", { name: "工作目录" })
         .locator("xpath=ancestor::*[@data-slot='input-group']")
-      for (const width of [1280, 390]) {
-        await page.setViewportSize({ width, height: 720 })
-        const executor = page.getByRole(width === 390 ? "button" : "combobox", {
-          name: "Executor",
-          exact: true,
-        })
-        await expect(executor).toBeVisible()
-        await expect(directory).toBeVisible()
-        const boxes = (
-          await Promise.all(
-            [selector, executor, directory].map((item) => item.boundingBox())
-          )
-        ).map((box) => box!)
-        expect(boxes.map(({ y }) => y - boxes[0].y)).toEqual([0, 0, 0])
-        expect(boxes[1].x - (boxes[0].x + boxes[0].width)).toBe(8)
-        expect(boxes[2].x - (boxes[1].x + boxes[1].width)).toBe(8)
-        expect(boxes[2].width).toBeGreaterThan(0)
-      }
       await page.setViewportSize({ width: 1280, height: 720 })
+      const executor = page.getByRole("combobox", {
+        name: "Executor",
+        exact: true,
+      })
+      await expect(directory).toBeVisible()
+      const boxes = (
+        await Promise.all(
+          [selector, executor, directory].map((field) => field.boundingBox())
+        )
+      ).map((box) => box!)
+      expect(boxes.map(({ y }) => y - boxes[0].y)).toEqual([0, 0, 0])
+      expect(boxes[1].x - (boxes[0].x + boxes[0].width)).toBe(8)
+      expect(boxes[2].x - (boxes[1].x + boxes[1].width)).toBe(8)
       await selector.click()
-      // 从窄屏切回后，等顶栏标题完成随服务器按钮退场的位移动画。
       const newConversationTitle = page
         .getByRole("navigation", { name: "当前位置" })
         .getByText("新对话", { exact: true })
@@ -1382,8 +1378,33 @@ test("projects, search, and recent conversations share two Runtime connections",
         .poll(async () => (await newConversationTitle.boundingBox())?.x)
         .toBe(308)
       await capture("new-server")
+      await page.keyboard.press("Escape")
+
+      // 手机从摘要展开，三项纵排，直接点服务器选项切换连接。
+      await page.setViewportSize({ width: 390, height: 844 })
+      const summary = page.getByRole("button", {
+        name: "工作位置",
+        exact: true,
+      })
+      await expect(summary).toContainText("studio · ")
+      await expect(selector).toBeHidden()
+      await summary.click()
+      await expect(directory).toBeVisible()
+      const drawerBoxes = (
+        await Promise.all(
+          [selector, executor, directory].map((field) => field.boundingBox())
+        )
+      ).map((box) => box!)
+      expect(drawerBoxes.map(({ x, width }) => ({ x, width }))).toEqual(
+        Array(3).fill({ x: drawerBoxes[0].x, width: drawerBoxes[0].width })
+      )
+      expect(drawerBoxes[0].y).toBeLessThan(drawerBoxes[1].y)
+      expect(drawerBoxes[1].y).toBeLessThan(drawerBoxes[2].y)
+      await selector.click()
       await page.getByRole("option", { name: localName, exact: true }).click()
       await expect(page).toHaveURL(localHome)
+      await expect(summary).toContainText(`${localName} · `)
+      await page.setViewportSize({ width: 1280, height: 720 })
       await expect(selector.getByText(localName, { exact: true })).toBeVisible()
       await getComposer(page).fill("仅在本机留下的草稿")
       await project(page, "Release runbooks").hover()
@@ -1418,7 +1439,11 @@ test("projects, search, and recent conversations share two Runtime connections",
       expect(new URL(page.url()).searchParams.get("q")).toBe("对话")
       await settings(page).click()
       await page.getByRole("menuitemradio", { name: "按时间" }).click()
-      await expectConversationTitle(remoteRow, "项目远端部署对话", "foreground-supporting")
+      await expectConversationTitle(
+        remoteRow,
+        "项目远端部署对话",
+        "foreground-supporting"
+      )
       await search.click()
       await expect(remoteResult).toHaveAttribute("aria-current", "page")
       await expectConversationTitle(
@@ -1857,7 +1882,9 @@ test("sidebar pointers and icon feedback match on desktop and touch", async ({
         await expect.soft
           .poll(() => sidebarIconBackground(button), { timeout: 1500 })
           .not.toBe(before)
-        expect.soft((await sidebarIconFocus(button)).fillRadius, name).toBe("0px")
+        expect
+          .soft((await sidebarIconFocus(button)).fillRadius, name)
+          .toBe("0px")
         if (shots)
           await touch.screenshot({
             path: path.join(shots, `${name}-touch-pressed.png`),

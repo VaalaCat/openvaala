@@ -107,18 +107,8 @@ func (d *Desktop) filesPanel(c *ui.Context, tab *sessionTab) {
 						d.fileNotice(c, d.t("files.clean"), nil, false)
 					}
 					for _, change := range f.status.Files {
-						symbol := "M"
-						switch change.Kind {
-						case "added":
-							symbol = "A"
-						case "deleted":
-							symbol = "D"
-						case "untracked":
-							symbol = "?"
-						case "renamed":
-							symbol = "R"
-						}
-						row := kit.ProjectTreeRow(c.Key(change.Path), kit.ProjectTreeRowOpt{Title: change.Path, Icon: kit.IconBranch, Status: symbol, PanelFocused: focused, Selected: f.selectedChange && f.selectedPath == change.Path}).Label(d.t("files.changes") + ": " + change.Path)
+						selected := f.selectedChange && f.selectedPath == change.Path
+						row := changedFileRow(c.Key(change.Path), change, selected, focused).Label(d.t("files.changes") + ": " + change.Path)
 						if row.Clicked() {
 							f.selectedChange, f.selectedPath = true, change.Path
 							loc := defs.FileLocation{ConversationID: tab.workspace.record.ID, SessionID: tab.sessionID, ExecutorID: f.status.ExecutorID, Path: change.Path}
@@ -130,6 +120,54 @@ func (d *Desktop) filesPanel(c *ui.Context, tab *sessionTab) {
 			})
 		}).Background(t.Colors.Panel)
 	})
+}
+
+// changedFileRow 按文件树行的样式绘制改动行，行首显示 Git 状态，后接完整路径。
+func changedFileRow(c *ui.Context, change runtime.GitFileChange, selected, panelFocused bool) ui.Element {
+	t := kit.GetTheme(c)
+
+	// 1. 按改动类型取状态字母和颜色。
+	status, statusColor := "M", t.Colors.GitModified
+	switch change.Kind {
+	case "added":
+		status, statusColor = "A", t.Colors.GitCreated
+	case "deleted":
+		status, statusColor = "D", t.Colors.GitDeleted
+	case "renamed":
+		status, statusColor = "R", t.Colors.Accent
+	case "untracked":
+		status, statusColor = "?", t.Colors.GitCreated
+	}
+
+	// 2. 测量完整路径，按文件树的行高、内边距和间距创建整行按钮。
+	const inset float32 = 6
+	const statusWidth = kit.IconSizeLarge
+	pathWidth, _ := c.MeasureText(0, ui.Span{Text: change.Path, Font: t.Typography.Font, Size: t.Typography.BodySize})
+	row := ui.ButtonBase(c).Checked(selected).Cursor(ui.CursorPointer).FocusRing(false).Radius(0).
+		AlignSelf(ui.Stretch).Height(t.Space(6)).Shrink(0).AlignItems(ui.Center).Justify(ui.Start).
+		Gap(inset).Padding(0, inset).MinWidth(pathWidth + 3*inset + statusWidth)
+
+	// 3. 绘制行背景和焦点边线，再排列状态和路径。
+	row.Draw(func(p *ui.Painter, r ui.Rect) {
+		switch {
+		case selected && panelFocused:
+			p.Fill(r, t.Colors.Selected, 0)
+		case selected:
+			p.Fill(r, t.Colors.Selected.Alpha(.55), 0)
+		case row.Hovered():
+			p.Fill(r, t.Colors.Hover, 0)
+		}
+	}).DrawOver(func(p *ui.Painter, r ui.Rect) {
+		if row.FocusVisible() {
+			p.Stroke(r, t.Colors.BorderFocused, 0, 1)
+		} else if selected && panelFocused {
+			p.Stroke(r, t.Colors.BorderSelected, 0, 1)
+		}
+	}).Children(func() {
+		t.TextRole(ui.Text(c, status).Width(statusWidth).Shrink(0).TextAlign(ui.Center), kit.TextCaption).TextColor(statusColor)
+		t.TextRole(ui.Text(c, change.Path).SingleLine().NoWrap().Grow(1).Shrink(0), kit.TextUI).TextColor(t.Colors.Muted)
+	})
+	return row
 }
 
 // directoryRows 按可见层级排列文件，展开时才请求下一层。

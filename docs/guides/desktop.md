@@ -4,27 +4,27 @@ This page covers the OpenVaala desktop app for macOS and Linux: its two interfac
 
 The desktop app is a single program with two interfaces and the complete command-line tool inside:
 
-- **WebView** (default) — the [web UI](web.md) in a native window.
-- **Native** — an interface drawn by OpenVaala itself, with a few extras such as a built-in terminal.
+- **Native** (default) — an interface drawn by OpenVaala itself, with a few extras such as a built-in terminal.
+- **WebView** — the [web UI](web.md) in a native window, available with `--webview`.
 
-![The OpenVaala desktop app showing a conversation in the WebView interface](../images/desktop-webview.png)
+![The native desktop interface](../images/desktop-native.png)
 
 ## Open it
 
 Launch **OpenVaala** from your applications menu, or from a terminal:
 
 ```bash
-openvaala                 # WebView window
-openvaala app --native    # native interface
+openvaala                  # native interface (same as openvaala app)
+openvaala app --webview     # WebView window (same as openvaala --webview)
 ```
 
-Here `openvaala` is the desktop app's own executable (see [Use the CLI from the desktop app](#use-the-cli-from-the-desktop-app)). Each interface runs at most one window; launching the same one again brings the existing window to the front. You can have a WebView window and a native window open at the same time.
+Here `openvaala` is the desktop app's own executable (see [Use the CLI from the desktop app](#use-the-cli-from-the-desktop-app)). Each interface runs at most one window; launching the same one again brings the existing window to the front. You can have a native window and a WebView window open at the same time.
 
 A binary installed with [`go install`](../getting-started/install.md#with-go-install) is named `openvaala-desktop`, so it does not replace a command-line `openvaala`. With `$(go env GOPATH)/bin` on your `PATH`:
 
 ```bash
-openvaala-desktop                 # WebView window
-openvaala-desktop app --native    # native interface
+openvaala-desktop                  # native interface
+openvaala-desktop app --webview     # WebView window
 ```
 
 If no model provider is configured yet, add one in **Settings → Model providers**. The native interface offers an **Add a model provider** button on its empty screen.
@@ -50,9 +50,9 @@ A runtime server started by the desktop app keeps running after you close the wi
 
 Closing a window does not stop anything you have sent: running turns continue and may keep using your model provider's quota. Terminals opened in the native interface's terminal panel keep running too, and come back in the terminal panel the next time you start the app.
 
-On the target machine, enable **Settings → World → Remote access**, then save and restart. Scan the QR code on another device or run `openvaala app --url '<remote access link>'`. The desktop app saves the connection and token for future use from the server list.
+On the target machine, enable **Settings → World → Remote access**, then save and restart. Scan the QR code on another device or run `openvaala app --url '<remote access link>'`. World links always open in the native interface, even with `--webview`. The desktop app saves the connection and token for future use from the server list.
 
-## WebView and native
+## Native and WebView
 
 Both interfaces offer conversations, subagents, the context, turns, RPC and debug panels, queued input, and provider settings. The native interface adds:
 
@@ -62,9 +62,9 @@ Both interfaces offer conversations, subagents, the context, turns, RPC and debu
 - a system notification when a turn finishes,
 - image paste, an image file picker, and composer shortcuts (Ctrl/Cmd+Enter queues a message; Esc on an empty composer stops a running turn; Up recalls earlier messages).
 
-![The native desktop interface](../images/desktop-native.png)
+![The OpenVaala desktop app showing a conversation in the WebView interface](../images/desktop-webview.png)
 
-Unsent drafts and interface preferences are not shared between the two. In the WebView, drafts are lost when the window closes or reloads. The native interface asks before quitting with unsent drafts or unsaved settings.
+Unsent drafts and interface preferences are not shared between the two. The native interface asks before quitting with unsent drafts or unsaved settings. In the WebView, drafts are lost when the window closes or reloads.
 
 Both interfaces can switch between English and Chinese and between light and dark themes in their settings. The native interface starts in Chinese; change **Language** under general settings.
 
@@ -79,7 +79,7 @@ Both interfaces can switch between English and Chinese and between light and dar
 ### Linux
 
 - amd64 and arm64.
-- The native interface needs GTK 3. The WebView interface also needs WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Debian and Ubuntu). Without it, the WebView fails to open with a message suggesting `openvaala app --native`, which still works.
+- The native interface needs GTK 3. The WebView interface also needs WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Debian and Ubuntu). If WebKitGTK is missing, omit `--webview` to open the default native interface.
 
 Windows is not supported.
 

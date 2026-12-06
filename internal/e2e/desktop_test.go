@@ -382,11 +382,6 @@ func TestDesktopGUIChat(t *testing.T) {
 // startDesktopGUI 启动独立 HOME 的原生桌面，等待唯一内容窗口和自动化连接。
 func startDesktopGUI(t *testing.T, binary, config string, arguments ...string) (*e2eProcess, *desktopAutomation, int) {
 	t.Helper()
-	return launchDesktopGUI(t, binary, config, append(slices.Clone(arguments), "--native")...)
-}
-
-func launchDesktopGUI(t *testing.T, binary, config string, arguments ...string) (*e2eProcess, *desktopAutomation, int) {
-	t.Helper()
 	// 自动化 socket 使用短的私有临时目录。
 	directory, err := os.MkdirTemp("", "ov-desktop-e2e-")
 	if err != nil {
@@ -3873,7 +3868,7 @@ func TestDesktopWorldLinkWithoutWebPage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := writeDesktopE2EConfig(t, newE2EModel(t).server.URL)
 			appendE2EConfig(t, cfg, fmt.Sprintf("\nclient: {token: %q}\n", f.token))
-			_, app, window := launchDesktopGUI(t, binary, cfg, "app", "--url", tc.link)
+			_, app, window := startDesktopGUI(t, binary, cfg, "app", "--webview", "--url", tc.link)
 			app.press(t, window, "设置")
 			app.press(t, window, "World")
 			app.waitLabel(t, window, "bob@"+federationDomain)

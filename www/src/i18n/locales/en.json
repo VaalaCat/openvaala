@@ -936,6 +936,8 @@
     "close": "Close model selection"
   },
   "workLocation": {
+    "title": "Work location",
+    "close": "Close work location",
     "executor": "Executor",
     "searchExecutors": "Search executors",
     "closeExecutors": "Close executor selection",

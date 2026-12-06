@@ -747,7 +747,10 @@ export async function expectDocumentNotScrollable(page: Page): Promise<void> {
 // 新对话页的工作位置换回 local 的默认根目录：Executor 不是 local 时选 local，目录不为空时清空。
 // 新对话页会预填最近对话的位置，同一个 worker 的用例共用一个 serve，预填会来自别的用例留下的对话
 export async function chooseDefaultWorkLocation(page: Page): Promise<void> {
-  // 1. 工作位置在预填结束后才出现；宽屏的 Executor 是下拉，窄屏是抽屉。
+  // 1. 手机先展开工作位置，再选择 local。
+  const mobile = page.viewportSize()!.width < 768
+  if (mobile)
+    await page.getByRole("button", { name: "工作位置", exact: true }).click()
   const executor = page
     .getByRole("combobox", { name: "Executor", exact: true })
     .or(page.getByRole("button", { name: "Executor", exact: true }))
@@ -764,16 +767,19 @@ export async function chooseDefaultWorkLocation(page: Page): Promise<void> {
       .click()
     await expect(executor).toHaveText("local")
   }
-  // 2. 目录留空就是 local 的默认根目录；清空会打开候选，按 Esc 关掉。
+  // 2. 清空目录以使用 local 的默认根目录，再关闭手机抽屉。
   const directory = page.getByRole("combobox", {
     name: "工作目录",
     exact: true,
   })
   if (await directory.inputValue()) {
     await directory.fill("")
-    await page.keyboard.press("Escape")
     await expect(page.getByRole("listbox")).toHaveCount(0)
   }
+  if (mobile)
+    await page
+      .getByRole("button", { name: "关闭工作位置", exact: true })
+      .click()
 }
 
 // 在新对话页发出第一条消息，等跳到新对话；对话建在 local 的默认根目录里

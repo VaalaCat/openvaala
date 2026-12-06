@@ -73,22 +73,22 @@ func TestDesktopCommand(t *testing.T) {
 		{
 			name:       "explicit app help without configuration",
 			arguments:  []string{"--config-file", filepath.Join(t.TempDir(), "missing.yaml"), "app", "--help"},
-			wantOutput: []string{"Open the Web UI in a desktop window", "openvaala app", "--native", "--url"},
+			wantOutput: []string{"Open the native desktop interface (or use --webview)", "openvaala app", "--webview", "--url"},
 		},
 		{
-			name:       "native app help",
-			arguments:  []string{"app", "--native", "--help"},
-			wantOutput: []string{"openvaala app", "--native", "--url"},
+			name:       "webview app help",
+			arguments:  []string{"app", "--webview", "--help"},
+			wantOutput: []string{"openvaala app", "--webview", "use the WebView instead of the native interface", "--url"},
 		},
 		{
-			name:       "native root help",
-			arguments:  []string{"--native", "--help"},
-			wantOutput: []string{"--native", "--url"},
+			name:       "webview root help",
+			arguments:  []string{"--webview", "--help"},
+			wantOutput: []string{"--webview", "use the WebView instead of the native interface", "--url"},
 		},
 		{
-			name:      "native flag is not a serve flag",
-			arguments: []string{"serve", "--native"},
-			wantError: "unknown flag: --native",
+			name:      "webview flag is not a serve flag",
+			arguments: []string{"serve", "--webview"},
+			wantError: "unknown flag: --webview",
 		},
 		{
 			name:       "version",

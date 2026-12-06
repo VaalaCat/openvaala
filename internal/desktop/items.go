@@ -630,7 +630,7 @@ func (d *Desktop) userMessageView(tab *sessionTab, c *ui.Context, view viewItem,
 	key := "user-message:" + string(item.ID)
 	open := tab.itemExpanded[key]
 	// 2. 整宽卡片用 Editor 底色与主画布区分层次；左右 8 内边距留给非滚动区或滚动列表内部，保证滚动条贴卡片右缘且不压字。
-	card := ui.Column(c).MinWidth(0).Clip().Padding(t.Space(3), 0).Gap(t.Space(2)).Radius(6).Background(t.Colors.Editor).Border(1, t.Colors.Border)
+	card := ui.Column(c).MinWidth(0).Clip().Padding(t.Space(2), 0).Gap(t.Space(2)).Radius(t.Metrics.RadiusLarge).Background(t.Colors.Editor).Border(1, t.Colors.Border)
 	textWidth := max(0, columnWidth-2*t.Space(2)-2)
 	card.Children(func() {
 		d.referenceChips(c, tab, item.Message.Content, nil)
@@ -711,7 +711,7 @@ func (d *Desktop) userMessageView(tab *sessionTab, c *ui.Context, view viewItem,
 			})
 		}
 		// 5. 操作行与正文共用左侧内边距。
-		actions := ui.Row(c).Height(t.Metrics.ControlHeight).Padding(0, t.Space(2)).Gap(t.Space(1)).AlignItems(ui.Center)
+		actions := ui.Row(c).Padding(0, t.Space(2)).Gap(t.Space(1)).AlignItems(ui.Center)
 		actions.Children(kit.IconButtonGroup(c, kit.IconButtonCompact, func() {
 			if kit.IconButtonTip(c, kit.IconCopy, d.t("copy.message")).Clicked() {
 				c.WriteClipboard(contentText(item.Message.Content))

@@ -224,7 +224,7 @@ func runDaemonCommand(arguments []string) error {
 	if err := os.MkdirAll(desktopTemporary, 0700); err != nil {
 		return err
 	}
-	desktopCommand := exec.Command(*binary, "--config-file", state.Config, "app", "--native")
+	desktopCommand := exec.Command(*binary, "--config-file", state.Config, "app")
 	desktopCommand.Env = getChildEnvironment(state.Home, "DISPLAY="+display, "MYGO_AUTOMATION="+state.Socket, "GSETTINGS_BACKEND=memory", "TMPDIR="+desktopTemporary)
 	desktopCommand.Dir = state.Home
 	desktopCommand.Stdout, desktopCommand.Stderr = desktopLog, desktopLog

@@ -915,6 +915,8 @@
     "close": "关闭模型选择"
   },
   "workLocation": {
+    "title": "工作位置",
+    "close": "关闭工作位置",
     "executor": "Executor",
     "searchExecutors": "搜索 Executor",
     "closeExecutors": "关闭 Executor 选择",
