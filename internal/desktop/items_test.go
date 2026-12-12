@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"image"
+	"image/color"
 	"image/png"
 	"math"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	kit "github.com/VaalaCat/mygo-kit"
 	"github.com/VaalaCat/openvaala/internal/cli"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/agent"
@@ -27,6 +29,124 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
+
+// TestUserMessageAppearance 检查短消息和长消息在各主题中的位置、背景和折叠。
+func TestUserMessageAppearance(t *testing.T) {
+	for _, tt := range []struct {
+		style, palette  string
+		bubble, rounded bool
+	}{
+		{"workbench", "one", false, true},
+		{"sharp", "one", false, false},
+		{"floating", "crimson", true, true},
+		{"floating", "neutral", true, true},
+		{"floating", "catppuccin", true, true},
+	} {
+		t.Run(tt.style+"/"+tt.palette, func(t *testing.T) {
+			for _, tc := range []struct {
+				name, message string
+				window, pane  int
+				bubbleWidth   int
+				foldOne       bool
+			}{
+				{"short", "OK", 390, 390, 0, false},
+				{"wraps earlier in bubble", strings.Repeat("wrap ", 32), 390, 390, 279, false},
+				{"narrow split pane", strings.Repeat("follow the whole conversation ", 14), 900, 400, 287, true},
+				{"wide pane", strings.Repeat("follow the whole conversation ", 25), 1000, 1000, 620, true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					// 1. 绘制真正的消息列表并测量背景的跨度、正文和按钮位置。
+					theme, _ := kit.BuildTheme(tt.style, tt.palette, false)
+					d := testDesktop()
+					d.workspace.record.RootSessionID = "root"
+					tab := d.getSelectedSessionTab()
+					tab.sessionID = "root"
+					tab.items = []viewItem{{Ordinal: 1, Item: &defs.Item{ID: "message", TurnID: "turn", Kind: defs.ItemMessage,
+						Message: &defs.Message{From: &defs.Address{Kind: defs.IdentityUser}, Content: []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: tc.message}}}},
+					}}}
+					tester := ui.NewTester(func(c *ui.Context) {
+						kit.ApplyTheme(c, theme)
+						ui.Column(c).Width(float32(tc.pane)).FillHeight().Background(theme.Colors.Editor).Children(func() {
+							d.itemsView(tab, c)
+						})
+					}, tc.window, 360)
+					if tc.pane != tc.window {
+						tester.Frame()
+					}
+					body, found := tester.Find(tc.message)
+					copyAction, canCopy := tester.Find("复制消息")
+					forkAction, canFork := tester.Find("从这里分叉")
+					if !found || !canCopy || !canFork {
+						t.Fatalf("missing message or actions: %q", tester.Texts())
+					}
+					_, folded := tester.Find("展开")
+					if wantFold := tc.foldOne || tt.bubble && tc.bubbleWidth > 0; folded != wantFold {
+						t.Fatalf("expand button visible = %t, want %t (body %v)", folded, wantFold, body)
+					}
+					columnWidth := min(tc.pane-32, 800)
+					columnLeft := (tc.pane - columnWidth) / 2
+					columnRight := columnLeft + columnWidth
+					if !tt.bubble {
+						if math.Abs(float64(body.X)-float64(columnLeft+9)) > 1 || copyAction.X >= float32(columnLeft+24) {
+							t.Fatalf("card should keep left-aligned body and actions: body=%v copy=%v", body, copyAction)
+						}
+						assertSurfaceCorner(t, tester, ui.Rect{X: float32(columnLeft), Y: body.Y - 9, W: float32(columnWidth)}, tt.rounded)
+						return
+					}
+
+					// 2. 气泡右缘贴齐消息列，短气泡比下方操作行更窄，长气泡占满宽度上限。
+					img := tester.Image()
+					inset := theme.Colors.InsetControl
+					fill := color.RGBA{R: inset.R, G: inset.G, B: inset.B, A: inset.A}
+					y := int(body.Y) - 1
+					left, right := columnLeft, columnRight
+					for left < columnRight && img.RGBAAt(left, y) != fill {
+						left++
+					}
+					for right > left && img.RGBAAt(right-1, y) != fill {
+						right--
+					}
+					if left >= right || right < columnRight-1 || forkAction.X+forkAction.W < float32(columnRight-1) || copyAction.Y <= body.Y+body.H-1 {
+						t.Fatalf("bubble [%d,%d), body=%v copy=%v fork=%v should end at column right %d", left, right, body, copyAction, forkAction, columnRight)
+					}
+					if tc.bubbleWidth == 0 && float32(left) <= copyAction.X || tc.bubbleWidth != 0 && math.Abs(float64((right-left)-tc.bubbleWidth)) > 2 {
+						t.Fatalf("bubble [%d,%d) not sized to its content (long width=%d, copy=%v)", left, right, tc.bubbleWidth, copyAction)
+					}
+					assertSurfaceCorner(t, tester, ui.Rect{X: float32(left), Y: body.Y - 8, W: float32(right - left)}, tt.rounded)
+				})
+			}
+		})
+	}
+}
+
+// TestUserMessageBubbleMaterials 检查没有正文时气泡仍能展示引用和附件。
+func TestUserMessageBubbleMaterials(t *testing.T) {
+	for _, tc := range []struct {
+		label string
+		part  *defs.Content
+	}{
+		{"Quoted text", &defs.Content{Kind: defs.ContentReference, Reference: &defs.ReferenceContent{Source: defs.ReferenceSource{Kind: "reply"}, Excerpt: "Quoted text"}}},
+		{"report.md", &defs.Content{File: &defs.FileRef{Name: "report.md"}}},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			// 1. 用单独一个材料发送消息，检查材料没有被窄气泡裁掉。
+			d := testDesktop()
+			d.preferences.Style, d.preferences.Palette = "floating", "crimson"
+			tab := d.getSelectedSessionTab()
+			tab.items = []viewItem{{Ordinal: 1, Item: &defs.Item{ID: "message", Kind: defs.ItemMessage,
+				Message: &defs.Message{From: &defs.Address{Kind: defs.IdentityUser}, Content: []*defs.Content{tc.part}},
+			}}}
+			tester := ui.NewTester(func(c *ui.Context) {
+				d.applyAppearance(c)
+				ui.Column(c).Fill().Children(func() { d.itemsView(tab, c) })
+			}, 390, 260)
+			bounds, found := tester.Find(tc.label)
+			if !found || bounds.W <= 0 || bounds.X+bounds.W > 374 {
+				t.Fatalf("material %q not visible within the message column: %v", tc.label, bounds)
+			}
+		})
+	}
+}
 
 // TestMarkdownNativeRendering 验证原生 Markdown 的代码复制、任务列表与表格。
 func TestMarkdownNativeRendering(t *testing.T) {
@@ -79,24 +199,22 @@ func TestMarkdownNativeRendering(t *testing.T) {
 func TestUserMessageFold(t *testing.T) {
 	// 1. 在真实消息滚动区比较文本可见区域，不用文本查找判断裁切。
 	for _, tt := range []struct {
-		name    string
-		text    string
-		fold    bool
-		theme   string
-		palette string
-		width   int
+		name                  string
+		text                  string
+		fold                  bool
+		theme, style, palette string
+		width                 int
 	}{
-		{"four lines", strings.Repeat("MMMMMMMM\n", 3) + "MMMMMMMM", false, "light", "", 640},
-		{"six lines", strings.Repeat("MMMMMMMM\n", 5) + "MMMMMMMM", true, "light", "", 640},
-		{"dark six lines", strings.Repeat("MMMMMMMM\n", 5) + "MMMMMMMM", true, "dark", "", 640},
-		{"stone light six lines", strings.Repeat("MMMMMMMM\n", 5) + "MMMMMMMM", true, "light", "stone", 640},
-		{"stone dark six lines", strings.Repeat("MMMMMMMM\n", 5) + "MMMMMMMM", true, "dark", "stone", 640},
-		{"wrapped text", strings.Repeat("长消息自动换行", 25), true, "light", "", 390},
+		{"four lines", strings.Repeat("MMMMMMMM\n", 3) + "MMMMMMMM", false, "light", "workbench", "one", 640},
+		{"six lines", strings.Repeat("MMMMMMMM\n", 5) + "MMMMMMMM", true, "light", "workbench", "one", 640},
+		{"dark six lines", strings.Repeat("MMMMMMMM\n", 5) + "MMMMMMMM", true, "dark", "workbench", "one", 640},
+		{"stone light six lines", strings.Repeat("MMMMMMMM\n", 5) + "MMMMMMMM", true, "light", "workbench", "stone", 640},
+		{"stone dark six lines", strings.Repeat("MMMMMMMM\n", 5) + "MMMMMMMM", true, "dark", "workbench", "stone", 640},
+		{"wrapped text", strings.Repeat("长消息自动换行", 25), true, "light", "workbench", "one", 390},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
-			d.preferences.Theme = tt.theme
-			d.preferences.Palette = tt.palette
+			d.preferences.Theme, d.preferences.Style, d.preferences.Palette = tt.theme, tt.style, tt.palette
 			d.getSelectedSessionTab().items = []viewItem{{Ordinal: 1, Item: &defs.Item{ID: "user", Kind: defs.ItemMessage, Message: &defs.Message{From: &defs.Address{Kind: defs.IdentityUser}, Content: []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: tt.text}}}}}}}
 			tester := ui.NewTester(func(c *ui.Context) {
 				d.applyAppearance(c)
@@ -237,6 +355,41 @@ func TestUserMessageFoldVirtualList(t *testing.T) {
 	}
 }
 
+// TestMarkdownImageSource 验证 Markdown 图片的地址解析和文件来源。
+func TestMarkdownImageSource(t *testing.T) {
+	for _, tc := range []struct {
+		source, path string
+		supported    bool
+	}{
+		{"data:image/png;base64,AAAA", "", true}, {"https://example.com/a.png?size=2", "", true},
+		{"http://example.com/a.png", "", true}, {"/tmp/overview.png", "/tmp/overview.png", true},
+		{"./output/preview%20one.png", "output/preview one.png", true}, {"preview.png", "preview.png", true},
+		{"file:///tmp/chart%23one.png", "/tmp/chart#one.png", true}, {"file://localhost/tmp/图.png", "/tmp/图.png", true},
+		{"ftp://example.com/a.png", "", false}, {"file://another-host/tmp/a.png", "", false},
+		{"file:relative.png", "", false}, {"//example.com/a.png", "", false}, {"foo%00.png", "", false},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			d := testDesktop()
+			d.workspace.record = defs.Conversation{ID: "conversation", RootSessionID: "root"}
+			tab := d.getSelectedSessionTab()
+			tab.sessionID = "root"
+			key, err := getImageResourceKey(tab, tc.source)
+			if (err == nil) != tc.supported || key.location.Path != tc.path {
+				t.Fatalf("image source = %+v, %v", key, err)
+			}
+			if !tc.supported {
+				res := d.getImageResource(tab, tc.source, "")
+				if res.Error == "" || res.Retry != nil {
+					t.Fatal("unsupported source must not be retried")
+				}
+			}
+			if tc.path != "" && (key.server != d.serverConnection || key.location.ConversationID != "conversation" || key.location.SessionID != "root") {
+				t.Fatalf("local image is not bound to its conversation and session: %+v", key)
+			}
+		})
+	}
+}
+
 // TestLoadImageHeaders 检查网络图片下载带上 http.headers，并允许跳到别的域名。
 func TestLoadImageHeaders(t *testing.T) {
 	// 1. 图片服务记录收到的 header；跳转用例让第一个服务重定向到另一个端口的服务。
@@ -268,8 +421,9 @@ func TestLoadImageHeaders(t *testing.T) {
 			}
 			d.ctx = t.Context()
 			d.window = &mygo.Window{}
-			d.images = map[string]*imageResource{url: {}}
-			d.loadImage(url)
+			key := imageResourceKey{url: url}
+			d.images = map[imageResourceKey]*imageResource{key: {}}
+			d.loadImage(key)
 			d.tasks.Wait()
 			select {
 			case header := <-received:
@@ -298,7 +452,7 @@ func TestImagePreviewToolbar(t *testing.T) {
 			// 1. 从真实图片入口打开，使用缓存位图，不发网络请求。
 			d := testDesktop()
 			d.preferences.Language = "en"
-			d.images[tc.source] = &imageResource{Source: ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1040, 560)))}
+			d.images[imageResourceKey{url: tc.source}] = &imageResource{Source: ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1040, 560)))}
 			attachment := &defs.Content{Image: &defs.ImageContent{DataURL: tc.source, Alt: tc.thumbnail}}
 			var trigger ui.Rect
 			tester := ui.NewTester(func(c *ui.Context) {
@@ -1361,15 +1515,16 @@ func TestUserMessageLargePerformanceAndFold(t *testing.T) {
 	}()
 	singleLine := "head-marker-" + strings.Repeat("abcdefghij", 12000) + "-tail-marker"
 	for _, tt := range []struct {
-		name string
-		text string
-		head string
+		name, text, head, style, palette string
 	}{
-		{"three thousand lines", multiLine, "line-0000"},
-		{"single 120KB line", singleLine, "head-marker-"},
+		{"card three thousand lines", multiLine, "line-0000", "workbench", "one"},
+		{"card single 120KB line", singleLine, "head-marker-", "workbench", "one"},
+		{"bubble three thousand lines", multiLine, "line-0000", "floating", "neutral"},
+		{"bubble single 120KB line", singleLine, "head-marker-", "floating", "neutral"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
+			d.preferences.Style, d.preferences.Palette = tt.style, tt.palette
 			d.getSelectedSessionTab().items = []viewItem{{
 				Ordinal: 1,
 				Item: &defs.Item{

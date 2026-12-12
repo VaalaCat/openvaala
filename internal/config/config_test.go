@@ -2032,6 +2032,26 @@ func TestConfigRuntimeDefinitions(t *testing.T) {
 			},
 		},
 		{
+			name: "disabled_skills_pass_through_without_filtering_discovered_skills",
+			files: map[string]string{
+				"config.yaml":         "skills:\n  disabled: [pdf, 'review:check', openvaala]\n",
+				"skills/pdf/SKILL.md": newSkillFile("pdf"),
+			},
+			check: func(t *testing.T, _ string, definitions *runtime.Definitions) {
+				want := []string{"pdf", "review:check", "openvaala"}
+				if !slices.Equal(definitions.DisabledSkillNames, want) {
+					t.Fatalf("disabled skill names = %v, want %v", definitions.DisabledSkillNames, want)
+				}
+				var names []string
+				for _, discovered := range definitions.Skills {
+					names = append(names, discovered.Name)
+				}
+				if !slices.Equal(names, []string{"openvaala", "pdf"}) {
+					t.Fatalf("discovered skills = %v, want [openvaala pdf]", names)
+				}
+			},
+		},
+		{
 			// skills.directory 先于 builtin，同名的 builtin skill 被盖住；插件的 skill 带插件名前缀；整体按名字排序。
 			name: "skills_order",
 			files: mergeFiles(map[string]string{

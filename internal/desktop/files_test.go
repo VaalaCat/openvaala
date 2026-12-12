@@ -10,7 +10,30 @@ import (
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 )
+
+// TestDiffTabSquareCorners 检查 Diff 面板在圆角样式下仍直边拼接。
+func TestDiffTabSquareCorners(t *testing.T) {
+	for _, tt := range []struct{ style, palette string }{{"workbench", "one"}, {"sharp", "one"}, {"floating", "neutral"}} {
+		t.Run(tt.style+"/"+tt.palette, func(t *testing.T) {
+			theme, _ := kit.BuildTheme(tt.style, tt.palette, false)
+			d := testDesktop()
+			tab := &diffTab{loaded: true, state: &editor.DiffState{Old: newFileBuffer("main.go", "old\n"), New: newFileBuffer("main.go", "new\n")}}
+			tester := ui.NewTester(func(c *ui.Context) {
+				kit.ApplyTheme(c, theme)
+				ui.Column(c).Fill().Padding(16).Background(theme.Colors.Panel).Children(func() { d.diffTabView(c, tab) })
+			}, 320, 160)
+			frame := tester.Image()
+			for _, x := range []int{16, 303} {
+				if corner, outside := frame.RGBAAt(x, 16), frame.RGBAAt(x, 15); corner == outside {
+					t.Fatalf("Diff top corner at x=%d is clipped to the panel background: %v", x, corner)
+				}
+			}
+		})
+	}
+}
 
 // TestFileBuffers 从不同磁盘格式开始编辑，撤销后不再有未保存内容。
 func TestFileBuffers(t *testing.T) {

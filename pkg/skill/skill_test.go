@@ -20,6 +20,68 @@ func skillFile(name, description string) string {
 	return "---\nname: " + name + "\ndescription: " + description + "\nlicense: MIT\n---\n# " + name + "\n正文\n"
 }
 
+func TestSkillCatalogSelection(t *testing.T) {
+	foundBuiltin := &skill.Skill{Name: "openvaala", Path: "/project/openvaala/SKILL.md", Disabled: true}
+	for _, tt := range []struct {
+		name            string
+		names           []string
+		catalog         []*skill.Skill
+		disabledNames   []string
+		includeDisabled bool
+		wantNames       []string
+		wantDisabled    []string
+		wantBuiltinPath string
+	}{
+		{
+			name:      "empty whitelist selects enabled items and adds builtin",
+			catalog:   []*skill.Skill{{Name: "pdf"}, {Name: "review:pdf", Disabled: true}},
+			wantNames: []string{"openvaala", "pdf"}, wantBuiltinPath: "/skills/openvaala/SKILL.md",
+		},
+		{
+			name:  "management does not expand whitelist",
+			names: []string{"review:pdf"}, catalog: []*skill.Skill{{Name: "pdf"}, {Name: "review:pdf", Disabled: true}},
+			includeDisabled: true, wantNames: []string{"openvaala", "review:pdf"}, wantDisabled: []string{"review:pdf"},
+			wantBuiltinPath: "/skills/openvaala/SKILL.md",
+		},
+		{
+			name:    "disabled builtin does not reappear after filtering",
+			catalog: []*skill.Skill{foundBuiltin}, disabledNames: []string{"openvaala"},
+		},
+		{
+			name:    "management preserves discovered disabled builtin",
+			catalog: []*skill.Skill{foundBuiltin}, disabledNames: []string{"openvaala"}, includeDisabled: true,
+			wantNames: []string{"openvaala"}, wantDisabled: []string{"openvaala"}, wantBuiltinPath: foundBuiltin.Path,
+		},
+		{
+			name:          "management adds disabled embedded builtin when missing",
+			disabledNames: []string{"openvaala"}, includeDisabled: true,
+			wantNames: []string{"openvaala"}, wantDisabled: []string{"openvaala"}, wantBuiltinPath: "/skills/openvaala/SKILL.md",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			selected := skill.GetSkillsByNames(tt.names, tt.catalog, tt.includeDisabled)
+			catalog, err := skill.WithBuiltinSkill(selected, tt.disabledNames, tt.includeDisabled)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var names, disabled []string
+			var builtinPath string
+			for _, listed := range catalog {
+				names = append(names, listed.Name)
+				if listed.Disabled {
+					disabled = append(disabled, listed.Name)
+				}
+				if listed.Name == "openvaala" {
+					builtinPath = listed.Path
+				}
+			}
+			if !slices.Equal(names, tt.wantNames) || !slices.Equal(disabled, tt.wantDisabled) || builtinPath != tt.wantBuiltinPath {
+				t.Fatalf("skills = %v, disabled = %v, builtin path = %q; want %v, %v, %q", names, disabled, builtinPath, tt.wantNames, tt.wantDisabled, tt.wantBuiltinPath)
+			}
+		})
+	}
+}
+
 // TestLoadSkills 核对目录优先级、名称校验、插件前缀和符号链接。
 func TestLoadSkills(t *testing.T) {
 	// 1. 逐例创建 Skill 文件和链接，按目录优先级加载并比较名称、描述、来源及错误。

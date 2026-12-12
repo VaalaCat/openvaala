@@ -162,10 +162,13 @@ func TestGetPeerAddress(t *testing.T) {
 	}
 }
 
-// TestOpenVaalaMethodsMatchProtocol 检查方法表与 runtimeprotocol.Methods 的方法名、参数类型和结果类型一一对应。
+// TestOpenVaalaMethodsMatchProtocol 检查业务方法表与 runtimeprotocol.Methods 一致。
 func TestOpenVaalaMethodsMatchProtocol(t *testing.T) {
 	// 1. 逐个协议方法核对方法表里登记的处理函数。
 	for _, method := range runtimeprotocol.Methods {
+		if method.Name == runtimeprotocol.PingMethod {
+			continue
+		}
 		t.Run(method.Name, func(t *testing.T) {
 			handler, found := openvaalaMethods[method.Name]
 			if !found {
@@ -180,7 +183,7 @@ func TestOpenVaalaMethodsMatchProtocol(t *testing.T) {
 		})
 	}
 	// 2. 方法表里没有协议之外的方法。
-	if len(openvaalaMethods) != len(runtimeprotocol.Methods) {
-		t.Fatalf("openvaalaMethods has %d methods, runtimeprotocol.Methods has %d", len(openvaalaMethods), len(runtimeprotocol.Methods))
+	if len(openvaalaMethods) != len(runtimeprotocol.Methods)-1 {
+		t.Fatalf("openvaalaMethods has %d methods, protocol has %d business methods", len(openvaalaMethods), len(runtimeprotocol.Methods)-1)
 	}
 }

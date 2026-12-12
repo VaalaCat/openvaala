@@ -4220,6 +4220,42 @@ func TestDesktopGUICodeCopy(t *testing.T) {
 	}
 }
 
+// TestDesktopGUIMarkdownImage 从 Runtime 的 Agent 回复加载工作目录图片，并打开大图。
+func TestDesktopGUIMarkdownImage(t *testing.T) {
+	// 1. 工作目录中放入可辨识的 PNG，通过真实模型回复引用它。
+	binary := requireDesktopDisplay(t)
+	model := newE2EModel(t)
+	config := writeDesktopE2EConfig(t, model.server.URL)
+	root := t.TempDir()
+	appendE2EConfig(t, config, fmt.Sprintf("  workspace_directory: %q\n", root))
+	canvas := image.NewRGBA(image.Rect(0, 320, 560, 560))
+	ink := color.RGBA{36, 45, 76, 255}
+	draw.Draw(canvas, canvas.Bounds(), image.NewUniform(ink), image.Point{}, draw.Src)
+	for i, height := range []int{52, 90, 75, 131, 107, 165, 178} {
+		x := 34 + i*73
+		draw.Draw(canvas, image.Rect(x, 532-height, x+43, 532), image.NewUniform(color.RGBA{104, uint8(157 + i*10), 214, 255}), image.Point{}, draw.Src)
+	}
+	var picture strings.Builder
+	if err := png.Encode(&picture, canvas); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "workspace-chart.png"), []byte(picture.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, a, w := startDesktopGUI(t, binary, config)
+	a.sendDesktopMessage(t, w, "Show the chart generated in the workspace")
+	const alt = "Workspace chart"
+	model.next(t).reply <- e2eModelReply{text: "The workspace PNG is ready:\n\n![" + alt + "](./workspace-chart.png)"}
+
+	// 2. 缩略图和弹窗都显示图片，而不是同样带替代文字的占位符。
+	button := a.waitSettledNode(t, w, func(n desktopAutomationNode) bool {
+		return n.Role == "button" && n.Label == alt && n.Bounds.Height > 100
+	})
+	a.capture(t, w, "openvaala-local-image-desktop")
+	a.clickNode(t, w, button, "left")
+	a.waitNode(t, w, func(n desktopAutomationNode) bool { return n.Role == "image" && n.Label == alt })
+}
+
 // TestDesktopGUIReplyLinks 从真实模型回复打开 PNG 和带行列的文件，验证写入位置。
 func TestDesktopGUIReplyLinks(t *testing.T) {
 	binary := requireDesktopDisplay(t)

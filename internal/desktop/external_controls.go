@@ -128,7 +128,7 @@ func (d *Desktop) externalSessionControls(tab *sessionTab, c *ui.Context, agent 
 				tab.composer.externalMoreOpen = !tab.composer.externalMoreOpen
 			}
 			ui.PopoverBase(c, button, &tab.composer.externalMoreOpen, func(panel ui.Element) {
-				kit.StyleMenuPanel(c, panel).Gap(t.Space(1)).MinWidth(176)
+				kit.StylePopupPanel(c, panel).Gap(t.Space(1)).MinWidth(176)
 				panel.Children(func() {
 					render := func(key string, g *defs.ExternalOptionGroup) {
 						if len(g.Options) == 0 {
@@ -208,8 +208,9 @@ func (d *Desktop) modelSelect(tab *sessionTab, c *ui.Context, value *string, age
 		anchor := trigger.Bounds()
 		gap := t.Space(1)
 		maxHeight := min(float32(320), max(anchor.Y, windowHeight-anchor.Y-anchor.H)-2*gap)
-		kit.StyleMenuPanel(c, panel).MinWidth(180).MaxHeight(max(0, maxHeight)).Clip()
-		search := kit.TextInputWith(c.Key("select-search"), query, kit.InputOpt{Placeholder: d.t("filter.provider.model")}).AutoFocus().Shrink(0)
+		kit.StylePopupPanel(c, panel).MinWidth(180).MaxHeight(max(0, maxHeight)).Clip()
+		searchLabel := d.t("filter.provider.model")
+		search := kit.TextInputWith(c.Key("select-search"), query, kit.InputOpt{Placeholder: searchLabel}).Label(searchLabel).AutoFocus().Shrink(0).Margin(0, 0, gap, 0)
 		needle := strings.ToLower(*query)
 		header := ""
 		var visible []string

@@ -1977,6 +1977,93 @@ func TestConversationAgentSkills(t *testing.T) {
 	}
 }
 
+// TestConversationSkillToggle 检查切换 Skill 时，忙碌的对话使用旧目录直到该轮结束。
+func TestConversationSkillToggle(t *testing.T) {
+	for _, busy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("busy=%t", busy), func(t *testing.T) {
+			store, model := openConversationDAO(t), newConversationModel(t)
+			opt := conversationOpt(store, model)
+			opt.Definitions.Executors = newTestExecutorProvider([]executor.Executor{
+				newRecordingExecutor("local", defs.ExecutorKindVirtual, map[string][]byte{
+					"/workspace/local/.agents/skills/pdf/SKILL.md": []byte("---\nname: pdf\ndescription: PDF test skill\n---\nPDF_SKILL_BODY"),
+				}),
+			})
+			opt.Definitions.Agents[0].SkillNames = []string{"pdf"}
+			c, err := CreateConversation(t.Context(), defs.NewConversationID(), "assistant", defs.ModelSelection{}, defs.ExecutorSettings{}, defs.ExecutorSettings{}, opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := startTestConversation(t, store, model, c)
+			var first defs.ItemID
+			var request modelRequest
+			if busy {
+				first = h.input(t, session.SessionInputModeNormal, "hold the old turn")
+				request = receiveModelRequest(t, model)
+				if !strings.Contains(requestText(t, request), "PDF test skill") {
+					t.Fatal("enabled skill missing from the old prompt")
+				}
+			}
+			disabled := *opt.Definitions
+			disabled.DisabledSkillNames = []string{"pdf", "openvaala"}
+			if pending, err := c.SetDefinitions(t.Context(), &disabled); err != nil || pending != busy {
+				t.Fatalf("SetDefinitions() = %t, %v; want pending=%t", pending, err, busy)
+			}
+			if busy {
+				if got := getSkillNames(getRootSkills(t, c)); !slices.Equal(got, []string{"openvaala", "pdf"}) {
+					t.Fatalf("busy conversation skills = %v", got)
+				}
+				request.reply <- modelResponse{text: "old turn done"}
+				if finished, _ := h.waitTurnFinished(t, first); finished.Status != defs.TurnStatusCompleted {
+					t.Fatalf("old Turn = %v", finished.Status)
+				}
+			}
+			h.waitEvent(t, func(event ConversationEvent) bool { _, ok := event.(*ConversationReconfigured); return ok })
+			if got := getRootDetails(t, c).Skills; len(got) != 0 {
+				t.Fatalf("disabled Session details list %v", got)
+			}
+			if got := getRootSkills(t, c); len(got) != 0 {
+				t.Fatalf("disabled runtime catalog = %v", got)
+			}
+			catalog, err := c.GetSessionSkills("", true)
+			if err != nil || len(catalog) != 2 || catalog[0].Name != "openvaala" || !catalog[0].Disabled || catalog[1].Name != "pdf" || !catalog[1].Disabled {
+				t.Fatalf("management catalog = %v, %v; want disabled openvaala and pdf", catalog, err)
+			}
+			invalid := *opt.Definitions
+			invalid.Agents = slices.Clone(invalid.Agents)
+			invalid.Agents[0] = invalid.Agents[0].Clone()
+			invalid.Agents[0].SkillNames = []string{"missing"}
+			invalid.DisabledSkillNames = []string{"missing"}
+			if _, err := c.SetDefinitions(t.Context(), &invalid); err == nil || !strings.Contains(err.Error(), `agent "assistant" uses skill "missing", which is not configured`) {
+				t.Fatalf("missing whitelist entry = %v", err)
+			}
+			if id, err := c.HandleInput(t.Context(), conversationInput(session.SessionInputModeNormal, "/skill:pdf")); id != "" || err == nil || err.Error() != `skill "pdf" is not available for agent "assistant"` {
+				t.Fatalf("disabled reference = %q, %v", id, err)
+			}
+			plain := h.input(t, session.SessionInputModeNormal, "/pdf")
+			request = receiveModelRequest(t, model)
+			text := requestText(t, request)
+			if !strings.Contains(text, "/pdf") || strings.Contains(text, "PDF test skill") || strings.Contains(text, "PDF_SKILL_BODY") {
+				t.Fatalf("disabled skill did not reach the model as plain text: %s", text)
+			}
+			request.reply <- modelResponse{text: "plain turn done"}
+			h.waitTurnFinished(t, plain)
+			if _, err := c.SetDefinitions(t.Context(), opt.Definitions); err != nil {
+				t.Fatal(err)
+			}
+			h.waitEvent(t, func(event ConversationEvent) bool { _, ok := event.(*ConversationReconfigured); return ok })
+			withSkill := h.input(t, session.SessionInputModeNormal, "/skill:pdf")
+			request = receiveModelRequest(t, model)
+			if !strings.Contains(requestText(t, request), "PDF_SKILL_BODY") {
+				t.Fatal("re-enabled skill body missing from model request")
+			}
+			request.reply <- modelResponse{text: "skill turn done"}
+			if finished, _ := h.waitTurnFinished(t, withSkill); finished.Status != defs.TurnStatusCompleted {
+				t.Fatalf("re-enabled skill Turn = %v", finished.Status)
+			}
+		})
+	}
+}
+
 // TestConversationSystemInstructions 检查 Agent 指令、Skill、Executor 和 Session 说明拼成的完整系统消息。
 func TestConversationSystemInstructions(t *testing.T) {
 	// 1. 分别准备单个执行环境，以及带 Skill 和两个执行环境的系统消息。

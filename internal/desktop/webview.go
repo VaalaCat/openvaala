@@ -6,12 +6,21 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/VaalaCat/openvaala/internal/cli"
 	"github.com/egoist/mygo"
 	"github.com/sourcegraph/conc"
+)
+
+const (
+	// webViewTopBarHeight 是 WebUI 顶栏高度（www 的 h-10），红绿灯在其中垂直居中。
+	webViewTopBarHeight = 40
+	// webViewTrafficLightHeight 是 macOS 标准红绿灯按钮高度；Left 与原生桌面版一致。
+	webViewTrafficLightHeight = 14
+	webViewTrafficLightLeft   = 8
 )
 
 // WebViewDesktop 使用系统 WebView 显示本机 serve 的 WebUI。
@@ -101,15 +110,23 @@ func (d *WebViewDesktop) Run(ctx context.Context) error {
 	}
 	// 3. 就绪后建立窗口和菜单，仅允许本机页面在窗口内导航。
 	mygo.App.WhenReady(func() {
-		d.window = mygo.NewWindow(mygo.WindowOptions{
+		windowOpt := mygo.WindowOptions{
 			Title:     "OpenVaala",
 			Width:     1280,
 			Height:    800,
 			MinWidth:  640,
 			MinHeight: 480,
 			StateKey:  "webui",
-			Page:      mygo.PageOptions{Untrusted: true},
-		})
+		}
+		// 页面默认不可信；只有 macOS 的本机页面把 Web 顶栏兼作标题栏：隐藏原生标题栏、保留红绿灯，
+		// 并垂直居中在 40px 顶栏里，页面通过 --mygo-titlebar-* 变量避开红绿灯，用 --app-region: drag 拖动窗口。
+		if isRemote || runtime.GOOS != "darwin" {
+			windowOpt.Page.Untrusted = true
+		} else {
+			windowOpt.TitleBarStyle = mygo.TitleBarHidden
+			windowOpt.TrafficLightPosition = &mygo.Point{X: webViewTrafficLightLeft, Y: (webViewTopBarHeight - webViewTrafficLightHeight) / 2}
+		}
+		d.window = mygo.NewWindow(windowOpt)
 		d.window.OnClosed(mygo.App.Quit)
 		mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
 			{Role: mygo.RoleAppMenu},
@@ -117,6 +134,10 @@ func (d *WebViewDesktop) Run(ctx context.Context) error {
 			{Role: mygo.RoleEditMenu},
 		}))
 		page := d.window.Page()
+		// 不允许页面下载文件。
+		page.OnWillDownload(func(event *mygo.DownloadEvent) {
+			event.PreventDefault()
+		})
 		page.OnWillNavigate(func(event *mygo.NavigateEvent) {
 			targetURL, err := url.Parse(event.URL)
 			if err == nil && targetURL.Scheme == pageURL.Scheme && targetURL.Host == pageURL.Host {

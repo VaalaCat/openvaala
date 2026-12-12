@@ -341,10 +341,11 @@ func TestWorkspacePageHeader(t *testing.T) {
 			theme.Metrics.TabBarHeight = 40
 			theme.Colors.TabBar = ui.Hex("#e0dfdd")
 			switch page {
-			case "loading":
-				d.opening = &conversationOpening{tab: d.getSelectedSessionTab()}
-			case "open-error":
-				d.opening = &conversationOpening{tab: d.getSelectedSessionTab(), openError: fmt.Errorf("open failed")}
+			case "loading", "open-error":
+				d.beginConversationReading(d.serverConnection, "pending", "root", defs.Conversation{ID: "pending", Title: "所选对话", RootSessionID: "root"})
+				if page == "open-error" {
+					d.handleReadingFailed(d.getSelectedReadingTarget(), fmt.Errorf("open failed"))
+				}
 			case "disconnected":
 				d.clientStopped = true
 			case "general", "hooks":
@@ -392,6 +393,142 @@ func TestWorkspacePageHeader(t *testing.T) {
 					if got := img.RGBAAt(x+dx, y+dy) == border; got != (dy == 0 || dy == -1 || dx == 0 || dx == 1) {
 						t.Fatalf("(%d,%d) border=%v", x+dx, y+dy, got)
 					}
+				}
+			}
+		})
+	}
+}
+
+// TestConversationPaneHeader 验证三种布局的实际标题位置，以及浮岛在新增标签后恢复标签条。
+func TestConversationPaneHeader(t *testing.T) {
+	for _, style := range []string{"floating", "workbench", "sharp"} {
+		t.Run(style, func(t *testing.T) {
+			// 1. 打开主会话，检查标题和操作落在同一行还是分行。
+			d := testDesktop()
+			openIdleConversation(d, "")
+			d.workspace.record.Title = "Review desktop layout"
+			theme, _ := kit.BuildTheme(style, "one", false)
+			tester := ui.NewTester(func(c *ui.Context) {
+				kit.ApplyTheme(c, theme)
+				d.conversationView(c)
+			}, 840, 520)
+			find := func(label string) ui.Rect {
+				t.Helper()
+				bounds, ok := tester.Find(label)
+				if !ok {
+					t.Fatalf("找不到 %q：%v", label, tester.Texts())
+				}
+				return bounds
+			}
+			midY := func(bounds ui.Rect) float32 { return bounds.Y + bounds.H/2 }
+			title := find(d.workspace.record.Title)
+			more := find(d.t("conversation.actions"))
+			newTab, split := find(d.t("pane.new")), find(d.t("pane.split"))
+			floating := style == "floating"
+			if midY(title) != midY(more) || midY(newTab) != midY(split) || (midY(newTab) == midY(title)) != floating || tester.HasText(d.t("root.session")) == floating {
+				t.Fatalf("标题和操作位置不对：标题=%v 新增=%v 分屏=%v 更多=%v", title, newTab, split, more)
+			}
+			if !floating {
+				return
+			}
+			if !(title.X < newTab.X && newTab.X < split.X && split.X < more.X && more.X > 770) {
+				t.Fatalf("单行标题没有左对齐，或操作没有集中在右侧：%v %v %v %v", title, newTab, split, more)
+			}
+			frame := tester.Image()
+			panel := theme.Colors.Panel
+			for y := 0; y < int(theme.Metrics.TabBarHeight+theme.Metrics.PaneToolbarHeight); y++ {
+				if got := frame.RGBAAt(420, y); got != (color.RGBA{R: panel.R, G: panel.G, B: panel.B, A: panel.A}) {
+					t.Fatalf("单行标题应与画布同色且无横线：y=%d 像素=%v", y, got)
+				}
+			}
+
+			// 2. 从新增菜单打开终端，点回主会话，确认现在有可切换的下划线标签。
+			for _, label := range []string{d.t("pane.new"), d.t("terminal.new"), d.t("root.session")} {
+				if err := tester.Click(label); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for term := range d.workspace.terminalTabs {
+				defer term.state.Close()
+			}
+			tester.Frame()
+			rootTab := find(d.t("root.session"))
+			if midY(find(d.workspace.record.Title)) <= midY(rootTab) {
+				t.Fatal("新增标签后标题仍占用标签行")
+			}
+			frame = tester.Image()
+			accent := theme.Colors.Accent
+			underlined := false
+			for y := int(rootTab.Y + rootTab.H/2); y < int(rootTab.Y+rootTab.H); y++ {
+				if frame.RGBAAt(int(rootTab.X+rootTab.W/2), y) == (color.RGBA{R: accent.R, G: accent.G, B: accent.B, A: accent.A}) {
+					underlined = true
+					break
+				}
+			}
+			if !underlined {
+				t.Fatal("选中会话没有下划线")
+			}
+		})
+	}
+}
+
+// TestFloatingSessionPaneActions 验证浮岛会话分屏后仍可拖回、导航祖先和关闭子会话。
+func TestFloatingSessionPaneActions(t *testing.T) {
+	for _, action := range []string{"drag back", "ancestor", "close"} {
+		t.Run(action, func(t *testing.T) {
+			// 1. 打开嵌套会话并从分屏菜单将它移到右侧。
+			d := testDesktop()
+			openIdleConversation(d, "")
+			d.workspace.record.Title = "Session layout"
+			d.workspace.sessionInfos = append(d.workspace.sessionInfos,
+				runtime.SessionRuntimeInfo{Session: defs.Session{ID: "review", ParentSessionID: "root", TaskName: "Review"}},
+				runtime.SessionRuntimeInfo{Session: defs.Session{ID: "verify", ParentSessionID: "review", TaskName: "Verify"}},
+			)
+			originalPane := d.workspace.layout
+			verify := d.openSessionTab(d.workspace, originalPane, "verify")
+			theme, _ := kit.BuildTheme("floating", "one", false)
+			tester := ui.NewTester(func(c *ui.Context) {
+				kit.ApplyTheme(c, theme)
+				d.conversationView(c)
+			}, 1100, 520)
+			click := func(label string) {
+				t.Helper()
+				if err := tester.Click(label); err != nil {
+					t.Fatal(err)
+				}
+			}
+			click(d.t("pane.split"))
+			click(d.t("pane.split.right"))
+			tester.Frame()
+			ancestor, ancestorOK := tester.Find("Review")
+			child, childOK := tester.Find("Verify")
+			menu, menuOK := tester.Find(d.t("session.actions"))
+			if !ancestorOK || !childOK || !menuOK || ancestor.X <= 550 || ancestor.X >= child.X || child.X >= menu.X || menu.Y+menu.H/2 != child.Y+child.H/2 {
+				t.Fatalf("分屏后没有在同一行显示面包屑和会话操作：%v %v %v", ancestor, child, menu)
+			}
+			// 2. 用指针操作标题或菜单，检查实际受影响的标签组。
+			switch action {
+			case "drag back":
+				root, _ := tester.Find(d.workspace.record.Title)
+				tester.Press(child.X+child.W/2, child.Y+child.H/2)
+				tester.Move(root.X+root.W/2, root.Y+root.H/2)
+				tester.Release(root.X+root.W/2, root.Y+root.H/2)
+				tester.Frame()
+				if d.workspace.layout != originalPane || originalPane.getSelectedTab() != verify {
+					t.Fatal("子会话未拖回左组")
+				}
+			case "ancestor":
+				click("Review")
+				tester.Frame()
+				if d.workspace.selectedPane != d.workspace.layout.second || d.getSelectedSessionTab().sessionID != "review" {
+					t.Fatal("面包屑没有在本组打开祖先")
+				}
+			case "close":
+				click(d.t("session.actions"))
+				click(d.t("close"))
+				tester.Frame()
+				if d.workspace.layout != originalPane || tester.HasText("Verify") {
+					t.Fatal("关闭会话没有收起右侧分组")
 				}
 			}
 		})

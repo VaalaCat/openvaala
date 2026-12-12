@@ -2,6 +2,7 @@ package world
 
 import (
 	"bytes"
+	"compress/flate"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -50,8 +51,10 @@ type secureChannelImpl struct {
 }
 
 const (
-	channelProtocol   = "openvaala-world-e2ee/v2"
-	maxChannelMessage = worldserver.ChannelFrameLimit - 8 - 16
+	channelProtocol   = "openvaala-world-e2ee/v3"
+	channelVersion    = 3
+	maxChannelMessage = 32 << 20
+	minCompressedSize = 16 << 10
 	helloHeaderSize   = 3 + 16 + ed25519.PublicKeySize + 32
 )
 
@@ -65,6 +68,9 @@ const (
 )
 
 var channelPurposes = [...]ChannelPurpose{"", ChannelPurposeWorld, ChannelPurposeRPC, ChannelPurposeDomain}
+
+// ErrChannelVersionMismatch 表示双方端到端握手的版本不一致。
+var ErrChannelVersionMismatch = errors.New("world channel version mismatch")
 
 // AcceptedChannel 返回用途及经签名验证的发起方公钥，匿名 RPC 的公钥为空。
 type AcceptedChannel struct {
@@ -106,7 +112,10 @@ func DialSecureChannel(ctx context.Context, transport FrameTransport, local *Nod
 	}
 	ready, err := transport.ReadFrame(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read world ready (requires %s): %w", channelProtocol, err)
+	}
+	if len(ready) == 1 {
+		return nil, fmt.Errorf("%w: peer requires v%d, client uses v%d", ErrChannelVersionMismatch, ready[0], channelVersion)
 	}
 	publicSize := 32
 	if local != nil {
@@ -132,7 +141,14 @@ func AcceptSecureChannel(ctx context.Context, transport FrameTransport, local No
 	if err != nil {
 		return AcceptedChannel{}, err
 	}
-	if len(hello) < helloHeaderSize || hello[0] != 2 || hello[1] == 0 || int(hello[1]) >= len(channelPurposes) || !bytes.Equal(hello[19:51], local.SignPublic) {
+	if len(hello) < helloHeaderSize {
+		return AcceptedChannel{}, errors.New("invalid world hello header")
+	}
+	if hello[0] != channelVersion {
+		_ = transport.WriteFrame(ctx, []byte{channelVersion})
+		return AcceptedChannel{}, fmt.Errorf("%w: got v%d, want v%d", ErrChannelVersionMismatch, hello[0], channelVersion)
+	}
+	if hello[1] == 0 || int(hello[1]) >= len(channelPurposes) || !bytes.Equal(hello[19:51], local.SignPublic) {
 		return AcceptedChannel{}, errors.New("invalid world hello header")
 	}
 	result := AcceptedChannel{Purpose: channelPurposes[hello[1]]}
@@ -180,7 +196,7 @@ func AcceptSecureChannel(ctx context.Context, transport FrameTransport, local No
 
 // channelHello 编码发起方声明，具名模式签署完整身份和用途。
 func channelHello(code byte, id, peerKey []byte, ephemeral *ecdh.PrivateKey, local *NodeIdentity) []byte {
-	hello := slices.Concat([]byte{2, code, 0}, id, peerKey, ephemeral.PublicKey().Bytes())
+	hello := slices.Concat([]byte{channelVersion, code, 0}, id, peerKey, ephemeral.PublicKey().Bytes())
 	if local == nil {
 		return hello
 	}
@@ -253,10 +269,26 @@ func (c *secureChannelImpl) WriteMessage(ctx context.Context, payload []byte) er
 	}
 	c.sentNonce++
 	nonce := channelNonce(c.sentNonce)
-	// 2. 以序号为帧头、通道标识为关联数据加密。
-	frame := make([]byte, 8, 8+len(payload)+c.sendCipher.Overhead())
+	// 2. 明文前置编码标记，大帧仅在裸 DEFLATE 更短时使用压缩。
+	var plaintext []byte
+	if len(payload) > minCompressedSize {
+		var compressed bytes.Buffer
+		compressed.WriteByte(1)
+		writer, _ := flate.NewWriter(&compressed, flate.BestSpeed)
+		_, _ = writer.Write(payload)
+		_ = writer.Close()
+		if compressed.Len() < len(payload)+1 {
+			plaintext = compressed.Bytes()
+		}
+	}
+	if plaintext == nil {
+		plaintext = make([]byte, len(payload)+1)
+		copy(plaintext[1:], payload)
+	}
+	// 3. 以序号为帧头、通道标识为关联数据加密。
+	frame := make([]byte, 8, 8+len(plaintext)+c.sendCipher.Overhead())
 	copy(frame, nonce[4:])
-	frame = c.sendCipher.Seal(frame, nonce[:], payload, c.channelID)
+	frame = c.sendCipher.Seal(frame, nonce[:], plaintext, c.channelID)
 	if err := c.transport.WriteFrame(ctx, frame); err != nil {
 		c.Close()
 		return err
@@ -278,7 +310,7 @@ func (c *secureChannelImpl) ReadMessage(ctx context.Context) (_ []byte, err erro
 	if len(frame) > worldserver.ChannelFrameLimit {
 		return nil, errors.New("world frame exceeds limit")
 	}
-	if len(frame) < 8+c.recvCipher.Overhead() {
+	if len(frame) < 8+1+c.recvCipher.Overhead() {
 		return nil, errors.New("short world ciphertext frame")
 	}
 	sequence := binary.LittleEndian.Uint64(frame[:8])
@@ -292,7 +324,24 @@ func (c *secureChannelImpl) ReadMessage(ctx context.Context) (_ []byte, err erro
 		return nil, fmt.Errorf("authenticate world frame: %w", err)
 	}
 	c.receivedNonce = sequence
-	return plaintext, nil
+	// 3. 识别标记，解压最多 32 MiB 加一个字节。
+	switch plaintext[0] {
+	case 0:
+		return plaintext[1:], nil
+	case 1:
+		reader := flate.NewReader(bytes.NewReader(plaintext[1:]))
+		defer reader.Close()
+		payload, err := io.ReadAll(io.LimitReader(reader, maxChannelMessage+1))
+		if err != nil {
+			return nil, fmt.Errorf("decompress world message: %w", err)
+		}
+		if len(payload) > maxChannelMessage {
+			return nil, errors.New("decompressed world message exceeds 32 MiB")
+		}
+		return payload, nil
+	default:
+		return nil, fmt.Errorf("invalid world message encoding: %d", plaintext[0])
+	}
 }
 
 func (c *secureChannelImpl) Close() error {

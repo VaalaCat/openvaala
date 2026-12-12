@@ -19,6 +19,7 @@ class FakeWebSocket implements WebSocketLike {
   onopen: WebSocketLike["onopen"] = null
   onmessage: WebSocketLike["onmessage"] = null
   onclose: WebSocketLike["onclose"] = null
+  bufferedAmount = 0
   readonly sent: string[] = []
   isClosed = false
   readonly url: string
@@ -54,12 +55,23 @@ class FakeWebSocket implements WebSocketLike {
   }
 }
 
-type FakeTimer = { callback: () => void; delayMs: number; isCleared: boolean }
+type FakeTimer = {
+  callback: () => void
+  delayMs: number
+  dueAt: number
+  isCleared: boolean
+}
 type ProbeResult = number | "network-error" | "pending"
 
 function createHarness(
-  options: { probe?: ProbeResult; url?: string; token?: string } = {}
+  options: {
+    probe?: ProbeResult
+    url?: string
+    token?: string
+    random?: number
+  } = {}
 ) {
+  let now = 0
   const sockets: FakeWebSocket[] = []
   const timers: FakeTimer[] = []
   const probes: {
@@ -69,6 +81,8 @@ function createHarness(
     resolve?: (response: Response) => void
   }[] = []
   const deps: ServerConnectionDeps = {
+    now: () => now,
+    random: () => options.random ?? 1,
     createTransport(entry) {
       const url = entry.url + "?token=" + encodeURIComponent(entry.token)
       const socket = new FakeWebSocket(url, entry.worldTarget)
@@ -90,7 +104,12 @@ function createHarness(
       return new Response(null, { status: options.probe ?? 400 })
     },
     setTimeout(callback, delayMs) {
-      const timer = { callback, delayMs, isCleared: false }
+      const timer = {
+        callback,
+        delayMs,
+        dueAt: now + delayMs,
+        isCleared: false,
+      }
       timers.push(timer)
       return timer
     },
@@ -107,12 +126,26 @@ function createHarness(
     sockets,
     timers,
     probes,
-    // 触发最近一个还没取消的重连定时器
-    fireReconnectTimer() {
+    // 触发最近一个还没取消的定时器，可以模拟浏览器推迟回调。
+    fireReconnectTimer(lateByMs = 0) {
       const timer = timers.findLast((candidate) => !candidate.isCleared)
       assert.ok(timer, "no reconnect timer is pending")
       timer.isCleared = true
+      now = timer.dueAt + lateByMs
       timer.callback()
+    },
+    advanceTime(delayMs: number) {
+      const end = now + delayMs
+      for (;;) {
+        const timer = timers
+          .filter((timer) => !timer.isCleared && timer.dueAt <= end)
+          .sort((a, b) => a.dueAt - b.dueAt)[0]
+        if (!timer) break
+        now = timer.dueAt
+        timer.isCleared = true
+        timer.callback()
+      }
+      now = end
     },
     getPendingTimers() {
       return timers.filter((timer) => !timer.isCleared)
@@ -266,6 +299,7 @@ test("updateWorldTarget keeps the current socket and uses the new target on reco
 
     socket.drop()
     harness.fireReconnectTimer()
+    assert.equal(harness.connection.$state.get(), "reconnecting")
     const reconnected = await connect(harness)
     assert.equal(harness.sockets.length, 2)
     assert.deepEqual(reconnected.worldTarget, nextTarget)
@@ -462,19 +496,201 @@ test("notify_is_dropped_when_not_connected", () => {
   }
 })
 
-test("reconnect_backoff_delays", async () => {
-  const harness = createHarness()
-  harness.connection.run()
-  const delays: number[] = []
-  for (let attempt = 0; attempt < 6; attempt++) {
-    harness.sockets[harness.sockets.length - 1].drop()
-    await settle()
-    assert.equal(harness.connection.$state.get(), "reconnecting")
-    delays.push(harness.getPendingTimers()[0].delayMs)
-    harness.fireReconnectTimer()
-  }
-  assert.deepEqual(delays, [1000, 2000, 4000, 8000, 10000, 10000])
-  assert.equal(harness.sockets.length, 7)
+test("reconnect_backoff_delays", async (t) => {
+  for (const { random, factor } of [
+    { random: 0, factor: 0.5 },
+    { random: 0.5, factor: 0.75 },
+    { random: 1, factor: 1 },
+  ])
+    await t.test(`factor ${factor}`, async () => {
+      const harness = createHarness({ random })
+      const stop = harness.connection.run()
+      const delays: number[] = []
+      for (let attempt = 0; attempt < 6; attempt++) {
+        harness.sockets.at(-1)!.drop()
+        await settle()
+        assert.equal(harness.connection.$state.get(), "reconnecting")
+        delays.push(harness.getPendingTimers()[0].delayMs)
+        harness.fireReconnectTimer()
+      }
+      assert.deepEqual(
+        delays,
+        [1000, 2000, 4000, 8000, 10000, 10000].map((base) => base * factor)
+      )
+      stop()
+    })
+})
+
+test("heartbeats disconnect after two counted timeouts without traffic", async (t) => {
+  for (const scenario of ["silence", "buffered", "late", "message"] as const)
+    await t.test(scenario, async (t) => {
+      const harness = createHarness()
+      const { stop, socket } = await start(harness)
+      t.after(stop)
+      const tick = (delay: number, lateByMs = 0) => {
+        assert.deepEqual(
+          harness.getPendingTimers().map((timer) => timer.delayMs),
+          [delay]
+        )
+        harness.fireReconnectTimer(lateByMs)
+      }
+      tick(15_000)
+      assert.deepEqual(socket.getSentFrame(1), {
+        id: 2,
+        method: "server/ping",
+        params: {},
+      })
+      tick(10_000)
+      assert.equal(socket.isClosed, false)
+      assert.equal(socket.getSentFrame(2).method, "server/ping")
+      if (scenario === "buffered" || scenario === "late") {
+        if (scenario === "buffered") socket.bufferedAmount = 1
+        tick(10_000, scenario === "late" ? 2000 : 0)
+        assert.equal(socket.isClosed, false)
+        socket.bufferedAmount = 0
+        tick(scenario === "late" ? 3_000 : 5_000)
+      } else if (scenario === "message") {
+        socket.receive({
+          method: "conversation/runningChanged",
+          params: { conversation_ids: [] },
+        })
+        tick(15_000)
+        tick(10_000)
+        assert.equal(socket.isClosed, false)
+      }
+      const pending = harness.connection.call("executor/list", {})
+      tick(10_000)
+      assert.equal(socket.isClosed, true)
+      assert.equal(harness.connection.$state.get(), "reconnecting")
+      await assert.rejects(pending, { code: -1 })
+      await settle()
+      harness.fireReconnectTimer()
+      await connect(harness)
+      assert.equal(harness.connection.$state.get(), "connected")
+    })
+})
+
+test("heartbeat follows upstream idle time even when the server keeps sending", async (t) => {
+  for (const upstream of ["none", "request", "notification"] as const)
+    await t.test(upstream, async (t) => {
+      const harness = createHarness()
+      const { stop, socket } = await start(harness)
+      t.after(stop)
+      const receive = () =>
+        socket.receive({
+          method: "conversation/runningChanged",
+          params: { conversation_ids: [] },
+        })
+      const countPings = () =>
+        socket.sent.filter(
+          (frame) => JSON.parse(frame).method === "server/ping"
+        ).length
+
+      harness.advanceTime(5_000)
+      receive()
+      if (upstream === "request") {
+        const response = harness.connection.call("executor/list", {})
+        socket.receive({
+          id: socket.getSentFrame(1).id,
+          result: { executors: [] },
+        })
+        await response
+      } else if (upstream === "notification") {
+        harness.connection.notify("terminal/input", {
+          terminal_id: "t1",
+          data: "bHMK",
+        })
+      }
+      harness.advanceTime(5_000)
+      receive()
+      harness.advanceTime(4_999)
+      receive()
+      assert.equal(countPings(), 0)
+      harness.advanceTime(1)
+      if (upstream !== "none") {
+        assert.equal(countPings(), 0)
+        receive()
+        harness.advanceTime(5_000)
+      }
+      assert.equal(countPings(), 1)
+      for (let cycle = 0; cycle < 3; cycle++) {
+        for (let push = 0; push < 3; push++) {
+          harness.advanceTime(5_000)
+          receive()
+        }
+        assert.equal(countPings(), cycle + 2)
+        assert.equal(harness.connection.$state.get(), "connected")
+      }
+    })
+})
+
+test("the browser wakes a connected socket or skips reconnect backoff", async (t) => {
+  for (const scenario of [
+    "online",
+    "visible",
+    "visible while connected",
+    "repeated visibility changes while a ping is pending",
+  ] as const)
+    await t.test(scenario, async () => {
+      const browser = new EventTarget()
+      const page = Object.assign(new EventTarget(), {
+        visibilityState: "hidden",
+      })
+      Object.defineProperty(globalThis, "window", {
+        value: browser,
+        configurable: true,
+      })
+      Object.defineProperty(globalThis, "document", {
+        value: page,
+        configurable: true,
+      })
+      const harness = createHarness()
+      const { stop, socket } = await start(harness)
+      try {
+        if (scenario === "online" || scenario === "visible") {
+          socket.drop()
+          await settle()
+          assert.equal(harness.connection.$state.get(), "reconnecting")
+        }
+        page.dispatchEvent(new Event("visibilitychange"))
+        assert.equal(socket.sent.length, 1)
+        assert.equal(harness.sockets.length, 1)
+        if (scenario === "online") browser.dispatchEvent(new Event("online"))
+        else {
+          page.visibilityState = "visible"
+          page.dispatchEvent(new Event("visibilitychange"))
+        }
+        if (
+          scenario.startsWith("visible while") ||
+          scenario.startsWith("repeated")
+        ) {
+          assert.equal(socket.getSentFrame(1).method, "server/ping")
+          if (scenario.startsWith("repeated")) {
+            for (let round = 0; round < 2; round++) {
+              for (let event = 0; event < 4; event++) {
+                harness.advanceTime(2_000)
+                for (const visibility of ["hidden", "visible"]) {
+                  page.visibilityState = visibility
+                  page.dispatchEvent(new Event("visibilitychange"))
+                }
+                assert.equal(socket.sent.length, 2 + round)
+              }
+              assert.equal(socket.isClosed, false)
+              harness.advanceTime(2_000)
+            }
+            assert.equal(socket.isClosed, true)
+          }
+        } else {
+          assert.equal(harness.sockets.length, 2)
+          await connect(harness)
+          assert.equal(harness.connection.$state.get(), "connected")
+        }
+      } finally {
+        stop()
+        Reflect.deleteProperty(globalThis, "window")
+        Reflect.deleteProperty(globalThis, "document")
+      }
+    })
 })
 
 test("reconnect_resets_backoff_and_notifies_connected", async () => {
@@ -875,7 +1091,11 @@ test("manual_attempt_finishes_on_success_failure_timeout_or_stop", async (t) => 
           harness.getPendingTimers().map((timer) => timer.delayMs),
           [1000]
         )
-      } else assert.equal(harness.getPendingTimers().length, 0)
+      } else
+        assert.equal(
+          harness.getPendingTimers().length,
+          outcome === "connected" ? 1 : 0
+        )
       stop()
     })
 })
@@ -910,7 +1130,10 @@ test("auth_probe_is_bounded_and_cannot_replace_new_connection", async (t) => {
         )
       } else {
         assert.notEqual(harness.connection.$state.get(), "unauthorized")
-        assert.equal(harness.getPendingTimers().length, 0)
+        assert.equal(
+          harness.getPendingTimers().length,
+          outcome === "new_connection" ? 1 : 0
+        )
         if (outcome === "new_connection")
           assert.equal(harness.connection.$state.get(), "connected")
       }
@@ -1000,7 +1223,10 @@ test("expired_attempt_callbacks_cannot_close_or_change_the_new_connection", asyn
       assert.equal(harness.connection.$state.get(), "connected")
       assert.equal(connected.isClosed, false)
       assert.equal(harness.connection.$isManualReconnectPending.get(), false)
-      assert.equal(harness.getPendingTimers().length, 0)
+      assert.deepEqual(
+        harness.getPendingTimers().map((timer) => timer.delayMs),
+        [15_000]
+      )
       assert.equal(
         harness.sockets.length,
         scenario === "completed_attempt" ? 1 : 2

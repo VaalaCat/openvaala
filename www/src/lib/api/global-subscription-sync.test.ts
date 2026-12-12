@@ -251,17 +251,18 @@ testEachSubscription(
 )
 
 testEachSubscription(
-  "disconnect_is_unknown_and_reconnect_replaces_the_previous_value",
+  "disconnect_keeps_the_previous_value_until_resubscribe_replies",
   async (_, { connection, subject, changed }) => {
     const stop = subject.run()
     connection.reply(0, ["old"])
     await flush()
     connection.$state.set("reconnecting")
-    assert.equal(subject.$ids.get(), undefined)
+    assert.deepEqual(subject.$ids.get(), ["old"])
     connection.push(changed(["stale"]))
-    assert.equal(subject.$ids.get(), undefined)
+    assert.deepEqual(subject.$ids.get(), ["old"])
     assert.equal(connection.subscriptions.length, 1)
     connection.connect()
+    assert.deepEqual(subject.$ids.get(), ["old"])
     assert.equal(connection.subscriptions.length, 2)
     connection.reply(1, [])
     await flush()

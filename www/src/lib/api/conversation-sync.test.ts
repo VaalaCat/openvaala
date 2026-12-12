@@ -1061,9 +1061,15 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
       await h.start()
       assert.deepEqual(h.sync.$pendingInputs.get(), pendingInputs)
       const content = [{ kind: "text" as const, text: { text: "你好" } }]
-      await h.sync.submitInput(content, "steer")
+      const inputID = "be8f654d-e80c-42d0-99b8-15fa0150bdad"
+      await h.sync.submitInput(content, "steer", inputID)
       assert.deepEqual(h.connection.getParams("conversation/submitInput"), [
-        { conversation_id: conversationID, mode: "steer", content },
+        {
+          conversation_id: conversationID,
+          input_id: inputID,
+          mode: "steer",
+          content,
+        },
       ])
       h.connection.push(
         notification("items/saved", {

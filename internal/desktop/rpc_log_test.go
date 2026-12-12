@@ -7,8 +7,45 @@ import (
 	"testing"
 	"time"
 
+	kit "github.com/VaalaCat/mygo-kit"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
+	"github.com/egoist/mygo/ui"
 )
+
+// TestRPCLogRowCorners 检查选中底色和键盘焦点的实际轮廓。
+func TestRPCLogRowCorners(t *testing.T) {
+	for _, tt := range []struct {
+		style, palette string
+		rounded        bool
+	}{{"workbench", "one", false}, {"sharp", "one", false}, {"floating", "neutral", true}} {
+		t.Run(tt.style+"/"+tt.palette, func(t *testing.T) {
+			theme, _ := kit.BuildTheme(tt.style, tt.palette, false)
+			d := testDesktop()
+			d.rpcSelected = 42
+			row := rpcRow{Frame: runtimeclient.RPCFrame{Sequence: 42, Direction: runtimeclient.RPCSent}, Method: "conversation/get"}
+			tester := ui.NewTester(func(c *ui.Context) {
+				kit.ApplyTheme(c, theme)
+				ui.Column(c).Fill().Padding(16).Background(theme.Colors.Panel).Children(func() { d.rpcRowView(c, row, false) })
+			}, 320, 80)
+			bounds, found := tester.Find("42 sent conversation/get  0 B")
+			if !found {
+				t.Fatalf("missing RPC row: %v", tester.Texts())
+			}
+			fill := bounds
+			if tt.rounded {
+				fill.X, fill.Y, fill.W = bounds.X+2, bounds.Y+2, bounds.W-4
+			}
+			assertSurfaceCorner(t, tester, fill, tt.rounded)
+			x, y := int(bounds.X+bounds.W/2), int(bounds.Y)
+			before := tester.Image().RGBAAt(x, y)
+			tester.Key(0, ui.KeyTab)
+			assertSurfaceCorner(t, tester, bounds, tt.rounded)
+			if before == tester.Image().RGBAAt(x, y) {
+				t.Fatal("keyboard focus did not change the row edge")
+			}
+		})
+	}
+}
 
 // TestRPCLogPresentation 检查重复请求 ID 的连接归属与嵌套凭据遮罩。
 func TestRPCLogPresentation(t *testing.T) {

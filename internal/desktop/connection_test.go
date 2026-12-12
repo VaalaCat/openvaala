@@ -7,10 +7,15 @@ import (
 	"fmt"
 	"github.com/VaalaCat/mygo-kit"
 	"github.com/VaalaCat/openvaala/pkg/agent"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +28,8 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/VaalaCat/openvaala/pkg/world"
+	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/coder/websocket"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
@@ -127,6 +134,230 @@ func TestConnectionBanner(t *testing.T) {
 		})
 	}
 }
+
+// TestConversationConnectionNotice 检查同一对话只显示所属服务器或打开对话的重试入口。
+func TestConversationConnectionNotice(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		offline bool
+	}{{"offline", true}, {"conversation missing", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			server := d.serverConnection
+			id := defs.ConversationID("summary")
+			d.beginConversationReading(server, id, "", defs.Conversation{ID: id, Title: "总结一下"})
+			d.handleReadingFailed(d.getSelectedReadingTarget(), errors.New("conversation not found"))
+			if tc.offline {
+				d.connectionState, d.connectionError = runtimeclient.ConnectionReconnecting, errors.New("no relay reachable")
+			}
+			tester := ui.NewTester(d.view, 1280, 820)
+			if got := strings.Count(strings.Join(tester.Texts(), "\n"), "无法打开「总结一下」"); (got == 0) != tc.offline {
+				t.Fatalf("duplicate or missing notice: %q", tester.Texts())
+			}
+		})
+	}
+}
+
+// TestWorldConnectionNoticeRecovery 用两个不可达的 relay 打开对话，恢复其中一条后等待首屏自动显示。
+func TestWorldConnectionNoticeRecovery(t *testing.T) {
+	for _, crossServer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cross server=%t", crossServer), func(t *testing.T) {
+			// 1. 启动两条 relay 线路，第一条恢复后接入真实 World 通道握手和 RPC 客户端。
+			identity, err := world.LoadOrCreateIdentity(filepath.Join(t.TempDir(), "world", "identity.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var online atomic.Bool
+			var restored atomic.Bool
+			var summariesRequested atomic.Int32
+			sockets := make(chan *websocket.Conn, 4)
+			conv := defs.Conversation{ID: "summary", Title: "总结一下", RootSessionID: "root", UpdatedAt: time.Now().UnixMilli()}
+			root := defs.Session{ID: conv.RootSessionID, ConversationID: conv.ID, AgentName: "default"}
+			entry := dao.ConversationListEntry{Conversation: conv, RootSession: root}
+			const history = "连接恢复后自动显示历史"
+			startRelay := func(recoverable bool) *httptest.Server {
+				return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if !strings.HasSuffix(r.URL.Path, "/relay/dial") {
+						http.NotFound(w, r)
+						return
+					}
+					if !recoverable || !online.Load() {
+						// HTTP 升级失败属于底层的线路失败。
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					socket, err := websocket.Accept(w, r, nil)
+					if err != nil {
+						return
+					}
+					ctx := r.Context()
+					defer socket.CloseNow()
+					accepted, err := world.AcceptSecureChannel(ctx, &testRelayFrameTransport{socket}, identity)
+					if err != nil {
+						return
+					}
+					channel := accepted.Channel
+					if _, err := channel.ReadMessage(ctx); err != nil || channel.WriteMessage(ctx, []byte(`{"ok":true}`)) != nil {
+						return
+					}
+					sockets <- socket
+					for {
+						data, err := channel.ReadMessage(ctx)
+						if err != nil {
+							return
+						}
+						var request runtimeprotocol.JSONRPCRequest
+						if json.Unmarshal(data, &request) != nil {
+							return
+						}
+						var result any = runtimeprotocol.EmptyResult{}
+						switch request.Method {
+						case "initialize":
+							result = runtimeprotocol.InitializeResult{ProtocolVersion: runtimeprotocol.ProtocolVersion, ServerID: "dev"}
+						case "conversation/open":
+							summariesRequested.Add(1)
+							result = runtimeprotocol.ConversationResult{Conversation: conv}
+						case "conversation/subscribe":
+							task := "核对来源"
+							if restored.Load() {
+								task = "复核结果"
+							}
+							child := defs.Session{ID: "verify", ConversationID: conv.ID, ParentSessionID: root.ID, AgentName: "default", TaskName: task}
+							result = runtimeprotocol.SubscribeConversationResult{Title: conv.Title, Sessions: []runtime.SessionRuntimeInfo{{Session: root, State: "idle"}, {Session: child, State: "idle"}}}
+						case "conversation/list":
+							result = runtimeprotocol.ListConversationsResult{Conversations: []dao.ConversationListEntry{entry}}
+						case "session/subscribe":
+							result = runtimeprotocol.SubscribeSessionResult{LastSavedOrdinal: 1}
+						case "session/items/list":
+							item := &defs.Item{ID: "saved", Kind: defs.ItemMessage, Message: &defs.Message{From: &defs.Address{Kind: defs.IdentityUser}, Content: replaceDraftText(nil, history)}}
+							result = runtimeprotocol.ListItemsResult{Items: []runtimeprotocol.LoggedItem{{Ordinal: 1, Item: item}}}
+						}
+						response, err := json.Marshal(runtimeprotocol.JSONRPCMessage{ID: request.ID, Result: result})
+						if err != nil || channel.WriteMessage(ctx, response) != nil {
+							return
+						}
+					}
+				}))
+			}
+			relayA, relayB := startRelay(true), startRelay(false)
+			defer relayA.Close()
+			defer relayB.Close()
+			link, err := world.FormatRemoteAccessURL(relayA.URL, world.RemoteAccessTarget{Name: "dev", PublicKey: identity.SignPublic, Entries: worldserver.PeerEntries{Relays: []string{relayA.URL, relayB.URL}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// 2. 从侧栏选择远端对话，驱动窗口直到显示唯一的连接卡片。
+			d := testDesktop()
+			d.preferencesPath = filepath.Join(t.TempDir(), "preferences.json")
+			ctx, cancel := context.WithCancel(t.Context())
+			d.ctx, d.foregroundCtx = ctx, ctx
+			window := &testUpdateWindow{&mygo.Window{}, make(chan func(), 256)}
+			d.window = window
+			defer func() { cancel(); d.tasks.Wait() }()
+			d.preferences.RemoteServers = []remoteServer{{ID: "dev", Name: "dev", URL: link}}
+			d.preferences.SidebarView = "time"
+			remote := &serverConnection{profileID: "dev", url: link, connectionState: runtimeclient.ConnectionConnecting,
+				timePage: &sidebarConversationPage{loaded: true, entries: []dao.ConversationListEntry{entry}}}
+			d.serverConnections["dev"] = remote
+			if !crossServer {
+				d.preferences.ActiveServer = "dev"
+				d.serverConnection, d.workspace.server = remote, remote
+			}
+			d.startServerConnection(remote, nil)
+			d.openSidebarConversation(remote, conv)
+			tester := ui.NewTester(d.view, 1280, 820)
+			waitFor := func(text string) {
+				t.Helper()
+				deadline := time.Now().Add(8 * time.Second)
+				for time.Now().Before(deadline) {
+					window.dispatch()
+					tester.Frame()
+					if tester.HasText(text) || strings.Contains(strings.Join(tester.Texts(), "\n"), text) {
+						return
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+				t.Fatalf("%q not visible: %q", text, tester.Texts())
+			}
+			capture := func(name string) {
+				t.Helper()
+				if input, ok := tester.Find("消息输入"); !ok || input.Y < 600 {
+					t.Fatalf("%s: composer not at bottom: %+v", name, input)
+				}
+				if dir := os.Getenv("OPENVAALA_DESKTOP_TEST_CAPTURE"); dir != "" && !crossServer {
+					file, err := os.Create(filepath.Join(dir, "openvaala-conn-error-"+name+".png"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer file.Close()
+					if err := png.Encode(file, tester.Image()); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			waitFor("直连和所有中继都连不上。")
+			text := strings.Join(tester.Texts(), "\n")
+			if !tester.HasText("无法连接「dev」") || !tester.HasText(d.t("loading.history")) || strings.Contains(text, "无法打开") || strings.Contains(text, "/world/v1/") || strings.Contains(text, " via ") || strings.Count(text, "切回本机") == 0 {
+				t.Fatalf("unexpected connection notice: %q", text)
+			}
+			for _, relay := range []*httptest.Server{relayA, relayB} {
+				if !strings.Contains(text, strings.TrimPrefix(relay.URL, "http://")+"：服务暂不可用") {
+					t.Fatalf("relay host missing: %q", text)
+				}
+			}
+			capture("offline")
+			if err := tester.Click("复制错误详情"); err != nil {
+				t.Fatal(err)
+			}
+			if raw := tester.Clipboard(); !strings.Contains(raw, " via ") || !strings.Contains(raw, relayB.URL) {
+				t.Fatalf("raw connection error not copied: %q", raw)
+			}
+			// 3. 恢复线路，不按重试，检查同一对话的历史及错误卡片已经消失。
+			online.Store(true)
+			waitFor(history)
+			if tester.HasText("无法连接「dev」") || summariesRequested.Load() != 1 {
+				t.Fatalf("recovery did not open just the selected conversation: %q", tester.Texts())
+			}
+			waitFor("核对来源")
+			// 4. 再切断已经打开的连接，缓存首屏和 Agent 树仍可阅读。
+			online.Store(false)
+			select {
+			case socket := <-sockets:
+				_ = socket.CloseNow()
+			default:
+				t.Fatal("relay did not register a connected socket")
+			}
+			waitFor("直连和所有中继都连不上。")
+			if !tester.HasText(history) || !tester.HasText("核对来源") {
+				t.Fatalf("offline page lost history or Agent tree: %q", tester.Texts())
+			}
+			capture("offline-after-open")
+			// 5. 再连上时 Agent 树从新订阅更新，已有历史仍在。
+			restored.Store(true)
+			online.Store(true)
+			waitFor("复核结果")
+			if tester.HasText("核对来源") || tester.HasText("无法连接「dev」") || !tester.HasText(history) {
+				t.Fatalf("recovered page did not update its Agent tree: %q", tester.Texts())
+			}
+			capture("restored")
+		})
+	}
+}
+
+// testRelayFrameTransport 把测试 relay 的二进制 WebSocket 消息交给 World 握手。
+type testRelayFrameTransport struct{ socket *websocket.Conn }
+
+func (t *testRelayFrameTransport) WriteFrame(ctx context.Context, frame []byte) error {
+	return t.socket.Write(ctx, websocket.MessageBinary, frame)
+}
+
+func (t *testRelayFrameTransport) ReadFrame(ctx context.Context) ([]byte, error) {
+	_, frame, err := t.socket.Read(ctx)
+	return frame, err
+}
+
+func (t *testRelayFrameTransport) Close() error { return t.socket.CloseNow() }
 
 // TestConnectionStatusBar 检查状态栏只显示服务器名字，按钮的无障碍名称保留连接状态。
 func TestConnectionStatusBar(t *testing.T) {
@@ -421,7 +652,7 @@ func TestSidebarConnectionPool(t *testing.T) {
 			if len(d.serverConnections) != 3 || d.serverConnections["D"] != nil {
 				t.Fatalf("initial=%v", d.serverConnections)
 			}
-			if got := d.getSidebarServerStatus(d.preferences.RemoteServers[2], false, true); got != "已达到 3 台连接上限" {
+			if got := d.getSidebarServerStatus(d.preferences.RemoteServers[2]); got != "已达到 3 台连接上限" {
 				t.Fatalf("D status=%q", got)
 			}
 			oldB, oldC := d.serverConnections["B"], d.serverConnections["C"]
@@ -647,7 +878,8 @@ func TestCrossServerReading(t *testing.T) {
 			// 2. 失败保留原服务器，重试仍去原目标；后选中的档案不接收前一台返回的同名记录。
 			stale := d.getSelectedReadingTarget()
 			if tc.fail {
-				d.handleReadingFailed(stale, errors.New("connection refused"))
+				server.connectionState = runtimeclient.ConnectionConnected
+				d.handleReadingFailed(stale, runtime.ErrConversationNotFound)
 				tester.Frame()
 				if !tester.HasText("Original") || !tester.HasText(d.t("server.switch.menu")+"  First  "+d.t("connected")) || d.serverConnection != old {
 					t.Fatal(tester.Texts())
@@ -843,6 +1075,10 @@ func TestReadingHandoff(t *testing.T) {
 					t.Fatal("重复选择侧栏丢失已有标签")
 				}
 			case "leave for blank page":
+				// 现有主标签已经完成首次订阅。
+				opened := make(chan struct{})
+				close(opened)
+				root.openDone = opened
 				term := addTerminalTab(d, "terminal", terminalRunning)
 				t.Cleanup(d.closeTerminalStates)
 				d.newAgent = ""

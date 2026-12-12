@@ -15,6 +15,54 @@ import {
   type WebUIFixture,
 } from "./fixture"
 
+test("a running conversation shows saved skill switches before the changes apply", async ({
+  page,
+  fixture,
+}) => {
+  await fixture.replies({ text: "保持运行以验证 Skill 刷新", hold: true })
+  await fixture.openApp(page)
+  await startConversation(page, "忙碌时修改 Skill")
+  await expect(
+    getMessages(page).getByText("保持运行以验证 Skill 刷新", { exact: true })
+  ).toBeVisible()
+  await page.getByRole("button", { name: "对话设置", exact: true }).click()
+  const dialog = page.getByRole("dialog", { name: "对话设置" })
+  await dialog.getByRole("tab", { name: "Skill", exact: true }).click()
+  const skillSwitch = dialog.getByRole("switch", {
+    name: "display-check",
+    exact: true,
+  })
+  const waitingHint = page.getByText("配置已保存，当前对话运行结束后生效。", {
+    exact: true,
+  })
+  await expect(skillSwitch).toBeChecked()
+  await skillSwitch.click()
+  await expect(skillSwitch).not.toBeChecked()
+  await expect(skillSwitch).toBeEnabled()
+  await expect(waitingHint).toBeVisible()
+  await expect(waitingHint).toBeHidden()
+
+  await skillSwitch.click()
+  await expect(skillSwitch).toBeChecked()
+  await expect(waitingHint).toBeVisible()
+
+  await fixture.finishHeldReply()
+  await expect(skillSwitch).toBeChecked()
+  await expect(
+    dialog.getByText("未能保存 Skill 开关", { exact: true })
+  ).toHaveCount(0)
+  await page.keyboard.press("Escape")
+  await expect(dialog).toBeHidden()
+  await expect(
+    getMessages(page).locator('[data-turn-status="completed"]')
+  ).toBeVisible()
+  await getComposer(page).fill("/")
+  await expect(page.getByRole("option", { name: /\/openvaala/ })).toBeVisible()
+  await expect(
+    page.getByRole("option", { name: /\/display-check/ })
+  ).toBeVisible()
+})
+
 test.describe("narrow composer", () => {
   test.use({
     viewport: { width: 390, height: 844 },

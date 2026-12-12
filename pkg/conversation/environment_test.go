@@ -23,9 +23,11 @@ import (
 	"time"
 
 	"github.com/VaalaCat/llmkit"
+	"github.com/VaalaCat/openvaala/pkg/agent"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/session"
+	"github.com/VaalaCat/openvaala/pkg/sessiontoken"
 	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/telemetry/telemetrytest"
@@ -150,6 +152,25 @@ func TestNewConversationConfig(t *testing.T) {
 				if got, skills := getExecutorIDs(t, c), getSkillPaths(t, c); len(got) != 0 || !reflect.DeepEqual(skills, map[string]string{"openvaala": "/skills/openvaala/SKILL.md", "shared-skill": "/shared/shared-skill/SKILL.md"}) {
 					t.Fatalf("executors = %v, skills = %v; want no executors and the shared and builtin skills", got, skills)
 				}
+				disabledDefinitions := *f.definitions
+				disabledDefinitions.DisabledSkillNames = []string{"shared-skill"}
+				f.definitions = &disabledDefinitions
+				c, err = f.reopen(t.Context(), t, settings, settings)
+				if err != nil {
+					t.Fatal(err)
+				}
+				catalog, err := c.GetSessionSkills("", true)
+				if err != nil || len(catalog) != 2 || catalog[1].Name != "shared-skill" || !catalog[1].Disabled {
+					t.Fatalf("management catalog without workspace = %v, %v; want marked shared skill and builtin", catalog, err)
+				}
+				draft, release, err := LoadDraftSkills(t.Context(), settings, f.definitions)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer release()
+				if len(draft) != 1 || draft[0].Name != "shared-skill" || !draft[0].Disabled {
+					t.Fatalf("draft catalog without workspace = %v; want marked shared skill", draft)
+				}
 			},
 		},
 		{
@@ -213,6 +234,42 @@ func TestNewConversationConfig(t *testing.T) {
 				if !reflect.DeepEqual(got, want) {
 					t.Fatalf("skills = %v, want %v", got, want)
 				}
+				disabledDefinitions := *f.definitions
+				disabledDefinitions.DisabledSkillNames = []string{"same", "shared", "home-only", "unknown"}
+				f.definitions = &disabledDefinitions
+				c := f.create(t, defs.ExecutorSettings{})
+				if got := getSkillPaths(t, c); !reflect.DeepEqual(got, map[string]string{"openvaala": "/skills/openvaala/SKILL.md"}) {
+					t.Fatalf("enabled skills = %v, want only openvaala", got)
+				}
+				for _, fromDraft := range []bool{false, true} {
+					var catalog []*skill.Skill
+					var err error
+					if fromDraft {
+						var release func()
+						catalog, release, err = LoadDraftSkills(t.Context(), defs.ExecutorSettings{}, f.definitions)
+						if err == nil {
+							defer release()
+						}
+					} else {
+						catalog, err = c.GetSessionSkills("", true)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					marked := make(map[string]string)
+					for _, listed := range catalog {
+						if listed.Disabled {
+							marked[listed.Name] = listed.Path
+						}
+					}
+					wantMarked := map[string]string{"same": want["same"], "shared": want["shared"], "home-only": want["home-only"]}
+					if !reflect.DeepEqual(marked, wantMarked) {
+						t.Fatalf("draft=%t disabled skills = %v, want %v", fromDraft, marked, wantMarked)
+					}
+				}
+				if f.definitions.Skills[1].Disabled {
+					t.Fatal("marking the conversation catalog mutated the shared definition")
+				}
 			},
 		},
 		{
@@ -250,6 +307,7 @@ func TestNewConversationConfig(t *testing.T) {
 					Description: "共用",
 					Path:        "/shared/shared/SKILL.md",
 				}}
+				f.definitions.DisabledSkillNames = []string{"shared", "openvaala"}
 				opt := f.newOpt()
 				opt.WithoutExecutors = true
 				c, err := CreateConversation(t.Context(), defs.NewConversationID(), "assistant", defs.ModelSelection{}, defs.ExecutorSettings{}, defs.ExecutorSettings{}, opt)
@@ -258,6 +316,9 @@ func TestNewConversationConfig(t *testing.T) {
 				}
 				if executors, skills := getRootDetails(t, c).Executors, getRootSkills(t, c); len(executors) != 0 || len(skills) != 0 {
 					t.Fatalf("executors = %+v, skills = %+v; want none", executors, skills)
+				}
+				if catalog, err := c.GetSessionSkills("", true); err != nil || len(catalog) != 0 {
+					t.Fatalf("management catalog = %v, %v; want no skills", catalog, err)
 				}
 			},
 		},
@@ -938,6 +999,67 @@ func (f *environmentFixture) requireMismatchedMemoryRejected(t *testing.T, id st
 	first.requireClosedOnce(t, 0)
 }
 
+// TestNewExternalSessionLaunchSkillWorkspace 检查启动外部 Agent 时是否为内置 Skill 打开主目录工作区。
+func TestNewExternalSessionLaunchSkillWorkspace(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		disabledNames []string
+		wantCalls     int
+	}{
+		{name: "built-in enabled", disabledNames: []string{"other"}, wantCalls: 1},
+		{name: "built-in disabled", disabledNames: []string{"openvaala"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// 1. 用本机执行器装配启动环境，记录引导同步对主目录的访问。
+			selected := newRecordingExecutor(defs.LocalExecutorID, defs.ExecutorKindLocal, nil)
+			projectWorkspace, err := selected.Executor.NewWorkspace(t.Context(), &executor.NewWorkspaceRequest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = projectWorkspace.Close() })
+			project := &externalSkillHomeWorkspace{Workspace: projectWorkspace, home: t.TempDir()}
+			environment, err := executor.NewExecutionEnvironment(executor.NewExecutionEnvironmentOpt(defs.LocalExecutorID, "test", project))
+			if err != nil {
+				t.Fatal(err)
+			}
+			config := &conversationConfig{
+				definitions:  &ConversationDefinitions{DisabledSkillNames: tt.disabledNames},
+				executors:    []executor.Executor{selected},
+				environments: []executor.ExecutionEnvironment{environment},
+			}
+			c := &conversationImpl{id: defs.NewConversationID(), opt: ConversationOpt{
+				DataDirectory:      t.TempDir(),
+				SessionTokenSecret: sessiontoken.NewSecret("test-token"),
+			}}
+			definition := &agent.AgentDefinition{Type: defs.AgentTypeACP, ACP: &defs.ACPCommand{Command: "test-acp"}}
+			// 2. 检查启动结果和引导工作区的打开次数。
+			launch, err := c.newExternalSessionLaunch(t.Context(), config, defs.Session{ID: defs.NewSessionID()}, definition, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if launch.SkillWorkspace != nil {
+				t.Cleanup(func() { _ = launch.SkillWorkspace.Close() })
+			}
+			if project.homeCalls != tt.wantCalls || len(selected.openedWorkspaces) != tt.wantCalls || (launch.SkillWorkspace != nil) != (tt.wantCalls > 0) {
+				t.Fatalf("GetHomeDirectory calls = %d, NewWorkspace calls = %d, SkillWorkspace = %v; want %d calls each", project.homeCalls, len(selected.openedWorkspaces), launch.SkillWorkspace, tt.wantCalls)
+			}
+		})
+	}
+}
+
+type externalSkillHomeWorkspace struct {
+	workspace.Workspace
+	home      string
+	homeCalls int
+}
+
+// GetHomeDirectory 记录一次主目录读取并返回测试目录。
+func (w *externalSkillHomeWorkspace) GetHomeDirectory(context.Context) (string, error) {
+	// 1. 记录读取并返回主目录。
+	w.homeCalls++
+	return w.home, nil
+}
+
 // closeCountingWorkspace 是记录 Close 次数的工作区，其余操作走内嵌的工作区。
 type closeCountingWorkspace struct {
 	workspace.Workspace
@@ -1052,7 +1174,7 @@ func getExecutorIDs(t *testing.T, c Conversation) []string {
 
 func getRootSkills(t *testing.T, c Conversation) []*skill.Skill {
 	t.Helper()
-	skills, err := c.GetSessionSkills(c.GetRootSessionID())
+	skills, err := c.GetSessionSkills(c.GetRootSessionID(), false)
 	if err != nil {
 		t.Fatal(err)
 	}

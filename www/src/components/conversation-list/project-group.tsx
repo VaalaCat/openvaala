@@ -1,4 +1,5 @@
 import { useState } from "react"
+import { useStore } from "@nanostores/react"
 import { useSortable } from "@dnd-kit/sortable"
 import {
   useInfiniteQuery,
@@ -189,7 +190,9 @@ export function ProjectGroup({
       <Arrow aria-hidden className="mt-1 color-muted" />
       <span className="flex min-w-0 flex-1 flex-col py-0.5">
         <span className="flex min-w-0 items-center gap-2">
-          <span className="truncate text-table font-normal color-supporting">{name}</span>
+          <span className="truncate text-table font-normal color-supporting">
+            {name}
+          </span>
           {showRunning && <StatusDot tone="info" ripple label={runningLabel} />}
         </span>
         <span className="flex min-w-0 items-center gap-2 text-caption color-muted">
@@ -399,12 +402,18 @@ function ProjectConversations({
   ): React.ReactNode
 }) {
   const { t } = useTranslation()
+  const isConnected = useStore(connection.$state) === "connected"
   const query = useInfiniteQuery(
     conversationListOptions(connection, filter, 20)
   )
+  if (!isConnected && !query.data)
+    return (
+      viewedConversation && <ul>{renderConversation(viewedConversation)}</ul>
+    )
   return (
     <InfiniteList
       query={query}
+      paused={!isConnected}
       direction="down"
       emptyState={
         viewedConversation ? (

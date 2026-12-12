@@ -3,9 +3,9 @@ package desktop
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -21,27 +21,6 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/egoist/mygo/ui"
 )
-
-// sidebarView 绘制设置导航、目录、时间和归档视图。
-func (d *Desktop) sidebarView(c *ui.Context) {
-	// 1. 设置保留原导航；归档独立于普通侧栏。
-	if d.page != "" {
-		d.settingsNavView(c)
-		return
-	}
-	ui.Column(c).Fill().Gap(0).Children(func() {
-		kit.PanelTopBar(c, func() ui.Element { return d.sidebarHeaderView(c) })
-		if d.archived {
-			d.sidebarArchiveView(c)
-			return
-		}
-		if d.preferences.SidebarView == "time" {
-			d.sidebarTimeView(c)
-		} else {
-			d.sidebarProjectsView(c)
-		}
-	})
-}
 
 // sidebarArchiveView 绘制当前服务器独立的归档列表。
 func (d *Desktop) sidebarArchiveView(c *ui.Context) {
@@ -128,130 +107,6 @@ func (d *Desktop) toggleSidebarArchive() {
 		d.loadArchivedConversations(true)
 	} else {
 		d.scheduleSidebarPages(false, nil, nil)
-	}
-}
-
-// conversationRowView 绘制侧栏对话的状态、标题、说明和操作菜单。
-func (d *Desktop) conversationRowView(c *ui.Context, server *serverConnection, entry dao.ConversationListEntry, now time.Time, isProjectRow bool, searchProject string) {
-	tab := d.getSelectedSessionTab()
-	// 1. 设置网格行高和交互颜色。
-	t := kit.GetTheme(c)
-	conv := entry.Conversation
-	rowKey := draftKey{server.profileID, conv.ID}
-	selectedTarget := d.getSelectedReadingTarget()
-	opening := d.opening
-	selected := server == cmp.Or(selectedTarget.server, d.serverConnection) && conv.ID == selectedTarget.ConversationID && d.page == ""
-	openingRow := selected && opening != nil
-	title := conversationTitle(conv)
-	metadata := searchProject
-	switch {
-	case isProjectRow:
-		if conv.UpdatedAt != 0 {
-			metadata = formatRelativeTime(conv.UpdatedAt, now, d.t)
-		}
-	case searchProject != "":
-		selected = d.sidebarSearchHighlight == rowKey
-	default:
-		metadata = getConversationSubtitle(conv, now, d.t)
-		if !d.archived && len(d.getServerProfiles()) > 1 {
-			metadata = d.getServerProfileName(server) + "  " + metadata
-		}
-	}
-	search := searchProject != ""
-	row := sidebarListRow(c.Key(rowKey), selected, search, false).Label(title).Description(metadata)
-	hovered := row.Hovered()
-	titleColor := t.Colors.Muted
-	if selected {
-		titleColor = t.Colors.Text
-	}
-
-	// 2. 标题左侧固定留位，依次显示运行、未读、World 或外部 Agent。
-	items := d.conversationMenuItems(tab, server, conv, false)
-	showActions := selected || hovered || row.FocusWithin()
-	closed := false
-	var titleText ui.Element
-	sidebarRowColumns(c, row, func() {
-		switch {
-		case openingRow && opening.openError != nil:
-			kit.StatusIcon(c, kit.ActivityFailed)
-		case openingRow:
-			kit.Spinner(c, kit.IconSizeLarge).Label(d.t("conversation.opening"))
-		case slices.Contains(server.runningConversations, conv.ID):
-			kit.Spinner(c, kit.IconSizeLarge).Label(d.t("running"))
-		case server.unreadConversations[conv.ID]:
-			sidebarStatusDot(c, t.Colors.Accent, d.t("unread"))
-		case conv.Source == defs.ConversationSourceWorld:
-			ui.Icon(c, iconMail).Size(kit.IconSizeDefault, kit.IconSizeDefault).TextColor(t.Colors.Muted).Label(d.t("sidebar.source.world"))
-		case entry.RootSession.External != nil:
-			name := entry.RootSession.AgentName
-			d.loadAgents(server)
-			if server.agents == nil && (server.agentsRead != nil || server.agentsError != nil) {
-				return
-			}
-			icon := kit.IconBot
-			for _, agent := range server.agents {
-				if agent.Name == name {
-					icon = agentBrandIcon(agent.Icon)
-					break
-				}
-			}
-			ui.Icon(c, icon).Size(kit.IconSizeDefault, kit.IconSizeDefault).TextColor(t.Colors.Muted).Label(name)
-		}
-	}, func() {
-		titleText = t.TextRole(ui.Text(c, title).SingleLine().Grow(1).Shrink(1).MinWidth(0), kit.TextUI).TextColor(titleColor)
-
-		// 3. 项目的相对时间和操作共用右对齐列，切换时标题宽度不变。
-		if isProjectRow {
-			trailing := ui.Row(c).MinWidth(t.Metrics.ControlHeight).MaxWidthPercent(50).Height(t.Metrics.ControlHeight).Shrink(0).Justify(ui.End).AlignItems(ui.Center)
-			trailing.Children(func() {
-				if metadata != "" {
-					stamp := t.TextRole(ui.Text(c, metadata).SingleLine().Shrink(1).MinWidth(0), kit.TextCaption).TextColor(t.Colors.Muted)
-					if showActions {
-						stamp.Opacity(0).PassThrough()
-					}
-				}
-				action := kit.IconButtonTip(c, kit.IconEllipsis, d.t("conversation.actions")).Absolute().Right(0).Top(t.Space(1))
-				if !showActions {
-					action.Opacity(0).PassThrough()
-				}
-				closed = kit.MenuButton(c, action, items)
-			})
-			return
-		}
-		if metadata != "" {
-			t.TextRole(ui.Text(c, metadata).SingleLine().Shrink(1).MinWidth(0).MaxWidthPercent(50), kit.TextCaption).TextColor(t.Colors.Muted)
-		}
-		actions := ui.Row(c).Shrink(0).AlignItems(ui.Center).Children(func() {
-			action := kit.IconButtonTip(c, kit.IconEllipsis, d.t("conversation.actions"))
-			closed = kit.MenuButton(c, action, items)
-		})
-		if !showActions {
-			actions.Opacity(0).PassThrough()
-			if metadata != "" {
-				actions.Absolute().Right(t.Space(3))
-			}
-		}
-	})
-	closed = kit.ContextMenu(c, row, items) || closed
-	d.handleMenuClosed(tab, closed)
-
-	// 4. 提示完整目录和被截断的标题，打开被选中的对话。
-	full, _ := c.MeasureText(0, ui.Span{Text: title, Font: t.Typography.Font, Size: t.Typography.BodySize, Weight: 400})
-	_, directory := getWorkLocation(conv)
-	width := titleText.Bounds().W
-	if tip := getConversationTooltip(title, directory, width > 0 && full > width); tip != "" {
-		kit.Tooltip(c, row, tip)
-	}
-	if searchProject != "" && selected {
-		row.ScrollIntoView()
-	}
-	if row.Clicked() {
-		if searchProject != "" {
-			d.sidebarSearchOpen = false
-			c.AnimationFrame()
-		}
-		d.openSidebarConversation(server, conv)
-		d.closeSidebarDrawer()
 	}
 }
 
@@ -417,7 +272,9 @@ func (d *Desktop) beginConversationReading(server *serverConnection, conversatio
 	rootTarget := target
 	rootTarget.SessionID = selected.RootSessionID
 	if server == d.serverConnection && d.workspace.record.ID != "" {
-		d.releaseServerSubscriptions(server, false, cancelConversationReading(d.workspace)...)
+		if opened := cancelConversationReading(d.workspace); len(opened) != 0 {
+			d.releaseServerSubscriptions(server, false, opened...)
+		}
 	}
 	workspace := d.prepareConversationReading(server, conversationID, sequence)
 	if workspace == nil {
@@ -439,9 +296,7 @@ func (d *Desktop) beginConversationReading(server *serverConnection, conversatio
 	opening.tab.readingCtx, opening.tab.cancelReading = context.WithCancel(d.ctx)
 	if server.clientStopped && server != d.serverConnection && d.window != nil {
 		// 3. 认证失败的客户端已退出，重试在同一个侧栏档案上建立连接。
-		server.client, server.clientStopped, server.connectionError = nil, false, nil
-		server.connectionState = runtimeclient.ConnectionConnecting
-		d.startServerConnection(server, []<-chan struct{}{server.done})
+		d.connect(server)
 		return
 	}
 	d.startOpeningSubscription(opening)
@@ -496,7 +351,20 @@ func (d *Desktop) startOpeningSubscription(opening *conversationOpening) {
 		}
 		_, err := client.OpenConversationSession(ctx, &runtimeclient.OpenConversationRequest{ConversationID: target.ConversationID, SessionID: target.SessionID, OpenRequest: target.Request, SkipHistory: true})
 		if err != nil && ctx.Err() == nil {
-			d.window.Update(func() { d.handleReadingFailed(target, err) })
+			d.window.Update(func() {
+				if errors.Is(err, runtimeclient.ErrClientStopped) {
+					return
+				}
+				if errors.Is(err, runtimeclient.ErrConnectionLost) {
+					// 客户端尚未登记阅读意图，连接成功后重新登记。
+					if d.opening == opening && opening.tab.openDone == done {
+						opening.tab.openDone = nil
+						d.startOpeningSubscription(opening)
+					}
+					return
+				}
+				d.handleReadingFailed(target, err)
+			})
 		}
 	})
 }
@@ -620,11 +488,15 @@ func (d *Desktop) showOpeningPage(opening *conversationOpening) {
 		return
 	}
 
-	crossServer := opening.tab.workspace.server != d.serverConnection
-	if crossServer && page.historyErr != nil {
+	if errors.Is(page.historyErr, runtimeclient.ErrConnectionLost) || errors.Is(page.historyErr, runtimeclient.ErrClientStopped) {
+		opening.firstPage = nil
+		return
+	}
+	if page.historyErr != nil {
 		d.handleReadingFailed(opening.tab.getReadingTarget(), page.historyErr)
 		return
 	}
+	crossServer := opening.tab.workspace.server != d.serverConnection
 	opening.tab.mergeSavedItems(page.history.Items, false)
 	for _, turn := range page.turns {
 		if newer, ok := opening.tab.turns[turn.ID]; ok && newer.Status != defs.TurnStatusRunning {
@@ -650,7 +522,7 @@ func (d *Desktop) showOpeningPage(opening *conversationOpening) {
 		d.installForegroundServer(opening.tab.workspace.server)
 	}
 	opening.tab.readingReady, opening.tab.historyRestoring = true, false
-	opening.tab.itemCursor, opening.tab.historyError = page.history.NextCursor, page.historyErr
+	opening.tab.itemCursor, opening.tab.historyError = page.history.NextCursor, nil
 	opening.tab.composer.models, opening.tab.composer.modelsLoaded, opening.tab.composer.modelLoading = page.models, page.modelErr == nil, false
 	opening.tab.detailsError = page.detailsErr
 	opening.tab.composer.externalMoreOpen = false
@@ -869,41 +741,69 @@ func (d *Desktop) conversationView(c *ui.Context) {
 	d.paneView(c.Key("conversation-main"), d.workspace, d.workspace.layout)
 }
 
-// conversationNotices 在选中组的正文开头显示连接和打开错误。
+// conversationNotices 在选中组的正文开头显示连接和首屏加载状态。
 func (d *Desktop) conversationNotices(c *ui.Context) {
-	// 1. 每条提示只在当前组出现一次。
-	d.connectionBannerView(c)
+	// 1. 准备中的对话使用其服务器的连接状态；未切换时使用已显示服务器。
 	open := d.opening
-	if open != nil && open.openError != nil {
-		title := cmp.Or(open.tab.workspace.record.Title, string(open.tab.workspace.record.ID))
-		message := fmt.Sprintf(d.t("conversation.openFailed"), title, open.openError)
-		kit.LoadingState(c, message, kit.LoadingStateOpt{Inline: true, RetryLabel: d.t("retry"), OnRetry: func() {
-			if d.isPooledServer(open.tab.workspace.server) {
-				d.beginConversationReading(open.tab.workspace.server, open.tab.workspace.record.ID, open.tab.sessionID, open.tab.workspace.record)
-			}
-		}})
+	server := d.serverConnection
+	if open != nil {
+		server = open.tab.workspace.server
 	}
+	if !server.isDisconnected() && (open == nil || open.openError == nil && d.workspace.record.ID == "") {
+		return
+	}
+	// 2. 连接、打开错误与进度共用同一列宽和边距。
+	t := kit.GetTheme(c)
+	ui.Row(c).Shrink(0).Justify(ui.Center).Padding(t.Space(2), 0, 0, 0).Children(func() {
+		ui.Column(c).Grow(1).MaxWidth(conversationColumnWidth+2*t.Space(4)).Padding(0, t.Space(4)).Children(func() {
+			switch {
+			case server.isDisconnected():
+				d.connectionBannerView(c, server)
+			case server.connectionState == runtimeclient.ConnectionConnected && open.openError != nil:
+				conv := open.tab.workspace.record
+				kit.Callout(c.Key("conversation-open-error"), kit.CalloutError, fmt.Sprintf(d.t("conversation.openFailed"), conversationTitle(conv)), open.openError.Error(), func() {
+					if kit.Button(c, d.t("retry")).Clicked() {
+						d.beginConversationReading(server, conv.ID, open.requestedSessionID, conv)
+					}
+				})
+			default:
+				kit.LoadingState(c, d.t("loading.history"), kit.LoadingStateOpt{Inline: true})
+			}
+		})
+	})
 }
 
-// sessionTabToolbar 绘制当前会话的标题、面包屑和可用操作。
-func (d *Desktop) sessionTabToolbar(c *ui.Context, tab *sessionTab) {
-	// 1. 只有主会话提供整条对话的操作。
-	isChild := d.isReadingChildSession(tab)
-	if isChild {
+// sessionTabTitle 绘制对话标题或子会话的面包屑。
+func (d *Desktop) sessionTabTitle(c *ui.Context, tab *sessionTab) {
+	// 1. 主会话的标题可行内编辑，子会话的面包屑可导航。
+	if d.isReadingChildSession(tab) {
 		d.sessionCrumbsView(tab, c)
 	} else {
 		d.conversationTitleView(tab, c)
 	}
+}
+
+// sessionTabActions 绘制会话及对话可用的操作。
+func (d *Desktop) sessionTabActions(c *ui.Context, tab *sessionTab, closeSession *kit.MenuItem) {
+	// 1. 单会话页头将子会话关闭和转出合入同一个菜单。
 	reload, detach := d.externalSessionActions(tab, tab.getSessionInfo().Session)
-	if detach != nil && kit.IconButtonTip(c.Key(detach.Title), detach.Icon, detach.Title).Disabled(detach.Disabled).Clicked() {
-		detach.OnSelect()
-	}
 	label := d.t("session.actions")
 	var menu []kit.MenuItem
 	if reload != nil {
 		menu = append(menu, *reload)
 	}
-	if !isChild && tab.workspace.record.ID != "" {
+	if detach != nil {
+		if closeSession != nil {
+			menu = append(menu, *detach)
+		} else if kit.IconButtonTip(c.Key(detach.Title), detach.Icon, detach.Title).Disabled(detach.Disabled).Clicked() {
+			detach.OnSelect()
+		}
+	}
+	if closeSession != nil {
+		menu = append(menu, *closeSession)
+	}
+	// 2. 主会话菜单还包含整条对话的操作。
+	if !d.isReadingChildSession(tab) && tab.workspace.record.ID != "" {
 		label = d.t("conversation.actions")
 		menu = append(menu, d.conversationMenuItems(tab, tab.workspace.server, tab.workspace.record, true)...)
 	}
@@ -915,17 +815,19 @@ func (d *Desktop) sessionTabToolbar(c *ui.Context, tab *sessionTab) {
 
 // sessionTabView 绘制指定会话的阅读内容和主会话的输入区。
 func (d *Desktop) sessionTabView(c *ui.Context, tab *sessionTab) {
-	// 1. 先绘制阅读区，再放置主会话的输入区。
-	open := d.opening
-	hasPage := tab.workspace.record.ID != ""
-	switch {
-	case hasPage:
-		d.itemsView(tab, c)
-	case open == nil:
-		d.newConversationEmptyView(tab, c)
-	case open.openError == nil:
-		kit.LoadingState(c, d.t("loading.history"), kit.LoadingStateOpt{})
-	}
+	// 1. 阅读区占用输入框以上的剩余空间，包括没有正文可画的错误状态。
+	ui.Column(c.Key("session-body")).Grow(1).MinHeight(0).Children(func() {
+		open := d.opening
+		switch {
+		case tab.workspace.record.ID != "":
+			d.itemsView(tab, c)
+		case open == nil:
+			d.newConversationEmptyView(tab, c)
+		case open.openError == nil || open.tab.workspace.server.isDisconnected():
+			kit.LoadingState(c, d.t("loading.history"), kit.LoadingStateOpt{})
+		}
+	})
+	// 2. 主会话的输入框位于阅读区下方。
 	if !d.isReadingChildSession(tab) {
 		d.composerView(tab, c)
 	}
@@ -962,11 +864,15 @@ func (d *Desktop) isReadingChildSession(tab *sessionTab) bool {
 
 // conversationTitleView 绘制标题栏左侧的对话标题：点击进入行内改名，Enter 保存、Esc 取消、失焦保存；新对话只显示文字。
 func (d *Desktop) conversationTitleView(tab *sessionTab, c *ui.Context) {
-	// 1. 新对话没有标题可改，只显示文字。
+	// 1. 首屏未就绪时，空工作台只显示新对话或所选对话的标题。
 	t := kit.GetTheme(c)
 	font := cmp.Or(d.preferences.TitleFont, t.Typography.Font)
 	if tab.workspace.record.ID == "" {
-		t.TextRole(ui.Text(c, d.t("new.conversation")), kit.TextUI).Font(font).SingleLine().Grow(1)
+		title := d.t("new.conversation")
+		if open := d.opening; open != nil {
+			title = conversationTitle(open.tab.workspace.record)
+		}
+		t.TextRole(ui.Text(c, title), kit.TextUI).Font(font).SingleLine().Grow(1)
 		return
 	}
 	// 2. 行内编辑：输入框占满标题位置，获得焦点后才开始判断失焦。
@@ -1309,9 +1215,12 @@ func (d *Desktop) newConversationPopover(c *ui.Context, anchor, composer ui.Elem
 		return
 	}
 	t := kit.GetTheme(c)
+	rightInset := t.Space(3)
+	if t.Style.ComposerStyle == kit.ComposerStyleFloating {
+		rightInset = 0
+	}
 	ui.PopoverBase(c, anchor, &d.workLocationPopoverOpen, func(panel ui.Element) {
-		panel.AttachTo(composer, ui.AnchorTopEnd, ui.AnchorBottomEnd).Margin(0, t.Space(3), t.Space(1), 0)
-		panel.Radius(t.Metrics.RadiusLarge).Padding(t.Space(1)).Background(t.Colors.Elevated).Border(1, t.Colors.Border)
+		kit.StylePopupPanel(c, panel).Padding(t.Space(1)).AttachTo(composer, ui.AnchorTopEnd, ui.AnchorBottomEnd).Margin(0, rightInset, t.Space(1), 0)
 		panel.Children(func() { d.newConversationFields(c) })
 	})
 }
@@ -1367,7 +1276,7 @@ func (d *Desktop) contextRingView(tab *sessionTab, c *ui.Context, info runtime.S
 			detail += "  (" + value + ")"
 		}
 	}
-	ring := kit.Button(c.Key(tab.getReadingTarget()), "").AlignItems(ui.Center).Label(d.t("context.usage")).Description(detail).Disabled(info.Session.ID == "")
+	ring := kit.GhostButton(c.Key(tab.getReadingTarget()), "").AlignItems(ui.Center).Label(d.t("context.usage")).Description(detail).Disabled(info.Session.ID == "")
 	ring.Children(func() {
 		if measured && usage.Window > 0 {
 			kit.ToolbarProgressRing(c, float32(ratio), kit.IconSizeDefault)
@@ -1584,17 +1493,6 @@ func getConversationGroup(updatedAt int64, now time.Time) string {
 	default:
 		return "group.earlier"
 	}
-}
-
-// getConversationSubtitle 返回侧栏对话的工作目录名与相对时间。
-func getConversationSubtitle(conv defs.Conversation, now time.Time, translate func(string) string) string {
-	// 1. 没有记录目录时只显示相对时间。
-	relative := formatRelativeTime(conv.UpdatedAt, now, translate)
-	_, directory := getWorkLocation(conv)
-	if directory == "" {
-		return relative
-	}
-	return filepath.Base(directory) + "  " + relative
 }
 
 // getConversationTooltip 返回侧栏对话行的悬停提示：完整目录；标题被截断时第一行是完整标题；两者都没有时为空串。

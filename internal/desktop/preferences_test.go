@@ -1,13 +1,14 @@
 package desktop
 
 import (
-	"github.com/VaalaCat/mygo-kit"
+	"encoding/json"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 
+	"github.com/VaalaCat/mygo-kit"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/egoist/mygo/ui"
 )
@@ -26,7 +27,7 @@ func TestPreferencesFailures(t *testing.T) {
 			if err := d.loadPreferences(); err == nil {
 				t.Fatal("bad preferences accepted")
 			}
-			d.preferences.Palette = "blue"
+			d.preferences.Palette = "neutral"
 			if err := d.savePreferences(); err == nil {
 				t.Fatal("bad file overwritten")
 			}
@@ -34,7 +35,7 @@ func TestPreferencesFailures(t *testing.T) {
 			if err != nil || string(data) != tt.content {
 				t.Fatalf("original changed: %s %v", data, err)
 			}
-			if d.preferences.Palette != "blue" {
+			if d.preferences.Palette != "neutral" {
 				t.Fatal("memory preference lost")
 			}
 		})
@@ -57,27 +58,57 @@ func TestPreferencesFailures(t *testing.T) {
 	})
 }
 
-// TestPalettePreferences 检查新安装使用 Zed，显式选择仍按用户偏好恢复。
-func TestPalettePreferences(t *testing.T) {
-	// 1. 各有效配色通过真实偏好文件读取，不引入隐式迁移。
-	for _, palette := range []string{"", "zed", "stone", "blue"} {
-		t.Run(palette, func(t *testing.T) {
-			d := testDesktop()
-			d.preferencesPath = filepath.Join(t.TempDir(), "preferences.json")
-			if palette != "" {
-				if err := os.WriteFile(d.preferencesPath, []byte(`{"palette":"`+palette+`"}`), 0600); err != nil {
-					t.Fatal(err)
-				}
+// TestAppearancePreferences 检查缺失和旧 ID 独立回退，有效组合及其他偏好保持不变。
+func TestAppearancePreferences(t *testing.T) {
+	for _, tt := range []struct{ name, appearanceJSON, style, palette string }{
+		{"missing", ``, "workbench", "one"},
+		{"empty", `,"style":"","palette":""`, "workbench", "one"},
+		{"zed", `,"palette":"zed"`, "workbench", "one"},
+		{"blue", `,"palette":"blue"`, "workbench", "one"},
+		{"mygo", `,"palette":"mygo"`, "workbench", "one"},
+		{"soft", `,"palette":"soft"`, "workbench", "one"},
+		{"sharp in palette", `,"style":"floating","palette":"sharp"`, "floating", "one"},
+		{"unknown style", `,"style":"future","palette":"stone"`, "workbench", "stone"},
+		{"unknown palette", `,"style":"sharp","palette":"future"`, "sharp", "one"},
+		{"valid pair", `,"style":"floating","palette":"crimson"`, "floating", "crimson"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "preferences.json")
+			d := Desktop{preferencesPath: path, preferences: defaultPreferences()}
+			if d.preferences.Style != "workbench" || d.preferences.Palette != "one" || d.preferences.Theme != "system" {
+				t.Fatalf("initial appearance = %q/%q/%q", d.preferences.Style, d.preferences.Palette, d.preferences.Theme)
+			}
+			// 1. 读取文件，只回退缺失或未知的外观项。
+			original := `{"language":"en","theme":"dark","body_font":"Noto Serif","workspace":{"sidebar_open":false,"sidebar_width":300},"active_server":"team","remote_servers":[{"id":"team","url":"wss://example.com/api/v1/openvaala"}]` + tt.appearanceJSON + `}`
+			if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+				t.Fatal(err)
 			}
 			if err := d.loadPreferences(); err != nil {
 				t.Fatal(err)
 			}
-			want := palette
-			if want == "" {
-				want = "zed"
+			p := d.preferences
+			if p.Style != tt.style || p.Palette != tt.palette || p.Language != "en" || p.Theme != "dark" || p.BodyFont != "Noto Serif" ||
+				p.Workspace.SidebarOpen || p.Workspace.SidebarWidth != 300 || p.ActiveServer != "team" || len(p.RemoteServers) != 1 || p.RemoteServers[0].ID != "team" {
+				t.Fatalf("loaded preferences = %+v", p)
 			}
-			if d.preferences.Palette != want {
-				t.Fatalf("palette=%q want=%q", d.preferences.Palette, want)
+			// 2. 加载时不重写文件；主动保存后可重新读取规范 ID。
+			data, err := os.ReadFile(path)
+			if err != nil || string(data) != original {
+				t.Fatalf("original changed: %s %v", data, err)
+			}
+			if err := d.savePreferences(); err != nil {
+				t.Fatal(err)
+			}
+			data, err = os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var saved map[string]json.RawMessage
+			if err := json.Unmarshal(data, &saved); err != nil {
+				t.Fatal(err)
+			}
+			if string(saved["style"]) != `"`+tt.style+`"` || string(saved["palette"]) != `"`+tt.palette+`"` {
+				t.Fatalf("saved style = %s, palette = %s", saved["style"], saved["palette"])
 			}
 		})
 	}

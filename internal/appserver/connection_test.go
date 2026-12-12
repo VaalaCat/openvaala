@@ -16,9 +16,104 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/hook"
 	"github.com/VaalaCat/openvaala/pkg/mcpclient"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
+	"github.com/VaalaCat/openvaala/pkg/skill"
 )
 
 const mcpTestConversationID defs.ConversationID = "00000000-0000-7000-8000-0000000000d1"
+
+// TestSkillsList 检查 Codex 在草稿和最近根 Thread 中都能读取 Skill 的启用状态。
+func TestSkillsList(t *testing.T) {
+	const conversationID defs.ConversationID = "00000000-0000-7000-8000-0000000000d2"
+	for _, tc := range []struct {
+		name         string
+		isRootLoaded bool
+		wantRequest  runtimeclient.GetSkillsRequest
+	}{
+		{
+			name: "draft",
+			wantRequest: runtimeclient.GetSkillsRequest{
+				AgentName: "assistant",
+				ExecutorSettings: defs.ExecutorSettings{
+					WorkspaceDirectories: map[string]string{defs.LocalExecutorID: "/workspace"},
+				},
+				IncludeDisabled: true,
+			},
+		},
+		{
+			name:         "root_thread",
+			isRootLoaded: true,
+			wantRequest: runtimeclient.GetSkillsRequest{
+				ConversationID:  conversationID,
+				IncludeDisabled: true,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. 构造草稿或已加载根 Thread 的 Codex 连接。
+			client := &fakeSkillsClient{}
+			connection := &appServerConnection{
+				client:        client,
+				agentName:     "assistant",
+				isLocalServer: true,
+				isInitialized: true,
+			}
+			if tc.isRootLoaded {
+				connection.lastLoadedRootThreadID = string(conversationID)
+				connection.loadedThreads = map[string]*connectionThread{
+					connection.lastLoadedRootThreadID: {conversationID: conversationID},
+				}
+			}
+			// 2. 检查请求范围以及 Codex 返回的启用和禁用项。
+			result, err := connection.handleRequest(t.Context(), codexMessage{
+				Method: "skills/list",
+				Params: json.RawMessage(`{"cwds":["/workspace"]}`),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(client.request, tc.wantRequest) {
+				t.Fatalf("GetSkills request = %+v, want %+v", client.request, tc.wantRequest)
+			}
+			want := codexSkillsListResult{Data: []codexSkillsListEntry{{
+				Cwd: "/workspace",
+				Skills: []codexSkillMetadata{
+					{
+						Name:    "enabled-skill",
+						Scope:   "user",
+						Enabled: true,
+					},
+					{
+						Name:  "disabled-skill",
+						Scope: "user",
+					},
+				},
+				Errors: []struct{}{},
+			}}}
+			if !reflect.DeepEqual(result, want) {
+				t.Fatalf("skills/list = %+v, want %+v", result, want)
+			}
+		})
+	}
+}
+
+// fakeSkillsClient 保存 Codex 的目录请求，并返回一种启用和一种禁用的 Skill。
+type fakeSkillsClient struct {
+	runtimeclient.Client
+	request runtimeclient.GetSkillsRequest
+}
+
+// GetSkills 记录查询范围和管理列表选项，返回测试目录。
+func (c *fakeSkillsClient) GetSkills(_ context.Context, request *runtimeclient.GetSkillsRequest) ([]skill.SkillInfo, error) {
+	// 1. 保存请求并返回不同开关状态的元数据。
+	c.request = *request
+	return []skill.SkillInfo{
+		{Name: "enabled-skill"},
+		{
+			Name:     "disabled-skill",
+			Disabled: true,
+		},
+	}, nil
+}
 
 // TestSetThreadNameNotifications 检查 thread/name/set 先回响应，成功时再发一次标题通知，失败时不发通知。
 func TestSetThreadNameNotifications(t *testing.T) {

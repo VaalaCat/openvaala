@@ -1,6 +1,11 @@
 import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
-import { type Locator, type Page, type WebSocket } from "@playwright/test"
+import {
+  type Locator,
+  type Page,
+  type WebSocket,
+  type WebSocketRoute,
+} from "@playwright/test"
 import type { ListConversationsResult } from "../src/lib/api/protocol.gen"
 import {
   chooseExternalModel,
@@ -1498,16 +1503,7 @@ test("projects, search, and recent conversations share two Runtime connections",
       await expect(page).toHaveURL(new RegExp(new URL(localHome).pathname))
       await expect(getComposer(page)).toHaveValue("仅在本机留下的草稿")
       await node.stopNode()
-      const offline = sidebar.getByText("studio 离线", { exact: true })
-      await expect(offline).toBeVisible()
-      const offlineX = await offline.evaluate((element) => {
-        const range = document.createRange()
-        range.selectNodeContents(element)
-        return range.getBoundingClientRect().left
-      })
-      expect(offlineX).toBe(40)
       await expect(localGroup).toBeVisible()
-      await capture("offline")
       await search.click()
       await popup.getByRole("textbox").fill("对话")
       await expect(popup.getByText("studio 离线，未搜索")).toBeVisible()
@@ -1633,59 +1629,217 @@ test("a serve without projects only shows an upgrade warning in server lists", a
   )
 })
 
-test("a checked server beyond the pool limit is explained in the list and search", async ({
+test("sidebar keeps cached project, conversation and running status when the only server disconnects", async ({
   page,
   fixture,
 }) => {
-  const attemptedURLs: string[] = []
-  page.on("websocket", (socket) => attemptedURLs.push(socket.url()))
-  const blockedPath = "/overflow-e2e"
+  let rpcSocket: WebSocketRoute | undefined
+  let disconnected = false
+  await page.routeWebSocket(/\/api\/v1\/openvaala/, (socket) => {
+    if (disconnected) return
+    rpcSocket = socket
+    socket.connectToServer()
+  })
+  await fixture.openApp(page)
+  const directory = path.join(
+    fixture.state.workspaceDirectory,
+    "cached-project"
+  )
+  await mkdir(directory, { recursive: true })
+  await page.getByRole("combobox", { name: "工作目录" }).fill(directory)
+  await page.keyboard.press("Escape")
+  await fixture.replies({ text: "保留运行状态", hold: true })
+  const title = "断线后仍可查看的对话"
+  await startConversationAtCurrentLocation(page, title)
+  await getNewConversationLink(page).click()
+  const sidebar = page.locator('[data-sidebar="sidebar"]:visible')
+  const projectHeader = project(page, "cached-project")
+  const row = sidebar.getByRole("link", { name: title, exact: true })
+
+  async function showView(view: string) {
+    await settings(page).click()
+    await page.getByRole("menuitemradio", { name: view }).click()
+    if (view === "按目录") {
+      await expect(projectHeader).toBeVisible()
+      if ((await projectHeader.getAttribute("aria-expanded")) === "false")
+        await projectHeader.click()
+    }
+    await expect(row).toBeVisible()
+    await expect(
+      row.locator("..").getByRole("img", { name: "运行中" })
+    ).toBeVisible()
+    await expect(sidebar.getByText("还没有对话", { exact: true })).toHaveCount(
+      0
+    )
+  }
+
+  // 1. 先让两种视图都加载并缓存内容，再断开网络。
+  for (const view of ["按目录", "按时间"]) await showView(view)
+  disconnected = true
+  await rpcSocket!.close()
+  const switcher = page.getByRole("button", { name: /已断开，正在重连$/ })
+  await expect(switcher).toBeVisible()
+
+  // 2. 离线仍能查看两种视图；展开服务器菜单核对断开标记。
+  for (const view of ["按时间", "按目录"]) await showView(view)
+  await switcher.click()
+  await expect(
+    page
+      .getByRole("menuitemradio", { checked: true })
+      .getByText("已断开", { exact: true })
+  ).toBeVisible()
+  const captureDir = process.env.SERVER_SWITCHER_SHOTS
+  if (captureDir) {
+    await mkdir(captureDir, { recursive: true })
+    await page.screenshot({
+      path: path.join(captureDir, "sidebar-offline.png"),
+      animations: "disabled",
+    })
+  }
+})
+
+test("server connection states appear in the switcher, not the conversation list", async ({
+  page,
+  fixture,
+}) => {
+  const startTime = new Date()
+  await page.clock.install({ time: startTime })
+  await page.clock.pauseAt(startTime)
+  await page.routeWebSocket(/\/slot-one\?/, () => {})
+  let deniedSocket: WebSocketRoute | undefined
+  await page.routeWebSocket(/\/slot-two\?/, (socket) => {
+    deniedSocket = socket
+  })
   await page.addInitScript(
-    ({ url, token, blockedPath }) => {
+    ({ url, token }) => {
       const base = url.replace(/^http/, "ws")
       const entries = [{ url: base + "/api/v1/openvaala", name: "本机", token }]
       for (const [name, path] of [
         ["第一候选", "/slot-one"],
         ["第二候选", "/slot-two"],
-        ["额外服务器", blockedPath],
+        ["额外服务器", "/overflow-e2e"],
       ])
         entries.push({ name, url: base + path, token: "" })
       localStorage.setItem("openvaala.servers", JSON.stringify(entries))
     },
-    { url: fixture.state.url, token: fixture.state.token, blockedPath }
+    { url: fixture.state.url, token: fixture.state.token }
   )
-  await page.goto(fixture.state.url + "/web/v1/")
-  const explanation = "额外服务器 未连接（最多同时连接 3 台）"
+  await page.goto(
+    fixture.state.url +
+      "/web/v1/#token=" +
+      encodeURIComponent(fixture.state.token)
+  )
+  await expect
+    .poll(
+      async () => {
+        await page.clock.runFor(16)
+        return !!deniedSocket && /\/web\/v1\/s\/[^/]+$/.test(page.url())
+      },
+      { intervals: [100] }
+    )
+    .toBe(true)
+  await deniedSocket!.close({ code: 4401 })
+  await page.clock.runFor(300)
   const sidebar = page.locator('[data-sidebar="sidebar"]:visible')
-  const notice = sidebar.getByText(explanation, { exact: true })
-  await expect(notice).toBeVisible()
-  const heading = sidebar.getByRole("heading", { name: "对话", exact: true })
-  const start = (locator: typeof notice) =>
-    locator.evaluate((element) => {
-      const range = document.createRange()
-      range.selectNodeContents(element)
-      return range.getBoundingClientRect().left
+  const control = page.getByRole("button", { name: / 已连接$/ })
+  const cases = [
+    {
+      server: "第一候选",
+      label: "连接中",
+      file: "connecting",
+      color: "var(--status-warning, var(--warning))",
+    },
+    {
+      server: "第二候选",
+      label: "已断开",
+      file: "disconnected",
+      color: "var(--status-neutral, var(--muted-foreground))",
+    },
+    {
+      server: "额外服务器",
+      label: "超出连接上限",
+      file: "over-limit",
+      color: "var(--status-neutral, var(--muted-foreground))",
+    },
+  ]
+  const captureDir = process.env.SERVER_SWITCHER_SHOTS
+  if (captureDir) await mkdir(captureDir, { recursive: true })
+  await control.click()
+  await page.clock.runFor(300)
+  const menu = page.getByRole("menu")
+  const host = new URL(fixture.state.url).host
+  const local = menu.getByRole("menuitemradio", { checked: true })
+  await expect(local).toHaveAccessibleDescription("已连接")
+  await expect(local.getByText("已连接", { exact: true })).toHaveCount(0)
+  const dotSelector = '[data-slot="status-dot"]'
+  const localDot = local.locator(dotSelector)
+  const headerDotStyle = await control.locator(dotSelector).evaluate((dot) => {
+    const { backgroundColor, width, height } = getComputedStyle(dot)
+    return { backgroundColor, width, height }
+  })
+  await expect(localDot).toHaveCSS(
+    "background-color",
+    headerDotStyle.backgroundColor
+  )
+  const disconnected = menu.getByText("已断开", { exact: true })
+  await expect(disconnected).toBeVisible()
+  const getTextStyle = (label: Locator) =>
+    label.evaluate((element) => {
+      const { color, fontSize, lineHeight, fontWeight } =
+        getComputedStyle(element)
+      return { color, fontSize, lineHeight, fontWeight }
     })
-  expect(await start(notice)).toBe(await start(heading))
-  await settings(page).click()
-  await expect(
-    page.getByRole("menuitemcheckbox", { name: "额外服务器", exact: true })
-  ).toBeChecked()
-  await page.keyboard.press("Escape")
-  await sidebar.getByRole("button", { name: "搜索对话" }).click()
-  const popup = page.getByRole("dialog", { name: "搜索对话" })
-  await popup.getByRole("textbox").fill("对话")
-  await expect(popup.getByText(explanation, { exact: true })).toBeVisible()
-  expect(attemptedURLs.some((url) => url.includes(blockedPath))).toBe(false)
-  await page.keyboard.press("Escape")
-  await settings(page).click()
-  await page.getByRole("menuitemcheckbox", { name: /^第二候选/ }).click()
-  await page.keyboard.press("Escape")
-  await expect(notice).toBeHidden()
-  await expect(
-    sidebar.getByText("额外服务器 离线", { exact: true })
-  ).toBeVisible()
-  expect(attemptedURLs.some((url) => url.includes(blockedPath))).toBe(true)
+  const offlineStyle = await getTextStyle(disconnected)
+  for (const { server, label, file, color } of cases) {
+    const row = menu.getByRole("menuitemradio", {
+      name: new RegExp(`^${server} .*${label}$`),
+    })
+    await expect(row).toBeVisible()
+    const dot = row.locator(dotSelector)
+    const expectedColor = await dot.evaluate((element, color) => {
+      const probe = document.createElement("span")
+      probe.style.backgroundColor = color
+      element.append(probe)
+      const background = getComputedStyle(probe).backgroundColor
+      probe.remove()
+      return background
+    }, color)
+    await expect(dot).toHaveCSS("background-color", expectedColor)
+    await expect(dot).toHaveCSS("width", headerDotStyle.width)
+    await expect(dot).toHaveCSS("height", headerDotStyle.height)
+    const [dotBox, nameBox, hostBox] = await Promise.all([
+      dot.boundingBox(),
+      row.getByText(server, { exact: true }).boundingBox(),
+      row.getByText(host, { exact: true }).boundingBox(),
+    ])
+    expect(dotBox!.x + dotBox!.width).toBeLessThan(nameBox!.x)
+    expect(nameBox!.x).toBe(hostBox!.x)
+    expect(await getTextStyle(row.getByText(label, { exact: true }))).toEqual(
+      offlineStyle
+    )
+    await expect(
+      sidebar.getByText(
+        new RegExp(`${server}.*(?:离线|连接中|已断开|未连接|连接上限)`)
+      )
+    ).toHaveCount(0)
+    if (captureDir) {
+      await row.focus()
+      await page.screenshot({
+        path: path.join(captureDir, `${file}.png`),
+        animations: "disabled",
+      })
+    }
+  }
+  await local.hover()
+  await expect(localDot).toHaveCSS(
+    "background-color",
+    headerDotStyle.backgroundColor
+  )
+  if (captureDir)
+    await page.screenshot({
+      path: path.join(captureDir, "hover.png"),
+      animations: "disabled",
+    })
 })
 
 function sidebarIconBackground(button: Locator) {

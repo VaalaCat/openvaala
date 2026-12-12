@@ -2,11 +2,13 @@ package config
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"net"
@@ -39,6 +41,20 @@ type ConfigFiles struct {
 func NewConfigFiles(opt *LoadConfigOpt) *ConfigFiles {
 	// 1. 复制参数，之后的读写都用同一个路径和 flag。
 	return &ConfigFiles{opt: *opt}
+}
+
+// SetSkillDisabled 保存 skill 的禁用状态并重新装配运行定义。
+func (f *ConfigFiles) SetSkillDisabled(ctx context.Context, name string, isDisabled bool) (*runtime.Definitions, error) {
+	// 1. 写入 skills.disabled，保留改动前的文件。
+	original, err := writeSkillDisabled(&f.opt, name, isDisabled)
+	if err != nil {
+		return nil, err
+	}
+	// 2. 重新装配运行定义；改动后装配失败时恢复原文件。
+	if original == nil {
+		return f.Reload(ctx)
+	}
+	return f.reloadOrRestore(ctx, original)
 }
 
 // GetAgent 按名读取可编辑的 Agent 定义；default 没有文件时返回内置定义。
@@ -942,6 +958,145 @@ func setPluginDisabledContent(content []byte, name string, isDisabled bool) ([]b
 		return nil, false, err
 	}
 	return edited, true, nil
+}
+
+// SetSkillDisabled 保存 skill 的禁用状态并校验配置，返回配置是否有变化。
+func SetSkillDisabled(opt *LoadConfigOpt, name string, isDisabled bool) (bool, error) {
+	// 1. 写入 skills.disabled；没改文件时直接返回。
+	original, err := writeSkillDisabled(opt, name, isDisabled)
+	if err != nil || original == nil {
+		return false, err
+	}
+	// 2. 加载配置；校验失败时恢复原文件。
+	if _, err := LoadConfig(opt); err != nil {
+		return false, errors.Join(err, original.restore())
+	}
+	return true, nil
+}
+
+// writeSkillDisabled 编辑并原子写入禁用列表；没改文件时返回 nil。
+func writeSkillDisabled(opt *LoadConfigOpt, name string, isDisabled bool) (*originalFile, error) {
+	// 1. 校验参数并读取原文件。
+	if opt == nil {
+		return nil, errors.New("configuration options are required")
+	}
+	if strings.TrimSpace(name) == "" {
+		return nil, errors.New("name is required")
+	}
+	path, err := GetConfigPath(opt.Home, opt.Path)
+	if err != nil {
+		return nil, err
+	}
+	original, err := readOriginalFile(path)
+	if err != nil {
+		return nil, err
+	}
+	// 2. 只改 skills.disabled；列表没有变化时不写文件。
+	content, err := editSkillDisabledContent(original.content, name, isDisabled)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if content == nil {
+		return nil, nil
+	}
+	if err := writeFileAtomic(path, content); err != nil {
+		return nil, err
+	}
+	return original, nil
+}
+
+// editSkillDisabledContent 修改 YAML 中的禁用列表，没改动时返回 nil。
+func editSkillDisabledContent(content []byte, name string, isDisabled bool) ([]byte, error) {
+	// 1. 读取单份 YAML 文档，缺少配置时新建空节点。
+	var document yaml.Node
+	decoder := yaml.NewDecoder(bytes.NewReader(content))
+	if err := decoder.Decode(&document); err == nil {
+		var extra yaml.Node
+		if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+			return nil, errors.New("expected one YAML document")
+		}
+	} else if !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	hasNoNode := document.Kind == 0
+	if hasNoNode {
+		document = yaml.Node{
+			Kind:    yaml.DocumentNode,
+			Content: []*yaml.Node{{}},
+		}
+	}
+	root := document.Content[0]
+	if root.Kind != 0 && root.Kind != yaml.MappingNode && root.Tag != "!!null" {
+		return nil, errors.New("configuration must be a mapping")
+	}
+	toBlockMapping(root)
+	skills := getOrAddMappingEntry(root, "skills")
+	if skills.Kind != 0 && skills.Kind != yaml.MappingNode && skills.Tag != "!!null" {
+		return nil, errors.New("skills must be a mapping")
+	}
+	toBlockMapping(skills)
+	disabled := getOrAddMappingEntry(skills, "disabled")
+	if disabled.Kind != 0 && disabled.Kind != yaml.SequenceNode && disabled.Tag != "!!null" {
+		return nil, errors.New("skills.disabled must be a sequence")
+	}
+	// 2. 按完整名称增删，保留未删项的节点，排序并去重。
+	items := slices.Clone(disabled.Content)
+	matchesName := func(item *yaml.Node) bool { return getYAMLScalarValue(item) == name }
+	if isDisabled {
+		if !slices.ContainsFunc(items, matchesName) {
+			items = append(items, &yaml.Node{
+				Kind:  yaml.ScalarNode,
+				Tag:   "!!str",
+				Value: name,
+			})
+		}
+	} else {
+		items = slices.DeleteFunc(items, matchesName)
+	}
+	slices.SortStableFunc(items, func(a, b *yaml.Node) int {
+		return strings.Compare(getYAMLScalarValue(a), getYAMLScalarValue(b))
+	})
+	items = slices.CompactFunc(items, func(a, b *yaml.Node) bool {
+		return getYAMLScalarValue(a) == getYAMLScalarValue(b)
+	})
+	if slices.Equal(items, disabled.Content) && (len(items) > 0 || disabled.Kind == 0) {
+		return nil, nil
+	}
+	// 3. 写回列表，或在清空后删除键；只有注释的文件保留原注释。
+	if len(items) == 0 {
+		for index := 0; index < len(skills.Content); index += 2 {
+			if skills.Content[index+1] != disabled {
+				continue
+			}
+			// 保留 YAML 解析时挂在 disabled 键上的段落尾注释。
+			if footer := skills.Content[index].FootComment; footer != "" {
+				var comment *string
+				switch {
+				case index > 0:
+					comment = &skills.Content[index-2].FootComment
+					*comment = strings.TrimPrefix(*comment+"\n"+footer, "\n")
+				case index+2 < len(skills.Content):
+					comment = &skills.Content[index+2].HeadComment
+					*comment = strings.TrimSuffix(footer+"\n"+*comment, "\n")
+				default:
+					skills.FootComment = strings.TrimSuffix(footer+"\n"+skills.FootComment, "\n")
+				}
+			}
+			skills.Content = slices.Delete(skills.Content, index, index+2)
+			break
+		}
+	} else {
+		disabled.Kind, disabled.Tag, disabled.Value = yaml.SequenceNode, "!!seq", ""
+		disabled.Content = items
+	}
+	edited, err := encodeYAML(&document)
+	if err != nil || !hasNoNode {
+		return edited, err
+	}
+	if len(content) > 0 && content[len(content)-1] != '\n' {
+		content = append(slices.Clone(content), '\n')
+	}
+	return slices.Concat(content, edited), nil
 }
 
 // InitConfig 创建缺少的配置文件和 Agent、模型、插件目录，返回配置文件路径。

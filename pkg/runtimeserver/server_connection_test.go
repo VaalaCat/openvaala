@@ -137,7 +137,7 @@ func TestServerConnectionProtocol(t *testing.T) {
 			},
 		},
 		{
-			// 目录请求阻塞时连接继续处理 ping 和 pong；放行后原请求正常返回。
+			// 目录请求阻塞时连接继续回复协议心跳；放行后原请求正常返回。
 			name:      "slow_request_keeps_answering_pings",
 			configure: func(opt *runtimeserver.RuntimeServerOpt) { opt.ModelCatalog = slowCatalog },
 			run: func(t *testing.T, client *testClient) {
@@ -148,11 +148,9 @@ func TestServerConnectionProtocol(t *testing.T) {
 				case <-time.After(5 * time.Second):
 					t.Fatal("catalog/providers/list did not reach the model catalog")
 				}
-				pingCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-				err := client.conn.Ping(pingCtx)
-				cancel()
-				if err != nil {
-					t.Fatalf("ping while a request is blocked = %v, want a pong", err)
+				client.sendRaw(t, `{"id":"ping","method":"server/ping","params":{}}`)
+				if response := client.nextResponse(t); response.Error != nil || string(response.ID) != `"ping"` || string(response.Result) != `{}` {
+					t.Fatalf("ping response while a request is blocked = %+v", response)
 				}
 				close(slowCatalog.release)
 				if response := client.nextResponse(t); response.Error != nil || string(response.ID) != `"slow"` {

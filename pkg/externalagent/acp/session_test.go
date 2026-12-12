@@ -268,46 +268,64 @@ func TestACPReplayMessage(t *testing.T) {
 		Content:     []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: body}}},
 	})
 	userExample := "For example:\n\n" + agentMessage
+	type replayMessage struct {
+		body         string
+		sender       *defs.AgentSender
+		notification *defs.SubagentNotification
+	}
+	completed := prompt.FormatSubagentNotification(senderID, notification, []string{body})
+	secondNotification := defs.SubagentNotification{SourceTurnID: defs.NewTurnID(), Status: defs.TurnStatusCompleted}
 	for _, test := range []struct {
-		name, text, wantBody string
-		sender               *defs.AgentSender
-		notification         *defs.SubagentNotification
+		name   string
+		chunks []string
+		want   []replayMessage
 	}{
-		{"completion", prompt.FormatSubagentNotification(senderID, notification, []string{body}), body, &notificationSender, &notification},
-		{"agent message", agentMessage, body, &childSender, nil},
-		{"user with session info", body + "\n\n" + prompt.FormatSessionInfo(defs.Session{ID: defs.NewSessionID()}), body, nil, nil},
-		{"user quotes agent markup", userExample, userExample, nil, nil},
+		{"completion", []string{completed[:3], completed[3:]}, []replayMessage{{body, &notificationSender, &notification}}},
+		{"agent message", []string{agentMessage[:3], agentMessage[3:]}, []replayMessage{{body, &childSender, nil}}},
+		{"claude batch of agent messages", []string{agentMessage, "\n\n" + completed, "\n\n" + prompt.FormatSubagentNotification(senderID, secondNotification, []string{"another result"})},
+			[]replayMessage{{body, &childSender, nil}, {body, &notificationSender, &notification}, {"another result", &notificationSender, &secondNotification}}},
+		{"user with session info", []string{body, "\n\n" + prompt.FormatSessionInfo(defs.Session{ID: defs.NewSessionID()})}, []replayMessage{{body: body}}},
+		{"user quotes agent markup", []string{userExample}, []replayMessage{{body: userExample}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			events := make(chan externalagent.ExternalSessionEvent, 2)
+			events := make(chan externalagent.ExternalSessionEvent, len(test.chunks))
 			session := &acpAgentSession{ctx: t.Context(), events: events, replaying: true}
-			// 1. 从两段 ACP 通知重组完整消息。
-			for _, text := range []string{test.text[:3], test.text[3:]} {
+			// 1. 从同一条回放输入的 ACP 通知重组消息。
+			messageID := "replay-input"
+			for _, text := range test.chunks {
 				notification := sdk.SessionNotification{Update: sdk.SessionUpdate{UserMessageChunk: &sdk.SessionUpdateUserMessageChunk{
-					SessionUpdate: "user_message_chunk", Content: sdk.TextBlock(text),
+					SessionUpdate: "user_message_chunk", MessageId: &messageID, Content: sdk.TextBlock(text),
 				}}}
 				if err := session.SessionUpdate(t.Context(), notification); err != nil {
 					t.Fatal(err)
 				}
 			}
 			session.flushChunk(defs.ReasoningCompleted)
-			if len(events) != 1 {
-				t.Fatalf("got %d events, want one complete message", len(events))
+			if len(events) != len(test.want) {
+				t.Fatalf("got %d events, want %d complete messages", len(events), len(test.want))
 			}
-			message := (<-events).(*externalagent.ExternalAgentStreamEvent).Event.Item.Message
-			if len(message.Content) != 1 || message.Content[0].Text.Text != test.wantBody {
-				t.Fatalf("body = %+v", message.Content)
-			}
-			if test.sender == nil {
-				if message.From.Kind != defs.IdentityUser || message.AgentSender != nil || message.SubagentNotification != nil {
-					t.Fatalf("user message = %+v", message)
+			ids := make(map[defs.ItemID]bool)
+			for index, want := range test.want {
+				event := (<-events).(*externalagent.ExternalAgentStreamEvent).Event
+				if event.ItemIndex != index || ids[event.Item.ID] {
+					t.Fatalf("unexpected item index or repeated ID: %d, %s", event.ItemIndex, event.Item.ID)
 				}
-				return
-			}
-			if message.From.Kind != defs.IdentityAgent || message.From.ID != string(senderID) ||
-				message.AgentSender == nil || *message.AgentSender != *test.sender ||
-				!reflect.DeepEqual(message.SubagentNotification, test.notification) {
-				t.Fatalf("agent message = %+v", message)
+				ids[event.Item.ID] = true
+				message := event.Item.Message
+				if len(message.Content) != 1 || message.Content[0].Text.Text != want.body {
+					t.Fatalf("body = %+v", message.Content)
+				}
+				if want.sender == nil {
+					if message.From.Kind != defs.IdentityUser || message.AgentSender != nil || message.SubagentNotification != nil {
+						t.Fatalf("user message = %+v", message)
+					}
+					continue
+				}
+				if message.From.Kind != defs.IdentityAgent || message.From.ID != string(senderID) ||
+					!reflect.DeepEqual(message.AgentSender, want.sender) ||
+					!reflect.DeepEqual(message.SubagentNotification, want.notification) {
+					t.Fatalf("agent message = %+v", message)
+				}
 			}
 		})
 	}

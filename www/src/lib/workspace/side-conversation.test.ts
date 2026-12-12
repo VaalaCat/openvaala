@@ -5,7 +5,6 @@ import type { ViewItem } from "../api/conversation-items"
 import type { Item } from "../api/protocol.gen"
 import type { ItemRow, MessageRow } from "../item-renderers"
 import {
-  createItemID,
   getSideConversationRows,
   getSideConversationTitle,
 } from "./side-conversation"
@@ -92,17 +91,4 @@ test("rows start at the turn containing the boundary item", () => {
   for (const { name, boundary, want } of cases)
     assert.deepEqual(getSideConversationRows(rows, boundary), want, name)
   assert.deepEqual(getSideConversationRows([], "boundary"), [])
-})
-
-test("item IDs are time ordered UUID v7", () => {
-  const before = Date.now()
-  const id = createItemID()
-  const after = Date.now()
-  assert.match(
-    id,
-    /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-  )
-  const timestamp = parseInt(id.replaceAll("-", "").slice(0, 12), 16)
-  assert.ok(timestamp >= before && timestamp <= after, id)
-  assert.notEqual(createItemID(), createItemID())
 })

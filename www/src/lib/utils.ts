@@ -85,3 +85,23 @@ export function formatByteSize(bytes: number, language: string): string {
 export function formatModelRef(ref: ModelRef): string {
   return ref.provider_id + "/" + ref.model_id
 }
+
+// 生成按时间排序的 UUID；普通 HTTP 页面也可使用。
+export function createTimeOrderedUUID(): string {
+  // 1. 前 48 位是毫秒时间，其余随机，再写入版本和变体。
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  const now = Date.now()
+  for (let index = 0; index < 6; index++)
+    bytes[index] = Math.floor(now / 2 ** (8 * (5 - index))) % 256
+  bytes[6] = (bytes[6] & 0x0f) | 0x70
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  // 2. 按 8-4-4-4-12 写成字符串。
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0"))
+  return [
+    hex.slice(0, 4).join(""),
+    hex.slice(4, 6).join(""),
+    hex.slice(6, 8).join(""),
+    hex.slice(8, 10).join(""),
+    hex.slice(10).join(""),
+  ].join("-")
+}

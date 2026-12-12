@@ -103,7 +103,7 @@ func (r *runtimeImpl) GetGitStatus(ctx context.Context, p *GitStatusParams) (*Gi
 	if p.Location.Path != "" {
 		return nil, errors.New("git/status requires an empty path")
 	}
-	file, ctx, release, err := r.borrowSessionFile(ctx, p.Location)
+	file, ctx, release, err := r.borrowSessionFile(ctx, p.Location, false)
 	if err != nil {
 		return nil, err
 	}

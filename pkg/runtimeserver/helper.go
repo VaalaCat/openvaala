@@ -259,14 +259,16 @@ func newNotificationTarget(key subscriptionKey, sessionID defs.SessionID) runtim
 
 // getSkillRequest 绑定会话身份，操作者使用显式查询范围。
 func getSkillRequest(caller *sessionCaller, params runtimeprotocol.ListSkillsParams) *runtime.GetSkillsRequest {
+	// 1. 会话令牌只查询绑定 Session 的启用目录。
 	if caller != nil {
 		return &runtime.GetSkillsRequest{
 			ConversationID: caller.conversationID, SourceSessionID: caller.sessionID, Query: params.Query,
 		}
 	}
+	// 2. 操作者可以在请求范围内查询禁用项。
 	return &runtime.GetSkillsRequest{
 		ConversationID: params.ConversationID, AgentName: params.AgentName,
-		ExecutorSettings: params.ExecutorSettings, Query: params.Query,
+		ExecutorSettings: params.ExecutorSettings, Query: params.Query, IncludeDisabled: params.IncludeDisabled,
 	}
 }
 

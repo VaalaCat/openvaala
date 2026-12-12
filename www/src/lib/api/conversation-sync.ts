@@ -7,7 +7,10 @@ import {
   type WritableAtom,
 } from "nanostores"
 import { recordConversationResult } from "../conversation-results"
-import { invalidateForNotification } from "../query/invalidation"
+import {
+  invalidateAfterConversationReconfigured,
+  invalidateForNotification,
+} from "../query/invalidation"
 import { RpcError, rpcConnectionLostCode } from "../rpc-error"
 import {
   applyItemDelta,
@@ -20,6 +23,7 @@ import type {
   SubscribeSessionResult,
   Content,
   ConversationID,
+  InputID,
   Item,
   ItemEventParams,
   LoggedItem,
@@ -221,10 +225,16 @@ export class ConversationSync {
       this.startSync(true)
   }
 
-  // 提交输入；队列只由服务端订阅更新。
-  async submitInput(content: Content[], mode: SessionInputMode): Promise<void> {
+  // 按草稿编号提交输入；队列只由服务端订阅更新。
+  async submitInput(
+    content: Content[],
+    mode: SessionInputMode,
+    inputID: InputID
+  ): Promise<void> {
+    // 1. 把草稿编号和本次发送的内容一起交给服务器。
     await this.connection.call("conversation/submitInput", {
       conversation_id: this.conversationID,
+      input_id: inputID,
       mode,
       content,
     })
@@ -515,6 +525,16 @@ export class ConversationSync {
       params.session_id !== this.followedSessionID
     )
       return
+    if (
+      notification.method === "subscription/closed" &&
+      params.subscription === "conversation" &&
+      notification.params.reason === "conversation reconfigured"
+    )
+      invalidateAfterConversationReconfigured(
+        this.queryClient,
+        this.connection.getServerID(),
+        this.conversationID
+      )
     // 2. 同步期间暂存；subscription/closed 是同步时退订引起的，删掉同一种订阅暂存的通知，不重新同步。
     if (this.$syncState.get() === "syncing") {
       if (

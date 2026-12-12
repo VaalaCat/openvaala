@@ -214,7 +214,7 @@ func (d *Desktop) executorsSettingsView(c *ui.Context) {
 				if isBuiltin {
 					source = d.t("source.builtin")
 				}
-				d.settingsItemView(c, "executor:"+exec.ID, exec.ID, exec.Description, source, exec, func() {
+				d.settingsItemView(c, "executor:"+exec.ID, exec.ID, exec.Description, source, exec, false, nil, func() {
 					if exec.WorkspaceDirectory != "" {
 						kit.Facts(c, kit.Fact{Label: d.t("workspace.directory"), Value: exec.WorkspaceDirectory})
 					}

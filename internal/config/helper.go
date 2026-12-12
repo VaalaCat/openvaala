@@ -276,6 +276,15 @@ func deleteMappingEntry(mapping *yaml.Node, key string) {
 	}
 }
 
+// getYAMLScalarValue 返回标量的值；别名取其引用的节点值。
+func getYAMLScalarValue(node *yaml.Node) string {
+	// 1. 读取标量或其别名目标的值。
+	if node.Kind == yaml.AliasNode {
+		return node.Alias.Value
+	}
+	return node.Value
+}
+
 // getProviderProtocol 把 Provider 协议名换成规范写法，返回是否支持。
 func getProviderProtocol(name string) (llmkit.Protocol, bool) {
 	// 1. openai-responses 换成规范写法，再匹配 OpenAI Chat、OpenAI Responses 或 Claude。

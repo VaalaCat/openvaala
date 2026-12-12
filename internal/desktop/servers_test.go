@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -8,6 +9,129 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/world"
 	"github.com/egoist/mygo/ui"
 )
+
+// TestServerMenusInShortWindow 检查菜单在触发器上下的滚动、焦点和末尾操作。
+func TestServerMenusInShortWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		sidebar   bool
+		bottom    bool
+		long      bool
+		lastFocus bool
+	}{
+		{name: "switch-above", bottom: true, long: true},
+		{name: "switch-selected-at-end", long: true, lastFocus: true},
+		{name: "switch-short"},
+		{name: "display-below", sidebar: true, long: true},
+		{name: "display-above", sidebar: true, bottom: true, long: true},
+		{name: "display-short", sidebar: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. 把同一个菜单触发器放在窗口顶部或底部。
+			d := testDesktop()
+			d.preferences.Language = "en"
+			d.profileID = localServerID
+			const triggerLabel = "Open test menu"
+			const archiveLabel = "Show archived projects"
+			first, action := d.t("server.local"), d.t("server.manage.ellipsis")
+			if tc.sidebar {
+				first, action = archiveLabel, d.t("sidebar.order.reset")
+				d.preferences.ProjectManualOrder = []string{"workspace"}
+			}
+			lastProfile := ""
+			if tc.long {
+				for i := range 22 {
+					id := "node-" + strconv.Itoa(i)
+					lastProfile = "Server " + strconv.Itoa(i)
+					d.preferences.RemoteServers = append(d.preferences.RemoteServers, remoteServer{ID: id, Name: lastProfile, URL: "wss://" + id + ".example"})
+					d.preferences.HiddenServers = append(d.preferences.HiddenServers, id)
+				}
+				if tc.lastFocus {
+					d.profileID = d.preferences.RemoteServers[len(d.preferences.RemoteServers)-1].ID
+				}
+			}
+			const height = 330
+			tester := ui.NewTester(func(c *ui.Context) {
+				d.applyAppearance(c)
+				column := ui.Column(c).Fill().AlignItems(ui.Start).Padding(8)
+				if tc.bottom {
+					column.Justify(ui.End)
+				}
+				column.Children(func() {
+					trigger := ui.Button(c, triggerLabel)
+					if tc.sidebar {
+						d.sidebarDisplayMenu(c, trigger, archiveLabel)
+					} else {
+						d.serverMenuView(c, trigger)
+					}
+				})
+			}, 520, height)
+			if err := tester.Click(triggerLabel); err != nil {
+				t.Fatal(err)
+			}
+			trigger, _ := tester.Find(triggerLabel)
+			assertVisible := func(label string) ui.Rect {
+				t.Helper()
+				r, ok := tester.Find(label)
+				if !ok || r.H < 24 || r.Y < 0 || r.Y+r.H > height ||
+					tc.bottom && r.Y+r.H > trigger.Y || !tc.bottom && r.Y < trigger.Y+trigger.H {
+					t.Fatalf("%q is not fully visible on the expected side: row=%+v trigger=%+v", label, r, trigger)
+				}
+				return r
+			}
+
+			// 2. 打开时显示聚焦行；长菜单用滚轮或方向键找到末尾。
+			focus := first
+			if tc.lastFocus {
+				focus = lastProfile
+			}
+			focusBounds := assertVisible(focus)
+			if !tester.Focused(focus) {
+				t.Fatalf("opening did not focus %q", focus)
+			}
+			if tc.long {
+				if !tc.lastFocus {
+					if tail, _ := tester.Find(lastProfile); tail.H > 0 {
+						t.Fatalf("last profile shown before scrolling: %+v", tail)
+					}
+					x, y := focusBounds.X+focusBounds.W/2, focusBounds.Y+focusBounds.H/2
+					for range 12 {
+						tester.Scroll(x, y, 0, 120)
+					}
+					assertVisible(lastProfile)
+				}
+				tester.Key(0, ui.KeyEnd)
+				if !tester.Focused(action) {
+					t.Fatalf("End did not focus %q", action)
+				}
+			} else {
+				// 3. 短菜单的末项之后是窗口内容，点击可关闭菜单。
+				if tc.sidebar {
+					assertVisible(d.t("server.local"))
+					if err := tester.Click(d.t("server.local")); err != nil {
+						t.Fatal(err)
+					}
+					if len(d.preferences.HiddenServers) != 0 {
+						t.Fatal("the only visible server was hidden")
+					}
+				}
+				tail := assertVisible(action)
+				tester.ClickAt(tail.X+tail.W/2, tail.Y+tail.H+12)
+				if tester.HasText(action) {
+					t.Fatal("short menu did not shrink to its content")
+				}
+				return
+			}
+
+			// 4. 最后一项可以执行，真正进入管理窗口或清空手动排序。
+			assertVisible(action)
+			tester.Key(0, ui.KeyEnter)
+			if tc.sidebar && len(d.preferences.ProjectManualOrder) != 0 || !tc.sidebar && !d.serversDialogOpen {
+				t.Fatalf("action %q did not run", action)
+			}
+		})
+	}
+}
 
 // TestServerMenuWorldRoute 检查同一台服务器断开并重连时，状态提示和切换菜单显示本次连接路径。
 func TestServerMenuWorldRoute(t *testing.T) {

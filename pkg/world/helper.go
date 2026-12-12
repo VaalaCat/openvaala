@@ -10,9 +10,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
@@ -20,6 +22,29 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
 )
+
+// getRelayCandidates 按目标公钥选择实例；没有发现实例时直接使用入口。
+func getRelayCandidates(entryURL string, instances []string, peerKey []byte) []PeerRoute {
+	// 1. 实例按得分入队，没有公开列表的入口视为单实例。
+	selected := selectRelayInstances(instances, peerKey)
+	if len(selected) == 0 {
+		selected = []string{entryURL}
+	}
+	candidates := make([]PeerRoute, 0, len(selected))
+	for _, instance := range selected {
+		candidates = append(candidates, PeerRoute{
+			URL:        instance,
+			RelayEntry: entryURL,
+		})
+	}
+	return candidates
+}
+
+// getRelayReconnectDelay 返回基础退避 50% 到 100% 的随机等待时长。
+func getRelayReconnectDelay(delay time.Duration) time.Duration {
+	// 1. 从后半段区间取值。
+	return delay/2 + rand.N(delay/2)
+}
 
 func readWorldMessage(ctx context.Context, channel SecureChannel) (wireMessage, error) {
 	var message wireMessage
@@ -139,9 +164,38 @@ type worldError struct{ code, text string }
 
 func (e *worldError) Error() string { return e.text }
 
+// Error 返回包含完整地址和底层错误链的诊断文本。
+func (e *PeerDialError) Error() string {
+	// 1. 拼出目标和每条线路的原始诊断。
+	var text strings.Builder
+	fmt.Fprintf(&text, "cannot reach %s: direct addresses and all relays are unreachable", e.Target)
+	for _, failure := range e.Failures {
+		if failure.Route.RelayEntry == "" {
+			fmt.Fprintf(&text, "\ndirect %s: %v", failure.Route.URL, failure.Err)
+		} else {
+			fmt.Fprintf(&text, "\nrelay %s via %s: %v", failure.Route.URL, failure.Route.RelayEntry, failure.Err)
+		}
+	}
+	return text.String()
+}
+
+// Unwrap 返回各次拨号的底层错误。
+func (e *PeerDialError) Unwrap() []error {
+	// 1. 保留各条线路供 errors.Is 和 errors.As 查询。
+	errs := make([]error, 0, len(e.Failures))
+	for _, failure := range e.Failures {
+		errs = append(errs, failure.Err)
+	}
+	return errs
+}
+
 // ErrorCode 返回 World 请求的错误码。
 func ErrorCode(err error) string {
 	// 1. 提取调用方可以判断的错误码。
+	var dialError *PeerDialError
+	if errors.As(err, &dialError) {
+		return "world_target_unreachable"
+	}
 	var e *worldError
 	if errors.As(err, &e) {
 		return e.code

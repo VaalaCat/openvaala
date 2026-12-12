@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -27,8 +28,8 @@ type Relay struct {
 	stopped     chan struct{}
 }
 
-// ChannelFrameLimit 包含 32 MiB 明文、序号和 GCM 认证标签。
-const ChannelFrameLimit = (32 << 20) + 8 + 16
+// ChannelFrameLimit 包含 32 MiB 明文、编码标记、序号和 GCM 认证标签。
+const ChannelFrameLimit = (32 << 20) + 1 + 8 + 16
 
 var relayPairTimeout = 10 * time.Second
 
@@ -108,23 +109,41 @@ func (r *Relay) Run(ctx context.Context) error {
 
 func relayKey(key []byte) string { return base64.RawURLEncoding.EncodeToString(key) }
 
-func (r *Relay) attach(key []byte, attachment relayAttachment) {
-	if previous, ok := r.attachments.Swap(relayKey(key), attachment); ok && previous.independent {
-		previous.socket.CloseNow()
+// attach 登记一条挂靠，主动关闭被替换的独立连接。
+func (r *Relay) attach(ctx context.Context, key []byte, attachment relayAttachment) {
+	// 1. 记录新接入或替换，独立 socket 由 relay 关闭。
+	target := relayKey(key)
+	logger := telemetry.GetLogger(ctx)
+	if previous, replaced := r.attachments.Swap(target, attachment); replaced {
+		logger.Info("relay attachment replaced", "target", target)
+		if previous.independent {
+			previous.socket.CloseNow()
+		}
+	} else {
+		logger.Info("relay attachment accepted", "target", target)
 	}
 }
 
-func (r *Relay) detach(key []byte, socket *websocket.Conn) {
-	r.attachments.DeleteIf(relayKey(key), func(attached relayAttachment) bool { return attached.socket == socket })
+// detach 移除已经结束且未被替换的挂靠。
+func (r *Relay) detach(ctx context.Context, key []byte, socket *websocket.Conn) {
+	// 1. 仅在实际移除时记录断开。
+	target := relayKey(key)
+	if r.attachments.DeleteIf(target, func(attached relayAttachment) bool { return attached.socket == socket }) {
+		telemetry.GetLogger(ctx).Info("relay attachment closed", "target", target)
+	}
 }
 
 // revokeMember 结束被吊销成员在域内模式下的挂靠。
-func (r *Relay) revokeMember(key []byte) {
+func (r *Relay) revokeMember(ctx context.Context, key []byte) {
 	if r.domain == nil {
 		return
 	}
-	if attachment, ok := r.attachments.LoadAndDelete(relayKey(key)); ok && attachment.independent {
-		attachment.socket.CloseNow()
+	target := relayKey(key)
+	if attachment, ok := r.attachments.LoadAndDelete(target); ok {
+		telemetry.GetLogger(ctx).Info("relay attachment closed", "target", target, "reason", "member revoked")
+		if attachment.independent {
+			attachment.socket.CloseNow()
+		}
 	}
 }
 
@@ -149,9 +168,9 @@ func (r *Relay) handleAttach(ctx context.Context, socket *websocket.Conn) {
 			return
 		}
 	} else {
-		r.attach(key, relayAttachment{socket: socket, independent: true})
+		r.attach(ctx, key, relayAttachment{socket: socket, independent: true})
 	}
-	defer r.detach(key, socket)
+	defer r.detach(ctx, key, socket)
 	if err := writeControl(ctx, socket, ControlTypeRelayAttached, nil); err != nil {
 		return
 	}
@@ -203,6 +222,7 @@ func (r *Relay) handleDial(parent context.Context, dial *websocket.Conn, target 
 	defer dial.CloseNow()
 	attachment, ok := r.attachments.Load(target)
 	if !ok {
+		telemetry.GetLogger(parent).Warn("relay dial target not attached", "target", target, "close_code", 4004)
 		dial.Close(4004, "world_target_unreachable")
 		return
 	}
@@ -239,6 +259,10 @@ func (r *Relay) handleDial(parent context.Context, dial *websocket.Conn, target 
 		select {
 		case attachment.local <- (RelayIncoming{id}).GetAcceptURL(attachment.localBase):
 		case <-pairCtx.Done():
+			if ctx.Err() == nil {
+				telemetry.GetLogger(ctx).Warn("relay pairing timed out", "target", target)
+				dial.Close(4004, "world_target_unreachable")
+			}
 			return
 		}
 	} else if err := writeControl(parent, attachment.socket, ControlTypeRelayIncoming, RelayIncoming{id}); err != nil {
@@ -250,6 +274,7 @@ func (r *Relay) handleDial(parent context.Context, dial *websocket.Conn, target 
 	case accept = <-pair.accept:
 	case <-pairCtx.Done():
 		if ctx.Err() == nil {
+			telemetry.GetLogger(ctx).Warn("relay pairing timed out", "target", target)
 			dial.Close(4004, "world_target_unreachable")
 		}
 		return

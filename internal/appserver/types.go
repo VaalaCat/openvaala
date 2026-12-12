@@ -483,7 +483,7 @@ type codexSkillsListResult struct {
 	Data []codexSkillsListEntry `json:"data"`
 }
 
-// codexSkillsListEntry 是一个目录下可用的 Skills；OpenVaala 不报告单个 Skill 的解析错误，Errors 总为空。
+// codexSkillsListEntry 是一个目录下发现的 Skills；OpenVaala 不报告单个 Skill 的解析错误，Errors 总为空。
 type codexSkillsListEntry struct {
 	Cwd    string               `json:"cwd"`
 	Skills []codexSkillMetadata `json:"skills"`

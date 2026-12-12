@@ -68,7 +68,7 @@ export function ImagePreview({
 }) {
   const { t } = useTranslation()
   const isMobile = useIsMobile()
-  const getImages = useContext(ImagePreviewSequenceContext)
+  const sequence = useContext(ImagePreviewSequenceContext)
   const [preview, setPreview] = useState<{
     images: PreviewableImage[]
     index: number
@@ -95,7 +95,7 @@ export function ImagePreview({
           setPreview(undefined)
           return
         }
-        const images = imageKey ? (getImages?.() ?? []) : []
+        const images = imageKey ? (sequence?.getImages() ?? []) : []
         const index = images.findIndex((image) => image.key === imageKey)
         setPreview(
           index < 0
@@ -104,12 +104,19 @@ export function ImagePreview({
         )
       }}
     >
-      <PreviewImage
-        isThumbnail
-        src={src}
-        alt={alt}
-        className={cn("max-h-40 max-w-full border object-contain", className)}
-      />
+      <PreviewImageSource src={src} imageKey={imageKey}>
+        {(url) => (
+          <PreviewImage
+            isThumbnail
+            src={url}
+            alt={alt}
+            className={cn(
+              "max-h-40 max-w-full border object-contain",
+              className
+            )}
+          />
+        )}
+      </PreviewImageSource>
       <DialogContent
         showCloseButton={false}
         className="flex h-dvh max-h-dvh w-screen max-w-none flex-col gap-0 p-0 text-body sm:h-[90dvh] sm:max-w-[90vw]"
@@ -124,6 +131,7 @@ export function ImagePreview({
         <ImageViewer
           key={preview?.index}
           src={displayedImage.src}
+          imageKey={preview?.images[preview.index].key}
           alt={displayedImage.alt ?? ""}
           title={
             <DialogTitle className="truncate text-section">
@@ -197,6 +205,22 @@ export function ImagePreview({
       </DialogContent>
     </Dialog>
   )
+}
+
+// 缩略图和预览共用来源解析；没有来源配置时直接显示地址。
+function PreviewImageSource({
+  src,
+  imageKey,
+  children,
+}: {
+  src: string
+  imageKey?: string
+  children: (url: string) => ReactNode
+}) {
+  const sequence = useContext(ImagePreviewSequenceContext)
+  return sequence
+    ? sequence.renderSource(src, imageKey, children)
+    : children(src)
 }
 
 // 加载失败只替换这张图片；重试时重新挂载图片节点。
@@ -278,6 +302,7 @@ function contactGeometry(points: Map<number, Point>) {
 // 文件标签与消息弹窗共用缩放比例；未指定比例时随窗口适配。
 export function ImageViewer({
   src,
+  imageKey,
   alt,
   title,
   close,
@@ -285,6 +310,7 @@ export function ImageViewer({
   next,
 }: {
   src: string
+  imageKey?: string
   alt: string
   title: ReactNode
   close?: ReactNode
@@ -470,15 +496,19 @@ export function ImageViewer({
                   }
             }
           >
-            <PreviewImage
-              src={src}
-              alt={alt}
-              width={size.w ? size.w * ratio : undefined}
-              onLoad={(img) =>
-                setSize({ w: img.naturalWidth, h: img.naturalHeight })
-              }
-              className={size.w ? "max-w-none" : "max-h-full max-w-full"}
-            />
+            <PreviewImageSource src={src} imageKey={imageKey}>
+              {(url) => (
+                <PreviewImage
+                  src={url}
+                  alt={alt}
+                  width={size.w ? size.w * ratio : undefined}
+                  onLoad={(img) =>
+                    setSize({ w: img.naturalWidth, h: img.naturalHeight })
+                  }
+                  className={size.w ? "max-w-none" : "max-h-full max-w-full"}
+                />
+              )}
+            </PreviewImageSource>
           </div>
         </div>
         {next}

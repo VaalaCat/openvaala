@@ -39,6 +39,7 @@ func (d *Desktop) openImagePreview(tab *sessionTab, image conversationImage, inC
 		}
 	}
 	d.imagePreviewImages, d.imagePreviewIndex, d.imagePreviewOpen = images, index, true
+	d.imagePreviewTab = tab
 	d.imagePreviewState = kit.ImagePreviewState{}
 }
 
@@ -51,29 +52,31 @@ func (d *Desktop) imagePreviewView(c *ui.Context) {
 	image := d.imagePreviewImages[d.imagePreviewIndex]
 	title := strings.TrimSpace(image.alt)
 	if title == "" {
-		if address, err := url.Parse(image.source); err == nil && (address.Scheme == "http" || address.Scheme == "https") && !strings.HasSuffix(address.Path, "/") && address.Path != "" {
+		if address, err := url.Parse(image.source); err == nil && address.Scheme != "data" && !strings.HasSuffix(address.Path, "/") && address.Path != "" {
 			title = path.Base(address.Path)
 		}
 	}
 	t := kit.GetTheme(c)
 	width, height := c.Size()
 	margin := 2 * t.Space(6)
-	panel := kit.ImagePreviewDialog(c, &d.imagePreviewOpen, d.getImageResource(image.source, title), &d.imagePreviewState).
+	panel := kit.ImagePreviewDialog(c, &d.imagePreviewOpen, d.getImageResource(d.imagePreviewTab, image.source, title), &d.imagePreviewState).
 		Width(width - margin).MaxWidth(width - margin).Height(height - margin).MaxHeight(height - margin)
 	if !d.imagePreviewOpen {
 		d.imagePreviewImages = nil
+		d.imagePreviewTab = nil
 		return
 	}
+	// 2. 弹窗内的左右键用于切图，优先于缩放分段控件的焦点导航。
+	previous := panel.Shortcut(0, ui.KeyLeft)
+	next := panel.Shortcut(0, ui.KeyRight)
 	count := len(d.imagePreviewImages)
 	if count == 1 {
 		return
 	}
-	// 2. 侧边按钮与方向键共用同一次位置更新；计数独立于图片滚动区。
+	// 3. 侧边按钮与方向键共用同一次位置更新；计数独立于图片滚动区。
 	footerHeight := t.Space(6)
 	panel.Padding(0, 0, footerHeight, 0)
 	index := d.imagePreviewIndex
-	previous := panel.OverlayShortcut(0, ui.KeyLeft)
-	next := panel.OverlayShortcut(0, ui.KeyRight)
 	panel.Children(func() {
 		ui.Row(c).Absolute().Top(t.Metrics.HeaderHeight).Bottom(footerHeight).Left(t.Space(2)).Right(t.Space(2)).Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
 			previous = kit.IconButtonTip(c.Key("previous-image"), kit.IconChevronLeft, d.t("image.previous")).Background(t.Colors.Panel).Disabled(index == 0).Clicked() || previous

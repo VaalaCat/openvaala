@@ -1,4 +1,5 @@
 import { sessionFilesKey } from "./files"
+import { refreshSkillLists } from "./skill"
 import type { QueryClient } from "@tanstack/react-query"
 import type { NotificationParams } from "../api/protocol.gen"
 import type { ServerConnection } from "../api/server-connection"
@@ -28,6 +29,16 @@ export function invalidateForNotification(
     })
   for (const segment of invalidatedQueriesByNotification[method] ?? [])
     void queryClient.invalidateQueries({ queryKey: [serverID, segment] })
+}
+
+// 收到对话换上新配置的通知后，刷新对话的管理目录和补全。
+export function invalidateAfterConversationReconfigured(
+  queryClient: QueryClient,
+  serverID: string,
+  conversationID: string
+): void {
+  // 1. 刷新配置已切换的对话的 Skill 目录。
+  void refreshSkillLists(queryClient, serverID, conversationID)
 }
 
 // 重连之后让这个 serve 的全部查询过期：断开期间失败的重新取，错过推送的数据刷新

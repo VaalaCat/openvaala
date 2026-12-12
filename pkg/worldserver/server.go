@@ -183,7 +183,7 @@ func (s *worldServerImpl) Run(ctx context.Context) (err error) {
 		var localAcceptURLs chan string
 		if s.relay != nil && s.opt.LocalRelayURL != "" {
 			localAcceptURLs = make(chan string)
-			s.relay.attach(s.identity.SignPublic, relayAttachment{local: localAcceptURLs, localBase: s.opt.LocalRelayURL})
+			s.relay.attach(ctx, s.identity.SignPublic, relayAttachment{local: localAcceptURLs, localBase: s.opt.LocalRelayURL})
 		}
 		s.tasks.Go(func() {
 			s.opt.Channels.RunAttachments(runCtx, s.identity, s.opt.Entries.Relays, localAcceptURLs, s)
@@ -434,13 +434,13 @@ func (s *worldServerImpl) handleWorldServerEvent(ctx context.Context, event worl
 	case worldServerRelayAttachRequested:
 		_, err := s.getActiveMember(ctx, event.publicKey)
 		if err == nil {
-			s.relay.attach(event.publicKey, relayAttachment{socket: event.socket, independent: true})
+			s.relay.attach(ctx, event.publicKey, relayAttachment{socket: event.socket, independent: true})
 		}
 		event.result <- err
 	case worldServerNodeDisconnected:
 		connection := event.connection
 		if s.relay != nil {
-			s.relay.detach(connection.node.SignPublic, connection.socket)
+			s.relay.detach(ctx, connection.node.SignPublic, connection.socket)
 		}
 		if s.onlineNodes.DeleteIf(connection.node.NodeName, func(online *worldServerNodeConnection) bool {
 			return online.epoch == connection.epoch
@@ -499,7 +499,7 @@ func (s *worldServerImpl) handleChallengeAnswered(ctx context.Context, event wor
 	previous, replaced := s.onlineNodes.Load(node.NodeName)
 	s.onlineNodes.Store(node.NodeName, connection)
 	if s.relay != nil {
-		s.relay.attach(node.SignPublic, relayAttachment{socket: connection.socket})
+		s.relay.attach(ctx, node.SignPublic, relayAttachment{socket: connection.socket})
 	}
 	if replaced {
 		s.tasks.Go(func() {
@@ -650,7 +650,7 @@ func (s *worldServerImpl) handleRevocationRequested(ctx context.Context, event w
 			_ = connection.socket.CloseNow()
 		}
 		if s.relay != nil {
-			s.relay.revokeMember(node.SignPublic)
+			s.relay.revokeMember(ctx, node.SignPublic)
 		}
 	}
 	if len(nodes) > 0 {

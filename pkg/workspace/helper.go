@@ -70,6 +70,29 @@ func getAbsolutePath(root, target string) string {
 	return filepath.Join(root, target)
 }
 
+// appendFileAt 核对文件大小后写入，偏移不符时只返回已有大小。
+func appendFileAt(file interface {
+	Stat() (fs.FileInfo, error)
+	io.WriterAt
+}, offset int64, data []byte) (int64, bool, error) {
+	// 1. 在打开的文件上核对大小，再从该位置写入。
+	info, err := file.Stat()
+	if err != nil {
+		return 0, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return 0, false, ErrNotRegularFile
+	}
+	if info.Size() != offset {
+		return info.Size(), false, nil
+	}
+	if len(data) == 0 {
+		return info.Size(), true, nil
+	}
+	n, err := file.WriteAt(data, offset)
+	return offset + int64(n), true, err
+}
+
 // readFileContent 从指定偏移读取一页内容并报告文件大小和 EOF。
 func readFileContent(file io.ReadSeeker, size, offset int64, limit int) (*FileContent, error) {
 	// 1. 按 limit 和已知剩余大小分配缓冲，定位到 offset。

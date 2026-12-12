@@ -6,6 +6,9 @@ import (
 	"github.com/coder/websocket"
 )
 
+// WebSocketCompressionThreshold 与 World 通道使用相同的 16 KiB 门槛，小消息不进压缩流程。
+const WebSocketCompressionThreshold = 16 << 10
+
 // WebSocketMessages 通过普通 WebSocket 文本帧收发 RPC 消息。
 type WebSocketMessages struct{ *websocket.Conn }
 

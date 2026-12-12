@@ -143,27 +143,12 @@ func changedFileRow(c *ui.Context, change runtime.GitFileChange, selected, panel
 	const inset float32 = 6
 	const statusWidth = kit.IconSizeLarge
 	pathWidth, _ := c.MeasureText(0, ui.Span{Text: change.Path, Font: t.Typography.Font, Size: t.Typography.BodySize})
-	row := ui.ButtonBase(c).Checked(selected).Cursor(ui.CursorPointer).FocusRing(false).Radius(0).
-		AlignSelf(ui.Stretch).Height(t.Space(6)).Shrink(0).AlignItems(ui.Center).Justify(ui.Start).
+	row := ui.ButtonBase(c).AlignSelf(ui.Stretch).Height(t.Space(6)).Shrink(0).AlignItems(ui.Center).Justify(ui.Start).
 		Gap(inset).Padding(0, inset).MinWidth(pathWidth + 3*inset + statusWidth)
 
 	// 3. 绘制行背景和焦点边线，再排列状态和路径。
-	row.Draw(func(p *ui.Painter, r ui.Rect) {
-		switch {
-		case selected && panelFocused:
-			p.Fill(r, t.Colors.Selected, 0)
-		case selected:
-			p.Fill(r, t.Colors.Selected.Alpha(.55), 0)
-		case row.Hovered():
-			p.Fill(r, t.Colors.Hover, 0)
-		}
-	}).DrawOver(func(p *ui.Painter, r ui.Rect) {
-		if row.FocusVisible() {
-			p.Stroke(r, t.Colors.BorderFocused, 0, 1)
-		} else if selected && panelFocused {
-			p.Stroke(r, t.Colors.BorderSelected, 0, 1)
-		}
-	}).Children(func() {
+	kit.StyleProjectTreeRow(c, row, selected, panelFocused)
+	row.Children(func() {
 		t.TextRole(ui.Text(c, status).Width(statusWidth).Shrink(0).TextAlign(ui.Center), kit.TextCaption).TextColor(statusColor)
 		t.TextRole(ui.Text(c, change.Path).SingleLine().NoWrap().Grow(1).Shrink(0), kit.TextUI).TextColor(t.Colors.Muted)
 	})

@@ -1,0 +1,37 @@
+{
+  "encoding": "base64",
+  "cases": [
+    {
+      "accept_box_private": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8=",
+      "accept_ephemeral_private": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8=",
+      "accept_frame": "AQAAAAAAAACvqBiSROqTsFu052KdfUEugquuuj4nn7FRS4H+DHRl",
+      "accept_plaintext": "ZnJvbSByZXNwb25kZXI=",
+      "accept_sign_seed": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=",
+      "channel_id": "4OHi4+Tl5ufo6err7O3u7w==",
+      "dial_box_private": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=",
+      "dial_ephemeral_private": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8=",
+      "dial_frame": "AQAAAAAAAADedRGHXw3HbH4utWTz6j45K06M3O1Sk9RW8X3M",
+      "dial_plaintext": "ZnJvbSBkaWFsZXI=",
+      "dial_sign_seed": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+      "hello": "AwEB4OHi4+Tl5ufo6err7O3u7ymsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3XST6C/HRGSlkmiBdiPSBTxeuOLMSpiLT+4XnsawENUx0DoQe/884Qvh1w3RjnS8CZZ+TWMJulDV8d3IZkElUxuHmmMe7eG/nJjxIDLN6t0OegeTmPx4a4jMhG7ImvhaUaath94w1F6LLwwnG5gzBTSZNPlHmUqAloxppiLH4hkstaMVNnBYZApwCvO9E6GSIGxOZ+z3bcwCaJTgg6BBivAg==",
+      "purpose": "world",
+      "ready": "YFpyXSpK3+6xop4X7dYhwbdZPujNvESsbEq24vgF0jxnXdV07XeJMQs9LnaB83kLRmx3OxUh/s82V3lYNx6lL02RASBt6E9d0vJ+bF82zQd1v1Litu7T0vqDdItoCS8WTYvmoqkwx0cFBmaYX5lpkVEwjxhD+zAxjycgJ4Ypvwc="
+    },
+    {
+      "accept_box_private": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8=",
+      "accept_ephemeral_private": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8=",
+      "accept_frame": "AQAAAAAAAABWyHLJBcy0lzplDS2c4jVp5vFsEe1LRdJO+wCjIk1c",
+      "accept_plaintext": "ZnJvbSByZXNwb25kZXI=",
+      "accept_sign_seed": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=",
+      "channel_id": "4OHi4+Tl5ufo6err7O3u7w==",
+      "dial_box_private": "",
+      "dial_ephemeral_private": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8=",
+      "dial_frame": "AQAAAAAAAAC/jYW4Y4pbswE/YXfE3e0cqUayODqoS/96/g9r",
+      "dial_plaintext": "ZnJvbSBkaWFsZXI=",
+      "dial_sign_seed": "",
+      "hello": "AwIA4OHi4+Tl5ufo6err7O3u7ymsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3XST6C/HRGSlkmiBdiPSBTxeuOLMSpiLT+4XnsawENUx0=",
+      "purpose": "rpc",
+      "ready": "YFpyXSpK3+6xop4X7dYhwbdZPujNvESsbEq24vgF0jyrWqOjHCQ4EkKXOx/pURnLLVnnbopxg2c+2/jjyZ8qbjnM7EGDU0eDFHCoI19kwOXvZ4K7uwaiXP63fTaK/CgM"
+    }
+  ]
+}

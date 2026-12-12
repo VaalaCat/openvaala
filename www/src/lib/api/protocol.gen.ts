@@ -902,7 +902,7 @@ export interface FileImage {
 
 // From defs/conversation.go
 /**
- * FileLocation 定位来源会话的文件，Path 相对该会话在指定 Executor 的工作目录。
+ * FileLocation 定位来源会话的文件。Path 相对该会话在 Executor 上的工作目录；读取磁盘文件也可用绝对路径。
  */
 export interface FileLocation {
     conversation_id: ConversationID;
@@ -1687,6 +1687,7 @@ export interface ListSkillsParams {
     conversation_id?: ConversationID;
     agent_name?: string;
     executor_settings?: ExecutorSettings;
+    include_disabled?: boolean;
 }
 
 // From world/types.go
@@ -2069,6 +2070,12 @@ export interface PendingInput {
     is_steer: boolean;
 }
 
+// From runtimeprotocol/protocol.go
+/**
+ * PingMethod 检查 Runtime 连接是否仍能收发消息。
+ */
+export const PingMethod = "server/ping";
+
 // From runtimeprotocol/types.go
 /**
  * Project 是项目列表的一条；Directory 为空表示未归属。
@@ -2231,7 +2238,7 @@ export interface ReadConversationResult {
 
 // From runtime/types.go
 /**
- * ReadFileParams 的 Ref 为空时读取磁盘，HEAD 时读取提交。
+ * ReadFileParams 读取磁盘或 HEAD 的文件；仅磁盘读取接受 Executor 上的绝对路径。
  */
 export interface ReadFileParams {
     location: FileLocation;
@@ -2874,6 +2881,15 @@ export interface SetSessionOptionParams extends SessionParams, ExternalOptionSel
 }
 
 // From runtimeprotocol/types.go
+/**
+ * SetSkillDisabledParams 指定要启用或禁用的 Skill。
+ */
+export interface SetSkillDisabledParams {
+    name: string;
+    disabled: boolean;
+}
+
+// From runtimeprotocol/types.go
 export interface SetWorldParams {
     settings: WorldSettings;
     join?: WorldJoinParams;
@@ -2887,13 +2903,14 @@ export interface SetWorldResult {
 
 // From skill/skill.go
 /**
- * SkillInfo 是补全列表的显示信息，不含正文和文件读取依赖。
+ * SkillInfo 是 Skill 列表的显示信息，不含正文和文件读取依赖。
  */
 export interface SkillInfo {
     name: string;
     description: string;
     path: string;
     executor: string;
+    disabled?: boolean;
 }
 
 // From defs/item.go
@@ -3481,17 +3498,32 @@ export interface UpdateSessionParams extends SessionParams, SessionUpdate {
 
 // From runtimeprotocol/types.go
 /**
- * UploadAttachmentParams 是 attachment/upload 的参数。
+ * UploadAttachmentChunkParams 指定附件的一段及它在文件中的位置。
  */
-export interface UploadAttachmentParams {
+export interface UploadAttachmentChunkParams {
     conversation_id: ConversationID;
     executor_id: string;
-    name: string;
-    mime: string;
+    upload_id: string;
+    file_name: string;
+    mime_type: string;
+    offset: number;
     /**
      * Data 在线上以 base64 字符串传输。
      */
     data: string;
+    final: boolean;
+}
+
+// From runtimeprotocol/types.go
+/**
+ * UploadAttachmentChunkResult 返回服务端已有的字节数和最终附件。
+ */
+export interface UploadAttachmentChunkResult {
+    /**
+     * ReceivedSize 与请求 Offset 不符时，客户端从此处续传。
+     */
+    received_size: number;
+    attachment?: FileRef;
 }
 
 // From conversation/types.go
@@ -3543,6 +3575,12 @@ export interface WaitAgentResult {
 // From runtimeprotocol/types.go
 export interface WaitSessionParams extends CollaborationSource, WaitAgentParam {
 }
+
+// From runtimeprotocol/websocket.go
+/**
+ * WebSocketCompressionThreshold 与 World 通道使用相同的 16 KiB 门槛，小消息不进压缩流程。
+ */
+export const WebSocketCompressionThreshold = 16384;
 
 // From runtimeprotocol/types.go
 /**
@@ -3749,6 +3787,7 @@ export interface WriteFileResult {
  * 每个请求方法的参数类型。
  */
 export interface MethodParams {
+    "server/ping": EmptyParams;
     "server/resetToken": EmptyParams;
     "world/getStatus": EmptyParams;
     "world/listPeers": EmptyParams;
@@ -3809,7 +3848,7 @@ export interface MethodParams {
     "conversation/delete": ConversationParams;
     "conversation/setExecutorSettings": SetExecutorSettingsParams;
     "conversation/submitInput": SubmitInputParams;
-    "attachment/upload": UploadAttachmentParams;
+    "attachment/uploadChunk": UploadAttachmentChunkParams;
     "conversation/steerInput": SteerInputParams;
     "conversation/interruptTurnWithInput": InterruptTurnWithInputParams;
     "conversation/withdrawInput": WithdrawInputParams;
@@ -3852,6 +3891,7 @@ export interface MethodParams {
     "catalog/models/list": ProviderIDParams;
     "skill/list": ListSkillsParams;
     "skill/get": GetSkillParams;
+    "skill/setDisabled": SetSkillDisabledParams;
     "hook/list": EmptyParams;
     "mcpServer/list": ConversationParams;
     "conversation/setClientExecutor": SetClientExecutorParams;
@@ -3875,6 +3915,7 @@ export interface MethodParams {
  * 每个请求方法的结果类型。
  */
 export interface MethodResult {
+    "server/ping": EmptyResult;
     "server/resetToken": ResetTokenResult;
     "world/getStatus": NodeStatus;
     "world/listPeers": ListPeersResult;
@@ -3935,7 +3976,7 @@ export interface MethodResult {
     "conversation/delete": EmptyResult;
     "conversation/setExecutorSettings": ConversationResult;
     "conversation/submitInput": SubmitInputResult;
-    "attachment/upload": FileRef;
+    "attachment/uploadChunk": UploadAttachmentChunkResult;
     "conversation/steerInput": EmptyResult;
     "conversation/interruptTurnWithInput": EmptyResult;
     "conversation/withdrawInput": WithdrawInputResult;
@@ -3978,6 +4019,7 @@ export interface MethodResult {
     "catalog/models/list": ProviderModelsResult;
     "skill/list": SkillInfo[];
     "skill/get": GetSkillResult;
+    "skill/setDisabled": SetDefinitionsResult;
     "hook/list": ListHooksResult;
     "mcpServer/list": ListMCPServersResult;
     "conversation/setClientExecutor": EmptyResult;

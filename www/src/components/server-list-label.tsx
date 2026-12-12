@@ -9,19 +9,19 @@ import { getServerDisplay, type ServerEntry } from "@/lib/api/servers"
 import type { WorldConnectionRoute } from "@/lib/api/world-transport"
 import { cn } from "@/lib/utils"
 
-// 第一行展示名称和节点身份，第二行展示连接地址。
+// 第一行展示名称和节点身份，第二行展示连接地址和状态。
 export function ServerListLabel({
   server,
-  disconnected = false,
+  statusLabel,
   projectListUnsupported = false,
   route,
 }: {
-  disconnected?: boolean
+  statusLabel?: string
   projectListUnsupported?: boolean
   route?: WorldConnectionRoute
   server: Pick<ServerEntry, "url" | "name" | "nodeAddr">
 }) {
-  const { t } = useTranslation()
+  // 1. 同一行用留白分隔连接地址和状态。
   const { name, nodeAddr, host, isWorld } = getServerDisplay(server, route)
   const sameNodeName = nodeAddr?.startsWith(name + "@")
   return (
@@ -40,14 +40,10 @@ export function ServerListLabel({
         )}
         {projectListUnsupported && <ServerUpgradeWarning />}
       </span>
-      {(isWorld || host !== name || disconnected) && (
+      {(isWorld || host !== name || statusLabel) && (
         <span className="flex min-w-0 gap-2 text-caption color-muted">
           <span className="truncate">{host}</span>
-          {disconnected && (
-            <span className="shrink-0">
-              {t("connection.state.disconnected")}
-            </span>
-          )}
+          {statusLabel && <span className="shrink-0">{statusLabel}</span>}
         </span>
       )}
     </span>

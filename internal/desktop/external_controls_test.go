@@ -36,6 +36,11 @@ func TestExternalModelPopupScroll(t *testing.T) {
 			if err := tester.Click(d.t("model")); err != nil {
 				t.Fatal(err)
 			}
+			search, _ := tester.Find(d.t("filter.provider.model"))
+			firstOption, _ := tester.Find(d.t("agent.default"))
+			if search.H == 0 || firstOption.H == 0 || firstOption.Y-(search.Y+search.H) != 4 {
+				t.Fatalf("search = %+v, first option = %+v; want a 4pt gap", search, firstOption)
+			}
 			if last, _ := tester.Find(lastLabel); last.H != 0 {
 				t.Fatalf("last option painted outside the initial scroll viewport: %+v", last)
 			}

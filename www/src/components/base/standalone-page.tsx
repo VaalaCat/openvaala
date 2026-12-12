@@ -25,7 +25,12 @@ export function StandalonePage({
     document.title = title + " OpenVaala"
   }, [title])
   return (
-    <main className="grid min-h-svh place-items-center p-4">
+    <main className="grid min-h-svh place-items-center p-4 pt-[max(1rem,var(--mygo-titlebar-height,0px))]">
+      {/* 桌面壳（macOS）里没有顶栏时，顶部留一条可拖动窗口、避开红绿灯的空白 */}
+      <div
+        aria-hidden
+        className="fixed inset-x-0 top-0 h-[var(--mygo-titlebar-height,0px)] in-data-[desktop-title-bar]:[--app-region:drag]"
+      />
       <Card className="w-full max-w-96">
         <CardHeader>
           <div className="flex items-start justify-between gap-2">

@@ -20,8 +20,8 @@ github.com/Masterminds/semver/v3 v3.3.1 h1:QtNSWtVZ3nBfk8mAOu/B6v7FMJ+NHTIgUPi7r
 github.com/Masterminds/semver/v3 v3.3.1/go.mod h1:4V+yj/TJE1HU9XfppCwVMZq3I84lprf4nC11bSS5beM=
 github.com/VaalaCat/llmkit v0.0.1 h1:A7Bc3q39wI7fdADSd5RGaDWnKdGlmtBfNybKJMbQ5sI=
 github.com/VaalaCat/llmkit v0.0.1/go.mod h1:ywJEu2NzmgisxlrKWP+13MJDL6YMKkrFI8OukuMdkII=
-github.com/VaalaCat/mygo-kit v0.0.0-20261206162653-51936910abbf h1:icWIQrHvAwHYc5iU88kELQFEYlocizDH9m2cWFz5nHM=
-github.com/VaalaCat/mygo-kit v0.0.0-20261206162653-51936910abbf/go.mod h1:auLM0xk0j9KdiE+Zz8ObGd8hJO51Xnu6qdl87QU/6II=
+github.com/VaalaCat/mygo-kit v0.0.0-20261212070658-b9593a7a0162 h1:UC402Trhwc/SGacO7IJBgmd1jOfcy6fvILFmhwfwadI=
+github.com/VaalaCat/mygo-kit v0.0.0-20261212070658-b9593a7a0162/go.mod h1:auLM0xk0j9KdiE+Zz8ObGd8hJO51Xnu6qdl87QU/6II=
 github.com/alecthomas/assert/v2 v2.7.0 h1:QtqSACNS3tF7oasA8CU6A6sXZSBDqnm7RfpLl9bZqbE=
 github.com/alecthomas/assert/v2 v2.7.0/go.mod h1:Bze95FyfUr7x34QZrjL+XP+0qgp/zg8yS+TtBj1WA3k=
 github.com/alecthomas/chroma/v2 v2.14.0 h1:R3+wzpnUArGcQz7fCETQBzO5n9IMNi13iIs46aU4V9E=

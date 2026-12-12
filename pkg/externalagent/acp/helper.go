@@ -566,6 +566,58 @@ func restoreUserContent(parts []*defs.Content) []*defs.Content {
 	return suffix
 }
 
+// restoreAgentMessages 还原一条回放输入中成批发送的 Agent 来信和结束通知，不拆普通用户正文。
+func restoreAgentMessages(text string) []*defs.Message {
+	var messages []*defs.Message
+	for {
+		// 1. 按当前块的闭标签取出一个完整包装。
+		var end string
+		switch {
+		case strings.HasPrefix(text, "<openvaala-agent-message>\n"):
+			end = "</openvaala-agent-message>"
+		case strings.HasPrefix(text, "<openvaala-subagent-notification>\n"):
+			end = "</openvaala-subagent-notification>"
+		default:
+			return nil
+		}
+		start := strings.Index(text, end)
+		if start < 0 {
+			return nil
+		}
+		block, rest := text[:start+len(end)], text[start+len(end):]
+
+		// 2. 还原每条消息的来源、通知和正文。
+		message := &defs.Message{}
+		var body string
+		if sender, notification, content, ok := prompt.ParseSubagentNotification(block); ok {
+			message.From = &defs.Address{Kind: defs.IdentityAgent, ID: string(sender)}
+			message.SubagentNotification = &notification
+			message.AgentSender = &defs.AgentSender{Relation: defs.AgentRelationChild}
+			body = content
+		} else if sender, agentSender, content, ok := prompt.ParseAgentMessage(block); ok {
+			message.From = &defs.Address{Kind: defs.IdentityAgent, ID: string(sender)}
+			message.AgentSender = &agentSender
+			body = content
+		} else {
+			return nil
+		}
+		if body != "" {
+			message.Content = []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: body}}}
+		}
+		messages = append(messages, message)
+		if rest == "" {
+			return messages
+		}
+
+		// 3. 只接受以两个换行分隔且全部校验通过的一批包装。
+		var separated bool
+		text, separated = strings.CutPrefix(rest, "\n\n")
+		if !separated {
+			return nil
+		}
+	}
+}
+
 // RequestPermission 按优先级自动选择后端提供的许可选项。
 func (s *acpAgentSession) RequestPermission(_ context.Context, req sdk.RequestPermissionRequest) (sdk.RequestPermissionResponse, error) {
 	// 1. 依次查找允许始终执行和允许执行一次的首个选项。

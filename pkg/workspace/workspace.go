@@ -62,6 +62,15 @@ type Workspace interface {
 	Close() error
 }
 
+// AppendableWorkspace 是支持续写和原地改名的本机或 SSH 工作区。
+type AppendableWorkspace interface {
+	Workspace
+	// AppendFile 仅当文件大小等于 offset 时写入数据，返回写入后的大小。文件不存在且 offset 为零时创建。
+	AppendFile(ctx context.Context, path string, offset int64, data []byte) (size int64, matched bool, err error)
+	// RenameFile 在工作区内原子地改名。
+	RenameFile(ctx context.Context, path, destination string) error
+}
+
 // Process 是 StartProcess 启动的一条命令。
 type Process interface {
 	// Wait 等待命令结束并返回退出码；返回时输出已全部写入请求中的 Writer。被 Terminate 结束时退出码为 -1。

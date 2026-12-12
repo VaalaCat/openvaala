@@ -27,7 +27,9 @@ type Skill struct {
 	// 例如本机 skill 为 /home/me/.claude/skills/pdf/SKILL.md，openvaala 内置 skill 为 /skills/openvaala/SKILL.md。
 	Path string
 	// Executor 是 SKILL.md 所在的 Executor，例如内置 skill 为 "openvaala"。
-	Executor        string
+	Executor string
+	// Disabled 表示该名称已被全局关闭。
+	Disabled        bool `json:"disabled,omitempty"`
 	workspace       workspace.Workspace
 	embeddedContent string
 }
@@ -244,31 +246,38 @@ func IsNameValid(name string) bool {
 	return skillNamePattern.MatchString(name)
 }
 
-// SkillInfo 是补全列表的显示信息，不含正文和文件读取依赖。
+// SkillInfo 是 Skill 列表的显示信息，不含正文和文件读取依赖。
 type SkillInfo struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	Path        string `json:"path"`
 	Executor    string `json:"executor"`
+	Disabled    bool   `json:"disabled,omitempty"`
 }
 
 // GetSkillsByNames 按目录顺序选择指定名称的 Skill。
-func GetSkillsByNames(names []string, catalog []*Skill) []*Skill {
-	// 1. 未指定名称时返回全部目录项，否则按目录顺序筛选。
-	if len(names) == 0 {
+func GetSkillsByNames(names []string, catalog []*Skill, includeDisabled bool) []*Skill {
+	// 1. 空白名单匹配全部名称；运行目录只选择启用项。
+	if len(names) == 0 && includeDisabled {
 		return catalog
 	}
 	var selected []*Skill
 	for _, listed := range catalog {
-		if slices.Contains(names, listed.Name) {
+		if (includeDisabled || !listed.Disabled) && (len(names) == 0 || slices.Contains(names, listed.Name)) {
 			selected = append(selected, listed)
 		}
 	}
 	return selected
 }
 
-// WithBuiltinSkill 保留已有同名 Skill，否则按名称顺序插入内置 Skill。
-func WithBuiltinSkill(catalog []*Skill) ([]*Skill, error) {
+// WithBuiltinSkill 为已选目录补上内置 Skill，保留已有同名项。
+func WithBuiltinSkill(catalog []*Skill, disabledNames []string, includeDisabled bool) ([]*Skill, error) {
+	// 1. 运行目录不补禁用的内置 Skill。
+	isDisabled := slices.Contains(disabledNames, BuiltinSkillName)
+	if isDisabled && !includeDisabled {
+		return catalog, nil
+	}
+	// 2. 已选目录缺少内置名称时，按名称顺序插入内嵌项。
 	index, found := slices.BinarySearchFunc(catalog, BuiltinSkillName, func(listed *Skill, name string) int {
 		return strings.Compare(listed.Name, name)
 	})
@@ -279,5 +288,6 @@ func WithBuiltinSkill(catalog []*Skill) ([]*Skill, error) {
 	if err != nil {
 		return nil, err
 	}
+	builtin.Disabled = isDisabled
 	return slices.Insert(slices.Clip(catalog), index, builtin), nil
 }

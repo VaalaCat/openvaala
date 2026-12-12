@@ -1,11 +1,15 @@
 package desktop
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"image"
+	"image/jpeg"
+	"image/png"
 	"net/http"
 	"os"
 	"slices"
@@ -19,6 +23,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"golang.org/x/image/draw"
 )
 
 const composerTextInset = 1 // 输入文字相对输入控件左缘的网格单位数。
@@ -32,16 +37,34 @@ func (d *Desktop) composerView(tab *sessionTab, c *ui.Context) {
 	}
 	draft := tab.composer.draft
 	t := kit.GetTheme(c)
+	floating := t.Style.ComposerStyle == kit.ComposerStyleFloating
 	columnWidth := conversationColumnWidth + 2*t.Space(composerTextInset)
 	outerInset := t.Space(3)
-	ui.Column(c).Shrink(0).Gap(0).Children(func() {
-		// 2. 抽屉在分隔线上方占位，输入区仍绘制原有的全宽背景和上边线。
-		d.pendingInputsView(tab, c, key, outerInset+t.Space(composerTextInset))
-		kit.Divider(c, kit.DividerHorizontal)
+	// 2. 停靠输入区铺满中间区；悬浮输入卡居中，队列抽屉接在卡片上方。
+	region := ui.Column(c).Shrink(0).Gap(0)
+	if floating {
+		region.Padding(0, t.Space(4), t.Space(4))
+	}
+	region.Children(func() {
+		d.pendingInputsView(tab, c, key, floating)
+		if !floating {
+			kit.Divider(c, kit.DividerHorizontal)
+		}
 		composer := ui.Column(c.Key("composer")).Shrink(0).Gap(0).Background(t.Colors.Editor)
+		if floating {
+			composer.WidthPercent(100).MaxWidth(conversationColumnWidth).AlignSelf(ui.Center).
+				Radius(t.Metrics.RadiusLarge+2).Background(t.Colors.Elevated).Border(1, t.Colors.Border)
+			if shadow := t.Style.PopupShadow; shadow.Color.A > 0 {
+				composer.Shadow(shadow.X, shadow.Y, shadow.Blur, shadow.Spread, shadow.Color)
+			}
+		}
 		composer.Children(func() {
-			// 2. 输入区背景和上边线铺满中间区，内容列最宽 800 并水平居中；外侧横边距 12 加输入框内边距 4，使输入文字与上方消息列 16 基线对齐。
-			zone := ui.Column(c).Padding(t.Space(2), outerInset)
+			// 3. 绘制可拖放区域、附件、文字和操作栏。
+			contentInset := outerInset
+			if floating {
+				contentInset = t.Space(2)
+			}
+			zone := ui.Column(c).Padding(t.Space(2), contentInset)
 			// 系统拖放与文件选择使用相同的草稿目标。
 			if files := zone.DroppedFiles(); files != nil {
 				executorID, _ := d.getWorkLocationExecutor()
@@ -54,7 +77,11 @@ func (d *Desktop) composerView(tab *sessionTab, c *ui.Context) {
 						text := draftText(draft.Content)
 						d.attachmentsView(tab, c, draft)
 						input := d.composerInput(tab, c, key, draft, &text)
-						d.slashCompletionView(tab, c, content, input, draft, text)
+						completionAnchor := content
+						if floating {
+							completionAnchor = composer
+						}
+						d.slashCompletionView(tab, c, completionAnchor, input, draft, text)
 						if draft.Error != "" {
 							ui.Row(c).Gap(t.Space(2)).AlignItems(ui.Center).Padding(0, t.Space(1)).Children(func() {
 								kit.FieldMessage(c, kit.MessageError, draft.Error)
@@ -65,7 +92,7 @@ func (d *Desktop) composerView(tab *sessionTab, c *ui.Context) {
 								}
 							})
 						}
-						d.composerToolbar(tab, c, composer, key, draft)
+						d.composerToolbar(tab, c, composer, key, draft, floating)
 					})
 				})
 			})
@@ -240,7 +267,7 @@ func (d *Desktop) slashCompletionView(tab *sessionTab, c *ui.Context, anchor, in
 }
 
 // composerToolbar 绘制输入区底部：添加附件在左，会话控件、排队和发送（或停止）在右。
-func (d *Desktop) composerToolbar(tab *sessionTab, c *ui.Context, composer ui.Element, key draftKey, draft *conversationDraft) {
+func (d *Desktop) composerToolbar(tab *sessionTab, c *ui.Context, composer ui.Element, key draftKey, draft *conversationDraft, floating bool) {
 	t := kit.GetTheme(c)
 	ui.Row(c).Gap(t.Space(1)).AlignItems(ui.Center).Children(kit.IconButtonGroup(c, kit.IconButtonRegular, func() {
 		if kit.IconButtonTip(c, kit.IconPlus, d.t("add.files")).Clicked() {
@@ -287,7 +314,13 @@ func (d *Desktop) composerToolbar(tab *sessionTab, c *ui.Context, composer ui.El
 		if d.connectionError != nil {
 			hint = d.getConnectionTooltip()
 		}
-		button := kit.IconButtonWith(c.Key("send-stop"), icon, label, kit.IconButtonOpt{Tone: tone, Tooltip: hint}).Disabled(!enabled)
+		var button ui.Element
+		if floating {
+			button = kit.CirclePrimaryIconButton(c.Key("send-stop"), icon, label).Disabled(!enabled)
+			kit.Tooltip(c, button, hint)
+		} else {
+			button = kit.IconButtonWith(c.Key("send-stop"), icon, label, kit.IconButtonOpt{Tone: tone, Tooltip: hint}).Disabled(!enabled)
+		}
 		if button.Clicked() {
 			if stopping {
 				d.interruptTurn(key.ConversationID)
@@ -327,10 +360,10 @@ func (d *Desktop) submitDraft(tab *sessionTab, key draftKey, mode session.Sessio
 	sent := slices.Clone(draft.Content)
 	server, client := d.serverConnection, d.client
 	executorID, directory := d.getWorkLocationExecutor()
-	staged := map[*defs.Content][]byte{}
+	staged := map[*defs.Content]draftFile{}
 	for part, file := range draft.Files {
 		if file.data != nil {
-			staged[part] = file.data
+			staged[part] = *file
 		}
 	}
 	requestID := tab.readingRequest
@@ -387,11 +420,11 @@ func (d *Desktop) submitDraft(tab *sessionTab, key draftKey, mode session.Sessio
 		}
 		outgoing := slices.Clone(sent)
 		for i, part := range sent {
-			data, ok := staged[part]
+			stagedFile, ok := staged[part]
 			if !ok || err != nil {
 				continue
 			}
-			file, uploadErr := uploadDraftFile(d.ctx, client, conversationID, executorID, *part.File, data)
+			file, uploadErr := uploadDraftFile(d.ctx, client, conversationID, executorID, *part.File, stagedFile.uploadID, stagedFile.data)
 			err = uploadErr
 			d.window.Update(func() {
 				if d.closed {
@@ -435,19 +468,26 @@ func (d *Desktop) submitDraft(tab *sessionTab, key draftKey, mode session.Sessio
 }
 
 // pendingInputsView 在输入区上沿显示可折叠抽屉和最多三行高的列表。
-func (d *Desktop) pendingInputsView(tab *sessionTab, c *ui.Context, key draftKey, columnInset float32) {
+func (d *Desktop) pendingInputsView(tab *sessionTab, c *ui.Context, key draftKey, floating bool) {
 	// 1. 折叠跟随对话视图；没有排队输入时不占高度。
 	inputs := tab.pendingInputs.Inputs
 	if len(inputs) == 0 {
 		return
 	}
 	t := kit.GetTheme(c)
+	columnInset, maxWidth := t.Space(3+composerTextInset), float32(conversationColumnWidth)
+	background, radius := t.Colors.Editor, t.Metrics.RadiusLarge
+	if floating {
+		columnInset = t.Space(3)
+		maxWidth -= 2 * columnInset
+		background, radius = t.Colors.Elevated, 10
+	}
 	ui.Row(c).Padding(0, columnInset).Justify(ui.Center).Children(func() {
-		// 上沿和两侧由抽屉画，下沿复用输入区贯穿整宽的分隔线。
+		// 抽屉只绘制上沿和两侧。
 		inset := t.MenuPadding()
-		queue := ui.Column(c.Key(key)).Grow(1).Shrink(1).MinWidth(0).MaxWidth(conversationColumnWidth).
-			Padding(inset-1, inset-1, inset, inset-1).Gap(0)
-		queue.Background(t.Colors.Editor).Radius(t.Metrics.RadiusLarge, t.Metrics.RadiusLarge, 0, 0).BorderWidth(1, 1, 0, 1).BorderColor(t.Colors.Border)
+		queue := ui.Column(c.Key(key)).Grow(1).Shrink(1).MinWidth(0).MaxWidth(maxWidth).
+			Padding(inset-1, inset-1, inset, inset-1).Gap(0).
+			Background(background).Radius(radius, radius, 0, 0).BorderWidth(1, 1, 0, 1).BorderColor(t.Colors.Border)
 		collapsed := ui.Local(queue, "collapsed", func() bool { return false })
 		queue.Children(func() {
 			// 2. 标题沿用过程行的图标和文字列。
@@ -466,20 +506,19 @@ func (d *Desktop) pendingInputsView(tab *sessionTab, c *ui.Context, key draftKey
 			if toggle.Clicked() {
 				*collapsed = !*collapsed
 			}
-			if *collapsed {
-				return
-			}
 			// 3. 队列超出三行时只滚动条目，标题和输入框位置不变。
-			const maxVisibleInputs = 3
-			steerTurnID := tab.pendingInputs.SteerTurnID
-			if tab.externalCapabilities != nil && !tab.externalCapabilities.SupportsSteer {
-				steerTurnID = ""
-			}
-			turnID := tab.getSessionInfo().ActiveTurnID
-			ui.Scroll(c).Height(float32(min(len(inputs), maxVisibleInputs)) * t.Metrics.ControlHeight).Shrink(0).Gap(0).Children(func() {
-				for _, input := range inputs {
-					d.pendingInputRow(tab, c.Key(input.ItemID), input, steerTurnID, turnID)
+			kit.DisclosureBody(c, !*collapsed, func() {
+				const maxVisibleInputs = 3
+				steerTurnID := tab.pendingInputs.SteerTurnID
+				if tab.externalCapabilities != nil && !tab.externalCapabilities.SupportsSteer {
+					steerTurnID = ""
 				}
+				turnID := tab.getSessionInfo().ActiveTurnID
+				ui.Scroll(c).Height(float32(min(len(inputs), maxVisibleInputs)) * t.Metrics.ControlHeight).Shrink(0).Gap(0).Children(func() {
+					for _, input := range inputs {
+						d.pendingInputRow(tab, c.Key(input.ItemID), input, steerTurnID, turnID)
+					}
+				})
 			})
 		})
 	})
@@ -674,19 +713,68 @@ func prepareImageAttachments(ctx context.Context, data [][]byte, names []string)
 	// 1. 图片处理不访问窗口状态，取消后不再读取后续图片。
 	attachments := []imageAttachment{}
 	var preparationError error
-	for index, bytes := range data {
+	for index, payload := range data {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		bitmap, err := ui.DecodeBitmap(bytes)
+		// 2. 大图缩放后编码；草稿和提交都使用同一份图片字节。
+		payload, err := compressDraftImage(ctx, payload)
 		if err != nil {
 			preparationError = errors.Join(preparationError, err)
 			continue
 		}
-		url := "data:" + http.DetectContentType(bytes) + ";base64," + base64.StdEncoding.EncodeToString(bytes)
-		attachments = append(attachments, imageAttachment{Content: &defs.Content{Kind: defs.ContentImage, Image: &defs.ImageContent{DataURL: url, Alt: names[index]}}, Bitmap: bitmap, Bytes: len(bytes)})
+		bitmap, err := ui.DecodeBitmap(payload)
+		if err != nil {
+			preparationError = errors.Join(preparationError, err)
+			continue
+		}
+		url := "data:" + http.DetectContentType(payload) + ";base64," + base64.StdEncoding.EncodeToString(payload)
+		attachments = append(attachments, imageAttachment{Content: &defs.Content{Kind: defs.ContentImage, Image: &defs.ImageContent{DataURL: url, Alt: names[index]}}, Bitmap: bitmap, Bytes: len(payload)})
 	}
 	return attachments, preparationError
+}
+
+// compressDraftImage 保留小图，大图等比缩小并编码为 JPEG 或保留透明度的 PNG。
+func compressDraftImage(ctx context.Context, payload []byte) ([]byte, error) {
+	// 1. 保留不超过 1 MiB 的原始文件；大图解码为单帧像素。
+	const targetSize = 1 << 20
+	if len(payload) <= targetSize {
+		return payload, nil
+	}
+	src, _, err := image.Decode(bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	bounds := src.Bounds()
+	longEdge := max(bounds.Dx(), bounds.Dy())
+	opaque, _ := src.(interface{ Opaque() bool })
+	useJPEG := opaque != nil && opaque.Opaque()
+	// 2. 从长边最多 2048 开始编码，超过目标时继续缩小。
+	var encoded bytes.Buffer
+	for edge := min(longEdge, 2048); ; edge = max(1, edge*3/4) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var resized image.Image = src
+		if edge < longEdge {
+			dimensions := image.Rect(0, 0, max(1, bounds.Dx()*edge/longEdge), max(1, bounds.Dy()*edge/longEdge))
+			pixels := image.NewNRGBA(dimensions)
+			draw.BiLinear.Scale(pixels, dimensions, src, bounds, draw.Src, nil)
+			resized = pixels
+		}
+		encoded.Reset()
+		if useJPEG {
+			err = jpeg.Encode(&encoded, resized, &jpeg.Options{Quality: 85})
+		} else {
+			err = png.Encode(&encoded, resized)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if encoded.Len() <= targetSize {
+			return encoded.Bytes(), nil
+		}
+	}
 }
 
 // acceptImageAttachments 在主线程校验最新草稿容量并加入已准备图片。
@@ -703,7 +791,7 @@ func (d *Desktop) acceptImageAttachments(draft *conversationDraft, attachments [
 	// 2. 保留原图片顺序和提交生命周期，部分读取失败不丢其他内容。
 	for _, attachment := range attachments {
 		draft.Content = append(draft.Content, attachment.Content)
-		d.images[attachment.Content.Image.DataURL] = &imageResource{Source: attachment.Bitmap}
+		d.images[imageResourceKey{url: attachment.Content.Image.DataURL}] = &imageResource{Source: attachment.Bitmap}
 	}
 	if preparationError != nil {
 		d.showToast(kit.ToastOpt{Title: d.t("image.read.failed"), Description: preparationError.Error(), Kind: kit.ToastError})
@@ -722,7 +810,7 @@ func (d *Desktop) loadSkillCatalog(key skillCatalogKey) *skillCatalog {
 	}
 	d.skillCatalogs[key] = catalog
 	// 2. 已有对话只带 ConversationID；草稿带 Agent 和默认 Executor 的目录。
-	request := runtimeclient.GetSkillsRequest{ConversationID: key.ConversationID}
+	request := runtimeclient.GetSkillsRequest{ConversationID: key.ConversationID, IncludeDisabled: key.IncludeDisabled}
 	if key.ConversationID == "" {
 		request.AgentName = key.AgentName
 		request.ExecutorSettings = defs.ExecutorSettings{DefaultExecutorID: key.ExecutorID, WorkspaceDirectories: map[string]string{key.ExecutorID: key.Directory}}
@@ -731,7 +819,8 @@ func (d *Desktop) loadSkillCatalog(key skillCatalogKey) *skillCatalog {
 	d.tasks.Go(func() {
 		skills, err := client.GetSkills(d.ctx, &request)
 		d.window.Update(func() {
-			if d.closed {
+			// 3. 仅接收仍登记在此键上的请求结果。
+			if d.closed || d.skillCatalogs[key] != catalog {
 				return
 			}
 			catalog.Skills, catalog.Err, catalog.Loading = skills, err, false

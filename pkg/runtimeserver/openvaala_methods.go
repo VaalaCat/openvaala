@@ -3,11 +3,11 @@ package runtimeserver
 import (
 	"cmp"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"strings"
 	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/agent"
@@ -65,7 +65,7 @@ var scopedOpenVaalaMethods = map[string]sessionMethodScope{
 	"session/stop":                   sessionMethodDescendant,
 	"session/update":                 sessionMethodDescendant,
 	"session/list":                   sessionMethodConversation,
-	"attachment/upload":              sessionMethodConversation,
+	"attachment/uploadChunk":         sessionMethodConversation,
 	"session/turns/list":             sessionMethodDescendant,
 	"session/turns/get":              sessionMethodDescendant,
 	"session/items/list":             sessionMethodDescendant,
@@ -140,7 +140,7 @@ var openvaalaMethods = map[string]methodHandler{
 	"conversation/delete":                 newMethodHandler(handleConversationDelete),
 	"conversation/setExecutorSettings":    newMethodHandler(handleConversationSetExecutorSettings),
 	"conversation/submitInput":            newMethodHandler(handleConversationSubmitInput),
-	"attachment/upload":                   newMethodHandler(handleAttachmentUpload),
+	"attachment/uploadChunk":              newMethodHandler(handleAttachmentUploadChunk),
 	"conversation/steerInput":             newMethodHandler(handleConversationSteerInput),
 	"conversation/interruptTurnWithInput": newMethodHandler(handleConversationInterruptTurnWithInput),
 	"conversation/withdrawInput":          newMethodHandler(handleConversationWithdrawInput),
@@ -186,6 +186,7 @@ var openvaalaMethods = map[string]methodHandler{
 	"catalog/models/list":                 newMethodHandler(handleCatalogModelsList),
 	"skill/list":                          newMethodHandler(handleSkillList),
 	"skill/get":                           newMethodHandler(handleSkillGet),
+	"skill/setDisabled":                   newMethodHandler(handleSkillSetDisabled),
 	"hook/list":                           newMethodHandler(handleHookList),
 	"mcpServer/list":                      newMethodHandler(handleMCPServerList),
 	"conversation/setClientExecutor":      newMethodHandler(handleConversationSetClientExecutor),
@@ -447,20 +448,23 @@ func handleConversationSubmitInput(ctx context.Context, connection *serverConnec
 	return &runtimeprotocol.SubmitInputResult{ItemID: itemID}, nil
 }
 
-// handleAttachmentUpload 写入对话的附件并返回文件引用。
-func handleAttachmentUpload(ctx context.Context, connection *serverConnection, params *runtimeprotocol.UploadAttachmentParams) (*defs.FileRef, error) {
-	// 1. 解码原始文件，交给 Runtime 写入目标 Executor。
-	data, err := base64.StdEncoding.DecodeString(params.Data)
-	if err != nil {
-		return nil, newJSONRPCError(runtimeprotocol.ErrorCodeInvalidParams, "invalid attachment base64 data")
-	}
-	return connection.runtime.UploadAttachment(ctx, &runtime.UploadAttachmentRequest{
+// handleAttachmentUploadChunk 写入一片附件并返回可续传的位置。
+func handleAttachmentUploadChunk(ctx context.Context, connection *serverConnection, params *runtimeprotocol.UploadAttachmentChunkParams) (*runtimeprotocol.UploadAttachmentChunkResult, error) {
+	// 1. 由 Runtime 在目标 Executor 校验偏移、写入或提交附件。
+	result, err := connection.runtime.UploadAttachmentChunk(ctx, &runtime.UploadAttachmentChunkRequest{
 		ConversationID: params.ConversationID,
 		ExecutorID:     params.ExecutorID,
-		Name:           params.Name,
-		MIME:           params.MIME,
-		Data:           data,
+		UploadID:       params.UploadID,
+		FileName:       params.FileName,
+		MimeType:       params.MimeType,
+		Offset:         params.Offset,
+		Data:           params.Data,
+		Final:          params.Final,
 	})
+	if err != nil {
+		return nil, err
+	}
+	return &runtimeprotocol.UploadAttachmentChunkResult{ReceivedSize: result.ReceivedSize, Attachment: result.Attachment}, nil
 }
 
 // handleConversationInterruptTurn 请求中断根 Session 的活动 Turn。
@@ -1413,6 +1417,28 @@ func handleSkillList(ctx context.Context, connection *serverConnection, params *
 // handleSkillGet 返回当前身份可读取的 Skill 正文。
 func handleSkillGet(ctx context.Context, connection *serverConnection, params *runtimeprotocol.GetSkillParams) (*runtimeprotocol.GetSkillResult, error) {
 	return getSkill(ctx, connection.runtime, connection.sessionCaller, params)
+}
+
+// handleSkillSetDisabled 更新 Skill 的禁用状态并应用新定义。
+func handleSkillSetDisabled(ctx context.Context, connection *serverConnection, params *runtimeprotocol.SetSkillDisabledParams) (*runtime.SetDefinitionsResult, error) {
+	// 1. 校验名称不为空。
+	if strings.TrimSpace(params.Name) == "" {
+		return nil, newJSONRPCError(runtimeprotocol.ErrorCodeInvalidParams, "name is required")
+	}
+	// 2. 串行保存并重载配置。
+	connection.server.skillConfigWriteMu.Lock()
+	defer connection.server.skillConfigWriteMu.Unlock()
+	definitions, err := connection.configuration.SetSkillDisabled(ctx, params.Name, params.Disabled)
+	if err != nil {
+		return nil, err
+	}
+	// 3. 应用新定义，等待列表没有对话时返回空数组。
+	result, err := connection.runtime.SetDefinitions(ctx, definitions)
+	if err != nil {
+		return nil, err
+	}
+	result.PendingConversationIDs = getNonNilSlice(result.PendingConversationIDs)
+	return &result, nil
 }
 
 // handleHookList 按配置顺序返回 Hook 目录。

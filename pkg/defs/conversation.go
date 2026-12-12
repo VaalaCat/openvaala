@@ -73,7 +73,7 @@ type Conversation struct {
 	Source ConversationSource `json:"source,omitempty"`
 }
 
-// FileLocation 定位来源会话的文件，Path 相对该会话在指定 Executor 的工作目录。
+// FileLocation 定位来源会话的文件。Path 相对该会话在 Executor 上的工作目录；读取磁盘文件也可用绝对路径。
 type FileLocation struct {
 	ConversationID ConversationID `json:"conversation_id"`
 	SessionID      SessionID      `json:"session_id"`

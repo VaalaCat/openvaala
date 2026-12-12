@@ -1072,7 +1072,7 @@ func TestWorldHomeRelayAttachment(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
-			channel, _, err := new(PeerDialer).DialPeer(ctx, "bob@"+testDomain, bob.opt.Identity.SignPublic, worldserver.PeerEntries{Relays: []string{proxy.URL}}, &alice, ChannelPurposeWorld)
+			channel, _, err := new(PeerDialer).DialPeer(ctx, RemoteAccessTarget{Name: "bob@" + testDomain, PublicKey: bob.opt.Identity.SignPublic, Entries: worldserver.PeerEntries{Relays: []string{proxy.URL}}}, &alice, ChannelPurposeWorld)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1107,7 +1107,7 @@ func TestWorldReceiveACL(t *testing.T) {
 			if route == "direct" {
 				entries = worldserver.PeerEntries{DirectURLs: []string{b.url}}
 			}
-			ch, _, err := new(PeerDialer).DialPeer(t.Context(), "bob@"+testDomain, b.opt.Identity.SignPublic, entries, &a.opt.Identity, ChannelPurposeWorld)
+			ch, _, err := new(PeerDialer).DialPeer(t.Context(), RemoteAccessTarget{Name: "bob@" + testDomain, PublicKey: b.opt.Identity.SignPublic, Entries: entries}, &a.opt.Identity, ChannelPurposeWorld)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1154,7 +1154,7 @@ func TestWorldInboundChannelProof(t *testing.T) {
 			if scenario == "delayed relay accept" {
 				relayCtx, stop := context.WithTimeout(ctx, 1400*time.Millisecond)
 				defer stop()
-				ch, _, err := new(PeerDialer).DialPeer(relayCtx, "bob@"+testDomain, b.opt.Identity.SignPublic, worldserver.PeerEntries{Relays: []string{f.url}}, &a.opt.Identity, ChannelPurposeWorld)
+				ch, _, err := new(PeerDialer).DialPeer(relayCtx, RemoteAccessTarget{Name: "bob@" + testDomain, PublicKey: b.opt.Identity.SignPublic, Entries: worldserver.PeerEntries{Relays: []string{f.url}}}, &a.opt.Identity, ChannelPurposeWorld)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1362,7 +1362,7 @@ func TestWorldMessagePermissions(t *testing.T) {
 	if ErrorCode(err) != "world_peer_not_found" || err.Error() != `world peer "missing@world.example" is not in directory` {
 		t.Fatal(err)
 	}
-	_, _, err = new(PeerDialer).DialPeer(t.Context(), "alice@remote.test", a.opt.Identity.SignPublic, worldserver.PeerEntries{}, &b.opt.Identity, ChannelPurposeWorld)
+	_, _, err = new(PeerDialer).DialPeer(t.Context(), RemoteAccessTarget{Name: "alice@remote.test", PublicKey: a.opt.Identity.SignPublic}, &b.opt.Identity, ChannelPurposeWorld)
 	if ErrorCode(err) != "world_target_unreachable" || err.Error() != "cannot reach alice@remote.test: direct addresses and all relays are unreachable" {
 		t.Fatal(err)
 	}

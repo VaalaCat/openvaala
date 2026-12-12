@@ -146,6 +146,54 @@ func (w *localWorkspaceImpl) CreateFileWriter(ctx context.Context, path string, 
 	return file, nil
 }
 
+// AppendFile 在工作区内续写文件并返回实际大小。
+func (w *localWorkspaceImpl) AppendFile(ctx context.Context, path string, offset int64, data []byte) (int64, bool, error) {
+	// 1. 在受限根目录打开文件，只在首片创建父目录和文件。
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	root, relative, err := w.openRoot(path)
+	if err != nil {
+		return 0, false, err
+	}
+	defer root.Close()
+	flags := os.O_WRONLY | syscall.O_NONBLOCK
+	if offset == 0 {
+		if err := root.MkdirAll(filepath.Dir(relative), 0o755); err != nil {
+			return 0, false, err
+		}
+		flags |= os.O_CREATE
+	}
+	file, err := root.OpenFile(relative, flags, 0o600)
+	if errors.Is(err, os.ErrNotExist) && offset != 0 {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	// 2. 核对打开文件的大小，只在偏移匹配时写入。
+	size, matched, err := appendFileAt(file, offset, data)
+	return size, matched, errors.Join(err, file.Close())
+}
+
+// RenameFile 在同一受限根目录内改名。
+func (w *localWorkspaceImpl) RenameFile(ctx context.Context, path, destination string) error {
+	// 1. 解析新旧路径后改名。
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	root, relative, err := w.openRoot(path)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	to, err := getRelativePath(w.opt.RootDirectory, destination)
+	if err != nil {
+		return err
+	}
+	return root.Rename(relative, to)
+}
+
 // GetMetadata 读取路径元数据，按参数选择是否跟随符号链接。
 func (w *localWorkspaceImpl) GetMetadata(ctx context.Context, path string, followSymlinks bool) (*FileMetadata, error) {
 	// 1. 检查取消，选择 Stat 或 Lstat 并转换元数据。

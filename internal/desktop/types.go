@@ -214,9 +214,10 @@ type conversationDraft struct {
 
 // draftFile 保存仍在读取、等待上传或上传失败的草稿附件。
 type draftFile struct {
-	data    []byte
-	loading bool
-	err     error
+	uploadID string
+	data     []byte
+	loading  bool
+	err      error
 }
 
 // ---- Session 消息行 ----
@@ -279,12 +280,13 @@ type serverFormDraft struct {
 
 // ---- Composer 技能补全 ----
 
-// skillCatalogKey 标识一组可用技能的来源：已有对话只用 ConversationID；草稿用 Agent、Executor 和目录。
+// skillCatalogKey 区分技能来源和是否包含禁用项；已有对话的来源由 ConversationID 决定。
 type skillCatalogKey struct {
-	ConversationID defs.ConversationID
-	AgentName      string
-	ExecutorID     string
-	Directory      string
+	ConversationID  defs.ConversationID
+	AgentName       string
+	ExecutorID      string
+	Directory       string
+	IncludeDisabled bool
 }
 
 // skillCatalog 是一个来源下 skill/list 的结果，由 Desktop 在主线程持有；同一来源只请求一次。
@@ -334,14 +336,24 @@ type imageResource struct {
 	Err     error
 }
 
+// imageResourceKey 标识全局网络图片或特定服务上会话的磁盘图片。
+type imageResourceKey struct {
+	url      string
+	server   *serverConnection
+	location defs.FileLocation
+}
+
 // imageHTTPError 是图片地址返回非 200 状态时的加载错误。
 type imageHTTPError struct{ Status int }
 
 // Error 返回带状态码的原文。
 func (e *imageHTTPError) Error() string { return fmt.Sprintf("image HTTP %d", e.Status) }
 
-// errUnsupportedImageURL 表示图片地址不是 HTTP(S) 或 data URL。
+// errUnsupportedImageURL 表示图片地址无法用于网络下载或会话文件读取。
 var errUnsupportedImageURL = errors.New("unsupported image URL")
+
+var errImageFileTooLarge = errors.New("image file exceeds file/read limit")
+var errUnsupportedImageFile = errors.New("unsupported image file")
 
 // errInvalidImageDataURL 表示 data URL 缺少数据部分。
 var errInvalidImageDataURL = errors.New("invalid image data URL")
@@ -602,6 +614,7 @@ type serverConnection struct {
 	recentConversations []defs.Conversation
 	recentRead          <-chan serverListResult[runtimeclient.ListConversationsResult]
 	recentRequested     bool
+	skillSaving         bool
 	conversations       []dao.ConversationListEntry
 	conversationCursor  dao.RecordCursor[defs.ConversationID]
 	conversationError   error

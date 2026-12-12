@@ -22,6 +22,41 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+func TestCollaborationMCPOmitsDisabledSkills(t *testing.T) {
+	h := startTestServer(t)
+	writeTestSkill(t, filepath.Join(h.defaultDirectory, ".agents", "skills"), "disabled-fixture")
+	definitions := newTestRuntimeOpt(h.store, h.model, h.defaultDirectory).Definitions
+	definitions.DisabledSkillNames = []string{"disabled-fixture", "openvaala"}
+	if _, err := h.runtime.SetDefinitions(t.Context(), definitions); err != nil {
+		t.Fatal(err)
+	}
+	operator := h.dial(t)
+	operator.initialize(t)
+	record := operator.createConversation(t)
+	token := sessiontoken.Issue(testToken, record.ID, record.RootSessionID)
+	for _, tc := range []struct {
+		tool      string
+		args      map[string]any
+		wantText  string
+		wantError bool
+	}{
+		{"list_skills", nil, filepath.Base(h.defaultDirectory), false},
+		{"search_skills", map[string]any{"query": "disabled-fixture"}, "[]", false},
+		{"get_skill", map[string]any{"name": "disabled-fixture"}, `skill "disabled-fixture" is not available`, true},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			result := callSessionMCPTool(t, h, token, tc.tool, tc.args)
+			if result.IsError != tc.wantError || len(result.Content) != 1 {
+				t.Fatalf("result = %+v", result)
+			}
+			text, ok := result.Content[0].(*mcp.TextContent)
+			if !ok || !strings.Contains(text.Text, tc.wantText) || !tc.wantError && (strings.Contains(text.Text, "disabled-fixture") || strings.Contains(text.Text, "openvaala"+`"`)) {
+				t.Fatalf("MCP content = %+v, want %q", result.Content, tc.wantText)
+			}
+		})
+	}
+}
+
 // TestExternalCollaborationMCP 经 HTTP 检查会话身份、工具发现、协作调用和错误回传。
 func TestExternalCollaborationMCP(t *testing.T) {
 	hostMCP := mcp.NewServer(&mcp.Implementation{Name: "host-fixture", Version: "1"}, nil)

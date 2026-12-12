@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"image/color"
 	"math"
 	"slices"
 	"strconv"
@@ -16,6 +17,80 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
+
+// TestSidebarStatusDotCorners 检查侧栏圆点不随预设变成直角。
+func TestSidebarStatusDotCorners(t *testing.T) {
+	for _, style := range []string{"workbench", "sharp", "floating"} {
+		t.Run(style, func(t *testing.T) {
+			theme, _ := kit.BuildTheme(style, "one", false)
+			tester := ui.NewTester(func(c *ui.Context) {
+				kit.ApplyTheme(c, theme)
+				ui.Column(c).Fill().Padding(16).Background(theme.Colors.Panel).Children(func() { sidebarStatusDot(c, theme.Colors.Success, "Available") })
+			}, 80, 80)
+			dot, found := tester.Find("Available")
+			if !found || dot.W != 6 || dot.H != 6 {
+				t.Fatalf("missing 6pt status dot: %v", dot)
+			}
+			assertSurfaceCorner(t, tester, dot, true)
+		})
+	}
+}
+
+// TestSidebarChromeFooter 验证服务器菜单、设置入口及窄窗设置导航可点击。
+func TestSidebarChromeFooter(t *testing.T) {
+	for _, preset := range []string{"crimson", "neutral", "catppuccin"} {
+		for _, width := range []int{680, 1100} {
+			t.Run(preset+"/"+strconv.Itoa(width), func(t *testing.T) {
+				d := testDesktop()
+				d.preferences.Style, d.preferences.Palette = "floating", preset
+				const height = 640
+				tester := ui.NewTester(d.view, width, height)
+				serverLabel := d.t("server.switch.menu") + "  " + d.getServerProfileName(d.serverConnection) + "  " + d.t("connected")
+				if width < 900 {
+					if _, visible := tester.Find(serverLabel); visible {
+						t.Fatal("server trigger visible before opening the sidebar drawer")
+					}
+					if err := tester.Click(d.t("toggle.sidebar")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				server, foundServer := tester.Find(serverLabel)
+				settings, foundSettings := tester.Find(d.t("settings"))
+				if !foundServer || !foundSettings || server.Y < height-40 || settings.Y < height-40 || server.X+server.W > settings.X || settings.X > 240 {
+					t.Fatalf("sidebar footer controls: server=%+v settings=%+v", server, settings)
+				}
+				if width >= 900 {
+					heading, foundHeading := tester.Find(d.t("conversations"))
+					if !foundHeading {
+						t.Fatal("missing sidebar heading")
+					}
+					theme, _ := kit.BuildTheme("floating", preset, false)
+					bg := theme.Colors.Background
+					want := color.RGBA{R: bg.R, G: bg.G, B: bg.B, A: bg.A}
+					frame := tester.Image()
+					for _, y := range []int{int(heading.Y + heading.H/2), height / 2, int(server.Y + server.H/2)} {
+						if got := frame.RGBAAt(16, y); got != want {
+							t.Errorf("sidebar at y=%d is not on the window background: got %v, want %v", y, got, want)
+						}
+					}
+				}
+				if err := tester.Click(serverLabel); err != nil || !tester.HasText(d.t("server.manage.ellipsis")) {
+					t.Fatalf("server menu did not open: %v", err)
+				}
+				tester.Key(0, ui.KeyEscape)
+				if err := tester.Click(d.t("settings")); err != nil || d.page != "general" {
+					t.Fatalf("settings page did not open: %v", err)
+				}
+				if err := tester.Click(d.t("settings.back")); err != nil || d.page != "" {
+					t.Fatalf("settings back did not return: %v", err)
+				}
+				if _, visible := tester.Find(serverLabel); visible != (width >= 900) {
+					t.Fatalf("server trigger visible=%v after returning from settings", visible)
+				}
+			})
+		}
+	}
+}
 
 // newSidebarTestDesktop 准备可键盘选择的搜索结果。
 func newSidebarTestDesktop(search string) (*Desktop, *ui.Tester) {
@@ -483,10 +558,11 @@ func TestSidebarProjectFallback(t *testing.T) {
 	}
 }
 
-// TestRunningSidebarLookup 不重复补查未知位置，也不在未知时发完成提示。
+// TestRunningSidebarLookup 查询失败后允许后续更新触发补查，未知状态不发完成提示。
 func TestRunningSidebarLookup(t *testing.T) {
 	d := testDesktop()
-	d.window = &mygo.Window{}
+	window := &testUpdateWindow{updates: make(chan func(), 1)}
+	d.window = window
 	client := &conversationListClient{readErr: context.DeadlineExceeded}
 	d.client = client
 	event := &runtimeclient.RunningConversationsChanged{IsKnown: true, ConversationIDs: []defs.ConversationID{"unknown"}}
@@ -497,10 +573,53 @@ func TestRunningSidebarLookup(t *testing.T) {
 			d.handleClientEvent(d.serverConnection, &runtimeclient.RunningConversationsChanged{})
 		}
 		d.tasks.Wait()
+		window.dispatch()
 	}
 	group := sidebarProject{d.serverConnection, runtimeprotocol.Project{ExecutorID: "local", Directory: "/known"}}
-	if client.readCount != 1 || d.isSidebarProjectRunning(group) || len(d.unreadConversations) != 0 {
+	if client.readCount != 3 || d.isSidebarProjectRunning(group) || len(d.unreadConversations) != 0 {
 		t.Fatalf("reads=%d unread=%v", client.readCount, d.unreadConversations)
+	}
+}
+
+// TestSidebarKeepsCachedRowsAfterDisconnect 验证单服务器断线后侧栏仍显示缓存内容。
+func TestSidebarKeepsCachedRowsAfterDisconnect(t *testing.T) {
+	for _, tc := range []struct {
+		view        string
+		showProject bool
+	}{
+		{"directory", true},
+		{"time", false},
+	} {
+		t.Run(tc.view, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.SidebarView = tc.view
+			location := defs.WorkLocation{ExecutorID: defs.LocalExecutorID, Directory: "/work/cached"}
+			server := d.serverConnection
+			project := runtimeprotocol.Project{
+				Name:            "Cached project",
+				ExecutorID:      location.ExecutorID,
+				Directory:       location.Directory,
+				LatestUpdatedAt: 1,
+			}
+			server.projects = []runtimeprotocol.Project{project}
+			entry := dao.ConversationListEntry{Conversation: defs.Conversation{
+				ID:    "cached",
+				Title: "Cached conversation",
+			}}
+			server.projectPages = map[defs.WorkLocation]*sidebarConversationPage{location: {loaded: true, entries: []dao.ConversationListEntry{entry}}}
+			server.timePage = &sidebarConversationPage{loaded: true, entries: []dao.ConversationListEntry{entry}}
+			d.handleClientEvent(server, &runtimeclient.RunningConversationsChanged{IsKnown: true, ConversationIDs: []defs.ConversationID{entry.Conversation.ID}})
+			tester := ui.NewTester(func(c *ui.Context) { d.applyAppearance(c); d.sidebarView(c) }, 320, 600)
+			for _, conn := range []runtimeclient.ConnectionState{runtimeclient.ConnectionConnected, runtimeclient.ConnectionReconnecting} {
+				if conn == runtimeclient.ConnectionReconnecting {
+					d.handleClientEvent(server, &runtimeclient.ConnectionChanged{State: conn, Err: runtimeclient.ErrConnectionLost})
+					tester.Frame()
+				}
+				if !tester.HasText("Cached conversation") || !tester.HasText(d.t("running")) || tester.HasText("Cached project") != tc.showProject {
+					t.Fatalf("sidebar while %s: %v", conn, tester.Texts())
+				}
+			}
+		})
 	}
 }
 
@@ -784,6 +903,60 @@ func TestSidebarPointer(t *testing.T) {
 			tester.Move(bounds.X+tc.x*bounds.W, bounds.Y+tc.y*bounds.H)
 			if got := tester.Cursor(); got != tc.want {
 				t.Errorf("cursor at %q = %v, want %v", tc.label, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSidebarConversationMetadata 检查标题、目录和时间在时间视图与目录视图的位置。
+func TestSidebarConversationMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name, style, workspace, directory string
+		width                             int
+		project                           bool
+	}{
+		{"time", "workbench", "/work/openvaala", "openvaala", 280, false},
+		{"narrow time", "floating", "/work/openvaala-theme-review-with-a-very-long-name", "openvaala-theme-review-with-a-very-long-name", 240, false},
+		{"no directory", "floating", "", "", 240, false},
+		{"directory group", "workbench", "/work/openvaala", "", 280, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. 绘制一条带工作位置和更新时间的对话。
+			d := testDesktop()
+			d.preferences.Language, d.preferences.Style = "en", tc.style
+			now := time.Date(2026, 10, 31, 15, 0, 0, 0, time.UTC)
+			const title, timestamp = "Layout review", "yesterday"
+			conv := defs.Conversation{ID: "review", Title: title, UpdatedAt: now.Add(-25 * time.Hour).UnixMilli(), ExecutorSettings: defs.ExecutorSettings{WorkspaceDirectories: map[string]string{"local": tc.workspace}}}
+			var titleWidth, timeWidth float32
+			tester := ui.NewTester(func(c *ui.Context) {
+				d.applyAppearance(c)
+				theme := kit.GetTheme(c)
+				titleWidth, _ = c.MeasureText(0, ui.Span{Text: title, Font: theme.Typography.Font, Size: theme.Typography.BodySize})
+				timeWidth, _ = c.MeasureText(0, ui.Span{Text: timestamp, Font: theme.Typography.Font, Size: theme.Typography.CaptionSize})
+				ui.Column(c).Fill().Children(func() {
+					d.conversationRowView(c, d.serverConnection, dao.ConversationListEntry{Conversation: conv}, now, tc.project, "")
+				})
+			}, tc.width, 80)
+			// 2. 从实际行位置核对完整时间、目录缩进与菜单热区。
+			row, _ := tester.Find(title)
+			stamp, ok := tester.Find(timestamp)
+			directory, hasDirectory := tester.Find(tc.directory)
+			if !ok || stamp.W+1 < timeWidth || math.Abs(float64(stamp.X+stamp.W-float32(tc.width-12))) > 1 {
+				t.Fatalf("relative time not right aligned or truncated: %v", stamp)
+			}
+			if tc.project {
+				if row.H != 28 || stamp.Y+stamp.H > row.Y+row.H || tester.HasText("openvaala") {
+					t.Fatalf("directory group should show title and time on one line: %v %v %q", row, stamp, tester.Texts())
+				}
+				return
+			}
+			if row.H != 48 || stamp.Y < row.Y+28 || tc.directory != "" && (!hasDirectory || directory.X != 36 || directory.Y != stamp.Y || directory.X+directory.W >= stamp.X) {
+				t.Fatalf("time view metadata alignment: row %v, directory %v, time %v", row, directory, stamp)
+			}
+			tester.Move(40, 14)
+			action, ok := tester.Find(d.t("conversation.actions"))
+			if !ok || action.X < 36+titleWidth || action.Y+action.H >= stamp.Y || tester.Click(d.t("conversation.actions")) != nil || !tester.HasText(d.t("archive")) {
+				t.Fatalf("time view action obstructs the title or did not open the menu: %v, %q", action, tester.Texts())
 			}
 		})
 	}

@@ -31,6 +31,55 @@ var (
 		<rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><path d="M6 6h.01M6 18h.01"/></svg>`))
 )
 
+// sidebarView 绘制设置导航或对话侧栏。
+func (d *Desktop) sidebarView(c *ui.Context) {
+	// 1. 设置使用单独的导航。
+	if d.page != "" {
+		d.settingsNavView(c)
+		return
+	}
+
+	t := kit.GetTheme(c)
+	minimal := t.Style.ChromeStyle == kit.ChromeStyleMinimal
+	island := t.Style.WorkspaceStyle == kit.WorkspaceStyleIsland
+	ui.Column(c).Fill().Gap(0).Children(func() {
+		// 2. 绘制目录、时间或归档列表。
+		if island {
+			d.sidebarHeaderView(c).Grow(0).Shrink(0).Height(t.Metrics.TabBarHeight)
+		} else {
+			kit.PanelTopBar(c, func() ui.Element { return d.sidebarHeaderView(c) })
+		}
+		if !minimal {
+			d.sidebarConversationsView(c)
+			return
+		}
+		ui.Column(c).Grow(1).Shrink(1).MinHeight(0).Gap(0).Children(func() { d.sidebarConversationsView(c) })
+		// 3. 精简外壳把服务器和设置入口放在侧栏底部。
+		footer := ui.Row(c).Shrink(0).Height(t.Metrics.HeaderHeight).AlignItems(ui.Center).Gap(t.Space(1)).Padding(0, t.Space(2))
+		if !island {
+			footer.BorderWidth(1, 0, 0, 0).BorderColor(t.Colors.BorderVariant)
+		}
+		footer.Children(kit.IconButtonGroup(c, kit.IconButtonCompact, func() {
+			d.serverStatusMenu(c)
+			ui.Spacer(c)
+			d.settingsButton(c)
+		}))
+	})
+}
+
+// sidebarConversationsView 显示当前对话列表。
+func (d *Desktop) sidebarConversationsView(c *ui.Context) {
+	// 1. 按当前视图选择归档、时间或目录列表。
+	switch {
+	case d.archived:
+		d.sidebarArchiveView(c)
+	case d.preferences.SidebarView == "time":
+		d.sidebarTimeView(c)
+	default:
+		d.sidebarProjectsView(c)
+	}
+}
+
 // loadSidebarProjects 读取单服项目，更新项目能力并安排侧栏分页。
 func (d *Desktop) loadSidebarProjects(server *serverConnection) {
 	// 1. 记录本次项目查询和来源。
@@ -75,13 +124,13 @@ func (d *Desktop) handleSidebarProjects(server *serverConnection, request uint64
 	}
 }
 
-// getSidebarProjects 收集在线可见服务器的项目。
+// getSidebarProjects 收集可见服务器已有的项目。
 func (d *Desktop) getSidebarProjects() []sidebarProject {
-	// 1. 以档案为稳定顺序，排除隐藏、离线和旧服。
+	// 1. 以档案为稳定顺序，排除隐藏和旧服。
 	var projects []sidebarProject
 	for _, profile := range d.getServerProfiles() {
 		server := d.serverConnections[profile.ID]
-		if server == nil || slices.Contains(d.preferences.HiddenServers, profile.ID) || server.connectionState != runtimeclient.ConnectionConnected || server.projectListUnsupported {
+		if server == nil || slices.Contains(d.preferences.HiddenServers, profile.ID) || server.projectListUnsupported {
 			continue
 		}
 		for _, project := range server.projects {
@@ -135,7 +184,7 @@ func (d *Desktop) scheduleSidebarPages(refresh bool, target *serverConnection, l
 	expanded := d.getExpandedSidebarProjects(projects)
 	for _, group := range projects {
 		location := group.location()
-		if target != nil && target != group.server || len(locations) > 0 && !slices.Contains(locations, location) || !expanded[group.key()] || group.project.LatestUpdatedAt == 0 {
+		if !d.isSidebarQueryable(group.server) || target != nil && target != group.server || len(locations) > 0 && !slices.Contains(locations, location) || !expanded[group.key()] || group.project.LatestUpdatedAt == 0 {
 			continue
 		}
 		page := group.server.projectPages[location]
@@ -318,10 +367,10 @@ func (d *Desktop) handleSidebarRunning(server *serverConnection, event *runtimec
 		}
 	}
 	server.runningKnown, server.runningConversations = true, event.ConversationIDs
-	if server.projectListUnsupported || server.client == nil {
+	if server.projectListUnsupported || server.client == nil || server.connectionState != runtimeclient.ConnectionConnected {
 		return
 	}
-	// 2. 每个连续运行的对话只有一个补查位置，并与回调身份绑定。
+	// 2. 同一对话只保留一次进行中的查询，失败后允许再次查询。
 	for _, id := range event.ConversationIDs {
 		if d.getSidebarConversation(server, id).ID != "" || server.runningLocations[id] != nil {
 			continue
@@ -334,9 +383,14 @@ func (d *Desktop) handleSidebarRunning(server *serverConnection, event *runtimec
 			defer cancel()
 			conversation, err := client.GetConversation(ctx, id)
 			d.window.Update(func() {
-				if d.isPooledServer(server) && server.runningLocations[id] == lookup && err == nil {
-					lookup.conversation = conversation
+				if !d.isPooledServer(server) || server.runningLocations[id] != lookup {
+					return
 				}
+				if err != nil {
+					delete(server.runningLocations, id)
+					return
+				}
+				lookup.conversation = conversation
 			})
 		})
 	}
@@ -388,7 +442,9 @@ func (d *Desktop) sidebarProjectsView(c *ui.Context) {
 							showReading = false
 						}
 					}
-					d.sidebarPageFooter(c, page, d.sidebarProjectName(group), func(reset bool) { d.loadSidebarProjectPage(group, reset) })
+					if d.isSidebarQueryable(group.server) {
+						d.sidebarPageFooter(c, page, d.sidebarProjectName(group), func(reset bool) { d.loadSidebarProjectPage(group, reset) })
+					}
 				}
 				if showReading {
 					entry := dao.ConversationListEntry{Conversation: reading}
@@ -420,7 +476,9 @@ func (d *Desktop) sidebarProjectHeader(c *ui.Context, group sidebarProject, rowI
 	if location.ExecutorID != "" && location.ExecutorID != defs.LocalExecutorID {
 		machineIcon = iconServer
 		machine = location.ExecutorID
-		d.loadExecutors(group.server)
+		if group.server.connectionState == runtimeclient.ConnectionConnected {
+			d.loadExecutors(group.server)
+		}
 		for _, executor := range group.server.executors {
 			if executor.ID == location.ExecutorID {
 				machine = cmp.Or(getSingleLine(executor.Description), executor.ID)
@@ -523,6 +581,156 @@ func (d *Desktop) sidebarProjectHeader(c *ui.Context, group sidebarProject, rowI
 		}
 		d.savePreferencesWithToast()
 		c.AnimationFrame()
+	}
+}
+
+// conversationRowView 绘制侧栏对话的状态、标题、说明和操作菜单。
+func (d *Desktop) conversationRowView(c *ui.Context, server *serverConnection, entry dao.ConversationListEntry, now time.Time, isProjectRow bool, searchProject string) {
+	tab := d.getSelectedSessionTab()
+	// 1. 设置网格行高和交互颜色。
+	t := kit.GetTheme(c)
+	conv := entry.Conversation
+	rowKey := draftKey{server.profileID, conv.ID}
+	selectedTarget := d.getSelectedReadingTarget()
+	opening := d.opening
+	selected := server == cmp.Or(selectedTarget.server, d.serverConnection) && conv.ID == selectedTarget.ConversationID && d.page == ""
+	openingRow := selected && opening != nil
+	title := conversationTitle(conv)
+	_, directory := getWorkLocation(conv)
+	search := searchProject != ""
+	var timestamp, directoryLabel string
+	if !search && conv.UpdatedAt != 0 {
+		timestamp = formatRelativeTime(conv.UpdatedAt, now, d.t)
+	}
+	if !isProjectRow && !search {
+		if directory != "" {
+			directoryLabel = filepath.Base(directory)
+		}
+		if !d.archived && len(d.getServerProfiles()) > 1 {
+			directoryLabel = strings.TrimSpace(d.getServerProfileName(server) + "  " + directoryLabel)
+		}
+	}
+	twoLines := !isProjectRow && !search && (directoryLabel != "" || timestamp != "")
+	if search {
+		selected = d.sidebarSearchHighlight == rowKey
+	}
+	row := sidebarListRow(c.Key(rowKey), selected, search, false).Label(title).
+		Description(strings.TrimSpace(searchProject + directoryLabel + "  " + timestamp))
+	if twoLines {
+		row.Height(sidebarRowHeight).AlignItems(ui.Stretch)
+	}
+	hovered := row.Hovered()
+	titleColor := t.Colors.Muted
+	if selected {
+		titleColor = t.Colors.Text
+	}
+
+	// 2. 标题左侧固定留位，依次显示运行、未读、World 或外部 Agent。
+	items := d.conversationMenuItems(tab, server, conv, false)
+	showActions := selected || hovered || row.FocusWithin()
+	closed := false
+	var titleText ui.Element
+	statusIcon := func() {
+		switch {
+		case openingRow && opening.openError != nil:
+			kit.StatusIcon(c, kit.ActivityFailed)
+		case openingRow:
+			kit.Spinner(c, kit.IconSizeLarge).Label(d.t("conversation.opening"))
+		case slices.Contains(server.runningConversations, conv.ID):
+			kit.Spinner(c, kit.IconSizeLarge).Label(d.t("running"))
+		case server.unreadConversations[conv.ID]:
+			sidebarStatusDot(c, t.Colors.Accent, d.t("unread"))
+		case conv.Source == defs.ConversationSourceWorld:
+			ui.Icon(c, iconMail).Size(kit.IconSizeDefault, kit.IconSizeDefault).TextColor(t.Colors.Muted).Label(d.t("sidebar.source.world"))
+		case entry.RootSession.External != nil:
+			name := entry.RootSession.AgentName
+			d.loadAgents(server)
+			if server.agents == nil && (server.agentsRead != nil || server.agentsError != nil) {
+				return
+			}
+			icon := kit.IconBot
+			for _, agent := range server.agents {
+				if agent.Name == name {
+					icon = agentBrandIcon(agent.Icon)
+					break
+				}
+			}
+			ui.Icon(c, icon).Size(kit.IconSizeDefault, kit.IconSizeDefault).TextColor(t.Colors.Muted).Label(name)
+		}
+	}
+	primaryLine := func() {
+		titleText = t.TextRole(ui.Text(c, title).SingleLine().Ellipsis("…").Grow(1).Shrink(1).MinWidth(0), kit.TextUI).TextColor(titleColor)
+
+		// 3. 项目的相对时间和操作共用右对齐列，切换时标题宽度不变。
+		if isProjectRow {
+			trailing := ui.Row(c).MinWidth(t.Metrics.ControlHeight).MaxWidthPercent(50).Height(t.Metrics.ControlHeight).Shrink(0).Justify(ui.End).AlignItems(ui.Center)
+			trailing.Children(func() {
+				if timestamp != "" {
+					stamp := t.TextRole(ui.Text(c, timestamp).SingleLine().Shrink(1).MinWidth(0), kit.TextCaption).TextColor(t.Colors.Muted)
+					if showActions {
+						stamp.Opacity(0).PassThrough()
+					}
+				}
+				action := kit.IconButtonTip(c, kit.IconEllipsis, d.t("conversation.actions")).Absolute().Right(0).Top(t.Space(1))
+				if !showActions {
+					action.Opacity(0).PassThrough()
+				}
+				closed = kit.MenuButton(c, action, items)
+			})
+			return
+		}
+		if search {
+			t.TextRole(ui.Text(c, searchProject).SingleLine().Shrink(1).MinWidth(0).MaxWidthPercent(50), kit.TextCaption).TextColor(t.Colors.Muted)
+		}
+		actions := ui.Row(c).Shrink(0).AlignItems(ui.Center).Children(func() {
+			action := kit.IconButtonTip(c, kit.IconEllipsis, d.t("conversation.actions"))
+			closed = kit.MenuButton(c, action, items)
+		})
+		if !showActions {
+			actions.Opacity(0).PassThrough()
+			if search {
+				actions.Absolute().Right(t.Space(3))
+			}
+		}
+	}
+	if twoLines {
+		row.Children(func() {
+			ui.Column(c).Grow(1).MinWidth(0).Gap(0).Children(func() {
+				sidebarRowColumns(c, ui.Row(c).Height(t.Space(7)), statusIcon, primaryLine)
+				ui.Row(c).Padding(0, 0, 0, t.Space(6)).Gap(t.Space(2)).AlignItems(ui.Center).Children(func() {
+					if directoryLabel != "" {
+						t.TextRole(ui.Text(c, directoryLabel).SingleLine().Ellipsis("…").Grow(1).MinWidth(0), kit.TextCaption).TextColor(t.Colors.Muted)
+					} else {
+						ui.Spacer(c)
+					}
+					if timestamp != "" {
+						t.TextRole(ui.Text(c, timestamp).SingleLine().Shrink(0), kit.TextCaption).TextColor(t.Colors.Muted)
+					}
+				})
+			})
+		})
+	} else {
+		sidebarRowColumns(c, row, statusIcon, primaryLine)
+	}
+	closed = kit.ContextMenu(c, row, items) || closed
+	d.handleMenuClosed(tab, closed)
+
+	// 4. 提示完整目录和被截断的标题，打开被选中的对话。
+	full, _ := c.MeasureText(0, ui.Span{Text: title, Font: t.Typography.Font, Size: t.Typography.BodySize, Weight: 400})
+	width := titleText.Bounds().W
+	if tip := getConversationTooltip(title, directory, width > 0 && full > width); tip != "" {
+		kit.Tooltip(c, row, tip)
+	}
+	if searchProject != "" && selected {
+		row.ScrollIntoView()
+	}
+	if row.Clicked() {
+		if searchProject != "" {
+			d.sidebarSearchOpen = false
+			c.AnimationFrame()
+		}
+		d.openSidebarConversation(server, conv)
+		d.closeSidebarDrawer()
 	}
 }
 
@@ -646,14 +854,14 @@ func (d *Desktop) hasSidebarServerAttention() bool {
 			continue
 		}
 		server := d.serverConnections[profile.ID]
-		if d.getSidebarServerStatus(profile, false, false) != "" || server != nil && !server.projectListUnsupported && (!server.projectsLoaded || server.projectsError != nil || server.timePage != nil && server.timePage.err != nil) {
+		if server != nil && server.connectionState == runtimeclient.ConnectionConnected && !server.projectListUnsupported && (server.projectsLoading || server.projectsError != nil || server.timePage != nil && server.timePage.err != nil) {
 			return true
 		}
 	}
 	return false
 }
 
-// sidebarServerFooters 在列表底部显示各档案的独立状态和重试。
+// sidebarServerFooters 在列表底部显示搜索范围和读取提示。
 func (d *Desktop) sidebarServerFooters(c *ui.Context, search bool) bool {
 	// 1. 未搜索的档案与无匹配分别呈现。
 	attention := false
@@ -661,13 +869,18 @@ func (d *Desktop) sidebarServerFooters(c *ui.Context, search bool) bool {
 		if slices.Contains(d.preferences.HiddenServers, profile.ID) {
 			continue
 		}
-		if label := d.getSidebarServerStatus(profile, search, false); label != "" {
-			attention = true
-			kit.InlineHint(c.Key(profile.ID), label, false)
+		server := d.serverConnections[profile.ID]
+		if server == nil {
 			continue
 		}
-		server := d.serverConnections[profile.ID]
-		if server == nil || server.projectListUnsupported {
+		if server.connectionState != runtimeclient.ConnectionConnected {
+			if search {
+				attention = true
+				kit.InlineHint(c.Key(profile.ID), fmt.Sprintf(d.t("sidebar.search.offline"), d.getServerProfileName(server)), false)
+			}
+			continue
+		}
+		if server.projectListUnsupported {
 			continue
 		}
 		if server.projectsError != nil && (!search || server.searchPage == nil) {
@@ -685,11 +898,11 @@ func (d *Desktop) sidebarServerFooters(c *ui.Context, search bool) bool {
 
 // getSidebarConversations 合并各服的时间页或搜索页，保留每项的服务器身份。
 func (d *Desktop) getSidebarConversations(search bool) []sidebarConversation {
-	// 1. 合并可见已在线服，并稳定按更新时间混排。
+	// 1. 时间页使用可见档案已有的结果，搜索页只使用在线档案。
 	var result []sidebarConversation
 	for _, profile := range d.getServerProfiles() {
 		server := d.serverConnections[profile.ID]
-		if server == nil || !d.isSidebarQueryable(server) {
+		if server == nil || server.projectListUnsupported || slices.Contains(d.preferences.HiddenServers, profile.ID) || search && !d.isSidebarQueryable(server) {
 			continue
 		}
 		page := server.timePage

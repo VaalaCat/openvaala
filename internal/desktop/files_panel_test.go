@@ -8,9 +8,114 @@ import (
 	"strings"
 	"testing"
 
+	kit "github.com/VaalaCat/mygo-kit"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/egoist/mygo/ui"
 )
+
+// TestFilesPanelRowCorners 检查文件树和改动行在滚动视口内的底色与焦点轮廓。
+func TestFilesPanelRowCorners(t *testing.T) {
+	for _, tt := range []struct {
+		style, palette  string
+		radius, outside float32
+	}{
+		{"workbench", "one", 0, 0},
+		{"floating", "crimson", 8, 2},
+		{"floating", "neutral", 8, 2},
+		{"sharp", "one", 0, 0},
+		{"floating", "catppuccin", 8, 2},
+		{"workbench", "gruvbox", 0, 0},
+		{"workbench", "tokyo-night", 0, 0},
+	} {
+		t.Run(tt.style+"/"+tt.palette, func(t *testing.T) {
+			theme, _ := kit.BuildTheme(tt.style, tt.palette, false)
+			if theme.Metrics.PanelListRadius != tt.radius {
+				t.Fatalf("PanelListRadius=%v, want %v", theme.Metrics.PanelListRadius, tt.radius)
+			}
+			for _, draw := range []struct {
+				name string
+				row  func(*ui.Context, bool) ui.Element
+			}{
+				{"tree", func(c *ui.Context, selected bool) ui.Element {
+					return kit.ProjectTreeRow(c, kit.ProjectTreeRowOpt{Title: "main.go", Selected: selected, PanelFocused: true})
+				}},
+				{"changed", func(c *ui.Context, selected bool) ui.Element {
+					return changedFileRow(c, runtime.GitFileChange{Kind: "modified", Path: "main.go"}, selected, true)
+				}},
+			} {
+				for _, state := range []string{"selected", "hovered", "focused"} {
+					t.Run(draw.name+"/"+state, func(t *testing.T) {
+						tester := ui.NewTester(func(c *ui.Context) {
+							kit.ApplyTheme(c, theme)
+							kit.ProjectTreeList(c, func() {
+								draw.row(c, state != "hovered").Label("file row")
+							}).Fill().Background(theme.Colors.Panel)
+						}, 320, 80)
+						tester.Frame()
+						row, found := tester.Find("file row")
+						if !found {
+							t.Fatal("missing file row")
+						}
+						switch state {
+						case "hovered":
+							tester.Move(row.X+row.W/2, row.Y+row.H/2)
+						case "focused":
+							tester.Key(0, ui.KeyTab)
+							if !tester.Focused("file row") {
+								t.Fatal("file row did not receive keyboard focus")
+							}
+						}
+						inset := int(tt.outside)
+						frame := tester.Image()
+						pixel := func(x, y int) ui.Color {
+							color := frame.RGBAAt(x, y)
+							return ui.RGB(color.R, color.G, color.B)
+						}
+						x, y := int(row.X), int(row.Y)
+						w, h := int(row.W), int(row.H)
+						if state == "focused" {
+							width := max(inset, 1)
+							for i := range width {
+								for _, point := range [][2]int{{x + w/2, y + i}, {x + w/2, y + h - 1 - i}, {x + i, y + h/2}, {x + w - 1 - i, y + h/2}} {
+									if got := pixel(point[0], point[1]); got != theme.Colors.BorderFocused {
+										t.Errorf("focus ring missing at %v: %v", point, got)
+									}
+								}
+							}
+							if got := pixel(x+w/2, y+width); got != theme.Colors.Selected {
+								t.Errorf("focus ring overlaps selection fill: got %v", got)
+							}
+							t.Logf("radius %gpt; %dpt focus ring; outside inset %dpt", tt.radius, width, inset)
+						} else {
+							y += inset
+							edge := pixel(x+w/2, y)
+							want := theme.Colors.Hover
+							if state == "selected" {
+								want = theme.Colors.BorderSelected
+							}
+							corner := pixel(x+inset, y)
+							if edge != want || (corner != edge) != (tt.radius > 0) {
+								t.Errorf("radius %gpt: corner=%v edge=%v want edge=%v", tt.radius, corner, edge, want)
+							}
+						}
+					})
+				}
+			}
+		})
+	}
+}
+
+// assertSurfaceCorner 比较表面左上角、上缘和外侧的像素。
+func assertSurfaceCorner(t *testing.T, tester *ui.Tester, surface ui.Rect, rounded bool) {
+	t.Helper()
+	frame := tester.Image()
+	x, y := int(surface.X), int(surface.Y)
+	middle := x + int(surface.W)/2
+	corner, edge, outside := frame.RGBAAt(x, y), frame.RGBAAt(middle, y), frame.RGBAAt(middle, y-1)
+	if edge == outside || (corner != edge) != rounded {
+		t.Fatalf("surface %v rounded=%t: corner=%v edge=%v outside=%v", surface, rounded, corner, edge, outside)
+	}
+}
 
 // TestChangedFileSource 打开改动行时使用 git/status 的来源，不等文件树返回。
 func TestChangedFileSource(t *testing.T) {

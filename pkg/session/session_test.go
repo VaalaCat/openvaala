@@ -3026,6 +3026,43 @@ func TestSessionSkillReferences(t *testing.T) {
 	}
 }
 
+// TestSessionUnavailableSkill 检查未进入运行目录的 Skill 引用是否影响收件箱。
+func TestSessionUnavailableSkill(t *testing.T) {
+	for _, text := range []string{"/skill:review", "/review"} {
+		t.Run(text, func(t *testing.T) {
+			h := newSessionHarness(t)
+			loadSessionTestSkills(t, h)
+			for _, listed := range h.skills {
+				listed.Disabled = listed.Name == "review"
+			}
+			h.skills = skill.GetSkillsByNames(nil, h.skills, false)
+			h.start(t, nil, true)
+			input := sessionInput(text)
+			id, err := h.session.HandleInput(t.Context(), &session.SessionInput{Mode: session.SessionInputModeNormal, Item: input})
+			if text == "/skill:review" {
+				if id != "" || err == nil || !strings.Contains(err.Error(), `skill "review" is not available for agent`) {
+					t.Fatalf("explicit unavailable reference = %q, %v", id, err)
+				}
+				status, err := h.session.GetStatus(t.Context())
+				if err != nil || status.PendingInputCount != 0 || status.ActiveTurnID != "" {
+					t.Fatalf("explicit unavailable reference changed status: %+v, %v", status, err)
+				}
+				return
+			}
+			if err != nil || id != input.ID {
+				t.Fatalf("plain input = %q, %v", id, err)
+			}
+			h.model.replies <- modelReply{text: "done"}
+			requireFinished(t, h.nextTurnFinished(t), []defs.ItemID{id}, defs.TurnStatusCompleted)
+			for _, item := range readSessionLog(t, h.query, h.record.ConversationID, h.record.ID) {
+				if item.SkillInstruction != nil {
+					t.Fatalf("plain input added a skill instruction: %+v", item.SkillInstruction)
+				}
+			}
+		})
+	}
+}
+
 // TestSessionSkillReadFailure 检查 Skill 正文读取失败时整条输入被拒、什么都不保存，恢复后用同一 InputID 重试成功。
 func TestSessionSkillReadFailure(t *testing.T) {
 	// 1. 分别删掉 review 或 tests 的正文，再提交同时引用两者的消息。

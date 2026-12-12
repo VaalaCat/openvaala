@@ -53,6 +53,8 @@ type Config struct {
 	} `mapstructure:"models" yaml:"models"`
 	Skills *struct {
 		Directory string `mapstructure:"directory" yaml:"directory" default:"skills"`
+		// Disabled 按完整名称禁用 skill，包含尚未发现的名称。
+		Disabled []string `mapstructure:"disabled" yaml:"disabled,omitempty"`
 	} `mapstructure:"skills" yaml:"skills"`
 	Executors *struct {
 		Directory string `mapstructure:"directory" yaml:"directory" default:"executors"`
@@ -780,12 +782,13 @@ func (cfg *Config) GetRuntimeDefinitions(ctx context.Context) (*runtime.Definiti
 		return nil, err
 	}
 	definitions := &runtime.Definitions{
-		Agents:     cfg.GetAgentDefinitions(),
-		Models:     cfg.GetModels(),
-		MCPServers: cfg.GetMCPServers(),
-		Hooks:      cfg.GetHooks(),
-		Executors:  executor.NewConfigExecutorProvider(executors),
-		Skills:     skills,
+		Agents:             cfg.GetAgentDefinitions(),
+		Models:             cfg.GetModels(),
+		MCPServers:         cfg.GetMCPServers(),
+		Hooks:              cfg.GetHooks(),
+		Executors:          executor.NewConfigExecutorProvider(executors),
+		Skills:             skills,
+		DisabledSkillNames: slices.Clone(cfg.Skills.Disabled),
 	}
 	return definitions.WithDefaultAgentName(cfg.Run.AgentName), nil
 }

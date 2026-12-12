@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/httpclient"
+	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
 	"github.com/coder/websocket"
@@ -24,7 +26,7 @@ const (
 	relayInstancesRefresh = 10 * time.Minute
 	relayInstancesCache   = time.Minute
 	relayInstancesTimeout = 5 * time.Second
-	relayDialTimeout      = 15 * time.Second
+	peerDialTimeout       = 15 * time.Second
 )
 
 // PeerDialer 拨通目标节点或域，按入口缓存公开 relay 的实例列表。零值可以直接使用。
@@ -37,55 +39,128 @@ type relayInstancesEntry struct {
 	fetched   time.Time
 }
 
-// DialPeer 先尝试直连，再经各个中继尝试握手，返回通道和本次命中的路径。
-func (d *PeerDialer) DialPeer(ctx context.Context, address string, peerKey ed25519.PublicKey, entries worldserver.PeerEntries, identity *NodeIdentity, purpose ChannelPurpose) (SecureChannel, PeerRoute, error) {
-	target := "target=" + base64.RawURLEncoding.EncodeToString(peerKey)
+var (
+	peerCandidateInterval   = time.Second
+	relayAttachPingInterval = 15 * time.Second
+	relayAttachPingTimeout  = 10 * time.Second
+)
 
-	direct, cancel := context.WithTimeout(ctx, 2*time.Second)
-	for _, base := range entries.DirectURLs {
-		channel, err := dialPeerChannel(direct, base, "/world/v1/direct", target+"&purpose="+url.QueryEscape(string(purpose)), identity, peerKey, purpose)
-		if err == nil {
-			cancel()
-			return channel, PeerRoute{URL: base}, nil
-		}
-		if direct.Err() != nil {
-			break
-		}
+// ErrPeerUnavailable 表示线路地址暂时没有提供 WebSocket 服务。
+var ErrPeerUnavailable = errors.New("peer route unavailable")
+
+// DialPeer 竞速直连和 relay 实例，返回完成握手的首条通道。
+func (d *PeerDialer) DialPeer(ctx context.Context, target RemoteAccessTarget, identity *NodeIdentity, purpose ChannelPurpose) (SecureChannel, PeerRoute, error) {
+	// 1. 将直连地址按配置顺序入队，每条线路共用同一套单次期限。
+	startedAt := time.Now()
+	raceCtx, cancel := context.WithCancel(ctx)
+	var tasks sync.WaitGroup
+	defer func() {
+		cancel()
+		tasks.Wait()
+	}()
+	query := "target=" + base64.RawURLEncoding.EncodeToString(target.PublicKey)
+	queue := make([]PeerRoute, 0, len(target.Entries.DirectURLs))
+	for _, base := range target.Entries.DirectURLs {
+		queue = append(queue, PeerRoute{URL: base})
 	}
-	cancel()
-	for _, base := range entries.Relays {
-		if ctx.Err() != nil {
-			break
+	type peerDialResult struct {
+		channel SecureChannel
+		route   PeerRoute
+		attempt int
+		err     error
+	}
+	results := make(chan peerDialResult)
+	discoveries := make(chan []PeerRoute)
+	var dialing, discovering, lastAttempt int
+	var nextDialAt time.Time
+	dialError := &PeerDialError{Target: target.GetDisplayName()}
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	// 2. 按入口发现 relay 实例，发现期间直连可以起跑。
+	for _, entryURL := range target.Entries.Relays {
+		entry, cached := d.instances.Load(entryURL)
+		if cached && time.Since(entry.fetched) < relayInstancesCache {
+			queue = append(queue, getRelayCandidates(entryURL, entry.instances, target.PublicKey)...)
+			continue
 		}
-		entry, ok := d.instances.Load(base)
-		if !ok || time.Since(entry.fetched) >= relayInstancesCache {
-			// 取列表失败时沿用上次的列表，没有就按单实例处理；失败结果同样缓存，避免每次拨号都等超时。
-			instances, err := getRelayInstances(ctx, base)
+		discovering++
+		tasks.Go(func() {
+			instances, err := getRelayInstances(raceCtx, entryURL)
 			if err != nil {
 				instances = entry.instances
 			}
-			entry = relayInstancesEntry{instances, time.Now()}
-			if err == nil || ctx.Err() == nil {
-				d.instances.Store(base, entry)
+			if raceCtx.Err() == nil {
+				d.instances.Store(entryURL, relayInstancesEntry{instances, time.Now()})
 			}
+			select {
+			case discoveries <- getRelayCandidates(entryURL, instances, target.PublicKey):
+			case <-raceCtx.Done():
+			}
+		})
+	}
+	for raceCtx.Err() == nil {
+		if len(queue) == 0 && dialing == 0 && discovering == 0 {
+			break
 		}
-		selected := selectRelayInstances(entry.instances, peerKey)
-		if len(selected) == 0 {
-			selected = []string{base}
+		// 3. 依次错峰启动候选；上一候选失败时立即放行下一条。
+		var dialTimer <-chan time.Time
+		if len(queue) != 0 {
+			if time.Until(nextDialAt) <= 0 {
+				route := queue[0]
+				queue = queue[1:]
+				dialing++
+				lastAttempt++
+				attempt := lastAttempt
+				nextDialAt = time.Now().Add(peerCandidateInterval)
+				tasks.Go(func() {
+					dialCtx, stop := context.WithTimeout(raceCtx, peerDialTimeout)
+					defer stop()
+					path, dialQuery := "/world/v1/direct", query+"&purpose="+url.QueryEscape(string(purpose))
+					if route.RelayEntry != "" {
+						path, dialQuery = "/world/v1/relay/dial", query
+					}
+					channel, err := dialPeerChannel(dialCtx, route.URL, path, dialQuery, identity, target.PublicKey, purpose)
+					select {
+					case results <- peerDialResult{channel, route, attempt, err}:
+					case <-raceCtx.Done():
+						if channel != nil {
+							channel.Close()
+						}
+					}
+				})
+				continue
+			}
+			timer.Reset(time.Until(nextDialAt))
+			dialTimer = timer.C
 		}
-		for _, instance := range selected {
-			attempt, stop := context.WithTimeout(ctx, relayDialTimeout)
-			channel, err := dialPeerChannel(attempt, instance, "/world/v1/relay/dial", target, identity, peerKey, purpose)
-			stop()
-			if err == nil {
-				return channel, PeerRoute{URL: instance, RelayEntry: base}, nil
+		// 4. 接收发现和握手结果；返回首条成功线路，或记下失败的线路及原因。
+		select {
+		case <-raceCtx.Done():
+		case <-dialTimer:
+		case candidates := <-discoveries:
+			discovering--
+			queue = append(queue, candidates...)
+		case result := <-results:
+			dialing--
+			if result.err == nil {
+				telemetry.GetLogger(ctx).Info("world peer dial connected", "target", target.GetDisplayName(), "url", result.route.URL, "relay_entry", result.route.RelayEntry, "elapsed", time.Since(startedAt))
+				return result.channel, result.route, nil
+			}
+			failure := PeerRouteFailure{Route: result.route, Err: result.err}
+			if endpoint, err := worldserver.ParseWorldBaseURL(result.route.URL, true); err == nil {
+				failure.Host = endpoint.Host
+			}
+			dialError.Failures = append(dialError.Failures, failure)
+			if result.attempt == lastAttempt {
+				nextDialAt = time.Time{}
 			}
 		}
 	}
+	// 5. 返回逐线路错误，保留 World 调用方使用的不可达错误码。
 	if err := ctx.Err(); err != nil {
 		return nil, PeerRoute{}, err
 	}
-	return nil, PeerRoute{}, &worldError{"world_target_unreachable", fmt.Sprintf("cannot reach %s: direct addresses and all relays are unreachable", address)}
+	return nil, PeerRoute{}, dialError
 }
 
 // getRelayInstances 请求入口的公开列表。尚未发布该接口的入口按单实例处理。
@@ -142,8 +217,11 @@ func AcceptRelayChannel(ctx context.Context, acceptURL string, identity NodeIden
 }
 
 func dialChannelSocket(ctx context.Context, endpoint string) (*websocket.Conn, error) {
-	socket, _, err := websocket.Dial(ctx, endpoint, nil)
+	socket, response, err := websocket.Dial(ctx, endpoint, nil)
 	if err != nil {
+		if response != nil && response.StatusCode == http.StatusServiceUnavailable {
+			return nil, fmt.Errorf("%w: %w", ErrPeerUnavailable, err)
+		}
 		return nil, err
 	}
 	socket.SetReadLimit(worldserver.ChannelFrameLimit)
@@ -184,7 +262,7 @@ func runControlConnection(ctx context.Context, base string, identity NodeIdentit
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(delay):
+		case <-time.After(getRelayReconnectDelay(delay)):
 		}
 		delay = min(delay*2, 5*time.Second)
 	}
@@ -242,6 +320,7 @@ type relayInstanceUpdate struct {
 	instance   string
 	attachment *relayAttachment
 	attached   bool
+	err        error
 }
 
 // RunRelayAttachments 维护一个公开入口的实例挂靠，按入口报告可达状态。
@@ -252,10 +331,13 @@ func RunRelayAttachments(ctx context.Context, base string, identity NodeIdentity
 	updates := make(chan relayInstanceUpdate)
 	var selected []string
 	reportedConnected := false
+	reportedFailure := false
+	logger := telemetry.GetLogger(ctx)
 	delay := 100 * time.Millisecond
 	refresh := time.NewTimer(0)
 	defer refresh.Stop()
 	for {
+		var failedUpdate relayInstanceUpdate
 		select {
 		case <-ctx.Done():
 			return
@@ -288,10 +370,11 @@ func RunRelayAttachments(ctx context.Context, base string, identity NodeIdentity
 			if update.attached {
 				delay = 100 * time.Millisecond
 			} else {
+				failedUpdate = update
 				a.cancel()
 				delete(attachments, update.instance)
 				if slices.Contains(selected, update.instance) {
-					refresh.Reset(delay)
+					refresh.Reset(getRelayReconnectDelay(delay))
 					delay = min(delay*2, 5*time.Second)
 				}
 			}
@@ -308,8 +391,24 @@ func RunRelayAttachments(ctx context.Context, base string, identity NodeIdentity
 			}
 			connected = connected || a.attached
 		}
+		if !connected && failedUpdate.err != nil && !reportedFailure {
+			message := "relay attachment failed"
+			if reportedConnected {
+				message = "relay attachment disconnected"
+			}
+			logger.Warn(message, "relay_entry", base, "instance", failedUpdate.instance, "reason", failedUpdate.err)
+			reportedFailure = true
+		}
 		if connected != reportedConnected {
 			reportedConnected = connected
+			if connected {
+				if reportedFailure {
+					logger.Info("relay attachment restored", "relay_entry", base)
+				} else {
+					logger.Info("relay attachment connected", "relay_entry", base)
+				}
+				reportedFailure = false
+			}
 			sendAttachmentEvent[RelayEvent](ctx, events, RelayAttachmentChanged{base, connected})
 		}
 	}
@@ -317,32 +416,71 @@ func RunRelayAttachments(ctx context.Context, base string, identity NodeIdentity
 
 // Run 以签名身份挂靠一个公开实例，确认后将拨入通知交给节点或域控制面。
 func (a *relayAttachment) Run(ctx context.Context, instance string, identity NodeIdentity, events chan<- RelayEvent, updates chan<- relayInstanceUpdate) {
-	report := func(attached bool) {
+	// 1. 建立挂靠并交付当前实例状态。
+	report := func(attached bool, err error) {
 		select {
-		case updates <- relayInstanceUpdate{instance, a, attached}:
+		case updates <- relayInstanceUpdate{instance, a, attached, err}:
 		case <-ctx.Done():
 		}
 	}
-	defer report(false)
+	var reason error
+	defer func() { report(false, reason) }()
 	socket, err := dialAttachment(ctx, instance, "/world/v1/relay/attach")
 	if err != nil {
+		reason = err
 		return
 	}
 	defer socket.CloseNow()
 	handshake, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if answerAttachmentChallenge(handshake, socket, identity, worldserver.ChallengeRelayAttach) != nil {
+	if reason = answerAttachmentChallenge(handshake, socket, identity, worldserver.ChallengeRelayAttach); reason != nil {
 		return
 	}
 	var frame worldserver.ControlEnvelope
-	if wsjson.Read(handshake, socket, &frame) != nil || frame.Type != worldserver.ControlTypeRelayAttached {
+	if reason = wsjson.Read(handshake, socket, &frame); reason != nil {
 		return
 	}
-	report(true)
-	for wsjson.Read(ctx, socket, &frame) == nil {
+	if frame.Type != worldserver.ControlTypeRelayAttached {
+		reason = fmt.Errorf("expected relay attachment confirmation, got %s", frame.Type)
+		return
+	}
+	// 2. 确认后启动 WS 心跳；心跳失败时取消本次挂靠的读循环。
+	attachedCtx, stopAttached := context.WithCancelCause(ctx)
+	var tasks sync.WaitGroup
+	defer func() {
+		stopAttached(nil)
+		tasks.Wait()
+	}()
+	tasks.Go(func() {
+		ticker := time.NewTicker(relayAttachPingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-attachedCtx.Done():
+				return
+			case <-ticker.C:
+			}
+			pingCtx, stopPing := context.WithTimeout(attachedCtx, relayAttachPingTimeout)
+			err := socket.Ping(pingCtx)
+			stopPing()
+			if err != nil {
+				stopAttached(fmt.Errorf("relay attachment heartbeat: %w", err))
+				return
+			}
+		}
+	})
+	report(true, nil)
+	// 3. 将拨入通知交给节点，读失败后交付断开原因。
+	for {
+		if reason = wsjson.Read(attachedCtx, socket, &frame); reason != nil {
+			if cause := context.Cause(attachedCtx); cause != nil {
+				reason = cause
+			}
+			return
+		}
 		if frame.Type == worldserver.ControlTypeRelayIncoming {
 			if e, ok := getRelayIncoming(instance, frame.Payload); ok {
-				sendAttachmentEvent[RelayEvent](ctx, events, e)
+				sendAttachmentEvent[RelayEvent](attachedCtx, events, e)
 			}
 		}
 	}

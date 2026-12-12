@@ -134,8 +134,8 @@ func getSkillDirectories(executorID string, executorWorkspace workspace.Workspac
 	}
 }
 
-// mergeSkills 按组顺序合并 Skill，同名保留先出现的，再按名字排序。
-func mergeSkills(groups ...[]*skill.Skill) []*skill.Skill {
+// mergeSkills 合并 Skill、排序并标记禁用项。
+func mergeSkills(disabledNames []string, groups ...[]*skill.Skill) []*skill.Skill {
 	// 1. 按组顺序合并，同名 Skill 保留第一项，再按名字排序。
 	var merged []*skill.Skill
 	for _, group := range groups {
@@ -146,6 +146,15 @@ func mergeSkills(groups ...[]*skill.Skill) []*skill.Skill {
 		}
 	}
 	slices.SortFunc(merged, func(a, b *skill.Skill) int { return strings.Compare(a.Name, b.Name) })
+	// 2. 按最终名称标记禁用状态，状态变化时复制目录项。
+	for index, listed := range merged {
+		isDisabled := slices.Contains(disabledNames, listed.Name)
+		if listed.Disabled != isDisabled {
+			markedSkill := *listed
+			markedSkill.Disabled = isDisabled
+			merged[index] = &markedSkill
+		}
+	}
 	return merged
 }
 

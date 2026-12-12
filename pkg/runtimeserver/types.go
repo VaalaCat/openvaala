@@ -31,10 +31,10 @@ const (
 
 // ── ServerConnection 接收帧与方法 ──
 
-// receivedFrame 由连接读任务在读到帧或读失败时交给请求循环；读失败为最后一项，payload 为空。
+// receivedFrame 由连接读任务在收到非心跳帧时交给请求循环。
 type receivedFrame struct {
-	payload []byte
-	err     error
+	request   runtimeprotocol.JSONRPCRequest
+	decodeErr error
 }
 
 // deferredResponse 在请求的串行操作完成后等待最终结果。

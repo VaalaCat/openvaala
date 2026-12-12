@@ -52,6 +52,7 @@ import type {
   ExternalCommand,
   Content,
   ConversationID,
+  InputID,
   SessionInputMode,
   SkillInfo,
 } from "@/lib/api/protocol.gen"
@@ -59,6 +60,7 @@ import {
   attachmentStatus,
   attachmentBudgetBytes,
   checkAttachmentBudget,
+  compressAttachedImage,
   getImageBytes,
   readImageAsDataURL,
   uploadDraftFiles,
@@ -71,6 +73,7 @@ import {
 import {
   $drafts,
   getDraft,
+  getDraftInputID,
   getDraftKey,
   removeSentContent,
   removeSentText,
@@ -110,7 +113,10 @@ export type ComposerProps = {
     | {
         serverID: string
         draftID: ConversationID
-        onCreateAndSubmit(content: Content[]): Promise<boolean>
+        onCreateAndSubmit(
+          content: Content[],
+          inputID: InputID
+        ): Promise<boolean>
         sessionControls: ReactNode
         skillTarget: SkillTarget
       }
@@ -155,28 +161,28 @@ export function Composer(props: ComposerProps) {
   }, [draftKey])
   // 返回这条输入是否已提交
   const submit = useMutation({
-    mutationFn: async (variables: {
-      draftKey: string
-      target: ComposerProps
-      // 输入是 /btw 命令时开旁支，不当作普通输入发送
-      openSideConversation?: () => Promise<void>
-      content: Content[]
-      mode: SessionInputMode
-    }): Promise<boolean> => {
-      if (variables.openSideConversation) {
+    mutationFn: async (
+      variables: {
+        draftKey: string
+        target: ComposerProps
+        content: Content[]
+        mode: SessionInputMode
+      } & ({ inputID: InputID } | { openSideConversation: () => Promise<void> })
+    ): Promise<boolean> => {
+      if ("openSideConversation" in variables) {
         await variables.openSideConversation()
         return true
       }
       const target = variables.target
       if ("onCreateAndSubmit" in target)
-        return target.onCreateAndSubmit(variables.content)
+        return target.onCreateAndSubmit(variables.content, variables.inputID)
       // 新建页发送期间追加的文件会随草稿进入已创建的对话。
       const content = await uploadDraftFiles(
         variables.content,
         target.sync.conversationID,
         target.uploadFile
       )
-      await target.sync.submitInput(content, variables.mode)
+      await target.sync.submitInput(content, variables.mode, variables.inputID)
       return true
     },
   })
@@ -291,10 +297,9 @@ export function Composer(props: ComposerProps) {
       isSubmitted = await submit.mutateAsync({
         draftKey,
         target: props,
-        openSideConversation:
-          sideQuestion === undefined
-            ? undefined
-            : () => onSideConversation!(sideQuestion),
+        ...(sideQuestion === undefined
+          ? { inputID: getDraftInputID(serverID, draftID) }
+          : { openSideConversation: () => onSideConversation!(sideQuestion) }),
         content,
         mode:
           mode === "steer" && isRunning && props.supportsSteer === false
@@ -328,30 +333,11 @@ export function Composer(props: ComposerProps) {
       file: { name: file.name, mime: file.type, size: file.size, path: "" },
     }))
     const latest = getDraft(serverID, draftID)
-    let inlineBytes = latest.content.reduce(
-      (bytes, item) =>
-        bytes +
-        (item.image
-          ? getImageBytes(item.image.data_url)
-          : item.file?.mime.startsWith("image/") &&
-              attachmentStatus.get(item)?.loading
-            ? item.file.size
-            : 0),
-      0
-    )
     for (const [i, item] of entries.entries()) {
       const file = files[i]
-      const tooLarge = file.size > attachmentBudgetBytes
-      const exceedsBudget =
-        !tooLarge &&
-        file.type.startsWith("image/") &&
-        !checkAttachmentBudget([inlineBytes], [file.size]).ok
-      const error = tooLarge
+      const error = file.size > attachmentBudgetBytes
         ? t("externalSession.tooLarge")
-        : exceedsBudget
-          ? t("composer.attachmentsTooLarge")
-          : undefined
-      if (!error && file.type.startsWith("image/")) inlineBytes += file.size
+        : undefined
       const stageFile =
         !error && !file.type.startsWith("image/") && !("sync" in props)
       attachmentStatus.set(item, {
@@ -370,11 +356,19 @@ export function Composer(props: ComposerProps) {
         let result = item
         try {
           if (file.type.startsWith("image/")) {
+            const image = await compressAttachedImage(file)
+            const dataURL = await readImageAsDataURL(image)
+            const draft = getDraft(serverID, status.draftID ?? draftID)
+            const imageBytes = draft.content.flatMap((part) =>
+              part.image ? [getImageBytes(part.image.data_url)] : []
+            )
+            if (!checkAttachmentBudget(imageBytes, [image.size]).ok)
+              throw new Error(t("composer.attachmentsTooLarge"))
             result = {
               kind: "image",
               image: {
                 alt: file.name,
-                data_url: await readImageAsDataURL(file),
+                data_url: dataURL,
               },
             }
           } else if ("sync" in props) {

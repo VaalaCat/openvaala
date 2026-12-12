@@ -1,7 +1,7 @@
 import { createInstance } from "i18next"
 import { initReactI18next } from "react-i18next"
-import zhCN from "./locales/zh-CN.json"
-import en from "./locales/en.json"
+import zhCN from "./locales/zh-CN.json" with { type: "json" }
+import en from "./locales/en.json" with { type: "json" }
 
 export type Locale = "zh-CN" | "en"
 export const supportedLanguages: readonly { value: Locale; label: string }[] = [

@@ -1,8 +1,14 @@
-import { mkdir } from "node:fs/promises"
+import { mkdir, readFile } from "node:fs/promises"
 import { hostname } from "node:os"
 import path from "node:path"
 import type { Locator } from "@playwright/test"
-import { expect, getMessages, startConversation, test } from "./fixture"
+import {
+  expect,
+  getComposer,
+  getMessages,
+  startConversation,
+  test,
+} from "./fixture"
 
 for (const health of ["available", "unreachable"] as const) {
   test(`same-origin Runtime shows token entry when health is ${health}`, async ({
@@ -159,6 +165,68 @@ for (const transport of ["relay", "direct"] as const) {
     )
   })
 }
+
+test("World relay transfers compressed history and a multi-chunk attachment to Go", async ({
+  page,
+  fixture,
+}) => {
+  await fixture.withWorldRuntime(
+    async (world) => {
+      // 1. 从真实 relay 打开工作区，写入超过压缩阈值的回复。
+      const receivedFrames: number[] = []
+      const sentFrames: number[] = []
+      page.on("websocket", (socket) => {
+        if (!new URL(socket.url()).pathname.endsWith("/world/v1/relay/dial"))
+          return
+        socket.on("framereceived", ({ payload }) =>
+          receivedFrames.push(Buffer.byteLength(payload))
+        )
+        socket.on("framesent", ({ payload }) =>
+          sentFrames.push(Buffer.byteLength(payload))
+        )
+      })
+      await page.goto(world.link)
+      const title = "经中继读取压缩历史"
+      const end = "压缩历史页最后一行"
+      const reply =
+        "A narrow connection can carry this repeated history. ".repeat(550) +
+        end
+      expect(Buffer.byteLength(reply)).toBeGreaterThan(16 * 1024)
+      await fixture.replies({ text: reply })
+      await startConversation(page, title)
+      const row = page.getByRole("link", { name: title, exact: true })
+      await expect(row).toHaveAccessibleDescription(/已完成/)
+
+      // 2. 刷新后从 serve 重新读取历史；未压缩的回复不能装进任何返回帧。
+      receivedFrames.length = 0
+      await page.reload()
+      await expect(
+        getMessages(page).getByText(end, { exact: false })
+      ).toBeVisible()
+      expect(receivedFrames.length).toBeGreaterThan(0)
+      expect(Math.max(...receivedFrames)).toBeLessThan(Buffer.byteLength(reply))
+
+      // 3. 从浏览器上传 1 MiB 以上的附件，打开已提交的文件卡片以核对 Go 落盘内容。
+      const file = Buffer.alloc(1024 * 1024 + 4096, "openvaala-world\n")
+      const fileName = "world-chunks.txt"
+      sentFrames.length = 0
+      await page
+        .locator("input[type=file]")
+        .setInputFiles({ name: fileName, mimeType: "text/plain", buffer: file })
+      await getComposer(page).fill("用分片上传文件")
+      await page.getByRole("button", { name: "发送", exact: true }).click()
+      const card = getMessages(page).getByText(fileName, { exact: true })
+      await expect(card).toBeVisible()
+      await card.hover()
+      const tooltip = page.locator('[data-slot="tooltip-content"]:visible')
+      await expect(tooltip).toContainText("/attachments/")
+      expect(await readFile((await tooltip.innerText()).trim())).toEqual(file)
+      expect(sentFrames.length).toBeGreaterThanOrEqual(4)
+      expect(Math.max(...sentFrames)).toBeLessThan(512 * 1024)
+    },
+    { joinDomain: false }
+  )
+})
 
 for (const scenario of ["standalone", "joined", "remote"] as const) {
   test(`server switcher shows name and address for ${scenario}`, async ({

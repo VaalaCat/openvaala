@@ -84,7 +84,6 @@ import type {
 import {
   $hiddenSidebarServers,
   getServerDisplay,
-  serverConnectionLimit,
   setSidebarServerVisible,
 } from "@/lib/api/servers"
 import { getInboundThreadBindings, type WorldStatus } from "@/lib/api/world"
@@ -420,16 +419,19 @@ function ProjectDirectory({
   const { t } = useTranslation()
   const expandedProjects = useStore($expandedProjects)
   const runningProjectKeys = useRunningProjectKeys(servers, source)
-  const online = servers.filter(({ state }) => state === "connected")
+  const knownServers = servers.filter(
+    ({ pool }) => pool?.connection.$serverID.get() !== undefined
+  )
   const catalogs = useQueries({
-    queries: online.map(({ pool }) =>
+    queries: knownServers.map(({ pool }) =>
       projectListOptions(pool!.connection, source)
     ),
   })
   const executors = useQueries({
-    queries: online.map(({ pool }, index) => ({
+    queries: knownServers.map(({ pool }, index) => ({
       ...executorListOptions(pool!.connection),
       enabled:
+        pool!.connection.$state.get() === "connected" &&
         catalogs[index].data?.projects.some(
           ({ executor_id }) => !!executor_id && executor_id !== "local"
         ) === true,
@@ -437,23 +439,24 @@ function ProjectDirectory({
   })
   const automaticProjects = sortSidebarProjects(
     catalogs.flatMap(({ data }, index) =>
-      (online[index].projectListUnsupported ? [] : (data?.projects ?? [])).map(
-        (project) => {
-          const server = online[index]
-          const key = getProjectKey(
-            server.pool!.connection.getServerID(),
-            project.executor_id,
-            project.directory
-          )
-          return {
-            project,
-            key,
-            sortableID: JSON.stringify([server.entry.url, key]),
-            server,
-            executors: executors[index].data?.executors,
-          }
+      (knownServers[index].projectListUnsupported
+        ? []
+        : (data?.projects ?? [])
+      ).map((project) => {
+        const server = knownServers[index]
+        const key = getProjectKey(
+          server.pool!.connection.getServerID(),
+          project.executor_id,
+          project.directory
+        )
+        return {
+          project,
+          key,
+          sortableID: JSON.stringify([server.entry.url, key]),
+          server,
+          executors: executors[index].data?.executors,
         }
-      )
+      })
     )
   )
   const projects = applySidebarProjectOrder(automaticProjects, projectOrder)
@@ -484,8 +487,10 @@ function ProjectDirectory({
       source
     )
   const loading =
-    catalogs.some((query) => query.isPending) ||
-    servers.some(({ state }) => state === "connecting")
+    catalogs.some(
+      (query, index) =>
+        knownServers[index].state === "connected" && query.isPending
+    ) || servers.some(({ state }) => state === "connecting")
   return (
     <>
       <DndContext
@@ -542,10 +547,9 @@ function ProjectDirectory({
       {!loading &&
         !projects.length &&
         !catalogs.some((query) => query.isError) &&
-        online.length > 0 && (
+        knownServers.some(({ state }) => state === "connected") && (
           <ListEmpty title={t("conversationList.empty.title")} />
         )}
-      <UnavailableServers servers={servers} />
     </>
   )
 }
@@ -557,8 +561,8 @@ function useRunningProjectKeys(
 ) {
   const client = useQueryClient()
   const $runningConversations = useMemo(() => {
-    const pool = servers.flatMap(({ state, pool, projectListUnsupported }) =>
-      state === "connected" && pool && !projectListUnsupported ? [pool] : []
+    const pool = servers.flatMap(({ pool, projectListUnsupported }) =>
+      pool && !projectListUnsupported ? [pool] : []
     )
     return computed(
       pool.map(({ running }) => running.$conversationIDs),
@@ -586,7 +590,7 @@ function useRunningProjectKeys(
   const reads = useQueries({
     queries: runningConversations.map(({ connection, id }, index) => ({
       ...conversationOptions(connection, id),
-      enabled: !cached[index],
+      enabled: () => connection.$state.get() === "connected" && !cached[index],
       retryOnMount: false,
     })),
   })
@@ -663,13 +667,11 @@ function ProjectDragPreview() {
 function MergedConversations({
   servers,
   filter,
-  search,
   emptyState,
   renderItems,
 }: {
   servers: SidebarServer[]
   filter: ConversationListFilter
-  search?: boolean
   emptyState: ReactNode
   renderItems(
     rows: (ConversationListEntry & {
@@ -678,41 +680,48 @@ function MergedConversations({
     })[]
   ): ReactNode
 }) {
-  const connected = servers.filter(({ state }) => state === "connected")
+  const knownServers = servers.filter(
+    ({ pool }) => pool?.connection.$serverID.get() !== undefined
+  )
   // 时间和搜索也要确认项目接口可用，旧版服务器不参与合并。
   const catalogs = useQueries({
-    queries: connected.map(({ pool }) => ({
+    queries: knownServers.map(({ pool }) => ({
       ...projectListOptions(pool!.connection, filter.source),
       staleTime: 30_000,
     })),
   })
-  const online = connected.flatMap((server, index) =>
-    server.projectListUnsupported || catalogs[index].isPending
+  const listedServers = knownServers.flatMap((server, index) =>
+    server.projectListUnsupported ||
+    (server.state === "connected" && catalogs[index].isPending)
       ? []
       : [{ server, projects: catalogs[index].data?.projects }]
   )
   const queryA = useInfiniteQuery(
-    conversationListOptions(online[0]?.server.pool?.connection, filter)
+    conversationListOptions(listedServers[0]?.server.pool?.connection, filter)
   )
   const queryB = useInfiniteQuery(
-    conversationListOptions(online[1]?.server.pool?.connection, filter)
+    conversationListOptions(listedServers[1]?.server.pool?.connection, filter)
   )
   const queryC = useInfiniteQuery(
-    conversationListOptions(online[2]?.server.pool?.connection, filter)
+    conversationListOptions(listedServers[2]?.server.pool?.connection, filter)
   )
-  const queries = [queryA, queryB, queryC].slice(0, online.length)
+  const queries = [queryA, queryB, queryC].slice(0, listedServers.length)
   const rows = mergeSidebarConversations(
     queries.map((query, index) =>
       (query.data?.pages ?? []).flatMap((page) =>
         page.conversations.map((entry) => ({
           ...entry,
-          ...online[index],
+          ...listedServers[index],
         }))
       )
     )
   )
   const next = queries.filter(
-    (query) => query.hasNextPage && !query.isFetching && !query.isError
+    (query, index) =>
+      listedServers[index].server.state === "connected" &&
+      query.hasNextPage &&
+      !query.isFetching &&
+      !query.isError
   )
   const sentinel = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -727,8 +736,14 @@ function MergedConversations({
     return () => observer.disconnect()
   }, [next])
   const loading =
-    catalogs.some((query) => query.isPending) ||
-    queries.some((query) => query.isPending) ||
+    catalogs.some(
+      (query, index) =>
+        knownServers[index].state === "connected" && query.isPending
+    ) ||
+    queries.some(
+      (query, index) =>
+        listedServers[index].server.state === "connected" && query.isPending
+    ) ||
     servers.some(({ state }) => state === "connecting")
   return (
     <>
@@ -740,10 +755,9 @@ function MergedConversations({
       {!loading &&
         !rows.length &&
         !queries.some((query) => query.isError) &&
-        online.length > 0 &&
+        listedServers.some(({ server }) => server.state === "connected") &&
         emptyState}
       <div ref={sentinel} />
-      <UnavailableServers servers={servers} search={search} />
     </>
   )
 }
@@ -756,39 +770,6 @@ function SidebarLoading() {
       {t("common.loading")}
     </div>
   )
-}
-
-function UnavailableServers({
-  servers,
-  search,
-}: {
-  servers: SidebarServer[]
-  search?: boolean
-}) {
-  const { t } = useTranslation()
-  return servers
-    .filter(({ state, overLimit }) => overLimit || isOffline(state))
-    .map(({ entry, overLimit }) => {
-      const name = getServerDisplay(entry).name
-      return (
-        <div
-          key={entry.url}
-          className="py-1 pr-2 pl-8 text-caption color-muted"
-        >
-          {overLimit
-            ? t("conversationList.serverOverLimit", {
-                name,
-                limit: serverConnectionLimit,
-              })
-            : t(
-                search
-                  ? "conversationList.searchOffline"
-                  : "conversationList.serverOffline",
-                { name }
-              )}
-        </div>
-      )
-    })
 }
 
 // 弹出面板按更新时间搜索对话，选中结果后关闭并保留搜索词。
@@ -880,7 +861,7 @@ function ConversationSearch({
             className="popup-search-results max-h-80 min-h-0 overflow-y-auto py-1"
           >
             <MergedConversations
-              servers={servers}
+              servers={servers.filter(({ state }) => state === "connected")}
               filter={{
                 search_term: searchTerm,
                 archived: false,
@@ -892,7 +873,6 @@ function ConversationSearch({
                   {t("conversationList.empty.noMatchTitle")}
                 </p>
               }
-              search
               renderItems={(rows) =>
                 rows.map(({ conversation, root_session, server, projects }) => {
                   const title =
@@ -971,6 +951,15 @@ function ConversationSearch({
                 })
               }
             />
+            {servers
+              .filter(({ state }) => isOffline(state))
+              .map(({ entry }) => (
+                <p key={entry.url} className={conversationSearchHintStyle}>
+                  {t("conversationList.searchOffline", {
+                    name: getServerDisplay(entry).name,
+                  })}
+                </p>
+              ))}
           </div>
         ) : null}
       </PopoverContent>

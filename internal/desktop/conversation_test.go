@@ -2,9 +2,15 @@ package desktop
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"image"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,9 +20,49 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
+
+// TestWorkLocationPopoverShadow 检查新对话的工作位置表单只在浮出后绘制预设阴影。
+func TestWorkLocationPopoverShadow(t *testing.T) {
+	for _, preset := range []struct {
+		style  string
+		shadow bool
+	}{{"workbench", false}, {"sharp", false}, {"floating", true}} {
+		t.Run(preset.style, func(t *testing.T) {
+			theme, _ := kit.BuildTheme(preset.style, "one", false)
+			for _, show := range []bool{true, false} {
+				d := testDesktop()
+				d.workLocationPopoverOpen = show
+				tester := ui.NewTester(func(c *ui.Context) {
+					kit.ApplyTheme(c, theme)
+					ui.Column(c).Fill().Padding(32).Justify(ui.End).Background(theme.Colors.Panel).Children(func() {
+						composer := ui.Row(c).Height(48)
+						composer.Children(func() {
+							trigger := kit.Button(c, "Work location")
+							d.newConversationPopover(c, trigger, composer)
+						})
+					})
+				}, 480, 280)
+				field, found := tester.Find(d.t("executor"))
+				if found != show {
+					t.Fatalf("work location executor visible=%t, want %t", found, show)
+				}
+				if !show {
+					continue
+				}
+				frame := tester.Image()
+				x, y := int(field.X)-8, int(field.Y+field.H/2)
+				if near, far := frame.RGBAAt(x, y), frame.RGBAAt(x-32, y); (near != far) != preset.shadow {
+					t.Fatalf("work location shadow=%t near form: %v vs %v, field=%v", preset.shadow, near, far, field)
+				}
+			}
+		})
+	}
+}
 
 // TestModelPickerSearch 检查模型搜索仅在弹层内出现，并可按服务或显示名选择真实值。
 func TestModelPickerSearch(t *testing.T) {
@@ -95,7 +141,7 @@ func TestSidebarGroups(t *testing.T) {
 		want    []string
 		absent  []string
 	}{
-		{"groups", nil, nil, []string{"更早", "title old", "openvaala  1 周前"}, []string{"未读", "运行中"}},
+		{"groups", nil, nil, []string{"更早", "title old", "openvaala", "1 周前"}, []string{"未读", "运行中"}},
 		{"unread", nil, map[defs.ConversationID]bool{"old": true}, []string{"未读"}, []string{"运行中"}},
 		{"running", []defs.ConversationID{"old"}, map[defs.ConversationID]bool{"old": true}, []string{"运行中"}, []string{"未读"}},
 	} {
@@ -109,7 +155,7 @@ func TestSidebarGroups(t *testing.T) {
 			}
 			tester := ui.NewTester(func(c *ui.Context) { d.applyAppearance(c); ui.Column(c).Fill().Children(func() { d.sidebarView(c) }) }, 320, 600)
 			tester.SetLocale("zh-Hans")
-			for _, want := range append(tt.want, "今天", "title new", "openvaala  1 分钟前") {
+			for _, want := range append(tt.want, "今天", "title new", "openvaala", "1 分钟前") {
 				if !tester.HasText(want) {
 					t.Fatalf("missing %q: %q", want, tester.Texts())
 				}
@@ -120,8 +166,8 @@ func TestSidebarGroups(t *testing.T) {
 				}
 			}
 			row, ok := tester.Find("title old")
-			if !ok || row.H != 28 {
-				t.Fatalf("time view conversation must be 28 pt high: %+v", row)
+			if !ok || row.H != 48 {
+				t.Fatalf("time view conversation must be 48 pt high: %+v", row)
 			}
 			for _, label := range []string{"未读", "运行中"} {
 				if icon, shown := tester.Find(label); shown && (icon.X+icon.W/2 != 20 || icon.Y+icon.H/2 != row.Y+14) {
@@ -238,8 +284,8 @@ func TestSidebarConversationTypography(t *testing.T) {
 				ui.Column(c).Fill().Background(theme.Colors.Panel).Children(func() { d.sidebarView(c) })
 			}, 380, 160)
 			row, ok := tester.Find(conv.Title)
-			if !ok || row.H != 28 {
-				t.Fatalf("time row must be 28 pt high: %+v", row)
+			if !ok || row.H != 48 {
+				t.Fatalf("time row must be 48 pt high: %+v", row)
 			}
 			// 2. 选中与未选中标题均以 14 px、常规字重绘制。
 			color := theme.Colors.Muted
@@ -436,18 +482,78 @@ func TestConversationSubtitle(t *testing.T) {
 	now := time.Date(2026, 10, 31, 15, 0, 0, 0, time.UTC)
 	updated := now.Add(-2 * time.Hour).UnixMilli()
 	for _, tt := range []struct {
-		name     string
-		settings defs.ExecutorSettings
-		want     string
+		name      string
+		settings  defs.ExecutorSettings
+		directory string
+		noTime    bool
 	}{
-		{"local directory", defs.ExecutorSettings{WorkspaceDirectories: map[string]string{"local": "/home/me/openvaala"}}, "openvaala  2 小时前"},
-		{"default executor", defs.ExecutorSettings{DefaultExecutorID: "remote", WorkspaceDirectories: map[string]string{"local": "/a", "remote": "/srv/app"}}, "app  2 小时前"},
-		{"no directory", defs.ExecutorSettings{}, "2 小时前"},
+		{"local directory", defs.ExecutorSettings{WorkspaceDirectories: map[string]string{"local": "/home/me/openvaala"}}, "openvaala", false},
+		{"default executor", defs.ExecutorSettings{DefaultExecutorID: "remote", WorkspaceDirectories: map[string]string{"local": "/a", "remote": "/srv/app"}}, "app", false},
+		{"no directory", defs.ExecutorSettings{}, "", false},
+		{"no time", defs.ExecutorSettings{}, "", true},
+		{"only directory", defs.ExecutorSettings{WorkspaceDirectories: map[string]string{"local": "/srv/app"}}, "app", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			conv := defs.Conversation{UpdatedAt: updated, ExecutorSettings: tt.settings}
-			if got := getConversationSubtitle(conv, now, getTestTranslator("zh-CN")); got != tt.want {
-				t.Fatalf("subtitle=%q want %q", got, tt.want)
+			conv := defs.Conversation{ID: "conversation", Title: "Test conversation", UpdatedAt: updated, ExecutorSettings: tt.settings}
+			if tt.noTime {
+				conv.UpdatedAt = 0
+			}
+			d := testDesktop()
+			tester := ui.NewTester(func(c *ui.Context) {
+				d.applyAppearance(c)
+				d.conversationRowView(c, d.serverConnection, dao.ConversationListEntry{Conversation: conv}, now, false, "")
+			}, 320, 80)
+			title, found := tester.Find(conv.Title)
+			if !found {
+				t.Fatalf("missing conversation title: %v", tester.Texts())
+			}
+			for _, item := range []struct {
+				label   string
+				visible bool
+			}{{"openvaala", tt.directory == "openvaala"}, {"app", tt.directory == "app"}, {"a", false}, {"2 小时前", !tt.noTime}} {
+				bounds, found := tester.Find(item.label)
+				if found != item.visible || found && bounds.Y <= title.Y {
+					t.Errorf("subtitle %q: found=%t, rect=%v, title=%v; want visible on second line=%t", item.label, found, bounds, title, item.visible)
+				}
+			}
+		})
+	}
+}
+
+// TestConversationComposerStaysAtBottom 验证对话区的卡片与空白正文不改变输入框的底部位置。
+func TestConversationComposerStaysAtBottom(t *testing.T) {
+	for _, tc := range []struct {
+		name                                string
+		displayed, opening, offline, failed bool
+	}{
+		{name: "new"},
+		{name: "new offline", offline: true},
+		{name: "cold loading", opening: true},
+		{name: "cold offline", opening: true, offline: true},
+		{name: "cold offline with open error", opening: true, offline: true, failed: true},
+		{name: "cold open error", opening: true, failed: true},
+		{name: "opened", displayed: true},
+		{name: "opened offline", displayed: true, offline: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. 在同尺寸工作台验证实际渲染的输入位置。
+			d := testDesktop()
+			if tc.displayed {
+				openIdleConversation(d, "")
+			}
+			if tc.opening {
+				d.beginConversationReading(d.serverConnection, "pending", "root", defs.Conversation{ID: "pending", Title: "Selected conversation", RootSessionID: "root"})
+				if tc.failed {
+					d.handleReadingFailed(d.getSelectedReadingTarget(), fmt.Errorf("read rejected"))
+				}
+			}
+			if tc.offline {
+				d.connectionState, d.connectionError = runtimeclient.ConnectionReconnecting, fmt.Errorf("offline")
+			}
+			view := ui.NewTester(d.view, 1280, 820)
+			input, ok := view.Find("消息输入")
+			if !ok || input.Y < 600 {
+				t.Fatalf("composer is not near the bottom: %+v in %v", input, view.Texts())
 			}
 		})
 	}
@@ -767,6 +873,148 @@ func TestProjectWriteDialogFailure(t *testing.T) {
 	}
 }
 
+// TestConversationSwitchWithLatency 驱动原生工作台和真实 RPC 客户端连续切换对话。
+func TestConversationSwitchWithLatency(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cutHistory bool
+	}{
+		{"rapid switch", false},
+		{"disconnect during first page", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const oneWay = 300 * time.Millisecond
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var cut atomic.Bool
+			endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				socket, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer socket.CloseNow()
+				var replies sync.WaitGroup
+				defer replies.Wait()
+				for {
+					var request runtimeprotocol.JSONRPCRequest
+					if wsjson.Read(ctx, socket, &request) != nil {
+						return
+					}
+					replies.Go(func() {
+						select {
+						case <-time.After(2 * oneWay):
+						case <-ctx.Done():
+							return
+						}
+						var params runtimeprotocol.SessionParams
+						_ = json.Unmarshal(request.Params, &params)
+						id := params.ConversationID
+						var result any = runtimeprotocol.EmptyResult{}
+						switch request.Method {
+						case "initialize":
+							result = runtimeprotocol.InitializeResult{ProtocolVersion: runtimeprotocol.ProtocolVersion, ServerID: "fixture"}
+						case "conversation/open":
+							result = runtimeprotocol.ConversationResult{Conversation: defs.Conversation{ID: id, Title: string(id), RootSessionID: "root"}}
+						case "conversation/subscribe":
+							result = runtimeprotocol.SubscribeConversationResult{Title: string(id)}
+						case "session/subscribe":
+							result = runtimeprotocol.SubscribeSessionResult{LastSavedOrdinal: 1}
+						case "session/items/list":
+							if id == "Final" && tc.cutHistory && cut.CompareAndSwap(false, true) {
+								_ = socket.CloseNow()
+								return
+							}
+							result = runtimeprotocol.ListItemsResult{Items: []runtimeprotocol.LoggedItem{{Ordinal: 1, Item: &defs.Item{ID: defs.ItemID(id + "-history"), Kind: defs.ItemMessage, Message: &defs.Message{From: &defs.Address{Kind: defs.IdentityUser}, Content: replaceDraftText(nil, string(id)+" history")}}}}}
+						}
+						_ = wsjson.Write(ctx, socket, runtimeprotocol.JSONRPCMessage{ID: request.ID, Result: result})
+					})
+				}
+			}))
+			defer endpoint.Close()
+			d := testDesktop()
+			d.ctx, d.foregroundCtx = ctx, ctx
+			win := &testUpdateWindow{&mygo.Window{}, make(chan func(), 256)}
+			d.window = win
+			server := d.serverConnection
+			opt := runtimeclient.NewClientOpt("ws"+strings.TrimPrefix(endpoint.URL, "http"), "")
+			opt.FailRequestsWhenDisconnected = true
+			client, err := runtimeclient.NewClient(opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server.ctx, server.client = ctx, client
+			d.client = client
+			clientDone := make(chan struct{})
+			go func() { defer close(clientDone); _ = client.Run(ctx) }()
+			defer func() { cancel(); <-clientDone; d.tasks.Wait() }()
+			d.preferences.Language = "en"
+			view := ui.NewTester(d.view, 1280, 820)
+			wait := func(limit time.Duration, check func() bool) bool {
+				t.Helper()
+				deadline := time.NewTimer(limit)
+				defer deadline.Stop()
+				tick := time.NewTicker(20 * time.Millisecond)
+				defer tick.Stop()
+				for {
+					select {
+					case <-deadline.C:
+						return false
+					case event := <-client.Events():
+						if status, ok := event.(*runtimeclient.ConnectionChanged); ok {
+							if status.State != runtimeclient.ConnectionConnecting {
+								d.handleClientEvent(server, event)
+							}
+						} else {
+							d.handleServerEvent(server, server.foregroundEvents.Load(), event)
+						}
+					case <-tick.C:
+						win.dispatch()
+						view.Frame()
+						if check() {
+							return true
+						}
+					}
+				}
+			}
+			server.connectionState = runtimeclient.ConnectionConnecting
+			if !wait(3*time.Second, func() bool { return server.connectionState == runtimeclient.ConnectionConnected }) {
+				t.Fatal("fixture did not connect")
+			}
+			open := func(id defs.ConversationID) context.Context {
+				d.openConversation(id, "", defs.Conversation{ID: id, Title: string(id), RootSessionID: "root"})
+				return d.opening.tab.readingCtx
+			}
+			open("Displayed")
+			if !wait(5*time.Second, func() bool { return view.HasText("Displayed history") }) {
+				t.Fatal("initial history did not render")
+			}
+			old := []context.Context{open("Abandoned1")}
+			for _, id := range []defs.ConversationID{"Abandoned2", "Abandoned3", "Abandoned4"} {
+				wait(410*time.Millisecond, func() bool { return false })
+				old = append(old, open(id))
+			}
+			wait(410*time.Millisecond, func() bool { return false })
+			start := time.Now()
+			open("Final")
+			view.Frame()
+			loading := view.HasText(d.t("loading.history"))
+			for _, reading := range old {
+				if reading.Err() == nil {
+					t.Error("switched-away reading context was not canceled")
+				}
+			}
+			if !wait(8*time.Second, func() bool { return view.HasText("Final history") }) {
+				t.Errorf("final history still absent after %s; view: %v", time.Since(start).Round(time.Millisecond), view.Texts())
+			} else {
+				t.Logf("final history visible after %s", time.Since(start).Round(time.Millisecond))
+			}
+			if !loading {
+				t.Error("history loading was not visible after switching")
+			}
+		})
+	}
+}
+
 // openingPageClient 用可控的真实分页响应驱动窗口的异步首屏读取。
 type openingPageClient struct {
 	runtimeclient.Client
@@ -1002,6 +1250,39 @@ func TestComposerModelAndUsage(t *testing.T) {
 			}, 900, 360)
 			if !tt.HasText("sonnet") || tt.HasText("/sonnet") || !tt.HasText(tc.value) || !tt.HasText(d.t("context.usage")) {
 				t.Fatal(tt.Texts())
+			}
+		})
+	}
+}
+
+// TestComposerContextUsageButton 检查用量按钮的常态底色、悬停反馈和详情弹层。
+func TestComposerContextUsageButton(t *testing.T) {
+	for _, tt := range []struct{ style, palette string }{{"workbench", "one"}, {"floating", "crimson"}, {"floating", "neutral"}, {"floating", "catppuccin"}} {
+		t.Run(tt.style+"/"+tt.palette, func(t *testing.T) {
+			d := sessionFooterFixture("root")
+			d.preferences.Style, d.preferences.Palette = tt.style, tt.palette
+			tester := ui.NewTester(func(c *ui.Context) {
+				d.applyAppearance(c)
+				ui.Column(c).Fill().Children(func() { d.conversationView(c) })
+			}, 900, 360)
+			label := d.t("context.usage")
+			ring, ok := tester.Find(label)
+			if !ok {
+				t.Fatal("missing context usage button")
+			}
+			x, y := int(ring.X), int(ring.Y+ring.H/2)
+			background := tester.Image().RGBAAt(x-1, y)
+			for _, dx := range []int{0, 2} {
+				if got := tester.Image().RGBAAt(x+dx, y); got != background {
+					t.Errorf("resting usage button pixel %d = %v, want toolbar background %v", dx, got, background)
+				}
+			}
+			tester.Move(ring.X+ring.W/2, float32(y))
+			if tester.Image().RGBAAt(x+2, y) == background {
+				t.Error("hover did not paint the context usage button")
+			}
+			if err := tester.Click(label); err != nil || !tester.HasText(d.t("compact.context")) {
+				t.Fatalf("context usage details did not open: %v", err)
 			}
 		})
 	}

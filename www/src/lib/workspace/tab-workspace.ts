@@ -29,8 +29,8 @@ import { conversationOptions } from "../query/conversation"
 import { getRpcErrorMessage, RpcError } from "../rpc-error"
 import { getSessionName } from "../session-tree"
 import { getConversationWorkLocation } from "../work-location"
+import { createTimeOrderedUUID } from "../utils"
 import {
-  createItemID,
   getSideConversationQuestionPreview,
   getSideConversationTitle,
   sideConversationInstruction,
@@ -245,7 +245,7 @@ export class TabWorkspace {
       }
     )
     // 2. 写入旁支说明，它所在的那一轮就是旁支开始显示的位置。
-    const boundaryItemID = createItemID()
+    const boundaryItemID = createTimeOrderedUUID()
     await this.connection.call("conversation/appendContextItems", {
       conversation_id: sideConversation.id,
       items: [

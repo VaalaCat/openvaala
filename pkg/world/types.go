@@ -63,6 +63,19 @@ type PeerRoute struct {
 	RelayEntry string
 }
 
+// PeerRouteFailure 保存一次拨号的路线、实际主机和原始错误。
+type PeerRouteFailure struct {
+	Route PeerRoute
+	Host  string
+	Err   error
+}
+
+// PeerDialError 汇总目标所有未能连通的线路。
+type PeerDialError struct {
+	Target   string
+	Failures []PeerRouteFailure
+}
+
 // ── 节点身份密钥 ──
 
 // NodeIdentity 保存本机持久身份，私钥仅用于本地签名和密钥协商。

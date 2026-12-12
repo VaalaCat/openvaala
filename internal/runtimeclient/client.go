@@ -52,6 +52,8 @@ type Client interface {
 	Events() <-chan ClientEvent
 	// Reconnect 跳过普通断线的退避等待；正在连接或已经连接时不额外拨号。
 	Reconnect(ctx context.Context) (err error)
+	// WakeHeartbeat 提前探测已建立的连接；未连上或探测已在等待回复时不操作。
+	WakeHeartbeat(ctx context.Context)
 	// SubscribeRunningConversations 启用全局运行集合订阅及断线恢复；初始集合和错误经 Events 交付，重复调用合并。
 	SubscribeRunningConversations(ctx context.Context) (err error)
 	// SubscribeTerminals 启用运行中终端的订阅及断线恢复；初始列表和错误经 Events 交付，重复调用合并。
@@ -85,8 +87,8 @@ type Client interface {
 	GetAgentOptions(ctx context.Context, params *runtime.AgentOptionsRequest) (defs.ExternalOptions, error)
 	// PreviewExternalSession 读取待导入会话的首末用户消息。
 	PreviewExternalSession(ctx context.Context, params *runtime.ExternalSessionRequest) (externalagent.ExternalSessionPreview, error)
-	// UploadAttachment 将文件上传到对话所属的 Executor。
-	UploadAttachment(ctx context.Context, params *runtimeprotocol.UploadAttachmentParams) (defs.FileRef, error)
+	// UploadAttachmentChunk 上传附件分片；连接丢失时等待重连后重试同一片，直至 ctx 取消。
+	UploadAttachmentChunk(ctx context.Context, params *runtimeprotocol.UploadAttachmentChunkParams) (runtimeprotocol.UploadAttachmentChunkResult, error)
 	// ListFiles 列出会话目录中的文件和子目录。
 	ListFiles(ctx context.Context, params *runtime.ListFilesParams) (runtime.ListFilesResult, error)
 	// ReadFile 读取会话文件及其保存基线。
@@ -112,8 +114,10 @@ type Client interface {
 	CreateConversation(ctx context.Context, request *CreateConversationRequest) (defs.Conversation, error)
 	// ListModels 返回模型目录（不含连接参数）与 agentName 的默认模型；agentName 为空时不返回默认模型。
 	ListModels(ctx context.Context, request *runtime.ListModelsRequest) (runtime.ModelList, error)
-	// GetSkills 返回已有对话或草稿 Agent 的 Skill 补全目录；草稿按请求的 Executor 设置查。
+	// GetSkills 返回已有对话或草稿 Agent 的 Skill 目录，默认仅包含启用项。
 	GetSkills(ctx context.Context, request *GetSkillsRequest) ([]skill.SkillInfo, error)
+	// SetSkillDisabled 按名称启用或禁用 Skill，返回等待应用新配置的对话 ID。
+	SetSkillDisabled(ctx context.Context, name string, isDisabled bool) (result runtime.SetDefinitionsResult, err error)
 	// GetHooks 调 hook/list，返回 serve 当前配置的全部 hook，按配置顺序；没有 hook 时返回空。
 	GetHooks(ctx context.Context) ([]*hook.HookInfo, error)
 	// ResolveWorkspaceDirectory 调 executor/resolveDirectory，在 Executor 所在的机器上把用户写的目录解析成绝对路径并确认它是目录。
@@ -319,7 +323,7 @@ type clientImpl struct {
 	connection *clientConnection
 	// connectionWaiters 是在等下一次连上的调用。
 	connectionWaiters []chan *clientConnection
-	// failedConnectAttempts 是连续连接失败的次数，决定下次重连等多久；连上后同步成功（没有打开的对话时直接）清零。
+	// failedConnectAttempts 是连续连接失败的次数，决定下次重连等多久；initialize 成功时清零。
 	failedConnectAttempts int
 	// conversationUnsubscribeDone 在最近一次对话退订任务结束时关闭。
 	conversationUnsubscribeDone <-chan struct{}
@@ -334,6 +338,7 @@ type openedConversation struct {
 	openRequest           uint64
 	isMultiSessionReading bool
 	snapshot              ConversationSynced
+	subscribeStarted      bool
 	sync                  *readingSync
 	sessions              []*conversationSessionSubscription
 }
@@ -345,6 +350,7 @@ type conversationSessionSubscription struct {
 	lastSavedOrdinal storage.Ordinal
 	restoring        bool
 	subscribed       bool
+	subscribeStarted bool
 	sync             *readingSync
 }
 
@@ -376,7 +382,7 @@ const (
 	// eventBufferSize 是 events 通道的容量。
 	eventBufferSize = 256
 	// historyPageSize 是同步时补齐日志每页读的条数。
-	historyPageSize = 5
+	historyPageSize = 50
 )
 
 // NewClientOpt 设置服务端地址和 token。
@@ -553,7 +559,9 @@ func (c *clientImpl) handleLoopInput(ctx context.Context, input clientLoopInput)
 			c.conversationUnsubscribeDone = nil
 		}
 	case *readingSubscriptionStarting:
-		input.sync.pending = slices.DeleteFunc(input.sync.pending, func(n *receivedNotification) bool { return n.params.Subscription == input.subscription })
+		c.handleReadingSubscriptionStarting(input)
+	case *readingConversationOpened:
+		c.handleReadingConversationOpened(ctx, input)
 	case *conversationSubscriptionSynced:
 		c.handleConversationSubscriptionSynced(ctx, input)
 	case *sessionSubscriptionSynced:
@@ -1337,40 +1345,26 @@ func (c *clientImpl) connect(ctx context.Context, connectionNumber uint64) (*con
 	}
 	initializeCtx, stopInitialize := context.WithTimeout(ctx, dialTimeout)
 	defer stopInitialize()
-	if c.opt.WorldTarget != nil {
-		if err := authenticateWorldRPC(initializeCtx, conn, c.opt.Token); err != nil {
-			conn.Close()
-			return nil, err
-		}
-	}
-	// 2. 创建连接读循环，结束后交付连接断开事件。
-	connection := newClientConnection(conn, c.loopInputs)
+	// 2. 完成认证及初始化，再启动正常读写循环。
+	connection := newClientConnection(ctx, conn, c.loopInputs)
 	connection.rpcConnectionID = connectionNumber
 	connection.rpcSamples = c.rpcSamples
 	connection.rpcDropped = &c.rpcDropped
 	connection.rpcDropWake = c.rpcDropWake
 	connection.rpcLogPaused = &c.rpcLogPaused
+	result, err := connection.initialize(initializeCtx, c.opt.WorldTarget != nil, c.opt.Token)
+	if err != nil {
+		connection.cancelConnection(err)
+		_ = conn.Close()
+		return nil, err
+	}
 	c.tasks.Go(func() {
-		err := connection.Run(ctx)
+		err := connection.Run()
 		c.sendFromTask(ctx, &connectionLost{
 			connection: connection,
 			err:        err,
 		})
 	})
-	// 3. 发送 initialize；服务端拒绝时返回 ErrInitializeRejected，其他错误原样返回。
-	var result runtimeprotocol.InitializeResult
-	err = connection.call(initializeCtx, runtimeprotocol.InitializeMethod, &runtimeprotocol.InitializeParams{
-		ClientInfo:      runtimeprotocol.ClientInfo{Name: "openvaala-tui"},
-		ProtocolVersion: runtimeprotocol.ProtocolVersion,
-	}, &result)
-	if err != nil {
-		_ = conn.Close()
-		var protocolErr *ResponseError
-		if errors.As(err, &protocolErr) {
-			return nil, fmt.Errorf("%w: %w", ErrInitializeRejected, err)
-		}
-		return nil, err
-	}
 	return &connectionReady{connection: connection, worldRoute: worldRoute, InitializeResult: result}, nil
 }
 
@@ -1393,12 +1387,17 @@ func (c *clientImpl) handleConnectionRequested(input *connectionRequested) {
 func (c *clientImpl) handleConnectionReady(ctx context.Context, input *connectionReady) {
 	// 1. 结束本次尝试，新连接已关闭时安排重连。
 	c.isConnecting = false
+	failedAttempts := c.failedConnectAttempts
+	c.failedConnectAttempts = 0
 	if input.connection.isClosed() {
 		c.scheduleReconnect(ctx, ErrConnectionLost)
 		return
 	}
 	// 2. 保存连接，交付连接成功事件并回复等待的调用。
 	c.connection = input.connection
+	if failedAttempts > 0 {
+		telemetry.GetLogger(ctx).Info("runtime connection restored", "failed_attempts", failedAttempts)
+	}
 	c.emit(ctx, &ConnectionChanged{
 		State:      ConnectionConnected,
 		ServerID:   input.ServerID,
@@ -1409,11 +1408,10 @@ func (c *clientImpl) handleConnectionReady(ctx context.Context, input *connectio
 		waiter <- c.connection
 	}
 	c.connectionWaiters = nil
-	// 3. 恢复全局订阅；没有打开对话时清零失败次数，否则恢复内容同步。
+	// 3. 恢复全局订阅和已打开的对话。
 	c.runningSubscription.start(ctx)
 	c.terminalsSubscription.start(ctx)
 	if c.openedConversation == nil {
-		c.failedConnectAttempts = 0
 		return
 	}
 	c.startConversationSync(ctx, c.openedConversation)
@@ -1443,12 +1441,14 @@ func (c *clientImpl) handleConnectionLost(ctx context.Context, input *connection
 			open.sync = nil
 		}
 		open.snapshot = ConversationSynced{}
+		open.subscribeStarted = false
 		for _, s := range open.sessions {
 			if s.sync != nil {
 				s.sync.cancel()
 				s.sync = nil
 			}
 			s.subscribed = false
+			s.subscribeStarted = false
 		}
 	}
 	c.runningSubscription.handleConnectionLost(ctx, input.err)
@@ -1461,8 +1461,9 @@ func (c *clientImpl) scheduleReconnect(ctx context.Context, reason error) {
 	// 1. 累计失败次数，计算延迟并记录断开原因。
 	c.failedConnectAttempts++
 	delay := getReconnectDelay(c.failedConnectAttempts)
-	telemetry.GetLogger(ctx).Warn("runtime connection lost, reconnecting",
-		"error", reason, "attempt", c.failedConnectAttempts, "retry_in_ms", delay.Milliseconds())
+	if c.failedConnectAttempts == 1 {
+		telemetry.GetLogger(ctx).Warn("runtime connection lost, reconnecting", "error", reason, "attempt", c.failedConnectAttempts, "retry_in_ms", delay.Milliseconds())
+	}
 	// 2. 交付重连次数和等待时长，启动延迟连接任务。
 	c.emit(ctx, &ConnectionChanged{
 		State:   ConnectionReconnecting,
@@ -1512,7 +1513,7 @@ func (c *clientImpl) handleConversationOpenRequested(ctx context.Context, input 
 		if open.snapshot.ConversationID == "" {
 			c.startConversationSync(ctx, open)
 		} else {
-			c.startSessionSync(ctx, open, session, false)
+			c.startSessionSync(ctx, open, session, false, nil, nil)
 		}
 	}
 }
@@ -1568,13 +1569,14 @@ func (c *clientImpl) releaseReading(ctx context.Context, open *openedConversatio
 			s.sync.cancel()
 			s.sync = nil
 		}
-		if s.request.SessionID != "" {
+		if s.subscribeStarted {
 			ids = append(ids, s.request.SessionID)
 		}
 		waiters = append(waiters, s.openReplies...)
 		s.openReplies = nil
 	}
 	// 2. 按顺序归还连接上的目标，打开失败时先释放服务端订阅再返回原错误。
+	releaseConversation := session == nil && open.subscribeStarted
 	connection := c.connection
 	previous := c.conversationUnsubscribeDone
 	done := make(chan struct{})
@@ -1588,7 +1590,7 @@ func (c *clientImpl) releaseReading(ctx context.Context, open *openedConversatio
 			}
 			callCtx, cancel := context.WithTimeout(ctx, dialTimeout)
 			defer cancel()
-			if session == nil {
+			if releaseConversation {
 				err = connection.call(callCtx, "conversation/unsubscribe", &runtimeprotocol.ConversationParams{ConversationID: open.id}, nil)
 			}
 			for _, id := range ids {
@@ -1626,6 +1628,15 @@ func (c *clientImpl) startConversationSync(ctx context.Context, open *openedConv
 		var record runtimeprotocol.ConversationResult
 		event.err = connection.call(syncCtx, "conversation/open", &params, &record)
 		if event.err == nil {
+			sessionInfos := make(chan []runtime.SessionRuntimeInfo, 1)
+			sessionSubscribed := make(chan struct{})
+			c.sendFromTask(syncCtx, &readingConversationOpened{
+				conversation:      open,
+				sync:              sync,
+				rootSession:       record.Conversation.RootSessionID,
+				sessionInfos:      sessionInfos,
+				sessionSubscribed: sessionSubscribed,
+			})
 			target := runtimeprotocol.ConversationParams{ConversationID: params.ConversationID}
 			if replace {
 				event.err = connection.call(syncCtx, "conversation/unsubscribe", &target, nil)
@@ -1634,9 +1645,17 @@ func (c *clientImpl) startConversationSync(ctx context.Context, open *openedConv
 					return
 				}
 			}
-			c.sendFromTask(syncCtx, &readingSubscriptionStarting{sync: sync, subscription: "conversation"})
+			c.sendFromTask(syncCtx, &readingSubscriptionStarting{conversation: open, sync: sync})
 			var status runtimeprotocol.SubscribeConversationResult
 			event.err = connection.call(syncCtx, "conversation/subscribe", &target, &status)
+			// 3. 两个订阅都已应答后发布共享结果，再允许会话读取历史。
+			if event.err == nil {
+				select {
+				case <-sessionSubscribed:
+				case <-syncCtx.Done():
+					return
+				}
+			}
 			record.Conversation.Title = status.Title
 			event.snapshot = ConversationSynced{
 				ConversationID: open.id,
@@ -1644,9 +1663,56 @@ func (c *clientImpl) startConversationSync(ctx context.Context, open *openedConv
 				Conversation:   record.Conversation,
 				SessionInfos:   status.Sessions,
 			}
+			c.sendFromTask(syncCtx, event)
+			sessionInfos <- status.Sessions
+			return
 		}
 		c.sendFromTask(syncCtx, event)
 	})
+}
+
+// handleReadingSubscriptionStarting 记录需要退订的请求，并丢弃旧订阅通知。
+func (c *clientImpl) handleReadingSubscriptionStarting(input *readingSubscriptionStarting) {
+	// 1. 只登记仍在执行的订阅操作。
+	open := input.conversation
+	if c.openedConversation != open {
+		return
+	}
+	subscription := "conversation"
+	if s := input.session; s != nil {
+		if s.sync != input.sync {
+			return
+		}
+		s.subscribeStarted = true
+		subscription = "session"
+	} else {
+		if open.sync != input.sync {
+			return
+		}
+		open.subscribeStarted = true
+	}
+	input.sync.pending = slices.DeleteFunc(input.sync.pending, func(n *receivedNotification) bool { return n.params.Subscription == subscription })
+}
+
+// handleReadingConversationOpened 解析根会话并并行启动首个内容订阅。
+func (c *clientImpl) handleReadingConversationOpened(ctx context.Context, input *readingConversationOpened) {
+	// 1. 当前同步才可启动订阅，根会话身份同时用于此后退订。
+	open := input.conversation
+	if c.openedConversation != open || open.sync != input.sync {
+		return
+	}
+	var first *conversationSessionSubscription
+	for _, session := range open.sessions {
+		session.request.SessionID = cmp.Or(session.request.SessionID, input.rootSession)
+		if first == nil && session.sync == nil && (!session.subscribed || !open.isMultiSessionReading) {
+			first = session
+		}
+	}
+	if first == nil {
+		close(input.sessionSubscribed)
+		return
+	}
+	c.startSessionSync(ctx, open, first, first.subscribed, input.sessionInfos, input.sessionSubscribed)
 }
 
 // handleConversationSubscriptionSynced 发布共享快照，并独立启动各会话的内容同步。
@@ -1674,7 +1740,7 @@ func (c *clientImpl) handleConversationSubscriptionSynced(ctx context.Context, i
 	for _, session := range open.sessions {
 		session.request.SessionID = cmp.Or(session.request.SessionID, open.snapshot.Conversation.RootSessionID)
 		if session.sync == nil && (!session.subscribed || !open.isMultiSessionReading) {
-			c.startSessionSync(ctx, open, session, session.subscribed)
+			c.startSessionSync(ctx, open, session, session.subscribed, nil, nil)
 		}
 	}
 	for _, notification := range input.sync.pending {
@@ -1683,15 +1749,13 @@ func (c *clientImpl) handleConversationSubscriptionSynced(ctx context.Context, i
 }
 
 // startSessionSync 按会话订阅快照，并补齐这个会话的历史。
-func (c *clientImpl) startSessionSync(ctx context.Context, open *openedConversation, session *conversationSessionSubscription, replace bool) {
+func (c *clientImpl) startSessionSync(ctx context.Context, open *openedConversation, session *conversationSessionSubscription, replace bool, sharedSessionInfos <-chan []runtime.SessionRuntimeInfo, sessionSubscribed chan<- struct{}) {
 	// 1. 读取该会话的已交付位置、首屏选项和外部历史标记。
 	syncCtx, cancel := context.WithCancel(ctx)
 	sync := &readingSync{cancel: cancel}
 	session.sync = sync
 	req, from := session.request, session.lastSavedOrdinal
-	external := slices.ContainsFunc(open.snapshot.SessionInfos, func(info runtime.SessionRuntimeInfo) bool {
-		return info.Session.ID == req.SessionID && info.Session.External != nil
-	})
+	sessionInfos := open.snapshot.SessionInfos
 	connection, previous := c.connection, c.conversationUnsubscribeDone
 	c.tasks.Go(func() {
 		// 2. 只登记目标内容，失败或尚待恢复时交付对应结果。
@@ -1703,13 +1767,28 @@ func (c *clientImpl) startSessionSync(ctx context.Context, open *openedConversat
 		if replace {
 			event.err = connection.call(syncCtx, "session/unsubscribe", &params, nil)
 			if event.err != nil {
+				if sessionSubscribed != nil {
+					close(sessionSubscribed)
+				}
 				c.sendFromTask(syncCtx, event)
 				return
 			}
 		}
-		c.sendFromTask(syncCtx, &readingSubscriptionStarting{sync: sync, subscription: "session"})
+		c.sendFromTask(syncCtx, &readingSubscriptionStarting{conversation: open, session: session, sync: sync})
 		var content runtimeprotocol.SubscribeSessionResult
 		event.err = connection.call(syncCtx, "session/subscribe", &params, &content)
+		// 3. 共享订阅返回后识别外部会话，再选择历史的读取方式。
+		if sharedSessionInfos != nil {
+			close(sessionSubscribed)
+			select {
+			case sessionInfos = <-sharedSessionInfos:
+			case <-syncCtx.Done():
+				return
+			}
+		}
+		external := slices.ContainsFunc(sessionInfos, func(info runtime.SessionRuntimeInfo) bool {
+			return info.Session.ID == req.SessionID && info.Session.External != nil
+		})
 		var rpcErr *ResponseError
 		if external && errors.As(event.err, &rpcErr) && !errors.Is(event.err, ErrExternalSessionRestore) {
 			event.err = fmt.Errorf("%w: %w", ErrExternalSessionRestore, event.err)
@@ -1726,7 +1805,7 @@ func (c *clientImpl) startSessionSync(ctx context.Context, open *openedConversat
 			Capabilities:     content.Capabilities,
 			Commands:         content.Commands,
 		}
-		// 3. 原生会话按序号追加，外部新库从最近一页或完整历史开始。
+		// 4. 原生会话按序号追加，外部新库从最近一页或完整历史开始。
 		limit := historyPageSize
 		if content.Restoring {
 			snapshot.HistoryAction = HistoryWait
@@ -1766,7 +1845,6 @@ func (c *clientImpl) handleSessionSubscriptionSynced(ctx context.Context, input 
 	snapshot := &input.snapshot
 	session.restoring = snapshot.Restoring
 	session.subscribed = true
-	c.failedConnectAttempts = 0
 	if !snapshot.Restoring {
 		session.lastSavedOrdinal = snapshot.LastSavedOrdinal
 	}
@@ -1820,7 +1898,6 @@ func (c *clientImpl) failReading(ctx context.Context, open *openedConversation, 
 		session = nil
 	}
 	c.releaseReading(ctx, open, session, err, nil)
-	c.failedConnectAttempts = 0
 }
 
 // handleReadingNotification 把通知交给共享对话或指定会话；同步未完成时按目标暂存。
@@ -1829,9 +1906,6 @@ func (c *clientImpl) handleReadingNotification(ctx context.Context, open *opened
 	var session *conversationSessionSubscription
 	switch n.params.Subscription {
 	case "session":
-		if !open.isMultiSessionReading && open.sync != nil {
-			return
-		}
 		session = open.getSessionSubscription(n.params.SessionID)
 		if session == nil {
 			return
@@ -1840,7 +1914,7 @@ func (c *clientImpl) handleReadingNotification(ctx context.Context, open *opened
 			session.sync.pending = append(session.sync.pending, n)
 			return
 		}
-		if !session.subscribed {
+		if !session.subscribed || !open.isMultiSessionReading && open.sync != nil {
 			return
 		}
 	case "conversation":
@@ -1872,7 +1946,7 @@ func (c *clientImpl) handleReadingNotification(ctx context.Context, open *opened
 	// 3. 单目标恢复时重新打开对话记录；多目标仅重建收到关闭通知的订阅。
 	if session != nil && open.isMultiSessionReading {
 		session.subscribed = false
-		c.startSessionSync(ctx, open, session, true)
+		c.startSessionSync(ctx, open, session, true, nil, nil)
 	} else {
 		c.startConversationSync(ctx, open)
 	}
@@ -2093,13 +2167,25 @@ func listItemsBetween(ctx context.Context, connection *clientConnection, target 
 
 // GetSkills 读取已有对话或草稿 Agent 的 Skill 目录。
 func (c *clientImpl) GetSkills(ctx context.Context, request *GetSkillsRequest) ([]skill.SkillInfo, error) {
-	// 1. 提交对话或 Agent、Executor 设置，返回 Skill 列表。
+	// 1. 提交查询范围与管理列表选项，返回 Skill 列表。
 	var result []skill.SkillInfo
 	err := c.call(ctx, "skill/list", &runtimeprotocol.ListSkillsParams{
 		ConversationID:   request.ConversationID,
 		AgentName:        request.AgentName,
 		Query:            request.Query,
 		ExecutorSettings: request.ExecutorSettings,
+		IncludeDisabled:  request.IncludeDisabled,
+	}, &result)
+	return result, err
+}
+
+// SetSkillDisabled 请求服务端按名称启用或禁用 Skill 并应用配置。
+func (c *clientImpl) SetSkillDisabled(ctx context.Context, name string, isDisabled bool) (runtime.SetDefinitionsResult, error) {
+	// 1. 提交名称和开关状态，读取等待应用新配置的对话 ID。
+	var result runtime.SetDefinitionsResult
+	err := c.call(ctx, "skill/setDisabled", &runtimeprotocol.SetSkillDisabledParams{
+		Name:     name,
+		Disabled: isDisabled,
 	}, &result)
 	return result, err
 }
@@ -2160,6 +2246,18 @@ func (c *clientImpl) Reconnect(ctx context.Context) error {
 		return ctx.Err()
 	case <-c.stopped:
 		return ErrClientStopped
+	}
+}
+
+// WakeHeartbeat 通知现有连接提前探测。
+func (c *clientImpl) WakeHeartbeat(ctx context.Context) {
+	// 1. 不等待重连，合并尚未处理的唤醒。
+	connection, err := c.getConnection(ctx, false)
+	if err == nil {
+		select {
+		case connection.heartbeatWake <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -2243,9 +2341,20 @@ func (c *clientImpl) PreviewExternalSession(ctx context.Context, params *runtime
 	return callResult[externalagent.ExternalSessionPreview](ctx, c, "agent/previewSession", params)
 }
 
-// UploadAttachment 返回目标 Executor 上的附件引用。
-func (c *clientImpl) UploadAttachment(ctx context.Context, params *runtimeprotocol.UploadAttachmentParams) (defs.FileRef, error) {
-	return callResult[defs.FileRef](ctx, c, "attachment/upload", params)
+// UploadAttachmentChunk 发送一片附件，并在连接丢失时重试当前分片。
+func (c *clientImpl) UploadAttachmentChunk(ctx context.Context, params *runtimeprotocol.UploadAttachmentChunkParams) (runtimeprotocol.UploadAttachmentChunkResult, error) {
+	// 1. 等待连接，只在网络断开时重发同一偏移。
+	for {
+		connection, err := c.getConnection(ctx, true)
+		if err != nil {
+			return runtimeprotocol.UploadAttachmentChunkResult{}, err
+		}
+		var result runtimeprotocol.UploadAttachmentChunkResult
+		err = connection.call(ctx, "attachment/uploadChunk", params, &result)
+		if !errors.Is(err, ErrConnectionLost) {
+			return result, err
+		}
+	}
 }
 
 // Exec 在选定 Executor 上执行命令。

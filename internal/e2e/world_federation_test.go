@@ -44,6 +44,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
 	"github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 const (
@@ -1413,7 +1414,7 @@ note` {
 	if err != nil || json.Unmarshal(data, &self) != nil || !slices.Equal(self.Entries.DirectURLs, []string{direct}) || !slices.Equal(self.Entries.Relays, []string{direct}) {
 		t.Fatalf("self card: %+v %v", self, err)
 	}
-	channel, _, err := new(world.PeerDialer).DialPeer(ctx, self.Domain, self.PublicKey, self.Entries, &caller, world.ChannelPurposeDomain)
+	channel, _, err := new(world.PeerDialer).DialPeer(ctx, world.RemoteAccessTarget{Name: self.Domain, PublicKey: self.PublicKey, Entries: self.Entries}, &caller, world.ChannelPurposeDomain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1426,7 +1427,7 @@ note` {
 	}
 	channel.Close()
 	for _, entries := range []worldserver.PeerEntries{{DirectURLs: self.Entries.DirectURLs}, {Relays: self.Entries.Relays}} {
-		ch, _, err := new(world.PeerDialer).DialPeer(ctx, self.Domain, self.PublicKey, entries, &caller, world.ChannelPurposeDomain)
+		ch, _, err := new(world.PeerDialer).DialPeer(ctx, world.RemoteAccessTarget{Name: self.Domain, PublicKey: self.PublicKey, Entries: entries}, &caller, world.ChannelPurposeDomain)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1483,15 +1484,8 @@ func TestWorldDialRoutes(t *testing.T) {
 				t.Fatal(err)
 			}
 			publicURL := strings.TrimSuffix(publicConn.URL, "/api/v1/openvaala")
-			var homeDials atomic.Int32
 			upstream, _ := url.Parse(homeURL)
-			proxy := httputil.NewSingleHostReverseProxy(upstream)
-			observed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/world/v1/relay/dial" {
-					homeDials.Add(1)
-				}
-				proxy.ServeHTTP(w, r)
-			}))
+			observed := httptest.NewServer(httputil.NewSingleHostReverseProxy(upstream))
 			t.Cleanup(observed.Close)
 			directory := &federationServer{url: observed.URL}
 			sender := directory.register(t, filepath.Join(t.TempDir(), "identity"), "alice", "team")
@@ -1523,12 +1517,11 @@ func TestWorldDialRoutes(t *testing.T) {
 			if tc.stopPublic {
 				public.stop(t)
 			}
-			before := homeDials.Load()
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
-			channel, _, err := new(world.PeerDialer).DialPeer(ctx, address, identity.SignPublic, entries, &sender, world.ChannelPurposeWorld)
+			channel, route, err := new(world.PeerDialer).DialPeer(ctx, world.RemoteAccessTarget{Name: address, PublicKey: identity.SignPublic, Entries: entries}, &sender, world.ChannelPurposeWorld)
 			if tc.stopPublic {
-				if world.ErrorCode(err) != "world_target_unreachable" || err.Error() != "cannot reach "+address+": direct addresses and all relays are unreachable" {
+				if world.ErrorCode(err) != "world_target_unreachable" || !strings.Contains(err.Error(), observed.URL) || !strings.Contains(err.Error(), publicURL) {
 					t.Fatal(err)
 				}
 				return
@@ -1537,12 +1530,19 @@ func TestWorldDialRoutes(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer channel.Close()
-			want := int32(1)
-			if tc.direct {
-				want = 0
-			}
-			if got := homeDials.Load() - before; got != want {
-				t.Fatalf("home dial requests %d, want %d", got, want)
+			switch {
+			case tc.direct:
+				if route != (world.PeerRoute{URL: direct}) {
+					t.Fatalf("route = %+v, want direct %s", route, direct)
+				}
+			case tc.stopHome:
+				if route.RelayEntry != publicURL {
+					t.Fatalf("route = %+v, want available public relay %s", route, publicURL)
+				}
+			default:
+				if !slices.Contains(entries.Relays, route.RelayEntry) {
+					t.Fatalf("route = %+v, want one of the discovered relays", route)
+				}
 			}
 			query := map[string]any{"kind": "status_query", "message_id": "query", "in_reply_to": "absent", "thread_id": "example", "from": world.Address{Node: "alice", Domain: federationDomain}, "to": world.Address{Node: "bob", Domain: federationDomain}}
 			body, err := json.Marshal(query)
@@ -1774,7 +1774,7 @@ world:
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.id == nil {
-				// 直接向域控制面发送 v2 匿名 domain hello，等对端关闭连接。
+				// 直接向域控制面发送 v3 匿名 domain hello，等对端关闭连接。
 				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 				defer cancel()
 				endpoint := bobDomain.base + "/world/v1/direct?purpose=domain&target=" + base64.RawURLEncoding.EncodeToString(bobCard.PublicKey)
@@ -1789,7 +1789,7 @@ world:
 				}
 				channelID := make([]byte, 16)
 				rand.Read(channelID)
-				hello := slices.Concat([]byte{2, 3, 0}, channelID, bobCard.PublicKey, ephemeral.PublicKey().Bytes())
+				hello := slices.Concat([]byte{3, 3, 0}, channelID, bobCard.PublicKey, ephemeral.PublicKey().Bytes())
 				if err = socket.Write(ctx, websocket.MessageBinary, hello); err != nil {
 					t.Fatal(err)
 				}
@@ -1800,7 +1800,7 @@ world:
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			channel, _, err := new(world.PeerDialer).DialPeer(ctx, "bob.org", bobCard.PublicKey, entries, tc.id, world.ChannelPurposeDomain)
+			channel, _, err := new(world.PeerDialer).DialPeer(ctx, world.RemoteAccessTarget{Name: "bob.org", PublicKey: bobCard.PublicKey, Entries: entries}, tc.id, world.ChannelPurposeDomain)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1827,7 +1827,7 @@ world:
 		t.Run(tc.code, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
-			ch, _, err := new(world.PeerDialer).DialPeer(ctx, "bob@bob.org", bobID.SignPublic, entries, &tc.id, world.ChannelPurposeWorld)
+			ch, _, err := new(world.PeerDialer).DialPeer(ctx, world.RemoteAccessTarget{Name: "bob@bob.org", PublicKey: bobID.SignPublic, Entries: entries}, &tc.id, world.ChannelPurposeWorld)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1939,6 +1939,7 @@ type remoteRuntimeFixture struct {
 	captureMu               sync.Mutex
 	sent, received          bytes.Buffer
 	cutNext                 atomic.Bool
+	cutNextReply            atomic.Bool
 }
 
 func startRemoteRuntime(t *testing.T) *remoteRuntimeFixture {
@@ -1990,7 +1991,7 @@ func startRemoteRuntime(t *testing.T) *remoteRuntimeFixture {
 					f.captureMu.Lock()
 					direction.data.Write(data)
 					f.captureMu.Unlock()
-					if direction.src == from && f.cutNext.Swap(false) {
+					if direction.src == from && f.cutNext.Swap(false) || direction.src == to && f.cutNextReply.Swap(false) {
 						return
 					}
 					if direction.dst.Write(ctx, kind, data) != nil {
@@ -2171,6 +2172,87 @@ func TestWorldRemoteRuntimeAccess(t *testing.T) {
 		if captured.Len() == 0 || bytes.Contains(captured.Bytes(), []byte(marker)) || bytes.Contains(captured.Bytes(), []byte(f.token)) {
 			t.Fatal("unexpected relay traffic")
 		}
+	}
+}
+
+// TestWorldRemoteAccessLargeTransfers 验证 relay 断线续传和大历史页的压缩往返。
+func TestWorldRemoteAccessLargeTransfers(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		upload bool
+	}{
+		{"attachment resumes after losing a chunk reply", true},
+		{"large history page is compressed", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := startRemoteRuntime(t)
+			client, route := f.connect(t, f.link, "")
+			if route.RelayEntry == "" {
+				t.Fatalf("expected a relay route: %+v", route)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), e2eTimeout)
+			defer cancel()
+			record, err := client.CreateConversation(ctx, &runtimeclient.CreateConversationRequest{AgentName: "assistant"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.upload {
+				// 1. 服务端成功落盘第二片后，代理在返回回执时切断。
+				data := bytes.Repeat([]byte("relay attachment\n"), 70000)
+				const chunkSize = 512 << 10
+				params := runtimeprotocol.UploadAttachmentChunkParams{
+					ConversationID: record.ID,
+					ExecutorID:     defs.LocalExecutorID,
+					UploadID:       uuid.NewString(),
+					FileName:       "relay.txt",
+					MimeType:       "text/plain",
+				}
+				for offset := int64(0); offset < int64(len(data)); {
+					end := min(offset+chunkSize, int64(len(data)))
+					params.Offset, params.Data, params.Final = offset, data[offset:end], end == int64(len(data))
+					if offset == chunkSize {
+						f.cutNextReply.Store(true)
+					}
+					result, err := client.UploadAttachmentChunk(ctx, &params)
+					if err != nil || result.ReceivedSize != end {
+						t.Fatalf("upload at %d: %+v, %v", offset, result, err)
+					}
+					if params.Final {
+						if result.Attachment == nil {
+							t.Fatal("missing final attachment")
+						}
+						got, err := os.ReadFile(result.Attachment.Path)
+						if err != nil || !bytes.Equal(got, data) {
+							t.Fatalf("attachment data after resume: size=%d, err=%v", len(got), err)
+						}
+					}
+					offset = result.ReceivedSize
+				}
+				if f.cutNextReply.Load() {
+					t.Fatal("proxy did not drop a reply")
+				}
+				return
+			}
+			// 2. 将一条大回复存入历史，并对比下一页的线上密文体积。
+			observer := runtimeObserver{client: client, conversation: record}
+			observer.startTurn(t, "request large history")
+			answer := strings.Repeat("World transport compresses this history. ", 1024)
+			f.node.model.next(t).reply <- e2eModelReply{text: answer}
+			f.node.waitTurnsCompleted(t, record.ID, record.RootSessionID, 1)
+			f.captureMu.Lock()
+			before := f.received.Len()
+			f.captureMu.Unlock()
+			items, err := json.Marshal(listRestartItems(t, client, record))
+			if err != nil || !bytes.Contains(items, []byte(answer)) {
+				t.Fatalf("large history is incomplete: bytes=%d, %v", len(items), err)
+			}
+			f.captureMu.Lock()
+			wireBytes := f.received.Len() - before
+			f.captureMu.Unlock()
+			if wireBytes < 1 || wireBytes >= 16<<10 {
+				t.Fatalf("compressed history wire size = %d", wireBytes)
+			}
+		})
 	}
 }
 
@@ -2412,7 +2494,7 @@ func TestRemoteAccessOnboarding(t *testing.T) {
 		return err == nil && s.Enabled && s.RemoteAccessURL == "" && len(s.RelayAttachments) == 2 && s.RelayAttachments[1].Connected && attachments.Load() == 3
 	})
 	var dialer world.PeerDialer
-	channel, _, err := dialer.DialPeer(t.Context(), "studio", target.PublicKey, target.Entries, nil, world.ChannelPurposeRPC)
+	channel, _, err := dialer.DialPeer(t.Context(), target, nil, world.ChannelPurposeRPC)
 	if err == nil {
 		defer channel.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -2494,4 +2576,151 @@ func TestWorldRemoteAccessRelayReplacement(t *testing.T) {
 	if _, err := nextClient.ListConversations(ctx, &runtimeclient.ListConversationsRequest{}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestWorldRemoteAccessNetworkRecovery 验证 relay 重启和半开连接后，同一客户端能继续对话。
+func TestWorldRemoteAccessNetworkRecovery(t *testing.T) {
+	for _, scenario := range []struct {
+		name     string
+		halfOpen bool
+	}{
+		{"relay_restart", false},
+		{"half_open", true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			// 1. 启动公开 relay 和只经 relay 暴露的 Runtime。
+			binary := buildOpenVaala(t)
+			address, relayConfig := getFreeAddress(t), writeE2EConfigWithoutModels(t)
+			appendE2EConfig(t, relayConfig, "\nworld: {relay_mode: public, server: {domain: relay.test}}\n")
+			relay, _ := startE2EProcess(t, binary, relayConfig, []string{"world", "serve", "--listen", address}, false)
+			relayBase := "http://" + address
+			var dropReplies atomic.Bool
+			if scenario.halfOpen {
+				interval, timeout := runtimeclient.ConnectionPingInterval, runtimeclient.ConnectionPingTimeout
+				runtimeclient.ConnectionPingInterval, runtimeclient.ConnectionPingTimeout = 300*time.Millisecond, 300*time.Millisecond
+				t.Cleanup(func() { runtimeclient.ConnectionPingInterval, runtimeclient.ConnectionPingTimeout = interval, timeout })
+				relayBase = startRelayReplyProxy(t, relayBase, &dropReplies)
+			}
+			model := newE2EModel(t)
+			f := &conversationManagementFixture{binary: binary, config: writeE2EConfig(t, model.server.URL), model: model}
+			appendE2EConfig(t, f.config, fmt.Sprintf("\nworld:\n  remote_access: {enabled: true}\n  relays: [%q]\n", relayBase))
+			f.startServe(t)
+			t.Cleanup(f.stopControl)
+			ctx, cancel := context.WithTimeout(t.Context(), e2eTimeout)
+			defer cancel()
+			var link string
+			isAttached := func() bool {
+				status, err := f.control.GetWorldStatus(ctx)
+				link = status.RemoteAccessURL
+				return err == nil && link != "" && len(status.RemoteAccessRelays) == 1 && status.RemoteAccessRelays[0].Connected
+			}
+			federationEventually(t, "initial relay attachment", isAttached)
+			client, route := (&remoteRuntimeFixture{}).connect(t, link, "")
+			if route.RelayEntry == "" {
+				t.Fatalf("not connected through relay: %+v", route)
+			}
+			conversation, err := client.CreateConversation(ctx, &runtimeclient.CreateConversationRequest{AgentName: "assistant"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			observer := runtimeObserver{client: client, conversation: conversation}
+			observer.startTurn(t, "before network loss")
+			model.next(t).reply <- e2eModelReply{text: "before reply"}
+			f.waitTurnsCompleted(t, conversation.ID, conversation.RootSessionID, 1)
+
+			// 2. 断开客户端线路，等待原客户端自行发现，再恢复中继转发。
+			if scenario.halfOpen {
+				dropReplies.Store(true)
+			} else {
+				relay.stop(t)
+				federationEventually(t, "lost relay attachment", func() bool { return !isAttached() })
+			}
+		waitReconnect:
+			for {
+				select {
+				case event, ok := <-client.Events():
+					if !ok {
+						t.Fatal("client stopped instead of reconnecting")
+					}
+					if changed, ok := event.(*runtimeclient.ConnectionChanged); ok && changed.State == runtimeclient.ConnectionReconnecting {
+						if scenario.halfOpen && !strings.Contains(fmt.Sprint(changed.Err), "heartbeat timed out") {
+							t.Fatalf("half-open connection lost for another reason: %v", changed.Err)
+						}
+						break waitReconnect
+					}
+				case <-ctx.Done():
+					t.Fatal("connection stayed open after network loss", ctx.Err())
+				}
+			}
+			if scenario.halfOpen {
+				dropReplies.Store(false)
+			} else {
+				startE2EProcess(t, binary, relayConfig, []string{"world", "serve", "--listen", address}, false)
+				federationEventually(t, "renewed relay attachment", isAttached)
+			}
+			if restored := waitWorldConnection(t, client); restored != route {
+				t.Fatalf("restored route = %+v, want %+v", restored, route)
+			}
+
+			// 3. 在原对话收发第二轮，并从恢复的连接读回两轮历史。
+			observer.startTurn(t, "after network loss")
+			model.next(t).reply <- e2eModelReply{text: "after reply"}
+			f.waitTurnsCompleted(t, conversation.ID, conversation.RootSessionID, 2)
+			items, _ := json.Marshal(listRestartItems(t, client, conversation))
+			if !bytes.Contains(items, []byte("before reply")) || !bytes.Contains(items, []byte("after reply")) {
+				t.Fatalf("recovered conversation does not contain both replies: %s", items)
+			}
+		})
+	}
+}
+
+// startRelayReplyProxy 丢弃指定期间的 relay 回包，保持原 WebSocket 连接打开。
+func startRelayReplyProxy(t *testing.T, base string, dropReplies *atomic.Bool) string {
+	t.Helper()
+	upstream, err := url.Parse(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(upstream)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 1. 只拦客户端拨号，Runtime 挂靠和 relay 实例发现照常通过。
+		if r.URL.Path != "/world/v1/relay/dial" {
+			proxy.ServeHTTP(w, r)
+			return
+		}
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		toRelay, _, err := websocket.Dial(ctx, "ws://"+upstream.Host+r.URL.RequestURI(), nil)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer toRelay.CloseNow()
+		toClient, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer toClient.CloseNow()
+		// 2. 双向转发，静默时仍读取 relay 但不写给客户端。
+		var tasks sync.WaitGroup
+		tasks.Go(func() {
+			defer cancel()
+			for {
+				kind, data, err := toClient.Read(ctx)
+				if err != nil || toRelay.Write(ctx, kind, data) != nil {
+					return
+				}
+			}
+		})
+		for {
+			kind, data, err := toRelay.Read(ctx)
+			if err != nil || (!dropReplies.Load() && toClient.Write(ctx, kind, data) != nil) {
+				break
+			}
+		}
+		cancel()
+		tasks.Wait()
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
 }

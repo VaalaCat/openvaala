@@ -4,16 +4,19 @@ import type {
   ConversationID,
   ExecutorSettings,
   ExternalOptionSelection,
+  InputID,
   ModelSelection,
   TurnID,
 } from "./api/protocol.gen"
 import { attachmentStatus } from "./attachments"
+import { createTimeOrderedUUID } from "./utils"
 import type { WorkLocationEdits } from "./work-location"
 
 // 每个服务器的普通新对话使用空 ID。
 export const newConversationDraftID: ConversationID = ""
 export type ConversationDraft = {
   content: Content[]
+  inputID?: InputID
   model?: ModelSelection
   externalOptions?: ExternalOptionSelection[]
   workLocation?: WorkLocationEdits
@@ -43,16 +46,22 @@ export function getDraftKey(
   return JSON.stringify([serverID, conversationID])
 }
 
-// 更新对话草稿的指定字段。
+// 更新对话草稿的指定字段；编辑内容后清除旧的输入编号。
 export function setDraft(
   serverID: string,
   conversationID: ConversationID,
   draft: Partial<ConversationDraft>
 ): void {
-  $drafts.setKey(getDraftKey(serverID, conversationID), {
-    ...getDraft(serverID, conversationID),
-    ...draft,
-  })
+  // 1. 只编辑设置时保留编号；迁移整份草稿可以指定编号。
+  const previousDraft = getDraft(serverID, conversationID)
+  const replacement = { ...previousDraft, ...draft }
+  if (
+    draft.content &&
+    draft.content !== previousDraft.content &&
+    !("inputID" in draft)
+  )
+    delete replacement.inputID
+  $drafts.setKey(getDraftKey(serverID, conversationID), replacement)
 }
 
 // 清除这一份草稿。
@@ -86,6 +95,19 @@ export function getDraft(
 ): ConversationDraft {
   // 1. 没有草稿时返回空内容。
   return $drafts.get()[getDraftKey(serverID, conversationID)] ?? emptyDraft
+}
+
+// 第一次发送给草稿分配输入编号，重发未修改的草稿时沿用。
+export function getDraftInputID(
+  serverID: string,
+  draftID: ConversationID
+): InputID {
+  // 1. 只给尚未分配编号的草稿生成 UUID。
+  const draft = getDraft(serverID, draftID)
+  if (draft.inputID) return draft.inputID
+  const inputID = createTimeOrderedUUID()
+  setDraft(serverID, draftID, { inputID })
+  return inputID
 }
 
 // 这段内容是可编辑的普通正文吗？

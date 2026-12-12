@@ -214,7 +214,8 @@ export function ConversationListStatus({
   const isExternal = !!agentType && agentType !== "native"
   const { data } = useQuery({
     ...agentCatalogOptions(connection),
-    enabled: isExternal && !isWorld,
+    enabled: () =>
+      isExternal && !isWorld && connection.$state.get() === "connected",
     staleTime: 30_000,
   })
   const agent = isExternal

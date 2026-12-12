@@ -1,4 +1,4 @@
-import { hostname } from "node:os"
+import { hostname, tmpdir } from "node:os"
 import {
   captureExternalUI,
   chooseExternalModel,
@@ -17,7 +17,7 @@ import {
   type ModelReply,
 } from "./fixture"
 import type { Locator, Page } from "@playwright/test"
-import { readFile, writeFile } from "node:fs/promises"
+import { mkdtempDisposable, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import type {
   ListItemsResult,
@@ -759,6 +759,145 @@ test("disclosure_lines_follow_icon_centers_and_preserve_reading", async ({
       "aria-expanded",
       "true"
     )
+})
+
+test("Agent Markdown opens Executor images in the conversation preview", async ({
+  page,
+  fixture,
+}) => {
+  await fixture.openApp(page)
+  // 1. 读取工作目录内的文件和工作目录外的绝对路径。
+  const png = await page.evaluate(() => {
+    const canvas = document.createElement("canvas")
+    canvas.width = 440
+    canvas.height = 180
+    const ctx = canvas.getContext("2d")!
+    ctx.fillStyle = "#193553"
+    ctx.fillRect(0, 0, 440, 180)
+    ctx.fillStyle = "#aadbb4"
+    for (const [x, y] of [
+      [48, 92],
+      [103, 64],
+      [158, 42],
+      [213, 76],
+    ])
+      ctx.fillRect(x, y, 30, 146 - y)
+    ctx.font = "20px sans-serif"
+    ctx.fillText("Executor chart", 262, 48)
+    return canvas.toDataURL("image/png").split(",")[1]
+  })
+  const file = Buffer.from(png, "base64")
+  const absolute = join(fixture.state.workspaceDirectory, "workspace chart.png")
+  await using outsideDirectory = await mkdtempDisposable(join(tmpdir(), "openvaala-markdown-image-"))
+  const outside = join(outsideDirectory.path, "outside-workspace.png")
+  await writeFile(outside, file)
+  await writeFile(absolute, file)
+  await writeFile(
+    join(fixture.state.workspaceDirectory, "comparison.png"),
+    file
+  )
+  await fixture.replies({
+    text: [
+      "工作区图片对比",
+      "![相对路径图片](./comparison.png)",
+      `![文件地址图片](file://${encodeURI(absolute)})`,
+      `![工作目录外图片](${encodeURI(outside)})`,
+      "![不支持](ftp://example.test/image.png)",
+    ].join("\n\n"),
+  })
+  await startConversation(page, "展示工作区图片")
+  const messages = getMessages(page)
+  const relative = messages.getByRole("img", { name: "相对路径图片" })
+  const local = messages.getByRole("img", { name: "文件地址图片" })
+  await expect(relative).toHaveJSProperty("naturalWidth", 440)
+  await expect(local).toHaveJSProperty("naturalWidth", 440)
+  await expect(
+    messages.getByRole("img", { name: "工作目录外图片" })
+  ).toHaveJSProperty("naturalWidth", 440)
+  const unsupported = messages.getByText("不支持的图片地址", { exact: true })
+  await expect(unsupported).toHaveCount(1)
+  await expect(unsupported).toBeVisible()
+  await expect(messages.getByRole("button", { name: /^重试/ })).toHaveCount(0)
+  if (process.env.LOCAL_IMAGE_WEB_INLINE_SHOT) {
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await expect(unsupported).toBeInViewport()
+    await expect(relative).toBeInViewport()
+    await page.screenshot({
+      path: process.env.LOCAL_IMAGE_WEB_INLINE_SHOT,
+      animations: "disabled",
+    })
+  }
+
+  // 2. 方向键逐张切换，首尾不循环；退出后方向键沿用输入框行为。
+  const trigger = messages.getByRole("button", {
+    name: "预览图片 相对路径图片",
+  })
+  await trigger.click()
+  const preview = page.getByRole("dialog", { name: "图片预览" })
+  const expectPreview = (name: string) =>
+    expect(preview.getByRole("img", { name })).toHaveJSProperty(
+      "naturalWidth",
+      440
+    )
+  await expectPreview("相对路径图片")
+  await preview.getByRole("button", { name: "原始大小" }).focus()
+  await page.keyboard.press("ArrowLeft")
+  await expectPreview("相对路径图片")
+  await page.keyboard.press("ArrowRight")
+  await expectPreview("文件地址图片")
+  await page.keyboard.press("ArrowRight")
+  await expectPreview("工作目录外图片")
+  if (process.env.LOCAL_IMAGE_WEB_SHOT)
+    await page.screenshot({
+      path: process.env.LOCAL_IMAGE_WEB_SHOT,
+      animations: "disabled",
+    })
+  await page.keyboard.press("ArrowRight")
+  await expectPreview("工作目录外图片")
+  await page.keyboard.press("ArrowLeft")
+  await expectPreview("文件地址图片")
+  await page.keyboard.press("Escape")
+  await expect(preview).toBeHidden()
+  await expect(trigger).toBeFocused()
+  const composer = getComposer(page)
+  await composer.fill("光标测试")
+  await composer.press("End")
+  await composer.press("ArrowLeft")
+  await expect(composer).toHaveJSProperty("selectionStart", 3)
+})
+
+test("sending a large image submits the resized image, preserving transparency", async ({ page, fixture }) => {
+  await fixture.openApp(page)
+  const png = await page.evaluate(() => {
+    const canvas = document.createElement("canvas")
+    canvas.width = 3200
+    canvas.height = 2400
+    const ctx = canvas.getContext("2d")!
+    ctx.fillStyle = "red"
+    ctx.fillRect(0, 0, 1600, 2400)
+    return canvas.toDataURL("image/png").split(",")[1]
+  })
+  const name = "large-transparent.png"
+  await page.locator('input[type="file"]').setInputFiles({ name, mimeType: "image/png", buffer: Buffer.from(png, "base64") })
+  await expect(page.locator("form").getByRole("img", { name })).toBeVisible()
+  await startConversation(page, "发送大图")
+  const image = getMessages(page).getByRole("img", { name, exact: true })
+  await expect(image).toBeVisible()
+  const sent = await image.evaluate(async (node: HTMLImageElement) => {
+    await node.decode()
+    const canvas = document.createElement("canvas")
+    const ctx = canvas.getContext("2d")!
+    ctx.drawImage(node, 0, 0, 2, 1)
+    return {
+      width: node.naturalWidth,
+      height: node.naturalHeight,
+      bytes: (await (await fetch(node.src)).blob()).size,
+      alpha: ctx.getImageData(1, 0, 1, 1).data[3],
+    }
+  })
+  expect([sent.width, sent.height]).toEqual([2048, 1536])
+  expect(sent.alpha).toBe(0)
+  expect(sent.bytes).toBeLessThanOrEqual(1024 * 1024)
 })
 
 test("draft_message_and_markdown_images_open_full_preview", async ({
@@ -2571,7 +2710,7 @@ test("conversation_files_upload_on_selection_and_reject_oversized_drops", async 
     const server = socket.connectToServer()
     socket.onMessage(async (frame) => {
       const request = JSON.parse(String(frame))
-      if (request.method === "attachment/upload") {
+      if (request.method === "attachment/uploadChunk") {
         uploads++
         await gate
       }
@@ -2630,7 +2769,7 @@ test("new_draft_files_upload_only_on_send_to_final_conversation", async ({
         if (
           [
             "conversation/create",
-            "attachment/upload",
+            "attachment/uploadChunk",
             "conversation/submitInput",
           ].includes(rpc.method)
         )
@@ -2663,7 +2802,7 @@ test("new_draft_files_upload_only_on_send_to_final_conversation", async ({
     await expect(file).toBeVisible()
     expect(requests.map((r) => r.method)).toEqual([
       "conversation/create",
-      "attachment/upload",
+      "attachment/uploadChunk",
       "conversation/submitInput",
     ])
     expect(requests[0].params.model).toMatchObject({
@@ -2738,9 +2877,9 @@ test("new_draft_retries_only_failed_files_in_the_created_conversation", async ({
     socket.onMessage((frame) => {
       const request = JSON.parse(String(frame))
       if (request.method === "conversation/create") calls.push("create")
-      if (request.method === "attachment/upload") {
-        calls.push(request.params.name)
-        if (failUpload && request.params.name === "second.txt") {
+      if (request.method === "attachment/uploadChunk") {
+        calls.push(request.params.file_name)
+        if (failUpload && request.params.file_name === "second.txt") {
           failUpload = false
           socket.send(
             JSON.stringify({

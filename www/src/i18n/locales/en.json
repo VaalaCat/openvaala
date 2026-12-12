@@ -76,6 +76,7 @@
       "detail": "Details",
       "requestFailed": "Request failed. Please try again.",
       "connectionLost": "Connection lost",
+      "inputResultUnconfirmed": "Result not confirmed; check the latest conversation before sending again.",
       "sessionBusy": "A task is running. Try again shortly.",
       "conversationNotFound": "The conversation does not exist or was deleted.",
       "sessionNotFound": "The session does not exist.",
@@ -381,6 +382,8 @@
     }
   },
   "connection": {
+    "worldHandshakeIncomplete": "World handshake did not complete",
+    "worldVersionMismatch": "World channel version mismatch (peer requires v{{version}})",
     "connecting": {
       "title": "Connecting…",
       "remoteTitle": "Connecting to \"{{name}}\"…",
@@ -402,6 +405,7 @@
       "disconnected": "Disconnected",
       "connected": "Connected",
       "connecting": "Connecting",
+      "overLimit": "Connection limit exceeded",
       "reconnecting": "Disconnected, reconnecting",
       "unauthorized": "Invalid token",
       "incompatible": "Version mismatch"
@@ -872,7 +876,6 @@
     "searchOffline": "{{name}} is offline and wasn’t searched",
     "serverOffline": "{{name}} is offline",
     "serverUpgradeRequired": "This serve version is too old. Upgrade it to see its conversations.",
-    "serverOverLimit": "{{name}} is not connected (limit: {{limit}} servers at once)",
     "project": {
       "actions": "Project actions for “{{name}}”",
       "createConversation": "New conversation in “{{name}}”",
@@ -975,7 +978,9 @@
     },
     "skills": {
       "empty": "No skills available in this conversation",
-      "emptyDescription": "Skills in the work directory or your home directory show up here"
+      "emptyDescription": "Skills in the work directory or your home directory show up here",
+      "globalScope": "These switches apply to all conversations.",
+      "pending": "Settings saved. The change will apply to this conversation when it finishes running."
     }
   },
   "rpcLog": {
@@ -1251,7 +1256,8 @@
     },
     "skills": {
       "empty": "The default agent has no skills",
-      "emptyDescription": "Skills placed in the working directory or your home directory show up here"
+      "emptyDescription": "Skills placed in the working directory or your home directory show up here",
+      "saveFailed": "Could not save the skill setting"
     }
   },
   "outputBlock": {
@@ -1269,7 +1275,9 @@
     "previous": "Previous image",
     "next": "Next image",
     "position": "{{index}} / {{count}}",
-    "failed": "Image failed to load"
+    "failed": "Image failed to load",
+    "unsupported": "Unsupported image address",
+    "notImage": "The file is not a supported image"
   },
   "workspace": {
     "sideConversation": "Side",

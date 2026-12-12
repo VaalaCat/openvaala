@@ -5,6 +5,7 @@ import { createBrowserRouter, RouterProvider } from "react-router"
 import { AppRouter } from "./router"
 import { AppToaster } from "./components/base/app-toaster"
 import { RouteLoadError } from "./components/route-load-error"
+import { watchDesktopTitleBar } from "./lib/desktop-title-bar"
 import { initializeAppearance } from "./lib/appearance/preferences"
 import { createQueryClient } from "./lib/query/client"
 import { notifyPageUpdated } from "./lib/notify"
@@ -27,6 +28,7 @@ if (
 }
 
 initializeAppearance()
+watchDesktopTitleBar()
 await initializeI18n()
 window.addEventListener("vite:preloadError", (event) => {
   if (!isModuleLoadError(event.payload)) return

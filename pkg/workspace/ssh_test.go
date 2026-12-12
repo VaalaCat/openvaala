@@ -28,6 +28,37 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// TestSSHWorkspaceResumableFile 通过 SFTP 续写本机测试文件并提交改名。
+func TestSSHWorkspaceResumableFile(t *testing.T) {
+	fixture := newWorkspaceFixture(t, "ssh")
+	files := fixture.workspace.(workspace.AppendableWorkspace)
+	temporary := filepath.Join(fixture.root, "upload", "test.txt.partial")
+	for _, step := range []struct {
+		offset  int64
+		data    string
+		size    int64
+		matched bool
+	}{
+		{3, "def", 0, false},
+		{0, "abc", 3, true},
+		{0, "zzz", 3, false},
+		{3, "def", 6, true},
+	} {
+		size, matched, err := files.AppendFile(t.Context(), temporary, step.offset, []byte(step.data))
+		if size != step.size || matched != step.matched || err != nil {
+			t.Fatalf("append %d: %d, %t, %v", step.offset, size, matched, err)
+		}
+	}
+	final := strings.TrimSuffix(temporary, ".partial")
+	if err := files.RenameFile(t.Context(), temporary, final); err != nil {
+		t.Fatal(err)
+	}
+	if got := readText(t, fixture, final); got != "abcdef" {
+		t.Fatalf("final file = %q", got)
+	}
+	requireNotExist(t, fixture, temporary)
+}
+
 // sshTestServer 是测试进程内的 SSH 服务端：只接受 identityFile 对应的公钥；SFTP 子系统直接访问本机文件系统；
 // exec 请求以新会话交给本机 loginShell 执行，pty-req 之后的 exec 在 pty 中执行；
 // direct-tcpip 通道由服务端所在机器拨号目标地址并双向转发。

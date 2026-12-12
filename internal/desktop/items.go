@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"path"
 	"reflect"
 	"regexp"
 	"slices"
@@ -17,6 +19,7 @@ import (
 	"github.com/VaalaCat/mygo-kit"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -602,7 +605,7 @@ func (d *Desktop) messageView(tab *sessionTab, c *ui.Context, view viewItem, key
 	d.contentView(tab, c, item.ID, item.TurnID, item.Message.Content, view.Streaming)
 }
 
-// userMessageView 绘制用户整宽卡片：用户输入与附带材料分开展示，默认折叠为 4 行，正文下方是「复制消息」和「从这里分叉」。
+// userMessageView 绘制用户消息及其附带材料、正文折叠入口和操作行。
 func (d *Desktop) userMessageView(tab *sessionTab, c *ui.Context, view viewItem, columnWidth float32) {
 	// 1. 拆分用户输入正文、附带材料和图片，避免把大段附带上下文混进正文排版。
 	item := view.Item
@@ -629,15 +632,41 @@ func (d *Desktop) userMessageView(tab *sessionTab, c *ui.Context, view viewItem,
 	text := strings.Join(textParts, "\n")
 	key := "user-message:" + string(item.ID)
 	open := tab.itemExpanded[key]
-	// 2. 整宽卡片用 Editor 底色与主画布区分层次；左右 8 内边距留给非滚动区或滚动列表内部，保证滚动条贴卡片右缘且不压字。
-	card := ui.Column(c).MinWidth(0).Clip().Padding(t.Space(2), 0).Gap(t.Space(2)).Radius(t.Metrics.RadiusLarge).Background(t.Colors.Editor).Border(1, t.Colors.Border)
-	textWidth := max(0, columnWidth-2*t.Space(2)-2)
+	// 2. 整宽卡片沿用编辑区底色；气泡靠右、随内容收窄，并受消息列宽度限制。
+	bubble := t.Style.MessageStyle == kit.MessageStyleBubble
+	surface, border := t.Colors.Editor, float32(1)
+	messageWidth := columnWidth
+	var bubbleColumn ui.Element
+	if bubble {
+		const bubbleMaxWidth, bubbleWidthPercent = 620, 78
+		bubbleColumn = ui.Column(c).WidthPercent(bubbleWidthPercent).MaxWidth(bubbleMaxWidth).AlignSelf(ui.End).MinWidth(0)
+		messageWidth = min(bubbleMaxWidth, columnWidth*bubbleWidthPercent/100)
+		surface, border = t.Colors.InsetControl, 0
+	}
+	textWidth := max(0, messageWidth-2*t.Space(2)-2*border)
+	large := isLargeUserMessage(text)
+	var card ui.Element
+	buildCard := func() {
+		card = ui.Column(c).MinWidth(0).Clip().Padding(t.Space(2), 0).Gap(t.Space(2)).Radius(t.Metrics.RadiusLarge).Background(surface)
+		if bubble {
+			card.AlignSelf(ui.End).MaxWidthPercent(100)
+			if large && open {
+				card.FillWidth()
+			}
+		} else {
+			card.Border(border, t.Colors.Border)
+		}
+	}
+	if bubble {
+		bubbleColumn.Children(buildCard)
+	} else {
+		buildCard()
+	}
 	card.Children(func() {
 		d.referenceChips(c, tab, item.Message.Content, nil)
 		long := false
 		if text != "" {
 			preview, clipped := getMessagePreviewText(text, userMessagePreviewHardMaxLines, userMessagePreviewMaxRunes)
-			large := isLargeUserMessage(text)
 			if large && open {
 				// 3. 超长正文展开时走铺满卡片全宽的虚拟列表，左右 8 内边距放在列表内部。
 				d.userMessageLargeBodyView(c, text)
@@ -683,7 +712,7 @@ func (d *Desktop) userMessageView(tab *sessionTab, c *ui.Context, view viewItem,
 					clip.DrawOver(func(p *ui.Painter, r ui.Rect) {
 						r.Y += r.H - lineHeight
 						r.H = lineHeight
-						p.FillGradient(r, ui.LinearGradient{From: t.Colors.Editor.Alpha(0), To: t.Colors.Editor.Alpha(1 - progress), Angle: 180}, 0)
+						p.FillGradient(r, ui.LinearGradient{From: surface.Alpha(0), To: surface.Alpha(1 - progress), Angle: 180}, 0)
 					})
 				}
 			}
@@ -710,8 +739,13 @@ func (d *Desktop) userMessageView(tab *sessionTab, c *ui.Context, view viewItem,
 				}
 			})
 		}
-		// 5. 操作行与正文共用左侧内边距。
+	})
+	// 5. 整宽卡片内靠左显示操作；气泡下单独靠右显示操作。
+	buildActions := func() {
 		actions := ui.Row(c).Padding(0, t.Space(2)).Gap(t.Space(1)).AlignItems(ui.Center)
+		if bubble {
+			actions.Justify(ui.End).Padding(0)
+		}
 		actions.Children(kit.IconButtonGroup(c, kit.IconButtonCompact, func() {
 			if kit.IconButtonTip(c, kit.IconCopy, d.t("copy.message")).Clicked() {
 				c.WriteClipboard(contentText(item.Message.Content))
@@ -723,7 +757,12 @@ func (d *Desktop) userMessageView(tab *sessionTab, c *ui.Context, view viewItem,
 				d.forkConversation(d.serverConnection, tab.workspace.record, item.TurnID)
 			}
 		}))
-	})
+	}
+	if bubble {
+		buildActions()
+	} else {
+		card.Children(buildActions)
+	}
 	tab.itemExpanded[key] = open
 }
 
@@ -1049,24 +1088,66 @@ func (d *Desktop) messageMarkdownOptions(tab *sessionTab, itemID defs.ItemID, st
 			occurrences = make(map[string]int)
 		}
 		occurrences[url]++
-		return d.getImageResource(url, "")
+		return d.getImageResource(tab, url, "")
 	}, OnImage: func(url, alt string) {
-		d.openImagePreview(tab, conversationImage{itemID: itemID, source: url, alt: alt, occurrence: occurrences[url]}, itemID != "")
+		if d.getImageResource(tab, url, alt).Source != nil {
+			d.openImagePreview(tab, conversationImage{itemID: itemID, source: url, alt: alt, occurrence: occurrences[url]}, itemID != "")
+		}
 	}}
 }
 
+// getImageResourceKey 解析图片地址；磁盘图片由来源服务和会话定位。
+func getImageResourceKey(tab *sessionTab, source string) (imageResourceKey, error) {
+	// 1. 网络和内嵌图片沿用原地址。
+	if strings.HasPrefix(source, "data:") || strings.HasPrefix(source, "https://") || strings.HasPrefix(source, "http://") {
+		return imageResourceKey{url: source}, nil
+	}
+	// 2. 提取并解码本地路径；远端 authority 不表示对话的 Executor。
+	u, err := url.Parse(source)
+	if err != nil || tab == nil || tab.workspace.record.ID == "" || tab.sessionID == "" || tab.workspace.server == nil ||
+		u.Path == "" || strings.ContainsRune(u.Path, 0) || u.User != nil {
+		return imageResourceKey{}, errUnsupportedImageURL
+	}
+	switch u.Scheme {
+	case "":
+		if strings.HasPrefix(source, "//") {
+			return imageResourceKey{}, errUnsupportedImageURL
+		}
+	case "file":
+		if !strings.HasPrefix(strings.ToLower(source), "file://") || !path.IsAbs(u.Path) || (u.Host != "" && !strings.EqualFold(u.Host, "localhost")) {
+			return imageResourceKey{}, errUnsupportedImageURL
+		}
+	default:
+		return imageResourceKey{}, errUnsupportedImageURL
+	}
+	filePath := path.Clean(u.Path)
+	if filePath == "." || filePath == ".." || strings.HasPrefix(filePath, "../") {
+		return imageResourceKey{}, errUnsupportedImageURL
+	}
+	return imageResourceKey{server: tab.workspace.server, location: defs.FileLocation{
+		ConversationID: tab.workspace.record.ID, SessionID: tab.sessionID, Path: filePath,
+	}}, nil
+}
+
 // getImageResource 复用本桌面已加载的图片，并按需启动所属任务。
-func (d *Desktop) getImageResource(url, alt string) kit.ImageResource {
-	// 1. 同一 URL 的材料、消息和工具结果共享解码资源。
-	resource := d.images[url]
+func (d *Desktop) getImageResource(tab *sessionTab, source, alt string) kit.ImageResource {
+	// 1. 缩略图与预览共享解码后的资源。
+	key, err := getImageResourceKey(tab, source)
+	if err != nil {
+		return kit.ImageResource{Alt: alt, Error: d.getImageErrorMessage(err)}
+	}
+	resource := d.images[key]
 	if resource == nil {
 		resource = &imageResource{}
-		d.images[url] = resource
-		d.loadImage(url)
+		d.images[key] = resource
+		d.loadImage(key)
 	}
-	image := kit.ImageResource{Source: resource.Source, Alt: alt, Loading: resource.Loading, Retry: func() { d.loadImage(url) }}
+	image := kit.ImageResource{Source: resource.Source, Alt: alt, Loading: resource.Loading}
 	if resource.Err != nil {
 		image.Error = d.getImageErrorMessage(resource.Err)
+		if !errors.Is(resource.Err, errInvalidImageDataURL) && !errors.Is(resource.Err, errImageFileTooLarge) && !errors.Is(resource.Err, errUnsupportedImageFile) && !strings.HasPrefix(key.url, "data:") {
+			image.Retry = func() { d.loadImage(key) }
+		}
 	}
 	return image
 }
@@ -1077,7 +1158,7 @@ func (d *Desktop) imageView(tab *sessionTab, c *ui.Context, image *defs.ImageCon
 	if image.DataURL == "" {
 		return
 	}
-	resource := d.getImageResource(image.DataURL, image.Alt)
+	resource := d.getImageResource(nil, image.DataURL, image.Alt)
 	if resource.Source == nil {
 		kit.Image(c, resource)
 		return
@@ -1087,27 +1168,49 @@ func (d *Desktop) imageView(tab *sessionTab, c *ui.Context, image *defs.ImageCon
 	}
 }
 
-// loadImage 在可取消任务中加载网络或内嵌图片。
-func (d *Desktop) loadImage(url string) {
-	// 1. 外部图片只接受 HTTP(S) 或 data URL，不执行路径或协议。
-	resource := d.images[url]
+// loadImage 在可取消任务中读取图片并解码成窗口资源。
+func (d *Desktop) loadImage(key imageResourceKey) {
+	// 1. 文件读取使用来源服务器的客户端，不从桌面进程读取路径。
+	resource := d.images[key]
 	if resource == nil || resource.Loading {
 		return
 	}
 	resource.Loading = true
 	resource.Err = nil
+	var client runtimeclient.Client
+	if key.server != nil {
+		client = key.server.client
+	}
 	d.tasks.Go(func() {
 		var data []byte
 		var err error
-		if strings.HasPrefix(url, "data:") {
-			_, encoded, found := strings.Cut(url, ",")
+		switch {
+		case key.server != nil:
+			if client == nil {
+				err = runtimeclient.ErrConnectionLost
+				break
+			}
+			var file runtime.ReadFileResult
+			file, err = client.ReadFile(d.ctx, &runtime.ReadFileParams{Location: key.location})
+			if err == nil {
+				switch {
+				case file.TooLarge:
+					err = errImageFileTooLarge
+				case file.Image == nil:
+					err = errUnsupportedImageFile
+				default:
+					data = file.Image.Data
+				}
+			}
+		case strings.HasPrefix(key.url, "data:"):
+			_, encoded, found := strings.Cut(key.url, ",")
 			if !found {
 				err = errInvalidImageDataURL
 			} else {
 				data, err = base64.StdEncoding.DecodeString(encoded)
 			}
-		} else if strings.HasPrefix(url, "https://") || strings.HasPrefix(url, "http://") {
-			request, e := http.NewRequestWithContext(d.ctx, http.MethodGet, url, nil)
+		default:
+			request, e := http.NewRequestWithContext(d.ctx, http.MethodGet, key.url, nil)
 			err = e
 			if err == nil {
 				response, e := d.imageHTTPClient.Do(request)
@@ -1121,9 +1224,8 @@ func (d *Desktop) loadImage(url string) {
 					response.Body.Close()
 				}
 			}
-		} else {
-			err = errUnsupportedImageURL
 		}
+		// 2. 解码后在窗口线程更新缓存和视图。
 		var source ui.ImageSource
 		if err == nil {
 			source, err = ui.DecodeImage(data)
@@ -1150,6 +1252,12 @@ func (d *Desktop) getImageErrorMessage(err error) string {
 		return d.t("image.unsupported.url")
 	case errors.Is(err, errInvalidImageDataURL):
 		return d.t("image.invalid.data")
+	case errors.Is(err, errImageFileTooLarge):
+		return d.t("image.file.too.large")
+	case errors.Is(err, errUnsupportedImageFile):
+		return d.t("image.file.unsupported")
+	case fileErrorCode(err) == "file_not_found":
+		return d.t("image.file.not.found")
 	}
 	return d.t("image.load.failed")
 }

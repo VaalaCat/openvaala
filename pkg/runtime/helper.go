@@ -44,13 +44,14 @@ func newRuntimeDefinitions(source *Definitions) *runtimeDefinitions {
 	definitions := &runtimeDefinitions{
 		defaultAgentName: source.defaultAgentName,
 		conversationDefinitions: &conversation.ConversationDefinitions{
-			Agents:     slices.Clone(source.Agents),
-			Models:     slices.Clone(source.Models),
-			MCPServers: slices.Clone(source.MCPServers),
-			Hooks:      slices.Clone(source.Hooks),
-			Executors:  executors,
-			ExtraTools: source.ExtraTools,
-			Skills:     slices.Clone(source.Skills),
+			Agents:             slices.Clone(source.Agents),
+			Models:             slices.Clone(source.Models),
+			MCPServers:         slices.Clone(source.MCPServers),
+			Hooks:              slices.Clone(source.Hooks),
+			Executors:          executors,
+			ExtraTools:         source.ExtraTools,
+			Skills:             slices.Clone(source.Skills),
+			DisabledSkillNames: slices.Clone(source.DisabledSkillNames),
 		},
 		modelsByRef:        make(map[defs.ModelRef]*defs.ModelDefinition, len(source.Models)),
 		agentDefaultModels: make(map[string]defs.ModelRef, len(source.Agents)),
@@ -82,7 +83,7 @@ func IsSameSessionRuntimeInfo(a, b SessionRuntimeInfo) bool {
 
 // newSkillInfos 取出各 skill 的展示字段。
 func newSkillInfos(skills []*skill.Skill) []skill.SkillInfo {
-	// 1. 按原顺序提取名称、说明、路径和 Executor。
+	// 1. 按原顺序提取名称、说明、路径、Executor 和禁用状态。
 	infos := make([]skill.SkillInfo, 0, len(skills))
 	for _, item := range skills {
 		infos = append(infos, skill.SkillInfo{
@@ -90,6 +91,7 @@ func newSkillInfos(skills []*skill.Skill) []skill.SkillInfo {
 			Description: item.Description,
 			Path:        item.Path,
 			Executor:    item.Executor,
+			Disabled:    item.Disabled,
 		})
 	}
 	return infos

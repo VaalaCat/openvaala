@@ -177,7 +177,7 @@ func (d *Desktop) rpcRowView(c *ui.Context, row rpcRow, wide bool) {
 	if row.Latency > 0 {
 		label += fmt.Sprintf("  %d ms", row.Latency.Milliseconds())
 	}
-	button := ui.ButtonBase(c.Key(row.Frame.Sequence)).Height(t.Metrics.ControlHeight).Padding(0, t.Space(3)).Gap(t.Space(2)).AlignItems(ui.Center).Radius(0).Label(label)
+	button := ui.ButtonBase(c.Key(row.Frame.Sequence)).Height(t.Metrics.ControlHeight).Padding(0, t.Space(3)).Gap(t.Space(2)).AlignItems(ui.Center).Radius(t.Metrics.PanelListRadius).Label(label)
 	t.TextRole(button, kit.TextCode)
 	kit.StylePanelListRow(c, button, d.rpcSelected == row.Frame.Sequence)
 	button.Children(func() {

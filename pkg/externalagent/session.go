@@ -419,8 +419,9 @@ func (s *externalSessionImpl) openHistory(ctx context.Context) error {
 	return nil
 }
 
-// startDriver 在目标机同步薄 skill 后启动进程；每个驱动有独立的事件通道和退出通知。
+// startDriver 装配驱动，按启动配置同步外部 Skill 后运行驱动。
 func (s *externalSessionImpl) startDriver(ctx context.Context) {
+	// 1. 按新建或恢复请求打开驱动，创建本次运行的通道。
 	launch := s.launch
 	req := ExternalSessionOpenRequest{
 		Ephemeral: launch.Ephemeral, Workspace: launch.Workspace, LaunchEnv: launch.LaunchEnv, ExecutorKind: launch.ExecutorKind,
@@ -439,8 +440,11 @@ func (s *externalSessionImpl) startDriver(ctx context.Context) {
 	exit := make(chan error, 1)
 	s.driver, s.driverCtx, s.cancelDriver = driver, driverCtx, cancel
 	s.driverEvents, s.driverExit = updates, exit
+	// 2. 有 Skill 工作区时同步文件，然后运行驱动。
 	s.tasks.Go(func() {
-		syncExternalSkill(driverCtx, skillWorkspace)
+		if skillWorkspace != nil {
+			syncExternalSkill(driverCtx, skillWorkspace)
+		}
 		exit <- driver.Run(driverCtx, updates)
 	})
 }
@@ -456,10 +460,7 @@ func (launch ExternalSessionLaunch) closeSkillWorkspace(ctx context.Context) {
 
 // syncExternalSkill 在目标机用户主目录下同步两份薄 skill，单个目录不可写时仍尝试另一个目录。
 func syncExternalSkill(ctx context.Context, ws workspace.Workspace) {
-	if ws == nil {
-		telemetry.GetLogger(ctx).Warn("external skill home workspace unavailable")
-		return
-	}
+	// 1. 分别更新两处目录，内容相同时保留原文件。
 	data := []byte(docs.ExternalAgentSkill)
 	for _, prefix := range []string{".claude", ".agents"} {
 		dir := filepath.Join(ws.GetRootDirectory(), prefix, "skills", "openvaala")

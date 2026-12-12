@@ -360,7 +360,7 @@ func (d *Desktop) handleTerminalExited(server *serverConnection, event *runtimec
 
 // handleTerminalsDisconnected 停止使用旧接入，保留终端屏幕和续读位置。
 func (d *Desktop) handleTerminalsDisconnected(server *serverConnection) {
-	server.runningTerminals, server.terminalsKnown = nil, false
+	server.terminalsKnown = false
 	for tab := range d.serverTerminalTabs(server) {
 		if tab.phase == terminalRunning || tab.phase == terminalReconnecting {
 			tab.phase, tab.attachPending, tab.isReplaying = terminalReconnecting, false, false
@@ -425,7 +425,11 @@ func (d *Desktop) handleTerminalAttached(tab *terminalTab, result *runtimeprotoc
 
 // handleTerminalsChanged 保存服务器列表，只向已显示的所属对话补充终端。
 func (d *Desktop) handleTerminalsChanged(server *serverConnection, event *runtimeclient.TerminalsChanged) {
-	server.runningTerminals, server.terminalsKnown = event.Terminals, event.IsKnown
+	server.terminalsKnown = event.IsKnown
+	if !event.IsKnown {
+		return
+	}
+	server.runningTerminals = event.Terminals
 	if d.workspace.server == server {
 		d.syncRunningTerminals(d.workspace)
 	}

@@ -327,7 +327,7 @@ func (d *Desktop) referenceChip(c *ui.Context, tab *sessionTab, part *defs.Conte
 	ui.PopoverBase(c, chip, open, func(panel ui.Element) {
 		width, _ := c.Size()
 		inset := t.Space(2)
-		kit.StyleMenuPanel(c, panel).Selectable().Width(min(float32(320), width-16)).Padding(0).Gap(0)
+		kit.StylePopupPanel(c, panel).Selectable().Width(min(float32(320), width-16)).Padding(0).Gap(0)
 		if draft != nil {
 			panel.AttachTo(chip, ui.AnchorTopStart, ui.AnchorBottomStart).Margin(0, 0, t.Space(1), 0)
 		}

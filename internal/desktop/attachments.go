@@ -18,6 +18,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/egoist/mygo/ui"
+	"github.com/google/uuid"
 )
 
 const attachmentLimit = 10 << 20
@@ -31,8 +32,35 @@ func (draft *conversationDraft) filesReady() bool {
 	return true
 }
 
-func uploadDraftFile(ctx context.Context, client runtimeclient.Client, conversationID defs.ConversationID, executorID string, file defs.FileRef, data []byte) (defs.FileRef, error) {
-	return client.UploadAttachment(ctx, &runtimeprotocol.UploadAttachmentParams{ConversationID: conversationID, ExecutorID: executorID, Name: file.Name, MIME: file.MIME, Data: base64.StdEncoding.EncodeToString(data)})
+// uploadDraftFile 依次发送分片，按服务端回执推进或校正偏移。
+func uploadDraftFile(ctx context.Context, client runtimeclient.Client, conversationID defs.ConversationID, executorID string, file defs.FileRef, uploadID string, data []byte) (defs.FileRef, error) {
+	// 1. 每次只发送一片；空文件也发送带 Final 的分片。
+	const chunkSize = 512 << 10
+	size := int64(len(data))
+	for offset := int64(0); ; {
+		end := min(offset+chunkSize, size)
+		result, err := client.UploadAttachmentChunk(ctx, &runtimeprotocol.UploadAttachmentChunkParams{
+			ConversationID: conversationID,
+			ExecutorID:     executorID,
+			UploadID:       uploadID,
+			FileName:       file.Name,
+			MimeType:       file.MIME,
+			Offset:         offset,
+			Data:           data[offset:end],
+			Final:          end == size,
+		})
+		if err != nil {
+			return defs.FileRef{}, err
+		}
+		// 2. 最后一片已提交就返回引用，否则从服务端确认的位置继续。
+		if result.Attachment != nil {
+			return *result.Attachment, nil
+		}
+		if result.ReceivedSize < 0 || result.ReceivedSize > size || result.ReceivedSize == offset {
+			return defs.FileRef{}, fmt.Errorf("invalid attachment upload offset: %d", result.ReceivedSize)
+		}
+		offset = result.ReceivedSize
+	}
 }
 
 // addDraftFiles 保留选择顺序；已有对话立即上传普通文件，新建时保存本地内容直到发送。
@@ -48,7 +76,7 @@ func (d *Desktop) addDraftFiles(key draftKey, draft *conversationDraft, executor
 	regularError := fmt.Errorf("%s", d.t("file.not.regular"))
 	for _, path := range paths {
 		part := &defs.Content{Kind: defs.ContentFile, File: &defs.FileRef{Name: filepath.Base(path)}}
-		state := &draftFile{loading: true}
+		state := &draftFile{loading: true, uploadID: uuid.NewString()}
 		draft.Files[part] = state
 		draft.Content = append(draft.Content, part)
 		name := part.File.Name
@@ -86,7 +114,7 @@ func (d *Desktop) addDraftFiles(key draftKey, draft *conversationDraft, executor
 					images, err = prepareImageAttachments(d.ctx, [][]byte{data}, []string{name})
 					data = nil
 				} else if key.ConversationID != "" && client != nil {
-					uploaded, uploadErr := uploadDraftFile(d.ctx, client, key.ConversationID, executorID, file, data)
+					uploaded, uploadErr := uploadDraftFile(d.ctx, client, key.ConversationID, executorID, file, state.uploadID, data)
 					err = uploadErr
 					if err == nil {
 						file = uploaded
@@ -112,7 +140,7 @@ func (d *Desktop) addDraftFiles(key draftKey, draft *conversationDraft, executor
 						return
 					}
 					*part = *img.Content
-					d.images[part.Image.DataURL] = &imageResource{Source: img.Bitmap}
+					d.images[imageResourceKey{url: part.Image.DataURL}] = &imageResource{Source: img.Bitmap}
 				}
 				if data == nil {
 					delete(draft.Files, part)
@@ -197,7 +225,7 @@ func (d *Desktop) attachmentCard(tab *sessionTab, c *ui.Context, part *defs.Cont
 		name := cmp.Or(part.Image.Alt, d.t("image.files"))
 		card = ui.ButtonBase(c.Key(key)).Size(40, 40).Padding(0).Radius(t.Metrics.Radius).Clip().Background(t.Colors.InsetControl).Border(1, t.Colors.Border).Label(name)
 		kit.StyleControlFocus(c, card)
-		image := d.getImageResource(part.Image.DataURL, name)
+		image := d.getImageResource(nil, part.Image.DataURL, name)
 		card.Children(func() {
 			if image.Source != nil {
 				ui.Image(c, image.Source).Fill().Fit(ui.Cover)

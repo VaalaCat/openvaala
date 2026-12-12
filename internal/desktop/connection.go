@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -161,9 +162,6 @@ func (d *Desktop) startServerConnection(server *serverConnection, retiring []<-c
 			server.connecting, server.connectionError, server.client = false, err, client
 			if err != nil {
 				server.clientStopped = true
-				if opening := d.opening; opening != nil && opening.tab.workspace.server == server {
-					d.handleReadingFailed(opening.tab.getReadingTarget(), err)
-				}
 				return
 			}
 			server.connectedServer = cli.RuntimeServerConnection{URL: runtimeURL, Token: token}
@@ -191,7 +189,7 @@ func (d *Desktop) startServerConnection(server *serverConnection, retiring []<-c
 				if runErr != nil && ctx.Err() == nil {
 					server.connectionError = runErr
 					if opening := d.opening; opening != nil && opening.tab.workspace.server == server {
-						d.handleReadingFailed(opening.tab.getReadingTarget(), runErr)
+						opening.tab.openDone, opening.firstPage, opening.conversationSynced = nil, nil, false
 					}
 				}
 			}
@@ -199,24 +197,28 @@ func (d *Desktop) startServerConnection(server *serverConnection, retiring []<-c
 	})
 }
 
-// connect 重试右侧档案，普通断线复用原客户端。
-func (d *Desktop) connect() {
-	server := d.serverConnection
+// connect 重试指定档案；已停止的客户端在原档案上重新启动。
+func (d *Desktop) connect(server *serverConnection) {
 	if server.connecting {
 		return
 	}
 	if server.client == nil || server.clientStopped {
-		if d.startTargetError != nil && d.preferences.ActiveServer == "" {
+		if server == d.serverConnection && d.startTargetError != nil && d.preferences.ActiveServer == "" {
 			return
 		}
 		if server.cancel != nil {
 			server.cancel()
 		}
+		var retiring []<-chan struct{}
 		if server.done != nil {
-			d.retiringConnections = append(d.retiringConnections, server.done)
+			retiring = append(retiring, server.done)
 		}
-		delete(d.serverConnections, server.profileID)
-		d.updateServerConnections()
+		server.client, server.clientStopped, server.connectionState = nil, false, runtimeclient.ConnectionConnecting
+		d.startServerConnection(server, retiring)
+		if d.opening == nil && d.workspace.server == server && d.workspace.record.ID != "" {
+			conv := d.workspace.record
+			d.beginConversationReading(server, conv.ID, conv.RootSessionID, conv)
+		}
 		return
 	}
 	// 1. 重连请求只更新发出请求的那一条连接。
@@ -493,6 +495,9 @@ func (d *Desktop) switchServer(serverID string) {
 // forceSwitchServer 选中档案，更新连接池并持久化选择。
 func (d *Desktop) forceSwitchServer(profileID string) {
 	// 1. 档案菜单显式切换服务器，未指定阅读目标。
+	if d.opening != nil && d.opening.tab.workspace.server.profileID != profileID {
+		d.cancelOpeningConversation()
+	}
 	d.setServerProfile(profileID)
 	d.updateServerConnections()
 	d.savePreferencesWithToast()
@@ -612,7 +617,6 @@ func (d *Desktop) handleClientEvent(server *serverConnection, event runtimeclien
 			server.agentsRequested, server.executorsRequested, server.archivedRequested, server.recentRequested = false, false, false, false
 			d.setServerIdentity(server, event.ServerID)
 			server.name = event.ServerInfo.Name
-			server.runningKnown, server.runningLocations, server.runningConversations = false, nil, nil
 			server.refreshPagesOnConnect = true
 			d.loadSidebarProjects(server)
 			if server.client != nil {
@@ -629,8 +633,10 @@ func (d *Desktop) handleClientEvent(server *serverConnection, event runtimeclien
 				d.activateForegroundServer(server, false)
 			}
 		} else {
-			if opening := d.opening; opening != nil && opening.tab.workspace.server == server && event.Err != nil {
-				d.handleReadingFailed(opening.tab.getReadingTarget(), event.Err)
+			if opening := d.opening; opening != nil && opening.tab.workspace.server == server {
+				// 客户端重连后恢复同一阅读订阅，等待它重新交付首屏位置。
+				opening.firstPage = nil
+				opening.conversationSynced = false
 			}
 			// 离线的旧响应不再写入列表；已有页等重连更新。
 			server.projectsRequest++
@@ -644,7 +650,12 @@ func (d *Desktop) handleClientEvent(server *serverConnection, event runtimeclien
 				page.loading = false
 			}
 			server.searchPage = nil
-			server.runningKnown, server.runningLocations = false, nil
+			server.runningKnown = false
+			for id, lookup := range server.runningLocations {
+				if lookup.conversation.ID == "" {
+					delete(server.runningLocations, id)
+				}
+			}
 			d.handleTerminalsDisconnected(server)
 		}
 		return
@@ -709,6 +720,15 @@ func (d *Desktop) handleConversationEvent(server *serverConnection, event runtim
 		}
 		reading.workspace.record = event.Conversation
 		reading.workspace.sessionInfos = event.SessionInfos
+		// 对话配置生效后，订阅会关闭并重新同步对话；此时重读两种技能目录。
+		if server == d.serverConnection {
+			completionKey := skillCatalogKey{ConversationID: event.ConversationID}
+			reloadCompletion := reading.workspace == d.workspace && d.skillCatalogs[completionKey] != nil
+			maps.DeleteFunc(d.skillCatalogs, func(key skillCatalogKey, _ *skillCatalog) bool { return key.ConversationID == event.ConversationID })
+			if reloadCompletion {
+				d.loadSkillCatalog(completionKey)
+			}
+		}
 		if reading.sessionID == "" {
 			reading.sessionID = event.Conversation.RootSessionID
 		}
@@ -967,61 +987,49 @@ func (tab *sessionTab) getSessionInfo() runtime.SessionRuntimeInfo {
 	return runtime.SessionRuntimeInfo{}
 }
 
-// isServerDisconnected 当前服务器是否已经断开或连接失败？
-func (d *Desktop) isServerDisconnected() bool {
-	return d.connectionError != nil || d.clientStopped || d.connectionState == runtimeclient.ConnectionReconnecting
+// isDisconnected 此服务器是否已经断开或连接失败？
+func (server *serverConnection) isDisconnected() bool {
+	return server.connectionError != nil || server.clientStopped || server.connectionState == runtimeclient.ConnectionReconnecting
 }
 
-// connectionBannerView 在对话区顶部显示连接问题：本地化原因、原文详情和「重试」；重试期间显示转圈。
-func (d *Desktop) connectionBannerView(c *ui.Context) {
-	// 1. 初次连接中不打扰；断线重连、出现错误或 Client 已停止后才显示。
-	if !d.isServerDisconnected() {
-		return
-	}
-	isRetrying := d.connecting || d.connectionState == runtimeclient.ConnectionReconnecting
+// connectionBannerView 显示断线原因、线路摘要和连接操作。
+func (d *Desktop) connectionBannerView(c *ui.Context, server *serverConnection) {
+	// 1. 从该档案的连接错误生成简介与复制操作。
+	isRetrying := server.connecting || server.connectionState == runtimeclient.ConnectionReconnecting
 	kind := kit.CalloutWarning
-	if d.connectionError != nil || d.clientStopped {
+	err := server.connectionError
+	if err != nil || server.clientStopped {
 		kind = kit.CalloutError
 	}
-	// 2. 原因用本地化文案，Go 错误原文放在详情里。
-	t := kit.GetTheme(c)
-	detail := ""
-	if d.connectionError != nil {
-		detail = d.connectionError.Error()
-	}
-	ui.Row(c).Shrink(0).Justify(ui.Center).Padding(t.Space(2), 0, 0, 0).Children(func() {
-		ui.Column(c).Grow(1).MaxWidth(conversationColumnWidth+2*t.Space(4)).Padding(0, t.Space(4)).Children(func() {
-			_, isLocal := d.getActiveServerTarget()
-			kit.Callout(c.Key("connection-banner"), kind, d.getConnectionMessage(), detail, func() {
-				if isRetrying {
-					kit.Spinner(c, kit.IconSizeDefault).Label(d.t("reconnecting"))
-				}
-				if kit.Button(c, d.t("retry")).Disabled(d.connecting).Clicked() {
-					d.connect()
-				}
-				if !isLocal {
-					if kit.Button(c.Key("switch-local"), d.t("server.switch.local")).Clicked() {
-						d.switchServer(localServerID)
-					}
-				}
-			})
-		})
+	kit.Callout(c.Key("connection-banner"), kind, d.getConnectionMessage(server), d.getConnectionErrorSummary(err), func() {
+		if err != nil && kit.IconButtonTip(c.Key("copy-connection-error"), kit.IconCopy, d.t("connection.copyError")).Clicked() {
+			c.WriteClipboard(err.Error())
+		}
+		if isRetrying {
+			kit.Spinner(c, kit.IconSizeDefault).Label(d.t("reconnecting"))
+		}
+		if kit.Button(c, d.t("retry")).Disabled(server.connecting).Clicked() {
+			d.connect(server)
+		}
+		if server.profileID != localServerID && kit.Button(c.Key("switch-local"), d.t("server.switch.local")).Clicked() {
+			d.switchServer(localServerID)
+		}
 	})
 }
 
-// getConnectionTooltip 返回连接问题的悬停提示：本地化原因，有错误时再换行附上原文。
+// getConnectionTooltip 返回连接问题的悬停摘要。
 func (d *Desktop) getConnectionTooltip() string {
 	if d.connectionError == nil {
-		return d.getConnectionMessage()
+		return d.getConnectionMessage(d.serverConnection)
 	}
-	return d.getConnectionMessage() + "\n" + d.connectionError.Error()
+	return d.getConnectionMessage(d.serverConnection) + "\n" + d.getConnectionErrorSummary(d.connectionError)
 }
 
 // getConnectionMessage 返回连接问题的本地化原因；没有错误只是在重连时说明正在重连。
-func (d *Desktop) getConnectionMessage() string {
-	err := d.connectionError
-	if d.profileID != localServerID {
-		name := d.getServerProfileName(d.serverConnection)
+func (d *Desktop) getConnectionMessage(server *serverConnection) string {
+	err := server.connectionError
+	if server.profileID != localServerID {
+		name := d.getServerProfileName(server)
 		switch {
 		case err == nil:
 			return fmt.Sprintf(d.t("connection.banner.remote.reconnecting"), name)

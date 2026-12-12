@@ -49,7 +49,7 @@ export function conversationListOptions(
       filter,
       nextLimit,
     ] as const,
-    enabled: !!connection,
+    enabled: () => connection?.$state.get() === "connected",
     queryFn: ({ pageParam }) =>
       connection!.call("conversation/list", {
         ...filter,
@@ -132,6 +132,7 @@ export function projectListOptions(
 ) {
   return queryOptions({
     queryKey: [connection.getServerID(), "conversations", "projects", source],
+    enabled: () => connection.$state.get() === "connected",
     queryFn: () => connection.call("project/list", { source }),
     refetchOnWindowFocus: true,
   })

@@ -8,7 +8,7 @@ require (
 	charm.land/glamour/v2 v2.0.1
 	charm.land/lipgloss/v2 v2.0.6
 	github.com/VaalaCat/llmkit v0.0.1
-	github.com/VaalaCat/mygo-kit v0.0.0-20261206162653-51936910abbf
+	github.com/VaalaCat/mygo-kit v0.0.0-20261212070658-b9593a7a0162
 	github.com/bmatcuk/doublestar/v4 v4.10.4
 	github.com/charmbracelet/colorprofile v0.4.3
 	github.com/charmbracelet/x/ansi v0.11.9

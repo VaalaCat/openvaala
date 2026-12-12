@@ -33,6 +33,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/terminal"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
+	"github.com/google/uuid"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -99,8 +100,8 @@ type Runtime interface {
 	SetConversationArchived(ctx context.Context, request *SetConversationArchivedRequest) (defs.Conversation, error)
 	// DeleteConversation 停止对话并删除全部记录和历史，删除成功后结束这个对话打开的终端；有 Session 在执行 Turn 时返回 session.ErrSessionBusy，临时和未保存对话返回 ErrConversationNotFound。
 	DeleteConversation(ctx context.Context, request *DeleteConversationRequest) error
-	// UploadAttachment 将文件写到指定 Executor 上该对话的附件目录。
-	UploadAttachment(ctx context.Context, request *UploadAttachmentRequest) (*defs.FileRef, error)
+	// UploadAttachmentChunk 将一片写入指定 Executor 的附件目录，最后一片提交文件。
+	UploadAttachmentChunk(ctx context.Context, request *UploadAttachmentChunkRequest) (*UploadAttachmentChunkResult, error)
 
 	// SubmitInput 将输入交给已打开对话的目标 Session；普通新对话先保存，未指定目标时使用根 Session。
 	SubmitInput(ctx context.Context, request *SubmitInputRequest) (defs.ItemID, error)
@@ -155,7 +156,7 @@ type Runtime interface {
 	GetWorkspaceDirectories(ctx context.Context, request *GetWorkspaceDirectoriesRequest) (directories *conversation.WorkspaceDirectories, err error)
 	// SetDefinitions 替换整份定义，并行装配已打开对话；等待接收完成，结果列出等待空闲后自动应用的对话，单个装配失败只记日志。
 	SetDefinitions(ctx context.Context, request *Definitions) (SetDefinitionsResult, error)
-	// GetSkills 返回对话根 Agent 或草稿 Agent 的可用 Skill 目录；草稿按 Executor 设置扫描项目目录和主目录。
+	// GetSkills 返回指定范围的 Skill 目录；IncludeDisabled 为 true 时列出禁用项，禁用标记取自最新定义。
 	GetSkills(ctx context.Context, request *GetSkillsRequest) ([]skill.SkillInfo, error)
 	// GetSkill 从同一目录读取指定 Skill 的正文。
 	GetSkill(ctx context.Context, request *GetSkillsRequest, name, file string) (string, error)
@@ -208,6 +209,8 @@ type runtimeImpl struct {
 	// unsavedConversationStores 是活着的临时对话和还没保存的新对话各自的存储：建对话时存入；
 	// 新对话 Persist 成功，或对话结束、被移出运行表时删除并关闭内存库。
 	unsavedConversationStores syncmap.SyncMap[defs.ConversationID, *unsavedConversationStore]
+	// attachmentUploadLocks 串行处理同一对话、同一上传 ID 的磁盘操作；提交后删除。
+	attachmentUploadLocks syncmap.SyncMap[string, *sync.Mutex]
 	// interactiveTerminals 是用户打开的 shell，Run 返回前停止并等待全部。
 	interactiveTerminals terminal.TerminalManager
 	// terminalConversations 是 Runtime 已登记的终端：编号到打开它的对话，没有对话时值为空。
@@ -1236,14 +1239,21 @@ func (r *runtimeImpl) handleConversationDeleteRequested(ctx context.Context, req
 	request.reply <- err
 }
 
-// UploadAttachment 将文件写到指定 Executor 上该对话的附件目录。
-func (r *runtimeImpl) UploadAttachment(ctx context.Context, request *UploadAttachmentRequest) (*defs.FileRef, error) {
-	// 1. 校验文件名、原始字节数和对话内可用的 Executor。
-	name := request.Name
+// UploadAttachmentChunk 按磁盘上的位置续写附件，最后一片提交文件。
+func (r *runtimeImpl) UploadAttachmentChunk(ctx context.Context, request *UploadAttachmentChunkRequest) (*UploadAttachmentChunkResult, error) {
+	// 1. 校验上传标识、文件名和总大小，选定对话内可用的 Executor。
+	uploadID, err := uuid.Parse(request.UploadID)
+	if err != nil {
+		return nil, errors.New("invalid attachment upload_id")
+	}
+	name := request.FileName
 	if !filepath.IsLocal(name) || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
 		return nil, errors.New("invalid attachment name")
 	}
-	if len(request.Data) > 10<<20 {
+	if request.Offset < 0 {
+		return nil, errors.New("invalid attachment offset")
+	}
+	if request.Offset > (10<<20)-int64(len(request.Data)) {
 		return nil, errors.New("attachment exceeds 10 MB")
 	}
 	executorID := request.ExecutorID
@@ -1262,24 +1272,62 @@ func (r *runtimeImpl) UploadAttachment(ctx context.Context, request *UploadAttac
 	if index < 0 || !record.ExecutorSettings.IsExecutorAvailable(executorID) {
 		return nil, fmt.Errorf("%w: unavailable executor %q", conversation.ErrInvalidExecutorSettings, executorID)
 	}
-	// 2. 打开选定的 Workspace，为本次上传创建独立目录并写入文件。
+	// 2. 打开选定的 Workspace，串行检查和修改同一上传的文件。
 	work, directory, err := r.openAttachmentWorkspace(ctx, executors[index], record.ID)
 	if err != nil {
 		return nil, err
 	}
 	defer work.Close()
-	directory = filepath.Join(directory, string(defs.NewItemID()))
-	filePath := filepath.Join(directory, name)
-	writer, err := work.CreateFileWriter(ctx, filePath, 0o600)
+	files, ok := work.(workspace.AppendableWorkspace)
+	if !ok {
+		return nil, errors.ErrUnsupported
+	}
+	lockKey := string(record.ID) + "/" + uploadID.String()
+	for {
+		lock, _ := r.attachmentUploadLocks.LoadOrStore(lockKey, new(sync.Mutex))
+		lock.Lock()
+		// 提交后删除的旧锁不能继续处理在它上面等待的请求。
+		if registered, _ := r.attachmentUploadLocks.Load(lockKey); registered == lock {
+			defer lock.Unlock()
+			break
+		}
+		lock.Unlock()
+	}
+	// 3. 已提交文件通过已有文件引用应答。
+	filePath := filepath.Join(directory, uploadID.String(), name)
+	result := &UploadAttachmentChunkResult{}
+	metadata, err := files.GetMetadata(ctx, filePath, false)
+	if err == nil {
+		if !metadata.IsFile {
+			return nil, workspace.ErrNotRegularFile
+		}
+		result.ReceivedSize = metadata.Size
+		if request.Final {
+			result.Attachment = &defs.FileRef{Name: name, MIME: request.MimeType, Size: metadata.Size, Path: filePath}
+			r.attachmentUploadLocks.Delete(lockKey)
+		}
+		return result, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	// 4. 续写临时文件；偏移不符时只报告已有大小。
+	partialPath := filePath + ".partial"
+	size, matched, err := files.AppendFile(ctx, partialPath, request.Offset, request.Data)
 	if err != nil {
 		return nil, err
 	}
-	_, err = writer.Write(request.Data)
-	if err := errors.Join(err, writer.Close()); err != nil {
-		_ = removeAttachmentDirectory(context.WithoutCancel(ctx), work, directory)
+	result.ReceivedSize = size
+	if !request.Final || !matched {
+		return result, nil
+	}
+	// 5. 最后一片写完后原地改名，返回完整文件引用。
+	if err := files.RenameFile(ctx, partialPath, filePath); err != nil {
 		return nil, err
 	}
-	return &defs.FileRef{Name: name, MIME: request.MIME, Size: int64(len(request.Data)), Path: filePath}, nil
+	result.Attachment = &defs.FileRef{Name: name, MIME: request.MimeType, Size: size, Path: filePath}
+	r.attachmentUploadLocks.Delete(lockKey)
+	return result, nil
 }
 
 // openAttachmentWorkspace 打开附件所在 Executor 的工作区并返回对话附件目录。
@@ -1448,26 +1496,37 @@ func (r *runtimeImpl) GetMCPServers(ctx context.Context, request *GetConversatio
 
 // GetSkills 返回调用范围内的 Skill，按名称或说明搜索。
 func (r *runtimeImpl) GetSkills(ctx context.Context, request *GetSkillsRequest) ([]skill.SkillInfo, error) {
-	catalog, release, err := r.getSkillCatalog(ctx, request)
+	// 1. 读取请求范围的目录。
+	catalog, release, err := r.getSkillCatalog(ctx, request, request.IncludeDisabled)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
+	// 2. 按名称和说明搜索。
 	query := strings.ToLower(strings.TrimSpace(request.Query))
-	infos := newSkillInfos(catalog)
-	return slices.DeleteFunc(infos, func(info skill.SkillInfo) bool {
+	infos := slices.DeleteFunc(newSkillInfos(catalog), func(info skill.SkillInfo) bool {
 		return !strings.Contains(strings.ToLower(info.Name), query) &&
 			!strings.Contains(strings.ToLower(info.Description), query)
-	}), nil
+	})
+	// 3. 全量目录按最新定义标记禁用项。
+	if request.IncludeDisabled {
+		disabledSkillNames := r.definitions.Load().conversationDefinitions.DisabledSkillNames
+		for index := range infos {
+			infos[index].Disabled = slices.Contains(disabledSkillNames, infos[index].Name)
+		}
+	}
+	return infos, nil
 }
 
 // GetSkill 读取目录中指定 Skill 的文件，默认读取正文。
 func (r *runtimeImpl) GetSkill(ctx context.Context, request *GetSkillsRequest, name, file string) (string, error) {
-	catalog, release, err := r.getSkillCatalog(ctx, request)
+	// 1. 读取请求范围的启用目录。
+	catalog, release, err := r.getSkillCatalog(ctx, request, false)
 	if err != nil {
 		return "", err
 	}
 	defer release()
+	// 2. 在目录中按名称选择并读取正文。
 	for _, listed := range catalog {
 		if listed.Name == name {
 			return listed.GetFileContent(ctx, file)
@@ -1477,7 +1536,8 @@ func (r *runtimeImpl) GetSkill(ctx context.Context, request *GetSkillsRequest, n
 }
 
 // getSkillCatalog 按对话会话、草稿 Agent 或内置范围装配目录。
-func (r *runtimeImpl) getSkillCatalog(ctx context.Context, request *GetSkillsRequest) ([]*skill.Skill, func(), error) {
+func (r *runtimeImpl) getSkillCatalog(ctx context.Context, request *GetSkillsRequest, includeDisabled bool) ([]*skill.Skill, func(), error) {
+	// 1. 已有对话使用目标 Session 已应用的目录。
 	release := func() {}
 	if request.ConversationID != "" {
 		if request.SourceSessionID != "" {
@@ -1485,21 +1545,23 @@ func (r *runtimeImpl) getSkillCatalog(ctx context.Context, request *GetSkillsReq
 			if err != nil {
 				return nil, nil, err
 			}
-			catalog, err := instance.GetSessionSkills(request.SourceSessionID)
+			catalog, err := instance.GetSessionSkills(request.SourceSessionID, includeDisabled)
 			return catalog, release, err
 		}
 		running, err := r.getRunningConversation(ctx, request.ConversationID)
 		if err != nil {
 			return nil, nil, err
 		}
-		catalog, err := running.conversation.GetSessionSkills("")
+		catalog, err := running.conversation.GetSessionSkills("", includeDisabled)
 		return catalog, release, err
 	}
-	if request.AgentName == "" {
-		catalog, err := skill.WithBuiltinSkill(nil)
-		return catalog, release, err
-	}
+	// 2. 未指定对话和 Agent 时只查询内置项。
 	definitions := r.definitions.Load().conversationDefinitions
+	if request.AgentName == "" {
+		catalog, err := skill.WithBuiltinSkill(nil, definitions.DisabledSkillNames, includeDisabled)
+		return catalog, release, err
+	}
+	// 3. 草稿按工作位置和 Agent 白名单选择目录。
 	index := slices.IndexFunc(definitions.Agents, func(definition *agent.AgentDefinition) bool { return definition.Name == request.AgentName })
 	if index < 0 {
 		return nil, nil, fmt.Errorf("agent %q is not configured", request.AgentName)
@@ -1508,7 +1570,8 @@ func (r *runtimeImpl) getSkillCatalog(ctx context.Context, request *GetSkillsReq
 	if err != nil {
 		return nil, nil, err
 	}
-	selected, err := skill.WithBuiltinSkill(skill.GetSkillsByNames(definitions.Agents[index].SkillNames, catalog))
+	selected := skill.GetSkillsByNames(definitions.Agents[index].SkillNames, catalog, includeDisabled)
+	selected, err = skill.WithBuiltinSkill(selected, definitions.DisabledSkillNames, includeDisabled)
 	if err != nil {
 		release()
 		return nil, nil, err

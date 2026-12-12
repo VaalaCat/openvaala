@@ -51,7 +51,13 @@ const codeMessageKeys: Record<number, ParseKeys> = {
 }
 
 function getCodeMessageKey(error: unknown): ParseKeys | undefined {
-  return error instanceof RpcError ? codeMessageKeys[error.code] : undefined
+  if (!(error instanceof RpcError)) return undefined
+  if (
+    error.code === rpcConnectionLostCode &&
+    error.method === "conversation/submitInput"
+  )
+    return "common.errors.inputResultUnconfirmed"
+  return codeMessageKeys[error.code]
 }
 
 export function getRpcErrorMessage(error: unknown, t: TFunction): string {

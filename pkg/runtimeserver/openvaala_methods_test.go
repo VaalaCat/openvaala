@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -72,16 +73,18 @@ func TestAttachmentUpload(t *testing.T) {
 	const maxBytes = 10 << 20
 	var paths []string
 	for _, test := range []struct {
-		name, executorID, fileName, directory, wantError string
-		size                                             int
-		scoped, otherConversation, invalidBase64         bool
+		name, executorID, fileName, directory, wantError    string
+		size                                                int
+		scoped, otherConversation, invalidBase64, invalidID bool
+		offset                                              int64
 	}{
 		{name: "local_at_limit", executorID: "local", fileName: name, directory: h.dataDirectory, size: maxBytes},
 		{name: "same_name", executorID: "local", fileName: name, directory: h.dataDirectory, size: 2},
 		{name: "ssh_home", executorID: "remote", fileName: name, directory: filepath.Join(remoteHome, ".cache", "openvaala"), size: 2, scoped: true},
 		{name: "empty_file", executorID: "local", fileName: "empty", directory: h.dataDirectory},
-		{name: "over_limit", executorID: "local", fileName: name, size: maxBytes + 1, wantError: "attachment exceeds 10 MB"},
-		{name: "invalid_base64", executorID: "local", fileName: name, invalidBase64: true, wantError: "invalid attachment base64 data"},
+		{name: "over_limit", executorID: "local", fileName: name, size: 1, offset: maxBytes, wantError: "attachment exceeds 10 MB"},
+		{name: "invalid_base64", executorID: "local", fileName: name, invalidBase64: true, wantError: "illegal base64 data"},
+		{name: "invalid_id", executorID: "local", fileName: name, invalidID: true, wantError: "invalid attachment upload_id"},
 		{name: "missing_executor", fileName: name, wantError: "invalid executor settings: attachment upload requires executor_id"},
 		{name: "empty_name", executorID: "local", wantError: "invalid attachment name"},
 		{name: "dot", executorID: "local", fileName: ".", wantError: "invalid attachment name"},
@@ -96,7 +99,11 @@ func TestAttachmentUpload(t *testing.T) {
 			if test.otherConversation {
 				cid = defs.NewConversationID()
 			}
-			params := map[string]any{"conversation_id": cid, "executor_id": test.executorID, "name": test.fileName, "mime": mime, "data": data}
+			uploadID := uuid.NewString()
+			if test.invalidID {
+				uploadID = "../invalid"
+			}
+			params := map[string]any{"conversation_id": cid, "executor_id": test.executorID, "file_name": test.fileName, "mime_type": mime, "data": data, "upload_id": uploadID, "offset": test.offset, "final": true}
 			if test.name == "missing_executor" {
 				delete(params, "executor_id")
 			}
@@ -108,21 +115,25 @@ func TestAttachmentUpload(t *testing.T) {
 				client = scoped
 			}
 			if test.wantError != "" {
-				response := client.call(t, "attachment/upload", params)
-				if response.Error == nil || response.Error.Message != test.wantError {
-					t.Fatalf("attachment/upload = %+v, want %q", response.Error, test.wantError)
+				response := client.call(t, "attachment/uploadChunk", params)
+				if response.Error == nil || !strings.Contains(response.Error.Message, test.wantError) {
+					t.Fatalf("attachment/uploadChunk = %+v, want %q", response.Error, test.wantError)
 				}
 				if test.name == "missing_executor" && response.Error.Code != runtimeprotocol.ErrorCodeInvalidParams {
-					t.Fatalf("attachment/upload error code = %d, want %d", response.Error.Code, runtimeprotocol.ErrorCodeInvalidParams)
+					t.Fatalf("attachment/uploadChunk error code = %d, want %d", response.Error.Code, runtimeprotocol.ErrorCodeInvalidParams)
 				}
 				return
 			}
-			var ref defs.FileRef
-			client.callResult(t, "attachment/upload", params, &ref)
+			var result runtimeprotocol.UploadAttachmentChunkResult
+			client.callResult(t, "attachment/uploadChunk", params, &result)
+			ref := result.Attachment
+			if ref == nil || result.ReceivedSize != int64(test.size) {
+				t.Fatalf("upload result = %+v", result)
+			}
 			expectedRoot := filepath.Join(test.directory, "attachments", string(cid))
 			relative, err := filepath.Rel(expectedRoot, ref.Path)
 			if err != nil || !filepath.IsAbs(ref.Path) || filepath.Base(relative) != test.fileName ||
-				uuid.Validate(filepath.Dir(relative)) != nil || ref.Name != test.fileName || ref.MIME != mime || ref.Size != int64(test.size) {
+				filepath.Dir(relative) != uploadID || ref.Name != test.fileName || ref.MIME != mime || ref.Size != int64(test.size) {
 				t.Fatalf("attachment = %+v, expected underneath %q", ref, expectedRoot)
 			}
 			written, err := os.ReadFile(ref.Path)
@@ -135,6 +146,96 @@ func TestAttachmentUpload(t *testing.T) {
 			paths = append(paths, ref.Path)
 		})
 	}
+	for _, tc := range []struct {
+		name, executorID, directory string
+	}{
+		{"local", "local", h.dataDirectory},
+		{"ssh", "remote", filepath.Join(remoteHome, ".cache", "openvaala")},
+	} {
+		t.Run("resume_"+tc.name, func(t *testing.T) {
+			params := runtimeprotocol.UploadAttachmentChunkParams{
+				ConversationID: record.ID,
+				ExecutorID:     tc.executorID,
+				UploadID:       uuid.NewString(),
+				FileName:       name,
+				MimeType:       mime,
+				Data:           []byte("abc"),
+			}
+			path := filepath.Join(tc.directory, "attachments", string(record.ID), params.UploadID, params.FileName)
+			for _, chunk := range []struct {
+				offset   int64
+				data     string
+				final    bool
+				received int64
+				complete bool
+			}{
+				{0, "abc", false, 3, false},
+				{0, "xyz", true, 3, false},
+				{4, "def", true, 3, false},
+				{3, "def", true, 6, true},
+				{3, "def", true, 6, true},
+			} {
+				params.Offset, params.Data, params.Final = chunk.offset, []byte(chunk.data), chunk.final
+				var result runtimeprotocol.UploadAttachmentChunkResult
+				operator.callResult(t, "attachment/uploadChunk", &params, &result)
+				if result.ReceivedSize != chunk.received || (result.Attachment != nil) != chunk.complete {
+					t.Fatalf("offset %d: %+v", params.Offset, result)
+				}
+				if !chunk.complete {
+					if b, err := os.ReadFile(path + ".partial"); string(b) != "abc" || err != nil {
+						t.Fatalf("partial file: %q, %v", b, err)
+					}
+					continue
+				}
+				if b, err := os.ReadFile(path); result.Attachment.Path != path || string(b) != "abcdef" || err != nil {
+					t.Fatalf("final file: %+v, %q, %v", result.Attachment, b, err)
+				}
+				if _, err := os.Stat(path + ".partial"); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("partial file still exists: %v", err)
+				}
+			}
+		})
+	}
+	t.Run("concurrent_chunks_at_same_offset", func(t *testing.T) {
+		for _, executorID := range []string{"local", "remote"} {
+			t.Run(executorID, func(t *testing.T) {
+				// 两个调用使用不同长度，依据最终内容确认两者只写入一份。
+				for range 12 {
+					params := runtime.UploadAttachmentChunkRequest{ConversationID: record.ID, ExecutorID: executorID, UploadID: uuid.NewString(), FileName: name, MimeType: mime}
+					chunks := [][]byte{bytes.Repeat([]byte{'a'}, 512<<10), bytes.Repeat([]byte{'b'}, 128<<10)}
+					var results [2]*runtime.UploadAttachmentChunkResult
+					var errs [2]error
+					start := make(chan struct{})
+					var uploads sync.WaitGroup
+					for i, data := range chunks {
+						uploads.Go(func() {
+							request := params
+							request.Data = data
+							<-start
+							results[i], errs[i] = h.runtime.UploadAttachmentChunk(t.Context(), &request)
+						})
+					}
+					close(start)
+					uploads.Wait()
+					if err := errors.Join(errs[:]...); err != nil {
+						t.Fatal(err)
+					}
+					if results[0].ReceivedSize != results[1].ReceivedSize {
+						t.Fatalf("concurrent writes reported different lengths: %d and %d", results[0].ReceivedSize, results[1].ReceivedSize)
+					}
+					params.Offset, params.Final = results[0].ReceivedSize, true
+					finished, err := h.runtime.UploadAttachmentChunk(t.Context(), &params)
+					if err != nil || finished.Attachment == nil {
+						t.Fatalf("finalize: %+v, %v", finished, err)
+					}
+					data, err := os.ReadFile(finished.Attachment.Path)
+					if err != nil || !bytes.Equal(data, chunks[0]) && !bytes.Equal(data, chunks[1]) {
+						t.Fatalf("final file size %d: %v", len(data), err)
+					}
+				}
+			})
+		}
+	})
 	completeFirstRound(t, h, operator, record)
 	operator.callResult(t, "conversation/delete", map[string]any{"conversation_id": record.ID}, nil)
 	for _, directory := range []string{h.dataDirectory, filepath.Join(remoteHome, ".cache", "openvaala")} {
@@ -167,11 +268,11 @@ func (e *attachmentSSHExecutor) NewWorkspace(_ context.Context, request *executo
 	if err != nil {
 		return nil, err
 	}
-	return &attachmentSSHWorkspace{Workspace: work, home: e.home}, nil
+	return &attachmentSSHWorkspace{AppendableWorkspace: work.(workspace.AppendableWorkspace), home: e.home}, nil
 }
 
 type attachmentSSHWorkspace struct {
-	workspace.Workspace
+	workspace.AppendableWorkspace
 	home string
 }
 
@@ -4325,7 +4426,10 @@ func TestAgentListFiltersRPC(t *testing.T) {
 
 // TestExternalSkillScope 检查操作者和会话令牌共用的 Skill 搜索与正文范围。
 func TestExternalSkillScope(t *testing.T) {
-	h := startTestServer(t)
+	home := t.TempDir()
+	path := filepath.Join(home, "config.yaml")
+	files := config.NewConfigFiles(&config.LoadConfigOpt{Home: home, Path: path})
+	h := startTestServer(t, func(opt *runtimeserver.RuntimeServerOpt) { opt.Configuration = files })
 	project := filepath.Join(h.defaultDirectory, ".agents", "skills")
 	writeTestSkill(t, project, "approved")
 	writeTestSkill(t, project, "private")
@@ -4416,6 +4520,144 @@ func TestExternalSkillScope(t *testing.T) {
 				t.Fatalf("skill result = %s, %v", data, err)
 			}
 		})
+	}
+	for _, tc := range []struct {
+		name   string
+		client *testClient
+		params runtimeprotocol.SetSkillDisabledParams
+		code   int
+		text   string
+	}{
+		{"blank name", operator, runtimeprotocol.SetSkillDisabledParams{Name: " \t", Disabled: true}, -32602, "name is required"},
+		{"root token", newSessionRPCClient(t, h, record), runtimeprotocol.SetSkillDisabledParams{Name: "openvaala", Disabled: true}, -32000, "permission denied"},
+		{"child token", scoped, runtimeprotocol.SetSkillDisabledParams{Name: "openvaala", Disabled: true}, -32000, "permission denied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireErrorCode(t, tc.client.call(t, "skill/setDisabled", tc.params), tc.code, tc.text)
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("rejected request touched configuration: %v", err)
+			}
+		})
+	}
+	definitions.DisabledSkillNames = []string{"openvaala", "approved"}
+	if _, err := h.runtime.SetDefinitions(t.Context(), definitions); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name         string
+		client       *testClient
+		params       runtimeprotocol.ListSkillsParams
+		wantDisabled bool
+	}{
+		{"builtin management", operator, runtimeprotocol.ListSkillsParams{IncludeDisabled: true}, true},
+		{"draft management", operator, runtimeprotocol.ListSkillsParams{AgentName: "worker", IncludeDisabled: true}, true},
+		{"conversation management", operator, runtimeprotocol.ListSkillsParams{ConversationID: record.ID, IncludeDisabled: true}, true},
+		{"operator search", operator, runtimeprotocol.ListSkillsParams{AgentName: "worker"}, false},
+		{"scoped list ignores management flag", scoped, runtimeprotocol.ListSkillsParams{IncludeDisabled: true}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.params.Query = "openvaala"
+			var list []skill.SkillInfo
+			tc.client.callResult(t, "skill/list", tc.params, &list)
+			if tc.wantDisabled && (len(list) != 1 || list[0].Name != "openvaala" || !list[0].Disabled) || !tc.wantDisabled && len(list) != 0 {
+				t.Fatalf("skill/list = %+v, want disabled item: %v", list, tc.wantDisabled)
+			}
+			requireErrorCode(t, tc.client.call(t, "skill/get", runtimeprotocol.GetSkillParams{
+				Name: "openvaala", ConversationID: tc.params.ConversationID, AgentName: tc.params.AgentName,
+			}), -32000, `skill "openvaala" is not available`)
+		})
+	}
+}
+
+func TestSkillSetDisabledRPC(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "config.yaml")
+	files := config.NewConfigFiles(&config.LoadConfigOpt{Home: home, Path: path})
+	h := startTestServer(t, func(opt *runtimeserver.RuntimeServerOpt) { opt.Configuration = files })
+	client := h.dial(t)
+	client.initialize(t)
+	for _, tc := range []struct {
+		name     string
+		disabled bool
+	}{
+		{"disable", true}, {"disable again", true}, {"enable", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var result runtime.SetDefinitionsResult
+			client.callResult(t, "skill/setDisabled", runtimeprotocol.SetSkillDisabledParams{Name: "openvaala", Disabled: tc.disabled}, &result)
+			if result.PendingConversationIDs == nil || len(result.PendingConversationIDs) != 0 {
+				t.Fatalf("pending conversations = %#v, want empty array", result.PendingConversationIDs)
+			}
+			var list []skill.SkillInfo
+			client.callResult(t, "skill/list", runtimeprotocol.ListSkillsParams{IncludeDisabled: true}, &list)
+			if len(list) != 1 || list[0].Name != "openvaala" || list[0].Disabled != tc.disabled {
+				t.Fatalf("skill/list = %+v, want openvaala with disabled=%v", list, tc.disabled)
+			}
+			if tc.disabled {
+				requireErrorCode(t, client.call(t, "skill/get", runtimeprotocol.GetSkillParams{Name: "openvaala"}), -32000, `skill "openvaala" is not available`)
+			} else {
+				var result runtimeprotocol.GetSkillResult
+				client.callResult(t, "skill/get", runtimeprotocol.GetSkillParams{Name: "openvaala"}, &result)
+				if result.Content == "" {
+					t.Fatal("enabled skill body is empty")
+				}
+			}
+		})
+	}
+}
+
+// TestConcurrentSkillSetDisabledRPC 检查两个连接保存的禁用状态都会写入文件并应用到运行目录。
+func TestConcurrentSkillSetDisabledRPC(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "config.yaml")
+	if err := os.WriteFile(path, []byte("skills:\n  directory: skills\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTestSkill(t, filepath.Join(home, "skills"), "review")
+	loadOpt := &config.LoadConfigOpt{Home: home, Path: path}
+	files := config.NewConfigFiles(loadOpt)
+	h := startTestServer(t, func(opt *runtimeserver.RuntimeServerOpt) { opt.Configuration = files })
+	definitions, err := files.Reload(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.runtime.SetDefinitions(t.Context(), definitions); err != nil {
+		t.Fatal(err)
+	}
+	client := h.dial(t)
+	client.initialize(t)
+	params := runtimeprotocol.ListSkillsParams{AgentName: "default"}
+	var list []skill.SkillInfo
+	client.callResult(t, "skill/list", params, &list)
+	if len(list) != 2 || list[0].Name != "openvaala" || list[1].Name != "review" {
+		t.Fatalf("skill/list before toggles = %+v, want both skills enabled", list)
+	}
+	wantDisabled := []string{"openvaala", "review"}
+	t.Run("concurrent disable", func(t *testing.T) {
+		for _, name := range wantDisabled {
+			connection := h.dial(t)
+			connection.initialize(t)
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				connection.callResult(t, "skill/setDisabled", runtimeprotocol.SetSkillDisabledParams{Name: name, Disabled: true}, nil)
+			})
+		}
+	})
+	loaded, err := config.LoadConfig(loadOpt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(loaded.Skills.Disabled, wantDisabled) {
+		t.Fatalf("saved disabled skills = %v, want %v", loaded.Skills.Disabled, wantDisabled)
+	}
+	client.callResult(t, "skill/list", params, &list)
+	if len(list) != 0 {
+		t.Fatalf("enabled directory after toggles = %+v, want none", list)
+	}
+	params.IncludeDisabled = true
+	client.callResult(t, "skill/list", params, &list)
+	if len(list) != 2 || list[0].Name != "openvaala" || list[1].Name != "review" || !list[0].Disabled || !list[1].Disabled {
+		t.Fatalf("management directory after toggles = %+v, want both skills disabled", list)
 	}
 }
 

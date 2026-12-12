@@ -3314,6 +3314,100 @@ func (h *runtimeHarness) waitTurnStatus(t *testing.T, sessionID defs.SessionID, 
 	}
 }
 
+func TestRuntimeReloadDisabledSkills(t *testing.T) {
+	// 1. 打开三个对话，保留其中一个正在运行的 Turn。
+	store, model := openRuntimeStore(t), newRuntimeModel(t)
+	executors := newLocalExecutors(t)
+	writeRuntimeTestSkill(t, filepath.Join(executors[0].GetDefinition().WorkspaceDirectory, ".agents", "skills"), "review")
+	opt := newExecutorRuntimeOpt(store, model, executors...)
+	removedAgent := opt.Definitions.Agents[0].Clone()
+	removedAgent.Name = "removed"
+	opt.Definitions.Agents = append(opt.Definitions.Agents, removedAgent)
+	h := startTestRuntimeWithOpt(t, store, model, opt)
+	idle, busy := h.create(t), h.create(t)
+	failed, err := h.rt.CreateConversation(t.Context(), &runtime.CreateConversationRequest{AgentName: removedAgent.Name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	statuses := h.subscribeConversation(t, busy.ID)
+	h.submit(t, busy.ID, "hold", "")
+	request := model.receive(t)
+	collectUntil(t, statuses.Events, func(info runtime.SessionRuntimeInfo) bool { return info.State == session.SessionStateRunning })
+
+	// 2. 禁用 Skill 并移除一个对话的 Agent，检查只暂缓忙碌对话。
+	definitions := *opt.Definitions
+	definitions.Agents = definitions.Agents[:1]
+	definitions.DisabledSkillNames = []string{"review"}
+	result := h.setDefinitionsRequest(t, &definitions)
+	if !slices.Equal(result.PendingConversationIDs, []defs.ConversationID{busy.ID}) {
+		t.Fatalf("pending conversations = %v, want [%s]", result.PendingConversationIDs, busy.ID)
+	}
+	created := h.create(t)
+	assertDirectory := func(t *testing.T, id defs.ConversationID, savedDisabled, appliedDisabled bool) {
+		t.Helper()
+		catalog, err := h.rt.GetSkills(t.Context(), &runtime.GetSkillsRequest{ConversationID: id, Query: "review", IncludeDisabled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(catalog) != 1 || catalog[0].Name != "review" || catalog[0].Disabled != savedDisabled {
+			t.Fatalf("conversation %s full catalog = %v, want review with saved disabled=%v", id, catalog, savedDisabled)
+		}
+		catalog, err = h.rt.GetSkills(t.Context(), &runtime.GetSkillsRequest{ConversationID: id, Query: "review"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := h.rt.GetSkill(t.Context(), &runtime.GetSkillsRequest{ConversationID: id, IncludeDisabled: true}, "review", "")
+		if appliedDisabled {
+			if len(catalog) != 0 {
+				t.Fatalf("conversation %s enabled catalog = %v, want no review", id, catalog)
+			}
+			if err == nil || err.Error() != `skill "review" is not available` {
+				t.Fatalf("GetSkill with IncludeDisabled = %v, want unavailable", err)
+			}
+			return
+		}
+		if len(catalog) != 1 || catalog[0].Name != "review" || catalog[0].Disabled {
+			t.Fatalf("conversation %s enabled catalog = %v, want enabled review", id, catalog)
+		}
+		if err != nil || !strings.Contains(body, "name: review") {
+			t.Fatalf("GetSkill with IncludeDisabled = %q, %v, want review content", body, err)
+		}
+	}
+	for _, tc := range []struct {
+		name            string
+		id              defs.ConversationID
+		appliedDisabled bool
+	}{
+		{"new", created.ID, true}, {"idle", idle.ID, true}, {"busy", busy.ID, false}, {"failed", failed.ID, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) { assertDirectory(t, tc.id, true, tc.appliedDisabled) })
+	}
+
+	// 3. 忙碌时撤销禁用并重新禁用；全量目录随保存更新，执行目录不变。
+	for _, tc := range []struct {
+		name               string
+		disabledSkillNames []string
+	}{
+		{"undo_while_busy", nil},
+		{"disable_again_while_busy", []string{"review"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			definitions.DisabledSkillNames = tc.disabledSkillNames
+			result := h.setDefinitionsRequest(t, &definitions)
+			if !slices.Equal(result.PendingConversationIDs, []defs.ConversationID{busy.ID}) {
+				t.Fatalf("pending conversations = %v, want [%s]", result.PendingConversationIDs, busy.ID)
+			}
+			assertDirectory(t, busy.ID, len(tc.disabledSkillNames) != 0, false)
+		})
+	}
+
+	// 4. 结束旧 Turn 后，等待忙碌对话自动应用最后保存的目录。
+	request.reply <- runtimeModelResponse{chunks: []string{"完成"}}
+	collectUntil(t, statuses.Events, isTurnCompletedInfo)
+	waitEventsClosed(t, statuses.Events)
+	assertDirectory(t, busy.ID, true, true)
+}
+
 // TestRuntimeGetSkills 检查对话和草稿 Agent 的 Skill 筛选。
 func TestRuntimeGetSkills(t *testing.T) {
 	// 1. 分别测试草稿、运行中和重启后对话的 Skill 目录。

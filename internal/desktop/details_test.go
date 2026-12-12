@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/VaalaCat/mygo-kit"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
@@ -26,7 +27,7 @@ func TestAgentPanelListInsets(t *testing.T) {
 		wantTop  int
 	}{
 		{"first row", "root", 36},
-		{"last row", "review", 64},
+		{"last row", "review", 84},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := testDesktop()
@@ -43,7 +44,7 @@ func TestAgentPanelListInsets(t *testing.T) {
 					kit.Header(c, "Agent", nil)
 					d.agentPanel(c, d.workspace.lastSessionTab)
 				})
-			}, 330, 100)
+			}, 330, 150)
 			tester.SetScale(2)
 			img := tester.Image()
 			fill := theme.Colors.Selected
@@ -57,8 +58,8 @@ func TestAgentPanelListInsets(t *testing.T) {
 					last = y
 				}
 			}
-			if first != tc.wantTop*2 || last-first+1 != 28*2 {
-				t.Fatalf("2× 选中底色 y=%d..%d，期望 %d..%d", first, last, tc.wantTop*2, (tc.wantTop+28)*2-1)
+			if first != tc.wantTop*2 || last-first+1 != 48*2 {
+				t.Fatalf("2× 选中底色 y=%d..%d，期望 %d..%d", first, last, tc.wantTop*2, (tc.wantTop+48)*2-1)
 			}
 			if img.RGBAAt(0, first) != selected || img.RGBAAt(659, first) != selected {
 				t.Fatal("Agent 行选中底色应为直角，左右铺满整行")
@@ -87,6 +88,149 @@ func TestAgentTreeOrder(t *testing.T) {
 	}
 }
 
+// TestAgentTreeBackgroundDisclosure 检查展开和收起只改变后台 Agent 的可见高度。
+func TestAgentTreeBackgroundDisclosure(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		reduced bool
+	}{{"默认动画", false}, {"减少动画", true}} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.Language = "en"
+			d.workspace.record = defs.Conversation{ID: "chat", RootSessionID: "root"}
+			tab := d.getSelectedSessionTab()
+			tab.sessionID = "root"
+			d.workspace.sessionInfos = []runtime.SessionRuntimeInfo{
+				{Session: defs.Session{ConversationID: "chat", ID: "root", TaskName: "Main Agent"}},
+				{Session: defs.Session{ConversationID: "chat", ID: "worker", ParentSessionID: "root", TaskName: "Background worker", Background: true}, Usage: defs.TokenUsage{Input: 51, Output: 12}},
+				{Session: defs.Session{ConversationID: "chat", ID: "reviewer", ParentSessionID: "root", TaskName: "Foreground reviewer"}},
+			}
+			const toggle = "Background agents (1)"
+			tester := ui.NewTester(func(c *ui.Context) {
+				d.applyAppearance(c)
+				ui.Column(c).FillWidth().Gap(0).Children(func() {
+					d.agentsTreeView(c, tab)
+					ui.Box(c).Height(12).Label("After agent tree")
+				})
+			}, 420, 220)
+			tester.SetPreferences(ui.Preferences{ReduceMotion: tt.reduced})
+			find := func(label string) ui.Rect {
+				t.Helper()
+				r, ok := tester.Find(label)
+				if !ok {
+					t.Fatalf("%q 不可见", label)
+				}
+				return r
+			}
+			foreground := find("Foreground reviewer")
+			header := find(toggle)
+			closed := find("After agent tree")
+			if tester.HasText("Background worker") {
+				t.Fatal("后台 Agent 应默认收起")
+			}
+			var workerRow ui.Rect
+			for _, opening := range []bool{true, false} {
+				if err := tester.Click(toggle); err != nil {
+					t.Fatal(err)
+				}
+				if !tt.reduced {
+					tester.Advance(50 * time.Millisecond)
+				}
+				part := find("After agent tree")
+				fullY := closed.Y + 48
+				wantY := closed.Y
+				if opening {
+					wantY = fullY
+				}
+				if tt.reduced && part.Y != wantY || !tt.reduced && (part.Y <= closed.Y || part.Y >= fullY) {
+					t.Fatalf("后台 Agent 高度: 终点 Y=%v，中途 Y=%v，基准 Y=%v", wantY, part.Y, closed.Y)
+				}
+				if row := find("Foreground reviewer"); row.X != foreground.X || row.W != foreground.W || row.H != foreground.H {
+					t.Fatal("后台动画改变了前台 Agent 的尺寸")
+				}
+				if row := find(toggle); row.Y-header.Y != part.Y-closed.Y {
+					t.Fatal("后台开关应紧跟在会话列表末尾")
+				}
+				if !opening && !tt.reduced {
+					tester.ClickAt(workerRow.X+workerRow.W/2, workerRow.Y+1)
+					if d.getSelectedSessionTab().sessionID != "root" {
+						t.Fatal("收起中的后台行仍然能切换会话")
+					}
+				}
+				tester.Advance(time.Second)
+				if after := find("After agent tree"); after.Y != wantY {
+					t.Fatalf("最终 Y=%v，期望 %v", after.Y, wantY)
+				}
+				if opening {
+					if worker := find("Background worker"); worker.X != foreground.X || !tester.HasText("↑51 ↓12") {
+						t.Fatalf("后台行未保留同级缩进和用量：%v，前台 %v", worker, foreground)
+					}
+					workerRow = find("Session worker")
+					if err := tester.Click("Session worker"); err != nil {
+						t.Fatal(err)
+					}
+					if d.getSelectedSessionTab().sessionID != "worker" {
+						t.Fatal("展开后点击后台行没有打开对应会话")
+					}
+					if err := tester.Click("Session root"); err != nil {
+						t.Fatal(err)
+					}
+				} else if tester.HasText("Background worker") {
+					t.Fatal("动画结束后仍显示后台 Agent")
+				}
+			}
+		})
+	}
+}
+
+// TestAgentTreeBackgroundOrder 检查展开后台会话时，前后台父子会话仍按树的顺序显示。
+func TestAgentTreeBackgroundOrder(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		open bool
+		want []string
+	}{
+		{"收起", false, []string{"Session root", "Session d", "Session b", "Background agents (3)"}},
+		{"展开", true, []string{"Session root", "Session a", "Session c", "Session d", "Session e", "Session b", "Background agents (3)"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.Language = "en"
+			d.workspace.record = defs.Conversation{ID: "chat", RootSessionID: "root"}
+			tab := d.getSelectedSessionTab()
+			tab.sessionID = "root"
+			d.workspace.sessionInfos = []runtime.SessionRuntimeInfo{
+				{Session: defs.Session{ID: "root"}},
+				{Session: defs.Session{ID: "b", ParentSessionID: "root"}},
+				{Session: defs.Session{ID: "a", ParentSessionID: "root", Background: true}},
+				{Session: defs.Session{ID: "c", ParentSessionID: "a", Background: true}},
+				{Session: defs.Session{ID: "d", ParentSessionID: "a"}},
+				{Session: defs.Session{ID: "e", ParentSessionID: "d", Background: true}},
+			}
+			tester := ui.NewTester(func(c *ui.Context) {
+				d.applyAppearance(c)
+				ui.Column(c).FillWidth().Gap(0).Children(func() { d.agentsTreeView(c, tab) })
+			}, 420, 370)
+			if tt.open {
+				if err := tester.Click("Background agents (3)"); err != nil {
+					t.Fatal(err)
+				}
+				tester.Advance(time.Second)
+			}
+			for i, label := range tt.want {
+				wantHeight := float32(48)
+				if i == len(tt.want)-1 {
+					wantHeight = 28
+				}
+				row, ok := tester.Find(label)
+				if !ok || row.Y != float32(i*48) || row.H != wantHeight {
+					t.Fatalf("第 %d 行应为 %q，实际位置=%v，已显示=%t", i+1, label, row, ok)
+				}
+			}
+		})
+	}
+}
+
 // TestAgentTreeStateColumn 验证名称使用剩余宽度，长名称省略时仍给状态和用量留出完整空间。
 func TestAgentTreeStateColumn(t *testing.T) {
 	if err := registerFonts(); err != nil {
@@ -104,7 +248,7 @@ func TestAgentTreeStateColumn(t *testing.T) {
 		{"idle", session.SessionStateIdle, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// 1. 在 330pt 宽的面板中绘制主 Agent 和两条子 Agent。
+			// 1. 在 280pt 宽的面板中绘制主 Agent 和两条子 Agent。
 			d := testDesktop()
 			d.preferences.Language = "en"
 			d.workspace.record = defs.Conversation{ID: "chat", RootSessionID: "a"}
@@ -126,7 +270,7 @@ func TestAgentTreeStateColumn(t *testing.T) {
 					nameWidths[i], _ = c.MeasureText(0, ui.Span{Text: info.Session.TaskName, Font: theme.Typography.Font, Size: theme.Typography.BodySize, Weight: 400})
 				}
 				ui.Column(c).Fill().Children(func() { d.agentPanel(c, d.workspace.lastSessionTab) })
-			}, 330, 100)
+			}, 280, 150)
 			tester.SetPreferences(ui.Preferences{ReduceMotion: true})
 			// 2. 短名称放得下，长名称需要截断；两条子 Agent 的缩进相同。
 			var nameBoxes [3]ui.Rect
@@ -140,11 +284,16 @@ func TestAgentTreeStateColumn(t *testing.T) {
 			if nameBoxes[1].X-nameBoxes[0].X != 16 || nameBoxes[2].X != nameBoxes[1].X {
 				t.Errorf("unexpected tree indentation: %+v", nameBoxes)
 			}
-			// 3. 有状态时才在名称与用量之间的 16pt 状态位绘制图标。
+			// 3. 有状态时才在名称右侧的 16pt 状态位绘制图标。
+			model, found := tester.Find("sonnet")
+			rootUsage, hasUsage := tester.Find("↑1.2K ↓34")
+			if !found || !hasUsage || model.X != nameBoxes[0].X || model.Y <= nameBoxes[0].Y || model.Y+model.H/2 != rootUsage.Y+rootUsage.H/2 || model.X+model.W >= rootUsage.X || rootUsage.X+rootUsage.W != 280-8 {
+				t.Fatalf("model and usage are not aligned beneath the name: name %v, model %v, usage %v", nameBoxes[0], model, rootUsage)
+			}
 			name := nameBoxes[1]
 			token, ok := tester.Find(tokens)
-			if !ok || token.W+1 < tokenWidth || token.X+token.W != 330-8 || token.X != name.X+name.W+4+16+4 {
-				t.Fatalf("title %+v, tokens %+v (need %.1f), panel width 330", name, token, tokenWidth)
+			if !ok || token.W+1 < tokenWidth || token.X+token.W != 280-8 || token.Y < name.Y+name.H {
+				t.Fatalf("title %+v, tokens %+v (need %.1f), panel width 280", name, token, tokenWidth)
 			}
 			x, y := int(name.X+name.W)+4, int(name.Y+name.H/2)-8
 			frame := tester.Image()
@@ -156,7 +305,7 @@ func TestAgentTreeStateColumn(t *testing.T) {
 				ui.Column(c).Fill().Background(ui.RGB(background.R, background.G, background.B)).Children(func() {
 					theme.TextRole(ui.Text(c, d.workspace.sessionInfos[1].Session.TaskName).SingleLine().Ellipsis("…").Absolute().Top(name.Y).Left(name.X).Width(name.W), kit.TextUI).TextColor(theme.Colors.Text)
 				})
-			}, 330, 100).Image()
+			}, 280, 150).Image()
 			for px := int(name.X); px < int(name.X+name.W); px++ {
 				for py := int(name.Y); py < int(name.Y+name.H); py++ {
 					if frame.RGBAAt(px, py) != reference.RGBAAt(px, py) {

@@ -63,7 +63,7 @@ type serverConnection struct {
 	// terminalAttachments 是本连接接入的终端，键是 terminal_id：terminal/open 和 terminal/attach 登记，终端结束或被新的接入替换时移除；
 	// 接入的 ctx 派生自 connectionCtx，转发任务在 tasks 里，连接结束时随之取消并由 Run 等待，终端进程不受影响。
 	terminalAttachments syncmap.SyncMap[string, *terminalAttachment]
-	// tasks 是读任务、writer、心跳、各订阅转发任务与终端接入转发任务；Run 返回前等待。
+	// tasks 是读任务、writer、各订阅转发任务与终端接入转发任务；Run 返回前等待。
 	tasks sync.WaitGroup
 }
 
@@ -71,11 +71,10 @@ const (
 	// maxFrameBytes 是服务端单帧读取上限，容纳 4 MiB 文件经 JSON 转义后的保存请求。
 	// prompt 中的 <、>、& 经 JSON 转义后可能变长，超过上限的请求由 runtimeclient 拒绝。
 	maxFrameBytes      = 32 << 20
-	pingInterval       = 30 * time.Second
-	pingTimeout        = 15 * time.Second
 	outgoingBufferSize = 16
 	// incomingBufferSize 是读任务已读、请求主循环还没取走的帧数上限；满了读任务就停在交帧上，不再读新帧。
-	incomingBufferSize = 4
+	incomingBufferSize       = 4
+	serverMessageIdleTimeout = 60 * time.Second
 	// clientExecutorReleaseTimeout 是连接结束时向 Runtime 注销客户端执行环境的等待上限，所有对话共用。
 	clientExecutorReleaseTimeout = 5 * time.Second
 )
@@ -105,7 +104,7 @@ func newServerConnection(conn RuntimeMessageConn, server *runtimeServerImpl, cal
 	}
 }
 
-// Run 运行连接的读写、心跳和请求处理，返回连接结束的原因。
+// Run 运行连接的读写和请求处理，返回连接结束的原因。
 func (c *serverConnection) Run(ctx context.Context) (closeReason error) {
 	// 1. 创建带结束原因的连接上下文；退出时（含 panic）依次以结束原因取消连接、移除客户端 MCP 并等待后台任务。
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -115,16 +114,14 @@ func (c *serverConnection) Run(ctx context.Context) (closeReason error) {
 		c.releaseClientExecutors(ctx)
 		c.tasks.Wait()
 	}()
-	// 2. 启动写出、心跳和读帧任务；写出或心跳结束时以各自的原因取消连接，先发生的原因就是连接结束原因。
+	// 2. 启动写出和读帧任务；返回第一个使连接结束的原因。
 	c.tasks.Go(func() {
 		cancel(c.writeOutgoing(ctx))
 	})
-	if socket, ok := c.conn.(runtimeprotocol.WebSocketMessages); ok {
-		c.tasks.Go(func() { cancel(c.keepAlive(ctx, socket)) })
-	}
 	frames := make(chan receivedFrame, incomingBufferSize)
 	c.tasks.Go(func() {
-		c.readFrames(ctx, frames)
+		defer close(frames)
+		cancel(c.readFrames(ctx, frames))
 	})
 	// 3. 串行处理请求，返回最先发生的取消原因；没有取消原因时返回读错误。
 	readErr := c.handleRequest(ctx, frames)
@@ -136,12 +133,9 @@ func (c *serverConnection) Run(ctx context.Context) (closeReason error) {
 
 // handleRequest 按帧到达顺序串行处理请求。
 func (c *serverConnection) handleRequest(ctx context.Context, frames <-chan receivedFrame) error {
-	// 1. 遇到读错误时返回；处理请求并入队响应，入队失败时返回取消原因。
+	// 1. 处理请求并入队响应，入队失败时返回取消原因。
 	for frame := range frames {
-		if frame.err != nil {
-			return frame.err
-		}
-		response := c.handleFrame(ctx, frame.payload)
+		response := c.handleFrame(ctx, &frame)
 		if c.restartAfterResponse != nil || c.disconnectAfterResponse != nil {
 			written := make(chan struct{})
 			select {
@@ -172,40 +166,46 @@ func (c *serverConnection) handleRequest(ctx context.Context, frames <-chan rece
 	return context.Cause(ctx)
 }
 
-// readFrames 持续读取帧并交给请求循环。
-func (c *serverConnection) readFrames(ctx context.Context, frames chan<- receivedFrame) {
-	// 1. 登记返回前关闭帧通道，逐帧读取；读操作同时处理 ping、pong 和 close 控制帧。
-	defer close(frames)
+// readFrames 读取连接消息，就地回复心跳，其余帧交给请求循环。
+func (c *serverConnection) readFrames(ctx context.Context, frames chan<- receivedFrame) error {
+	lastReceivedAt := time.Now()
 	for {
-		payload, err := c.conn.ReadMessage(ctx)
+		// 1. 从上一条完整消息开始计时，到期结束连接。
+		readCtx, cancel := context.WithDeadline(ctx, lastReceivedAt.Add(serverMessageIdleTimeout))
+		payload, err := c.conn.ReadMessage(readCtx)
+		cancel()
 		if err != nil {
-			err = fmt.Errorf("read frame: %w", err)
+			return fmt.Errorf("read frame: %w", err)
 		}
-		// 2. 按顺序交出帧或最后的读错误，上下文结束时停止交付。
+		lastReceivedAt = time.Now()
+		// 2. 已鉴权连接的心跳直接进入写队列，不占用业务请求循环。
+		var frame receivedFrame
+		frame.decodeErr = json.Unmarshal(payload, &frame.request)
+		if frame.decodeErr == nil && frame.request.Method == runtimeprotocol.PingMethod {
+			if len(frame.request.ID) != 0 && !c.send(ctx, &runtimeprotocol.JSONRPCMessage{ID: frame.request.ID, Result: &runtimeprotocol.EmptyResult{}}) {
+				return context.Cause(ctx)
+			}
+			continue
+		}
+		// 3. 按顺序交出业务帧，上下文结束时停止交付。
 		select {
-		case frames <- receivedFrame{
-			payload: payload,
-			err:     err,
-		}:
+		case frames <- frame:
 		case <-ctx.Done():
-			return
-		}
-		if err != nil {
-			return
+			return context.Cause(ctx)
 		}
 	}
 }
 
-// handleFrame 解析请求或通知，调用方法并生成响应。
-func (c *serverConnection) handleFrame(ctx context.Context, frame []byte) *runtimeprotocol.JSONRPCMessage {
-	// 1. 解析 JSON，失败时返回解析错误响应。
-	var request runtimeprotocol.JSONRPCRequest
-	if err := json.Unmarshal(frame, &request); err != nil {
+// handleFrame 分发请求或通知，生成响应。
+func (c *serverConnection) handleFrame(ctx context.Context, frame *receivedFrame) *runtimeprotocol.JSONRPCMessage {
+	// 1. JSON 解析失败时返回协议错误。
+	if frame.decodeErr != nil {
 		return newErrorResponse(nullID, newJSONRPCError(runtimeprotocol.ErrorCodeParse, "parse error"))
 	}
+	request := &frame.request
 	// 2. 没有 ID 且带方法时按通知处理；其他缺 ID 或方法的帧返回无效请求。
 	if len(request.ID) == 0 && request.Method != "" {
-		c.handleNotification(ctx, &request)
+		c.handleNotification(ctx, request)
 		return nil
 	}
 	if len(request.ID) == 0 || request.Method == "" {
@@ -443,27 +443,6 @@ func (c *serverConnection) writeOutgoing(ctx context.Context) error {
 		}
 		if err != nil {
 			return fmt.Errorf("write message: %w", err)
-		}
-	}
-}
-
-// keepAlive 定期发送 Ping 心跳。
-func (c *serverConnection) keepAlive(ctx context.Context, socket runtimeprotocol.WebSocketMessages) error {
-	// 1. 启动心跳定时器，返回时停止。
-	ticker := time.NewTicker(pingInterval)
-	defer ticker.Stop()
-	// 2. 每次到点发送限时 Ping，上下文结束返回 nil，Ping 失败返回错误。
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-		}
-		pingCtx, cancel := context.WithTimeout(ctx, pingTimeout)
-		err := socket.Ping(pingCtx)
-		cancel()
-		if err != nil {
-			return fmt.Errorf("ping: %w", err)
 		}
 	}
 }

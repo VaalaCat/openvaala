@@ -28,9 +28,10 @@ type sessionFile struct {
 }
 
 // borrowSessionFile 读取来源会话记录，按实际执行位置借用其对话工作区。
-func (r *runtimeImpl) borrowSessionFile(ctx context.Context, loc defs.FileLocation) (sessionFile, context.Context, func(), error) {
+func (r *runtimeImpl) borrowSessionFile(ctx context.Context, loc defs.FileLocation, allowAbsolute bool) (sessionFile, context.Context, func(), error) {
 	var file sessionFile
-	if loc.ConversationID == "" || loc.SessionID == "" || (loc.Path != "" && !filepath.IsLocal(loc.Path)) || strings.IndexByte(loc.Path, 0) >= 0 {
+	absolute := filepath.IsAbs(loc.Path)
+	if loc.ConversationID == "" || loc.SessionID == "" || (loc.Path != "" && !filepath.IsLocal(loc.Path) && !(allowAbsolute && absolute)) || strings.IndexByte(loc.Path, 0) >= 0 {
 		return file, nil, nil, errors.New("invalid session file location")
 	}
 	record, err := r.GetSession(ctx, loc.ConversationID, loc.SessionID)
@@ -81,13 +82,18 @@ func (r *runtimeImpl) borrowSessionFile(ctx context.Context, loc defs.FileLocati
 		}
 	}
 	rel, err := filepath.Rel(ws.GetRootDirectory(), cwd)
-	file = sessionFile{work: ws, executorID: id, cwd: cwd, path: filepath.Join(cwd, loc.Path), readOnly: err != nil || !filepath.IsLocal(rel)}
+	file = sessionFile{work: ws, executorID: id, cwd: cwd, readOnly: absolute || err != nil || !filepath.IsLocal(rel)}
+	if absolute {
+		file.path = filepath.Clean(loc.Path)
+	} else {
+		file.path = filepath.Join(cwd, loc.Path)
+	}
 	return file, ctx, release, nil
 }
 
 // ListFiles 列出目标目录的直接子项。
 func (r *runtimeImpl) ListFiles(ctx context.Context, p *ListFilesParams) (*ListFilesResult, error) {
-	file, ctx, release, err := r.borrowSessionFile(ctx, p.Location)
+	file, ctx, release, err := r.borrowSessionFile(ctx, p.Location, false)
 	if err != nil {
 		return nil, err
 	}
@@ -121,7 +127,7 @@ func (r *runtimeImpl) ReadFile(ctx context.Context, p *ReadFileParams) (*ReadFil
 	if (p.Ref != "" && p.Ref != "HEAD") || filepath.Clean(p.Location.Path) == "." {
 		return nil, errors.New("invalid file path or ref")
 	}
-	file, ctx, release, err := r.borrowSessionFile(ctx, p.Location)
+	file, ctx, release, err := r.borrowSessionFile(ctx, p.Location, p.Ref == "")
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +168,7 @@ func (r *runtimeImpl) WriteFile(ctx context.Context, p *WriteFileParams) (*Write
 	if filepath.Clean(p.Location.Path) == "." || p.BaseRevision == "" || len(p.Content) > maxFileBytes || !utf8.ValidString(p.Content) || strings.IndexByte(p.Content, 0) >= 0 {
 		return nil, errors.New("saving requires a file path, base revision and up to 4 MiB of UTF-8 text")
 	}
-	file, ctx, release, err := r.borrowSessionFile(ctx, p.Location)
+	file, ctx, release, err := r.borrowSessionFile(ctx, p.Location, false)
 	if err != nil {
 		return nil, err
 	}

@@ -30,6 +30,7 @@ type remoteServer struct {
 type preferences struct {
 	Language           string             `json:"language"`
 	Theme              string             `json:"theme"`
+	Style              string             `json:"style"`
 	Palette            string             `json:"palette"`
 	BodyFont           string             `json:"body_font"`
 	TitleFont          string             `json:"title_font"`
@@ -100,7 +101,7 @@ var rightPanelIDs = []string{panelAgent, panelContext, panelTurns, panelRPC, pan
 
 func defaultPreferences() preferences {
 	return preferences{
-		SidebarView: "directory", Language: "zh-CN", Theme: "system", Palette: "zed", NotifyOnFinish: true, Width: 1280, Height: 820,
+		SidebarView: "directory", Language: "zh-CN", Theme: "system", Style: defaultStyle, Palette: defaultPalette, NotifyOnFinish: true, Width: 1280, Height: 820,
 		ProcessAggregation: processAggregation{Reasoning: true, Tools: true, SubagentMessages: true},
 		Workspace:          kit.WorkspaceState{SidebarOpen: true, Right: kit.DockState{Open: true, ActivePanel: panelAgent}},
 	}
@@ -131,7 +132,7 @@ func (d *Desktop) loadPreferences() error {
 		d.preferencesBroken = true
 		return err
 	}
-	if p.Width < 640 || p.Height < 480 || p.Width > 16384 || p.Height > 16384 || !isValidWorkspace(p.Workspace) || (p.Theme != "system" && p.Theme != "light" && p.Theme != "dark") || (p.Palette != "zed" && p.Palette != "stone" && p.Palette != "blue") || (p.Language != "zh-CN" && p.Language != "en") {
+	if p.Width < 640 || p.Height < 480 || p.Width > 16384 || p.Height > 16384 || !isValidWorkspace(p.Workspace) || (p.Theme != "system" && p.Theme != "light" && p.Theme != "dark") || (p.Language != "zh-CN" && p.Language != "en") {
 		d.preferencesBroken = true
 		return fmt.Errorf("invalid desktop preferences; original file preserved")
 	}
@@ -144,7 +145,14 @@ func (d *Desktop) loadPreferences() error {
 			}
 		}
 	}
-	// 2. 远端服务器列表按弱依赖过滤：跳过损坏或重名条目，不因此拒绝整份偏好。
+	// 2. 分别在内存中归一未知的样式和配色。
+	if !slices.ContainsFunc(kit.StylePresets(), func(preset kit.StylePreset) bool { return preset.ID == p.Style }) {
+		p.Style = defaultStyle
+	}
+	if !slices.ContainsFunc(kit.PalettePresets(), func(preset kit.PalettePreset) bool { return preset.ID == p.Palette }) {
+		p.Palette = defaultPalette
+	}
+	// 3. 跳过损坏或重名的远端服务器条目。
 	if len(p.RemoteServers) > 0 {
 		validServers := make([]remoteServer, 0, len(p.RemoteServers))
 		seenIDs := make(map[string]bool, len(p.RemoteServers))

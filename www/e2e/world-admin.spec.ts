@@ -1709,10 +1709,21 @@ test("remote access syncs both relays without reconnecting and survives old rela
       api.decrypt = async (...args) => {
         const data = await decrypt(...args)
         if (!Reflect.get(window, "holdWorldEntrySync")) return data
-        const reply = JSON.parse(new TextDecoder().decode(data))
+        const [encoding] = new Uint8Array(data, 0, 1)
+        const body = data.slice(1)
+        const plaintext =
+          encoding === 1
+            ? await new Response(
+                new Blob([body])
+                  .stream()
+                  .pipeThrough(new DecompressionStream("deflate-raw"))
+              ).arrayBuffer()
+            : body
+        const reply = JSON.parse(new TextDecoder().decode(plaintext))
         if (!reply.result?.remote_access_url) return data
         delete reply.result.remote_access_url
-        return new TextEncoder().encode(JSON.stringify(reply)).buffer
+        return new TextEncoder().encode("\u0000" + JSON.stringify(reply))
+          .buffer
       }
       Reflect.set(window, "holdWorldEntrySync", true)
     })

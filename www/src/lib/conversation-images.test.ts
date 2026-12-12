@@ -1,8 +1,44 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { Item } from "./api/protocol.gen"
-import { getConversationImages } from "./conversation-images"
+import {
+  getConversationImages,
+  parseMarkdownImageAddress,
+} from "./conversation-images"
 import { getMessageRows } from "./item-renderers"
+
+test("Markdown image addresses distinguish Executor paths from browser URLs", () => {
+  for (const [address, expected] of [
+    ["/tmp/result.png", { kind: "file", path: "/tmp/result.png" }],
+    ["./images/result.png", { kind: "file", path: "./images/result.png" }],
+    [
+      "file:///tmp/chart%20one.png",
+      { kind: "file", path: "/tmp/chart one.png" },
+    ],
+    [
+      "file://localhost/tmp/result.png",
+      { kind: "file", path: "/tmp/result.png" },
+    ],
+    [
+      "https://example.test/chart.png",
+      { kind: "web", url: "https://example.test/chart.png" },
+    ],
+    [
+      "http://example.test/chart.png",
+      { kind: "web", url: "http://example.test/chart.png" },
+    ],
+    [
+      "data:image/png;base64,AAAA",
+      { kind: "web", url: "data:image/png;base64,AAAA" },
+    ],
+    ["file://other-host/tmp/result.png", undefined],
+    ["file:/tmp/result.png", undefined],
+    ["file:///tmp/%GG.png", undefined],
+    ["ftp://example.test/result.png", undefined],
+    ["//example.test/result.png", undefined],
+  ] as const)
+    assert.deepEqual(parseMarkdownImageAddress(address), expected, address)
+})
 
 test("getConversationImages follows the order of loaded message rows", async (t) => {
   const src = "https://example.test/shared.png"

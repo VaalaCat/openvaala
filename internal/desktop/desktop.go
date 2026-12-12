@@ -201,9 +201,10 @@ type Desktop struct {
 	locationDefault               string
 	locationError                 error
 	locationSaving                bool
-	images                        map[string]*imageResource
+	images                        map[imageResourceKey]*imageResource
 	imageHTTPClient               *http.Client // 下载 Markdown 里的网络图片：带 http.headers，允许跨域重定向，超时 20 秒
 	imagePreviewImages            []conversationImage
+	imagePreviewTab               *sessionTab
 	imagePreviewIndex             int
 	imagePreviewOpen              bool
 	imagePreviewState             kit.ImagePreviewState
@@ -269,7 +270,7 @@ func (d *Desktop) Run(ctx context.Context) error {
 	d.newExecutor = "local"
 	d.parkedDrafts = make(map[draftKey]*conversationDraft)
 	d.sidebarSource = "local"
-	d.images = make(map[string]*imageResource)
+	d.images = make(map[imageResourceKey]*imageResource)
 	d.skillCatalogs = make(map[skillCatalogKey]*skillCatalog)
 	d.preferencesPath = d.opt.PreferencesPath
 	if d.preferencesPath == "" {
@@ -303,6 +304,15 @@ func (d *Desktop) Run(ctx context.Context) error {
 		window.OnClosed(func() { d.closed = true; d.cancel() })
 		window.OnResize(func() { d.preferences.Width, d.preferences.Height = window.Size() })
 		window.OnFocus(func() {
+			if server := d.serverConnection; server != nil && server.client != nil && !server.clientStopped {
+				switch server.connectionState {
+				case runtimeclient.ConnectionReconnecting:
+					d.connect(server)
+				case runtimeclient.ConnectionConnected:
+					client, serverCtx := server.client, server.ctx
+					d.tasks.Go(func() { client.WakeHeartbeat(serverCtx) })
+				}
+			}
 			delete(d.unreadConversations, d.workspace.record.ID)
 			d.window.Invalidate()
 		})
@@ -391,8 +401,9 @@ func (d *Desktop) view(c *ui.Context) {
 	}
 	d.applyAppearance(c)
 	dockSession := d.workspace.lastSessionTab
+	rightPanels := d.getRightPanels(c, dockSession)
 	kit.Workspace(c, &d.preferences.Workspace, kit.WorkspaceOpt{
-		TitleBar: func() { d.titleBarView(c) },
+		TitleBar: func() { d.titleBarView(c, rightPanels) },
 		Sidebar:  func() { d.sidebarView(c) },
 		Center: func() {
 			if d.page != "" {
@@ -401,8 +412,11 @@ func (d *Desktop) view(c *ui.Context) {
 			}
 			d.conversationView(c)
 		},
-		RightPanels: d.getRightPanels(c, dockSession),
-		StatusLeft:  func() { d.statusLeftView(c) },
+		RightPanels: rightPanels,
+		StatusLeft: func() {
+			d.settingsButton(c)
+			d.serverStatusMenu(c)
+		},
 	})
 	if dockSession != d.workspace.lastSessionTab {
 		c.AnimationFrame()
@@ -482,16 +496,47 @@ func (d *Desktop) showFailure(err error) {
 	d.showToast(kit.ToastOpt{Title: d.getErrorMessage(err), Description: err.Error(), Kind: kit.ToastError})
 }
 
-// titleBarView 在打开对话时显示可修改的工作位置。
-func (d *Desktop) titleBarView(c *ui.Context) {
-	// 1. 选定对话后，从窗口按钮占位右侧或标题栏默认内边距起排。
-	if d.workspace.record.ID == "" || d.page != "" {
-		return
-	}
+// titleBarView 绘制工作位置和精简外壳的工作台开关。
+func (d *Desktop) titleBarView(c *ui.Context, rightPanels []kit.Panel) {
+	// 1. 精简外壳把侧栏开关放在最左侧，系统按钮占位由 Workspace 留出。
 	t := kit.GetTheme(c)
+	minimal := t.Style.ChromeStyle == kit.ChromeStyleMinimal
+	workspace := &d.preferences.Workspace
+	if minimal {
+		label := d.t("toggle.sidebar")
+		button := kit.StatusButton(c.Key("title-sidebar-toggle"), kit.IconPanelLeft, label, !workspace.IsNarrow() && workspace.SidebarOpen)
+		kit.Tooltip(c, button, label)
+		if button.Clicked() {
+			d.runCommand(commandToggleSidebar)
+			c.AnimationFrame()
+		}
+	}
+	// 2. 选定对话后，在侧栏按钮之后显示工作位置。
+	if d.workspace.record.ID != "" && d.page == "" {
+		d.titleWorkLocation(c, t, minimal)
+	}
+	// 3. 用同一组面板和 Dock 开关行为，在标题栏右侧显示面板按钮。
+	if minimal && d.page == "" {
+		ui.Spacer(c).MinWidth(t.Space(3))
+		ui.Row(c).AlignItems(ui.Center).Gap(t.Space(1)).Shrink(0).Children(kit.IconButtonGroup(c, kit.IconButtonCompact, func() {
+			for _, panel := range rightPanels {
+				button := kit.StatusButton(c.Key("title-dock-"+panel.ID), panel.Icon, panel.Title, workspace.IsPanelShown(&workspace.Right, panel.ID))
+				kit.Tooltip(c, button, panel.Title)
+				if button.Clicked() {
+					workspace.TogglePanel(&workspace.Right, panel.ID)
+					c.AnimationFrame()
+				}
+			}
+		}))
+	}
+}
+
+// titleWorkLocation 显示目录名和工作位置设置入口。
+func (d *Desktop) titleWorkLocation(c *ui.Context, t kit.Theme, minimal bool) {
+	// 1. 从窗口按钮占位右侧或标题栏默认内边距起排。
 	bar := c.TitleBar()
 	locationRow := ui.Row(c).AlignItems(ui.Center).Shrink(1).MinWidth(0)
-	if bar.Left > 0 {
+	if !minimal && bar.Left > 0 {
 		grid, inset := t.Space(1), t.Space(3)
 		left := float32(math.Ceil(float64((bar.Left+inset)/grid))) * grid
 		locationRow.Margin(0, 0, 0, left-max(bar.Left, inset))
@@ -512,16 +557,20 @@ func (d *Desktop) titleBarView(c *ui.Context) {
 	})
 }
 
-// statusLeftView 绘制状态栏左侧：设置入口和连接状态；状态栏只显示连接状态，原因和「重试」在对话区的横幅里。
-func (d *Desktop) statusLeftView(c *ui.Context) {
+// settingsButton 绘制设置入口并切换设置页。
+func (d *Desktop) settingsButton(c *ui.Context) {
 	// 1. 设置入口：在设置页内再点一次回到对话。
-	t := kit.GetTheme(c)
 	settings := kit.StatusButton(c, kit.IconSettings, d.t("settings"), d.page != "")
 	kit.Tooltip(c, settings, d.t("settings"))
 	if settings.Clicked() {
 		d.runCommand(commandSettings)
 	}
-	// 2. 圆点颜色和一句简短的状态文字表示连接状态，没有错误原文。
+}
+
+// serverStatusMenu 绘制服务器连接状态和快捷切换菜单。
+func (d *Desktop) serverStatusMenu(c *ui.Context) {
+	// 1. 圆点颜色和一句简短的状态文字表示连接状态。
+	t := kit.GetTheme(c)
 	label, color := d.t("connected"), t.Colors.Success
 	if d.connectionState != runtimeclient.ConnectionConnected {
 		label, color = d.t("connecting"), t.Colors.Warning
@@ -535,7 +584,7 @@ func (d *Desktop) statusLeftView(c *ui.Context) {
 			label = d.t("connection.failed")
 		}
 	}
-	// 3. 可点击的服务器状态触发器：显示服务器名与状态点，点击弹出快捷切换菜单。
+	// 2. 显示服务器名和状态点，点击打开快捷切换菜单。
 	serverLabel := d.getServerProfileName(d.serverConnection)
 	trigger := ui.ButtonBase(c.Key("server-status-menu")).Shrink(1).Height(t.Metrics.CompactHeight).Padding(0, t.Space(2)).Gap(t.Space(1) + 2).AlignItems(ui.Center).Radius(t.Metrics.Radius).Label(d.t("server.switch.menu") + "  " + serverLabel + "  " + label)
 	kit.StyleSelectTrigger(c, trigger, d.serverMenuOpen, false)
@@ -544,7 +593,7 @@ func (d *Desktop) statusLeftView(c *ui.Context) {
 		ui.Text(c, serverLabel).SingleLine().Shrink(1)
 		ui.Icon(c, kit.IconChevronDown).Size(kit.IconSizeSmall, kit.IconSizeSmall)
 	})
-	// 4. 悬停时显示本次路径，连接出错时显示错误原文。
+	// 3. 悬停时显示本次路径，连接出错时显示错误原文。
 	tip := label
 	if d.connectionError != nil {
 		tip = d.connectionError.Error()

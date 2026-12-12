@@ -123,7 +123,7 @@ type externalHarness struct {
 	logs     *bytes.Buffer
 }
 
-func newHarness(t *testing.T, record defs.Session, summary string, ws workspace.Workspace) *externalHarness {
+func newHarness(t *testing.T, record defs.Session, summary string, ws, skillWorkspace workspace.Workspace) *externalHarness {
 	t.Helper()
 	if ws == nil {
 		var err error
@@ -134,7 +134,7 @@ func newHarness(t *testing.T, record defs.Session, summary string, ws workspace.
 	}
 	p := newFakeProvider()
 	opt := &ExternalSessionOpt{AgentType: defs.AgentTypeACP, Session: record, ForkSummary: summary,
-		Launch: ExternalSessionLaunch{Provider: p, Workspace: ws, SkillWorkspace: ws, InitialOptions: []defs.ExternalOptionSelection{{Kind: "mode", Value: "initial"}}}}
+		Launch: ExternalSessionLaunch{Provider: p, Workspace: ws, SkillWorkspace: skillWorkspace, InitialOptions: []defs.ExternalOptionSelection{{Kind: "mode", Value: "initial"}}}}
 	s, err := NewExternalSession(opt)
 	if err != nil {
 		t.Fatal(err)
@@ -266,7 +266,7 @@ func TestExternalSessionReplay(t *testing.T) {
 				summary = "summary"
 			}
 			if tc.partial {
-				h := newHarness(t, record, summary, nil)
+				h := newHarness(t, record, summary, nil, nil)
 				send(t, h.updates, ExternalSessionEvent(stream("", 0, message(defs.IdentityUser, "partial"))))
 				send(t, h.updates, ExternalSessionEvent(stream("", 1, message(defs.IdentityAgent, "answer"))))
 				h.input(t, "queued before failed restore")
@@ -282,7 +282,7 @@ func TestExternalSessionReplay(t *testing.T) {
 					t.Fatal("partial history published")
 				}
 			}
-			h := newHarness(t, record, summary, nil)
+			h := newHarness(t, record, summary, nil, nil)
 			if _, restoring := h.GetHistoryDAO(); !restoring {
 				t.Fatal("missing restoring flag")
 			}
@@ -325,7 +325,7 @@ func TestExternalSessionReplay(t *testing.T) {
 func TestExternalSessionReplayAgentInput(t *testing.T) {
 	for _, relation := range []defs.AgentRelation{defs.AgentRelationChild, defs.AgentRelationAncestor} {
 		t.Run(string(relation), func(t *testing.T) {
-			h := newHarness(t, newRecord(), "", nil)
+			h := newHarness(t, newRecord(), "", nil, nil)
 			input := message(defs.IdentityAgent, "question from another Agent")
 			input.Message.From.ID = string(defs.NewSessionID())
 			input.Message.AgentSender = &defs.AgentSender{Relation: relation}
@@ -359,7 +359,7 @@ func TestExternalSessionPendingOpeningInput(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// 1. 分别在驱动就绪前后提交输入，只有还在等驱动的输入可取回。
-			h := newHarness(t, newRecord(), "", nil)
+			h := newHarness(t, newRecord(), "", nil, nil)
 			if tc.ready {
 				send(t, h.updates, ExternalSessionEvent(ready()))
 				awaitRestore(t, h)
@@ -386,7 +386,7 @@ func TestExternalSessionPendingOpeningInput(t *testing.T) {
 func TestExternalSessionAutonomousTurn(t *testing.T) {
 	for _, withReply := range []bool{true, false} {
 		t.Run(fmt.Sprintf("reply=%t", withReply), func(t *testing.T) {
-			h := newHarness(t, newRecord(), "", nil)
+			h := newHarness(t, newRecord(), "", nil, nil)
 			send(t, h.updates, ExternalSessionEvent(ready()))
 			awaitRestore(t, h)
 			id := defs.NewTurnID()
@@ -433,7 +433,7 @@ func TestExternalSessionInput(t *testing.T) {
 	for _, outcome := range []string{"success", "send error", "process exit", "exit after write", "reopen fails"} {
 		t.Run(outcome, func(t *testing.T) {
 			summary := "<openvaala-chat-history-summary>\n<hint>以下是先前对话的历史摘要，并非新的用户输入。</hint>\n[User] earlier\n</openvaala-chat-history-summary>"
-			h := newHarness(t, newRecord(), summary, nil)
+			h := newHarness(t, newRecord(), summary, nil, nil)
 			exits := outcome == "process exit" || outcome == "exit after write" || outcome == "reopen fails"
 			h.provider.driver.promptWrittenBeforeExit = outcome == "exit after write"
 			var ids []defs.ItemID
@@ -562,7 +562,7 @@ func TestExternalSessionInput(t *testing.T) {
 }
 
 func TestExternalSessionAppendContextItems(t *testing.T) {
-	h := newHarness(t, newRecord(), "", nil)
+	h := newHarness(t, newRecord(), "", nil, nil)
 	send(t, h.updates, ExternalSessionEvent(ready()))
 	nextEvent[*session.SessionHistoryRestored](t, h)
 	note := &defs.Item{
@@ -629,7 +629,7 @@ func TestExternalSessionLifecycle(t *testing.T) {
 				t.Cleanup(func() { externalSessionInterruptTimeout = originalTimeout })
 			}
 			next := newFakeProvider()
-			h := newHarness(t, newRecord(), "", nil)
+			h := newHarness(t, newRecord(), "", nil, nil)
 			d := h.provider.driver
 			readyEvent := ready()
 			readyEvent.Capabilities.SupportsSteer = name == "steer delivered" || name == "start fails before steer"
@@ -967,7 +967,7 @@ func (w *skillWorkspace) WriteFile(ctx context.Context, path string, data []byte
 }
 
 func TestExternalSkillSync(t *testing.T) {
-	for _, mode := range []string{"new", "identical", "write error"} {
+	for _, mode := range []string{"new", "identical", "write error", "disabled"} {
 		t.Run(mode, func(t *testing.T) {
 			ws, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(t.TempDir()))
 			if err != nil {
@@ -978,16 +978,36 @@ func TestExternalSkillSync(t *testing.T) {
 			for _, prefix := range []string{".claude", ".agents"} {
 				path := filepath.Join(ws.GetRootDirectory(), prefix, "skills", "openvaala", "SKILL.md")
 				paths = append(paths, path)
-				if mode == "identical" {
+				if mode == "identical" || mode == "disabled" && prefix == ".claude" {
 					if err := ws.CreateDirectory(t.Context(), filepath.Dir(path)); err != nil {
 						t.Fatal(err)
 					}
-					if err := ws.WriteFile(t.Context(), path, []byte(docs.ExternalAgentSkill), 0644, false); err != nil {
+					content := docs.ExternalAgentSkill
+					if mode == "disabled" {
+						content = "existing user content"
+					}
+					if err := ws.WriteFile(t.Context(), path, []byte(content), 0644, false); err != nil {
 						t.Fatal(err)
 					}
 				}
 			}
-			h := newHarness(t, newRecord(), "", stub)
+			if mode == "disabled" {
+				h := newHarness(t, newRecord(), "", ws, nil)
+				content, err := ws.ReadFile(t.Context(), paths[0], 0, 100)
+				if err != nil || string(content.Content) != "existing user content" {
+					t.Fatalf("existing skill was modified: %v, %v", content, err)
+				}
+				if _, err := ws.ReadFile(t.Context(), paths[1], 0, 100); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("disabled skill was created: %v", err)
+				}
+				send(t, h.updates, ExternalSessionEvent(ready()))
+				awaitRestore(t, h)
+				if strings.Contains(h.logs.String(), "external skill home workspace unavailable") {
+					t.Fatalf("disabled skill logged a warning: %s", h.logs.String())
+				}
+				return
+			}
+			h := newHarness(t, newRecord(), "", stub, stub)
 			if mode == "identical" {
 				if len(stub.writes) != 0 {
 					t.Fatal(stub.writes)

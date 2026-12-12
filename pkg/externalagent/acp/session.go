@@ -18,7 +18,6 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/agent/agent_context"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/externalagent"
-	"github.com/VaalaCat/openvaala/pkg/prompt"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 
 	sdk "github.com/coder/acp-go-sdk"
@@ -543,22 +542,20 @@ func (s *acpAgentSession) flushChunk(status defs.ReasoningStatus) {
 		parts := restoreUserContent(message.Content)
 		message.Content = parts
 		if len(parts) > 0 && parts[0].Text != nil {
-			text := parts[0].Text.Text
-			if sender, notification, body, ok := prompt.ParseSubagentNotification(text); ok {
-				message.From = &defs.Address{Kind: defs.IdentityAgent, ID: string(sender)}
-				message.SubagentNotification = &notification
-				message.AgentSender = &defs.AgentSender{Relation: defs.AgentRelationChild}
-				parts[0].Text.Text = body
-			} else if sender, agentSender, body, ok := prompt.ParseAgentMessage(text); ok {
-				message.From = &defs.Address{Kind: defs.IdentityAgent, ID: string(sender)}
-				message.AgentSender = &agentSender
-				parts[0].Text.Text = body
-			}
-			if message.AgentSender != nil && parts[0].Text.Text == "" {
-				message.Content = parts[1:]
+			if messages := restoreAgentMessages(parts[0].Text.Text); len(messages) > 0 {
+				last := messages[len(messages)-1]
+				last.Content = append(last.Content, parts[1:]...)
+				c.item.Message = messages[0]
+				s.stream(agent.AgentEventItemCompleted, c.index, c.item, nil)
+				for _, message := range messages[1:] {
+					item := &defs.Item{ID: defs.NewItemID(), Kind: defs.ItemMessage, Message: message}
+					s.stream(agent.AgentEventItemCompleted, s.itemIndex, item, nil)
+					s.itemIndex++
+				}
+				return
 			}
 		}
-		if s.events == nil && message.From.Kind == defs.IdentityUser {
+		if s.events == nil {
 			var words []string
 			for _, part := range parts {
 				if part.Text != nil {

@@ -1,4 +1,4 @@
-import { createContext } from "react"
+import { createContext, type ReactNode } from "react"
 
 export interface PreviewableImage {
   key: string
@@ -7,5 +7,13 @@ export interface PreviewableImage {
 }
 
 export const ImagePreviewSequenceContext = createContext<
-  (() => PreviewableImage[]) | undefined
+  | {
+      getImages(): PreviewableImage[]
+      renderSource(
+        src: string,
+        imageKey: string | undefined,
+        render: (src: string) => ReactNode
+      ): ReactNode
+    }
+  | undefined
 >(undefined)

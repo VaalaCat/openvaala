@@ -14,11 +14,13 @@ const defaultAgentSkillTarget: SkillTarget = {
   executorSettings: {},
 }
 
-// default Agent 能用的 Skill（只读）
+// 管理 default Agent 目录里的全局 Skill 开关。
 export function SkillSettingsPage() {
   const { t } = useTranslation()
   const connection = useServerConnection()
-  const skills = useQuery(skillListOptions(connection, defaultAgentSkillTarget))
+  const skills = useQuery(
+    skillListOptions(connection, defaultAgentSkillTarget, true)
+  )
   return (
     <SettingsLayout section="skills">
       <QueryState shouldShowError={shouldShowLoadError} query={skills}>

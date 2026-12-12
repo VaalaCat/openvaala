@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -184,7 +186,10 @@ func selectOptions(values, labels []string) []kit.SelectOption {
 
 // formatRelativeTime 返回按界面语言本地化的相对时间，例如「刚刚」「3 分钟前」「昨天」；translate 取当前语言的文案。
 func formatRelativeTime(updatedAt int64, now time.Time, translate func(string) string) string {
-	// 1. 按经过时间选档，时钟偏差造成的负值按「刚刚」处理。
+	// 1. 未记录时间时不显示；时钟偏差造成的负值按「刚刚」处理。
+	if updatedAt == 0 {
+		return ""
+	}
 	elapsed := now.Sub(time.UnixMilli(updatedAt))
 	switch {
 	case elapsed < time.Minute:
@@ -202,6 +207,51 @@ func formatRelativeTime(updatedAt int64, now time.Time, translate func(string) s
 	default:
 		return fmt.Sprintf(translate("time.years.ago"), int(elapsed/(365*24*time.Hour)))
 	}
+}
+
+// getConnectionErrorSummary 逐条显示拨号主机及可读原因，原始错误由连接卡片复制。
+func (d *Desktop) getConnectionErrorSummary(err error) string {
+	// 1. 按拨号时记录的主机显示线路，保留非默认端口。
+	if err == nil {
+		return ""
+	}
+	var dialErr *world.PeerDialError
+	if !errors.As(err, &dialErr) {
+		return d.getDialFailureReason(err)
+	}
+	lines := []string{d.t("connection.routes.unreachable")}
+	for _, failure := range dialErr.Failures {
+		host := cmp.Or(failure.Host, d.t("connection.routes.unknownHost"))
+		lines = append(lines, fmt.Sprintf(d.t("connection.routes.line"), host, d.getDialFailureReason(failure.Err)))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// getDialFailureReason 返回已知的拨号原因或最内层错误的最后一行。
+func (d *Desktop) getDialFailureReason(err error) string {
+	// 1. 解开 transport 和 URL 包装；分类时仍可查看完整错误链。
+	leaf := err
+	for next := errors.Unwrap(leaf); next != nil; next = errors.Unwrap(leaf) {
+		leaf = next
+	}
+	var dns *net.DNSError
+	var network net.Error
+	switch {
+	case leaf.Error() == "net/http: TLS handshake timeout":
+		return d.t("connection.routes.tlsTimeout")
+	case errors.As(err, &dns):
+		return d.t("connection.routes.dns")
+	case errors.Is(err, world.ErrChannelVersionMismatch):
+		return d.t("connection.routes.version")
+	case errors.Is(err, world.ErrPeerUnavailable):
+		return d.t("connection.routes.unavailable")
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return d.t("connection.routes.refused")
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &network) && network.Timeout():
+		return d.t("connection.routes.timeout")
+	}
+	text := strings.TrimSpace(leaf.Error())
+	return text[strings.LastIndexByte(text, '\n')+1:]
 }
 
 // getErrorMessage 把后端或连接错误转成本地化的一句说明；没有对应说明时返回通用的「操作失败」，原文由调用方放进详情。

@@ -230,7 +230,7 @@ func assembleExecutors(ctx context.Context, conversationID defs.ConversationID, 
 	if len(config.environments) > 0 {
 		defaultWorkspace = config.environments[0].GetWorkspace()
 	}
-	skills, err := loadSkills(ctx, getDefaultExecutorID(config.environments), defaultWorkspace, config.definitions.Skills)
+	skills, err := loadSkills(ctx, getDefaultExecutorID(config.environments), defaultWorkspace, config.definitions.Skills, config.definitions.DisabledSkillNames)
 	if err != nil {
 		return err
 	}
@@ -344,11 +344,11 @@ func checkDefaultExecutor(ctx context.Context, defaultWorkspace workspace.Worksp
 	return homeDirectory, err
 }
 
-// loadSkills 读取并合并对话可用的 Skill。
-func loadSkills(ctx context.Context, defaultExecutorID string, defaultWorkspace workspace.Workspace, shared []*skill.Skill) ([]*skill.Skill, error) {
+// loadSkills 读取并合并对话发现的 Skill，标记禁用项。
+func loadSkills(ctx context.Context, defaultExecutorID string, defaultWorkspace workspace.Workspace, shared []*skill.Skill, disabledNames []string) ([]*skill.Skill, error) {
 	// 1. 没有默认工作区时只返回共享 Skill，否则检查默认工作区的根目录并取得主目录。
 	if defaultWorkspace == nil {
-		return mergeSkills(shared), nil
+		return mergeSkills(disabledNames, shared), nil
 	}
 	homeDirectory, err := checkDefaultExecutor(ctx, defaultWorkspace)
 	if err != nil {
@@ -365,11 +365,11 @@ func loadSkills(ctx context.Context, defaultExecutorID string, defaultWorkspace 
 			return nil, err
 		}
 	}
-	// 3. 按项目、共享、主目录的顺序去重，同名保留第一项，再按名称排序。
-	return mergeSkills(projectSkills, shared, homeSkills), nil
+	// 3. 按项目、共享、主目录的顺序去重，再排序并标记禁用项。
+	return mergeSkills(disabledNames, projectSkills, shared, homeSkills), nil
 }
 
-// LoadDraftSkills 为还没创建的草稿对话读取可用的 Skill：按设置建临时的默认工作区，调用方读取完后关闭。
+// LoadDraftSkills 为草稿对话读取并标记全量 Skill，调用方读取完后关闭临时工作区。
 func LoadDraftSkills(ctx context.Context, settings defs.ExecutorSettings, definitions *ConversationDefinitions) ([]*skill.Skill, func(), error) {
 	// 1. 向 ExecutorProvider 要没有对话时的列表，补上 local 目录，选出默认 Executor（memory 不算）；没有可用 Executor 时只返回共享 Skill。
 	executors, err := definitions.Executors.GetExecutors(ctx, "")
@@ -381,7 +381,7 @@ func LoadDraftSkills(ctx context.Context, settings defs.ExecutorSettings, defini
 		return listed.GetDefinition().Kind == defs.ExecutorKindMemory
 	})
 	if len(available) == 0 {
-		return mergeSkills(definitions.Skills), func() {}, nil
+		return mergeSkills(definitions.DisabledSkillNames, definitions.Skills), func() {}, nil
 	}
 	// 2. 打开默认工作区读取 Skill，返回时关闭。
 	defaultExecutor := available[0]
@@ -392,7 +392,7 @@ func LoadDraftSkills(ctx context.Context, settings defs.ExecutorSettings, defini
 	if err != nil {
 		return nil, nil, fmt.Errorf("executor %q: %w", definition.ID, err)
 	}
-	skills, err := loadSkills(ctx, definition.ID, defaultWorkspace, definitions.Skills)
+	skills, err := loadSkills(ctx, definition.ID, defaultWorkspace, definitions.Skills, definitions.DisabledSkillNames)
 	if err != nil {
 		closeWorkspace(ctx, defaultWorkspace)
 		return nil, nil, err
@@ -626,6 +626,9 @@ func (c *conversationImpl) newExternalSessionLaunch(ctx context.Context, config 
 		if slices.Contains(server.ExecutorIDs, executorID) {
 			launch.MCPServers = append(launch.MCPServers, server)
 		}
+	}
+	if slices.Contains(config.definitions.DisabledSkillNames, skill.BuiltinSkillName) {
+		return launch, nil
 	}
 	home, err := ws.GetHomeDirectory(ctx)
 	if err == nil {

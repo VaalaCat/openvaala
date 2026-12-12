@@ -172,6 +172,57 @@ func (w *sshWorkspaceImpl) CreateFileWriter(ctx context.Context, path string, mo
 	return file, nil
 }
 
+// AppendFile 通过 SFTP 续写文件并返回实际大小。
+func (w *sshWorkspaceImpl) AppendFile(ctx context.Context, path string, offset int64, data []byte) (int64, bool, error) {
+	// 1. 取得 SFTP 连接，只在首片创建父目录和文件。
+	if _, err := getRelativePath(w.opt.RootDirectory, path); err != nil {
+		return 0, false, err
+	}
+	connection, err := w.getConnection(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	flags := os.O_WRONLY
+	if offset == 0 {
+		if err := connection.files.MkdirAll(filepath.Dir(path)); err != nil {
+			return 0, false, err
+		}
+		flags |= os.O_CREATE
+	}
+	file, err := connection.files.OpenFile(path, flags)
+	if errors.Is(err, os.ErrNotExist) && offset != 0 {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	// 2. 核对打开文件的大小，只在偏移匹配时写入。
+	if offset == 0 {
+		if err := file.Chmod(0o600); err != nil {
+			_ = file.Close()
+			return 0, false, err
+		}
+	}
+	size, matched, err := appendFileAt(file, offset, data)
+	return size, matched, errors.Join(err, file.Close())
+}
+
+// RenameFile 使用 SFTP 在工作区内改名。
+func (w *sshWorkspaceImpl) RenameFile(ctx context.Context, path, destination string) error {
+	// 1. 解析新旧路径，再通过 SFTP 改名。
+	if _, err := getRelativePath(w.opt.RootDirectory, path); err != nil {
+		return err
+	}
+	if _, err := getRelativePath(w.opt.RootDirectory, destination); err != nil {
+		return err
+	}
+	connection, err := w.getConnection(ctx)
+	if err != nil {
+		return err
+	}
+	return connection.files.Rename(path, destination)
+}
+
 // GetMetadata 通过 SFTP 读取路径元数据。
 func (w *sshWorkspaceImpl) GetMetadata(ctx context.Context, path string, followSymlinks bool) (*FileMetadata, error) {
 	// 1. 取得连接，按参数选择 Stat 或 Lstat 并转换结果。

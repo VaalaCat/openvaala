@@ -4,6 +4,7 @@ import { RpcError, rpcConnectionLostCode } from "../rpc-error"
 import {
   ErrorCodeInvalidRequest,
   ErrorCodeMethodNotFound,
+  PingMethod,
   ProtocolVersion,
   type ClientNotificationParams,
   type ConversationID,
@@ -51,6 +52,7 @@ export type GlobalServerNotification = Exclude<
 
 // WebSocketLike 是 ServerConnection 用到的 WebSocket 能力，浏览器的 WebSocket 满足它
 export interface WebSocketLike {
+  readonly bufferedAmount: number
   send(data: string): void
   close(): void
   onopen: ((event: Event) => void | Promise<void>) | null
@@ -66,6 +68,8 @@ export interface ServerConnectionDeps {
   fetch: typeof fetch
   setTimeout(callback: () => void, delayMs: number): unknown
   clearTimeout(handle: unknown): void
+  now?(): number
+  random?(): number
 }
 
 // 等待回复的请求
@@ -87,6 +91,9 @@ const defaultDeps: ServerConnectionDeps = {
     clearTimeout(handle as ReturnType<typeof setTimeout>),
 }
 const connectionAttemptTimeoutMs = 10_000
+const heartbeatIdleMs = 15_000
+const heartbeatTimeoutMs = 10_000
+const heartbeatTimerLatenessMs = 2_000
 const maxRpcLogFrames = 2000
 // 这两个方法的帧里是终端的原始数据，RPC 记录只留方法、方向和字节数
 const terminalDataMethods = new Set<string>([
@@ -125,6 +132,10 @@ export class ServerConnection {
   private attemptID = 0
   private attemptTimer: unknown
   private reconnectTimer: unknown
+  private heartbeatTimer: unknown
+  private heartbeatPending = false
+  private failedHeartbeats = 0
+  private lastSentAt = 0
   private authProbeController: AbortController | undefined
   private authProbeTimer: unknown
   // 最近一次连上之后连续失败的连接次数，决定重连等待多久
@@ -164,6 +175,11 @@ export class ServerConnection {
     const runID = ++this.runID
     this.isRunning = true
     this.failedConnectionAttempts = 0
+    globalThis.window?.addEventListener("online", this.handleOnline)
+    globalThis.document?.addEventListener(
+      "visibilitychange",
+      this.handleVisibilityChange
+    )
     this.connect(runID)
     // 2. 返回结束这一次运行的函数。
     return () => this.stop(runID)
@@ -211,10 +227,7 @@ export class ServerConnection {
   ): void {
     const socket = this.socket
     if (!socket || this.$state.get() !== "connected") return
-    const payload = { method, params }
-    const text = JSON.stringify(payload)
-    this.recordFrame("sent", text, payload, method)
-    socket.send(text)
+    this.writeFrame(socket, { method, params })
   }
 
   // initialize 返回的 server_id；只在连上之后调用，之前调用直接抛错。
@@ -254,6 +267,28 @@ export class ServerConnection {
     return () => this.connectedHandlers.delete(handler)
   }
 
+  // 等待连接恢复；停止或需要用户处理的状态返回 false。
+  async waitForReconnect(): Promise<boolean> {
+    // 1. 已连上或不会继续重连时直接返回。
+    const state = this.$state.get()
+    if (state === "connected") return true
+    if (!this.isRunning || state === "unauthorized" || state === "incompatible")
+      return false
+
+    // 2. 监听完整状态，连接停止时即使仍显示断开也结束等待。
+    return new Promise((resolve) => {
+      const stopListening = this.$status.listen(({ state }) => {
+        if (
+          this.isRunning &&
+          (state === "connecting" || state === "reconnecting")
+        )
+          return
+        stopListening()
+        resolve(state === "connected")
+      })
+    })
+  }
+
   setRpcLogPaused(paused: boolean): void {
     this.$isRpcLogPaused.set(paused)
   }
@@ -265,7 +300,7 @@ export class ServerConnection {
   // 打开一条 WebSocket，握手、消息和断开都交给对应的处理函数
   private connect(runID: number): void {
     // 1. 为本次 socket 和 initialize 登记共同期限。
-    if (this.failedConnectionAttempts === 0 || this.entry.worldTarget)
+    if (this.failedConnectionAttempts === 0)
       this.$status.set({ state: "connecting" })
     const attemptID = ++this.attemptID
     const socket = this.deps.createTransport(this.entry)
@@ -317,13 +352,20 @@ export class ServerConnection {
     this.$identity.set(result)
     const route = socket instanceof WorldTransport ? socket.route : undefined
     this.$status.set({ state: "connected", ...(route && { route }) })
+    this.scheduleHeartbeat(socket)
     for (const handler of [...this.connectedHandlers]) handler()
   }
 
   // 收到一帧：响应交给等待的请求，通知交给对应对话的处理函数
   private handleMessage(socket: WebSocketLike, event: MessageEvent): void {
     // 1. 只处理当前连接上的文本帧，无法解析的帧丢弃。
-    if (this.socket !== socket || typeof event.data !== "string") return
+    if (this.socket !== socket) return
+    this.failedHeartbeats = 0
+    if (this.heartbeatPending) {
+      this.heartbeatPending = false
+      this.scheduleHeartbeat(socket)
+    }
+    if (typeof event.data !== "string") return
     let message: JSONRPCMessage
     try {
       message = JSON.parse(event.data)
@@ -425,16 +467,95 @@ export class ServerConnection {
       return
     }
     // 2. 其他结果继续退避重连。
-    this.reconnectTimer = this.deps.setTimeout(() => {
-      if (
-        runID !== this.runID ||
-        attemptID !== this.attemptID ||
-        !this.isRunning
+    this.reconnectTimer = this.deps.setTimeout(
+      () => {
+        if (
+          runID !== this.runID ||
+          attemptID !== this.attemptID ||
+          !this.isRunning
+        )
+          return
+        this.reconnectTimer = undefined
+        this.connect(runID)
+      },
+      getReconnectDelay(
+        this.failedConnectionAttempts,
+        this.deps.random ?? Math.random
       )
+    )
+  }
+
+  // 浏览器恢复联网时跳过重连等待。
+  private readonly handleOnline = () => {
+    // 1. 正在退避时立即重连。
+    if (this.reconnectTimer !== undefined) this.reconnect()
+  }
+
+  // 页面回到前台时检查现有连接，或跳过重连等待。
+  private readonly handleVisibilityChange = () => {
+    // 1. 只处理变为可见的事件。
+    if (document.visibilityState !== "visible") return
+    if (this.reconnectTimer !== undefined) this.reconnect()
+    else if (
+      this.socket &&
+      this.$state.get() === "connected" &&
+      !this.heartbeatPending
+    )
+      this.sendHeartbeat(this.socket)
+  }
+
+  // 按上次发出的消息安排下一次空闲探测。
+  private scheduleHeartbeat(socket: WebSocketLike): void {
+    // 1. 等待上行空闲；计时期间若又发出消息，按实际发出时间重算。
+    this.clearHeartbeatTimer()
+    const now = this.deps.now ?? Date.now
+    const remaining = () => heartbeatIdleMs - (now() - this.lastSentAt)
+    this.heartbeatTimer = this.deps.setTimeout(
+      () => {
+        if (remaining() > 0) this.scheduleHeartbeat(socket)
+        else this.sendHeartbeat(socket)
+      },
+      Math.max(0, remaining())
+    )
+  }
+
+  // 发送心跳；收到任意消息即恢复静默计时，两次超时后关闭连接。
+  private sendHeartbeat(socket: WebSocketLike): void {
+    // 1. 设定回复期限，过期时按浏览器计时和未发送数据判断能否计为失败。
+    if (this.socket !== socket) return
+    this.clearHeartbeatTimer()
+    this.heartbeatPending = true
+    const now = this.deps.now ?? Date.now
+    const deadline = now() + heartbeatTimeoutMs
+    this.heartbeatTimer = this.deps.setTimeout(() => {
+      this.heartbeatTimer = undefined
+      this.heartbeatPending = false
+      if (
+        socket.bufferedAmount > 0 ||
+        now() - deadline >= heartbeatTimerLatenessMs
+      ) {
+        this.scheduleHeartbeat(socket)
         return
-      this.reconnectTimer = undefined
-      this.connect(runID)
-    }, getReconnectDelay(this.failedConnectionAttempts))
+      }
+      if (++this.failedHeartbeats === 2)
+        this.handleClose(socket, this.runID, this.attemptID)
+      else this.sendHeartbeat(socket)
+    }, heartbeatTimeoutMs)
+
+    // 2. 写入探测请求；收到回复时由消息回调统一结束这次探测。
+    this.writeFrame(socket, {
+      id: this.nextRequestID++,
+      method: PingMethod,
+      params: {},
+    })
+  }
+
+  // 清理本连接的心跳计时。
+  private clearHeartbeatTimer(): void {
+    // 1. 取消静默或回复期限。
+    if (this.heartbeatTimer !== undefined)
+      this.deps.clearTimeout(this.heartbeatTimer)
+    this.heartbeatTimer = undefined
   }
 
   // 探测 HTTP 401；网络失败、取消和十秒无响应都按普通网络故障处理。
@@ -500,6 +621,11 @@ export class ServerConnection {
     if (runID !== this.runID) return
     this.runID++
     this.isRunning = false
+    globalThis.window?.removeEventListener("online", this.handleOnline)
+    globalThis.document?.removeEventListener(
+      "visibilitychange",
+      this.handleVisibilityChange
+    )
     this.attemptID++
     this.clearAttemptTimer()
     this.cancelAuthProbe()
@@ -515,6 +641,8 @@ export class ServerConnection {
 
   // 主动关闭连接，不再处理它之后的事件，等待回复的请求以「连接已断开」失败
   private detachSocket(socket: WebSocketLike): void {
+    this.clearHeartbeatTimer()
+    this.heartbeatPending = false
     this.socket = undefined
     socket.onopen = null
     socket.onmessage = null
@@ -540,16 +668,26 @@ export class ServerConnection {
   ): Promise<MethodResult[M]> {
     const id = this.nextRequestID++
     const payload = { id, method, params }
-    const text = JSON.stringify(payload)
     return new Promise((resolve, reject) => {
       this.pendingCalls.set(id, {
         method,
         resolve: resolve as (result: unknown) => void,
         reject,
       })
-      this.recordFrame("sent", text, payload, method, id)
-      socket.send(text)
+      this.writeFrame(socket, payload)
     })
+  }
+
+  // 写出一帧并记录上行时间和 RPC 记录。
+  private writeFrame(
+    socket: WebSocketLike,
+    payload: { id?: number; method: string; params: unknown }
+  ): void {
+    // 1. 统一记录请求、通知和心跳的发送时间。
+    const text = JSON.stringify(payload)
+    this.lastSentAt = (this.deps.now ?? Date.now)()
+    this.recordFrame("sent", text, payload, payload.method, payload.id)
+    socket.send(text)
   }
 
   // 记一帧到 RPC 记录，超过上限丢最早的；暂停时不记，终端数据帧不留 payload
@@ -576,7 +714,9 @@ export class ServerConnection {
   }
 }
 
-// 重连前的退避等待：第 1 到 4 次失败后等 1、2、4、8 秒，之后每 10 秒一次；同 internal/runtimeclient/helper.go 的 getReconnectDelay
-function getReconnectDelay(attempt: number): number {
-  return attempt >= 5 ? 10_000 : 1000 * 2 ** (attempt - 1)
+// 重连前在基础退避时间的 50% 到 100% 之间随机等待。
+function getReconnectDelay(attempt: number, random: () => number): number {
+  // 1. 基础时间为 1、2、4、8 秒，之后固定为 10 秒。
+  const baseMs = attempt >= 5 ? 10_000 : 1000 * 2 ** (attempt - 1)
+  return baseMs * (0.5 + 0.5 * random())
 }

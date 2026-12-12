@@ -66,6 +66,8 @@ type ConversationDefinitions struct {
 	ExtraTools executor.ToolProvider
 	// Skills 是所有对话共用的 skill；和项目目录、主目录里的 skill 同名时，项目目录的优先，其次是这里的，主目录的最后。
 	Skills []*skill.Skill
+	// DisabledSkillNames 是全局关闭的 Skill 名称，包含尚未发现的名称。
+	DisabledSkillNames []string
 }
 
 // ClientExecutorRegistration 是对话中一条连接登记的客户端执行环境；Servers 为空表示注销。
@@ -197,7 +199,7 @@ type conversationConfig struct {
 	extraTools []executor.Tool
 	// workspaces 是这套配置建的全部工作区，只属于本对话；停掉这套执行环境后关闭，没换上就被丢弃的配置由丢弃方关闭。
 	workspaces []workspace.Workspace
-	// skills 是项目目录、definitions.Skills、主目录三段按顺序去重后的 skill，按名字排序；各 Agent 按 SkillNames 选择。
+	// skills 是项目目录、definitions.Skills、主目录三段去重、排序后的全量 Skill，包含标记为禁用的项。
 	skills []*skill.Skill
 	// sessionsCtx 是这套配置下全部 Session 共用的 ctx，派生自 Run 的 ctx。
 	sessionsCtx context.Context

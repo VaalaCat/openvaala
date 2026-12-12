@@ -168,10 +168,29 @@ export function ServerConnectionControl({
                 const {
                   entry: server,
                   state: serverState,
+                  overLimit,
                   projectListUnsupported,
                 } = sidebarServer
                 const disconnected =
                   server.url === activeURL && state === "reconnecting"
+                const statusLabel = overLimit
+                  ? t("connection.state.overLimit")
+                  : serverState === "connecting"
+                    ? t("connection.state.connecting")
+                    : serverState && serverState !== "connected"
+                      ? t("connection.state.disconnected")
+                      : undefined
+                const serverStatus =
+                  !overLimit && serverState
+                    ? connectionStatuses[serverState]
+                    : undefined
+                const statusTone =
+                  serverStatus && serverStatus.tone !== "destructive"
+                    ? serverStatus.tone
+                    : "neutral"
+                const statusDescription = serverStatus
+                  ? t(serverStatus.labelKey)
+                  : (statusLabel ?? t("connection.state.disconnected"))
                 return (
                   <DropdownMenuRadioItem
                     key={server.url}
@@ -187,15 +206,22 @@ export function ServerConnectionControl({
                     }
                     closeOnClick={!disconnected}
                     disabled={disconnected && pending}
+                    aria-description={
+                      statusDescription !== statusLabel
+                        ? statusDescription
+                        : undefined
+                    }
                     className="text-ui"
                   >
+                    <span
+                      aria-hidden
+                      className="flex h-5 shrink-0 items-center self-start"
+                    >
+                      <StatusDot tone={statusTone} label={statusDescription} />
+                    </span>
                     <ServerListLabel
                       server={server}
-                      disconnected={
-                        serverState === "reconnecting" ||
-                        serverState === "unauthorized" ||
-                        serverState === "incompatible"
-                      }
+                      statusLabel={statusLabel}
                       projectListUnsupported={projectListUnsupported}
                       route={server.url === activeURL ? route : undefined}
                     />

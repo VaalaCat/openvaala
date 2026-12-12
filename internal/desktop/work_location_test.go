@@ -4,8 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
+	kit "github.com/VaalaCat/mygo-kit"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/defs"
@@ -15,6 +18,123 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/egoist/mygo/ui"
 )
+
+// TestConversationSkillSwitchInset 检查对话设置 Skill 卡片与保存按钮的右侧对齐，以及卡内开关留白。
+func TestConversationSkillSwitchInset(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		width int
+		info  skill.SkillInfo
+	}{
+		{"regular row", 1280, skill.SkillInfo{Name: "review", Description: "Review changes"}},
+		{"long text in narrow dialog", 440, skill.SkillInfo{Name: strings.Repeat("review-", 20), Description: strings.Repeat("Review changes ", 30)}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := newWorkLocationTestDesktop()
+			d.preferences.Language = "en"
+			d.openWorkLocation()
+			d.locationTab = 2
+			key := skillCatalogKey{ConversationID: d.workspace.record.ID, IncludeDisabled: true}
+			d.skillCatalogs[key] = &skillCatalog{Skills: []skill.SkillInfo{tt.info}}
+			tester := ui.NewTester(d.view, tt.width, 820)
+			track := assertSkillSwitchCardInset(t, tester, tt.info.Name)
+			save, found := tester.Find("Save")
+			if !found || save.X+save.W-track.X-track.W != 13 {
+				t.Fatalf("save button %v (found %t), switch %v; want 12pt inset plus the 1pt card border", save, found, track)
+			}
+		})
+	}
+}
+
+// TestConversationSkillCardCorners 检查工作位置的技能列表卡片随样式切换。
+func TestConversationSkillCardCorners(t *testing.T) {
+	for _, tt := range []struct {
+		style, palette string
+		rounded        bool
+	}{{"workbench", "one", true}, {"sharp", "one", false}, {"floating", "neutral", true}} {
+		t.Run(tt.style+"/"+tt.palette, func(t *testing.T) {
+			theme, _ := kit.BuildTheme(tt.style, tt.palette, false)
+			d := newWorkLocationTestDesktop()
+			key := skillCatalogKey{ConversationID: d.workspace.record.ID, IncludeDisabled: true}
+			d.skillCatalogs[key] = &skillCatalog{Skills: []skill.SkillInfo{{Name: "review"}}}
+			tester := ui.NewTester(func(c *ui.Context) {
+				kit.ApplyTheme(c, theme)
+				ui.Column(c).Fill().Padding(16).Background(theme.Colors.Panel).Children(func() { d.conversationSkillsTab(c) })
+			}, 320, 160)
+			if !tester.HasText("review") {
+				t.Fatal("missing skill")
+			}
+			assertSurfaceCorner(t, tester, ui.Rect{X: 16, Y: 16 + theme.Metrics.ControlHeight, W: 288}, tt.rounded)
+		})
+	}
+}
+
+// TestConversationSkillToggle 检查忙碌对话的开关显示已保存的配置，并提示待空闲后生效。
+func TestConversationSkillToggle(t *testing.T) {
+	d := newWorkLocationTestDesktop()
+	d.workspace.sessionInfos[0].ActiveTurnID = "running-turn"
+	d.openWorkLocation()
+	d.locationTab = 2
+	win := &testUpdateWindow{updates: make(chan func(), 8)}
+	d.window = win
+	var listRequest runtimeclient.GetSkillsRequest
+	var writes []runtimeprotocol.SetSkillDisabledParams
+	var savedDisabled bool
+	d.client = &skillSettingsTestClient{
+		listSkills: func(request runtimeclient.GetSkillsRequest) []skill.SkillInfo {
+			listRequest = request
+			return []skill.SkillInfo{{Name: "pdf-reader", Disabled: savedDisabled}}
+		},
+		saveSkill: func(request runtimeprotocol.SetSkillDisabledParams) (runtime.SetDefinitionsResult, error) {
+			writes = append(writes, request)
+			savedDisabled = request.Disabled
+			return runtime.SetDefinitionsResult{PendingConversationIDs: []defs.ConversationID{"conversation"}}, nil
+		},
+	}
+	tester := ui.NewTester(d.view, 1280, 820)
+	d.tasks.Wait()
+	win.dispatch()
+	tester.Frame()
+	if !tester.HasText("此开关对所有对话生效") || listRequest.ConversationID != "conversation" || !listRequest.IncludeDisabled {
+		t.Fatalf("missing global hint or wrong conversation skill/list: %q, %+v", tester.Texts(), listRequest)
+	}
+	for _, step := range []struct {
+		name     string
+		disabled bool
+	}{
+		{"disable while busy", true},
+		{"enable again without waiting for idle", false},
+	} {
+		if !t.Run(step.name, func(t *testing.T) {
+			const pendingHint = "配置已保存，待当前对话空闲后生效"
+			if tester.HasText(pendingHint) {
+				tester.Advance(10 * time.Second)
+				if tester.HasText(pendingHint) {
+					t.Fatal("previous pending application hint did not disappear")
+				}
+			}
+			writes = nil
+			if err := tester.Click("启用 pdf-reader"); err != nil {
+				t.Fatal(err)
+			}
+			d.tasks.Wait()
+			want := runtimeprotocol.SetSkillDisabledParams{Name: "pdf-reader", Disabled: step.disabled}
+			if !slices.Equal(writes, []runtimeprotocol.SetSkillDisabledParams{want}) {
+				t.Fatalf("conversation setDisabled calls = %+v, want %+v", writes, want)
+			}
+			win.dispatch()
+			tester.Frame()
+			if !tester.HasText(pendingHint) {
+				t.Fatalf("pending application hint missing: %q", tester.Texts())
+			}
+			d.tasks.Wait()
+			win.dispatch()
+			tester.Frame()
+		}) {
+			return
+		}
+	}
+}
 
 // newWorkLocationTestDesktop 返回已打开一个对话、有 local、openvaala 和 sandbox 三个 Executor 的桌面。
 func newWorkLocationTestDesktop() *Desktop {
@@ -46,7 +166,7 @@ func TestWorkLocationDialog(t *testing.T) {
 		{"work location", 0, nil, nil, []string{"Agent", "reviewer", "默认 Executor", "目录", "可用的 Executor", "local", "sandbox", "保存"}, []string{"openvaala", "内置"}},
 		{"mcp states", 1, servers, nil, []string{"fake", "已连接", "1 个工具", "broken", "失败", "exec: not found", "slow@sandbox", "连接中"}, []string{"没有 MCP 服务"}},
 		{"mcp empty", 1, nil, nil, []string{"没有 MCP 服务"}, nil},
-		{"skills", 2, nil, &skillCatalog{Skills: []skill.SkillInfo{{Name: "pdf-reader", Description: "读取 PDF"}}}, []string{"pdf-reader", "读取 PDF"}, []string{"没有可用的 Skill"}},
+		{"skills", 2, nil, &skillCatalog{Skills: []skill.SkillInfo{{Name: "pdf-reader", Description: "读取 PDF"}}}, []string{"pdf-reader", "读取 PDF", "此开关对所有对话生效"}, []string{"没有可用的 Skill"}},
 		{"skills empty", 2, nil, &skillCatalog{}, []string{"没有可用的 Skill"}, nil},
 		{"skills loading", 2, nil, &skillCatalog{Loading: true}, []string{"加载中…"}, []string{"没有可用的 Skill"}},
 	} {
@@ -55,7 +175,7 @@ func TestWorkLocationDialog(t *testing.T) {
 			d.openWorkLocation()
 			d.locationTab, d.mcpServers = tt.tab, tt.servers
 			if tt.catalog != nil {
-				d.skillCatalogs[getSkillCatalogKey("conversation", "", "", "")] = tt.catalog
+				d.skillCatalogs[skillCatalogKey{ConversationID: "conversation", IncludeDisabled: true}] = tt.catalog
 			}
 			tester := ui.NewTester(d.view, 1280, 820)
 			tester.SetLocale("zh-Hans")
@@ -89,7 +209,7 @@ func TestWorkLocationDialogSections(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d := newWorkLocationTestDesktop()
 			d.openWorkLocation()
-			d.skillCatalogs[getSkillCatalogKey("conversation", "", "", "")] = &skillCatalog{}
+			d.skillCatalogs[skillCatalogKey{ConversationID: "conversation", IncludeDisabled: true}] = &skillCatalog{}
 			d.mcpLoading = false
 			tester := ui.NewTester(d.view, 1280, 820)
 			tester.SetLocale("zh-Hans")

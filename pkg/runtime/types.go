@@ -117,6 +117,8 @@ type Definitions struct {
 	ExtraTools executor.ToolProvider
 	// Skills 是所有对话共用的 skill：skills.directory、builtin、各插件，按这个顺序去重。
 	Skills []*skill.Skill
+	// DisabledSkillNames 包含所有对话禁用的 Skill 名称。
+	DisabledSkillNames []string
 }
 
 // WithDefaultAgentName 设置配置指定的默认 Agent 名。
@@ -141,6 +143,7 @@ type GetSkillsRequest struct {
 	Query           string
 	ConversationID  defs.ConversationID
 	AgentName       string
+	IncludeDisabled bool `json:"include_disabled,omitempty"`
 	// ExecutorSettings 只在没有 ConversationID 时用：草稿对话按它找默认 Executor 扫项目目录和主目录。
 	ExecutorSettings defs.ExecutorSettings
 }
@@ -299,13 +302,22 @@ type ListItemsRequest struct {
 	Limit          int
 }
 
-// UploadAttachmentRequest 指定附件所属对话、目标 Executor 和原始文件。
-type UploadAttachmentRequest struct {
+// UploadAttachmentChunkRequest 指定附件所属对话、目标 Executor 和续写位置。
+type UploadAttachmentChunkRequest struct {
 	ConversationID defs.ConversationID
 	ExecutorID     string
-	Name           string
-	MIME           string
+	UploadID       string
+	FileName       string
+	MimeType       string
+	Offset         int64
 	Data           []byte
+	Final          bool
+}
+
+// UploadAttachmentChunkResult 返回已保存的大小及完成时的文件引用。
+type UploadAttachmentChunkResult struct {
+	ReceivedSize int64
+	Attachment   *defs.FileRef
 }
 
 // ListTurnsRequest 分页读取一个 Session 的 Turn 记录；ConversationID 用来选这个对话的存储，分页字段与 dao.ListTurnsRequest 相同。
@@ -944,7 +956,7 @@ type ListFilesResult struct {
 	Entries    []FileEntry `json:"entries"`
 }
 
-// ReadFileParams 的 Ref 为空时读取磁盘，HEAD 时读取提交。
+// ReadFileParams 读取磁盘或 HEAD 的文件；仅磁盘读取接受 Executor 上的绝对路径。
 type ReadFileParams struct {
 	Location defs.FileLocation `json:"location"`
 	Ref      string            `json:"ref,omitempty"`

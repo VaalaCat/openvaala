@@ -205,7 +205,7 @@ func TestClientRPCLogKeepsTurnTerminal(t *testing.T) {
 	for _, capacity := range []int{1, 16} {
 		t.Run(fmt.Sprintf("capacity_%d", capacity), func(t *testing.T) {
 			h := startClientHarness(t, clientTestToken)
-			opt := runtimeclient.NewClientOpt("ws://"+h.proxy.address+"/api/v1/openvaala", clientTestToken)
+			opt := runtimeclient.NewClientOpt(h.runtimeURL, clientTestToken)
 			opt.RPCFrameCapacity = capacity
 			client, err := runtimeclient.NewClient(opt)
 			if err != nil {

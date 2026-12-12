@@ -3,14 +3,18 @@ package desktop
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/VaalaCat/mygo-kit"
 	"github.com/VaalaCat/openvaala/internal/config"
+	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
@@ -21,6 +25,193 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
+
+// TestSkillSettingsSwitchInset 检查全局 Skill 在不同页面宽度和文字长度下的开关留白。
+func TestSkillSettingsSwitchInset(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		width int
+		info  skill.SkillInfo
+	}{
+		{"regular row", 1280, skill.SkillInfo{Name: "review", Description: "Review changes", Executor: "local"}},
+		{"long text and source", 900, skill.SkillInfo{Name: strings.Repeat("review-", 20), Description: strings.Repeat("Review changes ", 30), Executor: strings.Repeat("remote-executor-", 30)}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.Language = "en"
+			d.page = "skills"
+			d.configuredSkills = []skill.SkillInfo{tt.info}
+			tester := ui.NewTester(d.view, tt.width, 820)
+			assertSkillSwitchCardInset(t, tester, tt.info.Name)
+		})
+	}
+}
+
+// TestSettingsReloadButton 检查设置顶栏的重载操作常态无框，悬停时有反馈。
+func TestSettingsReloadButton(t *testing.T) {
+	for _, preset := range kit.StylePresets() {
+		t.Run(preset.ID, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.Language = "en"
+			d.preferences.Style = preset.ID
+			d.client = &settingsModelClient{}
+			d.page = "skills"
+			tester := ui.NewTester(d.view, 1000, 640)
+			button, ok := tester.Find(d.t("reload.configuration"))
+			if !ok {
+				t.Fatal("missing reload configuration button")
+			}
+			x, y := int(button.X), int(button.Y+button.H/2)
+			background := tester.Image().RGBAAt(x-1, y)
+			for _, dx := range []int{0, 2} {
+				if got := tester.Image().RGBAAt(x+dx, y); got != background {
+					t.Errorf("resting reload button pixel %d = %v, want top bar background %v", dx, got, background)
+				}
+			}
+			tester.Move(button.X+button.W/2, float32(y))
+			if tester.Image().RGBAAt(x+2, y) == background {
+				t.Error("hover did not paint the reload button")
+			}
+		})
+	}
+}
+
+// assertSkillSwitchCardInset 测量开关和实际绘制的卡片右边线之间的留白。
+func assertSkillSwitchCardInset(t *testing.T, tester *ui.Tester, name string) ui.Rect {
+	t.Helper()
+	// 1. 开关保留完整轨道宽度，且不与文字区域相交。
+	row, foundRow := tester.Find(name)
+	track, foundTrack := tester.Find("Enable " + name)
+	if !foundRow || !foundTrack || track.W != 36 || track.X < row.X+row.W {
+		t.Fatalf("row %v (found %t), switch %v (found %t), want a separate 36pt switch", row, foundRow, track, foundTrack)
+	}
+	// 2. 沿轨道中线测量空白，下一像素必须是卡片边线。
+	img := tester.Image()
+	right, y := int(track.X+track.W), int(track.Y+track.H/2)
+	background := img.RGBAAt(right, y)
+	if img.RGBAAt(right-1, y) == background {
+		t.Fatal("switch track is not visible at its right edge")
+	}
+	for x := right; x <= right+12; x++ {
+		if (img.RGBAAt(x, y) == background) != (x < right+12) {
+			t.Fatalf("card border does not start 12pt after the switch: switch right %d, unexpected pixel at %d", right, x)
+		}
+	}
+	return track
+}
+
+// TestSettingsNavigationBackInset 检查设置导航顶栏内返回按钮的对齐和留白。
+func TestSettingsNavigationBackInset(t *testing.T) {
+	for _, tt := range []struct {
+		language, back, firstPage string
+	}{
+		{"en", "Back to conversations", "General"},
+		{"zh-CN", "返回对话", "通用"},
+	} {
+		t.Run(tt.language, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.Language = tt.language
+			d.page = "general"
+			tester := ui.NewTester(d.settingsNavView, 240, 320)
+			button, foundButton := tester.Find(tt.back)
+			nav, foundNav := tester.Find(tt.firstPage)
+			if !foundButton || !foundNav {
+				t.Fatalf("missing back button or first navigation row: %v", tester.Texts())
+			}
+			left, top, bottom := button.X-nav.X, button.Y, nav.Y-button.Y-button.H
+			if left != 12 || top != 6 || bottom != 6 {
+				t.Fatalf("back button left/top/bottom insets = %g/%g/%gpt, want 12/6/6pt", left, top, bottom)
+			}
+		})
+	}
+}
+
+type skillSettingsTestClient struct {
+	runtimeclient.Client
+	listSkills func(runtimeclient.GetSkillsRequest) []skill.SkillInfo
+	saveSkill  func(runtimeprotocol.SetSkillDisabledParams) (runtime.SetDefinitionsResult, error)
+}
+
+func (c *skillSettingsTestClient) GetSkills(_ context.Context, request *runtimeclient.GetSkillsRequest) ([]skill.SkillInfo, error) {
+	return c.listSkills(*request), nil
+}
+
+func (c *skillSettingsTestClient) SetSkillDisabled(_ context.Context, name string, disabled bool) (runtime.SetDefinitionsResult, error) {
+	return c.saveSkill(runtimeprotocol.SetSkillDisabledParams{Name: name, Disabled: disabled})
+}
+
+// TestSkillSettingsToggle 检查全局页的查询、保存、写入期间防重和失败重试。
+func TestSkillSettingsToggle(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		initialDisabled bool
+		writeErr        error
+	}{
+		{"disable", false, nil},
+		{"failed enable", true, errors.New("skill configuration is read-only")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.Language = "en"
+			win := &testUpdateWindow{updates: make(chan func(), 8)}
+			d.window = win
+			d.skillsAgent = "reviewer"
+			var reads []runtimeclient.GetSkillsRequest
+			var writes []runtimeprotocol.SetSkillDisabledParams
+			disabled := tt.initialDisabled
+			d.client = &skillSettingsTestClient{
+				listSkills: func(request runtimeclient.GetSkillsRequest) []skill.SkillInfo {
+					reads = append(reads, request)
+					return []skill.SkillInfo{{Name: "review", Disabled: disabled}}
+				},
+				saveSkill: func(request runtimeprotocol.SetSkillDisabledParams) (runtime.SetDefinitionsResult, error) {
+					writes = append(writes, request)
+					if tt.writeErr == nil {
+						disabled = request.Disabled
+					}
+					return runtime.SetDefinitionsResult{}, tt.writeErr
+				},
+			}
+			d.navigate("skills")
+			d.tasks.Wait()
+			win.dispatch()
+			tester := ui.NewTester(d.view, 1280, 820)
+			click := func() {
+				t.Helper()
+				if err := tester.Click("Enable review"); err != nil {
+					t.Fatal(err)
+				}
+				d.tasks.Wait()
+			}
+			click()
+			click()
+			wantWrite := runtimeprotocol.SetSkillDisabledParams{Name: "review", Disabled: !tt.initialDisabled}
+			if !slices.Equal(writes, []runtimeprotocol.SetSkillDisabledParams{wantWrite}) {
+				t.Fatalf("setDisabled calls while saving = %+v, want one %+v", writes, wantWrite)
+			}
+			win.dispatch()
+			d.tasks.Wait()
+			win.dispatch()
+			tester.Frame()
+			if tt.writeErr != nil {
+				if !tester.HasText(tt.writeErr.Error()) {
+					t.Fatalf("write error missing: %q", tester.Texts())
+				}
+				click()
+				if !slices.Equal(writes, []runtimeprotocol.SetSkillDisabledParams{wantWrite, wantWrite}) {
+					t.Fatalf("failed write changed the switch state: %+v", writes)
+				}
+			} else if len(reads) != 2 {
+				t.Fatalf("expected the global list to refresh after writing, reads = %+v", reads)
+			}
+			for _, request := range reads {
+				if !request.IncludeDisabled || request.AgentName != "reviewer" || request.ConversationID != "" {
+					t.Fatalf("wrong global skill/list request: %+v", request)
+				}
+			}
+		})
+	}
+}
 
 // TestProjectWriteAfterDialogDismissal 检查关闭弹窗后完成的项目改名或删除仍会更新侧栏。
 func TestProjectWriteAfterDialogDismissal(t *testing.T) {
@@ -260,30 +451,79 @@ func TestSettingsNavigation(t *testing.T) {
 	}
 }
 
-// TestGeneralSettings 检查通用页：外观分段和系统通知开关写进偏好；通知默认开启。
-func TestGeneralSettings(t *testing.T) {
-	d := testDesktop()
-	if !d.preferences.NotifyOnFinish {
-		t.Fatal("notifications are off by default")
-	}
-	d.navigate("general")
-	tester := ui.NewTester(d.view, 1280, 820)
-	tester.SetLocale("zh-Hans")
-	// 开关在设置行右端：点标题所在行靠右的位置（侧栏 241 + 页边距 24 + 内容 672 - 行内边距 12 - 半个开关 18）。
+// TestGeneralSettingsAppearance 检查下拉独立即时生效，设置落盘后可在新窗口恢复。
+func TestGeneralSettingsAppearance(t *testing.T) {
 	for _, tt := range []struct {
-		name  string
-		click func() error
-		check func() bool
+		language, locale                           string
+		modeTrigger, styleTrigger, paletteTrigger  string
+		followSystem, defaultStyle, defaultPalette string
+		dark, floating, sharp, crimson             string
 	}{
-		{"dark", func() error { return tester.Click("深色") }, func() bool { return d.preferences.Theme == "dark" }},
-		{"notification switch", func() error { return clickSettingSwitch(tester, "完成时发送系统通知") }, func() bool { return !d.preferences.NotifyOnFinish }},
+		{"en", "en", "Color mode", "Appearance style", "Color scheme", "System", "Workbench (default)", "Zed One (default)", "Dark", "Floating", "Sharp", "Crimson"},
+		{"zh-CN", "zh-Hans", "明暗模式", "外观样式", "配色方案", "跟随系统", "Zed 工作台（默认）", "Zed One（默认）", "深色", "浮卡", "Sharp", "绯红"},
 	} {
-		if err := tt.click(); err != nil {
-			t.Fatal(err)
-		}
-		if !tt.check() {
-			t.Fatalf("%s did not update the preferences: %+v", tt.name, d.preferences)
-		}
+		t.Run(tt.language, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.Language = tt.language
+			d.preferences.BodyFont = "Noto Serif"
+			d.preferences.TitleFont = kit.FontSans
+			d.preferencesPath = filepath.Join(t.TempDir(), "preferences.json")
+			delete(d.translations[tt.language], "style.sharp")
+			d.navigate("general")
+			var applied kit.Theme
+			tester := ui.NewTester(func(c *ui.Context) {
+				d.view(c)
+				applied = kit.GetTheme(c)
+			}, 1280, 820)
+			tester.SetLocale(tt.locale)
+			// 1. 更改其中一项，其他两项保留；当前窗口和重新载入的偏好一致。
+			for _, selection := range []struct {
+				trigger, option, mode, style, palette string
+			}{
+				{tt.defaultStyle, tt.floating, "system", "floating", "one"},
+				{tt.defaultPalette, tt.crimson, "system", "floating", "crimson"},
+				{tt.followSystem, tt.dark, "dark", "floating", "crimson"},
+				{tt.floating, tt.sharp, "dark", "sharp", "crimson"},
+			} {
+				if err := tester.Click(selection.trigger); err != nil {
+					t.Fatal(err)
+				}
+				if err := tester.Click(selection.option); err != nil {
+					t.Fatalf("select %s: %v; visible: %v", selection.option, err, tester.Texts())
+				}
+				tester.Frame()
+				want, _ := kit.BuildTheme(selection.style, selection.palette, selection.mode == "dark")
+				want.Typography.Font = "Noto Serif"
+				if applied != want {
+					t.Fatalf("%s did not apply %s/%s/%s", selection.option, selection.style, selection.palette, selection.mode)
+				}
+				reloaded := Desktop{preferencesPath: d.preferencesPath}
+				if err := reloaded.loadPreferences(); err != nil {
+					t.Fatal(err)
+				}
+				if p := reloaded.preferences; p.Style != selection.style || p.Palette != selection.palette || p.Language != tt.language || p.Theme != selection.mode {
+					t.Fatalf("reloaded style=%q palette=%q language=%q mode=%q", p.Style, p.Palette, p.Language, p.Theme)
+				}
+			}
+			// 2. 恢复三个外观项和字体，不改语言及通知。
+			for _, label := range []string{tt.modeTrigger, tt.styleTrigger, tt.paletteTrigger} {
+				if _, found := tester.Find(label); !found {
+					t.Fatalf("missing setting %q", label)
+				}
+			}
+			if err := tester.Click(d.t("restore")); err != nil {
+				t.Fatal(err)
+			}
+			reloaded := Desktop{preferencesPath: d.preferencesPath}
+			if err := reloaded.loadPreferences(); err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range []preferences{d.preferences, reloaded.preferences} {
+				if p.Style != "workbench" || p.Palette != "one" || p.Theme != "system" || p.BodyFont != "" || p.TitleFont != "" || p.Language != tt.language || !p.NotifyOnFinish {
+					t.Fatalf("restored preferences = %+v", p)
+				}
+			}
+		})
 	}
 }
 
@@ -309,6 +549,15 @@ func TestGeneralSettingsControls(t *testing.T) {
 			}
 			if _, found := tester.Find(tt.removed); found {
 				t.Fatalf("removed setting is still available: %q", tt.removed)
+			}
+			if !d.preferences.NotifyOnFinish {
+				t.Fatal("notifications are off by default")
+			}
+			if err := clickSettingSwitch(tester, tt.notification); err != nil {
+				t.Fatal(err)
+			}
+			if d.preferences.NotifyOnFinish {
+				t.Fatal("click did not turn off notifications")
 			}
 		})
 	}
@@ -352,42 +601,97 @@ func TestExecutorSettingsSource(t *testing.T) {
 	}
 }
 
-// TestSettingsItems 检查 Executor、Hook、Skill 页：一项一行，点开才显示详情，原始数据默认收起。
+// TestSettingsItems 检查 Executor、Hook、Skill 页的详情高度过渡及独立的原始数据开关。
 func TestSettingsItems(t *testing.T) {
 	for _, tt := range []struct {
 		page    string
 		prepare func(d *Desktop)
+		view    func(d *Desktop, c *ui.Context)
 		row     string
 		detail  string
 	}{
 		{"executors", func(d *Desktop) {
 			d.executors = []conversation.ExecutorDetails{{ID: "sandbox", Description: "第二个执行器", WorkspaceDirectory: "/work/sandbox"}}
-		}, "sandbox", "/work/sandbox"},
+		}, (*Desktop).executorsSettingsView, "sandbox", "/work/sandbox"},
 		{"hooks", func(d *Desktop) {
 			d.hooks = []*hook.HookInfo{{Key: "k", Event: "pre_tool_use", Matcher: "bash", Handler: "echo hi", TimeoutSeconds: 5, SourcePath: "/etc/hook.yaml"}}
-		}, "pre_tool_use", "/etc/hook.yaml"},
+		}, (*Desktop).hooksSettingsView, "pre_tool_use", "/etc/hook.yaml"},
 		{"skills", func(d *Desktop) {
 			d.configuredSkills = []skill.SkillInfo{{Name: "review", Description: "审查代码", Path: "/skills/review/SKILL.md", Executor: "local"}}
-		}, "review", "/skills/review/SKILL.md"},
+		}, (*Desktop).skillsSettingsView, "review", "/skills/review/SKILL.md"},
 	} {
 		t.Run(tt.page, func(t *testing.T) {
-			d := testDesktop()
-			d.page = tt.page
-			tt.prepare(d)
-			tester := ui.NewTester(d.view, 1280, 820)
-			tester.SetLocale("zh-Hans")
-			if tester.HasText(tt.detail) || tester.HasText("原始数据") {
-				t.Fatalf("details shown before the row is opened: %q", tester.Texts())
-			}
-			if err := tester.Click(tt.row); err != nil {
-				t.Fatal(err)
-			}
-			tester.Frame()
-			if !tester.HasText(tt.detail) || !tester.HasText("原始数据") {
-				t.Fatalf("details missing after opening the row: %q", tester.Texts())
-			}
-			if tester.HasText("\"name\"") && tt.page == "skills" {
-				t.Fatal("raw data is expanded by default")
+			for _, motion := range []struct {
+				name    string
+				reduced bool
+			}{{"default motion", false}, {"reduced motion", true}} {
+				t.Run(motion.name, func(t *testing.T) {
+					d := testDesktop()
+					d.preferences.Language = "en"
+					d.page = tt.page
+					tt.prepare(d)
+					tester := ui.NewTester(func(c *ui.Context) {
+						d.applyAppearance(c)
+						ui.Column(c).FillWidth().Children(func() {
+							tt.view(d, c)
+							ui.Box(c).Height(12).Label("After settings items")
+						})
+					}, 900, 820)
+					tester.SetPreferences(ui.Preferences{ReduceMotion: motion.reduced})
+					afterItemsY := func() float32 {
+						t.Helper()
+						bounds, ok := tester.Find("After settings items")
+						if !ok {
+							t.Fatal("设置列表下方没有空间")
+						}
+						return bounds.Y
+					}
+					click := func(label string) {
+						t.Helper()
+						if err := tester.Click(label); err != nil {
+							t.Fatal(err)
+						}
+					}
+					closedY := afterItemsY()
+					if tester.HasText(tt.detail) || tester.HasText("Raw data") {
+						t.Fatal("设置详情应默认收起")
+					}
+					click(tt.row)
+					if !motion.reduced {
+						tester.Advance(50 * time.Millisecond)
+					}
+					openingY := afterItemsY()
+					tester.Advance(time.Second)
+					fullY := afterItemsY()
+					if fullY <= closedY || motion.reduced && openingY != fullY || !motion.reduced && (openingY <= closedY || openingY >= fullY) {
+						t.Fatalf("详情展开：收起 Y=%v，中途 Y=%v，展开 Y=%v", closedY, openingY, fullY)
+					}
+					if !tester.HasText(tt.detail) || !tester.HasText("Raw data") || tester.HasText("Copy JSON") {
+						t.Fatalf("展开详情后应显示资料，原始数据仍收起：%q", tester.Texts())
+					}
+					click("Raw data")
+					tester.Advance(time.Second)
+					if !tester.HasText("Copy JSON") || !tester.HasText(tt.detail) {
+						t.Fatal("原始数据应在保持外层详情展开时显示")
+					}
+					withRawY := afterItemsY()
+					click(tt.row)
+					if !motion.reduced {
+						tester.Advance(35 * time.Millisecond)
+					}
+					if closingY := afterItemsY(); motion.reduced && closingY != closedY || !motion.reduced && (closingY <= closedY || closingY >= withRawY) {
+						t.Fatalf("详情收起：起点 Y=%v，中途 Y=%v，终点 Y=%v", withRawY, closingY, closedY)
+					}
+					tester.Advance(time.Second)
+					if afterItemsY() != closedY || tester.HasText("Raw data") || tester.HasText(tt.detail) {
+						t.Fatal("外层收起后详情不应占用高度")
+					}
+					click(tt.row)
+					tester.Advance(time.Second)
+					if !tester.HasText("Copy JSON") {
+						t.Fatal("重新展开外层后丢失原始数据的展开状态")
+					}
+				})
 			}
 		})
 	}

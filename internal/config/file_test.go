@@ -24,6 +24,223 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
 )
 
+func TestSetSkillDisabled(t *testing.T) {
+	const unrelated = "# settings header\nskills:\n  directory: custom-skills # shared location\n"
+	for _, tt := range []struct {
+		name         string
+		original     string
+		skillName    string
+		isDisabled   bool
+		wantChanged  bool
+		wantDisabled []string
+		wantComments []string
+		wantError    string
+	}{
+		{
+			name:      "enabling an unconfigured skill does not create a file",
+			skillName: "pdf",
+		},
+		{
+			name:         "disabling an unknown skill creates the list",
+			skillName:    "unknown-skill",
+			isDisabled:   true,
+			wantChanged:  true,
+			wantDisabled: []string{"unknown-skill"},
+		},
+		{
+			name:         "preserves a comment-only file",
+			original:     "# settings header",
+			skillName:    "pdf",
+			isDisabled:   true,
+			wantChanged:  true,
+			wantDisabled: []string{"pdf"},
+			wantComments: []string{"# settings header"},
+		},
+		{
+			name:       "rejects multiple documents without rewriting the file",
+			original:   unrelated + "---\nserver: {}\n",
+			skillName:  "pdf",
+			isDisabled: true,
+			wantError:  "expected one YAML document",
+		},
+		{
+			name:         "sorts and deduplicates an unchanged toggle",
+			original:     unrelated + "  disabled: [z, 'review:check', a, z]\n",
+			skillName:    "z",
+			isDisabled:   true,
+			wantChanged:  true,
+			wantDisabled: []string{"a", "review:check", "z"},
+			wantComments: []string{"# settings header", "# shared location"},
+		},
+		{
+			name:         "matches the complete plugin-prefixed name",
+			original:     unrelated + "  disabled: [check, 'other:check', 'review:check']\n",
+			skillName:    "review:check",
+			wantChanged:  true,
+			wantDisabled: []string{"check", "other:check"},
+			wantComments: []string{"# settings header", "# shared location"},
+		},
+		{
+			name:         "enabling the last skill removes the key",
+			original:     unrelated + "  disabled: [pdf]\n",
+			skillName:    "pdf",
+			wantChanged:  true,
+			wantComments: []string{"# settings header", "# shared location"},
+		},
+		{
+			name:         "preserves an independent section footer when removing the last skill",
+			original:     "skills:\n  directory: skills\n  disabled:\n    - pdf\n  # independent section footer\n\nserver: {}\n",
+			skillName:    "pdf",
+			wantChanged:  true,
+			wantComments: []string{"  # independent section footer\n"},
+		},
+		{
+			name:        "enables a skill by the aliased scalar name",
+			original:    "skills:\n  directory: &dir pdf\n  disabled: [*dir]\n",
+			skillName:   "pdf",
+			wantChanged: true,
+		},
+		{
+			name:         "sorts and deduplicates by the aliased scalar name",
+			original:     "skills:\n  directory: &dir pdf\n  disabled: [*dir, docx, pdf]\n",
+			skillName:    "pdf",
+			isDisabled:   true,
+			wantChanged:  true,
+			wantDisabled: []string{"docx", "pdf"},
+		},
+		{
+			name:        "removes an explicitly empty list",
+			original:    unrelated + "  disabled: []\n",
+			skillName:   "pdf",
+			wantChanged: true,
+		},
+		{
+			name:         "does not rewrite an already canonical list",
+			original:     unrelated + "  disabled:  [a, pdf] # existing list\n",
+			skillName:    "pdf",
+			isDisabled:   true,
+			wantDisabled: []string{"a", "pdf"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			path := filepath.Join(home, "config.yaml")
+			if tt.original != "" {
+				writeDefinitionFiles(t, home, map[string]string{"config.yaml": tt.original})
+			}
+			opt := &config.LoadConfigOpt{
+				Home: home,
+				Path: path,
+			}
+			changed, err := config.SetSkillDisabled(opt, tt.skillName, tt.isDisabled)
+			if tt.wantError != "" {
+				if changed || err == nil || !strings.Contains(err.Error(), tt.wantError) {
+					t.Fatalf("SetSkillDisabled = %v, %v; want false and %q", changed, err, tt.wantError)
+				}
+				content, err := os.ReadFile(path)
+				if err != nil || string(content) != tt.original {
+					t.Fatalf("config = %q, %v; want original %q", content, err, tt.original)
+				}
+				return
+			}
+			if err != nil || changed != tt.wantChanged {
+				t.Fatalf("SetSkillDisabled = %v, %v; want %v, nil", changed, err, tt.wantChanged)
+			}
+			content, err := os.ReadFile(path)
+			if !tt.wantChanged && tt.original == "" {
+				if !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("config file = %q, %v; want no file", content, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tt.wantChanged && string(content) != tt.original {
+				t.Fatalf("unchanged config was rewritten: %q", content)
+			}
+			if len(tt.wantDisabled) == 0 && strings.Contains(string(content), "disabled:") {
+				t.Fatalf("config still contains an empty disabled key: %q", content)
+			}
+			for _, comment := range tt.wantComments {
+				if !strings.Contains(string(content), comment) {
+					t.Errorf("config %q lost comment %q", content, comment)
+				}
+			}
+			cfg, err := config.LoadConfig(opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(cfg.Skills.Disabled, tt.wantDisabled) {
+				t.Errorf("disabled skills = %v, want %v", cfg.Skills.Disabled, tt.wantDisabled)
+			}
+			if strings.HasPrefix(tt.original, unrelated) && cfg.Skills.Directory != filepath.Join(home, "custom-skills") {
+				t.Errorf("skills directory changed: %q", cfg.Skills.Directory)
+			}
+		})
+	}
+}
+
+func TestConfigFilesSetSkillDisabled(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		original     string
+		wantAssembly bool
+	}{
+		{
+			name:         "returns reloaded definitions",
+			original:     "skills:\n  disabled: [pdf]\n",
+			wantAssembly: true,
+		},
+		{
+			name:     "restores original bytes on assembly failure",
+			original: "# custom formatting\nskills: {disabled:  [pdf]}\n",
+		},
+		{name: "removes the new file on assembly failure"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			path := filepath.Join(home, "custom.yaml")
+			fixture := map[string]string{}
+			if tt.original != "" {
+				fixture["custom.yaml"] = tt.original
+			}
+			if !tt.wantAssembly {
+				fixture["skills/bad/SKILL.md"] = "no frontmatter\n"
+			}
+			writeDefinitionFiles(t, home, fixture)
+			opt := &config.LoadConfigOpt{
+				Home: home,
+				Path: path,
+			}
+			if _, err := config.LoadConfig(opt); err != nil {
+				t.Fatalf("LoadConfig must succeed before assembling definitions: %v", err)
+			}
+			definitions, err := config.NewConfigFiles(opt).SetSkillDisabled(t.Context(), "review:check", true)
+			if tt.wantAssembly {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if want := []string{"pdf", "review:check"}; !slices.Equal(definitions.DisabledSkillNames, want) {
+					t.Fatalf("disabled skill names = %v, want %v", definitions.DisabledSkillNames, want)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "frontmatter") || definitions != nil {
+				t.Fatalf("SetSkillDisabled = %v, %v; want an assembly error", definitions, err)
+			}
+			content, err := os.ReadFile(path)
+			if tt.original == "" {
+				if !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("config file = %q, %v; want no file", content, err)
+				}
+			} else if err != nil || string(content) != tt.original {
+				t.Fatalf("config after failed assembly = %q, %v; want %q", content, err, tt.original)
+			}
+		})
+	}
+}
+
 func TestReloadKeepsServeMemoryDirectory(t *testing.T) {
 	for _, tc := range []struct{ initial, reloaded string }{
 		{initial: "A", reloaded: "B"},

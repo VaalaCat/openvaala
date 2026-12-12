@@ -2,14 +2,17 @@ package world
 
 import (
 	"bytes"
+	"compress/flate"
 	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"encoding/binary"
 	"encoding/json"
 	"io"
+	"math/rand/v2"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -154,8 +157,8 @@ func TestWorldChannelFrameLimit(t *testing.T) {
 				message = bytes.Repeat([]byte{0xaf}, 32<<20)
 				sendErr := make(chan error, 1)
 				a.alterWrite = func(frame []byte) {
-					if len(frame) != (32<<20)+24 {
-						t.Errorf("frame size %d", len(frame))
+					if len(frame) >= len(message) {
+						t.Errorf("compressed frame should be smaller, got %d", len(frame))
 					}
 				}
 				go func() { sendErr <- dial.WriteMessage(ctx, message) }()
@@ -183,7 +186,7 @@ func TestWorldChannelFrameLimit(t *testing.T) {
 				t.Fatal(err)
 			}
 			frame := <-b.in
-			if len(frame) != 8+len(message)+16 || bytes.Contains(frame, message) {
+			if len(frame) != 8+1+len(message)+16 || bytes.Contains(frame, message) {
 				t.Fatalf("unexpected encrypted frame: %x", frame)
 			}
 			receiver := accept.channel
@@ -226,10 +229,70 @@ func TestWorldChannelFrameLimit(t *testing.T) {
 	}
 }
 
+func TestWorldChannelCompression(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		size       int
+		random     bool
+		compressed bool
+	}{
+		{"threshold", 16 << 10, false, false},
+		{"compressible", 16<<10 + 1, false, true},
+		{"incompressible", 16<<10 + 1, true, false},
+		{"decompressed over limit", 32<<20 + 1, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			a, b := testTransportPair()
+			defer a.Close()
+			peer := testNodeIdentity(t)
+			accepted := make(chan AcceptedChannel, 1)
+			go func() { channel, _ := AcceptSecureChannel(ctx, b, peer); accepted <- channel }()
+			dial, err := DialSecureChannel(ctx, a, nil, peer.SignPublic, ChannelPurposeRPC)
+			accept := <-accepted
+			if err != nil || accept.Channel == nil {
+				t.Fatalf("handshake: %v", err)
+			}
+			message := bytes.Repeat([]byte{'a'}, tc.size)
+			if tc.random {
+				stream := rand.NewChaCha8([32]byte{1})
+				_, _ = stream.Read(message)
+			}
+			if tc.size > 32<<20 {
+				// 接收端拒绝对端发来的合法密文，哪怕压缩帧本身远小于上限。
+				var encoded bytes.Buffer
+				encoded.WriteByte(1)
+				writer, _ := flate.NewWriter(&encoded, flate.BestSpeed)
+				_, _ = writer.Write(message)
+				_ = writer.Close()
+				channel := dial.(*secureChannelImpl)
+				nonce := channelNonce(1)
+				b.in <- channel.sendCipher.Seal(bytes.Clone(nonce[4:]), nonce[:], encoded.Bytes(), channel.channelID)
+				if _, err := accept.Channel.ReadMessage(ctx); err == nil || !strings.Contains(err.Error(), "decompressed world message exceeds") {
+					t.Fatalf("oversized payload: %v", err)
+				}
+				return
+			}
+			if err := dial.WriteMessage(ctx, message); err != nil {
+				t.Fatal(err)
+			}
+			frame := <-b.in
+			if got := len(frame) < len(message)+25; got != tc.compressed {
+				t.Fatalf("frame length %d, compressed = %v, want %v", len(frame), got, tc.compressed)
+			}
+			b.in <- frame
+			if got, err := accept.Channel.ReadMessage(ctx); err != nil || !bytes.Equal(got, message) {
+				t.Fatalf("message length %d: %v", len(got), err)
+			}
+		})
+	}
+}
+
 func TestSecureChannelHandshakeTamper(t *testing.T) {
 	// 1. 检查用途、身份标志和响应密钥均受握手验证。
 	alice, bob := testNodeIdentity(t), testNodeIdentity(t)
-	for _, side := range []string{"hello", "ready", "purpose", "anonymous world", "unknown flag"} {
+	for _, side := range []string{"hello", "ready", "purpose", "anonymous world", "unknown flag", "old version"} {
 		t.Run(side, func(t *testing.T) {
 			// 1. 转发握手帧时改变已签名的一个字节。
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -242,6 +305,8 @@ func TestSecureChannelHandshakeTamper(t *testing.T) {
 			}
 			identity, purpose := &alice, ChannelPurposeWorld
 			switch side {
+			case "old version":
+				sender.alterWrite = func(frame []byte) { frame[0] = 2 }
 			case "anonymous world":
 				identity, purpose = nil, ChannelPurposeRPC
 				sender.alterWrite = func(frame []byte) { frame[1] = 1 }
@@ -262,6 +327,9 @@ func TestSecureChannelHandshakeTamper(t *testing.T) {
 			err := <-acceptErr
 			if dialErr == nil || (side != "ready" && err == nil) || ctx.Err() != nil {
 				t.Fatalf("dial=%v accept=%v context=%v", dialErr, err, ctx.Err())
+			}
+			if side == "old version" && !strings.Contains(err.Error(), "version mismatch: got v2, want v3") {
+				t.Fatalf("version rejection = %v", err)
 			}
 			select {
 			case <-a.done:
@@ -291,7 +359,7 @@ func TestWorldChannelVectors(t *testing.T) {
 			AcceptFrame     []byte         `json:"accept_frame"`
 		} `json:"cases"`
 	}
-	data, err := os.ReadFile("testdata/channel-v2.json")
+	data, err := os.ReadFile("testdata/channel-v3.json")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -32,7 +32,7 @@ func TestProcessGroupToolImages(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
 			preview := &defs.ImageContent{DataURL: "data:image/png;base64,fixture", Alt: "tool image preview"}
-			d.images[preview.DataURL] = &imageResource{Source: ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 16, 16)))}
+			d.images[imageResourceKey{url: preview.DataURL}] = &imageResource{Source: ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 16, 16)))}
 			if tt.paired {
 				d.getSelectedSessionTab().items = append(d.getSelectedSessionTab().items, viewItem{Item: &defs.Item{ID: "call", TurnID: "turn", Kind: defs.ItemToolCall, ToolCall: &defs.ToolCall{CallID: "call", Name: "read_file"}}})
 			}

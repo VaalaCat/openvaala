@@ -581,7 +581,7 @@ func (n *worldNodeImpl) dialPeer(ctx context.Context, to Address) *peerChannel {
 			key, entries = member.PublicKey, member.Entries
 		}
 		if err == nil {
-			channel, _, err = n.peerDialer.DialPeer(link.ctx, to.NodeAddress(), key, entries, &n.opt.Identity, ChannelPurposeWorld)
+			channel, _, err = n.peerDialer.DialPeer(link.ctx, RemoteAccessTarget{Name: to.NodeAddress(), PublicKey: key, Entries: entries}, &n.opt.Identity, ChannelPurposeWorld)
 		}
 		if !n.post(link.ctx, channelNegotiated{link: link, secure: channel, peerKey: key, err: err}) && channel != nil {
 			channel.Close()

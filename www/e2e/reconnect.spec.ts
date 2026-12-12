@@ -1,6 +1,7 @@
 import { hostname } from "node:os"
 import {
   captureExternalUI,
+  chooseDefaultWorkLocation,
   chooseExternalModel,
   expect,
   getComposer,
@@ -64,18 +65,20 @@ test("manual_reconnect_preserves_content_and_draft", async ({
     page.getByRole("menuitem", { name: "重连", exact: true })
   ).toHaveCount(0)
   const manage = page.getByRole("menuitem", { name: "管理服务器…" })
-  const [nameX, manageX] = await selectedServer
-    .or(manage)
-    .evaluateAll((items) =>
-      items.map((item) => {
-        const range = document.createRange()
-        range.selectNodeContents(
-          document.createTreeWalker(item, NodeFilter.SHOW_TEXT).nextNode()!
-        )
-        return range.getBoundingClientRect().x
-      })
+  const selectedDot = selectedServer.locator('[data-slot="status-dot"]')
+  const headerDot = control.locator('[data-slot="status-dot"]')
+  await expect(selectedDot).toHaveCSS(
+    "background-color",
+    await headerDot.evaluate(
+      (element) => getComputedStyle(element).backgroundColor
     )
-  expect(nameX).toBe(manageX)
+  )
+  const manageTextX = await manage.evaluate((element) => {
+    const range = document.createRange()
+    range.selectNodeContents(element)
+    return range.getBoundingClientRect().x
+  })
+  expect((await selectedDot.boundingBox())!.x).toBe(manageTextX)
   await selectedServer.focus()
   await selectedServer.press("Enter")
   await expect(selectedServer).toBeDisabled()
@@ -114,6 +117,67 @@ test("manual_reconnect_preserves_content_and_draft", async ({
   await expect(control).toBeVisible()
   await expect(control).toHaveCSS("height", "32px")
 })
+
+for (const firstMessage of [true, false]) {
+  test(`retry uses the same input ID after losing the ${firstMessage ? "first" : "next"} reply`, async ({
+    page,
+    fixture,
+  }) => {
+    const submittedInputIDs: string[] = []
+    let loseReply = false
+    await page.routeWebSocket(/\/api\/v1\/openvaala/, (socket) => {
+      const server = socket.connectToServer()
+      let replyToDrop: number | undefined
+      socket.onMessage((message) => {
+        const { id, method, params } = JSON.parse(String(message))
+        if (method === "conversation/submitInput") {
+          submittedInputIDs.push(params.input_id)
+          if (loseReply) replyToDrop = id
+        }
+        server.send(message)
+      })
+      server.onMessage((message) => {
+        if (
+          replyToDrop !== undefined &&
+          JSON.parse(String(message)).id === replyToDrop
+        ) {
+          loseReply = false
+          void socket.close()
+        } else socket.send(message)
+      })
+    })
+    await fixture.openApp(page)
+    if (firstMessage) await chooseDefaultWorkLocation(page)
+    else await startConversation(page, "已有对话")
+    submittedInputIDs.length = 0
+
+    // 1. 请求照常到达 Runtime，只丢回复；客户端保留草稿并且不自动重发。
+    const text = "已经到达但回复遗失的输入"
+    loseReply = true
+    await getComposer(page).fill(text)
+    await getComposer(page).press("Enter")
+    await expect(
+      page.getByText("结果未确认，请核对最新对话后再决定是否重发。")
+    ).toBeVisible()
+    await expect(page).toHaveURL(/\/c\/[^/]+$/)
+    await expect(getComposer(page)).toHaveValue(text)
+    const sendButton = page.getByRole("button", { name: "发送", exact: true })
+    await expect(sendButton).toBeEnabled()
+    expect(submittedInputIDs).toHaveLength(1)
+    expect(submittedInputIDs[0]).toBeTruthy()
+
+    // 2. 手动重发仍使用原编号，服务端只保留一条消息。
+    await sendButton.click()
+    await expect(getComposer(page)).toHaveValue("")
+    expect(submittedInputIDs).toEqual([
+      submittedInputIDs[0],
+      submittedInputIDs[0],
+    ])
+    await expect(
+      getMessages(page).getByText(text, { exact: true })
+    ).toHaveCount(1)
+  })
+}
 
 test("context_usage_restores_before_first_new_response_after_restart", async ({
   page,

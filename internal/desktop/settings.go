@@ -13,6 +13,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
+	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -87,7 +88,7 @@ func (d *Desktop) loadSettingsPage(page string) {
 		d.loadExecutorConfigs()
 		d.loadSSHConfigHosts()
 	case "hooks", "skills":
-		d.loadReadOnlySettings(page)
+		d.loadHooksOrSkills(page)
 	}
 }
 
@@ -102,15 +103,24 @@ func (d *Desktop) settingsNavView(c *ui.Context) {
 	t := kit.GetTheme(c)
 	icons := map[string]*ui.SVG{"general": kit.IconSettings, "providers": kit.IconServerCog, "agents": kit.IconBot, "executors": kit.IconTerminal, "hooks": kit.IconWebhook, "skills": kit.IconBookOpen, "world": kit.IconServerCog}
 	ui.Column(c).Fill().Gap(0).Children(func() {
-		kit.PanelTopBar(c, func() ui.Element {
-			return kit.HeaderWith(c, d.t("settings"), kit.HeaderOpt{Inset: t.Space(1), Leading: func() {
-				if kit.IconButtonTip(c.Key("settings-back"), kit.IconChevronLeft, d.t("settings.back")).Clicked() {
+		header := func() ui.Element {
+			return ui.Row(c).Padding(0, t.Space(3)).Gap(t.Space(2)).AlignItems(ui.Center).Children(func() {
+				back := d.t("settings.back")
+				if kit.IconButtonWith(c.Key("settings-back"), kit.IconChevronLeft, back, kit.IconButtonOpt{Size: kit.IconButtonCompact, Tooltip: back}).Clicked() {
+					closeInNavigate := t.Style.ChromeStyle == kit.ChromeStyleMinimal && d.sidebarDrawerOpenedBySettings
 					d.navigate("")
-					d.closeSidebarDrawer()
+					if !closeInNavigate {
+						d.closeSidebarDrawer()
+					}
 				}
 				t.TextRole(ui.Text(c, d.t("settings")).SingleLine().Shrink(1), kit.TextUI)
-			}}, nil)
-		})
+			})
+		}
+		if t.Style.WorkspaceStyle == kit.WorkspaceStyleIsland {
+			header().Height(t.Metrics.TabBarHeight).Shrink(0)
+		} else {
+			kit.PanelTopBar(c, header)
+		}
 		// 2. 每个页面一行，与对话侧栏共用整宽列表样式。
 		panelListViewport(ui.Scroll(c.Key("settings-nav-list")), 0).Gap(0).Children(func() {
 			for _, page := range settingsPages {
@@ -282,7 +292,7 @@ func (d *Desktop) settingsActionsView(c *ui.Context, apply, revert *bool) {
 		}
 	}
 	// 3. World 通过保存并重启应用设置，其他页提供重载配置。
-	if d.page != "world" && kit.Button(c, d.t("reload.configuration")).Disabled(d.client == nil).Clicked() {
+	if d.page != "world" && kit.GhostButton(c, d.t("reload.configuration")).Disabled(d.client == nil).Clicked() {
 		d.reloadConfiguration()
 	}
 }
@@ -373,22 +383,36 @@ func (d *Desktop) keyValueSection(c *ui.Context, title string, rows *[]*keyValue
 
 // generalSettingsView 绘制通用设置，即时应用并保存偏好。
 func (d *Desktop) generalSettingsView(c *ui.Context) {
-	// 1. 主题：外观分段、配色下拉；默认配色标「默认」。
+	// 1. 分别选择明暗、样式和配色；标记默认样式和配色。
 	before := d.preferences
-	themes := []string{"system", "light", "dark"}
 	kit.SettingSection(c, d.t("settings.theme"), func() {
 		kit.SettingRow(c, d.t("appearance"), d.t("appearance.hint"), func() {
-			selected := slices.Index(themes, d.preferences.Theme)
-			previous := selected
-			kit.Segmented(c.Key("appearance"), &selected, []string{d.t("system"), d.t("light"), d.t("dark")}).Label(d.t("appearance"))
-			if selected != previous {
-				d.preferences.Theme = themes[selected]
+			options := selectOptions([]string{"system", "light", "dark"}, []string{d.t("system"), d.t("light"), d.t("dark")})
+			d.settingSelectView(c, "appearance", d.t("appearance"), &d.preferences.Theme, kit.SelectOpt{Options: options})
+		})
+		kit.SettingRow(c, d.t("style"), d.t("style.hint"), func() {
+			presets := kit.StylePresets()
+			options := make([]kit.SelectOption, 0, len(presets))
+			for _, preset := range presets {
+				label := cmp.Or(d.translations[d.preferences.Language]["style."+preset.ID], preset.Name)
+				if preset.ID == defaultStyle {
+					label = fmt.Sprintf(d.t("default.marker"), label)
+				}
+				options = append(options, kit.SelectOption{Value: preset.ID, Label: label})
 			}
+			d.settingSelectView(c, "style", d.t("style"), &d.preferences.Style, kit.SelectOpt{Options: options})
 		})
 		kit.SettingRow(c, d.t("palette"), d.t("palette.hint"), func() {
-			palettes := []string{"zed", "stone", "blue"}
-			labels := []string{fmt.Sprintf(d.t("default.marker"), d.t("palette.zed")), d.t("palette.stone"), d.t("palette.blue")}
-			d.settingSelectView(c, "palette", d.t("palette"), &d.preferences.Palette, kit.SelectOpt{Options: selectOptions(palettes, labels)})
+			presets := kit.PalettePresets()
+			options := make([]kit.SelectOption, 0, len(presets))
+			for _, preset := range presets {
+				label := cmp.Or(d.translations[d.preferences.Language]["palette."+preset.ID], preset.Name)
+				if preset.ID == defaultPalette {
+					label = fmt.Sprintf(d.t("default.marker"), label)
+				}
+				options = append(options, kit.SelectOption{Value: preset.ID, Label: label})
+			}
+			d.settingSelectView(c, "palette", d.t("palette"), &d.preferences.Palette, kit.SelectOpt{Options: options})
 		})
 	})
 	// 2. 界面：字体和恢复默认。
@@ -405,10 +429,10 @@ func (d *Desktop) generalSettingsView(c *ui.Context) {
 			if kit.Button(c, d.t("restore")).Label(d.t("restore.appearance.defaults")).Clicked() {
 				defaults := defaultPreferences()
 				d.preferences.Theme = defaults.Theme
+				d.preferences.Style = defaults.Style
 				d.preferences.Palette = defaults.Palette
 				d.preferences.BodyFont = ""
 				d.preferences.TitleFont = ""
-				d.preferencesBroken = false
 			}
 		})
 	})
@@ -445,7 +469,7 @@ func (d *Desktop) generalSettingsView(c *ui.Context) {
 		kit.RowDescription(c, d.t("settings.process.aggregation.hint"))
 	})
 	// 5. 保存这次改动。
-	if before.Theme != d.preferences.Theme || before.Palette != d.preferences.Palette || before.BodyFont != d.preferences.BodyFont || before.TitleFont != d.preferences.TitleFont || before.Language != d.preferences.Language || before.NotifyOnFinish != d.preferences.NotifyOnFinish || before.ProcessAggregation != d.preferences.ProcessAggregation {
+	if before.Theme != d.preferences.Theme || before.Style != d.preferences.Style || before.Palette != d.preferences.Palette || before.BodyFont != d.preferences.BodyFont || before.TitleFont != d.preferences.TitleFont || before.Language != d.preferences.Language || before.NotifyOnFinish != d.preferences.NotifyOnFinish || before.ProcessAggregation != d.preferences.ProcessAggregation {
 		d.installMenu()
 		if err := d.savePreferences(); err != nil {
 			d.showToast(kit.ToastOpt{Title: d.t("preferences.were.not.saved"), Description: err.Error(), Kind: kit.ToastError})
@@ -453,8 +477,8 @@ func (d *Desktop) generalSettingsView(c *ui.Context) {
 	}
 }
 
-// settingsItemView 绘制一条可展开的设置项：一行 ListRow（名称、来源徽标、说明），点开显示 details。
-func (d *Desktop) settingsItemView(c *ui.Context, key, title, description, source string, raw any, details func()) {
+// settingsItemView 绘制一条可展开的设置项及其行尾控件。
+func (d *Desktop) settingsItemView(c *ui.Context, key, title, description, source string, raw any, muted bool, control, details func()) {
 	if d.settingsExpanded == nil {
 		d.settingsExpanded = make(map[string]bool)
 	}
@@ -467,23 +491,39 @@ func (d *Desktop) settingsItemView(c *ui.Context, key, title, description, sourc
 		chevron = kit.IconChevronDown
 	}
 	ui.Column(c.Key(key)).Gap(0).Children(func() {
-		row := kit.ListRow(c, kit.ListRowOpt{Icon: chevron, Title: title, Description: getSingleLine(description), Trailing: func() {
-			if source != "" {
-				kit.Badge(c, source, kit.BadgeNeutral)
-			}
-		}}).FillWidth().Label(title)
-		if row.Clicked() {
-			d.settingsExpanded[expandedKey] = !expanded
+		item := ui.Row(c).FillWidth().Gap(t.Space(2)).AlignItems(ui.Center)
+		if control != nil {
+			item.Padding(0, t.Space(3), 0, 0)
 		}
+		item.Children(func() {
+			row := kit.ListRow(c, kit.ListRowOpt{Icon: chevron, Title: title, Description: getSingleLine(description), Trailing: func() {
+				if source != "" {
+					kit.Badge(c, source, kit.BadgeNeutral)
+				}
+			}}).Grow(1).Shrink(1).MinWidth(0).Label(title).Expanded(expanded)
+			if control != nil {
+				row.Clip()
+			}
+			if muted {
+				row.Opacity(.6)
+			}
+			if row.Clicked() {
+				expanded = !expanded
+				d.settingsExpanded[expandedKey] = expanded
+			}
+			if control != nil {
+				control()
+			}
+		})
 		// 2. 详情缩进到标题的文字起点：行首 12 + 图标位 16 + 间距 8。
-		if expanded {
+		kit.DisclosureBody(c, expanded, func() {
 			ui.Column(c).Gap(t.Space(2)).Padding(t.Space(1), t.Space(3), t.Space(3), t.Space(9)).Background(t.Colors.Editor).Children(func() {
 				details()
 				open := d.settingsExpanded["settings-raw:"+key]
 				kit.Disclosure(c, d.t("raw.data"), &open, func() { d.jsonView(c, "raw:"+key, title, raw, kit.JSONOpt{}) })
 				d.settingsExpanded["settings-raw:"+key] = open
 			})
-		}
+		})
 	})
 }
 
@@ -498,7 +538,7 @@ func (d *Desktop) hooksSettingsView(c *ui.Context) {
 	kit.SettingSection(c, d.t("settings.hooks"), func() {
 		for index, info := range d.hooks {
 			source := cmp.Or(info.PluginName, "config.yaml")
-			d.settingsItemView(c, fmt.Sprintf("hook:%d:%s", index, info.Key), string(info.Event), info.Handler, source, info, func() {
+			d.settingsItemView(c, fmt.Sprintf("hook:%d:%s", index, info.Key), string(info.Event), info.Handler, source, info, false, nil, func() {
 				facts := []kit.Fact{{Label: d.t("hook.event"), Value: string(info.Event)}}
 				if info.Matcher != "" {
 					facts = append(facts, kit.Fact{Label: d.t("hook.matcher"), Value: info.Matcher})
@@ -525,7 +565,7 @@ func (d *Desktop) getSkillsAgent() string {
 	return "default"
 }
 
-// skillsSettingsView 列出所选 Agent 可用的 Skill：名称、Executor 徽标、描述，点开看路径。
+// skillsSettingsView 绘制 Agent 筛选和对应的 Skill 开关及详情。
 func (d *Desktop) skillsSettingsView(c *ui.Context) {
 	// 1. 有 Agent 列表时可以按 Agent 筛选。
 	if len(d.agents) > 0 {
@@ -538,7 +578,7 @@ func (d *Desktop) skillsSettingsView(c *ui.Context) {
 				agent := d.getSkillsAgent()
 				if d.settingSelectView(c, "skills-agent", d.t("agent"), &agent, kit.SelectOpt{Options: selectOptions(names, names), Searchable: true, SearchPlaceholder: d.t("filter.agents")}) {
 					d.skillsAgent = agent
-					d.loadReadOnlySettings("skills")
+					d.loadHooksOrSkills("skills")
 				}
 			})
 		})
@@ -550,15 +590,17 @@ func (d *Desktop) skillsSettingsView(c *ui.Context) {
 	}
 	kit.SettingSection(c, d.t("settings.skills"), func() {
 		for _, info := range d.configuredSkills {
-			d.settingsItemView(c, "skill:"+info.Executor+"/"+info.Name, info.Name, info.Description, info.Executor, info, func() {
+			d.settingsItemView(c, "skill:"+info.Executor+"/"+info.Name, info.Name, info.Description, info.Executor, info, info.Disabled, func() {
+				d.skillSwitch(c, info, d.settingsLoading || d.settingsError != nil)
+			}, func() {
 				kit.Facts(c, kit.Fact{Label: d.t("executor"), Value: info.Executor}, kit.Fact{Label: d.t("skill.path"), Value: info.Path})
 			})
 		}
 	})
 }
 
-// loadReadOnlySettings 按需查询 Hook 或有效 Skill，不增加配置写入口。
-func (d *Desktop) loadReadOnlySettings(page string) {
+// loadHooksOrSkills 读取设置页的 Hook 或所选 Agent 的完整 Skill 目录。
+func (d *Desktop) loadHooksOrSkills(page string) {
 	// 1. 绑定当前设置查询，迟到结果不串页。
 	if d.client == nil {
 		return
@@ -586,7 +628,7 @@ func (d *Desktop) loadReadOnlySettings(page string) {
 	}
 	agentName := d.getSkillsAgent()
 	d.tasks.Go(func() {
-		skills, err := client.GetSkills(ctx, &runtimeclient.GetSkillsRequest{AgentName: agentName})
+		skills, err := client.GetSkills(ctx, &runtimeclient.GetSkillsRequest{AgentName: agentName, IncludeDisabled: true})
 		d.window.Update(func() {
 			if !d.isForegroundServerRequest(server, foreground) || d.settingsRequest != request {
 				return
@@ -595,6 +637,49 @@ func (d *Desktop) loadReadOnlySettings(page string) {
 			d.settingsError = err
 			if err == nil {
 				d.configuredSkills = skills
+			}
+		})
+	})
+}
+
+// skillSwitch 显示服务端返回的 Skill 状态，点击后保存全局配置。
+func (d *Desktop) skillSwitch(c *ui.Context, info skill.SkillInfo, loading bool) {
+	// 1. 从已读取的目录取开关值，本帧点击只提交新值。
+	server := d.serverConnection
+	enabled := !info.Disabled
+	blocked := loading || server.client == nil || server.skillSaving
+	switchControl := kit.Switch(c.Key("skill-switch:"+info.Name), &enabled, "").
+		Shrink(0).Label(fmt.Sprintf(d.t("skill.enable"), info.Name)).Disabled(blocked)
+	if !switchControl.Changed() || blocked {
+		return
+	}
+	// 2. 每台服务器一次保存一个开关，回执在窗口线程处理。
+	server.skillSaving = true
+	client, ctx := server.client, cmp.Or(server.ctx, d.ctx)
+	d.tasks.Go(func() {
+		result, err := client.SetSkillDisabled(ctx, info.Name, !enabled)
+		d.window.Update(func() {
+			server.skillSaving = false
+			if d.closed || server != d.serverConnection {
+				return
+			}
+			if err != nil {
+				d.showFailure(err)
+				return
+			}
+			// 3. 清理前台服务器的目录，重读设置页和已请求的输入补全。
+			conversationID := d.workspace.record.ID
+			completionKey := getSkillCatalogKey(conversationID, d.newAgent, d.newExecutor, d.newDirectory)
+			reloadCompletion := d.skillCatalogs[completionKey] != nil
+			clear(d.skillCatalogs)
+			if reloadCompletion {
+				d.loadSkillCatalog(completionKey)
+			}
+			if d.page == "skills" {
+				d.loadHooksOrSkills("skills")
+			}
+			if slices.Contains(result.PendingConversationIDs, conversationID) {
+				d.showToast(kit.ToastOpt{Title: d.t("skill.saved.pending"), Kind: kit.ToastInfo})
 			}
 		})
 	})

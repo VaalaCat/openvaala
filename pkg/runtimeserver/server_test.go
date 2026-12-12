@@ -1050,6 +1050,13 @@ func (c *testConfiguration) Reload(context.Context) (*runtime.Definitions, error
 	return c.getDefinitions()
 }
 
+// SetSkillDisabled 记录开关操作并返回预设定义。
+func (c *testConfiguration) SetSkillDisabled(_ context.Context, name string, isDisabled bool) (*runtime.Definitions, error) {
+	// 1. 登记开关操作，再取预设定义。
+	c.calls.record("SetSkillDisabled", runtimeprotocol.SetSkillDisabledParams{Name: name, Disabled: isDisabled})
+	return c.getDefinitions()
+}
+
 // ListExecutorConfigs 记录查询并返回预设 Executor 配置列表。
 func (c *testConfiguration) ListExecutorConfigs(context.Context) ([]defs.ExecutorConfig, error) {
 	c.calls.record("ListExecutorConfigs", nil)

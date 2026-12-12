@@ -24,9 +24,13 @@ import { getSessionFileSource, getToolFileLocation } from "@/lib/tool-arguments"
 import type { ReactNode } from "react"
 import { CodeView } from "@/components/base/code-view"
 import { ImagePreview } from "@/components/base/image-preview"
+import { useTranslation } from "react-i18next"
 import {
   ImageItemKeyContext,
+  getMarkdownImageFilePath,
   getMarkdownImageKey,
+  markdownImagePlugins,
+  unsupportedMarkdownImage,
 } from "@/lib/conversation-images"
 
 // 显示一段 Markdown（模型回复、思考过程、摘要）：生成中由 streamdown 补齐没闭合的语法；
@@ -59,6 +63,7 @@ export const MarkdownView = memo(function MarkdownView({
             isAnimating={isStreaming}
             remend={{ pendingInlineMarkers: isStreaming }}
             remarkPlugins={reply ? replyPlugins : undefined}
+            rehypePlugins={markdownImagePlugins}
             controls={markdownControls}
             icons={tableIcons}
             lineNumbers={false}
@@ -105,8 +110,19 @@ function MarkdownImage({
   // 1. 把 Markdown 的块序号和偏移交给缩略图。
   const itemKey = useContext(ImageItemKeyContext)
   const block = useContext(MarkdownBlockIndexContext)
+  const reply = useContext(ReplyContext)
+  const { t } = useTranslation()
   const offset = node?.position?.start.offset
   if (typeof src !== "string") return null
+  if (
+    src === unsupportedMarkdownImage ||
+    (!reply && getMarkdownImageFilePath(src))
+  )
+    return (
+      <span className="block text-caption color-muted">
+        {t("imagePreview.unsupported")}
+      </span>
+    )
   return (
     <ImagePreview
       src={src}

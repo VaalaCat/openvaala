@@ -208,143 +208,174 @@ func (d *Desktop) debugPanel(c *ui.Context, session *sessionTab) {
 
 // agentsTreeView 从完整对话订阅构建父子层级，不为 Session 另开分页。
 func (d *Desktop) agentsTreeView(c *ui.Context, tab *sessionTab) {
-	// 1. 深度从真实父 Session 链计算。
+	// 1. 保留深度优先顺序，仅对连续的后台会话行做高度过渡。
 	t := kit.GetTheme(c)
-	hidden := 0
 	showActionColumn := slices.ContainsFunc(tab.workspace.sessionInfos, func(info runtime.SessionRuntimeInfo) bool {
 		return info.Session.External != nil && info.Session.DetachedConversationID == ""
 	})
-	for _, info := range orderedSessionInfos(tab.workspace.sessionInfos) {
-		record := info.Session
-		if record.Background {
-			hidden++
-			if !tab.backgroundExpanded {
-				continue
-			}
+	infos := orderedSessionInfos(tab.workspace.sessionInfos)
+	backgroundCount := 0
+	for len(infos) > 0 {
+		info := infos[0]
+		if !info.Session.Background {
+			d.agentTreeRow(c, tab, info, showActionColumn)
+			infos = infos[1:]
+			continue
 		}
-
-		depth := 0
-		parent := info.Session.ParentSessionID
-		seen := map[defs.SessionID]bool{}
-		for parent != "" && !seen[parent] {
-			seen[parent] = true
-			depth++
-			next := defs.SessionID("")
-			for _, candidate := range tab.workspace.sessionInfos {
-				if candidate.Session.ID == parent {
-					next = candidate.Session.ParentSessionID
-					break
-				}
-			}
-			parent = next
+		end := 1
+		for end < len(infos) && infos[end].Session.Background {
+			end++
 		}
-		// 2. 按图标、名称、状态、模型、用量和操作排列 Agent 行。
-		meta := info.Session.AgentName + "  " + string(info.State)
-		if info.LastTurnStatus != "" {
-			meta += "  " + string(info.LastTurnStatus)
-		}
-		title := d.getSessionName(record.ID)
-		var labels []string
-		for k, v := range record.Labels {
-			labels = append(labels, k+"="+v)
-		}
-		slices.Sort(labels)
-		description := strings.Join(labels, " ")
-		icon := kit.IconBot
-		if record.External != nil {
-			icon = d.sessionBrandIcon(record.AgentName)
-		}
-		detached := record.DetachedConversationID != ""
-		if detached {
-			icon = kit.IconGitFork
-			title += " ↗"
-		}
-		reload, detach := d.externalSessionActions(tab, record)
-		var menu []kit.MenuItem
-		if reload != nil {
-			menu = append(menu, *reload)
-		}
-		if detach != nil {
-			menu = append(menu, *detach)
-		}
-		model := cmp.Or(info.ActiveTurnModel.Ref.ModelID, record.Model.Ref.ModelID)
-		if model == "" && record.TaskName == "" {
-			model = record.AgentName
-		}
-		selected := record.ID == tab.sessionID
-		row := ui.ButtonBase(c.Key(record.ID)).FillWidth().Height(t.Metrics.ControlHeight).
-			Padding(0, t.Space(2), 0, t.Space(3)+float32(depth)*t.Space(4)).Gap(t.Space(1)).
-			Justify(ui.Start).AlignItems(ui.Center).Label("Session " + string(record.ID))
-		kit.StylePanelListRow(c, row, selected)
-		showActions := selected || row.Hovered() || row.FocusWithin()
-		row.Children(func() {
-			ui.Icon(c, icon).Size(kit.IconSizeLarge, kit.IconSizeLarge).Margin(0, t.Space(1), 0, 0).Shrink(0).TextColor(t.Colors.Muted)
-			titleColor := t.Colors.Text
-			if record.Background && !selected {
-				titleColor = t.Colors.Muted
-			}
-			t.TextRole(ui.Text(c, title).SingleLine().Ellipsis("…").Grow(1).Shrink(1).MinWidth(0), kit.TextUI).TextColor(titleColor)
-			ui.Row(c).Size(kit.IconSizeLarge, kit.IconSizeLarge).Shrink(0).Center().Children(func() {
-				switch {
-				case info.State == session.SessionStateRunning:
-					kit.Spinner(c, kit.IconSizeLarge).Label(d.t("running"))
-				case info.State == session.SessionStateStopping:
-					ui.Icon(c, kit.IconCirclePause).Size(kit.IconSizeLarge, kit.IconSizeLarge).TextColor(t.Colors.Warning).Label(d.getSessionStateLabel(info.State))
-				case info.LastTurnStatus == defs.TurnStatusFailed:
-					ui.Icon(c, kit.IconCircleX).Size(kit.IconSizeLarge, kit.IconSizeLarge).TextColor(t.Colors.Danger).Label(d.t("error.operation.failed"))
-				case info.LastTurnStatus == defs.TurnStatusInterrupted:
-					ui.Icon(c, kit.IconCirclePause).Size(kit.IconSizeLarge, kit.IconSizeLarge).TextColor(t.Colors.Warning).Label(d.t("turn.interrupted"))
-				case info.LastTurnStatus == defs.TurnStatusCompleted:
-					ui.Icon(c, kit.IconCircleCheck).Size(kit.IconSizeLarge, kit.IconSizeLarge).TextColor(t.Colors.Muted).Label(d.t("completed"))
-				case info.State == session.SessionStateStopped:
-					ui.Icon(c, kit.IconCircleStop).Size(kit.IconSizeLarge, kit.IconSizeLarge).TextColor(t.Colors.Muted).Label(d.getSessionStateLabel(info.State))
+		backgroundCount += end
+		kit.DisclosureBody(c.Key([2]string{"background-agents-body", string(info.Session.ID)}), tab.backgroundExpanded, func() {
+			ui.Column(c).FillWidth().Gap(0).Children(func() {
+				for _, info := range infos[:end] {
+					d.agentTreeRow(c, tab, info, showActionColumn)
 				}
 			})
-			if model != "" {
-				t.TextRole(ui.Text(c, model).SingleLine().Shrink(0), kit.TextCaption).TextColor(t.Colors.Muted)
-			}
-			usage := fmt.Sprintf("↑%s ↓%s", tokenNumber(info.Usage.Input), tokenNumber(info.Usage.Output))
-			t.TextRole(ui.Text(c, usage).SingleLine().Shrink(0).TextAlign(ui.End), kit.TextToken).TextColor(t.Colors.Muted)
-			if showActionColumn {
-				if len(menu) == 0 {
-					ui.Box(c).Width(t.Metrics.CompactHeight).Shrink(0)
-					return
-				}
-				label := d.t("session.actions")
-				action := kit.IconButtonWith(c, kit.IconEllipsis, label, kit.IconButtonOpt{Size: kit.IconButtonCompact, Tooltip: label})
-				if !showActions {
-					action.Opacity(0).PassThrough()
-				}
-				d.handleMenuClosed(tab, kit.MenuButton(c, action, menu))
-			}
 		})
-		hint := fmt.Sprintf("%s  %s %s  %s %s", meta, d.t("input.tokens"), tokenNumber(info.Usage.Input), d.t("output.tokens"), tokenNumber(info.Usage.Output))
-		if description != "" {
-			hint += "\n" + description
-		}
-		if detached {
-			hint = d.t("session.detached") + "\n" + description
-		}
-		kit.Tooltip(c, row, hint)
-		if len(menu) > 0 {
-			d.handleMenuClosed(tab, kit.ContextMenu(c, row, menu))
-		}
-		if row.Clicked() {
-			if detached {
-				d.openConversation(record.DetachedConversationID, "")
-			} else {
-				d.openSession(d.workspace, d.workspace.selectedPane, record.ID)
+		infos = infos[end:]
+	}
+	if backgroundCount == 0 {
+		return
+	}
+
+	// 2. 在会话列表末尾显示共用开关，点击后请求下一帧更新各段。
+	label := fmt.Sprintf(d.t("background.agents"), backgroundCount)
+	button := ui.ButtonBase(c.Key("background-agents")).FillWidth().Height(t.Metrics.ControlHeight).Padding(0, t.Space(3)).Justify(ui.Start).AlignItems(ui.Center).Label(label).Expanded(tab.backgroundExpanded)
+	kit.StylePanelListRow(c, button, tab.backgroundExpanded)
+	button.Children(func() { t.TextRole(ui.Text(c, label), kit.TextCaption).TextColor(t.Colors.Muted) })
+	if button.Clicked() {
+		tab.backgroundExpanded = !tab.backgroundExpanded
+		c.Invalidate()
+	}
+}
+
+// agentTreeRow 绘制单条 Agent 会话及其状态、用量和操作。
+func (d *Desktop) agentTreeRow(c *ui.Context, tab *sessionTab, info runtime.SessionRuntimeInfo, showActionColumn bool) {
+	// 1. 深度从真实父 Session 链计算。
+	t := kit.GetTheme(c)
+	record := info.Session
+	depth := 0
+	parent := info.Session.ParentSessionID
+	seen := map[defs.SessionID]bool{}
+	for parent != "" && !seen[parent] {
+		seen[parent] = true
+		depth++
+		next := defs.SessionID("")
+		for _, candidate := range tab.workspace.sessionInfos {
+			if candidate.Session.ID == parent {
+				next = candidate.Session.ParentSessionID
+				break
 			}
 		}
+		parent = next
 	}
-	if hidden > 0 {
-		label := fmt.Sprintf(d.t("background.agents"), hidden)
-		button := ui.ButtonBase(c.Key("background-agents")).FillWidth().Height(t.Metrics.ControlHeight).Padding(0, t.Space(3)).Justify(ui.Start).AlignItems(ui.Center).Label(label).Expanded(tab.backgroundExpanded)
-		kit.StylePanelListRow(c, button, tab.backgroundExpanded)
-		color := t.Colors.Muted
-		button.Children(func() { t.TextRole(ui.Text(c, label), kit.TextCaption).TextColor(color) })
-		if button.Clicked() {
-			tab.backgroundExpanded = !tab.backgroundExpanded
+	// 2. 按图标、名称、状态、模型、用量和操作排列 Agent 行。
+	meta := info.Session.AgentName + "  " + string(info.State)
+	if info.LastTurnStatus != "" {
+		meta += "  " + string(info.LastTurnStatus)
+	}
+	title := d.getSessionName(record.ID)
+	var labels []string
+	for k, v := range record.Labels {
+		labels = append(labels, k+"="+v)
+	}
+	slices.Sort(labels)
+	description := strings.Join(labels, " ")
+	icon := kit.IconBot
+	if record.External != nil {
+		icon = d.sessionBrandIcon(record.AgentName)
+	}
+	detached := record.DetachedConversationID != ""
+	if detached {
+		icon = kit.IconGitFork
+		title += " ↗"
+	}
+	reload, detach := d.externalSessionActions(tab, record)
+	var menu []kit.MenuItem
+	if reload != nil {
+		menu = append(menu, *reload)
+	}
+	if detach != nil {
+		menu = append(menu, *detach)
+	}
+	model := cmp.Or(info.ActiveTurnModel.Ref.ModelID, record.Model.Ref.ModelID)
+	if model == "" && record.TaskName == "" {
+		model = record.AgentName
+	}
+	selected := record.ID == tab.sessionID
+	row := ui.ButtonBase(c.Key(record.ID)).FillWidth().Height(t.Metrics.ControlHeight+t.Space(5)).
+		Padding(0, t.Space(2), 0, t.Space(3)+float32(depth)*t.Space(4)).
+		Justify(ui.Start).AlignItems(ui.Stretch).Label("Session " + string(record.ID))
+	kit.StylePanelListRow(c, row, selected)
+	showActions := selected || row.Hovered() || row.FocusWithin()
+	row.Children(func() {
+		ui.Column(c).Grow(1).MinWidth(0).Gap(0).Children(func() {
+			ui.Row(c).Height(t.Metrics.ControlHeight).Gap(t.Space(1)).AlignItems(ui.Center).Children(func() {
+				ui.Icon(c, icon).Size(kit.IconSizeLarge, kit.IconSizeLarge).Margin(0, t.Space(1), 0, 0).Shrink(0).TextColor(t.Colors.Muted)
+				titleColor := t.Colors.Text
+				if record.Background && !selected {
+					titleColor = t.Colors.Muted
+				}
+				t.TextRole(ui.Text(c, title).SingleLine().Ellipsis("…").Grow(1).Shrink(1).MinWidth(0), kit.TextUI).TextColor(titleColor)
+				ui.Row(c).Size(kit.IconSizeLarge, kit.IconSizeLarge).Shrink(0).Center().Children(func() {
+					switch {
+					case info.State == session.SessionStateRunning:
+						kit.Spinner(c, kit.IconSizeLarge).Label(d.t("running"))
+					case info.State == session.SessionStateStopping:
+						ui.Icon(c, kit.IconCirclePause).Size(kit.IconSizeLarge, kit.IconSizeLarge).TextColor(t.Colors.Warning).Label(d.getSessionStateLabel(info.State))
+					case info.LastTurnStatus == defs.TurnStatusFailed:
+						ui.Icon(c, kit.IconCircleX).Size(kit.IconSizeLarge, kit.IconSizeLarge).TextColor(t.Colors.Danger).Label(d.t("error.operation.failed"))
+					case info.LastTurnStatus == defs.TurnStatusInterrupted:
+						ui.Icon(c, kit.IconCirclePause).Size(kit.IconSizeLarge, kit.IconSizeLarge).TextColor(t.Colors.Warning).Label(d.t("turn.interrupted"))
+					case info.LastTurnStatus == defs.TurnStatusCompleted:
+						ui.Icon(c, kit.IconCircleCheck).Size(kit.IconSizeLarge, kit.IconSizeLarge).TextColor(t.Colors.Muted).Label(d.t("completed"))
+					case info.State == session.SessionStateStopped:
+						ui.Icon(c, kit.IconCircleStop).Size(kit.IconSizeLarge, kit.IconSizeLarge).TextColor(t.Colors.Muted).Label(d.getSessionStateLabel(info.State))
+					}
+				})
+				if showActionColumn {
+					if len(menu) == 0 {
+						ui.Box(c).Width(t.Metrics.CompactHeight).Shrink(0)
+						return
+					}
+					label := d.t("session.actions")
+					action := kit.IconButtonWith(c, kit.IconEllipsis, label, kit.IconButtonOpt{Size: kit.IconButtonCompact, Tooltip: label})
+					if !showActions {
+						action.Opacity(0).PassThrough()
+					}
+					d.handleMenuClosed(tab, kit.MenuButton(c, action, menu))
+				}
+			})
+			ui.Row(c).Padding(0, 0, 0, kit.IconSizeLarge+t.Space(2)).Gap(t.Space(2)).AlignItems(ui.Center).Children(func() {
+				if model != "" {
+					t.TextRole(ui.Text(c, model).SingleLine().Ellipsis("…").Grow(1).MinWidth(0), kit.TextCaption).TextColor(t.Colors.Muted)
+				} else {
+					ui.Spacer(c)
+				}
+				usage := fmt.Sprintf("↑%s ↓%s", tokenNumber(info.Usage.Input), tokenNumber(info.Usage.Output))
+				t.TextRole(ui.Text(c, usage).SingleLine().Shrink(0), kit.TextToken).FixedLineHeight(t.Space(4)).TextColor(t.Colors.Muted)
+			})
+		})
+	})
+	hint := fmt.Sprintf("%s  %s %s  %s %s", meta, d.t("input.tokens"), tokenNumber(info.Usage.Input), d.t("output.tokens"), tokenNumber(info.Usage.Output))
+	if description != "" {
+		hint += "\n" + description
+	}
+	if detached {
+		hint = d.t("session.detached") + "\n" + description
+	}
+	kit.Tooltip(c, row, hint)
+	// 3. 显示会话菜单或打开选中的会话。
+	if len(menu) > 0 {
+		d.handleMenuClosed(tab, kit.ContextMenu(c, row, menu))
+	}
+	if row.Clicked() {
+		if detached {
+			d.openConversation(record.DetachedConversationID, "")
+		} else {
+			d.openSession(d.workspace, d.workspace.selectedPane, record.ID)
 		}
 	}
 }

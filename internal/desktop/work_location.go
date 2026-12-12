@@ -486,9 +486,11 @@ func (d *Desktop) mcpTab(c *ui.Context) {
 	}
 }
 
-// conversationSkillsTab 绘制 Skill 页：这个对话可用的技能，每行名称加描述。
+// conversationSkillsTab 绘制对话的完整 Skill 列表和全局开关。
 func (d *Desktop) conversationSkillsTab(c *ui.Context) {
-	key := getSkillCatalogKey(d.workspace.record.ID, "", "", "")
+	// 1. 说明开关作用范围，读取包含禁用项的目录。
+	kit.InlineHint(c, d.t("skill.toggle.global"), false)
+	key := skillCatalogKey{ConversationID: d.workspace.record.ID, IncludeDisabled: true}
 	catalog := d.loadSkillCatalog(key)
 	switch {
 	case catalog.Err != nil:
@@ -501,9 +503,23 @@ func (d *Desktop) conversationSkillsTab(c *ui.Context) {
 	case len(catalog.Skills) == 0:
 		kit.InlineHint(c, d.t("no.skills.available"), false)
 	}
-	for _, info := range catalog.Skills {
-		kit.ListRow(c.Key(info.Name), kit.ListRowOpt{Icon: kit.IconBookOpen, Title: info.Name, Description: getSingleLine(info.Description)})
+	// 2. 技能共用一张列表卡；禁用项弱化文字，开关与文字分开排布。
+	if len(catalog.Skills) == 0 {
+		return
 	}
+	t := kit.GetTheme(c)
+	card := ui.Column(c).FillWidth().Gap(0).Radius(t.Metrics.RadiusLarge).Clip().Border(1, t.Colors.Border)
+	kit.WithListSeparators(c, card).Children(func() {
+		for _, info := range catalog.Skills {
+			ui.Row(c.Key(info.Name)).FillWidth().Padding(0, t.Space(3), 0, 0).Gap(t.Space(2)).AlignItems(ui.Center).Children(func() {
+				row := kit.ListRow(c, kit.ListRowOpt{Icon: kit.IconBookOpen, Title: info.Name, Description: getSingleLine(info.Description)}).Grow(1).Shrink(1).MinWidth(0).Clip()
+				if info.Disabled {
+					row.Opacity(.6)
+				}
+				d.skillSwitch(c, info, false)
+			})
+		}
+	})
 }
 
 // saveWorkLocation 先把默认 Executor 的目录解析成绝对路径，再保存默认 Executor、它的目录和各 Executor 的可用设置。

@@ -76,6 +76,7 @@
       "detail": "详情",
       "requestFailed": "请求失败，请稍后重试",
       "connectionLost": "连接已断开",
+      "inputResultUnconfirmed": "结果未确认，请核对最新对话后再决定是否重发。",
       "sessionBusy": "当前有任务在执行，稍后再试",
       "conversationNotFound": "对话不存在或已被删除",
       "sessionNotFound": "Session 不存在",
@@ -370,6 +371,8 @@
     }
   },
   "connection": {
+    "worldHandshakeIncomplete": "World 握手未完成",
+    "worldVersionMismatch": "World 通道版本不匹配（对端需要 v{{version}}）",
     "connecting": {
       "title": "正在连接…",
       "remoteTitle": "正在连接「{{name}}」…",
@@ -391,6 +394,7 @@
       "disconnected": "已断开",
       "connected": "已连接",
       "connecting": "连接中",
+      "overLimit": "超出连接上限",
       "reconnecting": "已断开，正在重连",
       "unauthorized": "token 无效",
       "incompatible": "版本不一致"
@@ -851,7 +855,6 @@
     "searchOffline": "{{name}} 离线，未搜索",
     "serverOffline": "{{name}} 离线",
     "serverUpgradeRequired": "serve 版本过旧，升级后才能显示它的对话",
-    "serverOverLimit": "{{name}} 未连接（最多同时连接 {{limit}} 台）",
     "project": {
       "actions": "「{{name}}」的项目操作",
       "createConversation": "在「{{name}}」新建对话",
@@ -953,7 +956,9 @@
     },
     "skills": {
       "empty": "这个对话没有可用的 Skill",
-      "emptyDescription": "在工作目录或用户主目录里放上 Skill 后会显示在这里"
+      "emptyDescription": "在工作目录或用户主目录里放上 Skill 后会显示在这里",
+      "globalScope": "此开关对所有对话生效。",
+      "pending": "配置已保存，当前对话运行结束后生效。"
     }
   },
   "rpcLog": {
@@ -1225,7 +1230,8 @@
     },
     "skills": {
       "empty": "default Agent 没有可用的 Skill",
-      "emptyDescription": "在工作目录或用户主目录里放上 Skill 后会显示在这里"
+      "emptyDescription": "在工作目录或用户主目录里放上 Skill 后会显示在这里",
+      "saveFailed": "未能保存 Skill 开关"
     }
   },
   "outputBlock": {
@@ -1243,7 +1249,9 @@
     "previous": "上一张",
     "next": "下一张",
     "position": "{{index}} / {{count}}",
-    "failed": "图片加载失败"
+    "failed": "图片加载失败",
+    "unsupported": "不支持的图片地址",
+    "notImage": "文件不是支持的图片格式"
   },
   "workspace": {
     "sideConversation": "旁支",

@@ -71,9 +71,11 @@ type runtimeServerImpl struct {
 	shutdownRequested chan struct{}
 	// worldConfigWrite 串行处理 World 写入，成功提交后由新 serve 接受下一次保存。
 	worldConfigWrite chan struct{}
+	// skillConfigWriteMu 串行处理 Skill 禁用配置的保存、重载和运行定义应用。
+	skillConfigWriteMu sync.Mutex
 }
 
-// Configuration 读写 serve 本机的模型配置。写方法写完重新加载整份配置，加载失败时恢复写之前的文件并返回加载错误；
+// Configuration 读写 serve 本机的配置。写方法写完重新加载整份配置，加载失败时恢复写之前的文件并返回加载错误；
 // 成功时返回新的整份定义，由 handler 交给 Runtime.SetDefinitions。由 config.ConfigFiles 实现。
 type Configuration interface {
 	GetWorldConfig() (config.WorldConfig, error)
@@ -96,6 +98,8 @@ type Configuration interface {
 	DeleteProvider(ctx context.Context, providerID string) (*runtime.Definitions, error)
 	// SetDefaultModel 只改配置文件里的 models.default_model，其余内容和注释保留，再重新加载配置；配置文件不存在时新建。
 	SetDefaultModel(ctx context.Context, ref defs.ModelRef) (*runtime.Definitions, error)
+	// SetSkillDisabled 更新 Skill 的禁用状态并重新加载配置。
+	SetSkillDisabled(ctx context.Context, name string, isDisabled bool) (*runtime.Definitions, error)
 	// Reload 不改任何文件，用启动时的配置路径和 flag 重新加载整份配置。
 	Reload(ctx context.Context) (*runtime.Definitions, error)
 	// ListExecutorConfigs 按 ID 顺序返回 executors/*.yaml 里的原样配置。
@@ -421,7 +425,11 @@ func (s *runtimeServerImpl) handleOpenVaalaUpgrade(c *gin.Context) {
 	peer, port := getPeerAddress(c.Request.RemoteAddr)
 	ctx := telemetry.ContextWithTelemetry(c.Request.Context(), s.opt.Telemetry)
 	ctx = telemetry.ContextWithAttrs(ctx, telemetry.ConnectionID(uuid.NewString()), telemetry.NetworkPeerAddress(peer), telemetry.NetworkPeerPort(port))
-	socket, err := websocket.Accept(c.Writer, c.Request, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	socket, err := websocket.Accept(c.Writer, c.Request, &websocket.AcceptOptions{
+		InsecureSkipVerify:   true,
+		CompressionMode:      websocket.CompressionContextTakeover,
+		CompressionThreshold: runtimeprotocol.WebSocketCompressionThreshold,
+	})
 	if err != nil {
 		telemetry.GetLogger(ctx).Warn("websocket upgrade failed", "error", err)
 		return

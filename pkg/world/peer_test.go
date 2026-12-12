@@ -16,8 +16,165 @@ import (
 
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
 	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 	"github.com/gin-gonic/gin"
 )
+
+func TestDialPeerRelayCandidates(t *testing.T) {
+	identity := testNodeIdentity(t)
+	for _, tc := range []struct {
+		name   string
+		winner bool
+	}{
+		{"relay handshake black hole before healthy candidate", true},
+		{"all failures report the direct route and relay instances", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{})
+			var instances []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/world/v1/relay/instances" {
+					_ = json.NewEncoder(w).Encode(worldserver.RelayInstancesResult{Instances: instances})
+					return
+				}
+				if !tc.winner {
+					http.NotFound(w, r)
+					return
+				}
+				socket, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer socket.CloseNow()
+				first := selectRelayInstances(instances, identity.SignPublic)[0]
+				if strings.HasSuffix(first, strings.Split(r.URL.Path, "/world/")[0]) {
+					close(started)
+					for {
+						if _, _, err := socket.Read(r.Context()); err != nil {
+							return
+						}
+					}
+				}
+				accepted, err := AcceptSecureChannel(r.Context(), &directFrameTransport{socket}, identity)
+				if err == nil {
+					defer accepted.Channel.Close()
+					_ = accepted.Channel.WriteMessage(r.Context(), []byte("winner"))
+				}
+			}))
+			defer server.Close()
+			instances = []string{server.URL + "/a", server.URL + "/b"}
+			entries := worldserver.PeerEntries{Relays: []string{server.URL}}
+			if !tc.winner {
+				entries.DirectURLs = []string{server.URL + "/direct"}
+			}
+			ctx, stop := context.WithTimeout(t.Context(), 2*time.Second)
+			defer stop()
+			ch, route, err := new(PeerDialer).DialPeer(ctx, RemoteAccessTarget{Name: "test peer", PublicKey: identity.SignPublic, Entries: entries}, nil, ChannelPurposeRPC)
+			if !tc.winner {
+				if ErrorCode(err) != "world_target_unreachable" {
+					t.Fatalf("dial = %v", err)
+				}
+				var dialErr *PeerDialError
+				if !errors.As(err, &dialErr) || len(dialErr.Failures) != 3 {
+					t.Fatalf("want three structured failures: %v", err)
+				}
+				for _, failure := range dialErr.Failures {
+					if failure.Host != strings.TrimPrefix(server.URL, "http://") || failure.Err == nil {
+						t.Fatalf("incorrect route details: %+v", failure)
+					}
+				}
+				for _, address := range append(entries.DirectURLs, instances...) {
+					if !strings.Contains(err.Error(), address) {
+						t.Fatalf("dial error missing route %s: %v", address, err)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ch.Close()
+			select {
+			case <-started:
+			default:
+				t.Fatal("first relay did not start")
+			}
+			want := selectRelayInstances(instances, identity.SignPublic)[1]
+			frame, err := ch.ReadMessage(ctx)
+			if route.URL != want || route.RelayEntry != server.URL || string(frame) != "winner" || err != nil {
+				t.Fatalf("dial = %+v, %q, %v; want %s", route, frame, err, want)
+			}
+		})
+	}
+}
+
+func TestRelayAttachmentHeartbeat(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stalled bool
+	}{
+		{"responsive relay stays attached", false},
+		{"silent relay is replaced", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			interval, timeout := relayAttachPingInterval, relayAttachPingTimeout
+			relayAttachPingInterval, relayAttachPingTimeout = 30*time.Millisecond, 60*time.Millisecond
+			t.Cleanup(func() { relayAttachPingInterval, relayAttachPingTimeout = interval, timeout })
+			ctx, stop := context.WithCancel(t.Context())
+			var attachments atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/world/v1/relay/attach" {
+					http.NotFound(w, r)
+					return
+				}
+				number := attachments.Add(1)
+				socket, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer socket.CloseNow()
+				if writeControl(ctx, socket, worldserver.ControlTypeChallenge, worldserver.ChallengeMessage{Challenge: make([]byte, 32)}) != nil {
+					return
+				}
+				var proof worldserver.ControlEnvelope
+				if wsjson.Read(ctx, socket, &proof) != nil || writeControl(ctx, socket, worldserver.ControlTypeRelayAttached, nil) != nil {
+					return
+				}
+				if number == 1 && tc.stalled {
+					<-ctx.Done()
+					return
+				}
+				<-socket.CloseRead(ctx).Done()
+			}))
+			updates := make(chan RelayEvent, 8)
+			identity := testNodeIdentity(t)
+			done := make(chan struct{})
+			go func() { defer close(done); RunRelayAttachments(ctx, server.URL, identity, updates) }()
+			defer func() { stop(); <-done; server.Close() }()
+			expect := func(attached bool) {
+				select {
+				case event := <-updates:
+					if event != (RelayAttachmentChanged{server.URL, attached}) {
+						t.Fatalf("attachment update = %+v, want connected=%v", event, attached)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatalf("no attachment update, want connected=%v", attached)
+				}
+			}
+			expect(true)
+			if tc.stalled {
+				expect(false)
+				expect(true)
+			} else {
+				select {
+				case event := <-updates:
+					t.Fatalf("unexpected attachment update: %+v", event)
+				case <-time.After(200 * time.Millisecond):
+				}
+			}
+		})
+	}
+}
 
 func TestDialPeerHandshakeBudget(t *testing.T) {
 	peer := testNodeIdentity(t)
@@ -26,7 +183,7 @@ func TestDialPeerHandshakeBudget(t *testing.T) {
 		budget   time.Duration
 		fallback bool
 	}{
-		{"direct budget", 5 * time.Second, true}, {"caller cancellation", 100 * time.Millisecond, false},
+		{"relay wins before black-holed direct expires", 1900 * time.Millisecond, true}, {"caller cancellation", 100 * time.Millisecond, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var direct, relay atomic.Int32
@@ -68,7 +225,7 @@ func TestDialPeerHandshakeBudget(t *testing.T) {
 			t.Cleanup(endpoint.Close)
 			ctx, cancel := context.WithTimeout(t.Context(), tc.budget)
 			defer cancel()
-			ch, route, err := new(PeerDialer).DialPeer(ctx, "bob@home", peer.SignPublic, worldserver.PeerEntries{DirectURLs: []string{stall.URL, stall.URL}, Relays: []string{endpoint.URL}}, nil, ChannelPurposeRPC)
+			ch, route, err := new(PeerDialer).DialPeer(ctx, RemoteAccessTarget{Name: "bob@home", PublicKey: peer.SignPublic, Entries: worldserver.PeerEntries{DirectURLs: []string{stall.URL}, Relays: []string{endpoint.URL}}}, nil, ChannelPurposeRPC)
 			if !tc.fallback {
 				if !errors.Is(err, context.DeadlineExceeded) || relay.Load() != 0 || route != (PeerRoute{}) {
 					t.Fatalf("dial=%v relays=%d route=%+v", err, relay.Load(), route)
@@ -83,7 +240,7 @@ func TestDialPeerHandshakeBudget(t *testing.T) {
 				t.Fatalf("route = %+v, want relay %q", route, endpoint.URL)
 			}
 			got, err := ch.ReadMessage(ctx)
-			if err != nil || string(got) != "ready" || direct.Load() != 1 || relay.Load() != 1 {
+			if err != nil || string(got) != "ready" || direct.Load() == 0 || relay.Load() != 1 {
 				t.Fatalf("got=%q direct=%d relay=%d, %v", got, direct.Load(), relay.Load(), err)
 			}
 		})
@@ -117,7 +274,7 @@ func TestDialPeerCachesFailedRelayInstances(t *testing.T) {
 	t.Cleanup(endpoint.Close)
 	dialer := new(PeerDialer)
 	for range 2 {
-		ch, _, err := dialer.DialPeer(t.Context(), "bob@home", peer.SignPublic, worldserver.PeerEntries{Relays: []string{endpoint.URL}}, nil, ChannelPurposeRPC)
+		ch, _, err := dialer.DialPeer(t.Context(), RemoteAccessTarget{Name: "bob@home", PublicKey: peer.SignPublic, Entries: worldserver.PeerEntries{Relays: []string{endpoint.URL}}}, nil, ChannelPurposeRPC)
 		if err != nil {
 			t.Fatal(err)
 		}

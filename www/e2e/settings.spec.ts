@@ -15,6 +15,106 @@ import {
   test,
 } from "./fixture"
 
+test("the global skill switch updates conversation settings and slash completion", async ({
+  page,
+  fixture,
+}) => {
+  await fixture.openApp(page)
+  await startConversation(page, "验证全局 Skill 开关")
+  await expect(
+    getMessages(page).locator('[data-turn-status="completed"]')
+  ).toBeVisible()
+  const composer = getComposer(page)
+  const completion = page.getByRole("option", { name: /\/display-check/ })
+  await composer.fill("/")
+  await expect(completion).toBeVisible()
+  await composer.fill("")
+  const conversationURL = page.url()
+
+  await page.getByRole("link", { name: "设置", exact: true }).click()
+  await page.getByRole("tab", { name: "Skill", exact: true }).click()
+  const skillSwitch = page.getByRole("switch", {
+    name: "display-check",
+    exact: true,
+  })
+  await expect(skillSwitch).toBeChecked()
+  await skillSwitch.click()
+  await expect(skillSwitch).not.toBeChecked()
+  await page.getByRole("link", { name: /^验证全局 Skill 开关/ }).click()
+  await expect(page).toHaveURL(conversationURL)
+
+  await composer.fill("/")
+  await expect(page.getByRole("option", { name: /\/openvaala/ })).toBeVisible()
+  await expect(completion).toHaveCount(0)
+  await page.getByRole("button", { name: "对话设置", exact: true }).click()
+  const dialog = page.getByRole("dialog", { name: "对话设置" })
+  await dialog.getByRole("tab", { name: "Skill", exact: true }).click()
+  await expect(
+    dialog.getByText("此开关对所有对话生效。", { exact: true })
+  ).toBeVisible()
+  await expect(skillSwitch).toBeEnabled()
+  await expect(skillSwitch).not.toBeChecked()
+  await skillSwitch.click()
+  await expect(skillSwitch).toBeChecked()
+  await page.keyboard.press("Escape")
+  await expect(dialog).toBeHidden()
+  await composer.fill("")
+  await composer.fill("/")
+  await expect(completion).toBeVisible()
+})
+
+test("a failed skill write keeps the last saved setting", async ({
+  page,
+  fixture,
+}) => {
+  let failWrite!: () => void
+  await page.routeWebSocket(/\/api\/v1\/openvaala/, (socket) => {
+    const server = socket.connectToServer()
+    socket.onMessage((message) => {
+      const request = JSON.parse(String(message))
+      if (request.method !== "skill/setDisabled") {
+        server.send(message)
+        return
+      }
+      failWrite = () =>
+        socket.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: request.id,
+            error: {
+              code: -32000,
+              message: "skill configuration is read-only",
+            },
+          })
+        )
+    })
+  })
+  await fixture.openApp(page)
+  await page.getByRole("link", { name: "设置", exact: true }).click()
+  await page.getByRole("tab", { name: "Skill", exact: true }).click()
+  const skillSwitch = page.getByRole("switch", {
+    name: "display-check",
+    exact: true,
+  })
+  await expect(skillSwitch).toBeChecked()
+  await skillSwitch.click()
+  await expect(skillSwitch).toBeDisabled()
+  await expect(skillSwitch).toBeChecked()
+  await expect(
+    page.getByRole("switch", { name: "openvaala", exact: true })
+  ).toBeEnabled()
+  await expect.poll(() => typeof failWrite).toBe("function")
+  failWrite()
+  await expect(
+    page.getByText("未能保存 Skill 开关", { exact: true })
+  ).toBeVisible()
+  await expect(
+    page.getByText("skill configuration is read-only", { exact: true })
+  ).toBeVisible()
+  await expect(skillSwitch).toBeChecked()
+  await expect(skillSwitch).toBeEnabled()
+})
+
 // 从列表行的共用菜单改名。
 async function renameConversation(page: Page, row: Locator, name: string) {
   // 1. 打开改名弹窗并保存标题。
@@ -47,7 +147,9 @@ test(
     await startConversation(page, "归档运行验证")
     const conversationURL = page.url()
     const conversationID = conversationURL.split("/c/")[1]
-    const sidebarRow = page.locator(`[data-conversation-id="${conversationID}"]`)
+    const sidebarRow = page.locator(
+      `[data-conversation-id="${conversationID}"]`
+    )
     const conversationLink = sidebarRow.getByRole("link")
     await renameConversation(page, sidebarRow, "归档运行验证")
     await sidebarRow.getByRole("button", { name: /的更多操作/ }).click()
@@ -82,8 +184,14 @@ test(
     const secondRow = page.locator(`[data-conversation-id="${secondID}"]`)
     const secondLink = secondRow.getByRole("link")
     await renameConversation(page, secondRow, "侧栏保留验证")
-    const searchButton = page.getByRole("button", { name: "搜索对话", exact: true })
-    const sidebarSearch = page.getByRole("textbox", { name: "搜索对话", exact: true })
+    const searchButton = page.getByRole("button", {
+      name: "搜索对话",
+      exact: true,
+    })
+    const sidebarSearch = page.getByRole("textbox", {
+      name: "搜索对话",
+      exact: true,
+    })
     await searchButton.click()
     await sidebarSearch.fill("侧栏保留验证")
     await expect(page).toHaveURL(/q=/)
@@ -175,9 +283,10 @@ test(
     await expect(
       archive.getByRole("link", { name: "归档已改名", exact: true })
     ).toHaveCount(0)
-    await expect(page).toHaveURL((url) =>
-      url.pathname === new URL(serverURL).pathname + "/settings/archived" &&
-      url.searchParams.get("q") === "侧栏保留验证"
+    await expect(page).toHaveURL(
+      (url) =>
+        url.pathname === new URL(serverURL).pathname + "/settings/archived" &&
+        url.searchParams.get("q") === "侧栏保留验证"
     )
   }
 )
@@ -1033,8 +1142,12 @@ test("agent settings create edit and delete ACP definitions", async ({
   await codex.click()
   await expect(page.getByLabel("类型", { exact: true })).toContainText("ACP")
   await expect(page.getByLabel("名称", { exact: true })).toHaveValue(name)
-  await expect(page.getByLabel("描述", { exact: true })).toHaveValue("OpenAI's coding agent")
-  await expect(page.getByLabel("命令", { exact: true })).toHaveValue("codex-acp")
+  await expect(page.getByLabel("描述", { exact: true })).toHaveValue(
+    "OpenAI's coding agent"
+  )
+  await expect(page.getByLabel("命令", { exact: true })).toHaveValue(
+    "codex-acp"
+  )
   await page
     .getByLabel("命令", { exact: true })
     .fill(process.env.FAKE_ACP_BINARY || "codex-acp")
@@ -1046,7 +1159,9 @@ test("agent settings create edit and delete ACP definitions", async ({
   await expect(page.getByText("Agent 已保存", { exact: true })).toBeHidden()
   await page.screenshot({ path: testInfo.outputPath("agents-web-list.png") })
   await row.click()
-  await expect(page.getByRole("combobox", { name: "从预设填充" })).toHaveCount(0)
+  await expect(page.getByRole("combobox", { name: "从预设填充" })).toHaveCount(
+    0
+  )
   await expect(page.getByRole("heading", { name, exact: true })).toBeAttached()
   await expect(
     page.getByRole("textbox", { name: "名称", exact: true })
@@ -1096,7 +1211,9 @@ for (const scenario of ["duplicate name", "blank lists"] as const) {
           acp: {
             command: "existing-command",
             param_overwrite: { "session/prompt": { _meta: { mode: "test" } } },
-            ephemeral_param_overwrite: { "session/new": { _meta: { save: false } } },
+            ephemeral_param_overwrite: {
+              "session/new": { _meta: { save: false } },
+            },
           },
           mcp_servers: [],
         },

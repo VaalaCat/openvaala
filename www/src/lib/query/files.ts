@@ -20,6 +20,24 @@ function fileQueryKey(serverID: string, location: FileLocation) {
   ] as const
 }
 
+// 消息缩略图和大图预览共同读取来源会话的磁盘文件。
+export function fileImageOptions(
+  connection: ServerConnection,
+  location: FileLocation
+) {
+  return queryOptions({
+    queryKey: [
+      ...fileQueryKey(connection.getServerID(), location),
+      "image",
+      location.path,
+    ],
+    queryFn: () => connection.call("file/read", { location }),
+    staleTime: 60_000,
+    retry: false,
+    retryOnMount: false,
+  })
+}
+
 export function directoryOptions(
   connection: ServerConnection,
   location: FileLocation

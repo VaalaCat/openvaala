@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { cn } from "./utils"
+import { cn, createTimeOrderedUUID } from "./utils"
 
 test("文字角色合并保留主题颜色，并由最后的角色覆盖字号", () => {
   const cases = [
@@ -50,4 +50,12 @@ test("文字角色合并保留主题颜色，并由最后的角色覆盖字号",
   ]
   for (const { classes, expected } of cases)
     assert.equal(cn(...classes), expected, classes.join(" + "))
+})
+
+test("生成带有时间戳的 UUID", () => {
+  const before = Date.now()
+  const id = createTimeOrderedUUID()
+  const timestamp = parseInt(id.replaceAll("-", "").slice(0, 12), 16)
+  assert.ok(timestamp >= before && timestamp <= Date.now())
+  assert.notEqual(createTimeOrderedUUID(), id)
 })

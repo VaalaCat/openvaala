@@ -149,13 +149,20 @@ export function AppLayout() {
         open={isSidebarOpen}
         onOpenChange={(open) => $isSidebarOpen.set(open)}
       >
+        {/* 桌面壳（macOS）里标题栏底线由这一层横贯全宽画，不随侧栏动画；顶栏和侧栏顶行都不画底线 */}
+        <div
+          aria-hidden
+          className="pointer-events-none absolute inset-x-0 top-[calc(var(--mygo-titlebar-height,0px)-1px)] z-20 hidden h-px bg-border in-data-[desktop-title-bar]:block"
+        />
         <AppSidebar
           conversationID={conversationRoute?.params.conversationID}
           worldStatus={worldStatusState.status}
         />
         {/* 页面区填满可见区域，只有下面的内容区滚动。 */}
-        <SidebarInset className="h-full min-h-0 min-w-0">
-          <header className="relative z-10 flex h-10 shrink-0 items-center gap-2 border-b bg-background px-4">
+        <SidebarInset className="h-full min-h-0 min-w-0 [--header-bleed:0px] [--sidebar-occupied:0px] md:peer-data-[state=collapsed]:[--header-bleed:var(--sidebar-width-icon)] md:peer-data-[state=collapsed]:[--sidebar-occupied:var(--sidebar-width-icon)] md:peer-data-[state=expanded]:[--sidebar-occupied:var(--sidebar-width)]">
+          {/* 桌面壳（macOS）里顶栏兼作窗口标题栏：整条可拖动，左侧避开红绿灯；其余环境没有 --mygo-titlebar-* 变量，样式不变。
+              侧栏收起时顶栏向左延伸到窗口左缘，图标栏从顶栏下方开始，红绿灯不跨两种底色。 */}
+          <header className="relative z-10 flex h-10 shrink-0 items-center gap-2 border-b bg-background pr-4 pl-[max(1rem,calc(var(--mygo-titlebar-inset-left,0px)-var(--sidebar-occupied)+var(--header-bleed)+0.5rem))] in-data-[desktop-title-bar]:-ml-(--header-bleed) in-data-[desktop-title-bar]:border-b-0 in-data-[desktop-title-bar]:transition-[margin,padding] in-data-[desktop-title-bar]:duration-200 in-data-[desktop-title-bar]:ease-linear in-data-[desktop-title-bar]:[--app-region:drag]">
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -380,7 +387,24 @@ function AppSidebar({
   const getTooltip = (label: string) =>
     isMobile ? undefined : { children: label, className: "text-caption" }
   return (
-    <Sidebar collapsible="icon">
+    <Sidebar
+      collapsible="icon"
+      className="transition-[left,right,width,top] group-data-[collapsible=icon]:top-[var(--mygo-titlebar-height,0px)] group-data-[collapsible=icon]:h-[calc(100svh-var(--mygo-titlebar-height,0px))]"
+    >
+      {/* 桌面壳（macOS）里侧栏顶行是标题栏的一段：顶栏样式、可拖动，红绿灯后放品牌；
+          展开时右竖线由侧栏容器画并贯穿到顶，收起时整行高度归 0；其余环境高度为 0 */}
+      <div
+        aria-hidden
+        className="hidden h-[var(--mygo-titlebar-height,0px)] shrink-0 items-center gap-2 overflow-hidden pl-[calc(var(--mygo-titlebar-inset-left,0px)+0.5rem)] transition-[height] duration-200 ease-linear group-data-[collapsible=icon]:h-0 in-data-[desktop-title-bar]:flex in-data-[desktop-title-bar]:bg-background in-data-[desktop-title-bar]:[--app-region:drag]"
+      >
+        <img
+          src={`${import.meta.env.BASE_URL}icons/openvaala-192.png`}
+          alt=""
+          loading="lazy"
+          className="size-4 shrink-0"
+        />
+        <span className="text-ui color-muted">OpenVaala</span>
+      </div>
       <SidebarHeader
         data-server-connection-header=""
         className="h-10 justify-center px-2 py-0"

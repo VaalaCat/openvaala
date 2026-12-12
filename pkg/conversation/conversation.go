@@ -70,8 +70,8 @@ type Conversation interface {
 	GetID() defs.ConversationID
 	// GetRootSessionID 返回根 Session ID。
 	GetRootSessionID() defs.SessionID
-	// GetSessionSkills 返回可由斜杠输入选用的 Skill，省略 ID 时取根。
-	GetSessionSkills(id defs.SessionID) ([]*skill.Skill, error)
+	// GetSessionSkills 返回 Session 的 Skill 列表，按需包含禁用项；省略 ID 时取根。
+	GetSessionSkills(id defs.SessionID, includeDisabled bool) ([]*skill.Skill, error)
 	// GetMCPServers 按执行环境顺序返回各 MCP 连接的当前状态，客户端登记的排在最后；还在连接的也直接列出。
 	GetMCPServers() []MCPServerInfo
 	// Run 启动执行环境和根 Session，串行处理换配置和客户端 MCP 登记，等 Session、连接和工作区全部停止后关闭 events；只能调用一次。
@@ -384,17 +384,9 @@ func (c *conversationImpl) GetExecutorSettings() defs.ExecutorSettings {
 	return c.config.Load().settings
 }
 
-// GetSessionSkills 返回同一份可用于输入解析和补全的 Skill 目录。
-func (c *conversationImpl) GetSessionSkills(id defs.SessionID) ([]*skill.Skill, error) {
-	selected, err := c.getSessionSkills(id)
-	if err != nil {
-		return nil, err
-	}
-	return c.getInputSkills(selected)
-}
-
-// getSessionSkills 按会话绑定的 Agent 从当前对话配置选取 Skill。
-func (c *conversationImpl) getSessionSkills(id defs.SessionID) ([]*skill.Skill, error) {
+// GetSessionSkills 按已应用的对话配置和会话绑定的 Agent 返回 Skill 目录。
+func (c *conversationImpl) GetSessionSkills(id defs.SessionID, includeDisabled bool) ([]*skill.Skill, error) {
+	// 1. 找到 Session 及其 Agent 定义。
 	if id == "" {
 		id = c.rootSessionID
 	}
@@ -407,15 +399,18 @@ func (c *conversationImpl) getSessionSkills(id defs.SessionID) ([]*skill.Skill, 
 	if definition == nil {
 		return nil, newAgentNotConfiguredError(record)
 	}
-	return skill.GetSkillsByNames(definition.SkillNames, config.skills), nil
+	// 2. 按 Agent 白名单选择目录项，再按输入目录规则补内置 Skill。
+	selected := skill.GetSkillsByNames(definition.SkillNames, config.skills, includeDisabled)
+	return c.getInputSkills(selected, config.definitions.DisabledSkillNames, includeDisabled)
 }
 
 // getInputSkills 为对话的输入目录补上内置 Skill。
-func (c *conversationImpl) getInputSkills(selected []*skill.Skill) ([]*skill.Skill, error) {
+func (c *conversationImpl) getInputSkills(selected []*skill.Skill, disabledNames []string, includeDisabled bool) ([]*skill.Skill, error) {
+	// 1. 未装配 Executor 的对话没有输入 Skill，其余按查询范围补内置项。
 	if c.opt.WithoutExecutors {
 		return nil, nil
 	}
-	return skill.WithBuiltinSkill(selected)
+	return skill.WithBuiltinSkill(selected, disabledNames, includeDisabled)
 }
 
 // GetMCPServers 返回环境和客户端登记的 MCP 连接信息。
@@ -991,7 +986,7 @@ func (c *conversationImpl) GetSessionDetails(ctx context.Context, sessionID defs
 		ConversationID: c.id,
 		Session:        record,
 		Executors:      newExecutorDetails(config.environments, config.executors),
-		Skills:         getSkillNames(skill.GetSkillsByNames(definition.SkillNames, config.skills)),
+		Skills:         getSkillNames(skill.GetSkillsByNames(definition.SkillNames, config.skills, false)),
 		Tools:          getSessionToolNames(environments, definition, model.GetHarnessToolProfile(), append(collaborationTools, config.extraTools...)),
 	}
 	// 3. 所选模型存在时填写公开模型信息和压缩模型，否则两者留空。
@@ -1194,11 +1189,11 @@ func (c *conversationImpl) newNativeSession(config *conversationConfig, record d
 	}
 	// 2. 复制 Agent 定义，依次追加 Skill、执行环境、记忆规则和 Session 身份说明。
 	definition := *agentDefinition
-	skills := skill.GetSkillsByNames(definition.SkillNames, config.skills)
+	skills := skill.GetSkillsByNames(definition.SkillNames, config.skills, false)
 	if skillInstructions := prompt.FormatSkillInstructions(skills); skillInstructions != "" {
 		definition.Instructions += "\n" + skillInstructions
 	}
-	inputSkills, err := c.getInputSkills(skills)
+	inputSkills, err := c.getInputSkills(skills, config.definitions.DisabledSkillNames, false)
 	if err != nil {
 		return nil, 0, err
 	}

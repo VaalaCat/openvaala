@@ -19,6 +19,9 @@ const ProtocolVersion = "6"
 // InitializeMethod 是建立连接后的第一个请求。
 const InitializeMethod = "initialize"
 
+// PingMethod 检查 Runtime 连接是否仍能收发消息。
+const PingMethod = "server/ping"
+
 // Method 是一个请求方法的名字和参数、结果类型。
 type Method struct {
 	Name   string
@@ -39,6 +42,7 @@ func NewMethod[P any, R any](name string) Method {
 // Methods 是全部请求方法，包括 initialize。P 是参数结构体（服务端处理函数收到 *P），
 // R 与处理函数的返回类型完全相同：多数是指针，skill/list 是 []skill.SkillInfo。
 var Methods = []Method{
+	NewMethod[EmptyParams, *EmptyResult](PingMethod),
 	NewMethod[EmptyParams, *ResetTokenResult]("server/resetToken"),
 	NewMethod[EmptyParams, *world.NodeStatus]("world/getStatus"),
 	NewMethod[EmptyParams, *world.ListPeersResult]("world/listPeers"),
@@ -100,7 +104,7 @@ var Methods = []Method{
 	NewMethod[ConversationParams, *EmptyResult]("conversation/delete"),
 	NewMethod[SetExecutorSettingsParams, *ConversationResult]("conversation/setExecutorSettings"),
 	NewMethod[SubmitInputParams, *SubmitInputResult]("conversation/submitInput"),
-	NewMethod[UploadAttachmentParams, *defs.FileRef]("attachment/upload"),
+	NewMethod[UploadAttachmentChunkParams, *UploadAttachmentChunkResult]("attachment/uploadChunk"),
 	NewMethod[SteerInputParams, *EmptyResult]("conversation/steerInput"),
 	NewMethod[InterruptTurnWithInputParams, *EmptyResult]("conversation/interruptTurnWithInput"),
 	NewMethod[WithdrawInputParams, *WithdrawInputResult]("conversation/withdrawInput"),
@@ -143,6 +147,7 @@ var Methods = []Method{
 	NewMethod[ProviderIDParams, *ProviderModelsResult]("catalog/models/list"),
 	NewMethod[ListSkillsParams, []skill.SkillInfo]("skill/list"),
 	NewMethod[GetSkillParams, *GetSkillResult]("skill/get"),
+	NewMethod[SetSkillDisabledParams, *runtime.SetDefinitionsResult]("skill/setDisabled"),
 	NewMethod[EmptyParams, *ListHooksResult]("hook/list"),
 	NewMethod[ConversationParams, *ListMCPServersResult]("mcpServer/list"),
 	NewMethod[SetClientExecutorParams, *EmptyResult]("conversation/setClientExecutor"),

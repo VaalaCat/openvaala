@@ -439,20 +439,28 @@ function McpServerSection({
   )
 }
 
-// Skill 页签：这个对话可用的 Skill，按 serve 返回的顺序
+// Skill 页签：从这个对话的目录管理全局 Skill 开关。
 function SkillSection({ conversationID }: { conversationID: ConversationID }) {
   const { t } = useTranslation()
   const connection = useServerConnection()
-  const skills = useQuery(skillListOptions(connection, { conversationID }))
+  const skills = useQuery(
+    skillListOptions(connection, { conversationID }, true)
+  )
   return (
-    <QueryState query={skills} shouldShowError={shouldShowLoadError}>
-      {(data) => (
-        <SkillList
-          skills={data}
-          emptyTitle={t("conversationSettings.skills.empty")}
-          emptyDescription={t("conversationSettings.skills.emptyDescription")}
-        />
-      )}
-    </QueryState>
+    <div className="flex flex-col gap-2">
+      <p className="text-caption color-muted">
+        {t("conversationSettings.skills.globalScope")}
+      </p>
+      <QueryState query={skills} shouldShowError={shouldShowLoadError}>
+        {(data) => (
+          <SkillList
+            skills={data}
+            conversationID={conversationID}
+            emptyTitle={t("conversationSettings.skills.empty")}
+            emptyDescription={t("conversationSettings.skills.emptyDescription")}
+          />
+        )}
+      </QueryState>
+    </div>
   )
 }

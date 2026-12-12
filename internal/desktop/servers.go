@@ -68,12 +68,13 @@ func (d *Desktop) applyStartTarget() {
 
 // serverMenuView 用单行条目切换服务器，方向键在条目间移动。
 func (d *Desktop) serverMenuView(c *ui.Context, trigger ui.Element) {
+	// 1. 打开菜单并绘制服务器档案和管理入口。
 	wasOpen := d.serverMenuOpen
 	if trigger.Clicked() || !wasOpen && (trigger.Shortcut(0, ui.KeyDown) || trigger.Shortcut(0, ui.KeyUp)) {
 		d.serverMenuOpen = !d.serverMenuOpen
 	}
 	var selectedRow ui.Element
-	kit.Popover(c, trigger, &d.serverMenuOpen, func() {
+	serverMenuPopover(c, trigger, &d.serverMenuOpen, 160, func() {
 		for _, profile := range d.getServerProfiles() {
 			selected := profile.ID == d.profileID
 			row := d.serverRowView(c.Key(profile.ID), &profile, selected, true, nil).Role(ui.RoleMenuItemRadio)
@@ -90,11 +91,25 @@ func (d *Desktop) serverMenuView(c *ui.Context, trigger ui.Element) {
 			d.serverMenuOpen = false
 			d.openServersDialog()
 		}
-	}).Role(ui.RoleMenu).FocusGroup(ui.Vertical).MinWidth(160)
+	})
+	// 2. 打开时聚焦已选档案并显示所在行。
 	trigger.Expanded(d.serverMenuOpen)
 	if !wasOpen && d.serverMenuOpen {
-		selectedRow.Focus()
+		selectedRow.Focus().ScrollIntoView()
 	}
+}
+
+// serverMenuPopover 按触发器两侧的窗口空间限制菜单高度，条目在面板内滚动。
+func serverMenuPopover(c *ui.Context, trigger ui.Element, open *bool, minWidth float32, content func()) {
+	// 1. 计算整块面板的高度上限，保留触发器与窗口边缘的间距。
+	_, windowHeight := c.Size()
+	anchor := trigger.Bounds()
+	gap := kit.GetTheme(c).Space(1)
+	maxHeight := max(0, max(anchor.Y, windowHeight-anchor.Y-anchor.H)-2*gap)
+	// 2. 列表随内容收缩，超出面板高度时独立滚动。
+	kit.Popover(c, trigger, open, func() {
+		ui.Scroll(c.Key("server-menu-scroll")).Gap(0).Shrink(1).MinHeight(0).Children(content)
+	}).Role(ui.RoleMenu).FocusGroup(ui.Vertical).MinWidth(minWidth).MaxHeight(maxHeight)
 }
 
 // serverRowView 在切换器显示紧凑条目，在管理列表显示完整地址和状态。
@@ -214,8 +229,8 @@ func (d *Desktop) formatWorldConnectionRoute(route world.PeerRoute) string {
 func (d *Desktop) connectToServer(id string, selected bool) {
 	if !selected || slices.Contains(d.preferences.HiddenServers, id) {
 		d.switchServer(id)
-	} else if d.isServerDisconnected() {
-		d.connect()
+	} else if d.serverConnection.isDisconnected() {
+		d.connect(d.serverConnection)
 	}
 }
 
@@ -661,36 +676,23 @@ func (d *Desktop) getServerProfileName(server *serverConnection) string {
 	return cmp.Or(server.name, server.profileID)
 }
 
-// getSidebarServerStatus 返回该档案在管理菜单或侧栏中的提示。
-func (d *Desktop) getSidebarServerStatus(profile remoteServer, search, management bool) string {
+// getSidebarServerStatus 返回侧栏档案管理菜单的提示。
+func (d *Desktop) getSidebarServerStatus(profile remoteServer) string {
 	// 1. 上限、旧版本、断线分别显示。
 	server := d.serverConnections[profile.ID]
-	name, _ := getServerDisplay(profile)
 	if server == nil {
 		if !slices.Contains(d.preferences.HiddenServers, profile.ID) {
-			if search {
-				return fmt.Sprintf(d.t("sidebar.search.limit"), name)
-			}
-			if management {
-				return d.t("sidebar.server.limit")
-			}
-			return fmt.Sprintf(d.t("sidebar.server.namedLimit"), name)
+			return d.t("sidebar.server.limit")
 		}
 		return ""
 	}
-	name = d.getServerProfileName(server)
 	if server.projectListUnsupported {
-		if management {
-			return d.t("sidebar.server.unsupported")
-		}
-		return ""
+		return d.t("sidebar.server.unsupported")
 	}
 	if server.connectionState != runtimeclient.ConnectionConnected {
+		name := d.getServerProfileName(server)
 		if server.connectionError == nil && !server.clientStopped && server.connectionState == runtimeclient.ConnectionConnecting {
 			return fmt.Sprintf(d.t("sidebar.server.connecting"), name)
-		}
-		if search {
-			return fmt.Sprintf(d.t("sidebar.search.offline"), name)
 		}
 		return fmt.Sprintf(d.t("sidebar.server.offline"), name)
 	}
@@ -700,13 +702,15 @@ func (d *Desktop) getSidebarServerStatus(profile remoteServer, search, managemen
 // sidebarDisplayMenu 绘制视图、来源、服务器可见性和排序复位。
 func (d *Desktop) sidebarDisplayMenu(c *ui.Context, trigger ui.Element, archiveAction string) {
 	// 1. 切换视图或来源，保持当前阅读。
-	if trigger.Clicked() {
+	wasOpen := d.sidebarMenuOpen
+	if trigger.Clicked() || !wasOpen && (trigger.Shortcut(0, ui.KeyDown) || trigger.Shortcut(0, ui.KeyUp)) {
 		d.sidebarMenuOpen = !d.sidebarMenuOpen
 	}
-	trigger.Expanded(d.sidebarMenuOpen)
-	kit.Popover(c, trigger, &d.sidebarMenuOpen, func() {
+	var firstRow ui.Element
+	serverMenuPopover(c, trigger, &d.sidebarMenuOpen, 230, func() {
 		if archiveAction != "" {
-			if kit.ListRow(c.Key("archive"), kit.ListRowOpt{Title: archiveAction}).Role(ui.RoleMenuItem).Clicked() {
+			firstRow = kit.ListRow(c.Key("archive"), kit.ListRowOpt{Title: archiveAction}).Role(ui.RoleMenuItem)
+			if firstRow.Clicked() {
 				d.sidebarMenuOpen = false
 				d.toggleSidebarArchive()
 			}
@@ -714,7 +718,11 @@ func (d *Desktop) sidebarDisplayMenu(c *ui.Context, trigger ui.Element, archiveA
 		}
 		for _, view := range []string{"directory", "time"} {
 			checked := d.preferences.SidebarView == view
-			if kit.ListRow(c.Key(view), kit.ListRowOpt{Title: d.t("sidebar.view." + view), Selected: checked}).Role(ui.RoleMenuItemRadio).Checked(checked).Clicked() && !checked {
+			row := kit.ListRow(c.Key(view), kit.ListRowOpt{Title: d.t("sidebar.view." + view), Selected: checked}).Role(ui.RoleMenuItemRadio).Checked(checked)
+			if !firstRow.Valid() {
+				firstRow = row
+			}
+			if row.Clicked() && !checked {
 				d.preferences.SidebarView = view
 				d.savePreferencesWithToast()
 				d.scheduleSidebarPages(false, nil, nil)
@@ -751,7 +759,7 @@ func (d *Desktop) sidebarDisplayMenu(c *ui.Context, trigger ui.Element, archiveA
 			if server := d.serverConnections[profile.ID]; server != nil {
 				name = d.getServerProfileName(server)
 			}
-			status := d.getSidebarServerStatus(profile, false, true)
+			status := d.getSidebarServerStatus(profile)
 			row := kit.ListRow(c.Key("server:"+profile.ID), kit.ListRowOpt{Title: name, Description: status, Selected: checked, Disabled: checked && visible == 1}).Role(ui.RoleMenuItemCheckBox).Checked(checked)
 			if row.Clicked() {
 				if checked {
@@ -771,5 +779,10 @@ func (d *Desktop) sidebarDisplayMenu(c *ui.Context, trigger ui.Element, archiveA
 				d.savePreferencesWithToast()
 			}
 		}
-	}).Role(ui.RoleMenu).FocusGroup(ui.Vertical).MinWidth(230)
+	})
+	// 3. 打开时聚焦第一项。
+	trigger.Expanded(d.sidebarMenuOpen)
+	if !wasOpen && d.sidebarMenuOpen {
+		firstRow.Focus().ScrollIntoView()
+	}
 }

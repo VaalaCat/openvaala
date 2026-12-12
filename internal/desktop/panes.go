@@ -297,10 +297,12 @@ type paneFocusKey struct{}
 
 // paneLeafView 绘制一个标签组，标签条和阅读区接收不同的拖放操作。
 func (d *Desktop) paneLeafView(c *ui.Context, conversation *desktopConversation, pane *desktopPane, edit *func()) {
-	// 1. 新对话没有标签条；已有对话画本组的标签和操作菜单。
+	// 1. 浮岛中单独打开的会话用一行标题；其余页保留标签条。
 	t := kit.GetTheme(c)
+	session, isSession := pane.getSelectedTab().(*sessionTab)
+	singleSessionHeader := t.Style.WorkspaceStyle == kit.WorkspaceStyleIsland && conversation.record.ID != "" && isSession && len(pane.tabs) == 1
 	ui.Column(c).Fill().Gap(0).Background(t.Colors.Editor).Children(func() {
-		if conversation.record.ID != "" {
+		if conversation.record.ID != "" && !singleSessionHeader {
 			tail := kit.TabStrip(c.Key("tabs"), func() ([]ui.Element, int) {
 				tabs := make([]ui.Element, len(pane.tabs))
 				selected := pane.selectedTabIndex
@@ -364,48 +366,35 @@ func (d *Desktop) paneLeafView(c *ui.Context, conversation *desktopConversation,
 					}
 				}
 				return tabs, selected
-			}, func() {
-				kit.MenuButton(c, kit.IconButtonTip(c.Key("pane-new"), kit.IconPlus, d.t("pane.new")), []kit.MenuItem{
-					{Title: d.t("terminal.new"), Icon: kit.IconTerminal, OnSelect: func() { *edit = func() { d.openTerminal(conversation, pane) } }},
-				})
-				split := func(direction kit.SplitDirection) {
-					*edit = func() {
-						if len(pane.tabs) == 1 {
-							d.openTerminal(conversation, pane)
-						}
-						conversation.splitTab(pane.getSelectedTab(), pane, pane, direction)
-					}
-				}
-				kit.MenuButton(c, kit.IconButtonTip(c.Key("pane-split"), kit.IconColumns2, d.t("pane.split")), []kit.MenuItem{
-					{Title: d.t("pane.split.right"), Icon: kit.IconColumns2, OnSelect: func() { split(kit.SplitRow) }},
-					{Title: d.t("pane.split.down"), Icon: kit.IconRows2, OnSelect: func() { split(kit.SplitColumn) }},
-				})
-			})
+			}, func() { d.paneTabActions(c, conversation, pane, edit) })
 			if drag, ok := tabInsertionDrop(tail, conversation, t.Colors.BorderFocused); ok {
 				*edit = func() { conversation.moveTab(drag.tab, drag.from, pane, len(pane.tabs)) }
 			}
-
 		}
 		// 2. 画本组选中页；右边和下边有独立的分屏落点。
 		selected := pane.getSelectedTab()
 		body := ui.Column(c.Key(selected)).Grow(1).MinHeight(0).Gap(0).Children(func() {
-			drawToolbar := func() {
-				switch tab := selected.(type) {
-				case *sessionTab:
-					d.sessionTabToolbar(c.Key(tab.sessionID), tab)
-				case *terminalTab:
-					d.terminalTabToolbar(c, tab)
-				case *fileTab:
-					d.fileToolbar(c, tab)
-				case *diffTab:
-					d.filePathLabel(c, tab.location.Path)
-					t.TextRole(ui.Text(c, "HEAD").SingleLine(), kit.TextUI)
-					ui.Icon(c, kit.IconChevronRight).Size(kit.IconSizeSmall, kit.IconSizeSmall).Shrink(0)
-					t.TextRole(ui.Text(c, d.t("files.disk")).SingleLine(), kit.TextUI)
+			if singleSessionHeader {
+				d.singleSessionHeader(c, session, pane, edit)
+			} else if file, ok := selected.(*fileTab); !ok || file.image == nil {
+				// 图片预览已有同一行的路径和缩放操作。
+				drawToolbar := func() {
+					switch tab := selected.(type) {
+					case *sessionTab:
+						tabContext := c.Key(tab.sessionID)
+						d.sessionTabTitle(tabContext, tab)
+						d.sessionTabActions(tabContext, tab, nil)
+					case *terminalTab:
+						d.terminalTabToolbar(c, tab)
+					case *fileTab:
+						d.fileToolbar(c, tab)
+					case *diffTab:
+						d.filePathLabel(c, tab.location.Path)
+						t.TextRole(ui.Text(c, "HEAD").SingleLine(), kit.TextUI)
+						ui.Icon(c, kit.IconChevronRight).Size(kit.IconSizeSmall, kit.IconSizeSmall).Shrink(0)
+						t.TextRole(ui.Text(c, d.t("files.disk")).SingleLine(), kit.TextUI)
+					}
 				}
-			}
-			// 图片预览已有同一行的路径和缩放操作，不显示文本编辑工具栏。
-			if file, ok := selected.(*fileTab); !ok || file.image == nil {
 				if conversation.record.ID == "" {
 					kit.PageTopBar(c, drawToolbar).TextColor(t.Colors.Muted)
 				} else {
@@ -447,6 +436,52 @@ func (d *Desktop) paneLeafView(c *ui.Context, conversation *desktopConversation,
 				*edit = func() { conversation.splitTab(drag.tab, drag.from, pane, direction) }
 			}
 		}
+	})
+}
+
+// singleSessionHeader 在会话画布上绘制标题、标签组操作和会话菜单。
+func (d *Desktop) singleSessionHeader(c *ui.Context, tab *sessionTab, pane *desktopPane, edit *func()) {
+	// 1. 标题区沿用会话标题和面包屑，仍可拖动会话或接收其他组的标签。
+	t := kit.GetTheme(c)
+	conversation := tab.workspace
+	row := ui.Row(c.Key("single-session-header")).Height(t.Metrics.TabBarHeight).Shrink(0).Padding(0, t.Space(3)).Gap(t.Space(1)).AlignItems(ui.Center)
+	row.Children(kit.IconButtonGroup(c, kit.IconButtonTabAction, func() {
+		title := ui.Row(c.Key("single-session-title")).MinWidth(0).Grow(1).AlignItems(ui.Center).Children(func() {
+			d.sessionTabTitle(c, tab)
+		})
+		title.Drag(desktopTabDrag{conversation, pane, tab})
+		if drag, ok := tabInsertionDrop(title, conversation, t.Colors.BorderFocused); ok && drag.from != pane {
+			*edit = func() { conversation.moveTab(drag.tab, drag.from, pane, len(pane.tabs)) }
+		}
+		// 2. 关闭子会话与其他会话操作共用行尾菜单。
+		d.paneTabActions(c, conversation, pane, edit)
+		var closeSession *kit.MenuItem
+		if d.isReadingChildSession(tab) {
+			closeSession = &kit.MenuItem{Title: d.t("close"), Icon: kit.IconX, OnSelect: func() {
+				*edit = func() { d.requestFileClose(conversation, tab) }
+			}}
+		}
+		d.sessionTabActions(c, tab, closeSession)
+	}))
+}
+
+// paneTabActions 绘制标签组的新增和分屏菜单。
+func (d *Desktop) paneTabActions(c *ui.Context, conversation *desktopConversation, pane *desktopPane, edit *func()) {
+	// 1. 新建终端标签，或将当前标签移入新的分屏。
+	kit.MenuButton(c, kit.IconButtonTip(c.Key("pane-new"), kit.IconPlus, d.t("pane.new")), []kit.MenuItem{
+		{Title: d.t("terminal.new"), Icon: kit.IconTerminal, OnSelect: func() { *edit = func() { d.openTerminal(conversation, pane) } }},
+	})
+	split := func(direction kit.SplitDirection) {
+		*edit = func() {
+			if len(pane.tabs) == 1 {
+				d.openTerminal(conversation, pane)
+			}
+			conversation.splitTab(pane.getSelectedTab(), pane, pane, direction)
+		}
+	}
+	kit.MenuButton(c, kit.IconButtonTip(c.Key("pane-split"), kit.IconColumns2, d.t("pane.split")), []kit.MenuItem{
+		{Title: d.t("pane.split.right"), Icon: kit.IconColumns2, OnSelect: func() { split(kit.SplitRow) }},
+		{Title: d.t("pane.split.down"), Icon: kit.IconRows2, OnSelect: func() { split(kit.SplitColumn) }},
 	})
 }
 

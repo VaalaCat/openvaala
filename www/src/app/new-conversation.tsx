@@ -39,6 +39,7 @@ import type {
   Content,
   Conversation,
   ExecutorSettings,
+  InputID,
   ModelSelection,
 } from "@/lib/api/protocol.gen"
 import {
@@ -347,7 +348,10 @@ function NewConversationDraft({
 
   // 建对话并提交第一条输入：目录不可用时返回 false（原因显示在目录框旁），建对话失败时抛错，都留在这一页；
   // 建好后提交失败也跳过去，文字放进新对话的输入框
-  async function handleCreateAndSubmit(content: Content[]): Promise<boolean> {
+  async function handleCreateAndSubmit(
+    content: Content[],
+    inputID: InputID
+  ): Promise<boolean> {
     // 1. 先确认工作目录，再按选好的模型和 Executor 设置建对话。
     let workDirectory: string | undefined
     try {
@@ -364,6 +368,7 @@ function NewConversationDraft({
     try {
       await submitFirstInput.mutateAsync({
         conversation_id: conversation.id,
+        input_id: inputID,
         mode: "normal",
         content: outgoing,
       })
@@ -378,7 +383,10 @@ function NewConversationDraft({
     )
     const nextDraft = submitted
       ? removeSentContent(draft, content)
-      : { content: draft.content.map((item) => sentItems.get(item) ?? item) }
+      : {
+          content: draft.content.map((item) => sentItems.get(item) ?? item),
+          inputID: draft.inputID,
+        }
     setDraft(serverID, conversation.id, nextDraft)
     clearDraft(serverID, draftID)
     if (forkFrom && submitted)

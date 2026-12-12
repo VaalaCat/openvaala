@@ -100,11 +100,30 @@ func TestSessionFiles(t *testing.T) {
 					t.Fatalf("size=%d tooLarge=%v len=%d err=%v", size, f.TooLarge, len(f.Content), err)
 				}
 			}
-			for _, path := range []string{"", "../outside", name} {
+			for _, path := range []string{"", "../outside"} {
 				p.Location.Path = path
 				if _, err = h.rt.ReadFile(ctx, &p); err == nil {
 					t.Fatalf("unexpectedly read %q", path)
 				}
+			}
+			// 绝对路径读取保留所选 Executor 和大小上限，不可用于 HEAD 或写入。
+			abs := filepath.Join(t.TempDir(), "absolute.png")
+			png := "\x89PNG\r\n\x1a\n"
+			if err := os.WriteFile(abs, []byte(png), 0600); err != nil {
+				t.Fatal(err)
+			}
+			p.Location.Path = abs
+			image, err := h.rt.ReadFile(ctx, &p)
+			if err != nil || image.Image == nil || string(image.Image.Data) != png || !image.ReadOnly || image.ExecutorID != tc.id {
+				t.Fatalf("absolute image = %+v, %v", image, err)
+			}
+			p.Ref = "HEAD"
+			if _, err := h.rt.ReadFile(ctx, &p); err == nil {
+				t.Fatal("absolute path unexpectedly accepted for HEAD")
+			}
+			w.Location.Path, w.BaseRevision = abs, image.Revision
+			if _, err := h.rt.WriteFile(ctx, &w); err == nil {
+				t.Fatal("absolute path unexpectedly accepted for write")
 			}
 		})
 	}

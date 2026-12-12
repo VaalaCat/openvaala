@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/url"
 	"slices"
 	"strings"
@@ -55,11 +56,12 @@ func getResponseError(method string, responseErr *ResponseError) error {
 
 // getReconnectDelay 返回重连前的退避等待时长。
 func getReconnectDelay(attempt int) time.Duration {
-	// 1. attempt 从 1 开始，前四次按 1、2、4、8 秒返回，第五次起等待 10 秒。
-	if attempt >= 5 {
-		return 10 * time.Second
+	// 1. 基础退避为 1、2、4、8、10 秒，实际等待取基础值的 50% 到 100%。
+	delay := 10 * time.Second
+	if attempt < 5 {
+		delay = time.Duration(1<<(attempt-1)) * time.Second
 	}
-	return time.Duration(1<<(attempt-1)) * time.Second
+	return delay/2 + rand.N(delay/2)
 }
 
 // redactDialError 隐藏拨号错误中的 URL 认证信息。

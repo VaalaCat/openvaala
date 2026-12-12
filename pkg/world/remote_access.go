@@ -31,9 +31,11 @@ func (t RemoteAccessTarget) validate() error {
 	return nil
 }
 
-// ConnectionTimeout 包含直连、各 relay 和最后的认证初始化预算。
+// ConnectionTimeout 返回发现、拨号错峰和认证初始化的总期限。
 func (t RemoteAccessTarget) ConnectionTimeout() time.Duration {
-	return 2*time.Second + time.Duration(len(t.Entries.Relays))*(relayInstancesTimeout+relayInstanceCount*relayDialTimeout) + 10*time.Second
+	// 1. 发现与拨号都并发，只按候选数增加错峰间隔。
+	candidates := len(t.Entries.DirectURLs) + len(t.Entries.Relays)*relayInstanceCount
+	return relayInstancesTimeout + peerDialTimeout + 10*time.Second + time.Duration(candidates)*time.Second
 }
 
 // ParseWebOrigin 读取 World 远程访问页面的 HTTP 或 HTTPS 来源。

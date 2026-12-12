@@ -126,6 +126,7 @@ type ListSkillsParams struct {
 	ConversationID   defs.ConversationID   `json:"conversation_id,omitempty"`
 	AgentName        string                `json:"agent_name,omitempty"`
 	ExecutorSettings defs.ExecutorSettings `json:"executor_settings,omitzero"`
+	IncludeDisabled  bool                  `json:"include_disabled,omitempty"`
 }
 
 // GetSkillParams 指定 Skill、相对文件路径和操作者查询范围。
@@ -140,6 +141,12 @@ type GetSkillParams struct {
 // GetSkillResult 返回所选文件的正文，默认读取 SKILL.md。
 type GetSkillResult struct {
 	Content string `json:"content"`
+}
+
+// SetSkillDisabledParams 指定要启用或禁用的 Skill。
+type SetSkillDisabledParams struct {
+	Name     string `json:"name"`
+	Disabled bool   `json:"disabled"`
 }
 
 // ListModelsParams 是 model/list 的参数；agent_name 为空时不返回 Agent 默认模型。
@@ -311,14 +318,24 @@ type SubmitInputParams struct {
 	Content []*defs.Content `json:"content"`
 }
 
-// UploadAttachmentParams 是 attachment/upload 的参数。
-type UploadAttachmentParams struct {
+// UploadAttachmentChunkParams 指定附件的一段及它在文件中的位置。
+type UploadAttachmentChunkParams struct {
 	ConversationID defs.ConversationID `json:"conversation_id"`
 	ExecutorID     string              `json:"executor_id"`
-	Name           string              `json:"name"`
-	MIME           string              `json:"mime"`
+	UploadID       string              `json:"upload_id"`
+	FileName       string              `json:"file_name"`
+	MimeType       string              `json:"mime_type"`
+	Offset         int64               `json:"offset"`
 	// Data 在线上以 base64 字符串传输。
-	Data string `json:"data"`
+	Data  []byte `json:"data"`
+	Final bool   `json:"final"`
+}
+
+// UploadAttachmentChunkResult 返回服务端已有的字节数和最终附件。
+type UploadAttachmentChunkResult struct {
+	// ReceivedSize 与请求 Offset 不符时，客户端从此处续传。
+	ReceivedSize int64         `json:"received_size"`
+	Attachment   *defs.FileRef `json:"attachment,omitempty"`
 }
 
 // SteerInputParams 是 conversation/steerInput 的参数。

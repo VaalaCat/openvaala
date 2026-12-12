@@ -656,18 +656,21 @@ func (c *appServerConnection) getRequestedModel(ctx context.Context, model, effo
 	return selection, nil
 }
 
-// listSkills 读取最近根 Thread 或草稿目录的 Skill 列表。
+// listSkills 读取最近根 Thread 或草稿目录的 Skill 列表，包含已禁用的 Skill。
 func (c *appServerConnection) listSkills(ctx context.Context, params codexSkillsListParams) codexSkillsListResult {
 	// 1. 选取首个 cwd；优先读取最近的非临时根 Thread，否则转换为草稿 local 目录，未映射时使用服务端默认目录。
-	request := &runtimeclient.GetSkillsRequest{AgentName: c.agentName}
+	request := &runtimeclient.GetSkillsRequest{IncludeDisabled: true}
 	entry := codexSkillsListEntry{Errors: []struct{}{}}
 	if len(params.Cwds) > 0 {
 		entry.Cwd = params.Cwds[0]
 	}
 	if thread := c.loadedThreads[c.lastLoadedRootThreadID]; thread != nil {
-		request = &runtimeclient.GetSkillsRequest{ConversationID: thread.conversationID}
-	} else if serverPath, ok := c.getLocalWorkspaceDirectory(ctx, entry.Cwd); ok {
-		request.ExecutorSettings.WorkspaceDirectories = map[string]string{defs.LocalExecutorID: serverPath}
+		request.ConversationID = thread.conversationID
+	} else {
+		request.AgentName = c.agentName
+		if serverPath, ok := c.getLocalWorkspaceDirectory(ctx, entry.Cwd); ok {
+			request.ExecutorSettings.WorkspaceDirectories = map[string]string{defs.LocalExecutorID: serverPath}
+		}
 	}
 	// 2. 查询 Skill，失败时记录警告并返回空列表；下次请求重新查询。
 	skills, err := c.client.GetSkills(ctx, request)
@@ -682,7 +685,7 @@ func (c *appServerConnection) listSkills(ctx context.Context, params codexSkills
 			Description: info.Description,
 			Path:        info.Path,
 			Scope:       "user",
-			Enabled:     true,
+			Enabled:     !info.Disabled,
 		})
 	}
 	return codexSkillsListResult{Data: []codexSkillsListEntry{entry}}

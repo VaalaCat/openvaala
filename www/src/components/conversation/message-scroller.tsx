@@ -41,10 +41,16 @@ import {
   type ViewItem,
   type TurnView,
 } from "@/lib/api/conversation-items"
-import type { GetTurnsResult, Turn, TurnID } from "@/lib/api/protocol.gen"
+import type {
+  FileLocation,
+  GetTurnsResult,
+  Turn,
+  TurnID,
+} from "@/lib/api/protocol.gen"
 import type { ConversationSync } from "@/lib/api/conversation-sync"
 import {
   getConversationImages,
+  getMarkdownImageFilePath,
   getToolResultImages,
   ImageItemKeyContext,
 } from "@/lib/conversation-images"
@@ -63,6 +69,7 @@ import {
   type TurnContentRow,
 } from "@/lib/item-renderers"
 import { turnsOptions } from "@/lib/query/session"
+import { fileImageOptions } from "@/lib/query/files"
 import { getSessionName } from "@/lib/session-tree"
 import { getStringField, parseToolArguments } from "@/lib/tool-arguments"
 import { shouldShowLoadError } from "@/lib/rpc-error"
@@ -190,6 +197,30 @@ export function MessageScroller({
     () => getConversationImages(listRows, t("composer.image")),
     [listRows, t]
   )
+  const followedSessionID = isReady ? sync.getFollowedSessionID() : ""
+  const imageSequence = useMemo(
+    () => ({
+      getImages,
+      renderSource(
+        src: string,
+        imageKey: string | undefined,
+        render: (src: string) => ReactNode
+      ) {
+        const path = getMarkdownImageFilePath(src)
+        if (!path) return render(src)
+        const itemKey = imageKey?.split(":markdown:")[0]
+        const item = items.find(({ key }) => key === itemKey)
+        const turn = item && turns.data?.[item.turnID]
+        const location = {
+          conversation_id: turn?.conversation_id ?? sync.conversationID,
+          session_id: turn?.session_id ?? followedSessionID,
+          path,
+        }
+        return <ConversationFileImage location={location} render={render} />
+      },
+    }),
+    [getImages, items, turns.data, sync.conversationID, followedSessionID]
+  )
 
   const jumpRow = replyTarget
     ? listRows.findIndex((r) =>
@@ -217,7 +248,7 @@ export function MessageScroller({
     [$replyTarget, replyTarget, jumpRow]
   )
   return (
-    <ImagePreviewSequenceContext value={getImages}>
+    <ImagePreviewSequenceContext value={imageSequence}>
       <VirtualMessageList
         reveal={revealReply}
         rows={listRows}
@@ -299,6 +330,50 @@ export function MessageScroller({
       />
     </ImagePreviewSequenceContext>
   )
+}
+
+// 从来源会话读取本地图，加载错误才提供重试。
+function ConversationFileImage({
+  location,
+  render,
+}: {
+  location: FileLocation
+  render: (src: string) => ReactNode
+}) {
+  const { t } = useTranslation()
+  const connection = useServerConnection()
+  const connected = useStore(connection.$state) === "connected"
+  const query = useQuery({
+    ...fileImageOptions(connection, location),
+    enabled: connected && !!location.session_id,
+  })
+  const result = query.data
+  if (result?.image)
+    return render(`data:${result.image.mime};base64,${result.image.data}`)
+  if (result)
+    return (
+      <span className="text-caption color-muted">
+        {result.too_large ? t("files.large") : t("imagePreview.notImage")}
+      </span>
+    )
+  if (query.isError)
+    return (
+      <span
+        role="alert"
+        className="inline-flex items-center gap-2 text-caption color-muted"
+      >
+        {t("imagePreview.failed")}
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={!connected || query.isFetching}
+          onClick={() => void query.refetch()}
+        >
+          {t("common.actions.retry")}
+        </Button>
+      </span>
+    )
+  return <LatticeLoader className="color-muted" />
 }
 
 // 一组展开选择：key 是 "group:" 或 "item:" 开头的行标识，没选过时为 undefined

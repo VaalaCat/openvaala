@@ -236,7 +236,11 @@ export function ServerManagerDialog({
                     >
                       <ServerListLabel
                         server={server}
-                        disconnected={isActive && state === "reconnecting"}
+                        statusLabel={
+                          isActive && state === "reconnecting"
+                            ? t("connection.state.disconnected")
+                            : undefined
+                        }
                         projectListUnsupported={sidebarServers.some(
                           ({ entry, projectListUnsupported }) =>
                             entry.url === server.url && projectListUnsupported

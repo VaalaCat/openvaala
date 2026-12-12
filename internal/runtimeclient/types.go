@@ -212,6 +212,8 @@ type GetSkillsRequest struct {
 	ConversationID   defs.ConversationID
 	AgentName        string
 	ExecutorSettings defs.ExecutorSettings
+	// IncludeDisabled 在目录中也显示已禁用的 Skill，不改变查询范围。
+	IncludeDisabled bool
 }
 
 // ResolveWorkspaceDirectoryRequest 是 /cd 的输入。
@@ -705,12 +707,22 @@ type notificationReceived struct {
 
 // readingSubscriptionStarting 由同步任务在旧目标的退订完成、新订阅即将发出时交付。
 type readingSubscriptionStarting struct {
+	conversation *openedConversation
+	session      *conversationSessionSubscription
 	sync         *readingSync
-	subscription string
 }
 
 // readingSubscriptionsReleased 由退订任务在旧通知全部入队后发出。
 type readingSubscriptionsReleased struct{ done <-chan struct{} }
+
+// readingConversationOpened 由对话同步任务在 conversation/open 返回后发出，准备该对话的首个内容订阅。
+type readingConversationOpened struct {
+	conversation      *openedConversation
+	sync              *readingSync
+	rootSession       defs.SessionID
+	sessionInfos      <-chan []runtime.SessionRuntimeInfo
+	sessionSubscribed chan<- struct{}
+}
 
 // conversationSubscriptionSynced 由对话任务在共享订阅已建立或请求失败时交付。
 type conversationSubscriptionSynced struct {
@@ -737,6 +749,7 @@ func (*connectionFailed) isClientLoopInput()               {}
 func (*connectionLost) isClientLoopInput()                 {}
 func (*notificationReceived) isClientLoopInput()           {}
 func (*readingSubscriptionsReleased) isClientLoopInput()   {}
+func (*readingConversationOpened) isClientLoopInput()      {}
 func (*readingSubscriptionStarting) isClientLoopInput()    {}
 func (*conversationSubscriptionSynced) isClientLoopInput() {}
 func (*sessionSubscriptionSynced) isClientLoopInput()      {}

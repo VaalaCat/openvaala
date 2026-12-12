@@ -24,11 +24,84 @@ import { readWorldToolMessages } from "./world-tool-results"
 
 export const ImageItemKeyContext = createContext<string | undefined>(undefined)
 
+const fileImagePrefix = "streamdown:openvaala-file-image/"
+export const unsupportedMarkdownImage = "streamdown:openvaala-unsupported-image"
+
+// 区分交给浏览器的图片地址和交给来源会话 Executor 的文件路径。
+export function parseMarkdownImageAddress(address: string) {
+  if (/^https?:\/\//i.test(address) || /^data:image\//i.test(address))
+    return { kind: "web" as const, url: address }
+  const fileURL = /^file:\/\/(?:localhost)?(\/[^?#]*)$/i.exec(address)
+  if (!fileURL && /^[a-z][a-z\d+.-]*:/i.test(address)) return
+  let path: string
+  try {
+    path = decodeURIComponent(fileURL?.[1] ?? address)
+  } catch {
+    return
+  }
+  if (
+    !path ||
+    path.startsWith("//") ||
+    path.includes("\\") ||
+    Array.from(path).some(
+      (ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127
+    )
+  )
+    return
+  return { kind: "file" as const, path }
+}
+
+// 在 Streamdown 过滤地址前保留路径标记；原始路径不进入 img 的 src。
+function rehypeMarkdownImageAddresses() {
+  interface Node {
+    tagName?: string
+    properties?: Record<string, unknown>
+    children?: Node[]
+  }
+  return function visit(node: Node): void {
+    if (node.tagName === "img" && node.properties) {
+      const src = node.properties.src
+      const address = typeof src === "string" && parseMarkdownImageAddress(src)
+      node.properties.src = !address
+        ? unsupportedMarkdownImage
+        : address.kind === "file"
+          ? fileImagePrefix + encodeURIComponent(address.path)
+          : address.url
+    }
+    node.children?.forEach(visit)
+  }
+}
+
+const [sanitize, markdownSchema] = defaultRehypePlugins.sanitize as [
+  typeof rehypeMarkdownImageAddresses,
+  { protocols?: Record<string, string[]> },
+]
+export const markdownImagePlugins = [
+  defaultRehypePlugins.raw,
+  rehypeMarkdownImageAddresses,
+  [
+    sanitize,
+    {
+      ...markdownSchema,
+      protocols: {
+        ...markdownSchema.protocols,
+        src: [...(markdownSchema.protocols?.src ?? []), "data"],
+      },
+    },
+  ] as typeof defaultRehypePlugins.sanitize,
+  defaultRehypePlugins.harden,
+]
+
+export function getMarkdownImageFilePath(src: string) {
+  if (src.startsWith(fileImagePrefix))
+    return decodeURIComponent(src.slice(fileImagePrefix.length))
+}
+
 const markdownParser = unified()
   .use(remarkParse)
   .use(Object.values(defaultRemarkPlugins))
   .use(remarkRehype, { allowDangerousHtml: true })
-  .use(Object.values(defaultRehypePlugins))
+  .use(markdownImagePlugins)
   .freeze()
 
 // 按 Item 和图片在 Markdown 块中的位置标识一处图片。
@@ -115,7 +188,8 @@ export function getConversationImages(
             ...getMarkdownImages(
               key,
               getContentText(contents),
-              !!item.model_call_id && isStreaming
+              !!item.model_call_id && isStreaming,
+              !!item.model_call_id
             ),
             ...images,
           ]
@@ -214,7 +288,8 @@ function getToolMarkdownImages(
 function getMarkdownImages(
   itemKey: string,
   text?: string,
-  isStreaming = false
+  isStreaming = false,
+  allowFiles = false
 ): PreviewableImage[] {
   // 1. 只解析可能含图片的文本，按 Streamdown 的顺序补齐并分块。
   if (!text || (!text.includes("![") && !/<img\b/i.test(text))) return []
@@ -229,7 +304,12 @@ function getMarkdownImages(
       if (node.type === "element" && node.tagName === "img") {
         const { src, alt } = node.properties
         const offset = node.position?.start.offset
-        if (typeof src === "string" && offset !== undefined)
+        if (
+          typeof src === "string" &&
+          offset !== undefined &&
+          src !== unsupportedMarkdownImage &&
+          (allowFiles || !getMarkdownImageFilePath(src))
+        )
           images.push({
             key: getMarkdownImageKey(itemKey, index, offset),
             src,

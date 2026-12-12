@@ -19,7 +19,7 @@ import (
 func testDesktop() *Desktop {
 	// 1. 设置与真实 Run 相同的主线程容器，不启动后台任务。
 	server := &serverConnection{profileID: localServerID, serverID: "fixture", connectionState: runtimeclient.ConnectionConnected, projectsLoaded: true, unreadConversations: map[defs.ConversationID]bool{}}
-	return &Desktop{ctx: context.Background(), preferences: defaultPreferences(), translations: loadTranslations(), localServer: remoteServer{ID: localServerID}, serverConnection: server, serverConnections: map[string]*serverConnection{localServerID: server}, sidebarSource: "local", newAgent: "default", newExecutor: "local", parkedDrafts: map[draftKey]*conversationDraft{}, workspace: newDesktopConversation(readingTarget{server: server}, defs.Conversation{}), images: map[string]*imageResource{}, skillCatalogs: map[skillCatalogKey]*skillCatalog{}}
+	return &Desktop{ctx: context.Background(), preferences: defaultPreferences(), translations: loadTranslations(), localServer: remoteServer{ID: localServerID}, serverConnection: server, serverConnections: map[string]*serverConnection{localServerID: server}, sidebarSource: "local", newAgent: "default", newExecutor: "local", parkedDrafts: map[draftKey]*conversationDraft{}, workspace: newDesktopConversation(readingTarget{server: server}, defs.Conversation{}), images: map[imageResourceKey]*imageResource{}, skillCatalogs: map[skillCatalogKey]*skillCatalog{}}
 }
 
 // TestDesktopViews 验证主要工作区在正常和窄窗口中能真实构建。
@@ -112,6 +112,66 @@ func TestDesktopTitleBarWorkLocation(t *testing.T) {
 			}
 			if !d.locationOpen {
 				t.Fatal("work location settings did not open")
+			}
+		})
+	}
+}
+
+// TestDesktopChromeControls 验证两种窗口外壳中侧栏与 Dock 控件的位置和点击行为。
+func TestDesktopChromeControls(t *testing.T) {
+	for _, tt := range []struct{ style, palette string }{
+		{"workbench", "one"}, {"sharp", "stone"}, {"floating", "one"}, {"floating", "neutral"}, {"floating", "crimson"},
+	} {
+		t.Run(tt.style+"/"+tt.palette, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.Style, d.preferences.Palette = tt.style, tt.palette
+			d.preferences.Workspace.Right.Open = false
+			d.workspace.record.ID = "chrome"
+			d.getSelectedSessionTab().readingReady = true
+			const width, height = 1100, 640
+			bar := ui.TitleBar{Height: 36, Left: 69, Right: 120}
+			tester := ui.NewTester(d.view, width, height)
+			tester.SetLocale("zh-Hans")
+			tester.SetTitleBar(bar)
+			sidebarLabel := d.t("toggle.sidebar")
+			sidebar, ok := tester.Find(sidebarLabel)
+			if !ok {
+				t.Fatalf("missing sidebar toggle %q", sidebarLabel)
+			}
+			dock, ok := tester.Find("RPC")
+			if !ok {
+				t.Fatal("missing RPC Dock toggle")
+			}
+			if tt.style != "floating" {
+				if sidebar.Y < height-32 || dock.Y < height-32 {
+					t.Fatalf("workbench-style controls not in the bottom status bar: sidebar=%+v dock=%+v", sidebar, dock)
+				}
+			} else {
+				location, found := tester.Find(d.t("workspace"))
+				if !found || sidebar.X < bar.Left || sidebar.X+sidebar.W > location.X || sidebar.Y+sidebar.H > bar.Height ||
+					dock.X < width/2 || dock.X+dock.W > width-bar.Right || dock.Y+dock.H > bar.Height {
+					t.Fatalf("title controls overlap or fall outside the title bar: sidebar=%+v location=%+v dock=%+v", sidebar, location, dock)
+				}
+			}
+			before := d.preferences.Workspace.SidebarOpen
+			if err := tester.Click(sidebarLabel); err != nil || d.preferences.Workspace.SidebarOpen == before {
+				t.Fatalf("sidebar did not toggle: %v", err)
+			}
+			for _, panel := range []struct{ id, label string }{
+				{panelAgent, "Agent"}, {panelContext, d.t("context")}, {panelTurns, "Turn"},
+				{panelRPC, "RPC"}, {panelFiles, d.t("files.title")}, {panelDebug, d.t("debug")},
+			} {
+				bounds, ok := tester.Find(panel.label)
+				if !ok || (tt.style != "floating" && bounds.Y < height-32) || (tt.style == "floating" && bounds.Y+bounds.H > bar.Height) {
+					t.Fatalf("%q toggle in wrong bar: %+v", panel.label, bounds)
+				}
+				for _, open := range []bool{true, false} {
+					tester.ClickAt(bounds.X+bounds.W/2, bounds.Y+bounds.H/2)
+					workspace := &d.preferences.Workspace
+					if workspace.IsPanelShown(&workspace.Right, panel.id) != open {
+						t.Fatalf("%q Dock toggle did not set open=%v", panel.label, open)
+					}
+				}
 			}
 		})
 	}

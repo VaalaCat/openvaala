@@ -3,7 +3,6 @@ package runtimeclient_test
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -638,25 +637,22 @@ func TestClient(t *testing.T) {
 			},
 		},
 		{
-			// 重连后同步持续失败时退避次数继续增长；同步成功后才清零。
-			name: "sync_failure_keeps_backoff_growing",
+			// initialize 成功时清零；随后对话同步被断线打断，下一次重连仍从第一次开始。
+			name: "initialize_resets_backoff_before_conversation_sync",
 			run: func(t *testing.T, h *clientHarness) {
-				// 1. 持续切断重新同步，收集前两次重连。
+				// 1. 断开后允许 initialize 成功，只在对话订阅返回时再次切断。
 				h.openNewConversation(t)
 				h.proxy.cutOnDownstream(`"streaming_items"`)
 				h.proxy.cut()
-				// 2. 核对退避次数持续增长，同步成功后再次断线从一次开始。
-				attempts := getReconnectAttempts(h.collectEvents(t, isReconnectAttempt(2)))
-				if !slices.Equal(attempts, []int{1, 2}) {
-					t.Fatalf("reconnect attempts = %v, want [1 2]", attempts)
+				// 2. 两次重连都从第一次开始，随后可以完成对话同步。
+				for range 2 {
+					events := h.collectEvents(t, isConnectionState(runtimeclient.ConnectionReconnecting))
+					if event := events[len(events)-1]; !isReconnectAttempt(1)(event) {
+						t.Fatalf("reconnect after initialize = %+v, want first delay", event)
+					}
 				}
 				h.proxy.cutOnDownstream("")
 				h.collectEvents(t, isSessionSynced)
-				h.proxy.cut()
-				attempts = getReconnectAttempts(h.collectEvents(t, isConnectionState(runtimeclient.ConnectionReconnecting)))
-				if !slices.Equal(attempts, []int{1}) {
-					t.Fatalf("reconnect attempts after a successful sync = %v, want [1]", attempts)
-				}
 			},
 		},
 		{
@@ -1478,12 +1474,12 @@ func TestClient(t *testing.T) {
 			},
 		},
 		{
-			// 12 条已保存 Item 重新打开：历史每页 5 条，分 5、5、2 三页补齐。
-			name: "history_paged_by_five",
+			// 52 条已保存 Item 重新打开：历史按 50、2 两页补齐。
+			name: "history_paged_by_fifty",
 			run: func(t *testing.T, h *clientHarness) {
-				// 1. 完成六轮并重新打开，读取补齐历史。
+				// 1. 完成二十六轮并重新打开，读取补齐历史。
 				conversation := h.openNewConversation(t)
-				for turn := range 6 {
+				for turn := range 26 {
 					h.submit(t, conversation, fmt.Sprintf("第%d轮", turn+1))
 					h.model.receive(t).reply <- clientModelResponse{chunks: []string{"好"}}
 					h.collectEvents(t, isTurnFinished)
@@ -1493,12 +1489,16 @@ func TestClient(t *testing.T) {
 				}
 				synced := h.collectEvents(t, isSessionSynced)
 				history := synced[len(synced)-1].(*runtimeclient.SessionSynced)
-				// 2. 核对十二条流水号连续，以及三次历史请求均设置页大小五。
+				// 2. 核对流水号连续，两次请求均使用 50 条每页。
 				var ordinals []storage.Ordinal
 				for _, logged := range history.Items {
 					ordinals = append(ordinals, logged.Ordinal)
 				}
-				if want := []storage.Ordinal{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}; !slices.Equal(ordinals, want) {
+				want := make([]storage.Ordinal, 52)
+				for i := range want {
+					want[i] = storage.Ordinal(i + 1)
+				}
+				if !slices.Equal(ordinals, want) {
 					t.Fatalf("history ordinals = %v, want %v", ordinals, want)
 				}
 				pages := 0
@@ -1507,12 +1507,12 @@ func TestClient(t *testing.T) {
 						continue
 					}
 					pages++
-					if !strings.Contains(frame, `"limit":5`) {
-						t.Fatalf("session/items/list frame = %s, want limit 5", frame)
+					if !strings.Contains(frame, `"limit":50`) {
+						t.Fatalf("session/items/list frame = %s, want limit 50", frame)
 					}
 				}
-				if pages != 3 {
-					t.Fatalf("session/items/list frames = %d, want 3", pages)
+				if pages != 2 {
+					t.Fatalf("session/items/list frames = %d, want 2", pages)
 				}
 			},
 		},
@@ -2024,7 +2024,64 @@ func TestClientTerminals(t *testing.T) {
 	}
 }
 
-// TestClientConfigurationMethods 检查模型配置和模型目录请求的参数及结果。
+// TestClientGetSkills 检查客户端按请求包含禁用项，并保留返回的禁用状态。
+func TestClientGetSkills(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		includeDisabled bool
+		want            []skill.SkillInfo
+	}{
+		{
+			name: "enabled_only",
+			want: []skill.SkillInfo{{Name: "review"}},
+		},
+		{
+			name:            "include_disabled",
+			includeDisabled: true,
+			want: []skill.SkillInfo{
+				{Name: "review"},
+				{
+					Name:     "review:check",
+					Disabled: true,
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. 核对发送的查询范围和可省略的 include_disabled 字段。
+			client, _ := startProtocolClient(t, runtimeclient.ClientOpt{}, func(ctx context.Context, conn *websocket.Conn, request runtimeprotocol.JSONRPCRequest) bool {
+				if request.Method != "skill/list" {
+					return false
+				}
+				want := map[string]any{"agent_name": "assistant", "query": "review"}
+				if tc.includeDisabled {
+					want["include_disabled"] = true
+				}
+				var params map[string]any
+				if err := json.Unmarshal(request.Params, &params); err != nil || !reflect.DeepEqual(params, want) {
+					t.Errorf("skill/list params = %s, %v; want %v", request.Params, err, want)
+				}
+				if err := wsjson.Write(ctx, conn, runtimeprotocol.JSONRPCMessage{ID: request.ID, Result: tc.want}); err != nil {
+					t.Error(err)
+				}
+				return true
+			})
+			// 2. 请求目录，核对结果中的 Disabled 状态。
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			got, err := client.GetSkills(ctx, &runtimeclient.GetSkillsRequest{
+				AgentName:       "assistant",
+				Query:           "review",
+				IncludeDisabled: tc.includeDisabled,
+			})
+			if err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("GetSkills() = %+v, %v; want %+v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// TestClientConfigurationMethods 检查配置和模型目录请求的参数及结果。
 func TestClientConfigurationMethods(t *testing.T) {
 	// 1. 准备默认模型、配置写入结果及预期调用记录。
 	noPendingConversations := runtime.SetDefinitionsResult{PendingConversationIDs: []defs.ConversationID{}}
@@ -2139,6 +2196,31 @@ func TestClientConfigurationMethods(t *testing.T) {
 				return result, nil
 			},
 			wantCalls: []clientTestCall{{method: "Reload"}},
+		},
+		{
+			name: "disable_skill",
+			call: func(t *testing.T, h *clientHarness) (any, error) {
+				return h.client.SetSkillDisabled(t.Context(), "review:check", true)
+			},
+			want: noPendingConversations,
+			wantCalls: []clientTestCall{{
+				method: "SetSkillDisabled",
+				argument: runtimeprotocol.SetSkillDisabledParams{
+					Name:     "review:check",
+					Disabled: true,
+				},
+			}},
+		},
+		{
+			name: "enable_skill",
+			call: func(t *testing.T, h *clientHarness) (any, error) {
+				return h.client.SetSkillDisabled(t.Context(), "review:check", false)
+			},
+			want: noPendingConversations,
+			wantCalls: []clientTestCall{{
+				method:   "SetSkillDisabled",
+				argument: runtimeprotocol.SetSkillDisabledParams{Name: "review:check"},
+			}},
 		},
 		{
 			name:      "list_catalog_providers",
@@ -2944,6 +3026,7 @@ type clientHarness struct {
 	mutation    dao.Mutation
 	model       *clientModel
 	proxy       *cuttableProxy
+	runtimeURL  string
 	client      runtimeclient.Client
 	// events 是 collectEvents 读取的事件流：默认是 client.Events()，startRelay 之后是转发循环放行的那部分。
 	events    <-chan runtimeclient.ClientEvent
@@ -3058,9 +3141,9 @@ func startClientHarness(t *testing.T, token string, configure ...func(*runtimese
 	httpServer.Start()
 
 	// 4. 创建可切断代理和遥测管道，启动 Client。
-	proxy := newCuttableProxy(t, httpServer.Listener.Addr().String())
+	proxy := newCuttableProxy(t, httpServer.URL)
 	pipeline := telemetrytest.NewPipeline(t)
-	clientOpt := runtimeclient.NewClientOpt("ws://"+proxy.address+"/api/v1/openvaala", token)
+	clientOpt := runtimeclient.NewClientOpt(proxy.url+"/api/v1/openvaala", token)
 	clientOpt.Telemetry = pipeline.Telemetry
 	client, err := runtimeclient.NewClient(clientOpt)
 	if err != nil {
@@ -3073,6 +3156,7 @@ func startClientHarness(t *testing.T, token string, configure ...func(*runtimese
 		mutation:           mutation,
 		model:              model,
 		proxy:              proxy,
+		runtimeURL:         "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/api/v1/openvaala",
 		client:             client,
 		events:             client.Events(),
 		cancel:             cancel,
@@ -3220,6 +3304,16 @@ func (c *clientTestConfiguration) DeleteProvider(_ context.Context, providerID s
 func (c *clientTestConfiguration) SetDefaultModel(_ context.Context, ref defs.ModelRef) (*runtime.Definitions, error) {
 	// 1. 保存模型引用，返回初始定义。
 	c.calls.record("SetDefaultModel", ref)
+	return c.definitions, nil
+}
+
+// SetSkillDisabled 记录 Skill 开关写入并返回测试定义。
+func (c *clientTestConfiguration) SetSkillDisabled(_ context.Context, name string, isDisabled bool) (*runtime.Definitions, error) {
+	// 1. 保存名称和开关状态，返回初始定义。
+	c.calls.record("SetSkillDisabled", runtimeprotocol.SetSkillDisabledParams{
+		Name:     name,
+		Disabled: isDisabled,
+	})
 	return c.definitions, nil
 }
 
@@ -3580,11 +3674,12 @@ func isConnectionState(state runtimeclient.ConnectionState) func(runtimeclient.C
 
 // isReconnectAttempt 创建匹配重连次数和退避时长的函数。
 func isReconnectAttempt(attempt int) func(runtimeclient.ClientEvent) bool {
-	// 1. 检查重连状态、次数，以及按次数翻倍的等待时长。
+	// 1. 检查重连状态、次数和退避范围。
+	delay := min(time.Duration(1<<(attempt-1))*time.Second, 10*time.Second)
 	return func(event runtimeclient.ClientEvent) bool {
 		changed, ok := event.(*runtimeclient.ConnectionChanged)
 		return ok && changed.State == runtimeclient.ConnectionReconnecting && changed.Attempt == attempt &&
-			changed.RetryIn == time.Duration(1<<(attempt-1))*time.Second
+			changed.RetryIn >= delay/2 && changed.RetryIn <= delay
 	}
 }
 
@@ -3688,15 +3783,10 @@ func itemText(item *defs.Item) string {
 	return item.Message.Content[0].Text.Text
 }
 
-// cuttableProxy 把 TCP 连接转发到 Server：cut 断开当前全部转发连接模拟网络中断，pause 期间拒绝新连接，
-// holdUpstream 期间扣住客户端发往服务端的数据，cutOnDownstream 期间下行数据含 marker 时断开，
-// injectDownstream 向客户端写入一帧伪造的服务端消息。
+// cuttableProxy 转发 WebSocket 消息，可暂停连接、扣留上行和模拟断线。
 type cuttableProxy struct {
-	address     string
-	target      string
-	connections syncmap.SyncMap[net.Conn, struct{}]
-	// clientConnections 是面向客户端一侧的转发连接，injectDownstream 写入它们。
-	clientConnections syncmap.SyncMap[net.Conn, struct{}]
+	url               string
+	clientConnections syncmap.SyncMap[*websocket.Conn, struct{}]
 	// resumeCh 关闭时放行新连接；pause 换成未关闭的通道，resume 关闭它。upstreamHold 非空时扣住上行数据。
 	// 测试夹具用 Mutex 保护它之后的全部字段。
 	mutex        sync.Mutex
@@ -3718,88 +3808,102 @@ type upstreamHold struct {
 	markerOnce  sync.Once
 }
 
-// newCuttableProxy 创建并运行可暂停、扣留和切断连接的代理。
+// newCuttableProxy 创建可控制连接及消息转发的测试代理。
 func newCuttableProxy(t *testing.T, target string) *cuttableProxy {
 	t.Helper()
-	// 1. 监听本机临时端口，逐连接等待放行后转发，结束时关闭监听、放行上行并切断连接。
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	proxy := &cuttableProxy{
-		address:  listener.Addr().String(),
-		target:   target,
-		resumeCh: make(chan struct{}),
-	}
+	proxy := &cuttableProxy{resumeCh: make(chan struct{})}
 	close(proxy.resumeCh)
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			<-proxy.getResumeChannel()
-			go proxy.forward(conn)
+	ctx, cancel := context.WithCancel(t.Context())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 1. 按测试设置等待放行，再分别建立两端 WebSocket。
+		select {
+		case <-proxy.getResumeChannel():
+		case <-r.Context().Done():
+			return
+		case <-ctx.Done():
+			return
 		}
-	}()
-	t.Cleanup(func() {
-		_ = listener.Close()
-		proxy.releaseUpstream()
-		proxy.cut()
-	})
-	return proxy
-}
-
-// forward 双向转发一条代理连接。
-func (p *cuttableProxy) forward(client net.Conn) {
-	// 1. 连接服务端，失败时关闭客户端；登记两端和面向客户端的连接。
-	server, err := net.Dial("tcp", p.target)
-	if err != nil {
-		_ = client.Close()
-		return
-	}
-	p.connections.Store(client, struct{}{})
-	p.connections.Store(server, struct{}{})
-	p.clientConnections.Store(client, struct{}{})
-	done := make(chan struct{}, 2)
-	decoder := &upstreamFrameDecoder{}
-	// 2. 并行转发上行和下行，记录上行帧并执行扣留、断开和标记观察。
-	go func() {
-		p.copyStream(server, client, func(data []byte, isWritten bool) {
-			if !isWritten {
-				p.recordUpstreamFrames(decoder.feed(data))
-			}
-			p.waitUpstream(data, isWritten)
+		headers := http.Header{"Authorization": r.Header.Values("Authorization")}
+		upstream, response, err := websocket.Dial(r.Context(), target+r.URL.RequestURI(), &websocket.DialOptions{
+			HTTPHeader:           headers,
+			CompressionMode:      websocket.CompressionContextTakeover,
+			CompressionThreshold: runtimeprotocol.WebSocketCompressionThreshold,
 		})
-		done <- struct{}{}
-	}()
-	go func() { p.copyStream(client, server, p.observeDownstream); done <- struct{}{} }()
-	// 3. 等待任一方向结束，关闭两端并删除连接登记。
-	<-done
-	_ = client.Close()
-	_ = server.Close()
-	p.connections.Delete(client)
-	p.connections.Delete(server)
-	p.clientConnections.Delete(client)
-}
-
-// copyStream 转发字节流，每段写出前后各观察一次。
-func (p *cuttableProxy) copyStream(destination, source net.Conn, observe func(data []byte, isWritten bool)) {
-	// 1. 循环读取并写出数据，读取或写入失败时返回。
-	buffer := make([]byte, 32<<10)
-	for {
-		n, err := source.Read(buffer)
-		if n > 0 {
-			observe(buffer[:n], false)
-			if _, err := destination.Write(buffer[:n]); err != nil {
-				return
+		if err != nil {
+			status := http.StatusBadGateway
+			if response != nil {
+				status = response.StatusCode
 			}
-			observe(buffer[:n], true)
+			w.WriteHeader(status)
+			return
 		}
+		defer upstream.CloseNow()
+		client, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			CompressionMode:      websocket.CompressionContextTakeover,
+			CompressionThreshold: runtimeprotocol.WebSocketCompressionThreshold,
+		})
 		if err != nil {
 			return
 		}
-	}
+		defer client.CloseNow()
+		upstream.SetReadLimit(32 << 20)
+		client.SetReadLimit(32 << 20)
+		proxy.clientConnections.Store(client, struct{}{})
+		defer proxy.clientConnections.Delete(client)
+		// 2. 在完整消息上检查内容，任一方向断开时取消另一端。
+		forwardCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		var forwarding sync.WaitGroup
+		forwarding.Go(func() {
+			defer stop()
+			for {
+				kind, data, err := client.Read(forwardCtx)
+				if err != nil {
+					return
+				}
+				if kind == websocket.MessageText {
+					proxy.recordUpstreamFrames([]string{string(data)})
+				}
+				if hold := proxy.getUpstreamHold(); hold != nil {
+					hold.arrivedOnce.Do(func() { close(hold.arrived) })
+					select {
+					case <-hold.released:
+					case <-forwardCtx.Done():
+						return
+					}
+				}
+				if upstream.Write(forwardCtx, kind, data) != nil {
+					return
+				}
+			}
+		})
+		forwarding.Go(func() {
+			defer stop()
+			for {
+				kind, data, err := upstream.Read(forwardCtx)
+				if err != nil {
+					return
+				}
+				if marker := proxy.getCutMarker(); len(marker) > 0 && bytes.Contains(data, marker) {
+					return
+				}
+				if client.Write(forwardCtx, kind, data) != nil {
+					return
+				}
+				if hold := proxy.getUpstreamHold(); hold != nil && bytes.Contains(data, hold.marker) {
+					hold.markerOnce.Do(func() { close(hold.markerSeen) })
+				}
+			}
+		})
+		forwarding.Wait()
+	}))
+	proxy.url = "ws" + strings.TrimPrefix(server.URL, "http")
+	t.Cleanup(func() {
+		cancel()
+		proxy.cut()
+		server.Close()
+	})
+	return proxy
 }
 
 // recordUpstreamFrames 追加已解码的上行文本帧。
@@ -3819,87 +3923,6 @@ func (p *cuttableProxy) getUpstreamFrames() []string {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	return slices.Clone(p.upstreamFrames)
-}
-
-// upstreamFrameDecoder 从一条连接上客户端发往服务端的 TCP 字节流还原 WebSocket 文本帧载荷：
-// 先跳过 HTTP 升级请求，之后按帧头长度切帧并去掉客户端帧的掩码（测试不启用压缩，消息都是单帧）。
-type upstreamFrameDecoder struct {
-	buffer     []byte
-	isUpgraded bool
-}
-
-// feed 解码已完整到达的客户端 WebSocket 文本帧。
-func (d *upstreamFrameDecoder) feed(data []byte) []string {
-	// 1. 追加字节，首次跳过完整 HTTP 升级请求。
-	d.buffer = append(d.buffer, data...)
-	if !d.isUpgraded {
-		end := bytes.Index(d.buffer, []byte("\r\n\r\n"))
-		if end < 0 {
-			return nil
-		}
-		d.buffer = d.buffer[end+4:]
-		d.isUpgraded = true
-	}
-	// 2. 读取各帧长度和掩码，帧不完整时保留缓冲区，完整文本帧去掩码后返回。
-	var payloads []string
-	for len(d.buffer) >= 2 {
-		length, offset := int(d.buffer[1]&0x7f), 2
-		switch length {
-		case 126:
-			if len(d.buffer) < 4 {
-				return payloads
-			}
-			length, offset = int(binary.BigEndian.Uint16(d.buffer[2:4])), 4
-		case 127:
-			if len(d.buffer) < 10 {
-				return payloads
-			}
-			length, offset = int(binary.BigEndian.Uint64(d.buffer[2:10])), 10
-		}
-		maskKey := d.buffer[1]&0x80 != 0
-		payloadStart := offset
-		if maskKey {
-			payloadStart += 4
-		}
-		if len(d.buffer) < payloadStart+length {
-			return payloads
-		}
-		payload := bytes.Clone(d.buffer[payloadStart : payloadStart+length])
-		if maskKey {
-			for index := range payload {
-				payload[index] ^= d.buffer[offset+index%4]
-			}
-		}
-		if d.buffer[0]&0x0f == 0x1 {
-			payloads = append(payloads, string(payload))
-		}
-		d.buffer = d.buffer[payloadStart+length:]
-	}
-	return payloads
-}
-
-// waitUpstream 在写出前等待上行扣留放行。
-func (p *cuttableProxy) waitUpstream(_ []byte, isWritten bool) {
-	// 1. 没有扣留或数据已写出时返回，否则只通知一次到达并等待 released。
-	hold := p.getUpstreamHold()
-	if hold == nil || isWritten {
-		return
-	}
-	hold.arrivedOnce.Do(func() { close(hold.arrived) })
-	<-hold.released
-}
-
-// observeDownstream 按标记切断连接或通知扣留期间的下行已送达。
-func (p *cuttableProxy) observeDownstream(data []byte, isWritten bool) {
-	// 1. 写出前遇到 cutMarker 时切断连接，写出后遇到扣留 marker 时只通知一次。
-	if marker := p.getCutMarker(); !isWritten && len(marker) > 0 && bytes.Contains(data, marker) {
-		p.cut()
-		return
-	}
-	hold := p.getUpstreamHold()
-	if hold != nil && isWritten && bytes.Contains(data, hold.marker) {
-		hold.markerOnce.Do(func() { close(hold.markerSeen) })
-	}
 }
 
 // holdUpstream 开始扣留上行数据并观察下行标记。
@@ -3953,27 +3976,17 @@ func (p *cuttableProxy) getCutMarker() []byte {
 	return p.cutMarker
 }
 
-// injectDownstream 向空闲下行连接写入一帧伪造的 WebSocket 消息。
+// injectDownstream 向客户端发送一条测试消息。
 func (p *cuttableProxy) injectDownstream(t *testing.T, message any) {
 	t.Helper()
-	// 1. 编码载荷和未掩码文本帧，写给面向客户端的连接，非单连接或写入失败时结束测试。
+	// 1. 编码并写给唯一的已连接客户端。
 	payload, err := json.Marshal(message)
 	if err != nil {
 		t.Fatal(err)
 	}
-	frame := []byte{0x81}
-	switch {
-	case len(payload) < 126:
-		frame = append(frame, byte(len(payload)))
-	case len(payload) <= 0xffff:
-		frame = append(frame, 126, byte(len(payload)>>8), byte(len(payload)))
-	default:
-		t.Fatalf("injected message too large: %d bytes", len(payload))
-	}
-	frame = append(frame, payload...)
 	injected := 0
-	p.clientConnections.Range(func(conn net.Conn, _ struct{}) bool {
-		if _, err := conn.Write(frame); err != nil {
+	p.clientConnections.Range(func(conn *websocket.Conn, _ struct{}) bool {
+		if err := conn.Write(t.Context(), websocket.MessageText, payload); err != nil {
 			t.Fatal(err)
 		}
 		injected++
@@ -3984,11 +3997,11 @@ func (p *cuttableProxy) injectDownstream(t *testing.T, message any) {
 	}
 }
 
-// cut 关闭全部转发连接。
+// cut 关闭正在转发的连接。
 func (p *cuttableProxy) cut() {
-	// 1. 遍历已登记两端并关闭连接。
-	p.connections.Range(func(conn net.Conn, _ struct{}) bool {
-		_ = conn.Close()
+	// 1. 关闭客户端一侧，另一端随后随转发任务停止。
+	p.clientConnections.Range(func(conn *websocket.Conn, _ struct{}) bool {
+		_ = conn.CloseNow()
 		return true
 	})
 }
@@ -5270,6 +5283,58 @@ func waitProtocolEvent(t *testing.T, client runtimeclient.Client, matches func(r
 	}
 }
 
+// TestClientInitialSubscriptionsOverlap 在收到两条订阅请求之前不回复任何一条。
+func TestClientInitialSubscriptionsOverlap(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		explicit defs.SessionID
+		want     defs.SessionID
+	}{
+		{"root inferred", "", "root"},
+		{"explicit session", "child", "child"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			record := defs.Conversation{ID: "conversation", RootSessionID: "root", Title: "old title"}
+			var conversation, session json.RawMessage
+			client, _ := startProtocolClient(t, runtimeclient.ClientOpt{}, func(ctx context.Context, conn *websocket.Conn, request runtimeprotocol.JSONRPCRequest) bool {
+				respond := func(id json.RawMessage, result any) {
+					t.Helper()
+					data, err := json.Marshal(runtimeprotocol.JSONRPCMessage{ID: id, Result: result})
+					if err != nil || conn.Write(ctx, websocket.MessageText, data) != nil {
+						t.Errorf("could not write subscription response: %v", err)
+					}
+				}
+				switch request.Method {
+				case "conversation/open":
+					respond(request.ID, runtimeprotocol.ConversationResult{Conversation: record})
+					return true
+				case "conversation/subscribe":
+					conversation = request.ID
+				case "session/subscribe":
+					var params runtimeprotocol.SessionParams
+					if err := json.Unmarshal(request.Params, &params); err != nil || params.SessionID != tc.want {
+						t.Errorf("session/subscribe = %+v, %v", params, err)
+					}
+					session = request.ID
+				default:
+					return false
+				}
+				if conversation != nil && session != nil {
+					respond(session, runtimeprotocol.SubscribeSessionResult{})
+					respond(conversation, runtimeprotocol.SubscribeConversationResult{Title: "subscription title"})
+				}
+				return true
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			opened, err := client.OpenConversation(ctx, &runtimeclient.OpenConversationRequest{ConversationID: record.ID, SessionID: tc.explicit})
+			if err != nil || opened.Title != "subscription title" {
+				t.Fatalf("conversation open = %+v, %v", opened, err)
+			}
+		})
+	}
+}
+
 // TestClientRequestPolicies 检查两个独立选项的全部组合及同 InputID 重试。
 func TestClientRequestPolicies(t *testing.T) {
 	t.Parallel()
@@ -5913,7 +5978,9 @@ func TestClientConversationSessions(t *testing.T) {
 				for len(requests) > 0 {
 					got = append(got, <-requests)
 				}
-				if !slices.Equal(got, []string{"conversation/open:B:", "conversation/subscribe:B:", "session/subscribe:B:root"}) {
+				// 打开仍先完成；之后两个订阅可以任意顺序到达。
+				if len(got) != 3 || got[0] != "conversation/open:B:" ||
+					!slices.Contains(got[1:], "conversation/subscribe:B:") || !slices.Contains(got[1:], "session/subscribe:B:root") {
 					t.Fatalf("reconnected targets = %v", got)
 				}
 				return

@@ -3,16 +3,23 @@ package desktop
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"image"
 	"image/color"
 	"image/draw"
 	"image/png"
+	"math/rand/v2"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/VaalaCat/mygo-kit"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
+	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/VaalaCat/openvaala/pkg/storage"
@@ -21,6 +28,128 @@ import (
 )
 
 type unavailableReadingClient struct{ runtimeclient.Client }
+
+// TestComposerRefreshesAfterSkillToggle 检查补全与设置目录分开查询，写入及配置生效后重读已打开的补全。
+func TestComposerRefreshesAfterSkillToggle(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		pending bool
+	}{
+		{"immediate", false},
+		{"after conversation is reconfigured", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := newWorkLocationTestDesktop()
+			conversation := d.workspace.record
+			win := &testUpdateWindow{updates: make(chan func(), 16)}
+			d.window = win
+			oldReadStarted := make(chan struct{})
+			finishOldRead := make(chan struct{})
+			var completionReads atomic.Int32
+			var applied atomic.Bool
+			d.client = &skillSettingsTestClient{
+				listSkills: func(request runtimeclient.GetSkillsRequest) []skill.SkillInfo {
+					if request.ConversationID != conversation.ID {
+						t.Errorf("wrong skill/list conversation: %+v", request)
+					}
+					if request.IncludeDisabled {
+						return []skill.SkillInfo{{Name: "review", Disabled: applied.Load()}, {Name: "unavailable", Disabled: true}}
+					}
+					if completionReads.Add(1) == 1 {
+						close(oldReadStarted)
+						<-finishOldRead
+						return []skill.SkillInfo{{Name: "expired"}}
+					}
+					if !applied.Load() {
+						return []skill.SkillInfo{{Name: "review"}}
+					}
+					return []skill.SkillInfo{{Name: "other"}}
+				},
+				saveSkill: func(runtimeprotocol.SetSkillDisabledParams) (runtime.SetDefinitionsResult, error) {
+					if tt.pending {
+						return runtime.SetDefinitionsResult{PendingConversationIDs: []defs.ConversationID{conversation.ID}}, nil
+					}
+					applied.Store(true)
+					return runtime.SetDefinitionsResult{}, nil
+				},
+			}
+			tab := d.getSelectedSessionTab()
+			tester := ui.NewTester(func(c *ui.Context) {
+				d.applyAppearance(c)
+				ui.Column(c).Fill().Children(func() {
+					d.conversationSkillsTab(c)
+					ui.Box(c).Grow(1)
+					d.composerView(tab, c)
+				})
+			}, 1280, 820)
+			d.tasks.Wait()
+			win.dispatch()
+			tester.Frame()
+			if err := tester.Click("启用 review"); err != nil {
+				t.Fatal(err)
+			}
+			d.tasks.Wait()
+			if err := tester.Click("消息输入"); err != nil {
+				t.Fatal(err)
+			}
+			tester.Type("/")
+			defer func() {
+				close(finishOldRead)
+				d.tasks.Wait()
+				win.dispatch()
+				if !t.Failed() {
+					tester.Frame()
+					if tester.HasText("/expired") || !tester.HasText("/other") {
+						t.Errorf("late response replaced the current completion catalog: %q", tester.Texts())
+					}
+				}
+			}()
+			select {
+			case <-oldReadStarted:
+			case <-time.After(time.Second):
+				t.Fatalf("completion did not separately read the enabled catalog: %q", tester.Texts())
+			}
+			if tester.HasText("/unavailable") {
+				t.Fatalf("completion rendered a disabled skill from the management list: %q", tester.Texts())
+			}
+			select {
+			case writeResult := <-win.updates:
+				writeResult()
+			default:
+				t.Fatal("toggle did not queue a window update")
+			}
+			expectCompletion := func(want string) {
+				t.Helper()
+				deadline := time.After(time.Second)
+				for !tester.HasText(want) {
+					select {
+					case update := <-win.updates:
+						update()
+						tester.Frame()
+					case <-deadline:
+						t.Fatalf("completion did not refresh to %s: %q", want, tester.Texts())
+					}
+				}
+			}
+			tester.Frame()
+			if tt.pending {
+				expectCompletion("/review")
+				d.handleClientEvent(d.serverConnection, &runtimeclient.RunningConversationsChanged{IsKnown: true})
+				tester.Frame()
+				if !tester.HasText("/review") {
+					t.Fatal("idle notification arrived before the skill configuration was applied")
+				}
+				applied.Store(true)
+				d.handleConversationEvent(d.serverConnection, &runtimeclient.ConversationSynced{ConversationID: conversation.ID, Conversation: conversation})
+				tester.Frame()
+			}
+			expectCompletion("/other")
+			if tester.HasText("/review") || tester.HasText("/unavailable") {
+				t.Fatalf("completion still shows a disabled skill: %q", tester.Texts())
+			}
+		})
+	}
+}
 
 // TestComposerRemoveChip 检查草稿删除按钮的占位、对比度和交互。
 func TestComposerRemoveChip(t *testing.T) {
@@ -45,8 +174,8 @@ func TestComposerRemoveChip(t *testing.T) {
 			case defs.ContentImage:
 				bitmap := image.NewRGBA(image.Rect(0, 0, 40, 40))
 				draw.Draw(bitmap, bitmap.Bounds(), image.NewUniform(tt.imageColor), image.Point{}, draw.Src)
-				part.Image = &defs.ImageContent{DataURL: "test-thumbnail", Alt: pictureName}
-				d.images[part.Image.DataURL] = &imageResource{Source: ui.NewBitmap(bitmap)}
+				part.Image = &defs.ImageContent{DataURL: "data:image/png;base64,fixture", Alt: pictureName}
+				d.images[imageResourceKey{url: part.Image.DataURL}] = &imageResource{Source: ui.NewBitmap(bitmap)}
 			case defs.ContentFile:
 				part.File = &defs.FileRef{Name: fileName}
 			case defs.ContentReference:
@@ -175,47 +304,57 @@ func TestComposerPendingInputActions(t *testing.T) {
 // TestComposerPendingInputViewport 检查队列折叠、内部滚动和输入框位置。
 func TestComposerPendingInputViewport(t *testing.T) {
 	for _, tt := range []struct {
-		name  string
-		width int
+		name, style string
+		width       int
+		reduced     bool
 	}{
-		{"宽窗口", 1280}, {"窄窗口", 900}, {"内容列收缩", 720},
+		{"宽窗口", "workbench", 1280, false},
+		{"窄窗口", "workbench", 900, false},
+		{"内容列收缩且减少动画", "workbench", 720, true},
+		{"浮卡", "floating", 900, false},
+		{"浮卡且减少动画", "floating", 720, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
 			d.workspace.record.ID = "conversation"
 			d.getSelectedSessionTab().sessionID = "root"
 			d.getSelectedSessionTab().pendingInputs.Inputs = []session.PendingInput{{ItemID: "1", Preview: "排队一"}, {ItemID: "2", Preview: "排队二"}, {ItemID: "3", Preview: "排队三"}}
-			tester := ui.NewTester(func(c *ui.Context) { d.applyAppearance(c); d.composerView(d.getSelectedSessionTab(), c) }, tt.width, 420)
+			theme, _ := kit.BuildTheme(tt.style, "one", false)
+			tester := ui.NewTester(func(c *ui.Context) { kit.ApplyTheme(c, theme); d.composerView(d.getSelectedSessionTab(), c) }, tt.width, 420)
+			tester.SetPreferences(ui.Preferences{ReduceMotion: tt.reduced})
 			before, _ := tester.Find("消息输入")
 			header, _ := tester.Find("排队 3")
-			// 抽屉四周共用 4 点内缩，顶边和侧边各 1pt；底部只用父布局的分隔线。
-			frame := tester.Image()
-			left, right := int(before.X)+4, int(before.X+before.W)-5
-			middle := tt.width / 2
-			dividerY := int(before.Y) - 9
-			border := frame.RGBAAt(0, dividerY)
-			inside := frame.RGBAAt(middle, dividerY-1)
-			if header.X != float32(left+4) || header.X+header.W != float32(right-3) || header.Y != 4 || dividerY != 120 ||
-				frame.RGBAAt(middle, 0) != border || frame.RGBAAt(left, 14) != border || frame.RGBAAt(right, 14) != border || frame.RGBAAt(left, dividerY) != border || frame.RGBAAt(right, dividerY) != border ||
-				frame.RGBAAt(left, 0) == border || inside == border || inside != frame.RGBAAt(middle, dividerY+1) {
-				t.Errorf("抽屉应沿输入列对齐，并以同色的单线接缝连接输入区：标题=%+v，输入框=%+v", header, before)
-			}
-			firstPreview, _ := tester.Find("排队一")
-			if firstPreview.X != header.X+8+16+8 {
-				t.Errorf("队列预览应继承行内边距、图标位和间距：标题=%+v，预览=%+v", header, firstPreview)
-			}
-			rowY := int(firstPreview.Y + firstPreview.H/2)
-			beforeHover := frame.RGBAAt(left+4, rowY)
-			leftOutside, rightOutside := frame.RGBAAt(left+3, rowY), frame.RGBAAt(right-3, rowY)
-			tester.Move(float32(middle), float32(rowY))
-			hover := tester.Image()
-			if hover.RGBAAt(left+4, rowY) != hover.RGBAAt(right-4, rowY) || hover.RGBAAt(left+4, rowY) == beforeHover ||
-				hover.RGBAAt(left+3, rowY) != leftOutside || hover.RGBAAt(right-3, rowY) != rightOutside {
-				t.Error("悬停底色应距抽屉两侧各 4 点")
+			if tt.style == "workbench" {
+				// 抽屉四周共用 4 点内缩，顶边和侧边各 1pt；底部只用父布局的分隔线。
+				frame := tester.Image()
+				left, right := int(before.X)+4, int(before.X+before.W)-5
+				middle := tt.width / 2
+				dividerY := int(before.Y) - 9
+				border := frame.RGBAAt(0, dividerY)
+				inside := frame.RGBAAt(middle, dividerY-1)
+				if header.X != float32(left+4) || header.X+header.W != float32(right-3) || header.Y != 4 || dividerY != 120 ||
+					frame.RGBAAt(middle, 0) != border || frame.RGBAAt(left, 14) != border || frame.RGBAAt(right, 14) != border || frame.RGBAAt(left, dividerY) != border || frame.RGBAAt(right, dividerY) != border ||
+					frame.RGBAAt(left, 0) == border || inside == border || inside != frame.RGBAAt(middle, dividerY+1) {
+					t.Errorf("抽屉应沿输入列对齐，并以同色的单线接缝连接输入区：标题=%+v，输入框=%+v", header, before)
+				}
+				firstPreview, _ := tester.Find("排队一")
+				if firstPreview.X != header.X+8+16+8 {
+					t.Errorf("队列预览应继承行内边距、图标位和间距：标题=%+v，预览=%+v", header, firstPreview)
+				}
+				rowY := int(firstPreview.Y + firstPreview.H/2)
+				beforeHover := frame.RGBAAt(left+4, rowY)
+				leftOutside, rightOutside := frame.RGBAAt(left+3, rowY), frame.RGBAAt(right-3, rowY)
+				tester.Move(float32(middle), float32(rowY))
+				hover := tester.Image()
+				if hover.RGBAAt(left+4, rowY) != hover.RGBAAt(right-4, rowY) || hover.RGBAAt(left+4, rowY) == beforeHover ||
+					hover.RGBAAt(left+3, rowY) != leftOutside || hover.RGBAAt(right-3, rowY) != rightOutside {
+					t.Error("悬停底色应距抽屉两侧各 4 点")
+				}
 			}
 			d.getSelectedSessionTab().pendingInputs.Inputs = append(d.getSelectedSessionTab().pendingInputs.Inputs, session.PendingInput{ItemID: "4", Preview: "排队四"})
 			tester.Frame()
 			input, _ := tester.Find("消息输入")
+			queueTitle, _ := tester.Find("排队 4")
 			first, firstShown := tester.Find("排队一")
 			visible := func(label string) bool {
 				r, ok := tester.Find(label)
@@ -224,23 +363,220 @@ func TestComposerPendingInputViewport(t *testing.T) {
 			if !firstShown || visible("排队四") || before != input {
 				t.Fatalf("第 4 条应在滚动区外，且输入框不移动：%+v → %+v；%q", before, input, tester.Texts())
 			}
-			tester.Scroll(first.X+4, first.Y+first.H/2, 0, 28)
+			tester.Scroll(first.X+4, first.Y+first.H/2, 0, theme.Metrics.ControlHeight)
 			if after, _ := tester.Find("消息输入"); after != input || visible("排队一") || !visible("排队四") {
 				t.Fatalf("滚动应只移动队列条目：%+v → %+v；%q", input, after, tester.Texts())
+			}
+			if after, _ := tester.Find("排队 4"); after != queueTitle {
+				t.Fatalf("队列标题随条目滚动：%v → %v", queueTitle, after)
+			}
+			closedInputY := input.Y - 3*theme.Metrics.ControlHeight
+			for _, transition := range []struct {
+				name       string
+				fromY, toY float32
+				step       time.Duration
+			}{{"收起", input.Y, closedInputY, 40 * time.Millisecond}, {"展开", closedInputY, input.Y, 60 * time.Millisecond}} {
+				if err := tester.Click("排队 4"); err != nil {
+					t.Fatal(err)
+				}
+				if !tt.reduced {
+					tester.Advance(transition.step)
+				}
+				part, _ := tester.Find("消息输入")
+				if tt.reduced && part.Y != transition.toY || !tt.reduced && (part.Y <= min(transition.fromY, transition.toY) || part.Y >= max(transition.fromY, transition.toY)) {
+					t.Fatalf("%s时输入框位置=%g；起点=%g，终点=%g，减少动画=%t", transition.name, part.Y, transition.fromY, transition.toY, tt.reduced)
+				}
+				tester.Advance(time.Second)
+				if after, _ := tester.Find("消息输入"); after.Y != transition.toY {
+					t.Fatalf("%s后输入框位置=%g，期望 %g", transition.name, after.Y, transition.toY)
+				}
 			}
 			if err := tester.Click("排队 4"); err != nil {
 				t.Fatal(err)
 			}
+			tester.Advance(time.Second)
 			if visible("排队四") {
 				t.Fatalf("点击标题后应折叠：%q", tester.Texts())
-			}
-			if after, _ := tester.Find("消息输入"); after.Y != 36+1+8 {
-				t.Fatalf("抽屉收起后应仅占 36 点：输入框=%+v", after)
 			}
 			d.getSelectedSessionTab().workspace.record.ID = "another"
 			tester.Frame()
 			if !tester.HasText("排队一") {
 				t.Fatalf("切换会话后队列应默认展开：%q", tester.Texts())
+			}
+		})
+	}
+}
+
+// TestComposerSurface 检查悬浮和停靠输入区的外框、主按钮和队列接缝。
+func TestComposerSurface(t *testing.T) {
+	const height = 400
+	rgba := func(c ui.Color) color.RGBA { return color.RGBA{R: c.R, G: c.G, B: c.B, A: c.A} }
+	for _, tt := range []struct {
+		style, palette string
+		width, inset   int
+		dark           bool
+	}{
+		{"floating", "one", 1040, 120, false},
+		{"floating", "neutral", 720, 16, false},
+		{"floating", "catppuccin", 960, 80, true},
+		{"workbench", "one", 1040, 0, false},
+		{"sharp", "one", 900, 0, false},
+	} {
+		t.Run(tt.style+"/"+tt.palette, func(t *testing.T) {
+			// 1. 将输入区放在阅读区下方，检查宽度、底部留白及绘制颜色。
+			d := testDesktop()
+			d.connectionState = runtimeclient.ConnectionConnected
+			tab := d.getSelectedSessionTab()
+			tab.composer.draft = &conversationDraft{Content: replaceDraftText(nil, "下一条消息")}
+			theme, _ := kit.BuildTheme(tt.style, tt.palette, tt.dark)
+			tester := ui.NewTester(func(c *ui.Context) {
+				kit.ApplyTheme(c, theme)
+				ui.Column(c).Fill().Background(theme.Colors.Panel).Children(func() {
+					ui.Spacer(c)
+					d.composerView(tab, c)
+				})
+			}, tt.width, height)
+			find := func(label string) ui.Rect {
+				t.Helper()
+				bounds, ok := tester.Find(label)
+				if !ok {
+					t.Fatalf("未找到 %q：%q", label, tester.Texts())
+				}
+				return bounds
+			}
+			input, send := find("消息输入"), find("发送")
+			floating := tt.style == "floating"
+			left, middle, right := tt.inset, tt.width/2, tt.width-tt.inset-1
+			top := int(input.Y) - 9
+			bottom := height - 1
+			if floating {
+				bottom -= 16
+				if input.X != float32(left+9) || input.X+input.W != float32(right-8) {
+					t.Fatalf("悬浮输入区没有居中或没有用足可用宽度：输入框=%+v，外框=%d–%d", input, left, right)
+				}
+			}
+			border, background := rgba(theme.Colors.Border), rgba(theme.Colors.Editor)
+			if floating {
+				background = rgba(theme.Colors.Elevated)
+				border = rgba(theme.Colors.Border.Over(theme.Colors.Elevated))
+			}
+			frame := tester.Image()
+			if frame.RGBAAt(middle, top) != border || frame.RGBAAt(middle, top+1) != background {
+				t.Fatalf("输入区顶边或底色不正确：顶边=%v（期望 %v），内侧=%v（期望 %v）", frame.RGBAAt(middle, top), border, frame.RGBAAt(middle, top+1), background)
+			}
+			if floating {
+				if frame.RGBAAt(left, top+10) == border || frame.RGBAAt(right, top+10) == border || frame.RGBAAt(left, top+14) != border || frame.RGBAAt(right, top+14) != border || frame.RGBAAt(middle, bottom) != border {
+					t.Error("悬浮外框应有左右边、圆角以及距底部 16 点的底边")
+				}
+				if frame.RGBAAt(left-3, top+20) == frame.RGBAAt(0, top+20) {
+					t.Error("悬浮外框旁没有阴影")
+				}
+			} else if frame.RGBAAt(left, top) != border || frame.RGBAAt(right, top) != border || frame.RGBAAt(middle, bottom) != background {
+				t.Error("停靠输入区应继续以横贯整行的顶边贴住窗口底部")
+			}
+
+			// 2. 运行中的空草稿显示停止；队列接在输入卡上方，折叠不移动输入框。
+			tab.workspace.sessionInfos = []runtime.SessionRuntimeInfo{{Session: defs.Session{ID: "root"}, ActiveTurnID: "turn"}}
+			tab.sessionID = "root"
+			tab.composer.draft.Content = nil
+			tab.pendingInputs.Inputs = []session.PendingInput{{ItemID: "1", Preview: "排队预览"}}
+			tester.Frame()
+			stop, queuedInput := find("停止"), find("消息输入")
+			find("排队预览")
+			if input != queuedInput || send != stop {
+				t.Errorf("队列和停止按钮不应移动底部控件：输入 %v → %v，按钮 %v → %v", input, queuedInput, send, stop)
+			}
+			queuedFrame := tester.Image()
+			if floating {
+				for _, action := range []struct {
+					name   string
+					bounds ui.Rect
+					frame  *image.RGBA
+				}{{"发送", send, frame}, {"停止", stop, queuedFrame}} {
+					x, y := int(action.bounds.X), int(action.bounds.Y)
+					if action.bounds.W != action.bounds.H || action.frame.RGBAAt(x+2, y+2) != background || action.frame.RGBAAt(x+int(action.bounds.W)/2, y+2) != rgba(theme.Colors.Accent) {
+						t.Errorf("%s按钮没有绘制成圆形强调色", action.name)
+					}
+				}
+				queueTop := int(find("排队 1").Y) - 4
+				queueLeft, queueRight := left+12, right-12
+				if queuedFrame.RGBAAt(middle, queueTop) != border || queuedFrame.RGBAAt(middle, queueTop+1) != background {
+					t.Error("队列抽屉的顶边应是 1 点细线")
+				}
+				for _, edge := range []struct{ x, inward int }{{queueLeft, 1}, {queueRight, -1}} {
+					if queuedFrame.RGBAAt(edge.x, queueTop+6) == border || queuedFrame.RGBAAt(edge.x, queueTop+10) != border ||
+						queuedFrame.RGBAAt(edge.x+edge.inward, queueTop+10) != background || queuedFrame.RGBAAt(edge.x-edge.inward, queueTop+10) != rgba(theme.Colors.Panel) ||
+						queuedFrame.RGBAAt(edge.x, top-1) == queuedFrame.RGBAAt(edge.x+edge.inward, top-1) {
+						t.Errorf("队列边缘 x=%d 应向内缩 12 点、仅上角圆弧，并延伸至输入卡顶边", edge.x)
+					}
+				}
+				// 3. 卡片投影盖到抽屉下缘，接缝仅在卡片顶边出现一条实线。
+				if queuedFrame.RGBAAt(middle, top-1) == border || queuedFrame.RGBAAt(middle, top) != border || queuedFrame.RGBAAt(middle, top+1) != background || queuedFrame.RGBAAt(left, top) == border || queuedFrame.RGBAAt(right, top) == border {
+					t.Error("队列底边不应和输入卡保留的圆角顶边形成双线")
+				}
+			}
+			if err := tester.Click("排队 1"); err != nil {
+				t.Fatal(err)
+			}
+			tester.Advance(time.Second)
+			if tester.HasText("排队预览") || find("消息输入") != input {
+				t.Fatal("折叠队列后，条目应隐藏但输入框不应移动")
+			}
+			tab.pendingInputs.Inputs = nil
+			tester.Frame()
+			if tester.HasText("排队 1") || tester.Image().RGBAAt(middle, top-1) != frame.RGBAAt(middle, top-1) {
+				t.Fatal("空队列不应占高度或留下接缝")
+			}
+		})
+	}
+}
+
+// TestComposerPopupAnchors 检查工作位置和斜杠补全浮层对齐输入区且不占布局。
+func TestComposerPopupAnchors(t *testing.T) {
+	const width = 1040
+	for _, tt := range []struct {
+		style, palette  string
+		workLocationEnd float32
+		completionX     float32
+		completionW     float32
+	}{
+		{"floating", "one", 915, 125, 790},
+		{"floating", "neutral", 915, 125, 790},
+		{"floating", "catppuccin", 915, 125, 790},
+		{"workbench", "one", 1023, 121, 798},
+	} {
+		t.Run(tt.palette, func(t *testing.T) {
+			d := testDesktop()
+			theme, _ := kit.BuildTheme(tt.style, tt.palette, false)
+			tester := ui.NewTester(func(c *ui.Context) {
+				kit.ApplyTheme(c, theme)
+				ui.Column(c).Fill().Children(func() {
+					ui.Spacer(c)
+					d.composerView(d.getSelectedSessionTab(), c)
+				})
+			}, width, 420)
+			input, _ := tester.Find(d.t("message"))
+			if err := tester.Click(d.t("workspace")); err != nil {
+				t.Fatal(err)
+			}
+			field, ok := tester.Find(d.t("executor"))
+			if !ok || field.Y+field.H >= input.Y || field.X+field.W != tt.workLocationEnd {
+				t.Fatalf("工作位置应在输入区上方并靠齐右边：输入框=%+v，Executor=%+v，期望右边=%v", input, field, tt.workLocationEnd)
+			}
+			if err := tester.Click(d.t("workspace")); err != nil {
+				t.Fatal(err)
+			}
+			if err := tester.Click(d.t("message")); err != nil {
+				t.Fatal(err)
+			}
+			d.skillCatalogs[getSkillCatalogKey("", d.newAgent, d.newExecutor, d.newDirectory)] = &skillCatalog{Skills: []skill.SkillInfo{{Name: "review"}}}
+			tester.Type("/")
+			completion, ok := tester.Find("/review")
+			if !ok || completion.Y+completion.H >= input.Y || completion.X != tt.completionX || completion.W != tt.completionW {
+				t.Fatalf("补全应在输入区上方并跟随输入区的宽度：输入框=%+v，补全=%+v，期望 x=%v、w=%v", input, completion, tt.completionX, tt.completionW)
+			}
+			if after, _ := tester.Find(d.t("message")); after != input {
+				t.Errorf("浮层打开后输入框移动：%v → %v", input, after)
 			}
 		})
 	}
@@ -367,6 +703,54 @@ func TestDraftCompletion(t *testing.T) {
 			}
 			if count != 1 {
 				t.Fatalf("images=%d", count)
+			}
+		})
+	}
+}
+
+// TestPrepareImageAttachments 核对送入草稿的实际图片字节与透明度。
+func TestPrepareImageAttachments(t *testing.T) {
+	for _, tc := range []struct {
+		name, mime             string
+		width, height          int
+		transparent, unchanged bool
+	}{
+		{"small stays unchanged", "image/png", 160, 120, false, true},
+		{"large opaque becomes JPEG", "image/jpeg", 2500, 1200, false, false},
+		{"large PNG keeps alpha", "image/png", 1200, 2500, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			img := image.NewNRGBA(image.Rect(0, 0, tc.width, tc.height))
+			random := rand.NewChaCha8([32]byte{1})
+			_, _ = random.Read(img.Pix)
+			for i := 3; i < len(img.Pix); i += 4 {
+				img.Pix[i] = 255
+				if tc.transparent && i < len(img.Pix)/2 {
+					img.Pix[i] = 96
+				}
+			}
+			var original bytes.Buffer
+			if err := png.Encode(&original, img); err != nil {
+				t.Fatal(err)
+			}
+			got, err := prepareImageAttachments(t.Context(), [][]byte{original.Bytes()}, []string{"image.png"})
+			if err != nil || len(got) != 1 {
+				t.Fatalf("prepare image: count=%d, err=%v", len(got), err)
+			}
+			header, encoded, _ := strings.Cut(got[0].Content.Image.DataURL, ",")
+			payload, err := base64.StdEncoding.DecodeString(encoded)
+			if err != nil || header != "data:"+tc.mime+";base64" || len(payload) > 1<<20 || got[0].Bytes != len(payload) {
+				t.Fatalf("prepared image: header=%q, bytes=%d, err=%v", header, len(payload), err)
+			}
+			if tc.unchanged && !bytes.Equal(payload, original.Bytes()) {
+				t.Fatal("small image was re-encoded")
+			}
+			decoded, _, err := image.Decode(bytes.NewReader(payload))
+			if err != nil || max(decoded.Bounds().Dx(), decoded.Bounds().Dy()) > 2048 {
+				t.Fatalf("image dimensions: %v", err)
+			}
+			if _, _, _, alpha := decoded.At(0, 0).RGBA(); (alpha < 0xffff) != tc.transparent {
+				t.Fatalf("image alpha = %d", alpha)
 			}
 		})
 	}

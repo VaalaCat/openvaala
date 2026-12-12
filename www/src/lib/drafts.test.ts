@@ -4,6 +4,7 @@ import type { Content } from "./api/protocol.gen"
 import {
   $drafts,
   getDraft,
+  getDraftInputID,
   getDraftText,
   newConversationDraftID,
   replaceDraftText,
@@ -11,6 +12,37 @@ import {
   setDraft,
   removeSentText,
 } from "./drafts"
+
+test("draft input IDs survive retry but not changes to the submitted content", () => {
+  const serverID = "draft-input-id"
+  for (const { name, expectedReuse, update } of [
+    { name: "no reply", expectedReuse: true, update: () => {} },
+    {
+      name: "content edited",
+      expectedReuse: false,
+      update: (id: string) => setDraft(serverID, id, { content: [second] }),
+    },
+    {
+      name: "sent successfully",
+      expectedReuse: false,
+      update: (id: string) => {
+        const draft = getDraft(serverID, id)
+        setDraft(serverID, id, removeSentContent(draft, draft.content))
+        assert.deepEqual(getDraft(serverID, id).content, [])
+      },
+    },
+  ]) {
+    setDraft(serverID, name, { content: [first] })
+    const inputID = getDraftInputID(serverID, name)
+    assert.ok(inputID)
+    update(name)
+    assert.equal(
+      getDraft(serverID, name).inputID,
+      expectedReuse ? inputID : undefined
+    )
+    assert.equal(getDraftInputID(serverID, name) === inputID, expectedReuse)
+  }
+})
 
 test("draft identities isolate servers, existing conversations and new conversations", async () => {
   $drafts.set({})
