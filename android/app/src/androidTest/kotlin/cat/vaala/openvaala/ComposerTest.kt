@@ -17,6 +17,7 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -26,15 +27,21 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextInputSelection
+import androidx.compose.ui.text.TextRange
 import androidx.core.app.ActivityOptionsCompat
 import androidx.core.content.FileProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.UiDevice
+import cat.vaala.openvaala.client.AttachmentFile
 import cat.vaala.openvaala.client.ServerProfile
 import cat.vaala.openvaala.client.newRuntimeHttpClient
 import cat.vaala.openvaala.protocol.AgentType
 import cat.vaala.openvaala.protocol.Content
+import cat.vaala.openvaala.protocol.FileRef
+import cat.vaala.openvaala.protocol.TextContent
 import cat.vaala.openvaala.protocol.ExternalOptions
 import cat.vaala.openvaala.protocol.ExternalSession
 import cat.vaala.openvaala.protocol.PendingInput
@@ -45,11 +52,15 @@ import cat.vaala.openvaala.protocol.SessionInputMode
 import cat.vaala.openvaala.protocol.SessionPendingInputs
 import cat.vaala.openvaala.protocol.SessionState
 import cat.vaala.openvaala.protocol.SkillInfo
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNotEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -70,6 +81,93 @@ class ComposerTest {
             assertEquals(expected, draft.text)
             assertEquals(1, draft.attachments.size)
         }
+    }
+
+    @Test
+    fun reconnectReusesInputIdAndReceiptPreservesNextDraft() {
+        val reply = CompletableDeferred<Unit>()
+        val fixture = FixtureRuntime(dropFirstSubmitReply = true, beforeSubmitReply = { reply.await() })
+        openConversation(fixture)
+        val input = composeRule.onNodeWithTag("composer-input")
+        input.performTextReplacement("未确认的消息")
+        composeRule.onNodeWithTag("composer-send").performClick()
+        val original = awaitRequest(fixture, RuntimeMethods.conversationSubmitInput)
+        assertTrue(!original.inputID.isNullOrEmpty())
+        composeRule.waitUntil(8_000) {
+            fixture.openCount >= 2 && composeRule.onAllNodes(hasTestTag("composer-send") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals(1, fixture.calls.count { it.method == "conversation/submitInput" })
+        composeRule.onNodeWithTag("composer-send").performClick()
+        assertEquals(original, awaitRequest(fixture, RuntimeMethods.conversationSubmitInput, 1))
+        input.performTextInputSelection(TextRange("未确认的消息".length))
+        input.performTextInput("  刚追加的内容")
+        input.assert(hasText("未确认的消息  刚追加的内容"))
+        reply.complete(Unit)
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodes(hasTestTag("composer-send") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+        input.assert(hasText("刚追加的内容"))
+        composeRule.onNodeWithTag("composer-send").performClick()
+        val next = awaitRequest(fixture, RuntimeMethods.conversationSubmitInput, 2)
+        assertNotEquals(original.inputID, next.inputID)
+        assertEquals("刚追加的内容", (next.content?.single() as Content.Text).payload?.text)
+    }
+
+    @Test
+    fun successfulSubmitDropsOnlyImportsStartedBeforeSending() = runBlocking {
+        val context = composeRule.activity
+        val folder = File(context.cacheDir, "shared-images/import-${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val draft = ComposerState(initialText = "原消息")
+            fun startImport(name: String) = launch(start = CoroutineStart.UNDISPATCHED) {
+                val file = File(folder, name).apply { writeText(name) }
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                draft.importAttachments(context.contentResolver, listOf(uri))
+            }
+            val before = startImport("before.txt")
+            val sent = draft.captureSubmission()
+            val during = startImport("during.txt")
+            draft.clearSentDraft(sent)
+            val after = startImport("after.txt")
+            listOf(before, during, after).forEach { it.join() }
+            assertEquals(listOf("after.txt", "during.txt"), draft.attachments.map { it.name }.sorted())
+        } finally {
+            folder.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun inputIdFollowsTextAndAttachmentIdentityAcrossDraftRestore() = runBlocking {
+        val prefs = composeRule.activity.getSharedPreferences("composer_test_${System.nanoTime()}", Context.MODE_PRIVATE)
+        fun restore() = ComposerState(draftPreferences = prefs, draftKey = "server/conversation")
+        val draft = restore()
+        draft.text = "原稿"
+        val first = draft.captureSubmission()
+        draft.text = first.text
+        assertEquals(first.inputId, draft.captureSubmission().inputId)
+        assertEquals(first.inputId, restore().captureSubmission().inputId)
+        draft.text = "修改"
+        val edited = draft.captureSubmission()
+        assertNotEquals(first.inputId, edited.inputId)
+        draft.addAttachment(AttachmentFile("1.txt", "text/plain", byteArrayOf(1)))
+        val attached = draft.captureSubmission()
+        assertNotEquals(edited.inputId, attached.inputId)
+        val file = FileRef("1.txt", "text/plain", 1L, "/uploads/1.txt")
+        attached.prepareMessageContent { file }
+        assertEquals(attached.inputId, draft.captureSubmission().inputId)
+        draft.captureSubmission().prepareMessageContent { error("不应重复上传") }
+        draft.removeAttachment(draft.attachments.single())
+        val removed = draft.captureSubmission()
+        assertNotEquals(attached.inputId, removed.inputId)
+        draft.restoreWithdrawnInput(listOf(Content.Text(TextContent(text = "取回"))), draft.draftRevision)
+        val restored = draft.captureSubmission()
+        assertNotEquals(removed.inputId, restored.inputId)
+        draft.clearSentDraft(removed)
+        assertEquals(restored.inputId, draft.captureSubmission().inputId)
+        draft.clearSentDraft(restored)
+        assertTrue(!draft.hasInput)
+        draft.text = restored.text
+        assertNotEquals(restored.inputId, draft.captureSubmission().inputId)
     }
 
     // 测试非运行态直接发送。
@@ -370,7 +468,7 @@ class ComposerTest {
 }
 
 // 以 ActivityResult 返回测试所选附件的 URI。
-private class ComposerAttachmentPicker : ActivityResultRegistryOwner {
+internal class ComposerAttachmentPicker : ActivityResultRegistryOwner {
     lateinit var queuedUri: Uri
     override val activityResultRegistry = object : ActivityResultRegistry() {
         override fun <I, O> onLaunch(

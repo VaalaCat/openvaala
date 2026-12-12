@@ -30,6 +30,7 @@ import cat.vaala.openvaala.protocol.ExternalOptions
 import cat.vaala.openvaala.protocol.ExternalSessionInfo
 import cat.vaala.openvaala.protocol.ExternalSessionPreview
 import cat.vaala.openvaala.protocol.ExternalSessionsResult
+import cat.vaala.openvaala.protocol.FileLocation
 import cat.vaala.openvaala.protocol.FileRef
 import cat.vaala.openvaala.protocol.ForkConversationParams
 import cat.vaala.openvaala.protocol.GetTurnsParams
@@ -65,6 +66,8 @@ import cat.vaala.openvaala.protocol.Project
 import cat.vaala.openvaala.protocol.Reasoning
 import cat.vaala.openvaala.protocol.ReasoningStatus
 import cat.vaala.openvaala.protocol.RecordCursorConversationID
+import cat.vaala.openvaala.protocol.ReferenceContent
+import cat.vaala.openvaala.protocol.ReferenceSource
 import cat.vaala.openvaala.protocol.ResolveDirectoryParams
 import cat.vaala.openvaala.protocol.ResolveDirectoryResult
 import cat.vaala.openvaala.protocol.RunningConversations
@@ -134,7 +137,8 @@ class FixtureRuntime(
     val hostLabel: String = "west.example.com",
     var rejectList: Boolean = false,
     var failExternalOptions: Boolean = false,
-    var failFirstSubmit: Boolean = false,
+    var dropFirstSubmitReply: Boolean = false,
+    var beforeSubmitReply: (suspend () -> Unit)? = null,
     var conversations: MutableList<ConversationListEntry> = defaultConversations(),
     var archivedConversations: MutableList<ConversationListEntry> = defaultArchivedConversations(),
     var projects: MutableList<Project> = defaultProjects(),
@@ -236,6 +240,7 @@ class FixtureRuntime(
             return
         }
         when (method) {
+            "server/ping" -> reply(id, EmptyResult.serializer(), EmptyResult)
             "initialize" -> reply(
                 id,
                 InitializeResult.serializer(),
@@ -634,12 +639,13 @@ class FixtureRuntime(
                 reply(id, WithdrawInputResult.serializer(), WithdrawInputResult(content = content))
             }
             "conversation/submitInput" -> {
-                if (failFirstSubmit && !failedSubmitOnce) {
+                if (dropFirstSubmitReply && !failedSubmitOnce) {
                     failedSubmitOnce = true
-                    replyError(id, -32000, "连接已断开，首条消息未确认")
+                    close()
                     return
                 }
-                val req = RuntimeJson.decodeFromJsonElement(cat.vaala.openvaala.protocol.SubmitInputParams.serializer(), requireNotNull(params))
+                beforeSubmitReply?.invoke()
+                val req = RuntimeJson.decodeFromJsonElement(SubmitInputParams.serializer(), requireNotNull(params))
                 val side = sideConversations[req.conversationID]
                 if (side != null) {
                     val items = sideItems.getValue(side.id)
@@ -856,17 +862,14 @@ class FixtureRuntime(
                             content = listOf(
                                 Content.Text(TextContent(text = "请整理本次发布验证记录。")),
                                 Content.Text(TextContent(text = "附带上下文：上个版本的检查说明。", isContext = true)),
-                                Content.Unknown(
-                                    rawKind = "reference",
-                                    fields = JsonObject(
-                                        mapOf(
-                                            "reference" to JsonObject(
-                                                mapOf(
-                                                    "path" to JsonPrimitive("docs/release-checks.md"),
-                                                    "summary" to JsonPrimitive("发布前的自动化测试与人工确认清单。"),
-                                                ),
-                                            ),
+                                Content.Reference(
+                                    ReferenceContent(
+                                        source = ReferenceSource(
+                                            kind = "file",
+                                            location = FileLocation("conv-1", "root", "local", "docs/release-checks.md"),
                                         ),
+                                        excerpt = "发布前的自动化测试与人工确认清单。",
+                                        comment = "",
                                     ),
                                 ),
                             ),

@@ -6,6 +6,36 @@ import Testing
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct ServerLibraryTests {
+    @Test func manualRetryTargetsOneServerAndForegroundProbesThePool() async throws {
+        let fixture = try LibraryFixture()
+        defer { fixture.cleanUp() }
+        let library = fixture.library
+        let west = try fixture.add("retry-west")
+        let east = try fixture.add("retry-east")
+        let run = Task { await library.run() }
+        defer { run.cancel() }
+        try await eventually { library.status(for: west.id) == .reconnecting && library.status(for: east.id) == .reconnecting }
+        let connection = try #require(library.connections[west.id])
+        let westTransport = try #require(fixture.transports[west.id])
+        let eastTransport = try #require(fixture.transports[east.id])
+        await connection.reconnect()
+        await connection.reconnect()
+        try await eventually { library.status(for: west.id) == .connected }
+        #expect(await westTransport.openCount == 2)
+        #expect(await eastTransport.openCount == 1)
+        await library.wakeConnections(foreground: false)
+        try await eventually { library.status(for: east.id) == .connected }
+        #expect(await westTransport.pingCount == 0)
+        await library.wakeConnections(foreground: true)
+        for transport in [westTransport, eastTransport] {
+            while await transport.pingCount == 0 { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(await transport.openCount == 2)
+        }
+        run.cancel()
+        await run.value
+        #expect(library.connections.isEmpty)
+    }
+
     @Test(arguments: [ConversationGrouping.project, .time])
     func mergesSameIDFromDifferentServersAndPaginatesIndependently(_ grouping: ConversationGrouping) async throws {
         let fixture = try LibraryFixture()

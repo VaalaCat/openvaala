@@ -1122,10 +1122,14 @@ func (c *clientImpl) SetConversationExecutorSettings(ctx context.Context, conver
 
 // SubmitInput 向根 Session 提交用户输入。
 func (c *clientImpl) SubmitInput(ctx context.Context, request *SubmitInputRequest) (defs.ItemID, error) {
-	// 1. 为本次输入分配 InputID，保存提交参数。
+	// 1. 沿用调用方的输入编号，未指定时为本次调用分配一次。
+	inputID := request.InputID
+	if inputID == "" {
+		inputID = defs.InputID(uuid.NewString())
+	}
 	params := map[string]any{
 		"conversation_id": request.ConversationID,
-		"input_id":        defs.InputID(uuid.NewString()),
+		"input_id":        inputID,
 		"mode":            request.Mode,
 		"content":         request.Content,
 	}

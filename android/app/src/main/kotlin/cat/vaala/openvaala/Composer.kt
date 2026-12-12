@@ -38,6 +38,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.getValue
@@ -90,9 +91,9 @@ fun Composer(
     val cardShape = RoundedCornerShape(26.dp)
 
     // 1. 按系统选择器或粘贴内容读取附件。
-    val scope = rememberCoroutineScope()
+    val scope = key(state) { rememberCoroutineScope() }
     val resolver = LocalContext.current.contentResolver
-    var attachmentError by remember { mutableStateOf<String?>(null) }
+    var attachmentError by remember(state) { mutableStateOf<String?>(null) }
     fun importUris(uris: List<Uri>, imagesOnly: Boolean) {
         if (uris.isEmpty()) return
         attachmentError = null

@@ -13,6 +13,7 @@ import cat.vaala.openvaala.protocol.ExternalOptions
 import cat.vaala.openvaala.protocol.ExecutorSettings
 import cat.vaala.openvaala.protocol.FileRef
 import cat.vaala.openvaala.protocol.GetTurnsParams
+import cat.vaala.openvaala.protocol.InputID
 import cat.vaala.openvaala.protocol.InterruptTurnWithInputParams
 import cat.vaala.openvaala.protocol.Item
 import cat.vaala.openvaala.protocol.ItemEventParams
@@ -277,10 +278,10 @@ class ConversationSync internal constructor(
     }
 
     // submit 发送新输入；队列只随服务端订阅更新。
-    suspend fun submit(content: List<Content>, mode: SessionInputMode) {
+    suspend fun submit(content: List<Content>, mode: SessionInputMode, inputId: InputID) {
         connection.call(
             RuntimeMethods.conversationSubmitInput,
-            SubmitInputParams(conversationID = conversationId, mode = mode, content = content),
+            SubmitInputParams(conversationID = conversationId, inputID = inputId, mode = mode, content = content),
         )
     }
 

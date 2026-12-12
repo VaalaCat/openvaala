@@ -72,6 +72,7 @@ func (w *desktopConversation) addReferences(refs []*defs.ReferenceContent) {
 	if root.composer.draft == nil {
 		root.composer.draft = &conversationDraft{}
 	}
+	root.composer.draft.InputID = ""
 	for _, ref := range refs {
 		root.composer.draft.Content = append(root.composer.draft.Content, &defs.Content{Kind: defs.ContentReference, Reference: ref})
 	}
@@ -321,6 +322,7 @@ func (d *Desktop) referenceChip(c *ui.Context, tab *sessionTab, part *defs.Conte
 		kit.Tooltip(c, remove, label).Margin(inset+t.Space(1), 0, 0, 0)
 		if remove.Clicked() {
 			draft.Content = slices.DeleteFunc(draft.Content, func(p *defs.Content) bool { return p == part })
+			draft.InputID = ""
 			*open = false
 		}
 	})
@@ -366,11 +368,12 @@ func (d *Desktop) referenceChip(c *ui.Context, tab *sessionTab, part *defs.Conte
 				if input.Focused() {
 					input.Border(border, t.Colors.BorderFocused)
 				}
-				if t.TextRole(input, kit.TextCaption).Changed() {
+				if t.TextRole(input, kit.TextCaption).Changed() && comment != r.Comment {
 					if i := slices.Index(draft.Content, part); i >= 0 {
 						next := *r
 						next.Comment = comment
 						draft.Content[i] = &defs.Content{Kind: defs.ContentReference, Reference: &next}
+						draft.InputID = ""
 					}
 				}
 			})

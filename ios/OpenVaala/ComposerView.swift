@@ -35,7 +35,8 @@ struct ComposerView: View {
     @State private var showsPhotos = false
     @State private var showsFiles = false
     @State private var isSending = false
-    @State private var isImporting = false
+    @State private var importTask: Task<Void, Never>?
+    private var isImporting: Bool { importTask != nil }
     @State private var error: String?
     @State private var didLoad = false
     @FocusState private var focused: Bool
@@ -128,7 +129,13 @@ struct ComposerView: View {
                 if !Task.isCancelled { loadedSkills = result ?? [] }
             } catch { if !Task.isCancelled { slashError = error.localizedDescription } }
         }
-        .onDisappear { textSave?.cancel(); persistText() }
+        .onDisappear {
+            importTask?.cancel(); importTask = nil
+            textSave?.cancel(); persistText()
+        }
+        .onChange(of: draftKey) { _, _ in
+            importTask?.cancel(); importTask = nil
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { textSave?.cancel(); persistText() }
         }
@@ -136,13 +143,11 @@ struct ComposerView: View {
         .onChange(of: photoSelection) { _, items in
             if !items.isEmpty {
                 photoSelection = []
-                isImporting = true
-                Task { await importPhotos(items) }
+                importAttachments(.photos(items))
             }
         }
         .fileImporter(isPresented: $showsFiles, allowedContentTypes: [.data, .item], allowsMultipleSelection: true) { result in
-            isImporting = true
-            Task { await importFiles(result) }
+            importAttachments(.files(result))
         }
     }
 
@@ -276,12 +281,7 @@ struct ComposerView: View {
             Button("文件", systemImage: "doc") { showsFiles = true }
             if UIPasteboard.general.hasImages {
                 Button("粘贴图片", systemImage: "doc.on.clipboard") {
-                    do {
-                        guard let bitmap = UIPasteboard.general.image, let data = bitmap.pngData() else { throw AttachmentError.unreadable }
-                        let file = try AttachmentFile(name: "剪贴板图片", mime: "image/png", data: data)
-                        try addAttachments([.init(name: file.name, content: file.inlineImage())])
-                        error = nil
-                    } catch { self.error = error.localizedDescription }
+                    importAttachments(.pasteboard)
                 }
             }
             #if DEBUG
@@ -409,9 +409,9 @@ struct ComposerView: View {
         isSending = true
         defer { isSending = false }
         error = nil
-        let sending = draft
         do {
-            if let onSideConversation, let question = SideConversation.question(in: sending.text) {
+            if let onSideConversation, let question = SideConversation.question(in: draft.text) {
+                let sending = draft
                 try await onSideConversation(question)
                 draft.removeSideCommand(sending.text)
                 persistText()
@@ -420,15 +420,18 @@ struct ComposerView: View {
             }
             switch target {
             case .conversation(let sync, let screen, let sessionID, let executorID):
+                let inputID = draft.prepareInput()
+                let sending = draft
+                try draftKey.saveText(sending)
                 let executor = screen?.sessions[sessionID]?.session.external?.executorID ?? executorID
                 let outgoing = try await sending.outgoing(upload: { try await sync.uploadAttachment($0, executorID: executor) }) { id, ref in
                     draft.recordUpload(id, ref: ref); persistDraft()
                 }
-                try await sync.submit(outgoing, mode: mode)
+                try await sync.submit(outgoing, mode: mode, inputID: inputID)
                 draft.removeSent(sending)
                 persistDraft()
             case .first(_, _, let send):
-                try await send(sending)
+                try await send(draft)
             }
             if draft.text.isEmpty { focused = false }
         } catch { self.error = error.localizedDescription }
@@ -444,47 +447,62 @@ struct ComposerView: View {
         do { try await sync.interruptTurn() } catch { self.error = error.localizedDescription }
     }
 
-    private func importPhotos(_ items: [PhotosPickerItem]) async {
-        defer { isImporting = false }
+    private enum AttachmentSource {
+        case photos([PhotosPickerItem])
+        case files(Result<[URL], any Error>)
+        case pasteboard
+    }
+
+    // 读取本次选择的附件，离开或换稿时丢弃未完成的导入。
+    private func importAttachments(_ source: AttachmentSource) {
+        // 1. 同一时间只保留一个导入任务。
+        importTask?.cancel()
         error = nil
-        do {
-            var additions: [ComposerAttachment] = []
-            for (index, item) in items.enumerated() {
-                guard let data = try await item.loadTransferable(type: Data.self),
-                      let mime = item.supportedContentTypes.first(where: { $0.conforms(to: .image) && $0.preferredMIMEType != nil })?.preferredMIMEType else {
-                    throw AttachmentError.unreadable
+        importTask = Task {
+            defer { if !Task.isCancelled { importTask = nil } }
+            do {
+                var additions: [ComposerAttachment] = []
+                switch source {
+                case .photos(let items):
+                    for (index, item) in items.enumerated() {
+                        try Task.checkCancellation()
+                        guard let data = try await item.loadTransferable(type: Data.self) else { throw AttachmentError.unreadable }
+                        additions.append(try await ComposerAttachment.prepareImage(data, name: "照片 \(index + 1)"))
+                    }
+                case .files(let selection):
+                    for url in try selection.get() {
+                        try Task.checkCancellation()
+                        additions.append(try await ComposerAttachment.readFile(url))
+                    }
+                case .pasteboard:
+                    let pasteboard = UIPasteboard.general
+                    let type = pasteboard.types.first { UTType($0)?.conforms(to: .image) == true }
+                    let data: Data
+                    if let type, let original = pasteboard.data(forPasteboardType: type) { data = original }
+                    else if let image = pasteboard.image, let png = await Task.detached(operation: { image.pngData() }).value { data = png }
+                    else { throw AttachmentError.unreadable }
+                    additions.append(try await ComposerAttachment.prepareImage(data, name: "剪贴板图片"))
                 }
-                let file = try AttachmentFile(name: "照片 \(index + 1)", mime: mime, data: data)
-                additions.append(.init(name: file.name, content: file.inlineImage()))
+
+                // 2. 回到原草稿后一次校验并保存全部附件。
+                try Task.checkCancellation()
+                try AttachmentFile.checkImageBudget((draft.attachments + additions).compactMap(\.content))
+                draft.attachments += additions
+                persistDraft()
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
             }
-            try addAttachments(additions)
-        } catch { self.error = error.localizedDescription }
-    }
-
-    private func importFiles(_ result: Result<[URL], any Error>) async {
-        defer { isImporting = false }
-        error = nil
-        do {
-            var additions: [ComposerAttachment] = []
-            for url in try result.get() { additions.append(try await ComposerAttachment.readFile(url)) }
-            try addAttachments(additions)
-        } catch { self.error = error.localizedDescription }
-    }
-
-    private func addAttachments(_ additions: [ComposerAttachment]) throws {
-        try AttachmentFile.checkImageBudget((draft.attachments + additions).compactMap(\.content))
-        draft.attachments += additions
-        persistDraft()
+        }
     }
 
     private func persistText() {
         guard didLoad, !controlsOnly, canPersistDraft?() != false else { return }
-        do { try draftKey.saveText(draft.text) } catch { self.error = "草稿未能保存：\(error.localizedDescription)" }
+        do { try draftKey.saveText(draft) } catch { self.error = "草稿未能保存：\(error.localizedDescription)" }
     }
 
     private func persistDraft() {
         guard didLoad, canPersistDraft?() != false else { return }
-        do { try draftKey.saveAttachments(draft.attachments); try draftKey.saveText(draft.text) } catch { self.error = "草稿未能保存：\(error.localizedDescription)" }
+        do { try draftKey.saveAttachments(draft.attachments); try draftKey.saveText(draft) } catch { self.error = "草稿未能保存：\(error.localizedDescription)" }
     }
 
     #if DEBUG

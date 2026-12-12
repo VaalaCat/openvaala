@@ -16,8 +16,8 @@ import Testing
         _ = try await nextScreen(from: &screens) { $0.state == .synced }
         let writer = Task {
             switch operation {
-            case .normal: try await h.sync.submit([.text(TextContent(text: "message"))], mode: .normal)
-            case .steer: try await h.sync.submit([.text(TextContent(text: "message"))], mode: .steer)
+            case .normal: try await h.sync.submit([.text(TextContent(text: "message"))], mode: .normal, inputID: "draft-id")
+            case .steer: try await h.sync.submit([.text(TextContent(text: "message"))], mode: .steer, inputID: "draft-id")
             case .move: try await h.sync.steerInput("queued", turnID: "steer-turn")
             case .prioritize: try await h.sync.interruptTurnWithInput("active-turn", itemID: "queued")
             case .withdraw:
@@ -35,6 +35,7 @@ import Testing
         var fields: [String: JSONValue] = ["conversation_id": .string("c")]
         switch operation {
         case .normal, .steer:
+            fields["input_id"] = .string("draft-id")
             fields["mode"] = .string(operation == .normal ? "normal" : "steer")
             fields["content"] = .array([.object(["kind": .string("text"), "text": .object(["text": .string("message")])])])
             let request = try await nextRequest("conversation/submitInput", from: &requests)

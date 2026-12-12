@@ -205,7 +205,7 @@ import SwiftUI
     }
 
     private var messageCanvas: some View {
-        Group {
+        ZStack {
             if let side, let screen, screen.state == .synced, timelineRows.isEmpty {
                 VStack(spacing: 12) {
                     if let notice = side.submissionNotice { Text(notice).font(.footnote).foregroundStyle(.orange) }

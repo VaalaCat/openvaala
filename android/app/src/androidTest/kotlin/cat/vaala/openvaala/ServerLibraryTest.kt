@@ -189,6 +189,79 @@ class ServerLibraryTest {
     }
 
     @Test
+    fun reconnectToAnotherRuntimeForgetsOnlyTheOriginalProfilesPendingMessage() = runBlocking(Dispatchers.Main) {
+        val name = "identity_${System.nanoTime()}"
+        val profiles = listOf("a", "b").map { ServerProfile("wss://$it.example.com", it, false) }
+        val fixtures = profiles.associate { it.id to FixtureRuntime(serverId = "original") }
+        val library = ServerLibrary(
+            prefs = context.getSharedPreferences(name, Context.MODE_PRIVATE),
+            tokens = ServerTokenStore(context, prefsName = "${name}_tok", keyAlias = name),
+            http = newRuntimeHttpClient(),
+            makeTransport = { profile, _ -> fixtures.getValue(profile.id) },
+        )
+        profiles.forEach { library.save(it, "fixture") }
+        val runner = launch { library.run() }
+        try {
+            waitUntil { profiles.all { library.getServerId(it.id) == "original" } }
+            val route = ConversationRoute("original", profiles.first().id, "conv-1", "root", "local", "待重试", "local")
+            val draft = ComposerState(initialText = "首条")
+            val pending = PendingFirstSubmission(route, draft.captureSubmission(), draft)
+            library.pendingFirstSubmissions["original"] = pending
+            for (profile in profiles.asReversed()) {
+                val fixture = fixtures.getValue(profile.id)
+                fixture.serverId = profile.id
+                fixture.close()
+                waitUntil { library.getServerId(profile.id) == profile.id }
+                assertEquals(if (profile == profiles.first()) null else pending, library.pendingFirstSubmissions["original"])
+            }
+        } finally {
+            runner.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun manualAndNetworkWakeRespectProfileAndPoolLifetime() = runBlocking(Dispatchers.Main) {
+        val name = "test_recovery_${System.nanoTime()}"
+        val profiles = listOf("a", "b").map { ServerProfile("wss://$it.example.com", it, false) }
+        val fixtures = profiles.associate { it.id to FixtureRuntime().apply { acceptConnections = false } }
+        val library = ServerLibrary(
+            prefs = context.getSharedPreferences(name, Context.MODE_PRIVATE),
+            tokens = ServerTokenStore(context, prefsName = "${name}_tok", keyAlias = name),
+            http = newRuntimeHttpClient(),
+            makeTransport = { profile, _ -> fixtures.getValue(profile.id) },
+        )
+        profiles.forEach { library.save(it, "fixture") }
+        val (a, b) = profiles
+        val first = launch { library.run() }
+        try {
+            waitUntil { profiles.all { library.getStatus(it.id) == ConnectionStatus.Reconnecting } }
+            val previous = fixtures.mapValues { it.value.openCount }
+            fixtures.getValue(a.id).acceptConnections = true
+            val connection = requireNotNull(library.getConnection(a.id))
+            repeat(3) { connection.reconnect() }
+            waitUntil { library.getStatus(a.id) == ConnectionStatus.Connected }
+            assertEquals(previous.getValue(a.id) + 1, fixtures.getValue(a.id).openCount)
+            assertEquals(previous.getValue(b.id), fixtures.getValue(b.id).openCount)
+            fixtures.getValue(b.id).acceptConnections = true
+            library.wakeReconnectingServers()
+            waitUntil { library.getStatus(b.id) == ConnectionStatus.Connected }
+            assertEquals(previous.getValue(a.id) + 1, fixtures.getValue(a.id).openCount)
+        } finally {
+            first.cancelAndJoin()
+        }
+        val stopped = fixtures.mapValues { it.value.openCount }
+        library.wakeReconnectingServers()
+        assertTrue(profiles.all { library.getConnection(it.id) == null })
+        val restarted = launch { library.run() }
+        try {
+            waitUntil { profiles.all { library.getStatus(it.id) == ConnectionStatus.Connected } }
+            profiles.forEach { assertEquals(stopped.getValue(it.id) + 1, fixtures.getValue(it.id).openCount) }
+        } finally {
+            restarted.cancelAndJoin()
+        }
+    }
+
+    @Test
     fun terminalListsStayScopedAndRejectOldReplies() = runBlocking(Dispatchers.Main) {
         val prefsName = "test_terminal_list_${System.nanoTime()}"
         val profiles = listOf("a", "b").map { ServerProfile("wss://$it.example.com", it, false) }

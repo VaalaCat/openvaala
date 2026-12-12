@@ -137,6 +137,8 @@ type DeleteConversationRequest struct {
 // SubmitInputRequest 以用户身份向对话根 Session 提交内容。
 type SubmitInputRequest struct {
 	ConversationID defs.ConversationID
+	// InputID 标识同一条输入，省略时由客户端为本次调用生成。
+	InputID defs.InputID
 	// Mode 省略时为 normal。
 	Mode session.SessionInputMode
 	// Content 原样交给服务端。

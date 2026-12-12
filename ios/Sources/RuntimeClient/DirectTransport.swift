@@ -152,7 +152,7 @@ public actor DirectTransport: RuntimeTransport {
     }
 
     // HandshakeDelegate 将系统 WebSocket 握手结果交给 open。
-    private final class HandshakeDelegate: NSObject, URLSessionWebSocketDelegate {
+    final class HandshakeDelegate: NSObject, URLSessionWebSocketDelegate {
         let completion: AsyncThrowingStream<Void, any Error>.Continuation
 
         init(completion: AsyncThrowingStream<Void, any Error>.Continuation) {

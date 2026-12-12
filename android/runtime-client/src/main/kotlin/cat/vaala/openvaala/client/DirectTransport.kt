@@ -3,7 +3,6 @@ package cat.vaala.openvaala.client
 import java.io.EOFException
 import java.io.IOException
 import java.net.URI
-import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -26,6 +25,9 @@ interface RuntimeTransport {
 
     // 传输认证开始后，与初始化共用的截止时刻。
     suspend fun getInitializeDeadline(): TimeSource.Monotonic.ValueTimeMark? = null
+
+    // WebSocket 是否仍有排队等待发送的字节？
+    val hasPendingWrites: Boolean get() = false
 
     // 打开传输并等待握手完成。
     suspend fun open()
@@ -52,7 +54,6 @@ fun newRuntimeHttpClient(): OkHttpClient = OkHttpClient.Builder()
     .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.CLEARTEXT))
     .followRedirects(false)
     .followSslRedirects(false)
-    .pingInterval(20, TimeUnit.SECONDS)
     .cache(null)
     .cookieJar(CookieJar.NO_COOKIES)
     .build()
@@ -70,7 +71,9 @@ class DirectTransport(
         .build()
 
     private val serial = Dispatchers.Default.limitedParallelism(1)
+    @Volatile
     private var activeSession: ActiveWebSocket? = null
+    override val hasPendingWrites: Boolean get() = (activeSession?.socket?.queueSize() ?: 0) > 0
 
     override suspend fun open() {
         // 1. 准备本次握手状态和接收队列；打开前必须已关闭上一条连接。

@@ -232,7 +232,7 @@ class ConversationSyncTest {
     fun deltaClockPublishesOneBatch() = runBlocking {
         for (itemCount in listOf(1, 3)) {
             withTimeout(15.seconds) {
-                val h = SyncHarness()
+                val h = SyncHarness(manualDeltaClock = true)
                 val screenCh = h.collectScreens(this)
                 val tasks = h.start(this)
                 try {
@@ -361,7 +361,7 @@ class ConversationSyncTest {
     fun earlierPageDoesNotMoveDeltaTarget() = runBlocking {
         for (itemCount in listOf(1, 3)) {
             withTimeout(15.seconds) {
-                val h = SyncHarness()
+                val h = SyncHarness(manualDeltaClock = true)
                 val screenCh = h.collectScreens(this)
                 val tasks = h.start(this)
                 try {
@@ -611,8 +611,8 @@ class ConversationSyncTest {
 
                     val writer = async {
                         when (operation) {
-                            InputOperation.Normal -> h.sync.submit(listOf(Content.Text(TextContent(text = "message"))), SessionInputMode.Normal)
-                            InputOperation.Steer -> h.sync.submit(listOf(Content.Text(TextContent(text = "message"))), SessionInputMode.Steer)
+                            InputOperation.Normal -> h.sync.submit(listOf(Content.Text(TextContent(text = "message"))), SessionInputMode.Normal, "input-normal")
+                            InputOperation.Steer -> h.sync.submit(listOf(Content.Text(TextContent(text = "message"))), SessionInputMode.Steer, "input-steer")
                             InputOperation.Move -> h.sync.steerInput("queued", "steer-turn")
                             InputOperation.Prioritize -> h.sync.interruptTurnWithInput("active-turn", "queued")
                             InputOperation.Withdraw -> {
@@ -631,6 +631,7 @@ class ConversationSyncTest {
                     expectedFields["conversation_id"] = JsonPrimitive("c")
                     when (operation) {
                         InputOperation.Normal, InputOperation.Steer -> {
+                            expectedFields["input_id"] = JsonPrimitive("input-${operation.name.lowercase()}")
                             expectedFields["mode"] = JsonPrimitive(if (operation == InputOperation.Normal) "normal" else "steer")
                             expectedFields["content"] = JsonArray(
                                 listOf(
@@ -732,14 +733,14 @@ class ConversationSyncTest {
     }
 }
 
-private class SyncHarness {
+private class SyncHarness(manualDeltaClock: Boolean = false) {
     val wire = ConnectionHarness()
     val deltaClock = ManualConnectionClock()
-    val sync = ConversationSync(
-        conversationId = "c",
-        connection = wire.connection,
-        waitForDeltaBatch = { deltaClock.sleep(50.milliseconds) },
-    )
+    val sync = if (manualDeltaClock) {
+        ConversationSync("c", wire.connection) { deltaClock.sleep(50.milliseconds) }
+    } else {
+        ConversationSync("c", wire.connection)
+    }
 
     fun start(scope: CoroutineScope): SyncTasks = SyncTasks(
         connection = scope.launch { wire.connection.run() },

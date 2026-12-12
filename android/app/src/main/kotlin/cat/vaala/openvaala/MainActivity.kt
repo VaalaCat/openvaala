@@ -1,5 +1,7 @@
 package cat.vaala.openvaala
 
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -15,7 +17,18 @@ class MainActivity : ComponentActivity() {
         val app = application as OpenVaalaApplication
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                app.library.run()
+                val connectivity = getSystemService(ConnectivityManager::class.java)
+                val callback = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        launch { app.library.wakeReconnectingServers() }
+                    }
+                }
+                connectivity.registerDefaultNetworkCallback(callback)
+                try {
+                    app.library.run()
+                } finally {
+                    connectivity.unregisterNetworkCallback(callback)
+                }
             }
         }
         setContent {

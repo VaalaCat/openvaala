@@ -204,6 +204,8 @@ type draftKey struct {
 	ConversationID defs.ConversationID
 }
 type conversationDraft struct {
+	// InputID 在同一份草稿未确认时保留，内容改变或发送成功后清空。
+	InputID defs.InputID
 	Content []*defs.Content
 	Files   map[*defs.Content]*draftFile
 	Pending bool

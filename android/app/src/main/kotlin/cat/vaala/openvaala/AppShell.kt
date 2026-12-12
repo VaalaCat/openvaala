@@ -366,7 +366,13 @@ fun AppShell(
                         NewConversationCanvas(
                             library = library,
                             draft = forkDraft ?: NewConversationDraft(),
-                            onCreated = { createdRoute ->
+                            onCreated = { createdRoute, connection, remainingDraft ->
+                                if (remainingDraft != null) {
+                                    val target = workspaces.getOrPut(createdRoute.workspaceKey()) {
+                                        ConversationWorkspaceItems(createdRoute, connection, drafts, scope).also { it.restoreItems() }
+                                    }
+                                    remainingDraft.moveDraftTo(target.mainDraft)
+                                }
                                 openConversation(createdRoute)
                                 scope.launch { library.refresh() }
                             },

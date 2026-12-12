@@ -140,6 +140,7 @@ fun ServerManagerSheet(
                                 onDismiss()
                             },
                             onToggleVisible = { library.toggleServerVisibility(profile.id) },
+                            onReconnect = { scope.launch { library.getConnection(profile.id)?.reconnect() } },
                             onRetryList = { scope.launch { library.retryList(profile.id) } },
                             onEdit = { onEditServer(profile) },
                         )
@@ -160,6 +161,7 @@ private fun ServerProfileRow(
     isVisible: Boolean,
     onSelect: () -> Unit,
     onToggleVisible: () -> Unit,
+    onReconnect: () -> Unit,
     onRetryList: () -> Unit,
     onEdit: () -> Unit,
 ) {
@@ -229,7 +231,11 @@ private fun ServerProfileRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        if (status is ServerListStatus.ListFailed) {
+        if (status == ServerListStatus.Reconnecting) {
+            TextButton(onClick = onReconnect, modifier = Modifier.testTag("server-reconnect-${profile.id}")) {
+                Text("立即重连", color = colors.ink, fontSize = 12.sp)
+            }
+        } else if (status is ServerListStatus.ListFailed) {
             IconButton(onClick = onRetryList) {
                 AppIcon(
                     resId = R.drawable.ic_refresh,

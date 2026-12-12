@@ -1,9 +1,144 @@
 import Foundation
+import os
 import RuntimeProtocol
 import Testing
 @testable import RuntimeClient
 
+@Suite(.timeLimit(.minutes(1)))
 struct RuntimeConnectionTests {
+    @Test(arguments: [false, true])
+    func silentConnectionProbesTwiceBeforeReconnecting(wake: Bool) async throws {
+        let harness = ConnectionHarness()
+        var sent = harness.transport.sent.makeAsyncIterator()
+        var events = await harness.connection.events(for: .server).makeAsyncIterator()
+        var sleeps = harness.clock.sleeps.makeAsyncIterator()
+        let run = Task { await harness.connection.run() }
+        defer { run.cancel() }
+        let start = harness.clock.now()
+        try await harness.reply(to: try #require(await sent.next()), with: harness.identity)
+        try await waitForStatus(.connected, from: &events)
+        let idle = try await heartbeatSleep(from: &sleeps)
+        #expect(idle.delay == .seconds(15))
+        if wake { await harness.connection.wakeHeartbeat() } else { await harness.clock.advance(idle) }
+        var previousID: JSONValue?
+        for seconds in [0, 10] {
+            let ping = try #require(await sent.next())
+            #expect(ping["method"] == .string("server/ping"))
+            #expect(ping.params == [:])
+            #expect(ping["id"] != previousID)
+            previousID = ping["id"]
+            #expect(start.duration(to: harness.clock.now()) == .seconds(seconds + (wake ? 0 : 15)))
+            let wait = try await heartbeatSleep(from: &sleeps)
+            #expect(wait.delay == .seconds(10))
+            await harness.connection.wakeHeartbeat()
+            await harness.connection.wakeHeartbeat()
+            await harness.clock.advance(wait)
+        }
+        try await waitForStatus(.reconnecting, from: &events)
+        #expect(start.duration(to: harness.clock.now()) == .seconds(wake ? 20 : 35))
+        #expect(await harness.connection.connectedEpoch == nil)
+        await harness.connection.reconnect()
+        await harness.connection.reconnect()
+        let request = try #require(await sent.next())
+        #expect(request["method"] == .string("initialize"))
+        await harness.connection.reconnect()
+        await harness.transport.drop()
+        var retry = try await nextSleep(handshake: false, from: &sleeps)
+        if retry.delay == .seconds(1) { retry = try await nextSleep(handshake: false, from: &sleeps) }
+        #expect(retry.delay == .seconds(2))
+        run.cancel()
+        await run.value
+        await harness.connection.reconnect()
+        #expect(await harness.transport.opens == 2)
+        #expect(await harness.clock.isIdle)
+    }
+
+    @Test func continuousDownstreamStillSendsEveryFifteenSeconds() async throws {
+        let harness = ConnectionHarness()
+        var sent = harness.transport.sent.makeAsyncIterator()
+        var events = await harness.connection.events(for: .server).makeAsyncIterator()
+        var sleeps = harness.clock.sleeps.makeAsyncIterator()
+        let run = Task { await harness.connection.run() }
+        defer { run.cancel() }
+        let start = harness.clock.now()
+        try await harness.reply(to: try #require(await sent.next()), with: harness.identity)
+        try await waitForStatus(.connected, from: &events)
+        let epoch = await harness.connection.connectedEpoch
+        for second in stride(from: 15, through: 60, by: 15) {
+            let idle = try await heartbeatSleep(from: &sleeps)
+            await harness.clock.elapse(.seconds(5))
+            try await harness.transport.receive(ServerNotification.unknown(method: "activity", params: .array([])))
+            _ = await events.next()
+            await harness.clock.advance(idle)
+            let ping = try #require(await sent.next())
+            #expect(ping["method"] == .string("server/ping"))
+            #expect(start.duration(to: harness.clock.now()) == .seconds(second))
+            let wait = try await heartbeatSleep(from: &sleeps)
+            #expect(wait.delay == .seconds(10))
+            await harness.clock.elapse(.seconds(5))
+            try await harness.transport.receive(ServerNotification.unknown(method: "activity", params: .array([])))
+            _ = await events.next()
+        }
+        #expect(start.duration(to: harness.clock.now()) == .seconds(65))
+        #expect(await harness.connection.connectedEpoch == epoch)
+        run.cancel()
+        await run.value
+    }
+
+    enum Exemption: CaseIterable, Sendable { case late, writing, earlyReply, lateReply }
+
+    @Test(arguments: Exemption.allCases)
+    func heartbeatTimeoutExemptions(_ exemption: Exemption) async throws {
+        let harness = ConnectionHarness()
+        var sent = harness.transport.sent.makeAsyncIterator()
+        var events = await harness.connection.events(for: .server).makeAsyncIterator()
+        var sleeps = harness.clock.sleeps.makeAsyncIterator()
+        let run = Task { await harness.connection.run() }
+        defer { run.cancel() }
+        try await harness.reply(to: try #require(await sent.next()), with: harness.identity)
+        try await waitForStatus(.connected, from: &events)
+        if exemption == .earlyReply { await harness.transport.blockWrites() }
+        await harness.clock.advance(try await heartbeatSleep(from: &sleeps))
+        let first = try #require(await sent.next())
+        var call: Task<ListConversationsResult, any Error>?
+        switch exemption {
+        case .earlyReply:
+            try await harness.transport.receive(ServerNotification.unknown(method: "activity", params: .array([])))
+            _ = await events.next()
+            await harness.transport.resumeWrites()
+        case .late:
+            let wait = try await heartbeatSleep(from: &sleeps)
+            await harness.clock.advance(wait, lateBy: .seconds(2))
+        case .writing:
+            let wait = try await heartbeatSleep(from: &sleeps)
+            await harness.transport.blockWrites()
+            call = Task { try await harness.connection.call(RuntimeMethods.conversationList, .init()) }
+            _ = try #require(await sent.next())
+            await harness.clock.advance(wait)
+        case .lateReply:
+            await harness.clock.advance(try await heartbeatSleep(from: &sleeps))
+            _ = try #require(await sent.next())
+            _ = try await heartbeatSleep(from: &sleeps)
+            try await harness.reply(to: first, with: EmptyResult())
+        }
+        let idle = try await heartbeatSleep(from: &sleeps)
+        #expect(idle.delay == .seconds(exemption == .late ? 3 : exemption == .writing ? 5 : 15))
+        if let call {
+            let queued = Task { try await harness.connection.call(RuntimeMethods.agentList, .init()) }
+            await harness.transport.drop()
+            await #expect(throws: RuntimeConnectionError.unconfirmed(method: "conversation/list")) { try await call.value }
+            await #expect(throws: RuntimeConnectionError.notConnected) { try await queued.value }
+        } else {
+            await harness.clock.advance(idle)
+            _ = try #require(await sent.next())
+            await harness.clock.advance(try await heartbeatSleep(from: &sleeps))
+            let probe = try #require(await sent.next())
+            #expect(probe["method"] == .string("server/ping"))
+        }
+        run.cancel()
+        await run.value
+    }
+
     @Test(arguments: [true, false])
     func interleavedReplies(newestFirst: Bool) async throws {
         let harness = ConnectionHarness()
@@ -129,8 +264,9 @@ struct RuntimeConnectionTests {
         #expect(await harness.connection.status == .disconnected)
     }
 
-    @Test func retryBackoffSaturatesAndResetsAfterHandshake() async throws {
-        let harness = ConnectionHarness()
+    @Test(arguments: [0.5, 1.0])
+    func retryBackoffSaturatesAndResetsAfterHandshake(_ jitter: Double) async throws {
+        let harness = ConnectionHarness(jitter: jitter)
         var sent = harness.transport.sent.makeAsyncIterator()
         var status = await harness.connection.events(for: .server).makeAsyncIterator()
         var sleeps = harness.clock.sleeps.makeAsyncIterator()
@@ -140,14 +276,14 @@ struct RuntimeConnectionTests {
             _ = try #require(await sent.next())
             await harness.transport.drop()
             let retry = try await nextSleep(handshake: false, from: &sleeps)
-            #expect(retry.delay == .seconds(seconds))
+            #expect(retry.delay == .seconds(seconds) * jitter)
             await harness.clock.advance(retry)
         }
         try await harness.reply(to: try #require(await sent.next()), with: harness.identity)
         try await waitForStatus(.connected, from: &status)
         await harness.transport.drop()
         let retry = try await nextSleep(handshake: false, from: &sleeps)
-        #expect(retry.delay == .seconds(1))
+        #expect(retry.delay == .seconds(1) * jitter)
         run.cancel()
         await run.value
         #expect(await harness.transport.opens == 7)
@@ -226,14 +362,15 @@ struct RuntimeConnectionTests {
 }
 
 struct ConnectionHarness {
-    let clock = ManualConnectionClock()
+    let clock: ManualConnectionClock
     let transport: MemoryRuntimeTransport
     let connection: RuntimeConnection
     let identity = InitializeResult(serverInfo: ServerInfo(name: "Test Runtime"), protocolVersion: "6", serverID: "runtime-1")
 
-    init(unauthorized: Bool = false) {
+    init(unauthorized: Bool = false, jitter: Double = 1) {
+        clock = ManualConnectionClock(jitter: jitter)
         transport = MemoryRuntimeTransport(unauthorized: unauthorized)
-        connection = RuntimeConnection(transport: transport, handshakeTimeout: .seconds(30), sleep: clock.sleep)
+        connection = RuntimeConnection(transport: transport, handshakeTimeout: .seconds(30), sleep: clock.sleep, now: { [clock] in clock.now() }, jitter: { [clock] in clock.jitter() })
     }
 
     func reply<T: Encodable & Sendable>(to request: WireFrame, with result: T) async throws {
@@ -257,6 +394,10 @@ actor MemoryRuntimeTransport: RuntimeTransport {
     private let unauthorized: Bool
     private var incoming: [Data] = []
     private var reader: CheckedContinuation<Data, any Error>?
+    private var holdWrites = false
+    private var writer: CheckedContinuation<Void, Never>?
+    func blockWrites() { holdWrites = true }
+    func resumeWrites() { holdWrites = false; writer?.resume(); writer = nil }
     private(set) var opens = 0
     private(set) var isClosed = true
 
@@ -275,6 +416,10 @@ actor MemoryRuntimeTransport: RuntimeTransport {
         guard !isClosed else { throw URLError(.networkConnectionLost) }
         let fields = try JSONDecoder().decode([String: JSONValue].self, from: message)
         sentFrames.yield(WireFrame(fields: fields))
+        if holdWrites {
+            await withCheckedContinuation { writer = $0 }
+            guard !isClosed else { throw URLError(.networkConnectionLost) }
+        }
     }
 
     func receiveJSON() async throws -> Data {
@@ -288,6 +433,7 @@ actor MemoryRuntimeTransport: RuntimeTransport {
     func drop() {
         isClosed = true
         incoming.removeAll()
+        resumeWrites()
         reader?.resume(throwing: URLError(.networkConnectionLost))
         reader = nil
     }
@@ -307,14 +453,20 @@ actor ManualConnectionClock {
     struct Sleep: Sendable {
         let id: UUID
         let delay: Duration
+        let deadline: ContinuousClock.Instant
     }
+    private let instant = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+    private let factor: Double
+    nonisolated func now() -> ContinuousClock.Instant { instant.withLock { $0 } }
+    nonisolated func jitter() -> Double { factor }
+    func elapse(_ duration: Duration) { instant.withLock { $0 += duration } }
 
     let sleeps: AsyncStream<Sleep>
     private let scheduled: AsyncStream<Sleep>.Continuation
     private var waiters: [UUID: CheckedContinuation<Void, any Error>] = [:]
     var isIdle: Bool { waiters.isEmpty }
 
-    init() { (sleeps, scheduled) = AsyncStream.makeStream() }
+    init(jitter: Double = 1) { factor = jitter; (sleeps, scheduled) = AsyncStream.makeStream() }
 
     func sleep(_ delay: Duration) async throws {
         let id = UUID()
@@ -322,15 +474,17 @@ actor ManualConnectionClock {
             try Task.checkCancellation()
             try await withCheckedThrowingContinuation { waiter in
                 waiters[id] = waiter
-                scheduled.yield(Sleep(id: id, delay: delay))
+                scheduled.yield(Sleep(id: id, delay: delay, deadline: now() + delay))
             }
         } onCancel: {
             Task { await self.cancel(id) }
         }
     }
 
-    func advance(_ sleep: Sleep) {
-        waiters.removeValue(forKey: sleep.id)?.resume()
+    func advance(_ sleep: Sleep, lateBy: Duration = .zero) {
+        guard let waiter = waiters.removeValue(forKey: sleep.id) else { return }
+        instant.withLock { $0 = max($0, sleep.deadline + lateBy) }
+        waiter.resume()
     }
 
     private func cancel(_ id: UUID) {
@@ -347,7 +501,7 @@ private func waitForStatus(_ status: ConnectionStatus, from events: inout AsyncS
 
 func nextSleep(handshake: Bool, from sleeps: inout AsyncStream<ManualConnectionClock.Sleep>.Iterator) async throws -> ManualConnectionClock.Sleep {
     while let sleep = await sleeps.next() {
-        if (sleep.delay == .seconds(30)) == handshake { return sleep }
+        if handshake ? sleep.delay == .seconds(30) : sleep.delay <= .seconds(10) { return sleep }
     }
     throw CancellationError()
 }
@@ -359,4 +513,11 @@ private func notificationTitles(from events: inout AsyncStream<ConnectionEvent>.
         else if case .notification = event { Issue.record("对话监听者收到了其他通知") }
     }
     return titles
+}
+
+private func heartbeatSleep(from sleeps: inout AsyncStream<ManualConnectionClock.Sleep>.Iterator) async throws -> ManualConnectionClock.Sleep {
+    while let sleep = await sleeps.next() {
+        if sleep.delay != .seconds(30) { return sleep }
+    }
+    throw CancellationError()
 }

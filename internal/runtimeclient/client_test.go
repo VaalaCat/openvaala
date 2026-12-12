@@ -5383,11 +5383,15 @@ func TestClientRequestPolicies(t *testing.T) {
 						waitProtocolEvent(t, client, isConnectionState(runtimeclient.ConnectionReconnecting))
 					}
 					// 2. 调用公开提交，断线前拒绝不重发；已发出后的重试仅由另一个选项控制。
+					var inputID defs.InputID
+					if disconnected {
+						inputID = "desktop-draft"
+					}
 					result := make(chan error, 1)
 					ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 					defer cancel()
 					go func() {
-						_, err := client.SubmitInput(ctx, &runtimeclient.SubmitInputRequest{ConversationID: "conversation", Content: textContent("hello")})
+						_, err := client.SubmitInput(ctx, &runtimeclient.SubmitInputRequest{ConversationID: "conversation", InputID: inputID, Content: textContent("hello")})
 						result <- err
 					}()
 					if beforeSend {
@@ -5419,6 +5423,10 @@ func TestClientRequestPolicies(t *testing.T) {
 					case <-ctx.Done():
 						t.Fatal("submit did not finish")
 					}
+					first, _ := inputIDs.Load(1)
+					if first == "" || inputID != "" && first != string(inputID) {
+						t.Fatalf("sent input_id %q, caller supplied %q", first, inputID)
+					}
 					if !beforeSend && disableRetry {
 						if !errors.Is(err, runtimeclient.ErrConnectionLost) || calls.Load() != 1 {
 							t.Fatalf("no retry = %v, %d calls", err, calls.Load())
@@ -5428,9 +5436,8 @@ func TestClientRequestPolicies(t *testing.T) {
 							t.Fatal(err)
 						}
 						if !beforeSend {
-							first, _ := inputIDs.Load(1)
 							second, _ := inputIDs.Load(2)
-							if calls.Load() != 2 || first == "" || first != second {
+							if calls.Load() != 2 || first != second {
 								t.Fatalf("retry IDs %q %q, calls %d", first, second, calls.Load())
 							}
 						}

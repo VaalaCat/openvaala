@@ -450,7 +450,7 @@ struct ConversationWorkspace: View {
             }.pickerStyle(.segmented)
             ForEach(library.visibleProfiles.filter { profile in
                 switch library.listStatus(for: profile.id) {
-                case .listFailed, .unauthorized, .untrustedTarget, .credentialsUnavailable, .incompatible, .disconnected: true
+                case .listFailed, .unauthorized, .untrustedTarget, .credentialsUnavailable, .incompatible, .disconnected, .reconnecting: true
                 default: false
                 }
             }) { profile in
@@ -470,6 +470,8 @@ struct ConversationWorkspace: View {
             if case .listFailed = status {
                 Button("重试") { Task { await library.retryList(for: profile.id) } }
                     .accessibilityIdentifier("retry-server-list-\(profile.id)")
+            } else if status == .reconnecting, let connection = library.connections[profile.id] {
+                Button("立即重连") { Task { await connection.reconnect() } }
             } else if status.editsCredentials {
                 Button("编辑") { editing = ServerEditor(profile: profile) }
                     .accessibilityIdentifier("edit-server-credentials")
@@ -783,6 +785,11 @@ struct ConversationWorkspace: View {
                         if case .listFailed = status {
                             Button("重试列表", systemImage: "arrow.clockwise") { Task { await library.retryList(for: profile.id) } }
                                 .labelStyle(.iconOnly).buttonStyle(.borderless).frame(width: 44, height: 44)
+                        }
+                        if status == .reconnecting, let connection = library.connections[profile.id] {
+                            Button("立即重连") { Task { await connection.reconnect() } }
+                                .buttonStyle(.borderless).frame(minHeight: 44)
+                                .accessibilityIdentifier("reconnect-server-\(profile.id)")
                         }
                         Button("编辑\(profile.displayName)", systemImage: "pencil") {
                             editingSavedServer = ServerEditor(profile: profile)

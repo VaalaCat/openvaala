@@ -108,6 +108,7 @@ fun ConversationDrawerContent(
             ServerListStatus.UntrustedTarget,
             is ServerListStatus.CredentialsUnavailable,
             ServerListStatus.Incompatible,
+            ServerListStatus.Reconnecting,
             ServerListStatus.Disconnected,
             -> true
             else -> false
@@ -339,7 +340,18 @@ fun ConversationDrawerContent(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    if (status is ServerListStatus.ListFailed) {
+                    if (status == ServerListStatus.Reconnecting) {
+                        Text(
+                            text = "立即重连",
+                            color = colors.ink,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .testTag("drawer-reconnect-${profile.id}")
+                                .clickable { scope.launch { library.getConnection(profile.id)?.reconnect() } }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                        )
+                    } else if (status is ServerListStatus.ListFailed) {
                         Text(
                             text = "重试",
                             color = colors.ink,

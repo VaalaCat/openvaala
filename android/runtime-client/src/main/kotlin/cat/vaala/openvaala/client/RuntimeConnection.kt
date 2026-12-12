@@ -11,11 +11,13 @@ import cat.vaala.openvaala.protocol.RuntimeJson
 import cat.vaala.openvaala.protocol.RuntimeMethods
 import cat.vaala.openvaala.protocol.ServerNotification
 import cat.vaala.openvaala.protocol.runtimeProtocolVersion
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -39,6 +41,9 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.JsonUnquotedLiteral
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlin.random.Random
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
@@ -79,6 +84,8 @@ class RuntimeConnection internal constructor(
     private val clientInfo: ClientInfo,
     private val handshakeTimeout: Duration?,
     private val sleep: suspend (Duration) -> Unit,
+    private val clock: TimeSource = TimeSource.Monotonic,
+    private val jitter: () -> Double = { Random.nextDouble(0.5, 1.0) },
 ) {
     constructor(
         transport: RuntimeTransport,
@@ -102,10 +109,20 @@ class RuntimeConnection internal constructor(
     private var nextEpoch: Long = 1L
     private var connectedEpoch: Long? = null
     private var outbound: Channel<OutgoingFrame>? = null
+    private var retryWake: CompletableDeferred<Unit>? = null
+    private var queuedWrites = 0
+    private var lastSent = clock.markNow()
+    private var heartbeatReply: CompletableDeferred<Unit>? = null
+    private var missedHeartbeats = 0
     private val pendingCalls = mutableMapOf<ULong, PendingCall>()
     private val listeners = ConcurrentHashMap<String, NotificationListener>()
 
     internal suspend fun getConnectedEpoch(): Long? = withContext(serial) { connectedEpoch }
+
+    // 立即结束本次退避；拨号中或已连接时不做处理。
+    suspend fun reconnect() {
+        withContext(serial) { retryWake?.complete(Unit) }
+    }
 
     // run 握手并处理收发；断开后按退避重连，取消后等收发结束再返回。
     suspend fun run() {
@@ -148,19 +165,27 @@ class RuntimeConnection internal constructor(
                 }
 
                 currentCoroutineContext().ensureActive()
-                publishStatus(ConnectionStatus.Reconnecting)
-                try {
-                    sleep(retryDelays[retryIndex])
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (_: Throwable) {
-                    break
+                // 1. 每轮只登记本次退避的唤醒信号。
+                withContext(serial) {
+                    val wake = CompletableDeferred<Unit>()
+                    retryWake = wake
+                    publishStatusLocked(ConnectionStatus.Reconnecting)
+                    val timer = async { sleep(retryDelays[retryIndex] * jitter()) }
+                    try {
+                        select {
+                            timer.onAwait { }
+                            wake.onAwait { }
+                        }
+                    } finally {
+                        retryWake = null
+                        timer.cancel()
+                    }
                 }
                 retryIndex = minOf(retryIndex + 1, retryDelays.lastIndex)
             }
-            publishStatus(ConnectionStatus.Disconnected)
         } finally {
-            withContext(kotlinx.coroutines.NonCancellable + serial) {
+            withContext(NonCancellable + serial) {
+                transport.close()
                 if (terminalStatus == null) {
                     publishStatusLocked(ConnectionStatus.Disconnected)
                 }
@@ -177,7 +202,7 @@ class RuntimeConnection internal constructor(
     // 发送一个已登记的方法，按请求编号等待该方法的类型化回包。
     suspend fun <P, R> call(method: RPCMethod<P, R>, params: P, connectedEpoch: Long? = null): R {
         val encodedParams = RuntimeJson.encodeToJsonElement(method.params, params)
-        val (id, queue, deferred) = withContext(serial) {
+        val (id, deferred) = withContext(serial) {
             val activeQueue = outbound
             if (activeQueue == null || (connectedEpoch != null && connectedEpoch != this@RuntimeConnection.connectedEpoch)) {
                 throw RuntimeConnectionException.NotConnected()
@@ -191,13 +216,13 @@ class RuntimeConnection internal constructor(
                 pendingCalls.remove(requestId)
                 throw RuntimeConnectionException.NotConnected()
             }
-            Triple(requestId, activeQueue, reply)
+            queuedWrites++
+            requestId to reply
         }
-        queue.let { /* 保持引用直到完成 */ }
         val replyJson = try {
             deferred.await()
         } catch (error: CancellationException) {
-            withContext(kotlinx.coroutines.NonCancellable + serial) {
+            withContext(NonCancellable + serial) {
                 pendingCalls.remove(id)
             }
             throw error
@@ -221,12 +246,13 @@ class RuntimeConnection internal constructor(
                 pendingCalls.remove(requestId)
                 throw RuntimeConnectionException.NotConnected()
             }
+            queuedWrites++
             requestId to done
         }
         try {
             deferred.await()
         } catch (error: CancellationException) {
-            withContext(kotlinx.coroutines.NonCancellable + serial) {
+            withContext(NonCancellable + serial) {
                 pendingCalls.remove(id)
             }
             throw error
@@ -287,7 +313,7 @@ class RuntimeConnection internal constructor(
                 timerJob.cancelAndJoin()
                 result.getOrThrow()
             } catch (error: Throwable) {
-                withContext(kotlinx.coroutines.NonCancellable) {
+                withContext(NonCancellable) {
                     timerJob.cancel()
                     transport.close()
                     opDeferred.cancel()
@@ -326,53 +352,78 @@ class RuntimeConnection internal constructor(
         }
     }
 
-    // 运行唯一的读循环和写循环；任一退出就切断队列、结算 pending 并关闭传输。
-    private suspend fun exchangeFrames() {
-        val queue = Channel<OutgoingFrame>(Channel.UNLIMITED)
-        withContext(serial) {
+    // 在同一个串行调度器上收发和探活，任一任务结束即收回本代连接。
+    private suspend fun exchangeFrames() = withContext(serial) {
+        supervisorScope {
+            // 1. 发布本代连接，读、写和计时共享本代的上行时间与等待状态。
+            val queue = Channel<OutgoingFrame>(Channel.UNLIMITED)
             outbound = queue
             connectedEpoch = nextEpoch++
+            lastSent = clock.markNow()
+            missedHeartbeats = 0
+            queuedWrites = 0
             publishStatusLocked(ConnectionStatus.Connected)
-        }
-        try {
-            coroutineScope {
-                val reader = async { readFrames() }
-                val writer = async { writeFrames(queue) }
-                val failure: Throwable? = try {
-                    select {
-                        reader.onAwait { null }
-                        writer.onAwait { null }
-                    }
-                } catch (error: Throwable) {
-                    error
-                } finally {
-                    withContext(kotlinx.coroutines.NonCancellable) {
-                        teardownActiveConnection(queue)
-                        reader.cancel()
-                        writer.cancel()
+            val tasks = listOf(
+                async { readFrames() },
+                async { writeFrames(queue) },
+                async { heartbeat(queue) },
+            )
+            try {
+                select<Unit> { tasks.forEach { task -> task.onAwait { } } }
+            } finally {
+                // 2. 先切断入口和结算请求，再关闭传输并等待同代任务退出。
+                outbound = null
+                connectedEpoch = null
+                heartbeatReply = null
+                queue.cancel()
+                failPendingCallsLocked()
+                withContext(NonCancellable) {
+                    try {
                         transport.close()
-                        try { reader.join() } catch (_: Throwable) {}
-                        try { writer.join() } catch (_: Throwable) {}
+                    } finally {
+                        tasks.forEach { it.cancel() }
+                        tasks.forEach { it.join() }
                     }
                 }
-                if (failure != null) throw failure
-            }
-        } finally {
-            withContext(kotlinx.coroutines.NonCancellable) {
-                teardownActiveConnection(queue)
-                transport.close()
             }
         }
     }
 
-    private suspend fun teardownActiveConnection(queue: Channel<OutgoingFrame>) {
-        withContext(serial) {
-            if (outbound === queue) {
-                outbound = null
-                connectedEpoch = null
+    // 上行空闲时排入探测，连续两次有效超时后结束连接。
+    private suspend fun heartbeat(queue: Channel<OutgoingFrame>) {
+        var retest = false
+        while (outbound === queue) {
+            // 1. 下行不延后上行保活；只有首次有效超时触发立即复测。
+            val remaining = 15.seconds - lastSent.elapsedNow()
+            if (!retest && remaining > Duration.ZERO) {
+                sleep(remaining)
+                continue
             }
-            queue.close()
-            failPendingCallsLocked()
+            retest = false
+            val id = nextRequestId++
+            val written = CompletableDeferred<TimeMark>()
+            val json = encodeRequestFrame(id, RuntimeMethods.serverPing.name, JsonObject(emptyMap()))
+            queue.send(OutgoingFrame(id, json, written))
+            val deadline = written.await() + 10.seconds
+            val reply = heartbeatReply ?: continue
+
+            // 2. 只从写入完成起计时，任何下行都能结束等待。
+            coroutineScope {
+                val timer = async { sleep(-deadline.elapsedNow()) }
+                try {
+                    select {
+                        reply.onAwait { }
+                        timer.onAwait { }
+                    }
+                } finally {
+                    timer.cancel()
+                }
+            }
+            if (heartbeatReply !== reply || outbound !== queue) continue
+            heartbeatReply = null
+            if (queuedWrites > 0 || transport.hasPendingWrites || deadline.elapsedNow() >= 2.seconds) continue
+            if (++missedHeartbeats == 2) throw IOException("服务器心跳超时")
+            retest = true
         }
     }
 
@@ -381,47 +432,56 @@ class RuntimeConnection internal constructor(
         while (true) {
             currentCoroutineContext().ensureActive()
             val json = transport.receiveText()
+            if (outbound == null) return
+            missedHeartbeats = 0
+            heartbeatReply?.complete(Unit)
+            heartbeatReply = null
             val header = parseFrameHeader(json) ?: continue
-            withContext(serial) {
-                if (outbound == null) return@withContext
-                val responseId = header.id
-                if (responseId != null) {
-                    val pending = pendingCalls[responseId]
-                    if (pending != null && pending.method != null && pending.hasStartedSending) {
-                        pendingCalls.remove(responseId)
-                        pending.reply.complete(json)
-                    }
-                    return@withContext
+            val responseId = header.id
+            if (responseId != null) {
+                val pending = pendingCalls[responseId]
+                if (pending != null && pending.method != null && pending.hasStartedSending) {
+                    pendingCalls.remove(responseId)
+                    pending.reply.complete(json)
                 }
-                if (header.method == null) return@withContext
-                val notification = runCatching {
-                    RuntimeJson.decodeFromString(ServerNotification.Serializer, json)
-                }.getOrNull() ?: return@withContext
-                val scope: NotificationScope = header.conversationId
-                    ?.let { NotificationScope.Conversation(it) }
-                    ?: NotificationScope.Server
-                for (listener in listeners.values) {
-                    if (listener.scope == scope) {
-                        listener.events.trySend(ConnectionEvent.Notification(notification))
-                    }
+                continue
+            }
+            if (header.method == null) continue
+            val notification = runCatching {
+                RuntimeJson.decodeFromString(ServerNotification.Serializer, json)
+            }.getOrNull() ?: continue
+            val scope: NotificationScope = header.conversationId
+                ?.let { NotificationScope.Conversation(it) }
+                ?: NotificationScope.Server
+            for (listener in listeners.values) {
+                if (listener.scope == scope) {
+                    listener.events.trySend(ConnectionEvent.Notification(notification))
                 }
             }
         }
     }
 
-    // 依次发送请求和通知，区分已交给传输与尚未发送的请求。
+    // 依次发送请求、通知和探测；积压计数覆盖排队、加密和写入。
     private suspend fun writeFrames(queue: ReceiveChannel<OutgoingFrame>) {
         for (frame in queue) {
             currentCoroutineContext().ensureActive()
-            val shouldSend = withContext(serial) {
-                val pending = pendingCalls[frame.id] ?: return@withContext false
+            if (outbound !== queue) return
+            val pending = pendingCalls[frame.id]
+            if (frame.pingWritten != null) {
+                heartbeatReply = CompletableDeferred()
+            } else if (pending != null) {
                 pending.hasStartedSending = true
-                true
+            } else {
+                queuedWrites--
+                continue
             }
-            if (!shouldSend) continue
             transport.sendText(frame.json)
-            withContext(serial) {
-                val pending = pendingCalls[frame.id]
+            if (outbound !== queue) return
+            lastSent = clock.markNow()
+            if (frame.pingWritten != null) {
+                frame.pingWritten.complete(lastSent)
+            } else {
+                queuedWrites--
                 if (pending != null && pending.method == null) {
                     pendingCalls.remove(frame.id)
                     pending.reply.complete("")
@@ -516,7 +576,7 @@ class RuntimeConnection internal constructor(
 
     private data class NotificationListener(val scope: NotificationScope, val events: Channel<ConnectionEvent>)
 
-    private data class OutgoingFrame(val id: ULong, val json: String)
+    private data class OutgoingFrame(val id: ULong, val json: String, val pingWritten: CompletableDeferred<TimeMark>? = null)
 
     private class PendingCall(
         val method: String?,

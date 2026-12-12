@@ -84,7 +84,6 @@ import cat.vaala.openvaala.protocol.RuntimeMethods
 import cat.vaala.openvaala.protocol.SessionInputMode
 import cat.vaala.openvaala.protocol.SubmitInputParams
 import cat.vaala.openvaala.protocol.TurnID
-import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -98,11 +97,10 @@ data class NewConversationDraft(
     val initialText: String? = null,
 )
 
-private data class PendingFirstSubmission(
-    val conversation: Conversation,
-    val executorId: String,
-    val agentName: String,
-    val inputId: String,
+internal class PendingFirstSubmission(
+    val route: ConversationRoute,
+    val message: ComposerSubmission,
+    val draft: ComposerState,
 )
 
 // NewConversationCanvas 提供空白新对话画布、环境胶囊、ACP 外部选项校验、外部会话导入与首条失败重试。
@@ -110,7 +108,7 @@ private data class PendingFirstSubmission(
 fun NewConversationCanvas(
     library: ServerLibrary,
     draft: NewConversationDraft = NewConversationDraft(),
-    onCreated: (ConversationRoute) -> Unit,
+    onCreated: (ConversationRoute, RuntimeConnection, ComposerState?) -> Unit,
     onOpenDrawer: () -> Unit = {},
     onCancelFork: () -> Unit = {},
     initialShowsWorkLocation: Boolean = false,
@@ -183,7 +181,7 @@ private fun ConnectedNewConversationCanvas(
     connected: Boolean,
     onOpenDrawer: () -> Unit,
     onCancelFork: () -> Unit,
-    onCreated: (ConversationRoute) -> Unit,
+    onCreated: (ConversationRoute, RuntimeConnection, ComposerState?) -> Unit,
     initialShowsWorkLocation: Boolean,
     initialShowsImport: Boolean,
     initialComposerFocused: Boolean,
@@ -203,7 +201,7 @@ private fun ConnectedNewConversationCanvas(
     var optionsReload by remember(profileId) { mutableIntStateOf(0) }
     var selections by remember(profileId) { mutableStateOf<List<ExternalOptionSelection>>(emptyList()) }
 
-    var pendingRetry by remember(profileId) { mutableStateOf<PendingFirstSubmission?>(null) }
+    val pendingRetry = library.pendingFirstSubmissions[serverId]
     var sendInProgress by remember(profileId) { mutableStateOf(false) }
     var sendError by remember(profileId) { mutableStateOf<String?>(null) }
 
@@ -220,7 +218,7 @@ private fun ConnectedNewConversationCanvas(
 
     val context = LocalContext.current
     val composerState = remember(serverId, draft.forkSource?.conversationId, draft.beforeTurnId) {
-        ComposerState(
+        pendingRetry?.draft ?: ComposerState(
             initialText = draft.initialText.orEmpty(),
             placeholder = "输入首条消息开始新对话",
             draftPreferences = context.getSharedPreferences("composer_drafts", Context.MODE_PRIVATE),
@@ -357,32 +355,21 @@ private fun ConnectedNewConversationCanvas(
     }
 
     fun finishSubmission(submission: PendingFirstSubmission) {
-        val conv = submission.conversation
-        pendingRetry = null
+        // 1. 只移除原消息，先把余稿交给目标对话，再解除原目标锁定。
+        if (connection.serverId.value != submission.route.serverId) return
+        submission.draft.clearSentDraft(submission.message)
+        onCreated(submission.route.copy(profileId = profileId), connection, submission.draft)
+        library.pendingFirstSubmissions.remove(serverId)
         sendError = null
-        onCreated(
-            ConversationRoute(
-                serverId = serverId,
-                profileId = profileId,
-                conversationId = conv.id,
-                sessionId = conv.rootSessionID,
-                executorId = submission.executorId,
-                title = conv.title.orEmpty(),
-                workspaceExecutorId = submission.executorId,
-                workspaceDirectory = conv.executorSettings.workspaceDirectories?.get(submission.executorId),
-                agentName = submission.agentName,
-            ),
-        )
     }
 
     fun submitFirst(retryExisting: Boolean) {
         if (sendInProgress) return
         val existing = pendingRetry
-        if (retryExisting && existing == null) return
+        if (retryExisting && (existing == null || connection.serverId.value != existing.route.serverId)) return
         if (!retryExisting && (existing != null || !canCreateAndSend)) return
-        if (!composerState.hasInput) return
-        val sentText = composerState.text
-        val sentAttachments = composerState.attachments
+        if (existing == null && !composerState.hasInput) return
+        val message = existing?.message ?: composerState.captureSubmission()
 
         sendInProgress = true
         sendError = null
@@ -438,30 +425,38 @@ private fun ConnectedNewConversationCanvas(
                             ),
                         ).conversation
                     }
-                    val createdSubmission = PendingFirstSubmission(
-                        conversation = created,
+                    // 1. 创建回包到达即登记目标和原稿；上传与首次提交均在登记之后。
+                    val route = ConversationRoute(
+                        serverId = serverId,
+                        profileId = profileId,
+                        conversationId = created.id,
+                        sessionId = created.rootSessionID,
                         executorId = execId,
+                        title = created.title.orEmpty(),
+                        workspaceExecutorId = execId,
+                        workspaceDirectory = created.executorSettings.workspaceDirectories?.get(execId),
                         agentName = agentName,
-                        inputId = UUID.randomUUID().toString().lowercase(),
                     )
-                    pendingRetry = createdSubmission
-                    createdSubmission
+                    PendingFirstSubmission(route, message, composerState).also {
+                        library.pendingFirstSubmissions[serverId] = it
+                    }
                 }
 
-                val content = composerState.prepareMessageContent { file ->
-                    uploadConversationAttachment(file, connection, submission.conversation.id, submission.executorId)
+                val content = message.prepareMessageContent { file ->
+                    uploadConversationAttachment(file, connection, submission.route.conversationId, submission.route.executorId)
                 }
                 connection.call(
                     RuntimeMethods.conversationSubmitInput,
                     SubmitInputParams(
-                        conversationID = submission.conversation.id,
-                        inputID = submission.inputId,
+                        conversationID = submission.route.conversationId,
+                        inputID = message.inputId,
                         mode = SessionInputMode.Normal,
                         content = content,
                     ),
                 )
-                composerState.clearSentDraft(sentText, sentAttachments)
                 finishSubmission(submission)
+            } catch (error: CancellationException) {
+                throw error
             } catch (error: Throwable) {
                 sendError = error.message ?: "发送首条消息失败"
             } finally {
@@ -699,7 +694,7 @@ private fun ConnectedNewConversationCanvas(
                             Text("首条消息待重试", color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                         }
                         Text(
-                            text = composerState.text.ifBlank { "附件" },
+                            text = retry.message.text.ifBlank { "附件" },
                             color = colors.ink,
                             fontSize = 13.5.sp,
                             maxLines = 3,
@@ -842,6 +837,8 @@ private fun ConnectedNewConversationCanvas(
                         workspaceDirectory = conv.executorSettings.workspaceDirectories?.get(wsExec),
                         agentName = agentName,
                     ),
+                    connection,
+                    null,
                 )
             },
             onDismiss = { showsImportSheet = false },

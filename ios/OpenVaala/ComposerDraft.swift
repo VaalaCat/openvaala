@@ -1,10 +1,11 @@
 import CryptoKit
 import Foundation
+import ImageIO
 import RuntimeClient
 import RuntimeProtocol
 import UniformTypeIdentifiers
 
-struct ComposerDraftKey {
+struct ComposerDraftKey: Equatable {
     let serverID: String
     let conversationID: ConversationID?
     var forkKey: String? = nil
@@ -17,6 +18,12 @@ struct ComposerDraftKey {
 
     private var textFile: URL { file.appendingPathExtension("text") }
     private var attachmentFile: URL { file.appendingPathExtension("attachments") }
+    private var inputFile: URL { file.appendingPathExtension("input") }
+    private struct SavedInput: Codable {
+        let id: InputID
+        let textDigest: Data
+        let attachmentIDs: [UUID]
+    }
     private var firstSubmissionFile: URL { file.appendingPathExtension("first") }
 
     func load() -> ComposerDraft {
@@ -24,11 +31,21 @@ struct ComposerDraftKey {
         let text = (try? String(contentsOf: textFile, encoding: .utf8)) ?? ""
         let attachments = (try? decoder.decode([ComposerAttachment].self, from: Data(contentsOf: attachmentFile))) ?? []
         let first = try? decoder.decode(FirstSubmission.self, from: Data(contentsOf: firstSubmissionFile))
-        return ComposerDraft(text: text, attachments: attachments, firstSubmission: first)
+        var draft = ComposerDraft(text: text, attachments: attachments, firstSubmission: first)
+        if let input = try? decoder.decode(SavedInput.self, from: Data(contentsOf: inputFile)),
+           input.textDigest == Data(SHA256.hash(data: Data(text.utf8))), input.attachmentIDs == attachments.map(\.id) {
+            draft.inputID = input.id
+        }
+        return draft
     }
 
-    func saveText(_ text: String) throws {
-        try write(text.isEmpty ? nil : Data(text.utf8), to: textFile)
+    // 一并保存正文与本次发送的编号和附件身份。
+    func saveText(_ draft: ComposerDraft) throws {
+        // 1. 附件内容单独保存，编号只匹配相同的正文和附件顺序。
+        let text = Data(draft.text.utf8)
+        try write(text.isEmpty ? nil : text, to: textFile)
+        let input = draft.inputID.map { SavedInput(id: $0, textDigest: Data(SHA256.hash(data: text)), attachmentIDs: draft.attachments.map(\.id)) }
+        try write(input.map { try PropertyListEncoder().encode($0) }, to: inputFile)
     }
 
     func saveAttachments(_ attachments: [ComposerAttachment]) throws {
@@ -40,7 +57,7 @@ struct ComposerDraftKey {
     }
 
     func remove() {
-        for file in [textFile, attachmentFile, firstSubmissionFile] { try? FileManager.default.removeItem(at: file) }
+        for file in [textFile, attachmentFile, inputFile, firstSubmissionFile] { try? FileManager.default.removeItem(at: file) }
     }
 
     private func write(_ data: Data?, to file: URL) throws {
@@ -55,9 +72,23 @@ struct ComposerDraftKey {
 
 // 编辑器草稿保存本地附件或已上传的引用；队列内容由 ConversationSync 维护。
 struct ComposerDraft {
-    var text = ""
-    var attachments: [ComposerAttachment] = []
+    var text = "" {
+        didSet { if text != oldValue { inputID = nil } }
+    }
+    var attachments: [ComposerAttachment] = [] {
+        didSet { if attachments.map(\.id) != oldValue.map(\.id) { inputID = nil } }
+    }
     var firstSubmission: FirstSubmission?
+    fileprivate(set) var inputID: InputID?
+
+    // 为这份未编辑的草稿分配或复用输入编号。
+    mutating func prepareInput() -> InputID {
+        // 1. 在取发送内容之前记下编号。
+        if let inputID { return inputID }
+        let id = UUID().uuidString.lowercased()
+        inputID = id
+        return id
+    }
 
     var hasInput: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty }
 
@@ -83,7 +114,9 @@ struct ComposerDraft {
     }
 
     mutating func removeSent(_ sent: ComposerDraft) {
-        if text == sent.text { text = "" }
+        if let inputID, inputID != sent.inputID { return }
+        inputID = nil
+        if text.hasPrefix(sent.text) { text.removeFirst(sent.text.count) }
         let sentIDs = Set(sent.attachments.map(\.id))
         attachments.removeAll { sentIDs.contains($0.id) }
     }
@@ -148,12 +181,74 @@ struct ComposerAttachment: Codable, Identifiable {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let fields = try url.resourceValues(forKeys: [.contentTypeKey, .isRegularFileKey, .fileSizeKey])
         guard fields.isRegularFile == true else { throw AttachmentError.unreadable }
+        if fields.contentType?.conforms(to: .image) == true {
+            return try await prepareImage(Data(contentsOf: url, options: .mappedIfSafe), name: url.lastPathComponent)
+        }
         if let size = fields.fileSize, size > AttachmentFile.byteLimit { throw AttachmentError.fileTooLarge }
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         let data = try handle.read(upToCount: AttachmentFile.byteLimit + 1) ?? Data()
         let file = try AttachmentFile(name: url.lastPathComponent,
             mime: fields.contentType?.preferredMIMEType ?? "application/octet-stream", data: data)
-        return file.mime.hasPrefix("image/") ? Self(name: file.name, content: file.inlineImage()) : Self(name: file.name, file: file)
+        return Self(name: file.name, file: file)
+    }
+
+    // 在后台读取图片首帧，保留达标原图或按方向缩放后编码。
+    static func prepareImage(_ data: Data, name: String) async throws -> Self {
+        // 1. 根据实际图片格式和像素尺寸判断能否直接发送。
+        let targetBytes = 1024 * 1024
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int else { throw AttachmentError.unreadable }
+        let longestSide = max(width, height)
+        if data.count <= targetBytes, longestSide <= 2048,
+           let type = CGImageSourceGetType(source), let mime = UTType(type as String)?.preferredMIMEType,
+           ["image/jpeg", "image/png", "image/gif", "image/webp"].contains(mime) {
+            return try Self(name: name, content: AttachmentFile(name: name, mime: mime, data: data).inlineImage())
+        }
+
+        // 2. 从原图按方向生成缩略图，透明像素保留为 PNG，普通图先降 JPEG 质量再缩小。
+        var side = min(longestSide, 2048)
+        var quality = 0.85
+        while side > 0 {
+            try Task.checkCancellation()
+            let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                            kCGImageSourceCreateThumbnailWithTransform: true,
+                                            kCGImageSourceThumbnailMaxPixelSize: side]
+            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { throw AttachmentError.unreadable }
+            let transparent = hasTransparency(image)
+            let type: UTType = transparent ? .png : .jpeg
+            repeat {
+                let bytes = NSMutableData()
+                guard let destination = CGImageDestinationCreateWithData(bytes, type.identifier as CFString, 1, nil) else {
+                    throw AttachmentError.unreadable
+                }
+                let settings = [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
+                CGImageDestinationAddImage(destination, image, transparent ? nil : settings)
+                guard CGImageDestinationFinalize(destination) else { throw AttachmentError.unreadable }
+                if bytes.length <= targetBytes {
+                    let file = try AttachmentFile(name: name, mime: transparent ? "image/png" : "image/jpeg", data: bytes as Data)
+                    return Self(name: name, content: file.inlineImage())
+                }
+                if transparent || quality == 0.65 { break }
+                quality = 0.65
+            } while true
+            side = side * 3 / 4
+        }
+        throw AttachmentError.unreadable
+    }
+
+    // 图片是否含有非完全不透明的像素？
+    private static func hasTransparency(_ image: CGImage) -> Bool {
+        // 1. 按 RGBA 顺序检查缩略图的透明度。
+        if [.none, .noneSkipFirst, .noneSkipLast].contains(image.alphaInfo) { return false }
+        let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let rgba = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                                   bytesPerRow: image.width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: format),
+              let bytes = rgba.data?.assumingMemoryBound(to: UInt8.self) else { return true }
+        rgba.setBlendMode(.copy)
+        rgba.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return stride(from: 3, to: image.width * image.height * 4, by: 4).contains { bytes[$0] < 255 }
     }
 }

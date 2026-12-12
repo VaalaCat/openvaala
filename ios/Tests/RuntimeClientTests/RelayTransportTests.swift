@@ -11,14 +11,14 @@ struct RelayTransportTests {
         let target = try WorldTarget(name: nil, node: nil, domain: nil, publicKey: Data(repeating: 7, count: 32),
             entries: .init(directURLs: ["http://192.0.2.1:28880"], relays: ["ws://192.0.2.1:28881"]))
         let transport = RelayTransport(target: target, token: "not-a-real-token", allowsLocalPlaintext: true)
-        #expect(await transport.openingBudget == .seconds(47))
+        #expect(await transport.openingBudget == .seconds(33))
         let started = ContinuousClock.now
         await #expect(throws: URLError(.cannotConnectToHost)) { try await transport.open() }
         #expect(started.duration(to: .now) < .seconds(1))
         #expect(await transport.route == nil)
     }
 
-    @Test func invalidReadyStopsBeforeCredentialsAndBeforeTryingAnotherRoute() async throws {
+    @Test func invalidReadyStopsAllCandidatesBeforeCredentials() async throws {
         let first = try await RelayHandshakeFixture()
         let alternate = try await RelayHandshakeFixture()
         defer { first.listener.cancel(); alternate.listener.cancel() }
@@ -36,6 +36,10 @@ struct RelayTransportTests {
         #expect(hello.count == 83)
         #expect(hello.prefix(3) == Data([3, 2, 0]))
         #expect(hello.dropFirst(19).prefix(32) == target.publicKey)
+        var fallback = alternate.connections.makeAsyncIterator()
+        let other = try #require(await fallback.next())
+        defer { other.cancel() }
+        _ = try #require(await RelayHandshakeFixture.read(other))
         let ephemeral = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
         var signature = try signingKey.signature(for: WorldRPCChannel.preamble + hello + ephemeral)
         signature[0] ^= 1
@@ -45,9 +49,123 @@ struct RelayTransportTests {
         #expect(await runtime.status == .untrustedTarget)
         #expect(await transport.route == nil)
         #expect(await RelayHandshakeFixture.read(socket) == nil)
-        alternate.listener.cancel()
-        var fallback = alternate.connections.makeAsyncIterator()
-        #expect(await fallback.next() == nil)
+        #expect(await RelayHandshakeFixture.read(other) == nil)
+    }
+
+    enum FirstRoute: CaseIterable, Sendable { case silent, failed, simultaneous }
+
+    @Test func tcpBlackHoleDoesNotDelayVerifiedFallbackLogin() async throws {
+        let blackHole = try await RelayHandshakeFixture(websocket: false)
+        let fallback = try await RelayHandshakeFixture()
+        defer { blackHole.listener.cancel(); fallback.listener.cancel() }
+        let key = Curve25519.Signing.PrivateKey()
+        let target = try WorldTarget(name: nil, node: nil, domain: nil, publicKey: key.publicKey.rawRepresentation,
+            entries: .init(directURLs: [blackHole.url, fallback.url], relays: []))
+        let transport = RelayTransport(target: target, token: "fixture", allowsLocalPlaintext: true)
+        let started = ContinuousClock.now
+        let opening = Task { try await transport.open() }
+        defer { opening.cancel() }
+
+        // 1. 首路只接收 TCP，不回 WebSocket 升级；测试超时才释放阻塞。
+        var initial = blackHole.connections.makeAsyncIterator()
+        let pending = try #require(await initial.next())
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(4))
+            pending.cancel()
+        }
+        defer { timeout.cancel(); pending.cancel() }
+        var incoming = fallback.connections.makeAsyncIterator()
+        let socket = try #require(await incoming.next())
+        defer { socket.cancel() }
+        let hello = try #require(await RelayHandshakeFixture.read(socket))
+        #expect(started.duration(to: .now) >= .milliseconds(900))
+        #expect(started.duration(to: .now) < .seconds(2))
+
+        // 2. 次路完成验签和加密登录，整轮应在首路仍沉默时返回。
+        let reply = try RelayHandshakeFixture.ready(socket, hello: hello, signingKey: key)
+        _ = try #require(await RelayHandshakeFixture.read(socket))
+        RelayHandshakeFixture.send(reply, to: socket)
+        try await opening.value
+        #expect(started.duration(to: .now) < .seconds(3))
+        #expect(await transport.route == .direct(url: fallback.url))
+        await transport.close()
+    }
+
+    @Test(arguments: FirstRoute.allCases)
+    func racesVerifiedSocketsWhileDiscoveryIsBlocked(_ firstRoute: FirstRoute) async throws {
+        let first = try await RelayHandshakeFixture()
+        let second = try await RelayHandshakeFixture()
+        let discovery = try await RelayHandshakeFixture(websocket: false)
+        defer { first.listener.cancel(); second.listener.cancel(); discovery.listener.cancel() }
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let target = try WorldTarget(name: nil, node: nil, domain: nil, publicKey: signingKey.publicKey.rawRepresentation,
+            entries: .init(directURLs: [first.url, second.url], relays: [discovery.url]))
+        let transport = RelayTransport(target: target, token: "fixture", allowsLocalPlaintext: true)
+        let started = ContinuousClock.now
+        let opening = Task { try await transport.open() }
+        defer { opening.cancel() }
+        var http = discovery.connections.makeAsyncIterator()
+        let pending = try #require(await http.next())
+        defer { pending.cancel() }
+        var initial = first.connections.makeAsyncIterator()
+        let one = try #require(await initial.next())
+        defer { one.cancel() }
+        let hello = try #require(await RelayHandshakeFixture.read(one))
+        if firstRoute == .failed { one.cancel() }
+        var fallback = second.connections.makeAsyncIterator()
+        let two = try #require(await fallback.next())
+        defer { two.cancel() }
+        let otherHello = try #require(await RelayHandshakeFixture.read(two))
+        let elapsed = started.duration(to: .now)
+        if firstRoute == .failed { #expect(elapsed < .seconds(1)) }
+        else { #expect(elapsed >= .milliseconds(900)); #expect(elapsed < .seconds(3)) }
+        let reply = try RelayHandshakeFixture.ready(two, hello: otherHello, signingKey: signingKey)
+        let firstReply = firstRoute == .simultaneous ? try RelayHandshakeFixture.ready(one, hello: hello, signingKey: signingKey) : nil
+        async let firstLogin = RelayHandshakeFixture.read(one)
+        async let secondLogin = RelayHandshakeFixture.read(two)
+        let logins = await [firstLogin, secondLogin]
+        #expect(logins.compactMap { $0 }.count == 1)
+        #expect(await transport.route == nil)
+        if logins[0] != nil {
+            RelayHandshakeFixture.send(try #require(firstReply), to: one)
+        } else {
+            RelayHandshakeFixture.send(reply, to: two)
+        }
+        try await opening.value
+        #expect(await transport.route == .direct(url: logins[0] != nil ? first.url : second.url))
+        let deadline = try #require(await transport.initializeDeadline)
+        #expect(ContinuousClock.now.duration(to: deadline) <= .seconds(10))
+        await transport.close()
+        #expect(await transport.route == nil)
+    }
+
+    enum EndRace: CaseIterable, Sendable { case close, cancel, failed }
+
+    @Test(arguments: EndRace.allCases, [true, false])
+    func endsBlockedHandshakeWithoutLeavingASocket(_ action: EndRace, upgraded: Bool) async throws {
+        let fixture = try await RelayHandshakeFixture(websocket: upgraded)
+        defer { fixture.listener.cancel() }
+        let target = try WorldTarget(name: nil, node: nil, domain: nil, publicKey: Data(repeating: 7, count: 32),
+            entries: .init(directURLs: [fixture.url], relays: []))
+        let transport = RelayTransport(target: target, token: "fixture", allowsLocalPlaintext: true)
+        let opening = Task { try await transport.open() }
+        defer { opening.cancel() }
+        var incoming = fixture.connections.makeAsyncIterator()
+        let socket = try #require(await incoming.next())
+        defer { socket.cancel() }
+        if upgraded { _ = try #require(await RelayHandshakeFixture.read(socket)) }
+        let started = ContinuousClock.now
+        switch action {
+        case .close: await transport.close()
+        case .cancel: opening.cancel()
+        case .failed:
+            fixture.listener.cancel()
+            socket.cancel()
+        }
+        if case .success = await opening.result { Issue.record("未验签的连接不应打开") }
+        #expect(started.duration(to: .now) < .seconds(2))
+        #expect(await transport.route == nil)
+        if upgraded { #expect(await RelayHandshakeFixture.read(socket) == nil) }
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["OPENVAALA_IOS_RELAY_LINK_FILE"] != nil))
@@ -76,7 +194,7 @@ struct RelayTransportTests {
             let (discoveryJSON, _) = try await URLSession.shared.data(from: discovery)
             struct InstanceList: Decodable { let instances: [String] }
             let instances = try JSONDecoder().decode(InstanceList.self, from: discoveryJSON).instances
-            #expect(RelayRouting.selectInstances(instances, targetKey: target.publicKey).first == instance)
+            #expect(RelayRouting.selectInstances(instances, targetKey: target.publicKey).contains(instance))
             _ = try await connection.call(RuntimeMethods.conversationList, .init())
 
             // 2. 发一条唯一消息，核对 items/saved 与从服务端重新读取的回复和 ordinal。
@@ -146,13 +264,13 @@ private struct RelayHandshakeFixture {
     let connections: AsyncStream<NWConnection>
     let url: String
 
-    init() async throws {
+    init(websocket useWebSocket: Bool = true) async throws {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         let websocket = NWProtocolWebSocket.Options()
         let queue = DispatchQueue(label: "openvaala.relay.test")
         websocket.setClientRequestHandler(queue) { _, _ in .init(status: .accept, subprotocol: nil) }
-        parameters.defaultProtocolStack.applicationProtocols.insert(websocket, at: 0)
+        if useWebSocket { parameters.defaultProtocolStack.applicationProtocols.insert(websocket, at: 0) }
         let listener = try NWListener(using: parameters)
         let (connections, accepted) = AsyncStream<NWConnection>.makeStream()
         let (ready, started) = AsyncThrowingStream<UInt16, any Error>.makeStream()
@@ -180,6 +298,27 @@ private struct RelayHandshakeFixture {
         self.listener = listener
         self.connections = connections
         url = "http://127.0.0.1:\(port)/prefix"
+    }
+
+    static func send(_ data: Data, to socket: NWConnection) {
+        socket.send(content: data, contentContext: .init(identifier: "binary",
+            metadata: [NWProtocolWebSocket.Metadata(opcode: .binary)]), isComplete: true, completion: .idempotent)
+    }
+
+    // 回送签名并构造本候选通道的加密登录回复。
+    static func ready(_ socket: NWConnection, hello: Data, signingKey: Curve25519.Signing.PrivateKey) throws -> Data {
+        let key = Curve25519.KeyAgreement.PrivateKey()
+        let ephemeral = key.publicKey.rawRepresentation
+        let ready = try ephemeral + signingKey.signature(for: WorldRPCChannel.preamble + hello + ephemeral)
+        let channelID = Data(hello[3..<19])
+        let secret = try key.sharedSecretFromKeyAgreement(with: .init(rawRepresentation: hello.suffix(32)))
+        let keys = secret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: channelID,
+            sharedInfo: WorldRPCChannel.preamble + hello + ready, outputByteCount: 64).withUnsafeBytes { Data($0) }
+        let sequence = Data([1, 0, 0, 0, 0, 0, 0, 0])
+        let sealed = try AES.GCM.seal(Data([0]) + Data(#"{"ok":true}"#.utf8), using: SymmetricKey(data: keys.suffix(32)),
+            nonce: .init(data: Data(repeating: 0, count: 4) + sequence), authenticating: channelID)
+        send(ready, to: socket)
+        return sequence + sealed.ciphertext + sealed.tag
     }
 
     static func read(_ socket: NWConnection) async -> Data? {

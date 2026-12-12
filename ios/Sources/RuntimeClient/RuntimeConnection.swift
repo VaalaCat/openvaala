@@ -39,6 +39,17 @@ public actor RuntimeConnection {
     private let clientInfo: ClientInfo
     private let handshakeTimeout: Duration?
     private let sleep: @Sendable (Duration) async throws -> Void
+    private let now: @Sendable () -> ContinuousClock.Instant
+    private let jitter: @Sendable () -> Double
+    private var retryTimer: Task<Void, any Error>?
+    private var heartbeatTimer: Task<Void, any Error>?
+    private var lastSentAt = ContinuousClock.now
+    private var outstandingWrites = 0
+    private var heartbeatRequested = false
+    private var heartbeatWriting = false
+    private var heartbeatDeadline: ContinuousClock.Instant?
+    private var heartbeatFailures = 0
+    private var receivedFrames: UInt64 = 0
     private var isRunning = false
     private var nextRequestID: UInt64 = 1
     public private(set) var connectedEpoch: UUID?
@@ -51,13 +62,18 @@ public actor RuntimeConnection {
         self.clientInfo = clientInfo
         self.handshakeTimeout = nil
         self.sleep = { try await ContinuousClock().sleep(for: $0) }
+        self.now = { .now }
+        self.jitter = { Double.random(in: 0.5...1) }
     }
 
-    init(transport: any RuntimeTransport, handshakeTimeout: Duration, sleep: @escaping @Sendable (Duration) async throws -> Void) {
+    init(transport: any RuntimeTransport, handshakeTimeout: Duration, sleep: @escaping @Sendable (Duration) async throws -> Void,
+         now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }, jitter: @escaping @Sendable () -> Double = { 1 }) {
         self.transport = transport
         self.clientInfo = ClientInfo(name: "openvaala-ios")
         self.handshakeTimeout = handshakeTimeout
         self.sleep = sleep
+        self.now = now
+        self.jitter = jitter
     }
 
     // run 握手并处理收发；断开后按退避重连，取消后等收发结束再返回。
@@ -96,14 +112,28 @@ public actor RuntimeConnection {
             // 2. 普通断开后等待下一次尝试；仅在握手成功时重置退避。
             if Task.isCancelled { break }
             publishStatus(.reconnecting)
-            do {
-                try await sleep(retryDelays[retryIndex])
-            } catch {
-                break
-            }
+            let delay = retryDelays[retryIndex] * jitter()
+            let timer = Task { [sleep] in try await sleep(delay) }
+            retryTimer = timer
+            await withTaskCancellationHandler { _ = await timer.result } onCancel: { timer.cancel() }
+            retryTimer = nil
             retryIndex = min(retryIndex + 1, retryDelays.count - 1)
         }
         publishStatus(.disconnected)
+    }
+
+    // 跳过正在等待的重拨退避。
+    public func reconnect() {
+        // 1. 拨号和已连接期间没有退避计时器。
+        retryTimer?.cancel()
+    }
+
+    // 回到前台时立即探测已建立的连接。
+    public func wakeHeartbeat() {
+        // 1. 已排队、正在写入或等待下行的探测合并成一次。
+        guard outbound != nil, !heartbeatWriting, heartbeatDeadline == nil else { return }
+        heartbeatRequested = true
+        heartbeatTimer?.cancel()
     }
 
     // 发送一个已登记的方法，按请求编号等待该方法的类型化回包。
@@ -204,16 +234,24 @@ public actor RuntimeConnection {
         throw CancellationError()
     }
 
-    // 运行唯一的读循环和写循环，任一退出就关闭本次连接、清空等候回包的请求。
+    // 并行运行读、写、心跳；任一退出就结算本代请求并关闭传输。
     private func exchangeFrames() async throws {
         // 1. 建立本次发送队列，再对外宣布已连接。
         let (frames, queue) = AsyncStream<OutgoingFrame>.makeStream()
+        let (sent, heartbeatSent) = AsyncStream<Void>.makeStream()
+        lastSentAt = now()
+        heartbeatDeadline = nil
+        heartbeatRequested = false
+        heartbeatWriting = false
+        heartbeatFailures = 0
+        outstandingWrites = 0
         outbound = queue
         connectedEpoch = UUID()
         publishStatus(.connected)
         try await withThrowingTaskGroup(of: Void.self) { tasks in
             tasks.addTask { try await self.readFrames() }
-            tasks.addTask { try await self.writeFrames(frames) }
+            tasks.addTask { try await self.writeFrames(frames, heartbeatSent: heartbeatSent) }
+            tasks.addTask { try await self.heartbeat(sent: sent) }
             let completion: Result<Void?, any Error>
             do { completion = .success(try await tasks.next()) }
             catch { completion = .failure(error) }
@@ -222,10 +260,45 @@ public actor RuntimeConnection {
             outbound = nil
             connectedEpoch = nil
             queue.finish()
+            heartbeatSent.finish()
             failPendingCalls()
-            tasks.cancelAll()
             await transport.close()
+            tasks.cancelAll()
             _ = try completion.get()
+        }
+    }
+
+    // 按上行空闲时间探活，连续两次有效超时后断开。
+    private func heartbeat(sent: AsyncStream<Void>) async throws {
+        var writes = sent.makeAsyncIterator()
+        while !Task.isCancelled, let outbound {
+            // 1. 下行不推迟上行保活，业务写入后按实际写完时间重算。
+            let instant = now()
+            let deadline = heartbeatDeadline ?? (lastSentAt + .seconds(15))
+            if !heartbeatRequested, instant < deadline {
+                let timer = Task { [sleep] in try await sleep(instant.duration(to: deadline)) }
+                heartbeatTimer = timer
+                await withTaskCancellationHandler { _ = await timer.result } onCancel: { timer.cancel() }
+                heartbeatTimer = nil
+                continue
+            }
+
+            // 2. 写入积压或挂起后的迟到不计失败；首次有效超时直接复探。
+            if let deadline = heartbeatDeadline {
+                heartbeatDeadline = nil
+                if outstandingWrites > 0 || deadline.duration(to: instant) >= .seconds(2) { continue }
+                heartbeatFailures += 1
+                if heartbeatFailures == 2 { throw URLError(.networkConnectionLost) }
+            }
+
+            // 3. 只等写循环交付探测，不登记等待指定响应的 RPC。
+            heartbeatRequested = false
+            heartbeatWriting = true
+            let id = nextRequestID
+            nextRequestID += 1
+            let json = try JSONEncoder().encode(RequestFrame(id: id, method: RuntimeMethods.serverPing.name, params: EmptyParams()))
+            outbound.yield(OutgoingFrame(id: id, json: json, isHeartbeat: true))
+            guard await writes.next() != nil else { return }
         }
     }
 
@@ -235,6 +308,12 @@ public actor RuntimeConnection {
             // 1. 按请求编号交付原始响应；已取消或过期的编号不再交付。
             let json = try await transport.receiveJSON()
             guard !Task.isCancelled, outbound != nil else { return }
+            receivedFrames &+= 1
+            heartbeatFailures = 0
+            if heartbeatDeadline != nil {
+                heartbeatDeadline = nil
+                heartbeatTimer?.cancel()
+            }
             guard let header = try? JSONDecoder().decode(FrameHeader.self, from: json) else { continue }
             if let id = header.id {
                 if let pending = pendingCalls[id], pending.method != nil, pending.hasStartedSending {
@@ -255,14 +334,28 @@ public actor RuntimeConnection {
     }
 
     // 依次发送请求和通知，并区分已交给传输与尚未发送的请求。
-    private func writeFrames(_ frames: AsyncStream<OutgoingFrame>) async throws {
+    private func writeFrames(_ frames: AsyncStream<OutgoingFrame>, heartbeatSent: AsyncStream<Void>.Continuation) async throws {
         for await frame in frames {
             // 1. 跳过发送前已取消的请求；断开时，已经开始发送的请求结果未确认。
             try Task.checkCancellation()
-            guard let pending = pendingCalls[frame.id] else { continue }
-            pendingCalls[frame.id]?.hasStartedSending = true
+            guard outbound != nil else { return }
+            if !frame.isHeartbeat {
+                guard pendingCalls[frame.id] != nil else { outstandingWrites -= 1; continue }
+                pendingCalls[frame.id]?.hasStartedSending = true
+            }
+            let beforeWrite = receivedFrames
             try await transport.sendJSON(frame.json)
-            if pending.method == nil {
+            lastSentAt = now()
+
+            // 2. 探测在写入期间收到下行就已成功，否则从写完起等待十秒。
+            if frame.isHeartbeat {
+                heartbeatWriting = false
+                if beforeWrite == receivedFrames { heartbeatDeadline = lastSentAt + .seconds(10) }
+                heartbeatSent.yield(())
+                continue
+            }
+            outstandingWrites -= 1
+            if pendingCalls[frame.id]?.method == nil {
                 pendingCalls.removeValue(forKey: frame.id)?.reply.resume(returning: Data())
             }
         }
@@ -278,6 +371,7 @@ public actor RuntimeConnection {
                     reply.resume(throwing: RuntimeConnectionError.notConnected)
                     return
                 }
+                outstandingWrites += 1
                 pendingCalls[frame.id] = PendingCall(method: method, reply: reply)
             }
         } onCancel: {
@@ -332,6 +426,7 @@ public actor RuntimeConnection {
     private struct OutgoingFrame: Sendable {
         let id: UInt64
         let json: Data
+        var isHeartbeat = false
     }
 
     private struct PendingCall {

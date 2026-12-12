@@ -23,6 +23,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"github.com/google/uuid"
 	"golang.org/x/image/draw"
 )
 
@@ -130,6 +131,15 @@ func (d *Desktop) attachmentsView(tab *sessionTab, c *ui.Context, draft *convers
 	}
 }
 
+// setText 在草稿正文改变时替换文字并清除原输入编号。
+func (draft *conversationDraft) setText(text string) {
+	// 1. 输入框同步相同正文时沿用原编号。
+	if text != draftText(draft.Content) {
+		draft.Content = replaceDraftText(draft.Content, text)
+		draft.InputID = ""
+	}
+}
+
 // composerInput 绘制消息输入框并处理发送、排队、停止、取回上一条和粘贴附件；text 在输入变化时被改写。
 func (d *Desktop) composerInput(tab *sessionTab, c *ui.Context, key draftKey, draft *conversationDraft, text *string) ui.Element {
 	// 1. 占位符和输入内容统一使用界面正文字体，避免键入首字时字号和字体跳变。
@@ -164,7 +174,7 @@ func (d *Desktop) composerInput(tab *sessionTab, c *ui.Context, key draftKey, dr
 		// 手测：用拼音输入法组字时按 Enter 选词，消息不应被发送（TestComposerInput 只覆盖框架的组字事件，真实输入法要人工确认）。
 		// 只同步本帧之后的新输入。补全菜单可能已改写草稿，而编辑器仍显示本帧的旧词。
 		if typed := k.Text(); typed != *text {
-			draft.Content = replaceDraftText(draft.Content, typed)
+			draft.setText(typed)
 		}
 		switch {
 		case k.Key == ui.KeyEnter && k.Mods == 0:
@@ -192,13 +202,13 @@ func (d *Desktop) composerInput(tab *sessionTab, c *ui.Context, key draftKey, dr
 			tab.composer.recalledOffset, tab.composer.recalledMessage = offset, previous
 			tab.composer.composerRequestedCaret, tab.composer.composerCaretRequested = len([]rune(previous)), true
 			k.SetText(previous)
-			draft.Content = replaceDraftText(draft.Content, previous)
+			draft.setText(previous)
 			return true
 		}
 		return false
 	})
 	if input.Changed() {
-		draft.Content = replaceDraftText(draft.Content, *text)
+		draft.setText(*text)
 	}
 	// 先处理本帧的输入变化，再把焦点交给输入框，避免同一帧写入的文字被焦点切换吞掉。
 	if tab.composer.composerFocusRequested {
@@ -260,7 +270,7 @@ func (d *Desktop) slashCompletionView(tab *sessionTab, c *ui.Context, anchor, in
 		return
 	}
 	value, caret := insertSlashSkillAt(text, matches[selected].Name, tab.composer.composerCaret)
-	draft.Content = replaceDraftText(draft.Content, value)
+	draft.setText(value)
 	tab.composer.composerRequestedCaret, tab.composer.composerCaretRequested = caret, true
 	tab.composer.composerFocusRequested = true
 	c.AnimationFrame()
@@ -350,6 +360,7 @@ func (d *Desktop) submitDraft(tab *sessionTab, key draftKey, mode session.Sessio
 		}
 		d.compactContext(tab)
 		draft.Content = nil
+		draft.InputID = ""
 		draft.Error = ""
 		tab.composer.composerFocusRequested = true
 		return
@@ -357,6 +368,10 @@ func (d *Desktop) submitDraft(tab *sessionTab, key draftKey, mode session.Sessio
 	draft.Pending = true
 	draft.Error, draft.NeedsProvider = "", false
 	tab.composer.composerFocusRequested = true
+	if draft.InputID == "" {
+		draft.InputID = defs.InputID(uuid.NewString())
+	}
+	inputID := draft.InputID
 	sent := slices.Clone(draft.Content)
 	server, client := d.serverConnection, d.client
 	executorID, directory := d.getWorkLocationExecutor()
@@ -443,7 +458,7 @@ func (d *Desktop) submitDraft(tab *sessionTab, key draftKey, mode session.Sessio
 			}
 		}
 		if err == nil {
-			_, err = client.SubmitInput(d.ctx, &runtimeclient.SubmitInputRequest{ConversationID: conversationID, Mode: mode, Content: outgoing})
+			_, err = client.SubmitInput(d.ctx, &runtimeclient.SubmitInputRequest{ConversationID: conversationID, InputID: inputID, Mode: mode, Content: outgoing})
 		}
 		d.window.Update(func() {
 			if d.closed {
@@ -461,6 +476,9 @@ func (d *Desktop) submitDraft(tab *sessionTab, key draftKey, mode session.Sessio
 				return
 			}
 			draft.Content = removeSentContent(draft.Content, sent)
+			if draft.InputID == inputID {
+				draft.InputID = ""
+			}
 			draft.Error, draft.NeedsProvider = "", false
 			d.refreshSidebarServer(server, defs.WorkLocation{ExecutorID: executorID, Directory: directory})
 		})
@@ -668,6 +686,7 @@ func (d *Desktop) queueAction(tab *sessionTab, kind string, itemID defs.ItemID, 
 			}
 			if kind == "retrieve" {
 				draft.Content = content
+				draft.InputID = ""
 			}
 		})
 	})
@@ -791,6 +810,7 @@ func (d *Desktop) acceptImageAttachments(draft *conversationDraft, attachments [
 	// 2. 保留原图片顺序和提交生命周期，部分读取失败不丢其他内容。
 	for _, attachment := range attachments {
 		draft.Content = append(draft.Content, attachment.Content)
+		draft.InputID = ""
 		d.images[imageResourceKey{url: attachment.Content.Image.DataURL}] = &imageResource{Source: attachment.Bitmap}
 	}
 	if preparationError != nil {

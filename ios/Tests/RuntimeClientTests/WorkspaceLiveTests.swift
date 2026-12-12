@@ -114,7 +114,7 @@ struct WorkspaceLiveTests {
         try await rootSync.follow(source.rootSessionID)
         let rootTask = Task { try await rootSync.run() }
         defer { rootTask.cancel() }
-        try await rootSync.submit([.text(.init(text: "Remember this release code: \(rootWord)"))], mode: .normal)
+        try await rootSync.submit([.text(.init(text: "Remember this release code: \(rootWord)"))], mode: .normal, inputID: UUID().uuidString.lowercased())
         try await eventually { try await Self.replyText(for: source, using: connection).contains(rootWord) }
         let original = try await Self.history(for: source, using: connection)
         let side = try await connection.call(RuntimeMethods.conversationFork,
@@ -137,13 +137,13 @@ struct WorkspaceLiveTests {
         try await sideSync.follow(side.rootSessionID)
         let sideTask = Task { try await sideSync.run() }
         defer { sideTask.cancel() }
-        try await sideSync.submit([.text(.init(text: "What release code was just agreed to?"))], mode: .normal)
+        try await sideSync.submit([.text(.init(text: "What release code was just agreed to?"))], mode: .normal, inputID: UUID().uuidString.lowercased())
         try await eventually {
             let saved = try await Self.items(for: side, using: connection)
             guard let index = saved.firstIndex(where: { $0.item?.metadata?.id == boundaryID }) else { return false }
             return Self.replies(Array(saved.dropFirst(index))).contains(rootWord)
         }
-        try await sideSync.submit([.text(.init(text: "A follow-up check: \(sideWord)"))], mode: .normal)
+        try await sideSync.submit([.text(.init(text: "A follow-up check: \(sideWord)"))], mode: .normal, inputID: UUID().uuidString.lowercased())
         try await eventually { try await Self.replyText(for: side, using: connection).contains(sideWord) }
         let list = try await connection.call(RuntimeMethods.conversationList, .init()).conversations ?? []
         #expect(list.contains { $0.conversation.id == source.id })

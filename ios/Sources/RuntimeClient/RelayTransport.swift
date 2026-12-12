@@ -12,7 +12,7 @@ public enum WorldRoute: Equatable, Sendable {
 public actor RelayTransport: RuntimeTransport {
     public private(set) var route: WorldRoute?
     public private(set) var initializeDeadline: ContinuousClock.Instant?
-    public var openingBudget: Duration { .seconds(12 + target.entries.relays.count * 35) }
+    public var openingBudget: Duration { .seconds(30 + target.entries.directURLs.count + 2 * target.entries.relays.count) }
 
     private var target: WorldTarget
     private let token: String
@@ -48,21 +48,93 @@ public actor RelayTransport: RuntimeTransport {
         let session = URLSession(configuration: configuration, delegate: NoRedirect(), delegateQueue: nil)
         self.session = session
         do {
-            // 2. 所有直连入口共用两秒。
-            let directDeadline = ContinuousClock.now + .seconds(2)
-            for url in target.entries.directURLs {
-                guard directDeadline > .now else { break }
-                if try await dial(.direct(url: url), targetKey: target.publicKey, session: session, deadline: directDeadline) { return }
-            }
-            // 3. 依次发现中继；有实例列表时仅试 HRW 前两名。
-            for entry in target.entries.relays {
-                let instances = try await instances(for: entry, session: session)
-                let candidates = instances.isEmpty ? [entry] : RelayRouting.selectInstances(instances, targetKey: target.publicKey)
-                for instance in candidates {
-                    if try await dial(.relay(entry: entry, instance: instance), targetKey: target.publicKey, session: session, deadline: .now + .seconds(15)) { return }
+            // 2. 并行发现中继，按入队次序错峰拨号，只接管首个验签成功的通道。
+            let (winner, loginDeadline) = try await withThrowingTaskGroup(of: RouteEvent.self) { tasks in
+                var routes = target.entries.directURLs.map { WorldRoute.direct(url: $0) }
+                var discovering = target.entries.relays.count
+                var dialing = 0
+                var attempt = 0
+                var staggered = false
+                for entry in target.entries.relays {
+                    tasks.addTask {
+                        let instances = try await self.instances(for: entry, session: session)
+                        let selected = instances.isEmpty ? [entry] : RelayRouting.selectInstances(instances, targetKey: target.publicKey)
+                        return .discovered(selected.map { .relay(entry: entry, instance: $0) })
+                    }
+                }
+                while true {
+                    try Task.checkCancellation()
+                    guard self.session === session else { throw CancellationError() }
+                    if !staggered, !routes.isEmpty {
+                        let route = routes.removeFirst()
+                        guard let url = dialURL(route, targetKey: target.publicKey) else { continue }
+                        let socket = session.webSocketTask(with: url)
+                        socket.maximumMessageSize = WorldRPCChannel.maximumFrameSize
+                        attempt += 1
+                        dialing += 1
+                        staggered = true
+                        let started = ContinuousClock.now
+                        tasks.addTask { [attempt] in
+                            do {
+                                let channel = try await Self.dial(socket, targetKey: target.publicKey, deadline: started + .seconds(15))
+                                return .verified(Candidate(route: route, socket: socket, channel: channel))
+                            } catch {
+                                socket.cancel()
+                                if error as? RuntimeTransportError == .untrustedTarget { throw error }
+                                return .failed(attempt)
+                            }
+                        }
+                        tasks.addTask { [attempt] in
+                            try await ContinuousClock().sleep(until: started + .seconds(1))
+                            return .staggerElapsed(attempt)
+                        }
+                    }
+                    guard dialing > 0 || discovering > 0 || !routes.isEmpty, let event = try await tasks.next() else {
+                        throw URLError(.cannotConnectToHost)
+                    }
+                    switch event {
+                    case .discovered(let candidates):
+                        discovering -= 1
+                        routes.append(contentsOf: candidates)
+                    case .failed(let number):
+                        dialing -= 1
+                        if number == attempt { staggered = false }
+                    case .staggerElapsed(let number):
+                        if number == attempt { staggered = false }
+                    case .verified(let winner):
+                        let loginDeadline = ContinuousClock.now + .seconds(10)
+                        tasks.cancelAll()
+                        while let result = await tasks.nextResult() {
+                            if case .success(.verified(let other)) = result { other.socket.cancel() }
+                        }
+                        return (winner, loginDeadline)
+                    }
                 }
             }
-            throw URLError(.cannotConnectToHost)
+            try Task.checkCancellation()
+            guard self.session === session else { throw CancellationError() }
+            let socket = winner.socket
+            self.socket = socket
+            var channel = winner.channel
+
+            // 3. 只向已验证目标提交密文令牌；登录与后续 initialize 共用绝对期限。
+            initializeDeadline = loginDeadline
+            let login = try channel.seal(JSONEncoder().encode(Login(token: token)))
+            let encryptedReply = try await Self.withDeadline(loginDeadline) {
+                try await withTaskCancellationHandler {
+                    try await socket.send(.data(login))
+                    return try await Self.binary(from: socket)
+                } onCancel: {
+                    socket.cancel(with: .goingAway, reason: nil)
+                }
+            }
+            try Task.checkCancellation()
+            guard self.session === session else { throw CancellationError() }
+            let response = try JSONDecoder().decode(LoginReply.self, from: channel.open(encryptedReply))
+            if response.error == "unauthorized" { throw RuntimeTransportError.unauthorized }
+            guard response.ok == true, response.error == nil else { throw WorldRPCChannel.FrameError.invalidFrame }
+            self.channel = channel
+            self.route = winner.route
         } catch {
             if self.session === session { close() }
             throw error
@@ -106,11 +178,23 @@ public actor RelayTransport: RuntimeTransport {
         initializeDeadline = nil
     }
 
-    // 尝试升级和握手；只在未验签的网络失败时允许换路。
-    private func dial(_ route: WorldRoute, targetKey: Data, session: URLSession, deadline: ContinuousClock.Instant) async throws -> Bool {
-        // 1. 生成候选的临时密钥和通道 ID，开始 WebSocket 握手。
-        try Task.checkCancellation()
-        guard self.session === session else { throw CancellationError() }
+    // 候选验签完成后交给本轮拨号任务裁决。
+    private struct Candidate: Sendable {
+        let route: WorldRoute
+        let socket: URLSessionWebSocketTask
+        let channel: WorldRPCChannel
+    }
+
+    // 发现、拨号和错峰计时任务向本轮 open 报告结果。
+    private enum RouteEvent: Sendable {
+        case discovered([WorldRoute])
+        case verified(Candidate)
+        case failed(Int)
+        case staggerElapsed(Int)
+    }
+
+    private func dialURL(_ route: WorldRoute, targetKey: Data) -> URL? {
+        // 1. 按直连或中继生成匿名握手地址。
         let raw: String
         let path: String
         var query = [URLQueryItem(name: "target", value: WorldTarget.base64URL(targetKey))]
@@ -123,65 +207,41 @@ public actor RelayTransport: RuntimeTransport {
             raw = instance
             path = "/world/v1/relay/dial"
         }
-        guard let url = requestURL(raw, path: path, websocket: true, query: query) else { return false }
+        return requestURL(raw, path: path, websocket: true, query: query)
+    }
+
+    // 使用候选自己的临时密钥完成匿名握手及目标验签。
+    private static func dial(_ socket: URLSessionWebSocketTask, targetKey: Data, deadline: ContinuousClock.Instant) async throws -> WorldRPCChannel {
+        // 1. 生成候选的临时密钥和通道 ID。
+        try Task.checkCancellation()
         let privateKey = Curve25519.KeyAgreement.PrivateKey()
         var channelID = Data(count: 16)
         let randomStatus = channelID.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!) }
         guard randomStatus == errSecSuccess else { throw WorldRPCChannel.FrameError.invalidFrame }
         let hello = WorldRPCChannel.hello(channelID: channelID, targetKey: targetKey, ephemeralPublicKey: privateKey.publicKey.rawRepresentation)
-        let socket = session.webSocketTask(with: url)
-        socket.maximumMessageSize = WorldRPCChannel.maximumFrameSize
-        self.socket = socket
-        socket.resume()
 
-        // 2. 限时收取 ready；仅候选的网络失败继续试其他入口。
-        let ready: Data
-        do {
-            ready = try await Self.withDeadline(deadline) {
-                try await withTaskCancellationHandler {
-                    try await socket.send(.data(hello))
-                    return try await Self.binary(from: socket)
-                } onCancel: {
-                    socket.cancel(with: .goingAway, reason: nil)
-                }
-            }
-        } catch {
-            try Task.checkCancellation()
-            guard self.session === session else { throw CancellationError() }
-            if error is WorldRPCChannel.FrameError { throw error }
-            socket.cancel(with: .goingAway, reason: nil)
-            self.socket = nil
-            return false
-        }
-        try Task.checkCancellation()
-        guard self.session === session else { throw CancellationError() }
-        var channel = try WorldRPCChannel(privateKey: privateKey, hello: hello, ready: ready)
-
-        // 3. 只向已验证目标提交密文令牌；登录与后续 initialize 共用绝对期限。
-        let loginDeadline = ContinuousClock.now + .seconds(10)
-        initializeDeadline = loginDeadline
-        let login = try channel.seal(JSONEncoder().encode(Login(token: token)))
-        let encryptedReply = try await Self.withDeadline(loginDeadline) {
+        // 2. 先等可取消的升级结果，再向已经打开的 WebSocket 写 hello。
+        return try await withDeadline(deadline) {
             try await withTaskCancellationHandler {
-                try await socket.send(.data(login))
-                return try await Self.binary(from: socket)
-            } onCancel: {
-                socket.cancel(with: .goingAway, reason: nil)
-            }
+                try Task.checkCancellation()
+                let (upgrades, completion) = AsyncThrowingStream<Void, any Error>.makeStream()
+                let delegate = DirectTransport.HandshakeDelegate(completion: completion)
+                socket.delegate = delegate
+                socket.resume()
+                var upgradesIterator = upgrades.makeAsyncIterator()
+                guard try await upgradesIterator.next() != nil else { throw CancellationError() }
+                try Task.checkCancellation()
+                try await socket.send(.data(hello))
+                let ready = try await binary(from: socket)
+                return try WorldRPCChannel(privateKey: privateKey, hello: hello, ready: ready)
+            } onCancel: { socket.cancel() }
         }
-        try Task.checkCancellation()
-        guard self.session === session else { throw CancellationError() }
-        let response = try JSONDecoder().decode(LoginReply.self, from: channel.open(encryptedReply))
-        if response.error == "unauthorized" { throw RuntimeTransportError.unauthorized }
-        guard response.ok == true, response.error == nil else { throw WorldRPCChannel.FrameError.invalidFrame }
-        self.channel = channel
-        self.route = route
-        return true
     }
 
     // 获取中继实例，发现失败时使用上次可用列表。
     private func instances(for entry: String, session: URLSession) async throws -> [String] {
         // 1. 复用未过期的发现结果。
+        guard self.session === session else { throw CancellationError() }
         let cached = discoveredInstances[entry]
         if let cached, cached.expires > .now { return cached.instances }
         guard let url = requestURL(entry, path: "/world/v1/relay/instances", websocket: false) else { return [] }
@@ -227,7 +287,8 @@ public actor RelayTransport: RuntimeTransport {
 
     private static func withDeadline<T: Sendable>(_ deadline: ContinuousClock.Instant, operation: @escaping @Sendable () async throws -> T) async throws -> T {
         // 1. 到期取消网络任务并等待它退出。
-        try await withThrowingTaskGroup(of: T.self) { tasks in
+        guard deadline > .now else { throw URLError(.timedOut) }
+        return try await withThrowingTaskGroup(of: T.self) { tasks in
             tasks.addTask(operation: operation)
             tasks.addTask {
                 try await ContinuousClock().sleep(until: deadline)

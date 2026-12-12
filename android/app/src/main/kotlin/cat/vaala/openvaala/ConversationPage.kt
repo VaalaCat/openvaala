@@ -578,22 +578,21 @@ internal fun ConversationPage(
                             }
                         },
                         onSend = { mode ->
-                            val sentText = composerState.text
+                            val submission = composerState.captureSubmission()
                             val sideQuestion = composerState.sideQuestion
                             val source = currentScreen?.conversation
-                            val sentAttachments = composerState.attachments
                             composerState.isBusy = true
                             runInputAction {
                                 try {
                                     if (sideQuestion != null && workspace != null && source != null) {
                                         val openedSide = workspace.openSideConversation(sideQuestion, source)
-                                        if (openedSide.submissionNotice == null) composerState.clearSideCommand(sentText)
+                                        if (openedSide.submissionNotice == null) composerState.clearSideCommand(submission.text)
                                         onOpenSideConversation?.invoke(openedSide.id)
                                         return@runInputAction
                                     }
-                                    val content = composerState.prepareMessageContent { file -> sync.uploadAttachment(file, executorId) }
-                                    sync.submit(content = content, mode = mode)
-                                    composerState.clearSentDraft(sentText, sentAttachments)
+                                    val content = submission.prepareMessageContent { file -> sync.uploadAttachment(file, executorId) }
+                                    sync.submit(content = content, mode = mode, inputId = submission.inputId)
+                                    composerState.clearSentDraft(submission)
                                 } finally {
                                     composerState.isBusy = false
                                 }

@@ -181,7 +181,7 @@ func TestComposerRemoveChip(t *testing.T) {
 			case defs.ContentReference:
 				part.Reference = &defs.ReferenceContent{Excerpt: "引用标题"}
 			}
-			draft := &conversationDraft{Content: []*defs.Content{part}}
+			draft := &conversationDraft{InputID: "unconfirmed", Content: []*defs.Content{part}}
 			tester := ui.NewTester(func(c *ui.Context) {
 				d.applyAppearance(c)
 				if tt.kind == defs.ContentFile {
@@ -229,8 +229,8 @@ func TestComposerRemoveChip(t *testing.T) {
 			} else if err := tester.Click(tt.label); err != nil {
 				t.Fatal(err)
 			}
-			if len(draft.Content) != 0 || d.imagePreviewOpen {
-				t.Fatal("删除操作应移除草稿条目，不打开原图")
+			if len(draft.Content) != 0 || draft.InputID != "" || d.imagePreviewOpen {
+				t.Fatal("删除操作应移除草稿条目和旧编号，不打开原图")
 			}
 		})
 	}
@@ -679,6 +679,130 @@ func TestComposerSendAfterCompletion(t *testing.T) {
 	}
 }
 
+// draftSubmissionClient 记录创建和提交，第一次提交模拟已发出但回包丢失。
+type draftSubmissionClient struct {
+	sidebarInvalidationClient
+	creates, uploads int
+	inputs           []runtimeclient.SubmitInputRequest
+}
+
+func (c *draftSubmissionClient) CreateConversation(context.Context, *runtimeclient.CreateConversationRequest) (defs.Conversation, error) {
+	c.creates++
+	return defs.Conversation{ID: "conversation", RootSessionID: "root"}, nil
+}
+
+func (c *draftSubmissionClient) UploadAttachmentChunk(_ context.Context, params *runtimeprotocol.UploadAttachmentChunkParams) (runtimeprotocol.UploadAttachmentChunkResult, error) {
+	c.uploads++
+	return runtimeprotocol.UploadAttachmentChunkResult{Attachment: &defs.FileRef{Name: params.FileName, Path: "/uploaded"}}, nil
+}
+
+func (c *draftSubmissionClient) SubmitInput(_ context.Context, request *runtimeclient.SubmitInputRequest) (defs.ItemID, error) {
+	c.inputs = append(c.inputs, *request)
+	if len(c.inputs) == 1 {
+		return "", runtimeclient.ErrConnectionLost
+	}
+	return "accepted", nil
+}
+
+// TestComposerDraftRetry 验证丢回包后手动重发、发送期间编辑和成功后再次提交。
+func TestComposerDraftRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name                                        string
+		first, editBeforeFailure, editBeforeSuccess bool
+	}{
+		{name: "first input with staged file", first: true},
+		{name: "existing conversation"},
+		{name: "edit while creating", first: true, editBeforeFailure: true},
+		{name: "edit before error", editBeforeFailure: true},
+		{name: "append before success", editBeforeSuccess: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. 发送原稿，在 UI 收到失败回执前编辑或离开新建页。
+			d := testDesktop()
+			window := &testUpdateWindow{updates: make(chan func(), 16)}
+			client := &draftSubmissionClient{}
+			d.client, d.window = client, window
+			draft := &conversationDraft{Content: replaceDraftText(nil, "hello")}
+			if tc.first {
+				file := &defs.Content{Kind: defs.ContentFile, File: &defs.FileRef{Name: "note.txt"}}
+				draft.Content = append(draft.Content, file)
+				draft.Files = map[*defs.Content]*draftFile{file: {uploadID: "upload", data: []byte("note")}}
+			} else {
+				openIdleConversation(d, "")
+			}
+			tab := d.getSelectedSessionTab()
+			tab.composer.draft = draft
+			key := draftKey{d.serverID, d.workspace.record.ID}
+			d.submitDraft(tab, key, session.SessionInputModeSteer)
+			if tc.editBeforeFailure {
+				draft.setText("revised")
+			}
+			if tc.first {
+				d.displayConversation(newDesktopConversation(readingTarget{server: d.serverConnection, ConversationID: "other", Request: 1}, defs.Conversation{}), d.serverConnection)
+			}
+			d.tasks.Wait()
+			window.dispatch()
+			if tc.first {
+				key.ConversationID = "conversation"
+				d.displayConversation(newDesktopConversation(readingTarget{server: d.serverConnection, ConversationID: key.ConversationID, SessionID: "root"}, defs.Conversation{RootSessionID: "root"}), d.serverConnection)
+				tab = d.getSelectedSessionTab()
+				tab.readingReady = true
+			}
+			if tab.composer.draft != draft || draft.Pending || draft.Error != d.t("result.not.confirmed.check.the.latest.conversation.before.sending.again") || len(client.inputs) != 1 {
+				t.Fatalf("unconfirmed draft: %+v, requests: %+v", tab.composer.draft, client.inputs)
+			}
+			first := client.inputs[0]
+			if first.ConversationID != "conversation" || first.InputID == "" || draftText(first.Content) != "hello" {
+				t.Fatalf("first input: %+v", first)
+			}
+			// 2. 未编辑的草稿沿用编号；成功回执只清除本次提交的内容。
+			wantText := "hello"
+			if tc.editBeforeFailure {
+				wantText = "revised"
+			}
+			if draftText(draft.Content) != wantText || tc.editBeforeFailure && draft.InputID != "" {
+				t.Fatalf("draft after failure: %q, input_id=%q", draftText(draft.Content), draft.InputID)
+			}
+			tester := ui.NewTester(func(c *ui.Context) {
+				text := draftText(draft.Content)
+				d.composerInput(tab, c, key, draft, &text)
+			}, 400, 100)
+			if err := tester.Click("消息输入"); err != nil {
+				t.Fatal(err)
+			}
+			tester.Key(ui.Cmd, ui.KeyEnter)
+			remaining := ""
+			if tc.editBeforeSuccess {
+				tester.Key(0, ui.KeyEnd)
+				tester.Type(" next")
+				remaining = "next"
+			}
+			d.tasks.Wait()
+			window.dispatch()
+			d.tasks.Wait()
+			if len(client.inputs) != 2 || draft.Pending || draft.InputID != "" || draftText(draft.Content) != remaining || draft.Error != "" {
+				t.Fatalf("after retry: %+v, requests: %+v", draft, client.inputs)
+			}
+			retry := client.inputs[1]
+			if retry.ConversationID != first.ConversationID || retry.InputID == "" || (retry.InputID == first.InputID) == tc.editBeforeFailure || draftText(retry.Content) != wantText {
+				t.Fatalf("first input: %+v, retry: %+v", first, retry)
+			}
+			if tc.first && (client.creates != 1 || client.uploads != 1 || len(retry.Content) != 2 || retry.Content[1].File.Path != "/uploaded") {
+				t.Fatalf("creates=%d uploads=%d retry=%+v", client.creates, client.uploads, retry)
+			}
+			// 3. 成功后再发送相同文字也是新的输入。
+			draft.setText(wantText)
+			d.submitDraft(tab, key, session.SessionInputModeNormal)
+			d.tasks.Wait()
+			window.dispatch()
+			d.tasks.Wait()
+			if len(client.inputs) != 3 || client.inputs[2].InputID == "" || client.inputs[2].InputID == retry.InputID {
+				t.Fatalf("new submission: %+v", client.inputs)
+			}
+		})
+	}
+}
+
 // TestDraftCompletion 检查迟到发送只清理原内容，保留图片和新文字。
 func TestDraftCompletion(t *testing.T) {
 	// 1. 发送材料用真实指针身份，不将图片降成纯文本。
@@ -762,7 +886,7 @@ func TestMigratedDraftImage(t *testing.T) {
 	for _, name := range []string{"text draft", "image only"} {
 		t.Run(name, func(t *testing.T) {
 			d := testDesktop()
-			draft := &conversationDraft{Pending: true}
+			draft := &conversationDraft{Pending: true, InputID: "sending"}
 			if name == "text draft" {
 				draft.Content = replaceDraftText(nil, "keep")
 			}
@@ -778,7 +902,7 @@ func TestMigratedDraftImage(t *testing.T) {
 			if d.getSelectedSessionTab().composer.draft != nil {
 				t.Fatal("old draft key recreated")
 			}
-			if !draft.Pending || !isContentPresent(draft.Content) {
+			if !draft.Pending || draft.InputID != "" || !isContentPresent(draft.Content) {
 				t.Fatal("draft lifecycle or image lost")
 			}
 			if draft.Content[len(draft.Content)-1].Image == nil {

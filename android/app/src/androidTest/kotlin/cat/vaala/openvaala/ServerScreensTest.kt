@@ -48,6 +48,29 @@ class ServerScreensTest {
     }
 
     @Test
+    fun reconnectFromDrawerAndServerManager() {
+        val fixture = FixtureRuntime().apply { acceptConnections = false }
+        val library = createLibrary { _, _ -> fixture }
+        val profile = ServerProfile("wss://retry.example.com", "测试主机", false)
+        composeRule.runOnUiThread { library.save(profile, "fixture") }
+        composeRule.setContent {
+            LaunchedEffect(library) { library.run() }
+            OpenVaalaTheme { AppShell(library = library, initialDrawerOpen = true) }
+        }
+        composeRule.waitUntil(5_000) { library.getListStatus(profile.id) == ServerListStatus.Reconnecting }
+        composeRule.onNodeWithTag("drawer-reconnect-${profile.id}").performClick()
+        composeRule.waitUntil(5_000) { fixture.openCount >= 2 }
+        composeRule.onNodeWithTag("drawer-server-manager").performClick()
+        val retry = composeRule.onNodeWithTag("server-reconnect-${profile.id}").assertIsDisplayed()
+        val before = fixture.openCount
+        fixture.acceptConnections = true
+        retry.performClick()
+        composeRule.waitUntil(5_000) { library.getListStatus(profile.id) == ServerListStatus.Connected }
+        assertEquals(before + 1, fixture.openCount)
+        retry.assertDoesNotExist()
+    }
+
+    @Test
     fun directServerFlowAndEmptyScreenshot() {
         val library = createLibrary()
         composeRule.setContent {

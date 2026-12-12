@@ -1,6 +1,34 @@
 import XCTest
 
 final class ComposerTests: XCTestCase {
+    @MainActor func testRetryAfterLostReceiptKeepsOneInput() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["OPENVAALA_SERVER_LIST_FIXTURE"] = "test.ui.composer.retry.\(UUID())"
+        app.launch()
+        addServer(app, address: "wss://composer-retry-\(UUID().uuidString.lowercased()).example.com", token: "fixture")
+        openDrawer(app)
+        let row = app.staticTexts["输入测试"]
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        row.tap()
+        let editor = app.descendants(matching: .any).matching(identifier: "composer-text").firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["中断本轮"].waitForExistence(timeout: 8))
+        editor.tap(); editor.typeText("retry this draft")
+        let send = app.buttons["发送选项"]
+        send.tap(); app.buttons["排队等待"].tap()
+        let error = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "结果未确认")).firstMatch
+        XCTAssertTrue(error.waitForExistence(timeout: 8))
+        XCTAssertEqual(editor.value as? String, "retry this draft")
+        expandPendingInputs(app)
+        XCTAssertTrue(app.staticTexts["retry this draft"].waitForExistence(timeout: 8))
+        send.tap(); app.buttons["排队等待"].tap()
+        let cleared = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value != %@", "retry this draft"), object: editor)
+        XCTAssertEqual(XCTWaiter.wait(for: [cleared], timeout: 8), .completed)
+        XCTAssertEqual(app.buttons.matching(identifier: "待处理项操作").count, 1)
+        XCTAssertFalse(error.exists)
+    }
+
     @MainActor func testAttachmentsRetryQueueWithdrawAndPersistDraft() throws {
         continueAfterFailure = false
         let app = XCUIApplication()

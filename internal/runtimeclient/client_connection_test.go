@@ -183,6 +183,48 @@ func TestClientConnectionHeartbeat(t *testing.T) {
 	}
 }
 
+// TestClientConnectionHeartbeatTiming 检查首次超时立即复测，收到任意回复后恢复普通空闲计时。
+func TestClientConnectionHeartbeatTiming(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		pingSeconds      []int
+		disconnectSecond int
+	}{
+		{"black hole", []int{15, 25}, 35},
+		{"late reply after retry", []int{15, 25, 40, 50}, 60},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// 1. 从连接建立起不再发送业务请求，按实际写出的帧核对时刻。
+				ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
+				transport := &heartbeatTestChannel{incoming: make(chan []byte), outgoing: make(chan runtimeprotocol.JSONRPCRequest, 8)}
+				connection := newClientConnection(ctx, transport, nil)
+				done := make(chan error, 1)
+				startedAt := time.Now()
+				go func() { done <- connection.Run(); close(done) }()
+				defer func() { cancel(); <-done }()
+				for i, second := range tc.pingSeconds {
+					select {
+					case request := <-transport.outgoing:
+						if elapsed := time.Since(startedAt); request.Method != runtimeprotocol.PingMethod || elapsed != time.Duration(second)*time.Second {
+							t.Fatalf("sent %s at %s, want ping at %ds", request.Method, elapsed, second)
+						}
+					case err := <-done:
+						t.Fatalf("connection ended before ping at %ds: %v", second, err)
+					}
+					if i == 1 && len(tc.pingSeconds) > 2 {
+						transport.incoming <- []byte(`{"id":123,"result":{}}`)
+					}
+				}
+				// 2. 第二次连续超时才断开。
+				if err := <-done; !errors.Is(err, ErrConnectionLost) || time.Since(startedAt) != time.Duration(tc.disconnectSecond)*time.Second {
+					t.Fatalf("disconnected at %s: %v, want %ds", time.Since(startedAt), err, tc.disconnectSecond)
+				}
+			})
+		})
+	}
+}
+
 // TestClientConnectionUpstreamHeartbeat 验证下行持续推送超过一分钟时上行仍按静默间隔发送心跳。
 func TestClientConnectionUpstreamHeartbeat(t *testing.T) {
 	for _, duration := range []time.Duration{65 * time.Second, 95 * time.Second} {

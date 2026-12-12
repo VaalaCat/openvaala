@@ -8,7 +8,11 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -45,12 +49,122 @@ class RelayTransportTest {
     private val random = SecureRandom()
 
     @Test
+    fun runtimeRetriesLoginTimeoutButNotCancellationOrUnauthorized() = runBlocking {
+        for (scenario in listOf("timeout", "cancel", "unauthorized", "401")) withTimeout(8.seconds) {
+            val key = Ed25519PrivateKeyParameters(random)
+            val login = CompletableDeferred<Unit>()
+            val attempts = AtomicInteger()
+            MockWebServer().use { server ->
+                if (scenario == "401") server.enqueue(MockResponse().setResponseCode(401))
+                else server.dispatcher = worldPeerDispatcher(
+                    key, expectedToken = if (scenario == "unauthorized") "other" else "tok",
+                    onLogin = { attempts.incrementAndGet(); login.complete(Unit) },
+                    skipLoginReply = { scenario != "unauthorized" && attempts.get() == 1 },
+                    onClientFrame = { seq, text, reply ->
+                        if (seq == 2uL) {
+                            val id = Json.parseToJsonElement(text).jsonObject["id"]
+                            reply("""{"id":$id,"result":{"protocol_version":"6","server_id":"srv-1","server_info":{"name":"test"}}}""")
+                        }
+                    },
+                )
+                server.start()
+                val entry = "http://127.0.0.1:${server.port}"
+                val target = WorldTarget(null, null, null, key.generatePublicKey().encoded, WorldTarget.Entries(listOf(entry)))
+                val transport = RelayTransport(target, "tok", true, newRuntimeHttpClient(), 1.seconds,
+                    5.seconds, 60.seconds, 15.seconds, 500.milliseconds, { kotlin.time.TimeSource.Monotonic.markNow() })
+                val connection = RuntimeConnection(transport)
+                val events = connection.listen(NotificationScope.Server)
+                val runner = launch { connection.run() }
+                try {
+                    if (scenario != "401") login.await()
+                    when (scenario) {
+                        "timeout" -> {
+                            waitForStatus(ConnectionStatus.Reconnecting, events)
+                            assertNull(transport.route.value)
+                            connection.reconnect()
+                            waitForStatus(ConnectionStatus.Connected, events)
+                            assertEquals("srv-1", connection.serverId.value)
+                        }
+                        "cancel" -> runner.cancelAndJoin()
+                        else -> {
+                            runner.join()
+                            assertEquals(ConnectionStatus.Unauthorized, connection.status.value)
+                        }
+                    }
+                    assertEquals(if (scenario == "timeout") 2 else 1, server.requestCount)
+                } finally {
+                    runner.cancelAndJoin()
+                }
+                assertNull(transport.route.value)
+            }
+        }
+    }
+
+    @Test
+    fun staggeredRaceCancelsSlowDiscoveryAndOnlyOnePeerGetsCredentials() = runBlocking {
+        for (scenario in listOf("blackhole", "simultaneous", "failed", "close")) withTimeout(8.seconds) {
+            val key = Ed25519PrivateKeyParameters(random)
+            val logins = AtomicInteger()
+            val ready = CountDownLatch(2)
+            val closed = CompletableDeferred<Unit>()
+            val hello = CompletableDeferred<Unit>()
+            MockWebServer().use { server ->
+                server.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val path = request.path.orEmpty()
+                        if (path.contains("/instances")) return MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.NO_RESPONSE)
+                        if (path.startsWith("/first")) {
+                            if (scenario == "failed") return MockResponse().setResponseCode(503)
+                            if (scenario != "simultaneous") return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                                override fun onMessage(webSocket: WebSocket, bytes: ByteString) { hello.complete(Unit) }
+                                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { closed.complete(Unit) }
+                            })
+                        }
+                        return worldPeerUpgrade(key, "tok", onLogin = { logins.incrementAndGet() }, beforeReady = {
+                            if (scenario == "simultaneous") { ready.countDown(); ready.await(4, TimeUnit.SECONDS) }
+                        })
+                    }
+                }
+                server.start()
+                val base = "http://127.0.0.1:${server.port}"
+                val routes = WorldTarget.Entries(listOf("$base/first", "$base/second"), listOf("$base/relay", "$base/other"))
+                val target = WorldTarget(null, null, null, key.generatePublicKey().encoded, routes)
+                val transport = RelayTransport(target, "tok", true)
+                val start = System.nanoTime()
+                val runner = launch { transport.open() }
+                try {
+                    if (scenario == "close") {
+                        hello.await()
+                        transport.close()
+                        runner.join()
+                        assertTrue(runner.isCancelled)
+                        assertEquals(0, logins.get())
+                        closed.await()
+                    } else {
+                        runner.join()
+                        val elapsed = (System.nanoTime() - start) / 1_000_000
+                        if (scenario == "failed") assertTrue(elapsed < 1000, "明确失败后应立即补拨：$elapsed ms")
+                        else assertTrue(elapsed in 900..4000, "错峰耗时：$elapsed ms")
+                        assertEquals(1, logins.get())
+                        if (scenario == "simultaneous") assertEquals(0L, ready.count)
+                        if (scenario == "blackhole") closed.await()
+                        assertEquals(4, server.requestCount)
+                    }
+                } finally {
+                    runner.cancelAndJoin()
+                    transport.close()
+                }
+            }
+        }
+    }
+
+    @Test
     fun openingBudgetCoversAllRelayEntries() {
         val key = ByteArray(32) { 7 }
         val cases = listOf(
-            0 to 12.seconds,
-            1 to 47.seconds,
-            3 to 117.seconds,
+            0 to 31.seconds,
+            1 to 32.seconds,
+            3 to 36.seconds,
         )
         for ((relayCount, expected) in cases) {
             val relays = (1..relayCount).map { "https://relay-$it.example" }
@@ -74,7 +188,7 @@ class RelayTransportTest {
             ),
         )
         val transport = RelayTransport(target, token = "not-a-real-token", allowsLocalPlaintext = true)
-        assertEquals(47.seconds, transport.openingBudget)
+        assertEquals(33.seconds, transport.openingBudget)
         assertThrows(IOException::class.java) {
             runBlocking { transport.open() }
         }
@@ -82,7 +196,7 @@ class RelayTransportTest {
     }
 
     @Test
-    fun invalidReadyStopsBeforeCredentialsAndBeforeTryingAnotherRoute() = runBlocking {
+    fun invalidReadyStopsBeforeCredentials() = runBlocking {
         val signingKey = Ed25519PrivateKeyParameters(random)
         val targetKey = signingKey.generatePublicKey().encoded
         val receivedAfterReady = CopyOnWriteArrayList<ByteArray>()
@@ -135,7 +249,6 @@ class RelayTransportTest {
                 assertNull(transport.route.value)
                 closedLatch.await(3, TimeUnit.SECONDS)
                 assertTrue(receivedAfterReady.isEmpty(), "bad ready must prevent sending credentials")
-                assertEquals(0, second.requestCount, "bad ready must not try another route")
             }
         }
     }
@@ -158,7 +271,7 @@ class RelayTransportTest {
                 val deadUrl = "http://127.0.0.1:$deadPort"
                 val aliveUrl = "http://127.0.0.1:${alive.port}"
                 // 通过调整前缀让 HRW 稳定把 deadUrl 排在第一位，aliveUrl 排第二位。
-                val rankedDeadCandidate = (0..100).firstNotNullOf { suffix ->
+                val rankedDeadCandidate = generateSequence(0) { it + 1 }.firstNotNullOf { suffix ->
                     val candidateDead = "$deadUrl/dead-$suffix"
                     val order = RelayRouting.selectInstances(listOf(candidateDead, aliveUrl), targetKey)
                     if (order.first() == candidateDead) candidateDead else null
@@ -245,10 +358,10 @@ class RelayTransportTest {
                     token = "tok",
                     allowsLocalPlaintext = true,
                     http = newRuntimeHttpClient(),
-                    directBudget = 2.seconds,
+                    dialStagger = 1.seconds,
                     discoveryTimeout = 500.milliseconds,
                     discoveryTtl = 60.seconds,
-                    relayCandidateTimeout = 5.seconds,
+                    candidateTimeout = 5.seconds,
                     loginBudget = 5.seconds,
                     nowMark = { clock.markNow() },
                 )
@@ -292,10 +405,10 @@ class RelayTransportTest {
                 token = "tok",
                 allowsLocalPlaintext = true,
                 http = newRuntimeHttpClient(),
-                directBudget = 2.seconds,
+                dialStagger = 1.seconds,
                 discoveryTimeout = 200.milliseconds,
                 discoveryTtl = 60.seconds,
-                relayCandidateTimeout = 5.seconds,
+                candidateTimeout = 5.seconds,
                 loginBudget = 5.seconds,
                 nowMark = { TestTimeSource().markNow() },
             )
@@ -404,16 +517,20 @@ class RelayTransportTest {
         signingKey: Ed25519PrivateKeyParameters,
         expectedToken: String,
         onLogin: () -> Unit = {},
+        beforeReady: () -> Unit = {},
+        skipLoginReply: () -> Boolean = { false },
         onClientFrame: (ULong, String, (String) -> Unit) -> Unit = { _, _, _ -> },
     ): Dispatcher = object : Dispatcher() {
         override fun dispatch(request: RecordedRequest): MockResponse =
-            worldPeerUpgrade(signingKey, expectedToken, onLogin, onClientFrame)
+            worldPeerUpgrade(signingKey, expectedToken, onLogin, beforeReady, skipLoginReply, onClientFrame)
     }
 
     private fun worldPeerUpgrade(
         signingKey: Ed25519PrivateKeyParameters,
         expectedToken: String,
         onLogin: () -> Unit = {},
+        beforeReady: () -> Unit = {},
+        skipLoginReply: () -> Boolean = { false },
         onClientFrame: (ULong, String, (String) -> Unit) -> Unit = { _, _, _ -> },
     ): MockResponse = MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
         private var channel: TestServerWorldChannel? = null
@@ -425,6 +542,7 @@ class RelayTransportTest {
                 val (ready, ephemeral) = buildReady(signingKey, raw)
                 val created = TestServerWorldChannel(ephemeral, raw, ready)
                 channel = created
+                beforeReady()
                 webSocket.send(ByteString.of(*ready))
                 return
             }
@@ -435,6 +553,7 @@ class RelayTransportTest {
             }
             if (seq == 1uL) {
                 onLogin()
+                if (skipLoginReply()) return
                 val token = Json.parseToJsonElement(text).jsonObject["token"]?.jsonPrimitive?.content
                 val reply = if (token == expectedToken) """{"ok":true}""" else """{"error":"unauthorized"}"""
                 webSocket.send(ByteString.of(*active.seal(reply.toByteArray(Charsets.UTF_8))))

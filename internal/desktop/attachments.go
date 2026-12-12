@@ -79,6 +79,7 @@ func (d *Desktop) addDraftFiles(key draftKey, draft *conversationDraft, executor
 		state := &draftFile{loading: true, uploadID: uuid.NewString()}
 		draft.Files[part] = state
 		draft.Content = append(draft.Content, part)
+		draft.InputID = ""
 		name := part.File.Name
 		d.tasks.Go(func() {
 			file := defs.FileRef{Name: name, MIME: mime.TypeByExtension(strings.ToLower(filepath.Ext(name)))}
@@ -280,6 +281,7 @@ func (d *Desktop) attachmentCard(tab *sessionTab, c *ui.Context, part *defs.Cont
 		kit.RevealListRowActions(card, remove)
 		if remove.Clicked() {
 			draft.Content = slices.DeleteFunc(draft.Content, func(item *defs.Content) bool { return item == part })
+			draft.InputID = ""
 			delete(draft.Files, part)
 		}
 	}

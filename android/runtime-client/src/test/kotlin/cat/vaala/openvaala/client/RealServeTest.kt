@@ -239,7 +239,7 @@ class RealServeTest {
 
                     // 发起一轮慢回复，随后立即停掉当前命中的中继实例触发切换。
                     val slowMarker = "android-slow-failover-${UUID.randomUUID().toString().lowercase()}"
-                    sync.submit(listOf(Content.Text(TextContent(text = slowMarker))), SessionInputMode.Normal)
+                    sync.submit(listOf(Content.Text(TextContent(text = slowMarker))), SessionInputMode.Normal, UUID.randomUUID().toString())
 
                     // 等流式或请求发出片刻后停掉当前命中的中继进程。
                     val handle = ProcessHandle.of(targetPid).orElseThrow { IllegalStateException("relay pid $targetPid not alive") }
@@ -269,7 +269,7 @@ class RealServeTest {
 
                     // 在切后的次选实例上继续发第二条消息并收到回复。
                     val secondMarker = "android-after-failover-${UUID.randomUUID().toString().lowercase()}"
-                    sync.submit(listOf(Content.Text(TextContent(text = secondMarker))), SessionInputMode.Normal)
+                    sync.submit(listOf(Content.Text(TextContent(text = secondMarker))), SessionInputMode.Normal, UUID.randomUUID().toString())
                     var afterSecond: ConversationScreen? = null
                     for (screen in screenCh) {
                         if (screen.state == ConversationSyncState.Synced &&

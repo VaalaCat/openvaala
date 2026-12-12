@@ -13,7 +13,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.job
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.Call
@@ -25,7 +32,6 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
-import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -44,10 +50,10 @@ class RelayTransport internal constructor(
     private val token: String,
     private val allowsLocalPlaintext: Boolean,
     http: OkHttpClient,
-    private val directBudget: Duration,
+    private val dialStagger: Duration,
     private val discoveryTimeout: Duration,
     private val discoveryTtl: Duration,
-    private val relayCandidateTimeout: Duration,
+    private val candidateTimeout: Duration,
     private val loginBudget: Duration,
     private val nowMark: () -> TimeMark,
 ) : RuntimeTransport {
@@ -61,10 +67,10 @@ class RelayTransport internal constructor(
         token = token,
         allowsLocalPlaintext = allowsLocalPlaintext,
         http = http,
-        directBudget = 2.seconds,
+        dialStagger = 1.seconds,
         discoveryTimeout = 5.seconds,
         discoveryTtl = 60.seconds,
-        relayCandidateTimeout = 15.seconds,
+        candidateTimeout = 15.seconds,
         loginBudget = 10.seconds,
         nowMark = { TimeSource.Monotonic.markNow() },
     )
@@ -81,9 +87,13 @@ class RelayTransport internal constructor(
     val route: StateFlow<WorldRoute?> = _route.asStateFlow()
 
     override val openingBudget: Duration
-        get() = (12 + currentTarget.entries.relays.size * 35).seconds
+        get() = currentTarget.entries.let { (30 + it.directUrls.size + 2 * it.relays.size).seconds }
 
-    private var activeSession: ActiveRelaySession? = null
+    override val hasPendingWrites: Boolean get() = (activeSession?.socket?.queueSize() ?: 0) > 0
+
+    private var opening: Job? = null
+    @Volatile
+    private var activeSession: CandidateSocket? = null
     private var initializeDeadline: TimeSource.Monotonic.ValueTimeMark? = null
     private val discoveredInstances = mutableMapOf<String, CachedInstances>()
 
@@ -99,111 +109,138 @@ class RelayTransport internal constructor(
         }
     }
 
-    // 按 World 直连优先、再发现中继按 HRW 前两名拨号的顺序建立加密通道；登录成功后公布 route。
-    override suspend fun open() {
-        // 1. 捕获本次目标并初始化会话占位；重复打开前必须先关闭。
-        val (target, session) = withContext(serial) {
-            check(activeSession == null) { "Close the transport before reopening" }
-            val created = ActiveRelaySession()
-            activeSession = created
-            initializeDeadline = null
-            _route.value = null
-            currentTarget to created
-        }
-
+    // 本轮使用固定目标竞速握手，只在胜出的通道上登录。
+    override suspend fun open() = withContext(serial) {
+        check(opening == null && activeSession == null) { "Close the transport before reopening" }
+        opening = coroutineContext.job
+        val target = currentTarget
+        val http = client
+        val random = secureRandom
+        val timeout = candidateTimeout
+        val sockets = mutableListOf<CandidateSocket>()
         try {
-            // 2. 所有直连入口共享 2 秒总预算。
-            val directDeadline = nowMark() + directBudget
-            for (url in target.entries.directUrls) {
-                val remaining = -directDeadline.elapsedNow()
-                if (remaining <= Duration.ZERO) break
-                if (dial(WorldRoute.Direct(url), target.publicKey, session, remaining)) return
-            }
-
-            // 3. 依次发现中继；有实例列表时只试 HRW 前两名，不再追加 entry。
-            for (entry in target.entries.relays) {
-                val instances = fetchInstances(entry, session)
-                val candidates = if (instances.isEmpty()) {
-                    listOf(entry)
-                } else {
-                    RelayRouting.selectInstances(instances, target.publicKey)
+            // 1. 并行发现，按入队顺序错峰拨号。退出竞速作用域前收回所有未完成任务。
+            val winner = coroutineScope {
+                val routes = ArrayDeque<WorldRoute>()
+                target.entries.directUrls.mapTo(routes) { WorldRoute.Direct(it) }
+                val events = Channel<DialEvent>(Channel.UNLIMITED)
+                var discovering = target.entries.relays.size
+                for (entry in target.entries.relays) launch {
+                    val instances = fetchInstances(entry)
+                    val selected = if (instances.isEmpty()) listOf(entry) else RelayRouting.selectInstances(instances, target.publicKey)
+                    events.send(Discovered(selected.map { WorldRoute.Relay(entry, it) }))
                 }
-                for (instance in candidates) {
-                    if (dial(WorldRoute.Relay(entry, instance), target.publicKey, session, relayCandidateTimeout)) {
-                        return
+                var dialing = 0
+                var stagger: Job? = null
+                var selected: CandidateSocket? = null
+                while (selected == null) {
+                    if (routes.isNotEmpty() && stagger == null) {
+                        val route = routes.removeFirst()
+                        val candidate = CandidateSocket(route)
+                        sockets.add(candidate)
+                        dialing++
+                        val url = dialUrl(route, target.publicKey)
+                        launch {
+                            val connected = try {
+                                url != null && withTimeoutOrNull(timeout) {
+                                    candidate.dial(http, url, target.publicKey, random)
+                                    true
+                                } == true
+                            } catch (error: RuntimeTransportException.UntrustedTarget) {
+                                throw error
+                            } catch (error: RuntimeTransportException.Unauthorized) {
+                                throw error
+                            } catch (_: IOException) {
+                                false
+                            }
+                            if (!connected) candidate.close()
+                            events.send(DialEnded(candidate, connected))
+                        }
+                        stagger = launch {
+                            delay(dialStagger)
+                            events.send(StaggerElapsed(candidate))
+                        }
+                    }
+                    if (routes.isEmpty() && discovering == 0 && dialing == 0) throw IOException("无法连接到任何 World 入口")
+                    when (val event = events.receive()) {
+                        is Discovered -> {
+                            discovering--
+                            routes.addAll(event.routes)
+                        }
+                        is StaggerElapsed -> if (event.candidate === sockets.last()) stagger = null
+                        is DialEnded -> {
+                            dialing--
+                            if (event.connected) selected = event.candidate
+                            else if (event.candidate === sockets.last()) {
+                                stagger?.cancel()
+                                stagger = null
+                            }
+                        }
                     }
                 }
+                coroutineContext.cancelChildren()
+                selected
             }
-            throw IOException("无法连接到任何 World 入口")
-        } catch (error: Throwable) {
-            closeSession(session)
-            throw error
-        }
-    }
+            sockets.filterNot { it === winner }.forEach { it.close() }
+            coroutineContext.ensureActive()
 
-    override suspend fun sendText(json: String) {
-        val bytes = json.toByteArray(Charsets.UTF_8)
-        val session = withContext(serial) {
-            val current = activeSession ?: throw IOException("World relay is not connected")
-            val socket = current.socket ?: throw IOException("World relay is not connected")
-            val channel = current.channel ?: throw IOException("World relay is not connected")
-            val frame = try {
-                channel.seal(bytes)
-            } catch (error: Throwable) {
-                closeSessionLocked(current)
-                throw error
-            }
-            if (!socket.send(ByteString.of(*frame))) {
-                closeSessionLocked(current)
-                throw IOException("World WebSocket send failed")
-            }
-            current
-        }
-        // 已成功入队；保持引用以明确当前会话归属。
-        session.socket
-    }
-
-    override suspend fun receiveText(): String {
-        val (session, incoming) = withContext(serial) {
-            val current = activeSession ?: throw IOException("World relay is not connected")
-            if (current.channel == null) throw IOException("World relay is not connected")
-            current to current.incoming
-        }
-        val frame = try {
-            incoming.receive()
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Throwable) {
-            closeSession(session)
-            throw (error as? IOException) ?: IOException("World WebSocket receive failed", error)
-        }
-        return withContext(serial) {
-            if (activeSession !== session || session.channel == null) {
-                throw CancellationException("World relay closed")
-            }
-            try {
-                session.channel!!.open(frame).decodeToString(throwOnInvalidSequence = true)
-            } catch (error: Throwable) {
-                closeSessionLocked(session)
-                throw (error as? IOException) ?: WorldFrameException("invalid UTF-8 payload")
+            // 2. 登录和 initialize 共用绝对期限。只有本层超时转成网络错误。
+            val deadline = TimeSource.Monotonic.markNow() + loginBudget
+            initializeDeadline = deadline
+            val reply = withTimeoutOrNull(loginBudget) {
+                val payload = wireJson.encodeToString(LoginRequest.serializer(), LoginRequest(token))
+                winner.send(payload)
+                val json = winner.receive()
+                try {
+                    wireJson.decodeFromString(LoginReply.serializer(), json)
+                } catch (_: Exception) {
+                    throw WorldFrameException("invalid login reply")
+                }
+            } ?: throw IOException("World 登录超时")
+            if (reply.error == "unauthorized") throw RuntimeTransportException.Unauthorized()
+            if (reply.ok != true || reply.error != null) throw WorldFrameException("login rejected")
+            coroutineContext.ensureActive()
+            activeSession = winner
+            _route.value = winner.route
+        } finally {
+            opening = null
+            if (activeSession == null) {
+                initializeDeadline = null
+                sockets.forEach { it.close() }
             }
         }
     }
 
-    override suspend fun close() {
-        withContext(serial) {
-            val session = activeSession ?: return@withContext
-            closeSessionLocked(session)
-        }
+    override suspend fun sendText(json: String) = withContext(serial) {
+        val session = activeSession ?: throw IOException("World relay is not connected")
+        session.send(json)
     }
 
-    // 尝试单条候选路径的 WS 升级、握手验签与密文登录；仅验签前网络失败返回 false 允许换路。
-    private suspend fun dial(
-        route: WorldRoute,
-        targetKey: ByteArray,
-        session: ActiveRelaySession,
-        timeout: Duration,
-    ): Boolean {
+    override suspend fun receiveText(): String = withContext(serial) {
+        val session = activeSession ?: throw IOException("World relay is not connected")
+        session.receive()
+    }
+
+    override suspend fun close() = withContext(serial) {
+        val dialing = opening
+        dialing?.cancel()
+        activeSession?.close()
+        activeSession = null
+        initializeDeadline = null
+        _route.value = null
+        dialing?.join()
+        Unit
+    }
+
+    private sealed interface DialEvent
+    // 发现任务完成后把选中的中继实例加入拨号队列。
+    private data class Discovered(val routes: List<WorldRoute>) : DialEvent
+    // 每次错峰计时结束后允许发起下一个候选。
+    private data class StaggerElapsed(val candidate: CandidateSocket) : DialEvent
+    // 单个候选完成验签或连接失败时交付结果。
+    private data class DialEnded(val candidate: CandidateSocket, val connected: Boolean) : DialEvent
+
+    private fun dialUrl(route: WorldRoute, targetKey: ByteArray): String? {
         // 1. 构造候选 URL，不合规的明文入口直接跳过以便混合列表继续尝试 TLS 候选。
         val raw: String
         val path: String
@@ -219,158 +256,81 @@ class RelayTransport internal constructor(
                 path = "/world/v1/relay/dial"
             }
         }
-        val url = requestUrl(raw, path, websocket = true, query = query) ?: return false
+        return requestUrl(raw, path, websocket = true, query = query)
+    }
 
-        // 2. 为本次候选生成全新的临时 X25519 密钥和 16 字节 channel ID。
-        val privateKey = X25519PrivateKeyParameters(secureRandom)
-        val ephemeralPublic = privateKey.generatePublicKey().encoded
-        val channelId = ByteArray(16).also { secureRandom.nextBytes(it) }
-        val hello = WorldRPCChannel.hello(channelId, targetKey, ephemeralPublic)
+    // 一条匿名候选只持有自己的握手、消息队列和加密通道。
+    private class CandidateSocket(val route: WorldRoute) : WebSocketListener() {
+        private val opened = CompletableDeferred<Unit>()
+        private val incoming = Channel<ByteArray>(Channel.UNLIMITED)
+        private lateinit var channel: WorldRPCChannel
+        var socket: WebSocket? = null
+            private set
 
-        val candidate = CandidateSocket()
-        withContext(serial) {
-            if (activeSession !== session) throw CancellationException("World relay closed")
-            session.socket?.cancel()
-            session.socket = null
-            session.incoming = candidate.incoming
+        suspend fun dial(client: OkHttpClient, url: String, targetKey: ByteArray, secureRandom: SecureRandom) {
+            // 1. 为本候选生成临时密钥，升级 WebSocket 并验证 ready。
+            val privateKey = X25519PrivateKeyParameters(secureRandom)
+            val channelId = ByteArray(16).also { secureRandom.nextBytes(it) }
+            val hello = WorldRPCChannel.hello(channelId, targetKey, privateKey.generatePublicKey().encoded)
+            val connection = client.newWebSocket(Request.Builder().url(url).build(), this)
+            socket = connection
+            opened.await()
+            if (!connection.send(ByteString.of(*hello))) throw IOException("failed to send World hello")
+            channel = WorldRPCChannel(privateKey, hello, incoming.receive())
         }
 
-        val request = Request.Builder().url(url).build()
-        val socket = client.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                candidate.opened.complete(Unit)
-            }
+        fun send(json: String) {
+            val frame = channel.seal(json.toByteArray(Charsets.UTF_8))
+            if (socket?.send(ByteString.of(*frame)) != true) throw IOException("World WebSocket send failed")
+        }
 
-            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                if (bytes.size > WorldRPCChannel.MAXIMUM_FRAME_SIZE) {
-                    val err = WorldFrameException("frame exceeds maximum size")
-                    candidate.incoming.close(err)
-                    webSocket.cancel()
-                    return
-                }
-                candidate.incoming.trySend(bytes.toByteArray())
-            }
+        suspend fun receive(): String = channel.open(incoming.receive()).decodeToString(throwOnInvalidSequence = true)
 
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                val err = WorldFrameException("unexpected text frame on World WebSocket")
-                candidate.incoming.close(err)
+        fun close() {
+            socket?.cancel()
+            socket = null
+            incoming.close(EOFException("World relay closed"))
+        }
+
+        override fun onOpen(webSocket: WebSocket, response: Response) {
+            opened.complete(Unit)
+        }
+
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+            if (bytes.size > WorldRPCChannel.MAXIMUM_FRAME_SIZE) {
+                val err = WorldFrameException("frame exceeds maximum size")
+                incoming.close(err)
                 webSocket.cancel()
+                return
             }
-
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(1000, null)
-                candidate.incoming.close(EOFException("World WebSocket closed: $code"))
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                candidate.incoming.close(EOFException("World WebSocket closed: $code"))
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                candidate.opened.completeExceptionally(t)
-                candidate.incoming.close(t)
-            }
-        })
-        withContext(serial) {
-            if (activeSession !== session) {
-                socket.cancel()
-                throw CancellationException("World relay closed")
-            }
-            session.socket = socket
+            incoming.trySend(bytes.toByteArray())
         }
 
-        // 3. 在候选期限内发送 hello 并等待 ready；验签前网络失败允许继续下一候选。
-        val ready = try {
-            withTimeout(timeout) {
-                candidate.opened.await()
-                if (!socket.send(ByteString.of(*hello))) {
-                    throw IOException("failed to send World hello")
-                }
-                candidate.incoming.receive()
-            }
-        } catch (error: CancellationException) {
-            // withTimeout 抛出 TimeoutCancellationException（CancellationException 的子类），需区分外部取消与超时。
-            val isTimeout = error is kotlinx.coroutines.TimeoutCancellationException
-            socket.cancel()
-            withContext(serial) {
-                if (activeSession === session && session.socket === socket) {
-                    session.socket = null
-                }
-            }
-            if (!isTimeout) throw error
-            return false
-        } catch (error: WorldFrameException) {
-            socket.cancel()
-            throw error
-        } catch (_: Throwable) {
-            socket.cancel()
-            withContext(serial) {
-                if (activeSession === session && session.socket === socket) {
-                    session.socket = null
-                }
-            }
-            return false
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            val err = WorldFrameException("unexpected text frame on World WebSocket")
+            incoming.close(err)
+            webSocket.cancel()
         }
 
-        // 4. 验签 ready；身份不匹配立即终止，不发 token、不换路。
-        val channel = WorldRPCChannel(privateKey, hello, ready)
-
-        // 5. 验签成功后记录与 initialize 共用的绝对截止时刻，并发送 seq=1 密文登录帧。
-        val deadline = TimeSource.Monotonic.markNow() + loginBudget
-        withContext(serial) {
-            if (activeSession !== session) {
-                socket.cancel()
-                throw CancellationException("World relay closed")
-            }
-            initializeDeadline = deadline
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            webSocket.close(1000, null)
+            incoming.close(EOFException("World WebSocket closed: $code"))
         }
 
-        val loginPayload = wireJson.encodeToString(LoginRequest.serializer(), LoginRequest(token))
-        val loginFrame = channel.seal(loginPayload.toByteArray(Charsets.UTF_8))
-        val encryptedReply = try {
-            withTimeout(loginBudget) {
-                if (!socket.send(ByteString.of(*loginFrame))) {
-                    throw IOException("failed to send encrypted World login")
-                }
-                candidate.incoming.receive()
-            }
-        } catch (error: Throwable) {
-            socket.cancel()
-            throw error
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            incoming.close(EOFException("World WebSocket closed: $code"))
         }
 
-        val replyJson = channel.open(encryptedReply).decodeToString(throwOnInvalidSequence = true)
-        val reply = try {
-            wireJson.decodeFromString(LoginReply.serializer(), replyJson)
-        } catch (_: Exception) {
-            throw WorldFrameException("invalid login reply")
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            val error = if (response?.code == 401) RuntimeTransportException.Unauthorized() else t
+            opened.completeExceptionally(error)
+            incoming.close(error)
         }
-        if (reply.error == "unauthorized") {
-            socket.cancel()
-            throw RuntimeTransportException.Unauthorized()
-        }
-        if (reply.ok != true || reply.error != null) {
-            socket.cancel()
-            throw WorldFrameException("login rejected")
-        }
-
-        withContext(serial) {
-            if (activeSession !== session) {
-                socket.cancel()
-                throw CancellationException("World relay closed")
-            }
-            session.channel = channel
-            _route.value = route
-        }
-        return true
     }
 
     // 发现中继实例，60 秒内复用缓存；404/空表覆盖旧表，超时或 5xx 沿用旧表。
-    private suspend fun fetchInstances(entry: String, session: ActiveRelaySession): List<String> {
-        val cached = withContext(serial) {
-            if (activeSession !== session) throw CancellationException("World relay closed")
-            discoveredInstances[entry]
-        }
+    private suspend fun fetchInstances(entry: String): List<String> {
+        val cached = discoveredInstances[entry]
         if (cached != null && cached.expires.hasNotPassedNow()) {
             return cached.instances
         }
@@ -378,9 +338,7 @@ class RelayTransport internal constructor(
         var instances = cached?.instances ?: emptyList()
 
         try {
-            val (code, body) = withTimeout(discoveryTimeout) {
-                executeGet(url, session)
-            }
+            val (code, body) = withTimeoutOrNull(discoveryTimeout) { executeGet(url) } ?: throw IOException("中继发现超时")
             when {
                 code == 404 -> instances = emptyList()
                 code in 200..299 -> {
@@ -392,48 +350,27 @@ class RelayTransport internal constructor(
                 }
             }
         } catch (error: CancellationException) {
-            if (error !is kotlinx.coroutines.TimeoutCancellationException) throw error
-        } catch (_: Throwable) {
+            throw error
+        } catch (_: Exception) {
             // 网络、状态码或 JSON 异常时沿用旧列表（无旧列表为空），照常刷新缓存窗口。
         }
 
-        withContext(serial) {
-            if (activeSession !== session) throw CancellationException("World relay closed")
-            discoveredInstances[entry] = CachedInstances(instances, nowMark() + discoveryTtl)
-        }
+        discoveredInstances[entry] = CachedInstances(instances, nowMark() + discoveryTtl)
         return instances
     }
 
-    private suspend fun executeGet(url: String, session: ActiveRelaySession): Pair<Int, String> {
+    private suspend fun executeGet(url: String): Pair<Int, String> = suspendCancellableCoroutine { continuation ->
         val call = client.newCall(Request.Builder().url(url).get().build())
-        withContext(serial) {
-            if (activeSession !== session) {
-                call.cancel()
-                throw CancellationException("World relay closed")
+        continuation.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                continuation.resumeWithException(e)
             }
-            session.discoveryCall = call
-        }
-        return try {
-            suspendCancellableCoroutine { continuation ->
-                continuation.invokeOnCancellation { call.cancel() }
-                call.enqueue(object : Callback {
-                    override fun onFailure(call: Call, e: IOException) {
-                        if (continuation.isActive) continuation.resumeWithException(e)
-                    }
 
-                    override fun onResponse(call: Call, response: Response) {
-                        response.use { res ->
-                            val body = res.body?.string() ?: ""
-                            if (continuation.isActive) continuation.resume(res.code to body)
-                        }
-                    }
-                })
+            override fun onResponse(call: Call, response: Response) {
+                continuation.resumeWith(runCatching { response.use { it.code to it.body?.string().orEmpty() } })
             }
-        } finally {
-            withContext(serial) {
-                if (session.discoveryCall === call) session.discoveryCall = null
-            }
-        }
+        })
     }
 
     // 保留入口基础路径并拼上 World 子路径；拒绝不允许的明文目标。
@@ -455,7 +392,7 @@ class RelayTransport internal constructor(
         } else {
             if (tls) "https" else "http"
         }
-        var prefix = (uri.rawPath ?: "").trimEnd('/')
+        val prefix = (uri.rawPath ?: "").trimEnd('/')
         val fullPath = if (prefix.endsWith(path)) prefix else prefix + path
         val portSuffix = if (uri.port == -1) "" else ":${uri.port}"
         val querySuffix = if (query.isEmpty()) "" else {
@@ -464,44 +401,6 @@ class RelayTransport internal constructor(
             }
         }
         return "$outScheme://$host$portSuffix$fullPath$querySuffix"
-    }
-
-    private suspend fun closeSession(target: ActiveRelaySession) {
-        withContext(serial) {
-            if (activeSession === target) {
-                closeSessionLocked(target)
-            } else {
-                target.discoveryCall?.cancel()
-                target.socket?.cancel()
-                target.incoming.close(EOFException("World relay closed"))
-            }
-        }
-    }
-
-    private fun closeSessionLocked(session: ActiveRelaySession) {
-        if (activeSession === session) {
-            activeSession = null
-            initializeDeadline = null
-            _route.value = null
-        }
-        session.discoveryCall?.cancel()
-        session.discoveryCall = null
-        session.socket?.cancel()
-        session.socket = null
-        session.channel = null
-        session.incoming.close(EOFException("World relay closed"))
-    }
-
-    private class ActiveRelaySession {
-        var discoveryCall: Call? = null
-        var socket: WebSocket? = null
-        var channel: WorldRPCChannel? = null
-        var incoming: Channel<ByteArray> = Channel(Channel.UNLIMITED)
-    }
-
-    private class CandidateSocket {
-        val opened = CompletableDeferred<Unit>()
-        val incoming = Channel<ByteArray>(Channel.UNLIMITED)
     }
 
     private data class CachedInstances(val instances: List<String>, val expires: TimeMark)

@@ -46,10 +46,131 @@ import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.fail
+import kotlin.time.TestTimeSource
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 class RuntimeConnectionTest {
+    @Test
+    fun heartbeatBlackHoleAndTimeoutExemptions() = runBlocking {
+        for (scenario in listOf("silent", "queued", "late", "writing", "downstream")) withTimeout(5.seconds) {
+            val h = ConnectionHarness()
+            val events = h.connection.listen(NotificationScope.Server)
+            val runner = launch { h.connection.run() }
+            try {
+                h.reply(h.transport.nextSent(), InitializeResult.serializer(), h.identity)
+                waitForStatus(ConnectionStatus.Connected, events)
+                val write = async { runCatching { h.connection.call(RuntimeMethods.agentList, EmptyParams) } }
+                assertEquals("agent/list", h.transport.nextSent().method)
+                h.clock.tick(15)
+                val first = h.transport.nextSent()
+                assertEquals("server/ping", first.method)
+                assertEquals(JsonObject(emptyMap()), first.params)
+                val timeout = h.clock.nextSleep()
+                assertEquals(10.seconds, timeout.delay)
+                when (scenario) {
+                    "queued" -> h.transport.hasPendingWrites = true
+                    "writing" -> {
+                        h.transport.blockSend = CompletableDeferred()
+                        val started = async { runCatching { h.connection.call(RuntimeMethods.agentList, EmptyParams) } }
+                        h.transport.nextSent()
+                        val queued = async { runCatching { h.connection.call(RuntimeMethods.agentList, EmptyParams) } }
+                        h.clock.advance(timeout)
+                        assertEquals(5.seconds, h.clock.nextSleep().delay)
+                        h.transport.drop()
+                        assertEquals(RuntimeConnectionException.Unconfirmed("agent/list"), started.await().exceptionOrNull())
+                        assertEquals(RuntimeConnectionException.NotConnected(), queued.await().exceptionOrNull())
+                    }
+                    "downstream" -> {
+                        h.clock.advance(timeout)
+                        assertEquals("server/ping", h.transport.nextSent().method)
+                        assertEquals(10.seconds, h.clock.nextSleep().delay)
+                        h.reply(first, EmptyResult.serializer(), EmptyResult)
+                        h.clock.tick(15)
+                        assertEquals("server/ping", h.transport.nextSent().method)
+                    }
+                }
+                if (scenario != "writing") {
+                    if (scenario != "downstream") h.clock.advance(timeout, if (scenario == "late") 2.seconds else Duration.ZERO)
+                    if (scenario == "queued" || scenario == "late") {
+                        h.clock.tick(if (scenario == "late") 3 else 5)
+                        h.transport.hasPendingWrites = false
+                        assertEquals("server/ping", h.transport.nextSent().method)
+                    }
+                    if (scenario != "silent") h.clock.tick(10)
+                    val retry = h.transport.nextSent()
+                    assertEquals("server/ping", retry.method)
+                    assertNotEquals(first.id, retry.id)
+                    h.clock.tick(10)
+                }
+                waitForStatus(ConnectionStatus.Reconnecting, events)
+                assertNull(h.connection.getConnectedEpoch())
+                assertTrue(h.transport.isClosed)
+                assertEquals(RuntimeConnectionException.Unconfirmed("agent/list"), write.await().exceptionOrNull())
+            } finally {
+                runner.cancelAndJoin()
+            }
+            assertTrue(h.clock.isIdle)
+        }
+    }
+
+    @Test
+    fun continuousDownstreamDuringWritesStillSendsEveryFifteenSeconds() = runBlocking {
+        withTimeout(5.seconds) {
+            val h = ConnectionHarness()
+            val events = h.connection.listen(NotificationScope.Server)
+            val runner = launch { h.connection.run() }
+            try {
+                h.reply(h.transport.nextSent(), InitializeResult.serializer(), h.identity)
+                waitForStatus(ConnectionStatus.Connected, events)
+                suspend fun notifyAndWait() {
+                    h.transport.receive(ServerNotification.Serializer, ServerNotification.Unknown("future/global", JsonObject(emptyMap())))
+                    assertTrue(events.receive() is ConnectionEvent.Notification)
+                }
+                repeat(4) {
+                    val block = CompletableDeferred<Unit>()
+                    h.transport.blockSend = block
+                    notifyAndWait()
+                    h.clock.tick(15)
+                    assertEquals("server/ping", h.transport.nextSent().method)
+                    notifyAndWait()
+                    block.complete(Unit)
+                }
+                assertEquals(15.seconds, h.clock.nextSleep().delay)
+                h.clock.time += 5.seconds
+                notifyAndWait()
+                assertEquals(1, h.transport.opens)
+            } finally {
+                runner.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun reconnectOnlyWakesTheCurrentBackoff() = runBlocking {
+        withTimeout(5.seconds) {
+            val h = ConnectionHarness(jitter = 0.5)
+            val runner = launch { h.connection.run() }
+            try {
+                repeat(2) {
+                    h.transport.nextSent()
+                    repeat(3) { h.connection.reconnect() }
+                    h.transport.drop()
+                    val retry = nextSleep(false, h.clock)
+                    assertEquals((it + 1).seconds / 2, retry.delay)
+                    assertEquals(it + 1, h.transport.opens)
+                    repeat(3) { h.connection.reconnect() }
+                }
+                h.transport.nextSent()
+            } finally {
+                runner.cancelAndJoin()
+            }
+            h.connection.reconnect()
+            assertEquals(3, h.transport.opens)
+            assertTrue(h.clock.isIdle)
+        }
+    }
+
     @Test
     fun interleavedReplies() = runBlocking {
         for (newestFirst in listOf(true, false)) {
@@ -374,7 +495,7 @@ class RuntimeConnectionTest {
     }
 }
 
-internal class ConnectionHarness(unauthorized: Boolean = false) {
+internal class ConnectionHarness(unauthorized: Boolean = false, jitter: Double = 1.0) {
     val clock = ManualConnectionClock()
     val transport = MemoryRuntimeTransport(unauthorized = unauthorized)
     val connection = RuntimeConnection(
@@ -382,6 +503,8 @@ internal class ConnectionHarness(unauthorized: Boolean = false) {
         clientInfo = cat.vaala.openvaala.protocol.ClientInfo(name = "openvaala-android", version = "0.1.0"),
         handshakeTimeout = 30.seconds,
         sleep = { clock.sleep(it) },
+        clock = clock.time,
+        jitter = { jitter },
     )
     val identity = InitializeResult(
         serverInfo = ServerInfo(name = "Test Runtime"),
@@ -407,6 +530,8 @@ internal data class WireFrame(val fields: JsonObject) {
 
 internal class MemoryRuntimeTransport(private val unauthorized: Boolean = false) : RuntimeTransport {
     private val serial = Dispatchers.Default.limitedParallelism(1)
+    @Volatile override var hasPendingWrites = false
+    @Volatile var blockSend: CompletableDeferred<Unit>? = null
     private val sentFrames = Channel<WireFrame>(Channel.UNLIMITED)
     private var incoming = Channel<String>(Channel.UNLIMITED)
     @Volatile
@@ -432,6 +557,7 @@ internal class MemoryRuntimeTransport(private val unauthorized: Boolean = false)
         if (closed) throw IOException("network connection lost")
         val obj = RuntimeJson.parseToJsonElement(json).jsonObject
         sentFrames.send(WireFrame(obj))
+        blockSend?.await()
     }
 
     override suspend fun receiveText(): String {
@@ -472,9 +598,21 @@ internal class ManualConnectionClock {
     private val scheduled = Channel<Sleep>(Channel.UNLIMITED)
     private val waiters = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
 
+    val time = TestTimeSource()
     val isIdle: Boolean get() = waiters.isEmpty()
 
-    suspend fun nextSleep(): Sleep = scheduled.receive()
+    suspend fun nextSleep(): Sleep {
+        while (true) {
+            val tick = scheduled.receive()
+            if (waiters.containsKey(tick.id)) return tick
+        }
+    }
+
+    suspend fun tick(seconds: Int) {
+        val tick = nextSleep()
+        assertEquals(seconds.seconds, tick.delay)
+        advance(tick)
+    }
 
     suspend fun sleep(delay: Duration) {
         val id = UUID.randomUUID().toString()
@@ -488,8 +626,10 @@ internal class ManualConnectionClock {
         }
     }
 
-    fun advance(sleep: Sleep) {
-        waiters.remove(sleep.id)?.complete(Unit)
+    fun advance(sleep: Sleep, late: Duration = Duration.ZERO) {
+        val waiter = waiters.remove(sleep.id) ?: return
+        time += sleep.delay + late
+        waiter.complete(Unit)
     }
 }
 
@@ -503,6 +643,6 @@ internal suspend fun waitForStatus(expected: ConnectionStatus, events: ReceiveCh
 internal suspend fun nextSleep(handshake: Boolean, clock: ManualConnectionClock): ManualConnectionClock.Sleep {
     while (true) {
         val sleep = clock.nextSleep()
-        if ((sleep.delay == 30.seconds) == handshake) return sleep
+        if (if (handshake) sleep.delay == 30.seconds else sleep.delay <= 10.seconds) return sleep
     }
 }

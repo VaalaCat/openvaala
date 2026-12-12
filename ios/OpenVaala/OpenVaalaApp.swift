@@ -45,7 +45,10 @@ struct OpenVaalaApp: App {
                 .defaultAppStorage(appearanceDefaults)
                 .task { await library.run() }
                 .task(id: scenePhase) {
-                    if scenePhase == .active { await library.refresh() }
+                    if scenePhase == .active {
+                        await library.wakeConnections(foreground: true)
+                        await library.refresh()
+                    }
                 }
         }
     }

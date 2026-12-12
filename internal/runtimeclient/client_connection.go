@@ -268,9 +268,10 @@ func (c *clientConnection) runHeartbeat(openedAt time.Time) error {
 					telemetry.GetLogger(ctx).Warn("runtime heartbeat timed out", "failures", failures)
 					return fmt.Errorf("server heartbeat timed out: %w", ErrConnectionLost)
 				}
+				deadline = time.Time{}
 			}
 		}
-		// 4. 到达最后一次发送后的静默间隔时探测；前台唤醒可提前探测。
+		// 4. 普通探测等待上行静默；前台唤醒和首次有效超时立即探测。
 		nextPing := openedAt.Add(time.Duration(c.lastSentOffset.Load()) + interval)
 		if !deadline.IsZero() && now.Before(nextPing) {
 			timer.Reset(time.Until(nextPing))

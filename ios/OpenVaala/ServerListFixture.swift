@@ -10,6 +10,8 @@ actor ServerListFixtureTransport: RuntimeTransport {
     var frames: [Data] = []
     var reader: CheckedContinuation<Data, any Error>?
     var isOpen = false
+    private(set) var openCount = 0
+    private(set) var pingCount = 0
     var rejectList = false
     private(set) var terminalInputs: [Data] = []
     private(set) var terminalSubscribeCount = 0
@@ -29,6 +31,8 @@ actor ServerListFixtureTransport: RuntimeTransport {
     private var didFinishReply = false
     private var composerQueue: [(PendingInput, [Content?])] = []
     private var composerUploadAttempts = 0
+    private var lostComposerInputID: InputID?
+    private var composerReceipt: JSONValue?
     private var parityConversations: [ConversationID: Conversation] = [:]
     private var newConversation: Conversation?
     private var newAttachmentUploaded = false
@@ -47,6 +51,8 @@ actor ServerListFixtureTransport: RuntimeTransport {
     }
 
     func open() async throws {
+        openCount += 1
+        if host.hasPrefix("retry-"), openCount == 1 { throw URLError(.notConnectedToInternet) }
         if token == "offline" { throw URLError(.notConnectedToInternet) }
         if token != "fixture" { throw RuntimeTransportError.unauthorized }
         isOpen = true
@@ -85,6 +91,11 @@ actor ServerListFixtureTransport: RuntimeTransport {
            case .terminalResize = notification,
            try JSONDecoder().decode(JSONRPCMessage.self, from: json).id == nil { return }
         let request = try JSONDecoder().decode(JSONRPCRequest.self, from: json)
+        if request.method == RuntimeMethods.serverPing.name {
+            pingCount += 1
+            try reply(request.id, EmptyResult())
+            return
+        }
         if host.hasPrefix("settings-"), try replyToProviderSettings(request) || replyToAgentSettings(request) || replyToExecutorSettings(request) || replyToExtensionSettings(request) { return }
         if host.hasPrefix("workspace-"), try await replyToWorkspaceRequest(request) { return }
         if host.hasPrefix("parity-"), try await replyToParityRequest(request) { return }
@@ -206,6 +217,12 @@ actor ServerListFixtureTransport: RuntimeTransport {
     }
 
     func setListUnavailable(_ value: Bool) { rejectList = value }
+
+    func confirmComposerInput() throws {
+        guard let id = composerReceipt, let entry = composerQueue.first else { throw URLError(.badServerResponse) }
+        composerReceipt = nil
+        try reply(id, SubmitInputResult(itemID: entry.0.itemID))
+    }
 
     func sendTerminalFrame(_ output: TerminalOutputParams) throws { try notify(.terminalOutput(output)) }
 
@@ -703,8 +720,29 @@ actor ServerListFixtureTransport: RuntimeTransport {
                     return true
                 }
             }
+            guard let inputID = params.inputID, !inputID.isEmpty else {
+                try send(JSONRPCMessage(id: request.id, error: JSONRPCError(code: -32602, message: "缺少输入编号")))
+                return true
+            }
+            if host.hasPrefix("composer-retry-"), let lostComposerInputID, preview == "retry this draft" {
+                guard inputID == lostComposerInputID, let entry = composerQueue.first else {
+                    try send(JSONRPCMessage(id: request.id, error: JSONRPCError(code: -32602, message: "重试时换了输入编号")))
+                    return true
+                }
+                try reply(request.id, SubmitInputResult(itemID: entry.0.itemID))
+                return true
+            }
             let entry = PendingInput(itemID: UUID().uuidString, preview: preview, imageCount: imageCount, isSteer: params.mode == .steer)
             composerQueue.append((entry, content))
+            if host.hasPrefix("composer-retry-"), lostComposerInputID == nil {
+                lostComposerInputID = inputID
+                throw URLError(.networkConnectionLost)
+            }
+            if host == "composer-hold.example.com" {
+                composerReceipt = request.id
+                try notifyComposerQueue()
+                return true
+            }
             try reply(request.id, SubmitInputResult(itemID: entry.itemID))
             try notifyComposerQueue()
         case "conversation/withdrawInput":

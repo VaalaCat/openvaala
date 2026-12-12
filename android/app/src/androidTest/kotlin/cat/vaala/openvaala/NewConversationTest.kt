@@ -1,7 +1,11 @@
 package cat.vaala.openvaala
 
 import android.content.Context
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.core.content.FileProvider
+import java.io.File
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasTestTag
@@ -13,6 +17,9 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.assert
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -67,7 +74,7 @@ class NewConversationTest {
             OpenVaalaTheme {
                 NewConversationCanvas(
                     library = library,
-                    onCreated = { createdRoute = it },
+                    onCreated = { route, _, _ -> createdRoute = route },
                 )
             }
         }
@@ -126,7 +133,7 @@ class NewConversationTest {
             OpenVaalaTheme {
                 NewConversationCanvas(
                     library = library,
-                    onCreated = { createdRoute = it },
+                    onCreated = { route, _, _ -> createdRoute = route },
                 )
             }
         }
@@ -170,18 +177,69 @@ class NewConversationTest {
     }
 
     @Test
-    fun createSuccessThenSubmitFailureRetriesWithoutSecondCreate() {
-        val fixture = FixtureRuntime(serverId = "retry-server", failFirstSubmit = true)
-        val library = createLibrary(fixture)
-        var createdRoute: ConversationRoute? = null
+    fun retryAfterOriginalProfileWasEvicted() = finishWithAnotherProfile(retry = true)
 
+    @Test
+    fun abandonAfterOriginalProfileWasEvicted() = finishWithAnotherProfile(retry = false)
+
+    private fun finishWithAnotherProfile(retry: Boolean) {
+        val context = composeRule.activity
+        val name = "switch_${System.nanoTime()}"
+        val profiles = (1..4).map { ServerProfile("wss://switch-$it.example.com", "档案 $it", false) }
+        val first = profiles.first()
+        val fourth = profiles.last()
+        val fixtures = profiles.associate { profile ->
+            profile.id to FixtureRuntime(
+                serverId = if (profile == first || profile == fourth) name else profile.id,
+                dropFirstSubmitReply = profile == fourth,
+            )
+        }
+        val library = ServerLibrary(
+            prefs = context.getSharedPreferences(name, Context.MODE_PRIVATE),
+            tokens = ServerTokenStore(context, prefsName = "${name}_tok", keyAlias = name),
+            http = newRuntimeHttpClient(),
+            makeTransport = { profile, _ -> fixtures.getValue(profile.id) },
+        )
+        composeRule.runOnUiThread { profiles.forEach { library.save(it, "fixture") } }
         composeRule.setContent {
             LaunchedEffect(library) { library.run() }
-            OpenVaalaTheme {
-                NewConversationCanvas(
-                    library = library,
-                    onCreated = { createdRoute = it },
-                )
+            OpenVaalaTheme { AppShell(library = library) }
+        }
+        composeRule.waitUntil(8_000) { composeRule.onAllNodesWithTag("new-pill-agent").fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithTag("composer-input").performTextReplacement("原消息")
+        dismissKeyboardIfShown()
+        composeRule.onNodeWithTag("composer-send").performClick()
+        composeRule.waitUntil(8_000) {
+            fixtures.getValue(fourth.id).openCount >= 2 &&
+                composeRule.onAllNodes(hasTestTag("retry-original-message") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.runOnUiThread { library.select(first.id) }
+        composeRule.waitUntil(5_000) { library.getListStatus(fourth.id) == ServerListStatus.Inactive && library.getStatus(fourth.id) == null }
+        composeRule.runOnIdle { assertEquals(null, library.getConnection(fourth.id)) }
+        composeRule.onNodeWithTag(if (retry) "retry-original-message" else "abandon-retry-message").performClick()
+        composeRule.waitUntil(8_000) { composeRule.onAllNodesWithTag("conversation-page").fetchSemanticsNodes().isNotEmpty() }
+        val route = requireNotNull(library.lastRoute)
+        assertEquals(first.id, route.profileId)
+        assertEquals(name, route.serverId)
+        assertEquals("created-conv", route.conversationId)
+        assertEquals("root-created", route.sessionId)
+        val calls = fixtures.values.flatMap { it.calls }
+        assertEquals(1, calls.count { it.method == "conversation/create" })
+        val original = fixtures.getValue(fourth.id).calls.single { it.method == "conversation/submitInput" }
+        val retries = fixtures.getValue(first.id).calls.filter { it.method == "conversation/submitInput" }
+        assertEquals(if (retry) listOf(original) else emptyList(), retries)
+    }
+
+    @Test
+    fun createSuccessThenSubmitFailureRetriesWithoutSecondCreate() {
+        val fixture = FixtureRuntime(serverId = "retry-server-${System.nanoTime()}", dropFirstSubmitReply = true)
+        val library = createLibrary(fixture)
+        val activity = composeRule.activity
+        val picker = ComposerAttachmentPicker()
+        composeRule.setContent {
+            CompositionLocalProvider(LocalActivityResultRegistryOwner provides picker) {
+                LaunchedEffect(library) { library.run() }
+                OpenVaalaTheme { AppShell(library = library) }
             }
         }
 
@@ -195,20 +253,45 @@ class NewConversationTest {
 
         // 首次 submitInput 失败后出现「重试原消息」面板。
         composeRule.waitUntil(5_000L) {
-            composeRule.onAllNodesWithTag("retry-original-message").fetchSemanticsNodes().isNotEmpty()
+            fixture.openCount >= 2 && composeRule.onAllNodes(hasTestTag("retry-original-message") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
         }
         assertEquals(1, fixture.calls.count { it.method == "conversation/create" })
 
-        // 点击「重试原消息」，不发第二次 conversation/create，且以同一个 input_id 提交成功。
-        composeRule.onNodeWithTag("retry-original-message").performClick()
-        composeRule.waitUntil(5_000L) { createdRoute != null }
+        composeRule.onNodeWithTag("composer-input").performTextReplacement("用户另写的下一条")
+        dismissKeyboardIfShown()
+        val file = File(activity.cacheDir, "shared-images/next-message.txt")
+        file.parentFile?.mkdirs()
+        file.writeText("下一条附件")
+        picker.queuedUri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
+        composeRule.onNodeWithTag("composer-add").performClick()
+        composeRule.onNodeWithText("文件").performClick()
+        composeRule.waitUntil(5_000) { composeRule.onAllNodesWithText(file.name).fetchSemanticsNodes().isNotEmpty() }
+        file.delete()
 
+        // 1. 卸载新建画布，再从其他对话回到原目标重试。
+        composeRule.onNodeWithTag("open-drawer-button").performClick()
+        composeRule.waitUntil(5_000) { composeRule.onAllNodesWithTag("drawer-conversation-conv-1").fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithTag("drawer-conversation-conv-1").performClick()
+        composeRule.waitUntil(8_000) { composeRule.onAllNodesWithText("发布报告").fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithTag("new-conversation-button").performClick()
+        composeRule.waitUntil(5_000) { composeRule.onAllNodes(hasTestTag("retry-original-message") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithTag("composer-send").assertIsNotEnabled()
+        composeRule.onNodeWithTag("retry-original-message").performClick()
+
+        // 2. 目标对话输入栏承接另写的正文与附件，原消息和编号保持不变。
+        composeRule.waitUntil(8_000) {
+            library.lastRoute?.conversationId == "created-conv" &&
+                composeRule.onAllNodesWithTag("conversation-page").fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals("root-created", library.lastRoute?.sessionId)
+        composeRule.onNodeWithText(file.name).assertIsDisplayed()
+        assertEquals(null, activity.getSharedPreferences("composer_drafts", Context.MODE_PRIVATE).getString("${fixture.serverId}/new", null))
         assertEquals(1, fixture.calls.count { it.method == "conversation/create" })
         val submits = fixture.calls.filter { it.method == "conversation/submitInput" }
         assertEquals(2, submits.size)
-        assertEquals(
-            submits[0].params?.jsonObject?.get("input_id")?.jsonPrimitive?.content,
-            submits[1].params?.jsonObject?.get("input_id")?.jsonPrimitive?.content,
-        )
+        val original = requireNotNull(submits[0].params).jsonObject
+        assertNotNull(original["input_id"]?.jsonPrimitive?.content)
+        assertEquals(original, submits[1].params)
+        composeRule.onNodeWithTag("composer-input").assert(hasText("用户另写的下一条"))
     }
 }

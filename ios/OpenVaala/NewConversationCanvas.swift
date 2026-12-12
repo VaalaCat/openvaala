@@ -509,7 +509,7 @@ private struct FirstConversationCanvas: View {
                 draft.firstSubmission = submission
                 draft.removeSent(sending)
                 try draftKey.saveFirstSubmission(submission)
-                try draftKey.saveText(draft.text)
+                try draftKey.saveText(draft)
                 try draftKey.saveAttachments(draft.attachments)
             }
             guard var submission = draft.firstSubmission else { return }
@@ -548,10 +548,10 @@ private struct FirstConversationCanvas: View {
         let conversation = submission.conversation
         let conversationDraftKey = ComposerDraftKey(serverID: serverID, conversationID: conversation.id)
         try conversationDraftKey.saveAttachments(draft.attachments)
-        try conversationDraftKey.saveText(draft.text)
+        try conversationDraftKey.saveText(draft)
         try draftKey.saveFirstSubmission(nil)
         try draftKey.saveAttachments([])
-        try draftKey.saveText("")
+        try draftKey.saveText(ComposerDraft())
         draft = ComposerDraft()
         onCreated(ConversationRoute(serverID: serverID, profileID: profileID, conversationID: conversation.id,
             sessionID: conversation.rootSessionID, executorID: submission.executorID, title: conversation.title ?? "",

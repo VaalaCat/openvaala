@@ -162,9 +162,9 @@ public actor ConversationSync {
     }
 
     // submit 发送新输入；队列只随服务端订阅更新。
-    public func submit(_ content: [Content], mode: SessionInputMode) async throws {
+    public func submit(_ content: [Content], mode: SessionInputMode, inputID: InputID) async throws {
         _ = try await connection.call(RuntimeMethods.conversationSubmitInput,
-            SubmitInputParams(conversationID: conversationID, mode: mode, content: content.map(Optional.some)))
+            SubmitInputParams(conversationID: conversationID, inputID: inputID, mode: mode, content: content.map(Optional.some)))
     }
 
     // steerInput 把待处理项补充到服务端允许接收的轮次。

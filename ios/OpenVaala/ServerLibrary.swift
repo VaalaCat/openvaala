@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Observation
 import RuntimeClient
 import RuntimeProtocol
@@ -180,18 +181,45 @@ struct ConversationSection: Identifiable {
     func run() async {
         guard !isRunning else { return }
         isRunning = true
-        // 1. 用本轮信号流跟随选择和档案变化；取消这一轮不会关闭后续运行的信号。
+        // 1. 跟随本轮连接池监听网络，只在路径恢复时跳过退避。
+        let monitor = NWPathMonitor()
+        let (paths, pathUpdates) = AsyncStream<Bool>.makeStream()
+        monitor.pathUpdateHandler = { path in pathUpdates.yield(path.status == .satisfied) }
+        monitor.start(queue: DispatchQueue(label: "openvaala.network-path"))
+        let network = Task {
+            var wasUnavailable = false
+            for await available in paths {
+                if available && wasUnavailable { await wakeConnections(foreground: false) }
+                wasUnavailable = !available
+            }
+        }
+
+        // 2. 用本轮信号流跟随选择和档案变化；取消这一轮不会关闭后续运行的信号。
         let (signals, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         poolSignal = signal
         signal.yield(())
         for await _ in signals { await reconcileConnections() }
 
-        // 2. 退订运行集合，再取消并等待连接结束。
+        // 3. 停止监听，退订运行集合，再取消并等待连接结束。
+        monitor.cancel()
+        pathUpdates.finish()
+        network.cancel()
+        await network.value
         poolSignal = nil
         let stopped = Array(servers.values)
         servers.removeAll()
         await Task { await stopConnections(stopped) }.value
         isRunning = false
+    }
+
+    // 网络恢复时唤醒退避连接，回前台时另探测已连接的服务器。
+    func wakeConnections(foreground: Bool) async {
+        // 1. 复用池内连接，由连接判断当前是否有等待中的退避或探测。
+        for connection in connections.values {
+            guard !Task.isCancelled else { return }
+            if foreground, await connection.connectedEpoch != nil { await connection.wakeHeartbeat() }
+            else { await connection.reconnect() }
+        }
     }
 
     @ObservationIgnored private var poolSignal: AsyncStream<Void>.Continuation?

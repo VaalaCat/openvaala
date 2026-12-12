@@ -2,6 +2,7 @@ package cat.vaala.openvaala
 
 import android.content.SharedPreferences
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import cat.vaala.openvaala.client.ConnectionEvent
@@ -279,6 +280,8 @@ class ServerLibrary(
     private var credentialsErrors by mutableStateOf<Map<String, String>>(emptyMap())
     private var connectionErrors by mutableStateOf<Set<String>>(emptySet())
 
+    // 已创建对话的首条原稿与目标随服务器保留，切页不启动新的创建请求。
+    internal val pendingFirstSubmissions = mutableStateMapOf<String, PendingFirstSubmission>()
     private val servers = LinkedHashMap<String, ServerEntry>()
     private val reconnectProfiles = HashSet<String>()
     private val worldTargetRevisions = HashMap<String, String>()
@@ -404,6 +407,7 @@ class ServerLibrary(
     fun remove(profileId: String) {
         tokens.remove(profileId)
         profiles = profiles.filterNot { it.id == profileId }
+        pendingFirstSubmissions.entries.removeAll { it.value.route.profileId == profileId }
         serverIds = serverIds - profileId
         worldTargetRevisions.remove(profileId)
         credentialsErrors = credentialsErrors - profileId
@@ -474,6 +478,12 @@ class ServerLibrary(
                 }
             }
         }
+    }
+
+    // 网络恢复时唤醒池内正在退避的连接。
+    suspend fun wakeReconnectingServers() {
+        // 1. 在主线程取出本次恢复时已有的连接。
+        for (connection in servers.values.map { it.connection }) connection.reconnect()
     }
 
     fun getConnection(profileId: String): RuntimeConnection? {
@@ -899,6 +909,9 @@ class ServerLibrary(
                                 if (id != null) {
                                     val previous = serverIds[profileId]
                                     if (previous != null && previous != id) {
+                                        if (pendingFirstSubmissions[previous]?.route?.profileId == profileId) {
+                                            pendingFirstSubmissions.remove(previous)
+                                        }
                                         pages = pages.filterKeys { it.profileId != profileId }
                                         projects = projects.filterKeys { it.profileId != profileId }
                                     }
