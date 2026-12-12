@@ -2,11 +2,8 @@ package main
 
 import (
 	"cmp"
-	"encoding"
 	"encoding/json"
 	"fmt"
-	"go/constant"
-	"go/types"
 	"maps"
 	"reflect"
 	"slices"
@@ -14,28 +11,17 @@ import (
 	"strings"
 	"time"
 
-	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
-	"golang.org/x/tools/go/packages"
 )
-
-// swiftProtocol 保存从协议表发现的线上类型和 Swift 声明名。
-type swiftProtocol struct {
-	types map[reflect.Type]string
-	names map[string]reflect.Type
-}
-
-type swiftField struct {
-	name, key, valueType string
-	optional, omit       bool
-	pointer              bool
-}
 
 // generateSwiftProtocol 遍历线上类型，按顺序写出方法、通知和类型声明。
 func generateSwiftProtocol() (string, error) {
-	// 1. 从方法、通知和线上帧发现所有可达类型。
-	protocol := swiftProtocol{types: make(map[reflect.Type]string), names: make(map[string]reflect.Type)}
+	// 1. 从方法、通知和线上帧发现所有可达类型，写出方法表和通知。
+	protocol, err := discoverWireProtocol()
+	if err != nil {
+		return "", err
+	}
 	var source strings.Builder
 	source.WriteString(generatedHeader)
 	source.WriteString(swiftProtocolSupport)
@@ -45,31 +31,16 @@ func generateSwiftProtocol() (string, error) {
 		return cmp.Compare(a.Name, b.Name)
 	})
 	for _, method := range methods {
-		params, paramsNullable, err := protocol.getType(method.Params)
-		if err != nil {
-			return "", fmt.Errorf("%s params: %w", method.Name, err)
-		}
 		// 处理函数成功时返回的结构体指针不是可空的 Reply；非指针集合保留其线上 null。
-		reply, nullable, err := protocol.getType(method.Result)
-		if err != nil {
-			return "", fmt.Errorf("%s result: %w", method.Name, err)
-		}
 		fmt.Fprintf(&source, "    public static let %s = RPCMethod<%s, %s>(name: %s)\n",
-			swiftIdentifier(swiftCaseName(method.Name)), swiftOptional(params, paramsNullable),
-			swiftOptional(reply, nullable && method.Result.Kind() != reflect.Pointer), swiftString(method.Name))
+			swiftIdentifier(caseName(method.Name)),
+			swiftOptional(protocol.swiftType(method.Params), isWireNullable(method.Params)),
+			swiftOptional(protocol.swiftType(method.Result), isWireNullable(method.Result) && method.Result.Kind() != reflect.Pointer),
+			swiftString(method.Name))
 	}
 	source.WriteString("}\n\n")
-	if err := protocol.writeNotifications(&source, "ServerNotification", runtimeprotocol.ServerNotifications); err != nil {
-		return "", err
-	}
-	if err := protocol.writeNotifications(&source, "ClientNotification", runtimeprotocol.ClientNotifications); err != nil {
-		return "", err
-	}
-	for _, frame := range []reflect.Type{reflect.TypeFor[runtimeprotocol.JSONRPCRequest](), reflect.TypeFor[runtimeprotocol.JSONRPCMessage]()} {
-		if _, _, err := protocol.getType(frame); err != nil {
-			return "", err
-		}
-	}
+	protocol.writeSwiftNotifications(&source, "ServerNotification", runtimeprotocol.ServerNotifications)
+	protocol.writeSwiftNotifications(&source, "ClientNotification", runtimeprotocol.ClientNotifications)
 
 	// 2. 读取可达字符串类型的 Go 常量，按包和 Swift 名称输出类型。
 	enums, err := protocol.getStringEnums()
@@ -77,11 +48,11 @@ func generateSwiftProtocol() (string, error) {
 		return "", err
 	}
 	for _, typ := range slices.SortedFunc(maps.Keys(protocol.types), func(a, b reflect.Type) int {
-		return cmp.Or(cmp.Compare(a.PkgPath(), b.PkgPath()), cmp.Compare(protocol.types[a], protocol.types[b]))
+		return cmp.Or(cmp.Compare(a.PkgPath(), b.PkgPath()), cmp.Compare(swiftIdentifier(protocol.types[a]), swiftIdentifier(protocol.types[b])))
 	}) {
-		name := protocol.types[typ]
+		name := swiftIdentifier(protocol.types[typ])
 		if typ.Kind() == reflect.Struct {
-			fields, err := protocol.getFields(typ)
+			fields, err := protocol.getSwiftFields(typ)
 			if err != nil {
 				return "", err
 			}
@@ -96,227 +67,79 @@ func generateSwiftProtocol() (string, error) {
 		} else if values := enums[typ]; len(values) > 0 {
 			writeSwiftStringEnum(&source, name, values)
 		} else {
-			valueType, _, err := protocol.getUnderlyingType(typ)
-			if err != nil {
-				return "", err
-			}
-			fmt.Fprintf(&source, "public typealias %s = %s\n\n", name, valueType)
+			fmt.Fprintf(&source, "public typealias %s = %s\n\n", name, protocol.swiftUnderlyingType(typ))
 		}
 	}
 	return source.String(), nil
 }
 
-// getType 返回线上 Swift 类型和可空性，并登记引用到的命名声明。
-func (p *swiftProtocol) getType(typ reflect.Type) (string, bool, error) {
-	// 1. 处理指针、专用 JSON 编码及同形日志记录。
-	switch typ {
-	case reflect.TypeFor[json.RawMessage]():
-		return "JSONValue", false, nil
-	case reflect.TypeFor[time.Time]():
-		return "String", false, nil
-	case reflect.TypeFor[dao.LoggedItem]():
-		typ = reflect.TypeFor[runtimeprotocol.LoggedItem]()
-	}
-	if typ.Kind() == reflect.Pointer {
-		name, _, err := p.getType(typ.Elem())
-		return name, true, err
-	}
-	if typ.Name() == "" || typ.PkgPath() == "" {
-		return p.getUnderlyingType(typ)
-	}
-	if reflect.PointerTo(typ).Implements(reflect.TypeFor[json.Marshaler]()) ||
-		reflect.PointerTo(typ).Implements(reflect.TypeFor[encoding.TextMarshaler]()) {
-		return "", false, fmt.Errorf("%s has a custom JSON encoding", typ)
-	}
-
-	// 2. 登记命名类型，再遍历其字段或容器元素。
-	nullable := typ.Kind() == reflect.Slice || typ.Kind() == reflect.Map
-	if name, ok := p.types[typ]; ok {
-		return name, nullable, nil
-	}
-	name := typ.Name()
-	if base, arguments, ok := strings.Cut(name, "["); ok {
-		// 协议的 RecordCursor 以命名 ID 实例化；每种 ID 生成一个具体游标。
-		name = base
-		for _, argument := range strings.Split(strings.TrimSuffix(arguments, "]"), ",") {
-			name += swiftUpperFirst(argument[strings.LastIndexByte(argument, '.')+1:])
-		}
-	}
-	name = swiftIdentifier(name)
-	if other, ok := p.names[name]; ok {
-		return "", false, fmt.Errorf("Swift type %s names both %s and %s", name, other, typ)
-	}
-	p.types[typ], p.names[name] = name, typ
-	if typ.Kind() == reflect.Struct {
-		_, err := p.getFields(typ)
-		return name, nullable, err
-	}
-	_, _, err := p.getUnderlyingType(typ)
-	return name, nullable, err
+// swiftField 是带 Swift 属性名和类型的线上字段。
+type swiftField struct {
+	name, key, valueType string
+	optional, omit       bool
+	pointer              bool
 }
 
-// getUnderlyingType 将 Go 标量和容器映射成 Swift 的线上类型。
-func (p *swiftProtocol) getUnderlyingType(typ reflect.Type) (string, bool, error) {
-	// 1. 映射标量及任意 JSON。
-	switch typ.Kind() {
-	case reflect.Bool:
-		return "Bool", false, nil
-	case reflect.String:
-		return "String", false, nil
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return swiftUpperFirst(typ.Kind().String()), false, nil
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return "UInt" + strings.TrimPrefix(typ.Kind().String(), "uint"), false, nil
-	case reflect.Float32:
-		return "Float", false, nil
-	case reflect.Float64:
-		return "Double", false, nil
-	case reflect.Interface:
-		return "JSONValue", false, nil
-	}
-
-	// 2. 递归映射容器元素，保留可空的元素及容器。
-	switch typ.Kind() {
-	case reflect.Slice:
-		if typ.Elem() == reflect.TypeFor[byte]() {
-			return "Data", true, nil
-		}
-		fallthrough
-	case reflect.Array:
-		element, nullable, err := p.getType(typ.Elem())
-		return "[" + swiftOptional(element, nullable) + "]", typ.Kind() == reflect.Slice, err
-	case reflect.Map:
-		if typ.Key().Kind() != reflect.String {
-			return "", false, fmt.Errorf("unsupported JSON map key: %s", typ.Key())
-		}
-		element, nullable, err := p.getType(typ.Elem())
-		return "[String: " + swiftOptional(element, nullable) + "]", true, err
-	}
-	return "", false, fmt.Errorf("unsupported Swift wire type: %s", typ)
-}
-
-// getFields 按 JSON 标签展开匿名字段，选择同名线上字段并登记其类型。
-func (p *swiftProtocol) getFields(typ reflect.Type) ([]swiftField, error) {
-	type candidate struct {
-		field        reflect.StructField
-		key          string
-		depth        int
-		tagged, omit bool
-	}
-	// 1. 展开未命名的嵌入结构体，收集线上字段。
-	var candidates []candidate
-	var collect func(reflect.Type, int) error
-	collect = func(typ reflect.Type, depth int) error {
-		for field := range typ.Fields() {
-			tag := field.Tag.Get("json")
-			if tag == "-" || (!field.IsExported() && !field.Anonymous) {
-				continue
-			}
-			key, options, _ := strings.Cut(tag, ",")
-			tags := strings.Split(options, ",")
-			if key == "" && field.Anonymous && field.Type.Kind() == reflect.Struct {
-				if err := collect(field.Type, depth+1); err != nil {
-					return err
-				}
-				continue
-			}
-			if !field.IsExported() {
-				continue
-			}
-			if key == "" && field.Anonymous && field.Type.Kind() == reflect.Pointer && field.Type.Elem().Kind() == reflect.Struct {
-				return fmt.Errorf("%s.%s embeds an anonymous pointer", typ, field.Name)
-			}
-			if slices.Contains(tags, "string") {
-				return fmt.Errorf("%s.%s uses json ,string", typ, field.Name)
-			}
-			tagged := key != ""
-			if !tagged {
-				key = field.Name
-			}
-			candidates = append(candidates, candidate{
-				field: field, key: key, depth: depth, tagged: tagged,
-				omit: slices.Contains(tags, "omitempty") || slices.Contains(tags, "omitzero"),
-			})
-		}
-		return nil
-	}
-	if err := collect(typ, 0); err != nil {
+// getSwiftFields 把结构体的线上字段渲染成 Swift 属性名和类型。
+func (p *wireProtocol) getSwiftFields(typ reflect.Type) ([]swiftField, error) {
+	fields, err := p.getFields(typ)
+	if err != nil {
 		return nil, err
 	}
-
-	// 2. 选择最浅的字段；同一深度时显式标签优先，同优先级冲突时不生成该键。
-	selected := make(map[string]int)
-	ambiguous := make(map[string]bool)
-	for index, field := range candidates {
-		previous, ok := selected[field.key]
-		if !ok || field.depth < candidates[previous].depth ||
-			(field.depth == candidates[previous].depth && field.tagged && !candidates[previous].tagged) {
-			selected[field.key] = index
-			ambiguous[field.key] = false
-		} else if field.depth == candidates[previous].depth && field.tagged == candidates[previous].tagged {
-			ambiguous[field.key] = true
+	swiftFields := make([]swiftField, len(fields))
+	for index, field := range fields {
+		swiftFields[index] = swiftField{
+			name: swiftIdentifier(field.name), key: field.key, valueType: p.swiftType(field.typ),
+			optional: field.optional, omit: field.omit, pointer: field.pointer,
 		}
 	}
-	fields := make([]swiftField, 0, len(selected))
-	for index, field := range candidates {
-		if selected[field.key] != index || ambiguous[field.key] {
-			continue
-		}
-		name, nullable, err := p.getType(field.field.Type)
-		if err != nil {
-			return nil, fmt.Errorf("%s.%s: %w", typ, field.field.Name, err)
-		}
-		fields = append(fields, swiftField{
-			name: swiftIdentifier(swiftLowerFirst(field.field.Name)), key: field.key, valueType: name,
-			optional: nullable || field.omit, omit: field.omit,
-			pointer: field.field.Type.Kind() == reflect.Pointer,
-		})
-	}
-	return fields, nil
+	return swiftFields, nil
 }
 
-// getStringEnums 从可达包的作用域收集命名字符串类型的常量值。
-func (p *swiftProtocol) getStringEnums() (map[reflect.Type][]string, error) {
-	// 1. 加载可达字符串声明所在的包。
-	stringTypes := make(map[string]map[string]reflect.Type)
-	for typ := range p.types {
-		if typ.Kind() == reflect.String {
-			if stringTypes[typ.PkgPath()] == nil {
-				stringTypes[typ.PkgPath()] = make(map[string]reflect.Type)
-			}
-			stringTypes[typ.PkgPath()][typ.Name()] = typ
-		}
+// swiftType 返回已登记线上类型的 Swift 类型名，可空性由 isWireNullable 决定。
+func (p *wireProtocol) swiftType(typ reflect.Type) string {
+	switch typ {
+	case reflect.TypeFor[json.RawMessage]():
+		return "JSONValue"
+	case reflect.TypeFor[time.Time]():
+		return "String"
 	}
-	loaded, err := packages.Load(&packages.Config{Mode: packages.NeedName | packages.NeedTypes}, slices.Sorted(maps.Keys(stringTypes))...)
-	if err != nil {
-		return nil, fmt.Errorf("load Swift string enums: %w", err)
+	typ = resolveWireType(typ)
+	if typ.Kind() == reflect.Pointer {
+		return p.swiftType(typ.Elem())
 	}
+	if name, ok := p.types[typ]; ok {
+		return swiftIdentifier(name)
+	}
+	return p.swiftUnderlyingType(typ)
+}
 
-	// 2. 按类型记录常量值，合并值相同的常量。
-	enums := make(map[reflect.Type][]string)
-	for _, pkg := range loaded {
-		if len(pkg.Errors) > 0 {
-			return nil, fmt.Errorf("load Swift string enums from %s: %w", pkg.PkgPath, pkg.Errors[0])
+// swiftUnderlyingType 将 Go 标量和容器映射成 Swift 的线上类型。
+func (p *wireProtocol) swiftUnderlyingType(typ reflect.Type) string {
+	switch typ.Kind() {
+	case reflect.Bool:
+		return "Bool"
+	case reflect.String:
+		return "String"
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return upperFirst(typ.Kind().String())
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return "UInt" + strings.TrimPrefix(typ.Kind().String(), "uint")
+	case reflect.Float32:
+		return "Float"
+	case reflect.Float64:
+		return "Double"
+	case reflect.Interface:
+		return "JSONValue"
+	case reflect.Slice, reflect.Array:
+		if typ.Kind() == reflect.Slice && typ.Elem() == reflect.TypeFor[byte]() {
+			return "Data"
 		}
-		for _, name := range pkg.Types.Scope().Names() {
-			enumConstant, ok := pkg.Types.Scope().Lookup(name).(*types.Const)
-			if !ok || enumConstant.Val().Kind() != constant.String {
-				continue
-			}
-			enumType, ok := types.Unalias(enumConstant.Type()).(*types.Named)
-			if !ok || enumType.Obj().Pkg().Path() != pkg.PkgPath {
-				continue
-			}
-			if typ := stringTypes[pkg.PkgPath][enumType.Obj().Name()]; typ != nil {
-				enums[typ] = append(enums[typ], constant.StringVal(enumConstant.Val()))
-			}
-		}
+		return "[" + swiftOptional(p.swiftType(typ.Elem()), isWireNullable(typ.Elem())) + "]"
+	case reflect.Map:
+		return "[String: " + swiftOptional(p.swiftType(typ.Elem()), isWireNullable(typ.Elem())) + "]"
 	}
-	for typ, values := range enums {
-		slices.Sort(values)
-		enums[typ] = slices.Compact(values)
-	}
-	return enums, nil
+	panic(fmt.Sprintf("unregistered Swift wire type: %s", typ))
 }
 
 // writeSwiftStruct 生成字段、构造器、CodingKeys 和需要保留显式 null 的编码。
@@ -499,21 +322,17 @@ func writeSwiftUnion(source *strings.Builder, name, kindType string, fields []sw
 	source.WriteString("        case .unknown(_, let original): try original.encode(to: encoder)\n        }\n        try fields.encode(kind, forKey: .kind)\n    }\n}\n\n")
 }
 
-// writeNotifications 生成双向通知的线上 method/params 编解码。
-func (p *swiftProtocol) writeNotifications(source *strings.Builder, typeName string, notifications []runtimeprotocol.Notification) error {
-	// 1. 登记通知载荷类型，并按线上方法名声明枚举。
+// writeSwiftNotifications 生成双向通知的线上 method/params 编解码。
+func (p *wireProtocol) writeSwiftNotifications(source *strings.Builder, typeName string, notifications []runtimeprotocol.Notification) {
+	// 1. 按线上方法名声明枚举。
 	entries := slices.SortedFunc(slices.Values(notifications), func(a, b runtimeprotocol.Notification) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
 	paramTypes := make([]string, len(entries))
 	fmt.Fprintf(source, "public enum %s: Codable, Sendable {\n", typeName)
 	for index, entry := range entries {
-		name, _, err := p.getType(entry.Params)
-		if err != nil {
-			return fmt.Errorf("notification %s params: %w", entry.Name, err)
-		}
-		paramTypes[index] = name
-		fmt.Fprintf(source, "    case %s(%s)\n", swiftIdentifier(swiftCaseName(entry.Name)), name)
+		paramTypes[index] = p.swiftType(entry.Params)
+		fmt.Fprintf(source, "    case %s(%s)\n", swiftIdentifier(caseName(entry.Name)), paramTypes[index])
 	}
 
 	// 2. 以 method 选择载荷类型；未知通知保留参数和它是否存在。
@@ -531,7 +350,7 @@ func (p *swiftProtocol) writeNotifications(source *strings.Builder, typeName str
 `)
 	for index, entry := range entries {
 		fmt.Fprintf(source, "        case %s: self = .%s(try fields.decode(%s.self, forKey: .params))\n",
-			swiftString(entry.Name), swiftIdentifier(swiftCaseName(entry.Name)), paramTypes[index])
+			swiftString(entry.Name), swiftIdentifier(caseName(entry.Name)), paramTypes[index])
 	}
 	source.WriteString(`        default:
             let params = fields.contains(.params) ? try fields.decode(JSONValue.self, forKey: .params) : nil
@@ -545,7 +364,7 @@ func (p *swiftProtocol) writeNotifications(source *strings.Builder, typeName str
 `)
 	for _, entry := range entries {
 		fmt.Fprintf(source, "        case .%s(let params):\n            try fields.encode(%s, forKey: .method)\n            try fields.encode(params, forKey: .params)\n",
-			swiftIdentifier(swiftCaseName(entry.Name)), swiftString(entry.Name))
+			swiftIdentifier(caseName(entry.Name)), swiftString(entry.Name))
 	}
 	source.WriteString(`        case .unknown(let method, let params):
             try fields.encode(method, forKey: .method)
@@ -555,7 +374,6 @@ func (p *swiftProtocol) writeNotifications(source *strings.Builder, typeName str
 }
 
 `)
-	return nil
 }
 
 // swiftProtocolSupport 定义所有方法共用的签名和任意 JSON 的编码。
@@ -643,36 +461,11 @@ func swiftEncodeField(field swiftField, value string) string {
 	return fmt.Sprintf("try fields.%s(%s, forKey: .%s)", encode, value, field.name)
 }
 
-func swiftLowerFirst(name string) string {
-	end := 0
-	for end < len(name) && name[end] >= 'A' && name[end] <= 'Z' {
-		end++
-	}
-	if end > 1 && end < len(name) && name[end] >= 'a' && name[end] <= 'z' {
-		end--
-	}
-	return strings.ToLower(name[:end]) + name[end:]
-}
-
-func swiftUpperFirst(name string) string {
-	return strings.ToUpper(name[:1]) + name[1:]
-}
-
-func swiftCaseName(name string) string {
-	parts := strings.FieldsFunc(name, func(character rune) bool {
-		return character == '/' || character == '_' || character == '-'
-	})
-	for index := 1; index < len(parts); index++ {
-		parts[index] = swiftUpperFirst(parts[index])
-	}
-	return swiftLowerFirst(strings.Join(parts, ""))
-}
-
 func swiftEnumCase(value string) string {
 	if value == "" {
 		return "empty"
 	}
-	return swiftIdentifier(swiftCaseName(value))
+	return swiftIdentifier(caseName(value))
 }
 
 func swiftIdentifier(name string) string {

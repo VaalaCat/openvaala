@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  平台的 domain-config 只能按域名列举，写不了任意局域网 IP，所以这里整体允许明文；
+  明文是否放行由 ServerEndpointPolicy 在应用层逐请求判定（只放行私网/回环/.local 且档案允许的地址）。
+  只信任系统 CA，不信任用户安装的证书。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

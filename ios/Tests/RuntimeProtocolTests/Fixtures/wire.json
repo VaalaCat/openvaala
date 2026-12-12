@@ -1,0 +1,350 @@
+{
+  "attachmentUploadChunk": {
+    "conversation_id": "conversation-1",
+    "executor_id": "local",
+    "upload_id": "018bcfe5-6800-7000-8000-000000000001",
+    "file_name": "notes.txt",
+    "mime_type": "text/plain",
+    "offset": 0,
+    "data": "dGVzdA==",
+    "final": true
+  },
+  "clientInput": {
+    "method": "terminal/input",
+    "params": {
+      "terminal_id": "terminal-1",
+      "data": "AAH/"
+    }
+  },
+  "conversationSnapshot": {
+    "title": "Review attachments",
+    "sessions": [
+      {
+        "session": {
+          "id": "session-1",
+          "conversation_id": "conversation-1",
+          "agent_name": "default"
+        },
+        "state": "running",
+        "active_turn_id": "turn-1",
+        "context": {
+          "window": 0,
+          "tokens": 0,
+          "source": "unknown"
+        },
+        "usage": {
+          "input": 0,
+          "output": 0,
+          "cache_read": 0,
+          "cache_write": 0,
+          "reasoning": 0
+        }
+      }
+    ]
+  },
+  "cursor": {
+    "cursor": {
+      "id": "conversation-1",
+      "updated_at": 1795000000123
+    }
+  },
+  "daoHistory": {
+    "conversation_id": "conversation-1",
+    "session_id": "session-1",
+    "title": "",
+    "cwd": "",
+    "sessions": null,
+    "items": [
+      {
+        "ordinal": 9007199254740993,
+        "item": {
+          "id": "item-interrupted",
+          "turn_id": "turn-1",
+          "kind": "turn_interrupted"
+        }
+      }
+    ],
+    "next_cursor": 9007199254740993
+  },
+  "emptyParams": {},
+  "fileList": {
+    "executor_id": "local",
+    "cwd": "/workspace",
+    "entries": []
+  },
+  "initializeRequest": {
+    "id": 1,
+    "method": "initialize",
+    "params": {
+      "client_info": {
+        "name": "OpenVaala iOS",
+        "version": "1"
+      },
+      "protocol_version": "6"
+    }
+  },
+  "itemsSaved": {
+    "method": "items/saved",
+    "params": {
+      "conversation_id": "conversation-1",
+      "session_id": "session-1",
+      "subscription": "session",
+      "turn_id": "turn-1",
+      "items": [
+        {
+          "ordinal": 9007199254740993,
+          "item": {
+            "id": "item-message",
+            "turn_id": "turn-1",
+            "kind": "message",
+            "message": {
+              "from": {
+                "kind": "user",
+                "id": "user-1"
+              },
+              "to": null,
+              "content": [
+                {
+                  "kind": "text",
+                  "text": {
+                    "text": "Review these attachments"
+                  }
+                },
+                {
+                  "kind": "image",
+                  "image": {
+                    "data_url": "data:image/png;base64,AAEC",
+                    "alt": "preview"
+                  }
+                },
+                {
+                  "kind": "file",
+                  "file": {
+                    "name": "notes.txt",
+                    "mime": "text/plain",
+                    "size": 4,
+                    "path": "/workspace/notes.txt"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "ordinal": 9007199254740994,
+          "item": {
+            "id": "item-interrupted",
+            "turn_id": "turn-1",
+            "kind": "turn_interrupted"
+          }
+        }
+      ]
+    }
+  },
+  "page": {
+    "items": [
+      {
+        "ordinal": 9007199254740993,
+        "item": {
+          "id": "item-message",
+          "turn_id": "turn-1",
+          "kind": "message",
+          "message": {
+            "from": {
+              "kind": "user",
+              "id": "user-1"
+            },
+            "to": null,
+            "content": [
+              {
+                "kind": "text",
+                "text": {
+                  "text": "Review these attachments"
+                }
+              },
+              {
+                "kind": "image",
+                "image": {
+                  "data_url": "data:image/png;base64,AAEC",
+                  "alt": "preview"
+                }
+              },
+              {
+                "kind": "file",
+                "file": {
+                  "name": "notes.txt",
+                  "mime": "text/plain",
+                  "size": 4,
+                  "path": "/workspace/notes.txt"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "ordinal": 9007199254740994,
+        "item": {
+          "id": "item-interrupted",
+          "turn_id": "turn-1",
+          "kind": "turn_interrupted"
+        }
+      },
+      {
+        "ordinal": 9007199254740995,
+        "item": {
+          "id": "item-call-result",
+          "turn_id": "turn-1",
+          "model_call_id": "call-1",
+          "model_call_result": "reply",
+          "model_call_usage": {
+            "model_call_id": "call-1",
+            "input_through_item_id": "item-message"
+          },
+          "kind": "model_call_result"
+        }
+      },
+      {
+        "ordinal": 18446744073709551615,
+        "item": {
+          "id": "item-tool-result",
+          "updated_at": 1795000000123,
+          "turn_id": "turn-1",
+          "kind": "tool_result",
+          "tool_result": {
+            "call_id": "tool-call-1",
+            "content": {
+              "large": 18446744073709551615,
+              "negative": -9007199254740993,
+              "nested": [
+                null,
+                false,
+                "text",
+                1.625,
+                {}
+              ]
+            },
+            "images": [
+              {
+                "data_url": "data:image/png;base64,AAEC",
+                "alt": "preview"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "next_cursor": 18446744073709551615
+  },
+  "providerModelsEmpty": {
+    "models": {}
+  },
+  "providerModelsNull": {
+    "models": null
+  },
+  "providerModelsOptions": {
+    "models": {
+      "custom": {
+        "thinking": false,
+        "reasoning_efforts": []
+      },
+      "inherit": null
+    }
+  },
+  "snapshot": {
+    "last_saved_ordinal": 9007199254740993,
+    "streaming_items": [
+      {
+        "item_index": 0,
+        "item": {
+          "id": "item-message",
+          "turn_id": "turn-1",
+          "kind": "message",
+          "message": {
+            "from": {
+              "kind": "user",
+              "id": "user-1"
+            },
+            "to": null,
+            "content": [
+              {
+                "kind": "text",
+                "text": {
+                  "text": "Review these attachments"
+                }
+              },
+              {
+                "kind": "image",
+                "image": {
+                  "data_url": "data:image/png;base64,AAEC",
+                  "alt": "preview"
+                }
+              },
+              {
+                "kind": "file",
+                "file": {
+                  "name": "notes.txt",
+                  "mime": "text/plain",
+                  "size": 4,
+                  "path": "/workspace/notes.txt"
+                }
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "pending_inputs": {
+      "steer_turn_id": "turn-1",
+      "inputs": []
+    }
+  },
+  "terminalList": {
+    "terminals": [
+      {
+        "terminal_id": "terminal-1",
+        "executor_id": "local",
+        "directory": "/workspace",
+        "started_at": "2026-11-18T22:00:00.345+08:00"
+      }
+    ]
+  },
+  "toolResultNull": {
+    "content": null
+  },
+  "unknownContent": {
+    "kind": "future_content",
+    "future_media": [
+      "preview"
+    ]
+  },
+  "unknownItem": {
+    "id": "item-future",
+    "turn_id": "turn-1",
+    "kind": "future_item",
+    "added": {
+      "optional": null,
+      "ordinal": 9007199254740993
+    }
+  },
+  "unknownNotificationMissing": {
+    "method": "future/missing"
+  },
+  "unknownNotificationNull": {
+    "method": "future/null",
+    "params": null
+  },
+  "unknownNotificationObject": {
+    "method": "future/object",
+    "params": {
+      "ordinal": 9007199254740993
+    }
+  },
+  "unknownStringEnum": {
+    "conversation_id": "conversation-1",
+    "session_id": "session-1",
+    "subscription": "future_subscription",
+    "turn_id": "turn-1",
+    "item_index": 2
+  }
+}

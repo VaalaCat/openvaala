@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key>
+    <string>OpenVaala</string>
+    <key>NSCameraUsageDescription</key>
+    <string>扫描 OpenVaala 远程访问二维码以添加服务器。</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>连接你添加的局域网 OpenVaala 服务器。</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key>
+        <false/>
+    </dict>
+    <key>UILaunchScreen</key>
+    <dict/>
+    <key>UIAppFonts</key>
+    <array>
+        <string>Fonts/NotoSerif-Regular.ttf</string>
+        <string>Fonts/NotoSerif-Italic.ttf</string>
+        <string>Fonts/JetBrainsMono-Regular.ttf</string>
+    </array>
+</dict>
+</plist>

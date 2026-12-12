@@ -1,4 +1,4 @@
-// 命令 protocolgen 把 pkg/runtimeprotocol 的线上协议类型生成 TypeScript 或 Swift 文件。
+// 命令 protocolgen 把 pkg/runtimeprotocol 的线上协议类型生成 TypeScript、Swift 或 Kotlin 文件。
 package main
 
 import (
@@ -107,10 +107,10 @@ type ExternalTableTypes struct {
 
 func main() {
 	// 1. 选择生成语言，默认生成 TypeScript。
-	language := flag.String("lang", "ts", "output language: ts or swift")
+	language := flag.String("lang", "ts", "output language: ts, swift or kotlin")
 	flag.Parse()
-	if flag.NArg() != 1 || (*language != "ts" && *language != "swift") {
-		fmt.Fprintln(os.Stderr, "usage: protocolgen [-lang ts|swift] <output path>")
+	if flag.NArg() != 1 || (*language != "ts" && *language != "swift" && *language != "kotlin") {
+		fmt.Fprintln(os.Stderr, "usage: protocolgen [-lang ts|swift|kotlin] <output path>")
 		os.Exit(2)
 	}
 	// 2. 生成并写入目标文件。
@@ -125,9 +125,12 @@ func writeProtocolTypes(language, outputPath string) error {
 	// 1. 生成完整源码。
 	var source string
 	var err error
-	if language == "swift" {
+	switch language {
+	case "swift":
 		source, err = generateSwiftProtocol()
-	} else {
+	case "kotlin":
+		source, err = generateKotlinProtocol()
+	default:
 		source, err = generateProtocolTypes()
 	}
 	if err != nil {

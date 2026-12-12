@@ -1,0 +1,528 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 60;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		F00000000000000000000001 /* WorldLinkScannerPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000011 /* WorldLinkScannerPage.swift */; };
+		A0000000000000000000000A /* AppTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000001A /* AppTheme.swift */; };
+		A00000000000000000000001 /* OpenVaalaApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000011 /* OpenVaalaApp.swift */; };
+		A00000000000000000000002 /* LaunchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000012 /* LaunchTests.swift */; };
+		A00000000000000000000003 /* RuntimeProtocol in Frameworks */ = {isa = PBXBuildFile; productRef = A00000000000000000000071 /* RuntimeProtocol */; };
+		A00000000000000000000004 /* RuntimeClient in Frameworks */ = {isa = PBXBuildFile; productRef = A00000000000000000000072 /* RuntimeClient */; };
+		A00000000000000000000005 /* ServerLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000016 /* ServerLibrary.swift */; };
+		A00000000000000000000006 /* ServerListPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000017 /* ServerListPage.swift */; };
+		A00000000000000000000007 /* ServerListTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000018 /* ServerListTests.swift */; };
+		A00000000000000000000008 /* ServerLibraryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000019 /* ServerLibraryTests.swift */; };
+		A00000000000000000000010 /* ServerListFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000024 /* ServerListFixture.swift */; };
+		B00000000000000000000001 /* ConversationPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000011 /* ConversationPage.swift */; };
+		B00000000000000000000002 /* MarkdownMessageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000012 /* MarkdownMessageView.swift */; };
+		B00000000000000000000003 /* ConversationPageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000013 /* ConversationPageTests.swift */; };
+		B00000000000000000000040 /* MarkdownUI in Frameworks */ = {isa = PBXBuildFile; productRef = B00000000000000000000030 /* MarkdownUI */; };
+		B00000000000000000000041 /* Highlightr in Frameworks */ = {isa = PBXBuildFile; productRef = B00000000000000000000031 /* Highlightr */; };
+		C00000000000000000000001 /* ImagePreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000021 /* ImagePreview.swift */; };
+		C00000000000000000000002 /* ToolCardFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000022 /* ToolCardFixture.swift */; };
+		C00000000000000000000003 /* ToolCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000023 /* ToolCardView.swift */; };
+		C00000000000000000000004 /* CommandCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000024 /* CommandCards.swift */; };
+		C00000000000000000000005 /* FileCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000025 /* FileCards.swift */; };
+		C00000000000000000000006 /* AgentCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000026 /* AgentCards.swift */; };
+		C00000000000000000000007 /* WorldCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000027 /* WorldCards.swift */; };
+		C00000000000000000000008 /* EnvironmentCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000028 /* EnvironmentCards.swift */; };
+		C00000000000000000000009 /* ToolCardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000029 /* ToolCardTests.swift */; };
+		C00000000000000000000010 /* ToolCardUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000030 /* ToolCardUITests.swift */; };
+		E00000000000000000000001 /* Fonts in Resources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000011 /* Fonts */; };
+		D00000000000000000000001 /* ComposerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D00000000000000000000011 /* ComposerView.swift */; };
+		D00000000000000000000002 /* ComposerDraft.swift in Sources */ = {isa = PBXBuildFile; fileRef = D00000000000000000000012 /* ComposerDraft.swift */; };
+		D00000000000000000000003 /* PendingInputsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D00000000000000000000013 /* PendingInputsView.swift */; };
+		D00000000000000000000004 /* ComposerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D00000000000000000000014 /* ComposerTests.swift */; };
+		D00000000000000000000005 /* NewConversationCanvas.swift in Sources */ = {isa = PBXBuildFile; fileRef = D00000000000000000000015 /* NewConversationCanvas.swift */; };
+		D00000000000000000000006 /* WorkLocationFields.swift in Sources */ = {isa = PBXBuildFile; fileRef = D00000000000000000000016 /* WorkLocationFields.swift */; };
+		D00000000000000000000007 /* NewConversationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D00000000000000000000017 /* NewConversationTests.swift */; };
+		D00000000000000000000008 /* NewConversationUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D00000000000000000000018 /* NewConversationUITests.swift */; };
+		F10000000000000000000001 /* SwiftTerm in Frameworks */ = {isa = PBXBuildFile; productRef = F10000000000000000000031 /* SwiftTerm */; };
+		F20000000000000000000001 /* TerminalPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000001 /* TerminalPage.swift */; };
+		F20000000000000000000002 /* TerminalDisplayTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000002 /* TerminalDisplayTests.swift */; };
+		F20000000000000000000003 /* ConversationWorkspaceItems.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000003 /* ConversationWorkspaceItems.swift */; };
+		F20000000000000000000004 /* SideConversationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000004 /* SideConversationTests.swift */; };
+		F20000000000000000000005 /* WorkspaceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000005 /* WorkspaceTests.swift */; };
+		F40000000000000000000001 /* GlobalSettingsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000001 /* GlobalSettingsPage.swift */; };
+		F40000000000000000000002 /* ProviderSettingsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000002 /* ProviderSettingsPage.swift */; };
+		F40000000000000000000003 /* ProviderSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000003 /* ProviderSettingsTests.swift */; };
+		F40000000000000000000004 /* AgentSettingsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000004 /* AgentSettingsPage.swift */; };
+		F40000000000000000000005 /* AgentSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000005 /* AgentSettingsTests.swift */; };
+		F40000000000000000000006 /* ExecutorSettingsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000006 /* ExecutorSettingsPage.swift */; };
+		F40000000000000000000007 /* ExecutorSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000007 /* ExecutorSettingsTests.swift */; };
+		F40000000000000000000008 /* ExtensionSettingsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000008 /* ExtensionSettingsPage.swift */; };
+		F40000000000000000000009 /* GlobalSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000009 /* GlobalSettingsTests.swift */; };
+		F4000000000000000000000A /* GlobalSettingsUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5000000000000000000000A /* GlobalSettingsUITests.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		A00000000000000000000009 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A00000000000000000000040 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A00000000000000000000031;
+			remoteInfo = OpenVaala;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		F00000000000000000000011 /* WorldLinkScannerPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorldLinkScannerPage.swift; sourceTree = "<group>"; };
+		A0000000000000000000001A /* AppTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppTheme.swift; sourceTree = "<group>"; };
+		A00000000000000000000011 /* OpenVaalaApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenVaalaApp.swift; sourceTree = "<group>"; };
+		A00000000000000000000012 /* LaunchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LaunchTests.swift; sourceTree = "<group>"; };
+		A00000000000000000000013 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A00000000000000000000014 /* OpenVaala.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OpenVaala.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A00000000000000000000015 /* OpenVaalaUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = OpenVaalaUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A00000000000000000000016 /* ServerLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerLibrary.swift; sourceTree = "<group>"; };
+		A00000000000000000000017 /* ServerListPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerListPage.swift; sourceTree = "<group>"; };
+		A00000000000000000000018 /* ServerListTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerListTests.swift; sourceTree = "<group>"; };
+		A00000000000000000000019 /* ServerLibraryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerLibraryTests.swift; sourceTree = "<group>"; };
+		A00000000000000000000024 /* ServerListFixture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerListFixture.swift; sourceTree = "<group>"; };
+		A00000000000000000000025 /* OpenVaalaTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = OpenVaalaTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		B00000000000000000000011 /* ConversationPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationPage.swift; sourceTree = "<group>"; };
+		B00000000000000000000012 /* MarkdownMessageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownMessageView.swift; sourceTree = "<group>"; };
+		B00000000000000000000013 /* ConversationPageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationPageTests.swift; sourceTree = "<group>"; };
+		C00000000000000000000021 /* ImagePreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImagePreview.swift; sourceTree = "<group>"; };
+		C00000000000000000000022 /* ToolCardFixture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolCardFixture.swift; sourceTree = "<group>"; };
+		C00000000000000000000023 /* ToolCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolCardView.swift; sourceTree = "<group>"; };
+		C00000000000000000000024 /* CommandCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandCards.swift; sourceTree = "<group>"; };
+		C00000000000000000000025 /* FileCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileCards.swift; sourceTree = "<group>"; };
+		C00000000000000000000026 /* AgentCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentCards.swift; sourceTree = "<group>"; };
+		C00000000000000000000027 /* WorldCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorldCards.swift; sourceTree = "<group>"; };
+		C00000000000000000000028 /* EnvironmentCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvironmentCards.swift; sourceTree = "<group>"; };
+		C00000000000000000000029 /* ToolCardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolCardTests.swift; sourceTree = "<group>"; };
+		C00000000000000000000030 /* ToolCardUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolCardUITests.swift; sourceTree = "<group>"; };
+		E00000000000000000000011 /* Fonts */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Fonts; sourceTree = "<group>"; };
+		D00000000000000000000011 /* ComposerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerView.swift; sourceTree = "<group>"; };
+		D00000000000000000000012 /* ComposerDraft.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerDraft.swift; sourceTree = "<group>"; };
+		D00000000000000000000013 /* PendingInputsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PendingInputsView.swift; sourceTree = "<group>"; };
+		D00000000000000000000014 /* ComposerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerTests.swift; sourceTree = "<group>"; };
+		D00000000000000000000015 /* NewConversationCanvas.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewConversationCanvas.swift; sourceTree = "<group>"; };
+		D00000000000000000000016 /* WorkLocationFields.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkLocationFields.swift; sourceTree = "<group>"; };
+		D00000000000000000000017 /* NewConversationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewConversationTests.swift; sourceTree = "<group>"; };
+		D00000000000000000000018 /* NewConversationUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewConversationUITests.swift; sourceTree = "<group>"; };
+		F30000000000000000000001 /* TerminalPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalPage.swift; sourceTree = "<group>"; };
+		F30000000000000000000002 /* TerminalDisplayTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalDisplayTests.swift; sourceTree = "<group>"; };
+		F30000000000000000000003 /* ConversationWorkspaceItems.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationWorkspaceItems.swift; sourceTree = "<group>"; };
+		F30000000000000000000004 /* SideConversationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SideConversationTests.swift; sourceTree = "<group>"; };
+		F30000000000000000000005 /* WorkspaceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceTests.swift; sourceTree = "<group>"; };
+		F50000000000000000000001 /* GlobalSettingsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlobalSettingsPage.swift; sourceTree = "<group>"; };
+		F50000000000000000000002 /* ProviderSettingsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderSettingsPage.swift; sourceTree = "<group>"; };
+		F50000000000000000000003 /* ProviderSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderSettingsTests.swift; sourceTree = "<group>"; };
+		F50000000000000000000004 /* AgentSettingsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentSettingsPage.swift; sourceTree = "<group>"; };
+		F50000000000000000000005 /* AgentSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentSettingsTests.swift; sourceTree = "<group>"; };
+		F50000000000000000000006 /* ExecutorSettingsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExecutorSettingsPage.swift; sourceTree = "<group>"; };
+		F50000000000000000000007 /* ExecutorSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExecutorSettingsTests.swift; sourceTree = "<group>"; };
+		F50000000000000000000008 /* ExtensionSettingsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtensionSettingsPage.swift; sourceTree = "<group>"; };
+		F50000000000000000000009 /* GlobalSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlobalSettingsTests.swift; sourceTree = "<group>"; };
+		F5000000000000000000000A /* GlobalSettingsUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlobalSettingsUITests.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A00000000000000000000051 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A00000000000000000000003 /* RuntimeProtocol in Frameworks */,
+				B00000000000000000000040 /* MarkdownUI in Frameworks */,
+				B00000000000000000000041 /* Highlightr in Frameworks */,
+				F10000000000000000000001 /* SwiftTerm in Frameworks */,
+				A00000000000000000000004 /* RuntimeClient in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A00000000000000000000020 = {
+			isa = PBXGroup;
+			children = (
+				A00000000000000000000021 /* OpenVaala */,
+				A00000000000000000000022 /* OpenVaalaUITests */,
+				A00000000000000000000026 /* OpenVaalaTests */,
+				A00000000000000000000023 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A00000000000000000000021 /* OpenVaala */ = {
+			isa = PBXGroup;
+			children = (
+				A00000000000000000000011 /* OpenVaalaApp.swift */,
+				A0000000000000000000001A /* AppTheme.swift */,
+				A00000000000000000000016 /* ServerLibrary.swift */,
+				A00000000000000000000017 /* ServerListPage.swift */,
+				F00000000000000000000011 /* WorldLinkScannerPage.swift */,
+				B00000000000000000000011 /* ConversationPage.swift */,
+				B00000000000000000000012 /* MarkdownMessageView.swift */,
+				A00000000000000000000024 /* ServerListFixture.swift */,
+				C00000000000000000000021 /* ImagePreview.swift */,
+				C00000000000000000000022 /* ToolCardFixture.swift */,
+				C00000000000000000000055 /* Tools */,
+				E00000000000000000000011 /* Fonts */,
+				D00000000000000000000011 /* ComposerView.swift */,
+				D00000000000000000000012 /* ComposerDraft.swift */,
+				D00000000000000000000013 /* PendingInputsView.swift */,
+				D00000000000000000000015 /* NewConversationCanvas.swift */,
+				D00000000000000000000016 /* WorkLocationFields.swift */,
+				F50000000000000000000001 /* GlobalSettingsPage.swift */,
+				F50000000000000000000002 /* ProviderSettingsPage.swift */,
+				F50000000000000000000004 /* AgentSettingsPage.swift */,
+				F50000000000000000000006 /* ExecutorSettingsPage.swift */,
+				F50000000000000000000008 /* ExtensionSettingsPage.swift */,
+				F30000000000000000000001 /* TerminalPage.swift */,
+				F30000000000000000000003 /* ConversationWorkspaceItems.swift */,
+				A00000000000000000000013 /* Info.plist */,
+			);
+			path = OpenVaala;
+			sourceTree = "<group>";
+		};
+		A00000000000000000000022 /* OpenVaalaUITests */ = {
+			isa = PBXGroup;
+			children = (A00000000000000000000012 /* LaunchTests.swift */, A00000000000000000000018 /* ServerListTests.swift */, B00000000000000000000013 /* ConversationPageTests.swift */, C00000000000000000000030 /* ToolCardUITests.swift */, D00000000000000000000014 /* ComposerTests.swift */, D00000000000000000000018 /* NewConversationUITests.swift */, F30000000000000000000005 /* WorkspaceTests.swift */, F5000000000000000000000A /* GlobalSettingsUITests.swift */,);
+			path = OpenVaalaUITests;
+			sourceTree = "<group>";
+		};
+		A00000000000000000000023 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A00000000000000000000014 /* OpenVaala.app */,
+				A00000000000000000000025 /* OpenVaalaTests.xctest */,
+				A00000000000000000000015 /* OpenVaalaUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		A00000000000000000000026 /* OpenVaalaTests */ = {
+			isa = PBXGroup;
+			children = (A00000000000000000000019 /* ServerLibraryTests.swift */, C00000000000000000000029 /* ToolCardTests.swift */, D00000000000000000000017 /* NewConversationTests.swift */, F50000000000000000000003 /* ProviderSettingsTests.swift */, F50000000000000000000005 /* AgentSettingsTests.swift */, F50000000000000000000007 /* ExecutorSettingsTests.swift */, F50000000000000000000009 /* GlobalSettingsTests.swift */, F30000000000000000000002 /* TerminalDisplayTests.swift */, F30000000000000000000004 /* SideConversationTests.swift */,);
+			path = OpenVaalaTests;
+			sourceTree = "<group>";
+		};
+		C00000000000000000000055 /* Tools */ = {
+			isa = PBXGroup;
+			children = (
+				C00000000000000000000023 /* ToolCardView.swift */,
+				C00000000000000000000024 /* CommandCards.swift */,
+				C00000000000000000000025 /* FileCards.swift */,
+				C00000000000000000000026 /* AgentCards.swift */,
+				C00000000000000000000027 /* WorldCards.swift */,
+				C00000000000000000000028 /* EnvironmentCards.swift */,
+			);
+			path = Tools;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A00000000000000000000031 /* OpenVaala */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A00000000000000000000081 /* OpenVaala configurations */;
+			buildPhases = (
+				A00000000000000000000052 /* Sources */,
+				A00000000000000000000051 /* Frameworks */,
+				E00000000000000000000051 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = OpenVaala;
+			packageProductDependencies = (
+				A00000000000000000000071 /* RuntimeProtocol */,
+				B00000000000000000000030 /* MarkdownUI */,
+				B00000000000000000000031 /* Highlightr */,
+				F10000000000000000000031 /* SwiftTerm */,
+				A00000000000000000000072 /* RuntimeClient */,
+			);
+			productName = OpenVaala;
+			productReference = A00000000000000000000014 /* OpenVaala.app */;
+			productType = "com.apple.product-type.application";
+		};
+		A00000000000000000000032 /* OpenVaalaUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A00000000000000000000082 /* OpenVaalaUITests configurations */;
+			buildPhases = (A00000000000000000000053 /* Sources */,);
+			buildRules = ();
+			dependencies = (A00000000000000000000061 /* OpenVaala dependency */,);
+			name = OpenVaalaUITests;
+			productName = OpenVaalaUITests;
+			productReference = A00000000000000000000015 /* OpenVaalaUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		A00000000000000000000033 /* OpenVaalaTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A00000000000000000000083 /* OpenVaalaTests configurations */;
+			buildPhases = (A00000000000000000000054 /* Sources */,);
+			buildRules = ();
+			dependencies = (A00000000000000000000062 /* OpenVaala dependency */,);
+			name = OpenVaalaTests;
+			productName = OpenVaalaTests;
+			productReference = A00000000000000000000025 /* OpenVaalaTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A00000000000000000000040 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				TargetAttributes = {
+					A00000000000000000000033 = {TestTargetID = A00000000000000000000031; };
+					A00000000000000000000032 = {TestTargetID = A00000000000000000000031; };
+				};
+			};
+			buildConfigurationList = A00000000000000000000080 /* Project configurations */;
+			compatibilityVersion = "Xcode 15.0";
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = ("zh-Hans", Base,);
+			mainGroup = A00000000000000000000020;
+			packageReferences = (A00000000000000000000070 /* Local package */, B00000000000000000000020 /* MarkdownUI */, B00000000000000000000021 /* Highlightr */, F10000000000000000000030 /* SwiftTerm */,);
+			productRefGroup = A00000000000000000000023 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A00000000000000000000031 /* OpenVaala */,
+				A00000000000000000000033 /* OpenVaalaTests */,
+				A00000000000000000000032 /* OpenVaalaUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		E00000000000000000000051 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (E00000000000000000000001 /* Fonts in Resources */,);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A00000000000000000000052 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A00000000000000000000001 /* OpenVaalaApp.swift in Sources */,
+				A0000000000000000000000A /* AppTheme.swift in Sources */,
+				A00000000000000000000005 /* ServerLibrary.swift in Sources */,
+				A00000000000000000000006 /* ServerListPage.swift in Sources */,
+				F00000000000000000000001 /* WorldLinkScannerPage.swift in Sources */,
+				B00000000000000000000001 /* ConversationPage.swift in Sources */,
+				B00000000000000000000002 /* MarkdownMessageView.swift in Sources */,
+				C00000000000000000000001 /* ImagePreview.swift in Sources */,
+				C00000000000000000000002 /* ToolCardFixture.swift in Sources */,
+				C00000000000000000000003 /* ToolCardView.swift in Sources */,
+				C00000000000000000000004 /* CommandCards.swift in Sources */,
+				C00000000000000000000005 /* FileCards.swift in Sources */,
+				C00000000000000000000006 /* AgentCards.swift in Sources */,
+				C00000000000000000000007 /* WorldCards.swift in Sources */,
+				C00000000000000000000008 /* EnvironmentCards.swift in Sources */,
+				D00000000000000000000001 /* ComposerView.swift in Sources */,
+				D00000000000000000000002 /* ComposerDraft.swift in Sources */,
+				D00000000000000000000003 /* PendingInputsView.swift in Sources */,
+				D00000000000000000000005 /* NewConversationCanvas.swift in Sources */,
+				D00000000000000000000006 /* WorkLocationFields.swift in Sources */,
+				A00000000000000000000010 /* ServerListFixture.swift in Sources */,
+				F20000000000000000000003 /* ConversationWorkspaceItems.swift in Sources */,
+				F40000000000000000000001 /* GlobalSettingsPage.swift in Sources */,
+				F40000000000000000000002 /* ProviderSettingsPage.swift in Sources */,
+				F40000000000000000000004 /* AgentSettingsPage.swift in Sources */,
+				F40000000000000000000006 /* ExecutorSettingsPage.swift in Sources */,
+				F40000000000000000000008 /* ExtensionSettingsPage.swift in Sources */,
+				F20000000000000000000001 /* TerminalPage.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A00000000000000000000053 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (A00000000000000000000002 /* LaunchTests.swift in Sources */, A00000000000000000000007 /* ServerListTests.swift in Sources */, B00000000000000000000003 /* ConversationPageTests.swift in Sources */, C00000000000000000000010 /* ToolCardUITests.swift in Sources */, D00000000000000000000004 /* ComposerTests.swift in Sources */, D00000000000000000000008 /* NewConversationUITests.swift in Sources */, F20000000000000000000005 /* WorkspaceTests.swift in Sources */, F4000000000000000000000A /* GlobalSettingsUITests.swift in Sources */,);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A00000000000000000000054 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (A00000000000000000000008 /* ServerLibraryTests.swift in Sources */, C00000000000000000000009 /* ToolCardTests.swift in Sources */, D00000000000000000000007 /* NewConversationTests.swift in Sources */, F40000000000000000000003 /* ProviderSettingsTests.swift in Sources */, F40000000000000000000005 /* AgentSettingsTests.swift in Sources */, F40000000000000000000007 /* ExecutorSettingsTests.swift in Sources */, F40000000000000000000009 /* GlobalSettingsTests.swift in Sources */, F20000000000000000000002 /* TerminalDisplayTests.swift in Sources */, F20000000000000000000004 /* SideConversationTests.swift in Sources */,);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		A00000000000000000000061 /* OpenVaala dependency */ = {
+			isa = PBXTargetDependency;
+			target = A00000000000000000000031 /* OpenVaala */;
+			targetProxy = A00000000000000000000009 /* PBXContainerItemProxy */;
+		};
+		A00000000000000000000062 /* OpenVaala dependency */ = {
+			isa = PBXTargetDependency;
+			target = A00000000000000000000031 /* OpenVaala */;
+			targetProxy = A00000000000000000000009 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		A00000000000000000000090 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CODE_SIGN_STYLE = Automatic;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		A00000000000000000000091 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CODE_SIGN_STYLE = Automatic;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		A00000000000000000000092 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = OpenVaala/Info.plist;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = cat.vaala.openvaala;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		A00000000000000000000093 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = OpenVaala/Info.plist;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = cat.vaala.openvaala;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+		A00000000000000000000094 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = cat.vaala.openvaala.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_TARGET_NAME = OpenVaala;
+			};
+			name = Debug;
+		};
+		A00000000000000000000095 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = cat.vaala.openvaala.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_TARGET_NAME = OpenVaala;
+			};
+			name = Release;
+		};
+		A00000000000000000000096 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = cat.vaala.openvaala.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_INCLUDE_PATHS = "$(BUILT_PRODUCTS_DIR)";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/OpenVaala.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/OpenVaala";
+			};
+			name = Debug;
+		};
+		A00000000000000000000097 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = cat.vaala.openvaala.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_INCLUDE_PATHS = "$(BUILT_PRODUCTS_DIR)";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/OpenVaala.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/OpenVaala";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A00000000000000000000080 /* Project configurations */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (A00000000000000000000090 /* Debug */, A00000000000000000000091 /* Release */,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A00000000000000000000081 /* OpenVaala configurations */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (A00000000000000000000092 /* Debug */, A00000000000000000000093 /* Release */,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A00000000000000000000082 /* OpenVaalaUITests configurations */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (A00000000000000000000094 /* Debug */, A00000000000000000000095 /* Release */,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A00000000000000000000083 /* OpenVaalaTests configurations */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (A00000000000000000000096 /* Debug */, A00000000000000000000097 /* Release */,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		A00000000000000000000070 /* Local package */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ".";
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		B00000000000000000000020 /* MarkdownUI */ = {isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/gonzalezreal/swift-markdown-ui.git"; requirement = {kind = exactVersion; version = 2.4.1; }; };
+		B00000000000000000000021 /* Highlightr */ = {isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/raspu/Highlightr.git"; requirement = {kind = exactVersion; version = 2.3.0; }; };
+		F10000000000000000000030 /* SwiftTerm */ = {isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/migueldeicaza/SwiftTerm.git"; requirement = {kind = exactVersion; version = 1.99.5; }; };
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A00000000000000000000071 /* RuntimeProtocol */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A00000000000000000000070 /* Local package */;
+			productName = RuntimeProtocol;
+		};
+		A00000000000000000000072 /* RuntimeClient */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A00000000000000000000070 /* Local package */;
+			productName = RuntimeClient;
+		};
+		B00000000000000000000030 /* MarkdownUI */ = {isa = XCSwiftPackageProductDependency; package = B00000000000000000000020 /* MarkdownUI */; productName = MarkdownUI; };
+		B00000000000000000000031 /* Highlightr */ = {isa = XCSwiftPackageProductDependency; package = B00000000000000000000021 /* Highlightr */; productName = Highlightr; };
+		F10000000000000000000031 /* SwiftTerm */ = {isa = XCSwiftPackageProductDependency; package = F10000000000000000000030 /* SwiftTerm */; productName = SwiftTerm; };
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = A00000000000000000000040 /* Project object */;
+}
