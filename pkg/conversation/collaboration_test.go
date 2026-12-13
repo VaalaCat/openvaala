@@ -1,7 +1,9 @@
 package conversation
 
 import (
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -706,6 +708,72 @@ func TestConversationReadSessionHistory(t *testing.T) {
 			}
 			if !slices.Equal(got, tt.want) || (page.Next != 0) != tt.wantNext {
 				t.Fatalf("history=%v next=%d, want %v next=%v", got, page.Next, tt.want, tt.wantNext)
+			}
+		})
+	}
+}
+
+// TestConversationHistoryToolCall 检查协作历史省略工具调用的厂商数据，原会话仍保留签名。
+func TestConversationHistoryToolCall(t *testing.T) {
+	// 1. 在后代 Session 保存一次带签名的工具调用。
+	store := openConversationDAO(t)
+	model := newConversationModel(t)
+	created := createTestConversation(t, store, model)
+	visible := defs.ToolCall{CallID: "call-1", Name: "read_file", Arguments: `{"path":"a.txt"}`, Status: defs.ToolCallReady}
+	signed := visible
+	signed.ProviderData = &llmkit.ToolCallProviderData{
+		Protocol: "gemini",
+		Fields:   map[string]json.RawMessage{"thoughtSignature": json.RawMessage(`"opaque-signature"`)},
+	}
+	item := &defs.Item{ID: "call", TurnID: "T", Kind: defs.ItemToolCall, ToolCall: signed.Clone()}
+	child := saveHistoricalAgent(t, store, created.GetID(), created.GetRootSessionID(), "child", []*defs.Item{
+		historyMessage("inherited", "parent-turn", "inherited"), item,
+	})
+	c, err := reopenTestConversation(t, created, conversationOpt(store, model))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 2. 分别通过历史查询和模型工具读取这条调用。
+	page, err := c.ReadSessionHistory(t.Context(), c.GetRootSessionID(), &SessionHistoryParam{SessionID: child})
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("history=%+v err=%v", page, err)
+	}
+	h := startTestConversation(t, store, model, c)
+	id := h.input(t, session.SessionInputModeNormal, "history")
+	receiveModelRequest(t, model).reply <- modelResponse{calls: []llmkit.ToolCall{{
+		ID: "history", Name: "read_session_history", Arguments: fmt.Sprintf(`{"session_id":%q}`, child),
+	}}}
+	next := receiveModelRequest(t, model)
+	result := requestToolResult(t, next, "history")
+	next.reply <- modelResponse{text: "done"}
+	if finished, _ := h.waitTurnFinished(t, id); finished.Err != nil {
+		t.Fatal(finished.Err)
+	}
+	var history sessionHistoryResult
+	if err := json.Unmarshal(result.Content, &history); err != nil || len(history.Items) != 1 {
+		t.Fatalf("tool result=%+v err=%v", result, err)
+	}
+	for _, field := range []string{"provider_data", "thoughtSignature", "opaque-signature"} {
+		if strings.Contains(string(result.Content), field) {
+			t.Errorf("tool result contains %q: %s", field, result.Content)
+		}
+	}
+	// 3. 对照历史副本、原始 Item 和重新读取的日志。
+	saved := listSessionItems(t, store, c.GetID(), child)
+	for _, tt := range []struct {
+		name string
+		got  *defs.ToolCall
+		want *defs.ToolCall
+	}{
+		{"history", page.Items[0].Item.ToolCall, &visible},
+		{"tool_json", history.Items[0].ToolCall, &visible},
+		{"copy", transformHistoryItem(item).ToolCall, &visible},
+		{"source", item.ToolCall, &signed},
+		{"saved", saved[len(saved)-1].ToolCall, &signed},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if !reflect.DeepEqual(tt.got, tt.want) {
+				t.Fatalf("call=%+v, want %+v", tt.got, tt.want)
 			}
 		})
 	}

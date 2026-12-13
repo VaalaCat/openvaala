@@ -713,13 +713,18 @@ func getSummaryBoundaryIndex(items []dao.LoggedItem) int {
 	return -1
 }
 
-// transformHistoryItem 移除协作历史中的加密推理和内联图片数据。
+// transformHistoryItem 移除协作历史中的加密推理、工具调用厂商数据和内联图片数据。
 func transformHistoryItem(item *defs.Item) *defs.Item {
+	// 1. 从副本中移除推理和工具调用的厂商数据。
 	transformed := item.Clone()
 	if transformed.Reasoning != nil {
 		transformed.Reasoning.Encrypted = ""
 		transformed.Reasoning.RawJSON = nil
 	}
+	if transformed.ToolCall != nil {
+		transformed.ToolCall.ProviderData = nil
+	}
+	// 2. 清空消息和工具结果的内联图片数据。
 	if transformed.Message != nil {
 		for _, content := range transformed.Message.Content {
 			if content != nil && content.Image != nil && strings.HasPrefix(content.Image.DataURL, "data:") {
