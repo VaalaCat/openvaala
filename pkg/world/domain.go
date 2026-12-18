@@ -11,7 +11,7 @@ import (
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/coder/websocket"
 )
 
@@ -21,10 +21,10 @@ type domainChannels struct {
 }
 
 // NewDomainChannels 提供以域身份挂靠和查询成员的传输。
-func NewDomainChannels() worldserver.DomainChannels { return &domainChannels{} }
+func NewDomainChannels() worldprotocol.DomainChannels { return &domainChannels{} }
 
 type domainQuery struct {
-	worldserver.DomainTrustMessage
+	worldprotocol.DomainTrustMessage
 	Node string `json:"node,omitempty"`
 }
 
@@ -34,14 +34,14 @@ type domainQueryError struct {
 }
 
 // ServeDirect 验证域握手，处理一次成员查询后关闭通道。
-func (d *domainChannels) ServeDirect(ctx context.Context, socket *websocket.Conn, local worldserver.DomainIdentity, directory worldserver.DomainDirectory) error {
+func (d *domainChannels) ServeDirect(ctx context.Context, socket *websocket.Conn, local worldprotocol.DomainIdentity, directory worldprotocol.DomainDirectory) error {
 	ctx, cancel := context.WithTimeout(ctx, inboundChannelTimeout)
 	defer cancel()
 	return serveDomainQuery(ctx, socket, local, directory)
 }
 
 // serveDomainQuery 通过直连或 relay 接受域握手并回复成员查询。
-func serveDomainQuery(ctx context.Context, socket *websocket.Conn, local worldserver.DomainIdentity, directory worldserver.DomainDirectory) error {
+func serveDomainQuery(ctx context.Context, socket *websocket.Conn, local worldprotocol.DomainIdentity, directory worldprotocol.DomainDirectory) error {
 	accepted, err := AcceptSecureChannel(ctx, &directFrameTransport{socket}, domainNodeIdentity(local))
 	if err != nil {
 		return err
@@ -56,7 +56,7 @@ func serveDomainQuery(ctx context.Context, socket *websocket.Conn, local worldse
 		return err
 	}
 	if card != "" {
-		if err := writeDomainTrust(ctx, accepted.Channel, worldserver.DomainTrustMessage{Op: "trust_request", Card: card}); err != nil {
+		if err := writeDomainTrust(ctx, accepted.Channel, worldprotocol.DomainTrustMessage{Op: "trust_request", Card: card}); err != nil {
 			return err
 		}
 	}
@@ -85,7 +85,7 @@ func serveDomainQuery(ctx context.Context, socket *websocket.Conn, local worldse
 		}
 	}
 	member, err := directory.GetMember(ctx, accepted.PeerKey, req.Node)
-	var missing worldserver.PeerNotFoundError
+	var missing worldprotocol.PeerNotFoundError
 	switch {
 	case errors.As(err, &missing):
 		data, err = json.Marshal(domainQueryError{"world_peer_not_found", missing.Error()})
@@ -99,7 +99,7 @@ func serveDomainQuery(ctx context.Context, socket *websocket.Conn, local worldse
 }
 
 // SendTrust 以控制面身份发送邀请或决定，等对端持久化后结束。
-func (d *domainChannels) SendTrust(ctx context.Context, local worldserver.DomainIdentity, peer worldserver.PeerDomain, trust worldserver.DomainTrustMessage, directory worldserver.DomainDirectory) error {
+func (d *domainChannels) SendTrust(ctx context.Context, local worldprotocol.DomainIdentity, peer worldprotocol.PeerDomain, trust worldprotocol.DomainTrustMessage, directory worldprotocol.DomainDirectory) error {
 	ctx, cancel := context.WithTimeout(ctx, inboundChannelTimeout)
 	defer cancel()
 	data, err := d.exchangeDomainQuery(ctx, local, peer, directory, domainQuery{DomainTrustMessage: trust})
@@ -109,8 +109,8 @@ func (d *domainChannels) SendTrust(ctx context.Context, local worldserver.Domain
 	return receiveDomainDecision(ctx, directory, peer.PublicKey, data)
 }
 
-func receiveDomainDecision(ctx context.Context, directory worldserver.DomainDirectory, peer ed25519.PublicKey, data []byte) error {
-	var reply worldserver.DomainTrustMessage
+func receiveDomainDecision(ctx context.Context, directory worldprotocol.DomainDirectory, peer ed25519.PublicKey, data []byte) error {
+	var reply worldprotocol.DomainTrustMessage
 	if err := json.Unmarshal(data, &reply); err != nil || reply.Op == "" {
 		return err
 	}
@@ -121,12 +121,12 @@ func receiveDomainDecision(ctx context.Context, directory worldserver.DomainDire
 	return err
 }
 
-func writeDomainTrust(ctx context.Context, channel SecureChannel, msg worldserver.DomainTrustMessage) error {
+func writeDomainTrust(ctx context.Context, channel SecureChannel, msg worldprotocol.DomainTrustMessage) error {
 	payload, _ := json.Marshal(msg)
 	return channel.WriteMessage(ctx, payload)
 }
 
-func replyDomainTrust(ctx context.Context, channel SecureChannel, directory worldserver.DomainDirectory, peer ed25519.PublicKey, msg worldserver.DomainTrustMessage) error {
+func replyDomainTrust(ctx context.Context, channel SecureChannel, directory worldprotocol.DomainDirectory, peer ed25519.PublicKey, msg worldprotocol.DomainTrustMessage) error {
 	reply, err := directory.ReceiveTrust(ctx, peer, msg)
 	if err != nil {
 		return err
@@ -135,7 +135,7 @@ func replyDomainTrust(ctx context.Context, channel SecureChannel, directory worl
 }
 
 // exchangeDomainQuery 在认证通道上执行一次操作。已发出的邀请或决定与对端邀请交叉时，无需再发一份。
-func (d *domainChannels) exchangeDomainQuery(ctx context.Context, local worldserver.DomainIdentity, peer worldserver.PeerDomain, directory worldserver.DomainDirectory, req domainQuery) ([]byte, error) {
+func (d *domainChannels) exchangeDomainQuery(ctx context.Context, local worldprotocol.DomainIdentity, peer worldprotocol.PeerDomain, directory worldprotocol.DomainDirectory, req domainQuery) ([]byte, error) {
 	identity := domainNodeIdentity(local)
 	channel, _, err := d.peerDialer.DialPeer(ctx, RemoteAccessTarget{Name: peer.Domain, PublicKey: peer.PublicKey, Entries: peer.Entries}, &identity, ChannelPurposeDomain)
 	if err != nil {
@@ -152,7 +152,7 @@ func (d *domainChannels) exchangeDomainQuery(ctx context.Context, local worldser
 	if err != nil {
 		return nil, err
 	}
-	var opening worldserver.DomainTrustMessage
+	var opening worldprotocol.DomainTrustMessage
 	if err := json.Unmarshal(data, &opening); err != nil || opening.Op != "trust_request" {
 		return data, err
 	}
@@ -165,8 +165,8 @@ func (d *domainChannels) exchangeDomainQuery(ctx context.Context, local worldser
 }
 
 // Lookup 用名片中的域公钥验证响应方，读取其确认的成员身份。
-func (d *domainChannels) Lookup(ctx context.Context, local worldserver.DomainIdentity, peer worldserver.PeerDomain, node string, directory worldserver.DomainDirectory) (worldserver.DomainMember, error) {
-	var member worldserver.DomainMember
+func (d *domainChannels) Lookup(ctx context.Context, local worldprotocol.DomainIdentity, peer worldprotocol.PeerDomain, node string, directory worldprotocol.DomainDirectory) (worldprotocol.DomainMember, error) {
+	var member worldprotocol.DomainMember
 	query := domainQuery{Node: node}
 	query.Op = "lookup"
 	data, err := d.exchangeDomainQuery(ctx, local, peer, directory, query)
@@ -178,7 +178,7 @@ func (d *domainChannels) Lookup(ctx context.Context, local worldserver.DomainIde
 		return member, err
 	}
 	if failure.Code == "world_peer_not_found" {
-		return member, worldserver.PeerNotFoundError(node + "@" + peer.Domain)
+		return member, worldprotocol.PeerNotFoundError(node + "@" + peer.Domain)
 	}
 	if err = json.Unmarshal(data, &member); err != nil || len(member.PublicKey) != ed25519.PublicKeySize || member.Owner == "" {
 		return member, errors.New("invalid domain member")
@@ -187,7 +187,7 @@ func (d *domainChannels) Lookup(ctx context.Context, local worldserver.DomainIde
 }
 
 // RunAttachments 维护域公钥在各 relay 的挂靠，按连接号接通查询。
-func (d *domainChannels) RunAttachments(ctx context.Context, local worldserver.DomainIdentity, relays []string, localAcceptURLs <-chan string, directory worldserver.DomainDirectory) {
+func (d *domainChannels) RunAttachments(ctx context.Context, local worldprotocol.DomainIdentity, relays []string, localAcceptURLs <-chan string, directory worldprotocol.DomainDirectory) {
 	var tasks sync.WaitGroup
 	defer tasks.Wait()
 	identity := domainNodeIdentity(local)
@@ -234,8 +234,8 @@ func (d *domainChannels) GetRelayAttachments() map[string]bool {
 }
 
 // updateDomains 替换域信任快照，并清除已删除或换钥域的缓存。
-func (n *worldNodeImpl) updateDomains(cards []worldserver.PeerDomain) {
-	domains := make(map[string]worldserver.PeerDomain, len(cards))
+func (n *worldNodeImpl) updateDomains(cards []worldprotocol.PeerDomain) {
+	domains := make(map[string]worldprotocol.PeerDomain, len(cards))
 	for _, card := range cards {
 		domains[card.Domain] = card
 	}
@@ -253,14 +253,14 @@ func (n *worldNodeImpl) updateDomains(cards []worldserver.PeerDomain) {
 	n.domains = domains
 }
 
-func (n *worldNodeImpl) getCachedMember(key memberCacheKey, now time.Time) (worldserver.DomainMember, bool) {
+func (n *worldNodeImpl) getCachedMember(key memberCacheKey, now time.Time) (worldprotocol.DomainMember, bool) {
 	saved, ok := n.memberCache.Load(key)
 	return saved.member, ok && now.Before(saved.expires)
 }
 
 // lookupMember 在原控制连接上等待本次请求，断连时结束等待。
-func (n *worldNodeImpl) lookupMember(ctx context.Context, addr Address, domain worldserver.PeerDomain, control *websocket.Conn, disconnected <-chan struct{}, needEntries bool) (worldserver.DomainMember, error) {
-	var member worldserver.DomainMember
+func (n *worldNodeImpl) lookupMember(ctx context.Context, addr Address, domain worldprotocol.PeerDomain, control *websocket.Conn, disconnected <-chan struct{}, needEntries bool) (worldprotocol.DomainMember, error) {
+	var member worldprotocol.DomainMember
 	if domain.Domain == "" {
 		return member, domainNotTrusted(addr.Domain)
 	}
@@ -271,11 +271,11 @@ func (n *worldNodeImpl) lookupMember(ctx context.Context, addr Address, domain w
 	if control == nil {
 		return member, identityUnverified(addr.NodeAddress())
 	}
-	req := worldserver.DomainLookup{RequestID: string(defs.NewItemID()), Domain: addr.Domain, Node: addr.Node}
-	result := make(chan worldserver.DomainLookupResult, 1)
+	req := worldprotocol.DomainLookup{RequestID: string(defs.NewItemID()), Domain: addr.Domain, Node: addr.Node}
+	result := make(chan worldprotocol.DomainLookupResult, 1)
 	n.lookupWaiters.Store(req.RequestID, memberLookupWaiter{key, result})
 	defer n.lookupWaiters.Delete(req.RequestID)
-	if err := writeControl(ctx, control, worldserver.ControlTypeDomainLookup, req); err != nil {
+	if err := writeControl(ctx, control, worldprotocol.ControlTypeDomainLookup, req); err != nil {
 		return member, identityUnverified(addr.NodeAddress())
 	}
 	select {
@@ -293,7 +293,7 @@ func (n *worldNodeImpl) lookupMember(ctx context.Context, addr Address, domain w
 
 // handleDomainLookupResult 把同一请求的结果交给等待者，并缓存仍受本域信任的身份。
 func (n *worldNodeImpl) handleDomainLookupResult(payload json.RawMessage) {
-	var reply worldserver.DomainLookupResult
+	var reply worldprotocol.DomainLookupResult
 	if json.Unmarshal(payload, &reply) != nil {
 		return
 	}

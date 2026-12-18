@@ -16,7 +16,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/httpclient"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 )
@@ -147,7 +147,7 @@ func (d *PeerDialer) DialPeer(ctx context.Context, target RemoteAccessTarget, id
 				return result.channel, result.route, nil
 			}
 			failure := PeerRouteFailure{Route: result.route, Err: result.err}
-			if endpoint, err := worldserver.ParseWorldBaseURL(result.route.URL, true); err == nil {
+			if endpoint, err := worldprotocol.ParseWorldBaseURL(result.route.URL, true); err == nil {
 				failure.Host = endpoint.Host
 			}
 			dialError.Failures = append(dialError.Failures, failure)
@@ -187,7 +187,7 @@ func getRelayInstances(ctx context.Context, relayURL string) ([]string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("get relay instances: %s", resp.Status)
 	}
-	var result worldserver.RelayInstancesResult
+	var result worldprotocol.RelayInstancesResult
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return nil, err
 	}
@@ -224,7 +224,7 @@ func dialChannelSocket(ctx context.Context, endpoint string) (*websocket.Conn, e
 		}
 		return nil, err
 	}
-	socket.SetReadLimit(worldserver.ChannelFrameLimit)
+	socket.SetReadLimit(worldprotocol.ChannelFrameLimit)
 	return socket, nil
 }
 
@@ -247,7 +247,7 @@ func (n *worldNodeImpl) handleAcceptedPeer(nodeCtx, ctx context.Context, accepte
 const inboundChannelTimeout = 5 * time.Second
 
 // runControlConnection 维持节点到本域控制面的连接，断开后按退避间隔重连。
-func runControlConnection(ctx context.Context, base string, identity NodeIdentity, announce worldserver.NodeAnnounce, events chan<- nodeEvent) {
+func runControlConnection(ctx context.Context, base string, identity NodeIdentity, announce worldprotocol.NodeAnnounce, events chan<- nodeEvent) {
 	delay := 100 * time.Millisecond
 	for ctx.Err() == nil {
 		socket, err := dialAttachment(ctx, base, "/world/v1/connect")
@@ -269,37 +269,37 @@ func runControlConnection(ctx context.Context, base string, identity NodeIdentit
 }
 
 // readControlConnection 上报公告并处理本域控制帧，本次连接是否成功？
-func readControlConnection(ctx context.Context, socket *websocket.Conn, base string, identity NodeIdentity, announce worldserver.NodeAnnounce, events chan<- nodeEvent) bool {
+func readControlConnection(ctx context.Context, socket *websocket.Conn, base string, identity NodeIdentity, announce worldprotocol.NodeAnnounce, events chan<- nodeEvent) bool {
 	handshake, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if answerAttachmentChallenge(handshake, socket, identity, worldserver.ChallengeConnect) != nil ||
-		writeControl(handshake, socket, worldserver.ControlTypeNodeAnnounce, announce) != nil {
+	if answerAttachmentChallenge(handshake, socket, identity, worldprotocol.ChallengeConnect) != nil ||
+		writeControl(handshake, socket, worldprotocol.ControlTypeNodeAnnounce, announce) != nil {
 		return false
 	}
 	connected := false
 	readCtx := handshake
 	for {
-		var frame worldserver.ControlEnvelope
+		var frame worldprotocol.ControlEnvelope
 		if wsjson.Read(readCtx, socket, &frame) != nil {
 			return connected
 		}
 		switch frame.Type {
-		case worldserver.ControlTypeRelayAttached:
+		case worldprotocol.ControlTypeRelayAttached:
 			connected = true
 			readCtx = ctx
 			sendAttachmentEvent[nodeEvent](ctx, events, RelayAttachmentChanged{base, true})
-		case worldserver.ControlTypeRelayIncoming:
+		case worldprotocol.ControlTypeRelayIncoming:
 			if e, ok := getRelayIncoming(base, frame.Payload); ok {
 				sendAttachmentEvent[nodeEvent](ctx, events, e)
 			}
-		case worldserver.ControlTypePing:
+		case worldprotocol.ControlTypePing:
 			writeCtx, stop := context.WithTimeout(ctx, 2*time.Second)
-			err := writeControl(writeCtx, socket, worldserver.ControlTypePong, nil)
+			err := writeControl(writeCtx, socket, worldprotocol.ControlTypePong, nil)
 			stop()
 			if err != nil {
 				return connected
 			}
-		case worldserver.ControlTypeDirectory:
+		case worldprotocol.ControlTypeDirectory:
 			connected = true
 			readCtx = ctx
 			sendAttachmentEvent[nodeEvent](ctx, events, controlReceived{socket, frame})
@@ -433,14 +433,14 @@ func (a *relayAttachment) Run(ctx context.Context, instance string, identity Nod
 	defer socket.CloseNow()
 	handshake, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if reason = answerAttachmentChallenge(handshake, socket, identity, worldserver.ChallengeRelayAttach); reason != nil {
+	if reason = answerAttachmentChallenge(handshake, socket, identity, worldprotocol.ChallengeRelayAttach); reason != nil {
 		return
 	}
-	var frame worldserver.ControlEnvelope
+	var frame worldprotocol.ControlEnvelope
 	if reason = wsjson.Read(handshake, socket, &frame); reason != nil {
 		return
 	}
-	if frame.Type != worldserver.ControlTypeRelayAttached {
+	if frame.Type != worldprotocol.ControlTypeRelayAttached {
 		reason = fmt.Errorf("expected relay attachment confirmation, got %s", frame.Type)
 		return
 	}
@@ -478,7 +478,7 @@ func (a *relayAttachment) Run(ctx context.Context, instance string, identity Nod
 			}
 			return
 		}
-		if frame.Type == worldserver.ControlTypeRelayIncoming {
+		if frame.Type == worldprotocol.ControlTypeRelayIncoming {
 			if e, ok := getRelayIncoming(instance, frame.Payload); ok {
 				sendAttachmentEvent[RelayEvent](attachedCtx, events, e)
 			}
@@ -502,7 +502,7 @@ func dialAttachment(ctx context.Context, base, path string) (*websocket.Conn, er
 }
 
 func getRelayIncoming(base string, payload json.RawMessage) (RelayIncoming, bool) {
-	var incoming worldserver.RelayIncoming
+	var incoming worldprotocol.RelayIncoming
 	if json.Unmarshal(payload, &incoming) != nil || incoming.ConnectionID == "" {
 		return RelayIncoming{}, false
 	}
@@ -527,20 +527,20 @@ func (n *worldNodeImpl) getRelayStatus() []RelayStatus {
 }
 
 // answerAttachmentChallenge 用挂靠者身份签署本次连接收到的挑战。
-func answerAttachmentChallenge(ctx context.Context, socket *websocket.Conn, identity NodeIdentity, purpose worldserver.ChallengePurpose) error {
-	var envelope worldserver.ControlEnvelope
-	var challenge worldserver.ChallengeMessage
+func answerAttachmentChallenge(ctx context.Context, socket *websocket.Conn, identity NodeIdentity, purpose worldprotocol.ChallengePurpose) error {
+	var envelope worldprotocol.ControlEnvelope
+	var challenge worldprotocol.ChallengeMessage
 	if err := wsjson.Read(ctx, socket, &envelope); err != nil {
 		return err
 	}
-	if envelope.Type != worldserver.ControlTypeChallenge || json.Unmarshal(envelope.Payload, &challenge) != nil || len(challenge.Challenge) != 32 {
+	if envelope.Type != worldprotocol.ControlTypeChallenge || json.Unmarshal(envelope.Payload, &challenge) != nil || len(challenge.Challenge) != 32 {
 		return fmt.Errorf("invalid relay challenge")
 	}
-	response := worldserver.ChallengeResponse{NodeID: identity.NodeID, PublicKey: identity.SignPublic, Timestamp: time.Now().Unix()}
-	signature, err := identity.Sign(worldserver.ChallengeSignBytes(purpose, challenge.Challenge, response.NodeID, response.Timestamp))
+	response := worldprotocol.ChallengeResponse{NodeID: identity.NodeID, PublicKey: identity.SignPublic, Timestamp: time.Now().Unix()}
+	signature, err := identity.Sign(worldprotocol.ChallengeSignBytes(purpose, challenge.Challenge, response.NodeID, response.Timestamp))
 	if err != nil {
 		return err
 	}
 	response.Signature = signature
-	return writeControl(ctx, socket, worldserver.ControlTypeChallengeResponse, response)
+	return writeControl(ctx, socket, worldprotocol.ControlTypeChallengeResponse, response)
 }

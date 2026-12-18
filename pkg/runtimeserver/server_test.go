@@ -1408,11 +1408,13 @@ type testClient struct {
 type clientMessage struct {
 	// sequence 是帧的到达顺序，用于断言响应与通知的先后。
 	sequence int
-	ID       json.RawMessage `json:"id"`
-	Method   string          `json:"method"`
-	Params   json.RawMessage `json:"params"`
-	Result   json.RawMessage `json:"result"`
-	Error    *clientError    `json:"error"`
+	// binary 是未进入 JSON 解码的二进制消息。
+	binary []byte
+	ID     json.RawMessage `json:"id"`
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
+	Result json.RawMessage `json:"result"`
+	Error  *clientError    `json:"error"`
 }
 
 // clientError 是响应里的错误。
@@ -1433,9 +1435,13 @@ func newTestClient(t *testing.T, conn *websocket.Conn) *testClient {
 		defer close(client.responses)
 		defer close(client.notifications)
 		for sequence := 1; ; sequence++ {
-			_, frame, err := conn.Read(context.Background())
+			kind, frame, err := conn.Read(context.Background())
 			if err != nil {
 				return
+			}
+			if kind == websocket.MessageBinary {
+				client.notifications <- clientMessage{sequence: sequence, binary: frame}
+				continue
 			}
 			var message clientMessage
 			if err := json.Unmarshal(frame, &message); err != nil {

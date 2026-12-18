@@ -21,7 +21,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/gin-gonic/gin"
@@ -71,11 +71,11 @@ type worldNodeImpl struct {
 	revoked                  bool
 	control                  *websocket.Conn
 	controlDone              chan struct{}
-	domains                  map[string]worldserver.PeerDomain
+	domains                  map[string]worldprotocol.PeerDomain
 	memberCache              syncmap.SyncMap[memberCacheKey, cachedMember]
 	lookupWaiters            syncmap.SyncMap[string, memberLookupWaiter]
 	replyChannels            map[string]*peerChannel
-	directory                map[string]worldserver.DirectoryNode
+	directory                map[string]worldprotocol.DirectoryNode
 	channels                 map[*peerChannel]struct{}
 	attachments              map[string]bool
 	lastReceivedSequence     uint64
@@ -99,7 +99,7 @@ type WorldNodeOpt struct {
 	Relays                  []string
 	DirectURLs              []string
 	DefaultTarget           string
-	AdvertiseTargets        []worldserver.AdvertisedTarget
+	AdvertiseTargets        []worldprotocol.AdvertisedTarget
 	DefaultWait             time.Duration
 	Telemetry               *telemetry.Telemetry
 	reconcileInterval       time.Duration
@@ -128,7 +128,7 @@ func NewWorldNode(opt *WorldNodeOpt) (WorldNode, error) {
 		return nil, err
 	}
 	address := Address{Node: opt.NodeName, Domain: opt.Domain}
-	if !nodeOrTargetPattern.MatchString(address.Node) || !worldserver.IsValidDomain(address.Domain) {
+	if !nodeOrTargetPattern.MatchString(address.Node) || !worldprotocol.IsValidDomain(address.Domain) {
 		return nil, ErrInvalidWorldAddress
 	}
 
@@ -247,8 +247,8 @@ func (n *worldNodeImpl) Run(ctx context.Context, host WorldHost, rpc WorldRPCSer
 		}
 	}
 	// 3. 控制连接维护在独立任务里，通讯录、通道及收发状态由本循环更新。
-	announce := worldserver.NodeAnnounce{
-		Entries: worldserver.PeerEntries{DirectURLs: n.opt.DirectURLs, Relays: n.opt.Relays},
+	announce := worldprotocol.NodeAnnounce{
+		Entries: worldprotocol.PeerEntries{DirectURLs: n.opt.DirectURLs, Relays: n.opt.Relays},
 		Targets: n.opt.AdvertiseTargets,
 	}
 	n.tasks.Go(func() { runControlConnection(ctx, n.opt.Relays[0], n.opt.Identity, announce, n.events) })
@@ -425,8 +425,8 @@ func (n *worldNodeImpl) handleNodeEvent(ctx context.Context, event nodeEvent) er
 func (n *worldNodeImpl) handleControl(ctx context.Context, e controlReceived) error {
 	// 1. 控制面断线保留通讯录，吊销时清除全部授权。
 	switch e.envelope.Type {
-	case "", worldserver.ControlTypeNodeRevoked:
-		revoked := e.envelope.Type == worldserver.ControlTypeNodeRevoked
+	case "", worldprotocol.ControlTypeNodeRevoked:
+		revoked := e.envelope.Type == worldprotocol.ControlTypeNodeRevoked
 		if !revoked && n.control != e.socket {
 			return nil
 		}
@@ -447,13 +447,13 @@ func (n *worldNodeImpl) handleControl(ctx context.Context, e controlReceived) er
 		}
 		n.publish("status_changed", n.control != nil)
 		n.publish("peers_changed", n.getPeers())
-	case worldserver.ControlTypeDomainLookupResult:
+	case worldprotocol.ControlTypeDomainLookupResult:
 		if n.control != e.socket {
 			return nil
 		}
 		n.handleDomainLookupResult(e.envelope.Payload)
-	case worldserver.ControlTypeDirectory:
-		var directory worldserver.Directory
+	case worldprotocol.ControlTypeDirectory:
+		var directory worldprotocol.Directory
 		if json.Unmarshal(e.envelope.Payload, &directory) != nil {
 			return nil
 		}
@@ -467,7 +467,7 @@ func (n *worldNodeImpl) handleControl(ctx context.Context, e controlReceived) er
 		}
 		n.control = e.socket
 		n.updateDomains(directory.Domains)
-		n.directory = make(map[string]worldserver.DirectoryNode, len(directory.Nodes))
+		n.directory = make(map[string]worldprotocol.DirectoryNode, len(directory.Nodes))
 		for _, peer := range directory.Nodes {
 			if peer.Domain == n.address.Domain && peer.NodeID != n.opt.Identity.NodeID {
 				addr := peer.NodeName + "@" + peer.Domain
@@ -514,7 +514,7 @@ func (n *worldNodeImpl) handleControl(ctx context.Context, e controlReceived) er
 }
 
 // RegisterDirectRoutes 按握手提示选择同一监听器上的域或节点身份。
-func RegisterDirectRoutes(router gin.IRouter, node WorldNode, domain worldserver.WorldServer) {
+func RegisterDirectRoutes(router gin.IRouter, node WorldNode, domain interface{ ServeDomainDirect(*gin.Context) }) {
 	if node == nil && domain == nil {
 		return
 	}
@@ -542,7 +542,7 @@ func (n *worldNodeImpl) ServeNodeDirect(c *gin.Context) {
 	if err != nil {
 		return
 	}
-	socket.SetReadLimit(worldserver.ChannelFrameLimit)
+	socket.SetReadLimit(worldprotocol.ChannelFrameLimit)
 	transport := &directFrameTransport{socket}
 	if !n.post(c.Request.Context(), directAccepted{transport}) {
 		transport.Close()
@@ -576,7 +576,7 @@ func (n *worldNodeImpl) dialPeer(ctx context.Context, to Address) *peerChannel {
 		var channel SecureChannel
 		var err error
 		if to.Domain != n.address.Domain {
-			var member worldserver.DomainMember
+			var member worldprotocol.DomainMember
 			member, err = n.lookupMember(link.ctx, to, domain, control, done, true)
 			key, entries = member.PublicKey, member.Entries
 		}
@@ -848,7 +848,7 @@ func (n *worldNodeImpl) receiveMessage(ctx context.Context, link *peerChannel, m
 		return n.dropChannel(ctx, link, nil)
 	}
 	if msg.MessageID == "" || msg.To.NodeAddress() != n.address.NodeAddress() ||
-		msg.From.NodeAddress() != link.peer.NodeAddress() || !nodeOrTargetPattern.MatchString(msg.From.Node) || !worldserver.IsValidDomain(msg.From.Domain) ||
+		msg.From.NodeAddress() != link.peer.NodeAddress() || !nodeOrTargetPattern.MatchString(msg.From.Node) || !worldprotocol.IsValidDomain(msg.From.Domain) ||
 		(msg.From.Target != "" && !nodeOrTargetPattern.MatchString(msg.From.Target)) {
 		return n.dropChannel(ctx, link, nil)
 	}
@@ -890,7 +890,7 @@ func (n *worldNodeImpl) handleVerifiedMessage(ctx context.Context, link *peerCha
 		link.verified = true
 		if msg.Kind == "message" && msg.From.Domain != n.address.Domain && msg.RunOptions == nil && threadPeer != msg.From.NodeAddress() {
 			target := cmp.Or(msg.To.Target, n.opt.DefaultTarget)
-			if !slices.ContainsFunc(n.opt.AdvertiseTargets, func(t worldserver.AdvertisedTarget) bool { return t.Name == target && t.Visibility == "public" }) {
+			if !slices.ContainsFunc(n.opt.AdvertiseTargets, func(t worldprotocol.AdvertisedTarget) bool { return t.Name == target && t.Visibility == "public" }) {
 				failure = &worldError{"world_target_not_public", fmt.Sprintf("target %q does not accept messages from other domains", target)}
 			}
 		}
@@ -1420,7 +1420,7 @@ func (n *worldNodeImpl) handleClient(ctx context.Context, req clientRequested) c
 			Connected: n.control != nil, RelayAttachments: n.getRelayStatus(), PendingOutboxCount: len(pending),
 		}
 		if n.rpc != nil {
-			target := RemoteAccessTarget{Token: req.token, Name: n.opt.RemoteAccessName, Node: n.address.Node, Domain: n.address.Domain, PublicKey: n.opt.Identity.SignPublic, Entries: worldserver.PeerEntries{DirectURLs: n.opt.DirectURLs, Relays: n.opt.Relays}}
+			target := RemoteAccessTarget{Token: req.token, Name: n.opt.RemoteAccessName, Node: n.address.Node, Domain: n.address.Domain, PublicKey: n.opt.Identity.SignPublic, Entries: worldprotocol.PeerEntries{DirectURLs: n.opt.DirectURLs, Relays: n.opt.Relays}}
 			link, err := FormatRemoteAccessURL(n.opt.WebURL, target)
 			if err != nil {
 				return clientResult{err: err}
@@ -1639,7 +1639,7 @@ func writeControl(ctx context.Context, socket *websocket.Conn, kind string, valu
 	if err != nil {
 		return err
 	}
-	return wsjson.Write(ctx, socket, worldserver.ControlEnvelope{
+	return wsjson.Write(ctx, socket, worldprotocol.ControlEnvelope{
 		Type:    kind,
 		Payload: payload,
 	})
@@ -1663,7 +1663,7 @@ func (t *directFrameTransport) Close() error {
 }
 
 // ValidateAdvertisedTargets 校验通告项以及裸节点地址对应的默认目标。
-func ValidateAdvertisedTargets(defaultTarget string, targets []worldserver.AdvertisedTarget) error {
+func ValidateAdvertisedTargets(defaultTarget string, targets []worldprotocol.AdvertisedTarget) error {
 	for _, target := range targets {
 		if !nodeOrTargetPattern.MatchString(target.Name) || (target.Visibility != "domain" && target.Visibility != "public") {
 			return fmt.Errorf("invalid exposed world target %q", target.Name)

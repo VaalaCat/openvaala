@@ -9,6 +9,7 @@ import {
   type TabNode,
 } from "flexlayout-react"
 import { ConfigurationChangeDialog } from "@/components/base/configuration-change-dialog"
+import { BrowserEntry, BrowserPanel } from "./browser-panel"
 import { FileTab } from "./file-tab"
 import { DiffTab } from "./diff-tab"
 import { SessionMenu } from "@/components/conversation/session-menu"
@@ -271,7 +272,6 @@ function AreaMenu({
       >
         <DropdownMenuGroup>
           <DropdownMenuItem
-            className="text-ui"
             onClick={() => {
               terminalAction.current = "open"
               void workspace.openTerminal(tabSetID)
@@ -280,9 +280,9 @@ function AreaMenu({
             <TerminalIcon />
             {t("workspace.newTerminal")}
           </DropdownMenuItem>
+          <BrowserEntry workspace={workspace} tabSetID={tabSetID} />
           {isTerminalRunning && (
             <DropdownMenuItem
-              className="text-ui"
               onClick={() => {
                 terminalAction.current = "reset"
                 workspace.resetTerminal(selectedTabID!)
@@ -298,7 +298,6 @@ function AreaMenu({
           {splitDirections.map(({ direction, Icon, labelKey }) => (
             <DropdownMenuItem
               key={direction}
-              className="text-ui"
               onClick={() => {
                 terminalAction.current = "open"
                 void workspace.split(tabSetID, direction)
@@ -310,7 +309,6 @@ function AreaMenu({
           ))}
           {maximizeAction && (
             <DropdownMenuItem
-              className="text-ui"
               onClick={() => workspace.toggleMaximize(tabSetID)}
             >
               {maximizeAction === "maximize" ? (
@@ -368,6 +366,15 @@ function WorkspaceTabContent({
           workspace={workspace}
           location={tab.location}
           change={tab.change}
+        />
+      )
+    case "browser":
+      return (
+        <BrowserPanel
+          workspace={workspace}
+          tabID={tabID}
+          tab={tab}
+          session={workspace.getBrowserSession(tabID)!}
         />
       )
     case "terminal":

@@ -53,7 +53,7 @@ func (r *runtimeImpl) borrowSessionFile(ctx context.Context, loc defs.FileLocati
 			_, defaultID = running.conversation.GetExecutorDetails()
 			id = cmp.Or(id, defaultID)
 		}
-		ws, ctx, release, err = running.conversation.BorrowExecutorWorkspace(ctx, id)
+		ws, ctx, release, err = running.conversation.BorrowExecutorWorkspace(ctx, id, false)
 	case errors.Is(err, ErrConversationNotOpen):
 		// 2. 冷读使用已保存的执行位置，不通过 OpenConversation 恢复根 Agent。
 		saved, getErr := r.GetConversation(ctx, &GetConversationRequest{ConversationID: loc.ConversationID})

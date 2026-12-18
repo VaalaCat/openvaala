@@ -30,7 +30,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
 	"github.com/VaalaCat/openvaala/pkg/world"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -81,7 +81,7 @@ type Configuration interface {
 	GetWorldConfig() (config.WorldConfig, error)
 	GetWorldSettings() (config.WorldSettings, error)
 	PrepareWorldSettings(config.WorldSettings, bool) (*config.WorldSettingsUpdate, error)
-	SaveWorldSettings(*config.WorldSettingsUpdate, *worldserver.RegisterNodeResponse, string) error
+	SaveWorldSettings(*config.WorldSettingsUpdate, *worldprotocol.RegisterNodeResponse, string) error
 	// GetAgent 按名读取可编辑的 Agent 配置。
 	GetAgent(context.Context, string) (*defs.AgentConfig, error)
 	// SetAgent 写入并重载 Agent 配置。
@@ -133,7 +133,7 @@ type RuntimeServerOpt struct {
 	RemoteAccessRelays []string
 	WorldRunning       runtimeprotocol.WorldRunning
 	WorldNode          world.WorldNode
-	WorldServer        worldserver.WorldServer
+	WorldServer        worldprotocol.Admin
 	WorldIdentityPath  string
 	RestartRequests    chan<- ServeRestartRequest
 	Runtime            runtime.Runtime
@@ -394,10 +394,15 @@ func (s *runtimeServerImpl) handleTokenRejection(c *gin.Context) {
 	telemetry.GetLogger(ctx).Warn("connection rejected", "reason", "invalid token")
 }
 
-// RuntimeMessageConn 收发完整 RPC 消息，关闭时唤醒读写任务。
+// RuntimeMessageConn 收发完整 RPC 消息和多路帧，关闭时唤醒读写任务。
 type RuntimeMessageConn interface {
-	ReadMessage(context.Context) ([]byte, error)
-	WriteMessage(context.Context, []byte) error
+	// ReadMessage 读取一条完整消息。
+	ReadMessage(ctx context.Context) (payload []byte, err error)
+	// WriteMessage 写入一条消息，允许传输层压缩。
+	WriteMessage(ctx context.Context, payload []byte) error
+	// WriteMessageRaw 原样交给传输层写入二进制消息。
+	WriteMessageRaw(ctx context.Context, payload []byte) error
+	// Close 关闭连接并唤醒阻塞的读写。
 	Close() error
 }
 

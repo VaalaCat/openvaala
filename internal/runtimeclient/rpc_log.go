@@ -111,9 +111,9 @@ func (c *clientImpl) appendRPCFrame(frame RPCFrame) {
 }
 
 // observeRPCFrame 尽力采集一帧，队列拥塞只计数并合并唤醒，不阻塞网络读写。
-func (c *clientConnection) observeRPCFrame(direction RPCDirection, payload []byte) {
-	// 1. 关闭或暂停采集时不复制消息。
-	if c.rpcSamples == nil || c.rpcLogPaused.Load() {
+func (c *clientConnection) observeRPCFrame(direction RPCDirection, method string, payload []byte) {
+	// 1. 跳过浏览器高频消息以及关闭或暂停采集期间的帧。
+	if c.rpcSamples == nil || c.rpcLogPaused.Load() || method == "browser/event" || method == "browser/send" {
 		return
 	}
 	frame := RPCFrame{ConnectionID: c.rpcConnectionID, Time: time.Now(), Direction: direction, Payload: slices.Clone(payload)}

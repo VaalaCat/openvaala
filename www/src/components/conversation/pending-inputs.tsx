@@ -347,7 +347,6 @@ function PendingInputRow({
               <>
                 <DropdownMenuGroup>
                   <DropdownMenuItem
-                    className="text-ui"
                     disabled={!isPresent || !isReady || actionPending}
                     onClick={() => onAction("interrupt")}
                   >
@@ -359,7 +358,6 @@ function PendingInputRow({
             )}
             <DropdownMenuGroup>
               <DropdownMenuItem
-                className="text-ui"
                 variant="destructive"
                 disabled={!isPresent || !isReady}
                 onClick={onWithdraw}

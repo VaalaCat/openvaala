@@ -6,11 +6,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
 func TestWorldRemoteAccessLink(t *testing.T) {
-	target := RemoteAccessTarget{Node: "b", Domain: "home.test", PublicKey: make(ed25519.PublicKey, 32), Entries: worldserver.PeerEntries{Relays: []string{"wss://relay.test/prefix"}}}
+	target := RemoteAccessTarget{Node: "b", Domain: "home.test", PublicKey: make(ed25519.PublicKey, 32), Entries: worldprotocol.PeerEntries{Relays: []string{"wss://relay.test/prefix"}}}
 	for _, tc := range []struct{ name, base, want string }{
 		{"default", "", "https://relay.test/web/v1/#world="},
 		{"custom", "http://example.test:8080", "http://example.test:8080/web/v1/#world="},
@@ -48,7 +48,7 @@ func TestWorldRemoteAccessLink(t *testing.T) {
 	}{
 		{"key", func(t *RemoteAccessTarget) { t.PublicKey = nil }},
 		{"entries", func(t *RemoteAccessTarget) {
-			t.Entries = worldserver.PeerEntries{DirectURLs: []string{"ftp://invalid.test"}}
+			t.Entries = worldprotocol.PeerEntries{DirectURLs: []string{"ftp://invalid.test"}}
 		}},
 		{"node", func(t *RemoteAccessTarget) { t.Node = "b/a" }},
 	} {
@@ -77,7 +77,7 @@ func TestRemoteAccessOnboarding(t *testing.T) {
 		{"local only", "", []string{"http://localhost:8080"}, nil, "http://localhost:8080", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			target := RemoteAccessTarget{PublicKey: key, Name: "studio", Entries: worldserver.PeerEntries{Relays: tc.relays, DirectURLs: tc.direct}, Token: "a+&=% b"}
+			target := RemoteAccessTarget{PublicKey: key, Name: "studio", Entries: worldprotocol.PeerEntries{Relays: tc.relays, DirectURLs: tc.direct}, Token: "a+&=% b"}
 			link, err := FormatRemoteAccessURL(tc.page, target)
 			if err != nil || !strings.HasPrefix(link, tc.want+"/web/v1/#world=") || IsLocalPageURL(link) != tc.local {
 				t.Fatalf("page selection: %q %v", link, err)

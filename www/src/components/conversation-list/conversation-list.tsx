@@ -226,18 +226,16 @@ export function ConversationList({
                   setDisplay({ view: value === "time" ? "time" : "directory" })
                 }
               >
-                <DropdownMenuLabel className="text-caption color-muted">
+                <DropdownMenuLabel className="color-muted">
                   {t("conversationList.view.label")}
                 </DropdownMenuLabel>
                 <DropdownMenuRadioItem
-                  className="text-ui"
                   value="directory"
                   closeOnClick
                 >
                   {t("conversationList.view.directory")}
                 </DropdownMenuRadioItem>
                 <DropdownMenuRadioItem
-                  className="text-ui"
                   value="time"
                   closeOnClick
                 >
@@ -255,25 +253,22 @@ export function ConversationList({
                       setParam("source", value === "local" ? undefined : value)
                     }
                   >
-                    <DropdownMenuLabel className="text-caption color-muted">
+                    <DropdownMenuLabel className="color-muted">
                       {t("conversationList.sourceFilter.label")}
                     </DropdownMenuLabel>
                     <DropdownMenuRadioItem
-                      className="text-ui"
                       value="local"
                       closeOnClick
                     >
                       {t("conversationList.sourceFilter.local")}
                     </DropdownMenuRadioItem>
                     <DropdownMenuRadioItem
-                      className="text-ui"
                       value="world"
                       closeOnClick
                     >
                       {t("conversationList.sourceFilter.world")}
                     </DropdownMenuRadioItem>
                     <DropdownMenuRadioItem
-                      className="text-ui"
                       value="all"
                       closeOnClick
                     >
@@ -289,7 +284,7 @@ export function ConversationList({
                 <>
                   <DropdownMenuSeparator />
                   <DropdownMenuGroup>
-                    <DropdownMenuLabel className="text-caption color-muted">
+                    <DropdownMenuLabel className="color-muted">
                       {t("conversationList.servers")}
                     </DropdownMenuLabel>
                     {pool.map(({ entry, state, projectListUnsupported }) => {
@@ -298,7 +293,7 @@ export function ConversationList({
                       return (
                         <DropdownMenuCheckboxItem
                           key={entry.url}
-                          className="text-ui data-disabled:pointer-events-auto"
+                          className="data-disabled:pointer-events-auto"
                           checked={checked}
                           disabled={checked && visibleCount === 1}
                           closeOnClick={false}
@@ -328,7 +323,6 @@ export function ConversationList({
                   <DropdownMenuSeparator />
                   <DropdownMenuGroup>
                     <DropdownMenuItem
-                      className="text-ui"
                       onClick={() => $sidebarProjectOrder.set([])}
                     >
                       {t("conversationList.directory.resetSort")}

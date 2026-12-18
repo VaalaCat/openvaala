@@ -27,12 +27,12 @@ export function AdminSelect({
         if (v !== null) onChange(v)
       }}
     >
-      <SelectTrigger aria-label={label} className="min-w-0 text-ui">
+      <SelectTrigger aria-label={label} className="min-w-0">
         <SelectValue className="truncate" />
       </SelectTrigger>
       <SelectContent alignItemWithTrigger={false}>
         {options.map((v) => (
-          <SelectItem key={v.value} value={v.value} className="text-table">
+          <SelectItem key={v.value} value={v.value}>
             {v.label}
           </SelectItem>
         ))}

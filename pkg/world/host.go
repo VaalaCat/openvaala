@@ -138,7 +138,7 @@ func (h *runtimeHost) RunInboundTurn(ctx context.Context, req InboundTurnRequest
 				continue
 			}
 			finished, ok := sessionEvent.Event.(*session.SessionTurnFinished)
-			if !ok || !slices.Contains(finished.InputItemIDs, itemID) {
+			if !ok || !slices.ContainsFunc(finished.InputItems, func(input *defs.Item) bool { return input.ID == itemID }) {
 				continue
 			}
 			if finished.Err != nil {

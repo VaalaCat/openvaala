@@ -640,20 +640,22 @@ private struct ImportExternalSession: View {
                     } else {
                         TextField("搜索外部会话", text: $search).autocorrectionDisabled().submitLabel(.search)
                         ForEach(rows, id: \.sessionID) { row in
-                            Button { selection = selection == row.sessionID ? nil : row.sessionID } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    ModelChoiceRow(title: row.title.nilIfEmpty ?? "未命名会话 \(row.sessionID.prefix(8))", isSelected: selection == row.sessionID)
-                                    Text(row.cwd).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                                }.frame(minHeight: 44).contentShape(Rectangle())
-                            }.buttonStyle(.plain)
-                            if selection == row.sessionID {
-                                if let preview {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        Text(preview.firstUserMessage)
-                                        if preview.lastUserMessage != preview.firstUserMessage { Text(preview.lastUserMessage) }
-                                    }.font(.footnote).foregroundStyle(.secondary).lineLimit(4)
-                                } else if let previewError { Text(previewError).font(.footnote).foregroundStyle(.secondary) }
-                                else { ProgressView("正在加载预览") }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Button { selection = selection == row.sessionID ? nil : row.sessionID } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        ModelChoiceRow(title: row.title.nilIfEmpty ?? "未命名会话 \(row.sessionID.prefix(8))", isSelected: selection == row.sessionID)
+                                        Text(row.cwd).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                    }.frame(minHeight: 44).contentShape(Rectangle())
+                                }.buttonStyle(.plain)
+                                if selection == row.sessionID {
+                                    if let preview {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            Text(preview.firstUserMessage)
+                                            if preview.lastUserMessage != preview.firstUserMessage { Text(preview.lastUserMessage) }
+                                        }.font(.footnote).foregroundStyle(.secondary).lineLimit(4)
+                                    } else if let previewError { Text(previewError).font(.footnote).foregroundStyle(.secondary) }
+                                    else { ProgressView("正在加载预览") }
+                                }
                             }
                         }
                         if loading { ProgressView("正在读取外部会话") }

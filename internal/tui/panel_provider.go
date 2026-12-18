@@ -629,6 +629,7 @@ func (p *providerPanel) getFormProvider() defs.ProviderConfig {
 	if p.editedProvider != nil {
 		provider.Endpoints = p.editedProvider.Endpoints
 		provider.Headers = p.editedProvider.Headers
+		provider.ClearReasoningOnErrors = p.editedProvider.ClearReasoningOnErrors
 	}
 	return provider
 }

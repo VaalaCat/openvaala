@@ -1,6 +1,12 @@
 import { useLayoutEffect, useRef } from "react"
 import { useTranslation } from "react-i18next"
-import { Check } from "lucide-react"
+import { Button } from "@/components/ui/button"
+import {
+  Tooltip,
+  TooltipTrigger,
+  TooltipContent,
+} from "@/components/ui/tooltip"
+import { Check, CameraIcon, type LucideIcon } from "lucide-react"
 import { cn } from "@/lib/utils"
 
 function fitComment(field: HTMLTextAreaElement) {
@@ -12,11 +18,13 @@ export function ReferenceComment({
   comment = "",
   className,
   onConfirm,
+  onConfirmWithScreenshot,
   onChange,
 }: {
   comment?: string
   className?: string
   onConfirm?: (value: string) => void
+  onConfirmWithScreenshot?: (value: string) => void
   onChange?: (value: string) => void
 }) {
   const { t } = useTranslation()
@@ -25,13 +33,22 @@ export function ReferenceComment({
     if (input.current) fitComment(input.current)
   }, [])
   return (
-    <div
-      role="group"
-      aria-label={t("reference.comment")}
-      className={cn(
-        "flex min-h-8 items-end rounded-none border bg-popover p-1 text-popover-foreground",
-        className
-      )}
+    <ReferenceActions
+      label={t("reference.comment")}
+      className={className}
+      actions={[
+        [
+          Check,
+          onConfirmWithScreenshot ? t("reference.add") : t("reference.confirm"),
+          onConfirm && (() => onConfirm(input.current!.value)),
+        ],
+        [
+          CameraIcon,
+          t("reference.addWithScreenshot"),
+          onConfirmWithScreenshot &&
+            (() => onConfirmWithScreenshot(input.current!.value)),
+        ],
+      ]}
     >
       <textarea
         ref={input}
@@ -59,15 +76,56 @@ export function ReferenceComment({
           }
         }}
       />
-      {onConfirm && (
-        <button
-          type="button"
-          aria-label={t("reference.confirm")}
-          className="inline-flex size-7 shrink-0 items-center justify-center rounded-none color-muted hover:bg-muted"
-          onClick={() => onConfirm(input.current!.value)}
-        >
-          <Check aria-hidden className="size-4" />
-        </button>
+    </ReferenceActions>
+  )
+}
+
+// 文字评论和框选截图共用操作栏，按钮只显示图标。
+export function ReferenceActions({
+  children,
+  label,
+  actions,
+  className,
+}: {
+  children?: React.ReactNode
+  label: string
+  actions: [LucideIcon, string, (() => void) | undefined][]
+  className?: string
+}) {
+  return (
+    <div
+      role="group"
+      aria-label={label}
+      className={cn(
+        "flex min-h-8 items-end rounded-none border bg-popover p-1 text-popover-foreground",
+        className
+      )}
+    >
+      {children}
+      {actions.map(
+        ([Icon, label, action]) =>
+          action && (
+            <Tooltip key={label}>
+              <TooltipTrigger
+                delay={600}
+                render={
+                  <Button
+                    type="button"
+                    size="icon-sm"
+                    variant="ghost"
+                    aria-label={label}
+                    className="rounded-none color-muted"
+                    onClick={action}
+                  />
+                }
+              >
+                <Icon aria-hidden />
+              </TooltipTrigger>
+              <TooltipContent className="text-caption" side="bottom">
+                {label}
+              </TooltipContent>
+            </Tooltip>
+          )
       )}
     </div>
   )

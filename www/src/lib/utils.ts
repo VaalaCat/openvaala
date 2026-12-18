@@ -105,3 +105,13 @@ export function createTimeOrderedUUID(): string {
     hex.slice(10).join(""),
   ].join("-")
 }
+
+// 解析完整地址或相对地址，无法解析时返回空值。
+export function parseURL(input: string, base?: string | URL): URL | null {
+  // 1. 使用旧版 WebView 也支持的 URL 构造函数。
+  try {
+    return new URL(input, base)
+  } catch {
+    return null
+  }
+}

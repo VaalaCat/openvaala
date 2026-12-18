@@ -5,6 +5,18 @@ import Testing
 
 @MainActor @Suite(.timeLimit(.minutes(1)))
 struct ProviderSettingsTests {
+    @Test(arguments: [false, true]) func preservesReasoningRejectionKeywords(hasModelKeywords: Bool) {
+        let modelKeywords = hasModelKeywords ? ["cannot decode reasoning"] : nil
+        let provider = ProviderConfig(id: "demo", baseURL: "https://example.invalid", apiKey: "",
+                                      models: ["model": ProviderModelConfig(clearReasoningOnErrors: modelKeywords)],
+                                      clearReasoningOnErrors: ["-4003"])
+        var draft = ProviderSettingsDraft(provider)
+        draft.provider.baseURL = "https://other.example.invalid"
+        draft.provider.models?["model"]??.displayName = "Renamed"
+        #expect(draft.requestProvider.clearReasoningOnErrors == ["-4003"])
+        #expect(draft.requestProvider.models?["model"]??.clearReasoningOnErrors == modelKeywords)
+    }
+
     @Test(arguments: [false, true]) func fetchAndSaveUseOnlyThisDraftCredential(replace: Bool) async throws {
         let transport = ServerListFixtureTransport(host: "settings-provider.example.com", token: "fixture")
         let connection = RuntimeConnection(transport: transport)

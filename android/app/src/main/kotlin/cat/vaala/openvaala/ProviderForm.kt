@@ -111,7 +111,8 @@ internal class ProviderForm(val original: ProviderConfig?, val defaults: ModelDe
         } else null
         return ProviderConfig(providerId, protocol.takeUnless { it == "openai_responses" && original != null && original.protocol == null },
             toolProfile.trim().ifEmpty { null }, baseURL.trim(), endpointValues.ifEmpty { null },
-            apiKeyReplacement.ifEmpty { original?.apiKey.orEmpty() }, headerValues.ifEmpty { null }, modelValues)
+            apiKeyReplacement.ifEmpty { original?.apiKey.orEmpty() }, headerValues.ifEmpty { null }, modelValues,
+            clearReasoningOnErrors = original?.clearReasoningOnErrors)
     }
 
     // 找出沿用凭据时需确认的新目标。

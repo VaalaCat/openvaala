@@ -112,7 +112,7 @@ func (p *acpAgentProvider) ListSessions(ctx context.Context, ws workspace.Worksp
 		}
 		for i := skip; i < len(page.Sessions); i++ {
 			entry := page.Sessions[i]
-			title := ptrValue(entry.Title)
+			title := externalagent.CleanExternalSessionTitle(ptrValue(entry.Title))
 			if search == "" || strings.Contains(strings.ToLower(title), search) || strings.Contains(strings.ToLower(entry.Cwd), search) {
 				stamp, _ := time.Parse(time.RFC3339Nano, ptrValue(entry.UpdatedAt))
 				var updated int64

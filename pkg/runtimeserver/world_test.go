@@ -21,6 +21,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/sessiontoken"
 	"github.com/VaalaCat/openvaala/pkg/world"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
 	"github.com/gin-gonic/gin"
 )
@@ -304,7 +305,7 @@ func (n *worldSendNode) WaitMessage(ctx context.Context, _ world.WorldMessage, f
 
 func TestWorldAdminQueries(t *testing.T) {
 	opt := worldserver.NewWorldServerOpt("team.test", filepath.Join(t.TempDir(), "db", "world.db"), "world-admin")
-	opt.StaticACL = []worldserver.ACLRule{{From: []string{"owner:alice"}, To: []string{"*"}, Action: "allow"}}
+	opt.StaticACL = []worldprotocol.ACLRule{{From: []string{"owner:alice"}, To: []string{"*"}, Action: "allow"}}
 	control, err := worldserver.NewWorldServer(opt)
 	if err != nil {
 		t.Fatal(err)

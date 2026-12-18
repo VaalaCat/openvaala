@@ -3,9 +3,17 @@ import {
   remarkReplyFiles,
   replyFilePrefix,
 } from "@/lib/reply-file-links"
-import { createContext, memo, useContext, type ImgHTMLAttributes } from "react"
+import {
+  createContext,
+  memo,
+  useContext,
+  useState,
+  type ImgHTMLAttributes,
+} from "react"
 import {
   CheckIcon,
+  GlobeIcon,
+  ExternalLinkIcon,
   CopyIcon,
   DownloadIcon,
   Maximize2Icon,
@@ -22,6 +30,27 @@ import {
 import { ToolWorkspaceContext, ToolTurnContext } from "@/lib/item-renderers"
 import { getSessionFileSource, getToolFileLocation } from "@/lib/tool-arguments"
 import type { ReactNode } from "react"
+import { createPortal } from "react-dom"
+import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover"
+import {
+  ContextMenu,
+  ContextMenuTrigger,
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuSeparator,
+} from "@/components/ui/context-menu"
+import { $linkOpenBehavior } from "@/lib/conversation-display"
+import { copyText } from "@/lib/clipboard"
+import { notifyFailure } from "@/lib/notify"
+import { isExecutorAvailable } from "@/hooks/use-work-location"
+import type { TabWorkspace } from "@/lib/workspace/tab-workspace"
 import { CodeView } from "@/components/base/code-view"
 import { ImagePreview } from "@/components/base/image-preview"
 import { useTranslation } from "react-i18next"
@@ -172,6 +201,24 @@ function ReplyPath({ raw, children }: { raw: string; children: ReactNode }) {
     ) : (
       children
     )
+  if (!fileLink && ctx && /^https?:\/\//i.test(raw)) {
+    const available = ctx.executors?.filter(
+      (e) =>
+        (e.kind === "local" || e.kind === "ssh") &&
+        isExecutorAvailable(ctx.settings, e.id)
+    )
+    const executor =
+      available?.find((e) => e.id === ctx.defaultExecutorID) ?? available?.[0]
+    return (
+      <ConversationLink
+        url={raw}
+        workspace={ctx.workspace}
+        executorID={executor?.id}
+      >
+        {content}
+      </ConversationLink>
+    )
+  }
   if (!fileLink)
     return (
       <a
@@ -236,4 +283,160 @@ const markdownComponents: Components = {
       lang={/language-(\S+)/.exec(className ?? "")?.[1] ?? "text"}
     />
   ),
+}
+
+// 对话网页链接按偏好打开，临时选择和右键操作保留原始地址。
+function ConversationLink({
+  url,
+  workspace,
+  executorID,
+  children,
+}: {
+  url: string
+  workspace: TabWorkspace
+  executorID?: string
+  children: ReactNode
+}) {
+  // 1. 只有明确勾选时才更新本机偏好。
+  const { t } = useTranslation()
+  const [picker, setPicker] = useState<{
+    x: number
+    y: number
+    fallback: boolean
+  }>()
+  const [remember, setRemember] = useState(false)
+  const open = (target: "system" | "workspace") => {
+    if (picker && remember) $linkOpenBehavior.set(target)
+    setPicker(undefined)
+    if (target === "system") window.open(url, "_blank", "noopener,noreferrer")
+    else if (executorID) workspace.openBrowserLink(executorID, url)
+  }
+  // 2. 选中文本时沿用引用菜单，普通右键显示链接操作。
+  return (
+    <>
+      <ContextMenu>
+        <ContextMenuTrigger
+          className="select-text"
+          onContextMenu={(event) => {
+            if (window.getSelection()?.toString()) event.preventBaseUIHandler()
+          }}
+          render={
+            <a
+              className="text-link wrap-anywhere"
+              href={url}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(event) => {
+                const behavior = $linkOpenBehavior.get()
+                if (!event.altKey && behavior === "system") return
+                event.preventDefault()
+                if (!event.altKey && behavior === "workspace" && executorID) {
+                  open("workspace")
+                  return
+                }
+                const rect = event.currentTarget.getBoundingClientRect()
+                setRemember(false)
+                setPicker({
+                  x: event.detail ? event.clientX : rect.left,
+                  y: event.detail ? event.clientY : rect.bottom,
+                  fallback: !event.altKey && behavior === "workspace",
+                })
+              }}
+            >
+              {children}
+            </a>
+          }
+        />
+        <ContextMenuContent className="max-w-72">
+          <ContextMenuGroup>
+            <ContextMenuItem
+              disabled={!executorID}
+              onClick={() => open("workspace")}
+            >
+              <GlobeIcon />
+              {t("settings.links.openWorkspace")}
+            </ContextMenuItem>
+            {!executorID && (
+              <p className="px-2 pb-2 text-caption color-muted">
+                {t("settings.links.unavailable")}
+              </p>
+            )}
+            <ContextMenuItem onClick={() => open("system")}>
+              <ExternalLinkIcon />
+              {t("settings.links.openSystem")}
+            </ContextMenuItem>
+          </ContextMenuGroup>
+          <ContextMenuSeparator />
+          <ContextMenuGroup>
+            <ContextMenuItem
+              onClick={() =>
+                void copyText(url).catch((error) => notifyFailure(error, t))
+              }
+            >
+              <CopyIcon />
+              {t("settings.links.copy")}
+            </ContextMenuItem>
+          </ContextMenuGroup>
+        </ContextMenuContent>
+      </ContextMenu>
+      {picker &&
+        createPortal(
+          <Popover
+            open
+            onOpenChange={(value) => {
+              if (!value) setPicker(undefined)
+            }}
+          >
+            <PopoverTrigger
+              tabIndex={-1}
+              aria-hidden
+              className="pointer-events-none fixed size-px opacity-0"
+              style={{ left: picker.x, top: picker.y }}
+            />
+            <PopoverContent
+              align="start"
+              sideOffset={8}
+              className="max-w-[90vw] gap-1 p-2 text-ui"
+            >
+              <p className="truncate px-2 py-1 text-caption color-muted">
+                {url}
+              </p>
+              {!picker.fallback && (
+                <Button
+                  variant="ghost"
+                  className="justify-start text-ui"
+                  disabled={!executorID}
+                  onClick={() => open("workspace")}
+                >
+                  <GlobeIcon />
+                  {t("settings.links.openWorkspace")}
+                </Button>
+              )}
+              {!executorID && (
+                <p className="px-2 text-caption color-muted">
+                  {t("settings.links.unavailable")}
+                </p>
+              )}
+              <Button
+                variant="ghost"
+                className="justify-start text-ui"
+                onClick={() => open("system")}
+              >
+                <ExternalLinkIcon />
+                {picker.fallback
+                  ? t("settings.links.fallback")
+                  : t("settings.links.openSystem")}
+              </Button>
+              {!picker.fallback && (
+                <label className="mt-1 flex cursor-pointer items-center gap-2 border-t px-2 pt-2 pb-1 text-ui">
+                  <Checkbox checked={remember} onCheckedChange={setRemember} />
+                  {t("settings.links.remember")}
+                </label>
+              )}
+            </PopoverContent>
+          </Popover>,
+          document.body
+        )}
+    </>
+  )
 }

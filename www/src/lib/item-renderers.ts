@@ -20,6 +20,8 @@ import { FallbackItem } from "../components/conversation/items/fallback"
 import { HookRunItem } from "../components/conversation/items/hook-run"
 import { MemoryIndexItem } from "../components/conversation/items/memory-index"
 import { MessageItem } from "../components/conversation/items/message"
+import { EncryptedReasoningRejectedItem } from "../components/conversation/items/encrypted-reasoning-rejected"
+import { AgentChangeItem } from "../components/conversation/items/agent-change"
 import { ModelChangeItem } from "../components/conversation/items/model-change"
 import { ModelErrorItem } from "../components/conversation/items/model-error"
 import { ReasoningItem } from "../components/conversation/items/reasoning"
@@ -206,6 +208,8 @@ const itemRenderers: Partial<Record<ItemKind, ItemRenderer>> = {
   context_summary: ContextSummaryItem,
   session_fork: SessionForkItem,
   model_change: ModelChangeItem,
+  agent_change: AgentChangeItem,
+  encrypted_reasoning_rejected: EncryptedReasoningRejectedItem,
   executors_change: ExecutorsChangeItem,
   skill_instruction: SkillInstructionItem,
   agents_instruction: AgentsInstructionItem,
@@ -617,6 +621,8 @@ function shouldAggregateItem(
 ): boolean {
   // 1. 按类别读取开关；中途回复后已有新动作，父 Agent 的来信始终独立。
   switch (item.kind) {
+    case "encrypted_reasoning_rejected":
+      return true
     case "reasoning":
       return aggregation.reasoning
     case "tool_call":

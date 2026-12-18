@@ -1,11 +1,23 @@
+import {
+  getAppProxyBase,
+  getAppRequestURL,
+  isOpenVaalaAppHost,
+} from "./app-bridge"
 import { atom, computed } from "nanostores"
 import packageInfo from "../../../package.json" with { type: "json" }
 import { RpcError, rpcConnectionLostCode } from "../rpc-error"
+import {
+  decodeBrowserFrame,
+  decodeMuxFrame,
+  MuxVersion,
+  type BrowserImage,
+} from "./mux"
 import {
   ErrorCodeInvalidRequest,
   ErrorCodeMethodNotFound,
   PingMethod,
   ProtocolVersion,
+  type BrowserAttachResult,
   type ClientNotificationParams,
   type ConversationID,
   type JSONRPCMessage,
@@ -75,15 +87,26 @@ export interface ServerConnectionDeps {
 // 等待回复的请求
 interface PendingCall {
   method: string
+  onAttached?: (result: BrowserAttachResult) => void
   resolve(result: unknown): void
   reject(error: RpcError): void
 }
 
 const defaultDeps: ServerConnectionDeps = {
-  createTransport: (entry) =>
-    entry.worldTarget
-      ? new WorldTransport(entry.worldTarget, entry.token)
-      : new WebSocket(`${entry.url}?token=${encodeURIComponent(entry.token)}`),
+  createTransport: (entry) => {
+    if (!isOpenVaalaAppHost() && entry.worldTarget)
+      return new WorldTransport(entry.worldTarget, entry.token)
+    const socket = new WebSocket(
+      isOpenVaalaAppHost()
+        ? getAppRequestURL(
+            new URL("ws://127.0.0.1/api/v1/openvaala"),
+            entry.url
+          ).href
+        : `${entry.url}?token=${encodeURIComponent(entry.token)}`
+    )
+    socket.binaryType = "arraybuffer"
+    return socket
+  },
   // 包一层，保证 fetch 以全局对象为 this 调用
   fetch: (input, init) => fetch(input, init),
   setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
@@ -101,6 +124,7 @@ const terminalDataMethods = new Set<string>([
   "terminal/output",
 ])
 const textEncoder = new TextEncoder()
+const textDecoder = new TextDecoder()
 
 // ServerConnection 保存页面和一个 serve 之间的 WebSocket 连接：握手、请求与响应、通知分发、断线重连和 RPC 记录。
 export class ServerConnection {
@@ -117,7 +141,12 @@ export class ServerConnection {
   readonly $projectListUnsupported = atom(false)
   // 连上之后才有值，之后断线重连也保留
   readonly $identity = atom<InitializeResult | undefined>(undefined)
-  readonly $serverID = computed(this.$identity, (result) => result?.server_id)
+  readonly $serverID = computed(this.$identity, (result) =>
+    result && isOpenVaalaAppHost()
+      ? (this.entry.serverID ?? result.server_id)
+      : result?.server_id
+  )
+  readonly proxyBase?: string
   readonly $rpcLog = atom<RpcFrame[]>([])
   // RPC 记录是否暂停？暂停期间收发的帧不记
   readonly $isRpcLogPaused = atom(false)
@@ -142,6 +171,10 @@ export class ServerConnection {
   private failedConnectionAttempts = 0
   private nextRequestID = 1
   private readonly pendingCalls = new Map<number, PendingCall>()
+  private readonly browserStreams = new Map<number, string>()
+  private readonly browserFrameHandlers = new Set<
+    (attachmentID: string, image: BrowserImage) => void
+  >()
   private readonly notificationHandlers = new Map<
     ConversationID,
     Set<(notification: ServerNotification) => void>
@@ -159,6 +192,7 @@ export class ServerConnection {
       entry.url.includes("#world=") && !entry.worldTarget
         ? { ...entry, worldTarget: parseWorldLink(entry.url).target }
         : entry
+    this.proxyBase = getAppProxyBase(entry.url)
     this.deps = deps
   }
 
@@ -210,14 +244,19 @@ export class ServerConnection {
   // 发出一个请求并等待回复；没连上时立即以「连接已断开」失败
   call<M extends keyof MethodParams>(
     method: M,
-    params: MethodParams[M]
+    params: MethodParams[M],
+    onAttached?: (result: BrowserAttachResult) => void
   ): Promise<MethodResult[M]> {
     const socket = this.socket
     if (!socket || this.$state.get() !== "connected")
       return Promise.reject(
         new RpcError(rpcConnectionLostCode, "connection lost", method)
       )
-    return this.sendRequest(socket, method, params)
+    if (method === "browser/detach")
+      this.removeBrowserStream(
+        (params as MethodParams["browser/detach"]).attachment_id
+      )
+    return this.sendRequest(socket, method, params, onAttached)
   }
 
   // 发出一个不带编号的通知，不等回复；没连上时丢弃
@@ -259,6 +298,15 @@ export class ServerConnection {
     // 1. 登记处理函数并返回清理入口。
     this.serverNotificationHandlers.add(handler)
     return () => this.serverNotificationHandlers.delete(handler)
+  }
+
+  // 登记浏览器画面的订阅，返回退订入口。
+  listenBrowserFrames(
+    handler: (attachmentID: string, image: BrowserImage) => void
+  ): () => void {
+    // 1. 登记并在退订时移除此订阅。
+    this.browserFrameHandlers.add(handler)
+    return () => this.browserFrameHandlers.delete(handler)
   }
 
   // 连上（含重连后）时调用；返回取消登记的函数
@@ -358,17 +406,40 @@ export class ServerConnection {
 
   // 收到一帧：响应交给等待的请求，通知交给对应对话的处理函数
   private handleMessage(socket: WebSocketLike, event: MessageEvent): void {
-    // 1. 只处理当前连接上的文本帧，无法解析的帧丢弃。
+    // 1. 按当前连接消息的首字节分流。
     if (this.socket !== socket) return
     this.failedHeartbeats = 0
     if (this.heartbeatPending) {
       this.heartbeatPending = false
       this.scheduleHeartbeat(socket)
     }
-    if (typeof event.data !== "string") return
+    let text: string
+    if (typeof event.data === "string") {
+      if (!event.data.startsWith("{")) return
+      text = event.data
+    } else {
+      const data =
+        event.data instanceof ArrayBuffer
+          ? new Uint8Array(event.data)
+          : event.data instanceof Uint8Array &&
+              event.data.buffer instanceof ArrayBuffer
+            ? new Uint8Array(
+                event.data.buffer,
+                event.data.byteOffset,
+                event.data.byteLength
+              )
+            : undefined
+      if (!data) return
+      if (data[0] === MuxVersion) {
+        this.handleBrowserMuxFrame(data)
+        return
+      }
+      if (data[0] !== 0x7b) return
+      text = textDecoder.decode(data)
+    }
     let message: JSONRPCMessage
     try {
-      message = JSON.parse(event.data)
+      message = JSON.parse(text)
     } catch {
       return
     }
@@ -377,7 +448,7 @@ export class ServerConnection {
       const pending = this.pendingCalls.get(message.id)
       this.recordFrame(
         "received",
-        event.data,
+        text,
         pending &&
           [
             "world/admin/createToken",
@@ -406,16 +477,25 @@ export class ServerConnection {
             message.error.data
           )
         )
-      else pending.resolve(message.result)
+      else {
+        if (pending.method === "browser/attach") {
+          const result = message.result as BrowserAttachResult
+          this.browserStreams.set(result.stream_id, result.attachment_id)
+          pending.onAttached?.(result)
+        }
+        pending.resolve(message.result)
+      }
       return
     }
     // 3. 其余是通知：按 params.conversation_id 交给登记过的处理函数。
-    this.recordFrame("received", event.data, message, message.method)
+    this.recordFrame("received", text, message, message.method)
     const conversationID = (
       message.params as { conversation_id?: unknown } | undefined
     )?.conversation_id
     if (typeof conversationID !== "string") {
       const notification = message as unknown as GlobalServerNotification
+      if (notification.method === "browser/closed")
+        this.removeBrowserStream(notification.params.attachment_id)
       for (const handler of [...this.serverNotificationHandlers])
         handler(notification)
       return
@@ -425,6 +505,42 @@ export class ServerConnection {
       ...(this.notificationHandlers.get(conversationID) ?? []),
     ])
       handler(notification)
+  }
+
+  // 接收原接入的图片，确认后交给订阅方。
+  private handleBrowserMuxFrame(data: Uint8Array<ArrayBuffer>): void {
+    // 1. 找到原接入；元信息损坏时解绑并报告该接入已断开。
+    const frame = decodeMuxFrame(data)
+    if (!frame) return
+    const attachment_id = this.browserStreams.get(frame.streamID)
+    if (!attachment_id) return
+    const image = decodeBrowserFrame(frame.payload)
+    if (!image) {
+      void this.call("browser/detach", { attachment_id }).catch(() => undefined)
+      for (const handler of [...this.serverNotificationHandlers])
+        handler({
+          method: "browser/closed",
+          params: { attachment_id, reason: "browser stream disconnected" },
+        })
+      return
+    }
+    // 2. 确认序号，再交付原始图片。
+    this.notify("browser/send", {
+      attachment_id,
+      payload: { type: "ack", seq: image.seq },
+    })
+    for (const handler of [...this.browserFrameHandlers])
+      handler(attachment_id, image)
+  }
+
+  // 删除本连接中接入对应的图片流。
+  private removeBrowserStream(attachmentID: string): void {
+    // 1. 找到接入并移除它的流号。
+    for (const [streamID, id] of this.browserStreams) {
+      if (id !== attachmentID) continue
+      this.browserStreams.delete(streamID)
+      break
+    }
   }
 
   // 连接断开或超时：未回复的请求失败，结束手动尝试，再探测鉴权并退避重连。
@@ -576,10 +692,18 @@ export class ServerConnection {
     // 2. 等待响应或取消，最后清理这次探测。
     try {
       const response = this.deps
-        .fetch(this.entry.url.replace(/^ws/, "http"), {
-          headers: { Authorization: `Bearer ${this.entry.token}` },
-          signal: controller.signal,
-        })
+        .fetch(
+          getAppRequestURL(
+            new URL(this.entry.url.replace(/^ws/, "http")),
+            this.entry.url
+          ).href,
+          {
+            headers: isOpenVaalaAppHost()
+              ? {}
+              : { Authorization: `Bearer ${this.entry.token}` },
+            signal: controller.signal,
+          }
+        )
         .then(
           (response) => response.status === 401,
           () => false
@@ -644,6 +768,7 @@ export class ServerConnection {
     this.clearHeartbeatTimer()
     this.heartbeatPending = false
     this.socket = undefined
+    this.browserStreams.clear()
     socket.onopen = null
     socket.onmessage = null
     socket.onclose = null
@@ -664,13 +789,15 @@ export class ServerConnection {
   private sendRequest<M extends keyof MethodParams>(
     socket: WebSocketLike,
     method: M,
-    params: MethodParams[M]
+    params: MethodParams[M],
+    onAttached?: (result: BrowserAttachResult) => void
   ): Promise<MethodResult[M]> {
     const id = this.nextRequestID++
     const payload = { id, method, params }
     return new Promise((resolve, reject) => {
       this.pendingCalls.set(id, {
         method,
+        onAttached,
         resolve: resolve as (result: unknown) => void,
         reject,
       })
@@ -698,7 +825,10 @@ export class ServerConnection {
     method?: string,
     id?: number
   ): void {
+    // 1. 跳过浏览器串流和暂停记录期间的消息。
+    if (method === "browser/event" || method === "browser/send") return
     if (this.$isRpcLogPaused.get()) return
+    // 2. 统计大小并保留最近的记录。
     const frame: RpcFrame = {
       direction,
       method,

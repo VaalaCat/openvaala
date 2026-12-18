@@ -4338,9 +4338,9 @@ func TestSessionCollaborationRPC(t *testing.T) {
 		params map[string]any
 	}{
 		{"wait on idle root", operator, "session/wait", map[string]any{}},
-		{"send to sibling", scoped, "session/send", map[string]any{"session_id": sibling, "message": "work"}},
+		{"interrupt sibling", scoped, "session/send", map[string]any{"session_id": sibling, "message": "work", "interrupt": true}},
 		{"interrupt direct parent", scoped, "session/send", map[string]any{"session_id": record.RootSessionID, "message": "work", "interrupt": true}},
-		{"operator sending as child to sibling", operator, "session/send", map[string]any{"source_session_id": child, "session_id": sibling, "message": "work"}},
+		{"operator changing sibling model as child", operator, "session/send", map[string]any{"source_session_id": child, "session_id": sibling, "message": "work", "model": "test/other"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.params["conversation_id"] = record.ID

@@ -69,6 +69,7 @@ public func conversationRows(_ items: [ViewItem], pageSeams: Set<ItemID> = [],
         if !view.turnID.isEmpty {
             switch view.item {
             case .modelError: group = .modelErrors
+            case .encryptedReasoningRejected: group = .process
             case .reasoning where aggregation.reasoning: group = .process
             case .toolCall where aggregation.tools, .toolResult where aggregation.tools: group = .process
             case .message(_, let message):

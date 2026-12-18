@@ -19,7 +19,7 @@ func IsSameSession(a, b Session) bool {
 	return a.ID == b.ID && a.UpdatedAt == b.UpdatedAt && a.ConversationID == b.ConversationID &&
 		a.AgentName == b.AgentName && a.TaskName == b.TaskName && a.ParentSessionID == b.ParentSessionID &&
 		a.ParentTurnID == b.ParentTurnID && a.ParentCallID == b.ParentCallID && a.Model == b.Model &&
-		reflect.DeepEqual(a.External, b.External) && maps.Equal(a.Labels, b.Labels) && a.Background == b.Background &&
+		reflect.DeepEqual(a.AgentHandoff, b.AgentHandoff) && reflect.DeepEqual(a.External, b.External) && maps.Equal(a.Labels, b.Labels) && a.Background == b.Background &&
 		a.DetachedConversationID == b.DetachedConversationID && a.DetachedFromConversationID == b.DetachedFromConversationID &&
 		a.DetachedFromSessionID == b.DetachedFromSessionID && a.SuppressFinishReport == b.SuppressFinishReport
 }
@@ -107,6 +107,16 @@ func toolCallFromLLMKit(modelCall *llmkit.ToolCall) (*ToolCall, error) {
 	return call, nil
 }
 
+// GetItemIDs 按输入顺序取出 Item ID。
+func GetItemIDs(items []*Item) []ItemID {
+	// 1. 逐项提取 ID。
+	ids := make([]ItemID, len(items))
+	for i, item := range items {
+		ids[i] = item.ID
+	}
+	return ids
+}
+
 // CloneItems 深拷贝切片和每条 Item，保留 nil 切片和 nil 元素。
 func CloneItems(items []*Item) []*Item {
 	copies := slices.Clone(items)
@@ -142,6 +152,7 @@ func (item *Item) Clone() *Item {
 		ModelError:           item.ModelError.Clone(),
 		ContextSummary:       item.ContextSummary.Clone(),
 		SessionFork:          item.SessionFork.Clone(),
+		AgentChange:          item.AgentChange.Clone(),
 		ModelChange:          item.ModelChange.Clone(),
 		ExecutorsChange:      item.ExecutorsChange.Clone(),
 		SkillInstruction:     item.SkillInstruction.Clone(),
@@ -198,6 +209,10 @@ func (content *Content) Clone() *Content {
 		if ref.Source.Location != nil {
 			location := *ref.Source.Location
 			ref.Source.Location = &location
+		}
+		if ref.Source.BrowserElement != nil {
+			element := *ref.Source.BrowserElement
+			ref.Source.BrowserElement = &element
 		}
 		cloned.Reference = &ref
 	}
@@ -390,6 +405,19 @@ func (fork *SessionFork) Clone() *SessionFork {
 	return &cloned
 }
 
+// Clone 复制 Agent 切换记录及可选的交接正文。
+func (change *AgentChange) Clone() *AgentChange {
+	if change == nil {
+		return nil
+	}
+	copy := *change
+	if change.HandoffSummary != nil {
+		text := *change.HandoffSummary
+		copy.HandoffSummary = &text
+	}
+	return &copy
+}
+
 // Clone 复制模型切换记录。
 func (change *ModelChange) Clone() *ModelChange {
 	// 1. nil 返回 nil，否则复制切换前后的模型选择。
@@ -476,7 +504,14 @@ func (notification *SubagentNotification) Clone() *SubagentNotification {
 
 // SelectContextHistoryItems 从正序历史里选出发给模型的上下文：最新摘要和它没覆盖的 Item。
 func SelectContextHistoryItems(items []*Item) ([]*Item, error) {
-	// 1. 找到最新的分叉标记和最新的摘要。
+	// 1. 只在最后一次跨端交接之后查找摘要。
+	for i := len(items) - 1; i >= 0; i-- {
+		if items[i].IsAgentHandoff() {
+			items = items[i:]
+			break
+		}
+	}
+	// 找到最新的分叉标记和最新的摘要。
 	forkIndex, summaryIndex := -1, -1
 	for i, item := range items {
 		switch item.Kind {
@@ -520,26 +555,26 @@ func SelectContextHistoryItems(items []*Item) ([]*Item, error) {
 			result = append(result, item.Clone())
 		}
 	}
-	// 4. 去掉最近一次模型切换之前的推理。
-	return dropReasoningBeforeModelChange(result), nil
+	// 4. 去掉最近一次模型切换或思考拒收标记之前的推理。
+	return dropReasoningBeforeReset(result), nil
 }
 
-// dropReasoningBeforeModelChange 原地移除最新模型切换之前的推理 Item。
-func dropReasoningBeforeModelChange(items []*Item) []*Item {
-	// 1. 定位最新模型切换，没有切换时返回原切片。
-	changeIndex := -1
+// dropReasoningBeforeReset 原地移除最后一个模型切换或思考拒收标记之前的推理 Item。
+func dropReasoningBeforeReset(items []*Item) []*Item {
+	// 1. 定位最后一个重置点。
+	resetIndex := -1
 	for index, item := range items {
-		if item.Kind == ItemModelChange {
-			changeIndex = index
+		if item.Kind == ItemAgentChange || item.Kind == ItemModelChange || item.Kind == ItemEncryptedReasoningRejected {
+			resetIndex = index
 		}
 	}
-	if changeIndex < 0 {
+	if resetIndex < 0 {
 		return items
 	}
 	// 2. 保留其余 Item，复用输入切片。
 	kept := items[:0]
 	for index, item := range items {
-		if index < changeIndex && item.Kind == ItemReasoning {
+		if index < resetIndex && item.Kind == ItemReasoning {
 			continue
 		}
 		kept = append(kept, item)

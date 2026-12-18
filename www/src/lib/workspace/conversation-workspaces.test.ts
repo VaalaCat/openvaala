@@ -45,6 +45,7 @@ class FakeConnection {
       }
       case "session/subscribe":
         return Promise.resolve({
+          history_source: "native:root",
           last_saved_ordinal: 0,
           streaming_items: [],
           pending_inputs: { inputs: [] },
@@ -86,6 +87,10 @@ class FakeConnection {
   }
 
   notify(): void {}
+
+  listenBrowserFrames(): () => void {
+    return () => {}
+  }
 
   listenServer(): () => void {
     return () => {}
@@ -777,4 +782,26 @@ test("separate servers use separate keys", async () => {
     "a"
   )
   assert.deepEqual(getTabKinds(restoredA.open("c1")), ["main", "terminal"])
+})
+
+test("browser layout restores only the executor and session without opening Chrome", () => {
+  const { workspaces, storage, connection } = createWorkspaces()
+  const workspace = workspaces.open("c1")
+  workspace.openMain()
+  const id = workspace.openBrowser("ssh", "preview")
+  workspaces.leave()
+  assert.deepEqual(readSaved(storage).conversations.c1.tabs[id], {
+    kind: "browser",
+    executorID: "ssh",
+    sessionName: "preview",
+  })
+  const restored = workspaces.open("c1")
+  assert.notEqual(restored, workspace)
+  assert.ok(restored.getBrowserSession(id))
+  assert.equal(restored.openBrowser("ssh", "preview"), id)
+  assert.equal(
+    connection.calls.some(({ method }) => method.startsWith("browser/")),
+    false
+  )
+  workspaces.release()
 })

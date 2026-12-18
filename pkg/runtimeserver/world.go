@@ -9,7 +9,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/world"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
 func handleWorldGetStatus(ctx context.Context, connection *serverConnection, _ *runtimeprotocol.EmptyParams) (*world.NodeStatus, error) {
@@ -191,15 +191,15 @@ func handleWorldListThreads(ctx context.Context, connection *serverConnection, p
 	return &result, worldRPCError(err)
 }
 
-func handleWorldAdminListUsers(ctx context.Context, connection *serverConnection, _ *runtimeprotocol.EmptyParams) (*worldserver.ListUsersResult, error) {
+func handleWorldAdminListUsers(ctx context.Context, connection *serverConnection, _ *runtimeprotocol.EmptyParams) (*worldprotocol.ListUsersResult, error) {
 	if connection.worldServer == nil {
 		return nil, worldRPCError(errWorldAdminDisabled)
 	}
 	users, err := connection.worldServer.ListUsers(ctx)
-	return &worldserver.ListUsersResult{Users: users}, worldAdminRPCError(ctx, err)
+	return &worldprotocol.ListUsersResult{Users: users}, worldAdminRPCError(ctx, err)
 }
 
-func handleWorldAdminGetACLMatrix(ctx context.Context, connection *serverConnection, params *worldserver.GetACLMatrixRequest) (*worldserver.ACLMatrix, error) {
+func handleWorldAdminGetACLMatrix(ctx context.Context, connection *serverConnection, params *worldprotocol.GetACLMatrixRequest) (*worldprotocol.ACLMatrix, error) {
 	if connection.worldServer == nil {
 		return nil, worldRPCError(errWorldAdminDisabled)
 	}
@@ -207,7 +207,7 @@ func handleWorldAdminGetACLMatrix(ctx context.Context, connection *serverConnect
 	return &matrix, worldAdminRPCError(ctx, err)
 }
 
-func handleWorldAdminListNodes(ctx context.Context, connection *serverConnection, _ *runtimeprotocol.EmptyParams) ([]worldserver.AdminNode, error) {
+func handleWorldAdminListNodes(ctx context.Context, connection *serverConnection, _ *runtimeprotocol.EmptyParams) ([]worldprotocol.AdminNode, error) {
 	if connection.worldServer == nil {
 		return nil, worldRPCError(errWorldAdminDisabled)
 	}
@@ -231,7 +231,7 @@ func handleWorldAdminRevokeOwner(ctx context.Context, connection *serverConnecti
 	return &runtimeprotocol.EmptyResult{}, worldAdminRPCError(ctx, err)
 }
 
-func handleWorldAdminListTokens(ctx context.Context, connection *serverConnection, _ *runtimeprotocol.EmptyParams) ([]worldserver.JoinTokenInfo, error) {
+func handleWorldAdminListTokens(ctx context.Context, connection *serverConnection, _ *runtimeprotocol.EmptyParams) ([]worldprotocol.JoinTokenInfo, error) {
 	if connection.worldServer == nil {
 		return nil, worldRPCError(errWorldAdminDisabled)
 	}
@@ -239,7 +239,7 @@ func handleWorldAdminListTokens(ctx context.Context, connection *serverConnectio
 	return result, worldAdminRPCError(ctx, err)
 }
 
-func handleWorldAdminCreateToken(ctx context.Context, connection *serverConnection, params *worldserver.CreateJoinTokenRequest) (*worldserver.CreateJoinTokenResponse, error) {
+func handleWorldAdminCreateToken(ctx context.Context, connection *serverConnection, params *worldprotocol.CreateJoinTokenRequest) (*worldprotocol.CreateJoinTokenResponse, error) {
 	if connection.worldServer == nil {
 		return nil, worldRPCError(errWorldAdminDisabled)
 	}
@@ -255,7 +255,7 @@ func handleWorldAdminRevokeToken(ctx context.Context, connection *serverConnecti
 	return &runtimeprotocol.EmptyResult{}, worldAdminRPCError(ctx, err)
 }
 
-func handleWorldAdminGetACL(ctx context.Context, connection *serverConnection, _ *runtimeprotocol.EmptyParams) ([]worldserver.ACLRule, error) {
+func handleWorldAdminGetACL(ctx context.Context, connection *serverConnection, _ *runtimeprotocol.EmptyParams) ([]worldprotocol.ACLRule, error) {
 	if connection.worldServer == nil {
 		return nil, worldRPCError(errWorldAdminDisabled)
 	}
@@ -263,7 +263,7 @@ func handleWorldAdminGetACL(ctx context.Context, connection *serverConnection, _
 	return result, worldAdminRPCError(ctx, err)
 }
 
-func handleWorldAdminReplaceACL(ctx context.Context, connection *serverConnection, params *[]worldserver.ACLRule) (*runtimeprotocol.EmptyResult, error) {
+func handleWorldAdminReplaceACL(ctx context.Context, connection *serverConnection, params *[]worldprotocol.ACLRule) (*runtimeprotocol.EmptyResult, error) {
 	if connection.worldServer == nil {
 		return nil, worldRPCError(errWorldAdminDisabled)
 	}
@@ -287,10 +287,10 @@ func worldAdminRPCError(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, worldserver.ErrDomainKeyConflict) {
+	if errors.Is(err, worldprotocol.ErrDomainKeyConflict) {
 		return newWorldRPCError("world_domain_name_taken", err.Error())
 	}
-	var invalid *worldserver.InvalidAdminRequestError
+	var invalid *worldprotocol.InvalidAdminRequestError
 	if errors.As(err, &invalid) {
 		return newWorldRPCError("invalid_arguments", err.Error())
 	}
@@ -306,7 +306,7 @@ func newWorldRPCError(code, message string) *runtimeprotocol.JSONRPCError {
 	return &runtimeprotocol.JSONRPCError{Code: rpcCode, Message: message, Data: &runtimeprotocol.JSONRPCErrorData{Code: code}}
 }
 
-func handleWorldAdminListDomains(ctx context.Context, connection *serverConnection, params *runtimeprotocol.EmptyParams) (*worldserver.ListDomainsResult, error) {
+func handleWorldAdminListDomains(ctx context.Context, connection *serverConnection, params *runtimeprotocol.EmptyParams) (*worldprotocol.ListDomainsResult, error) {
 	if connection.worldServer == nil {
 		return nil, worldRPCError(errWorldAdminDisabled)
 	}
@@ -314,7 +314,7 @@ func handleWorldAdminListDomains(ctx context.Context, connection *serverConnecti
 	return &result, worldAdminRPCError(ctx, err)
 }
 
-func handleWorldAdminAddDomain(ctx context.Context, connection *serverConnection, params *worldserver.AddDomainRequest) (*worldserver.PeerDomain, error) {
+func handleWorldAdminAddDomain(ctx context.Context, connection *serverConnection, params *worldprotocol.AddDomainRequest) (*worldprotocol.PeerDomain, error) {
 	if connection.worldServer == nil {
 		return nil, worldRPCError(errWorldAdminDisabled)
 	}

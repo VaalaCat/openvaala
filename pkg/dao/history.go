@@ -29,6 +29,9 @@ func LoadContextHistory(
 			continue
 		}
 		collected = append(collected, item)
+		if item.IsAgentHandoff() {
+			break
+		}
 		// 2. 记下是否读过分叉标记；最新摘要出现在分叉标记之前的继承历史里时，读到它就停止。
 		if item.Kind == defs.ItemSessionFork {
 			passedFork = true
@@ -113,6 +116,9 @@ func (d *itemDAOImpl) GetModelRequestHistory(ctx context.Context, conversationID
 				return nil, fmt.Errorf("summary %q covers an unexpected item", item.ID)
 			}
 			foundSummary = true
+		}
+		if item.IsAgentHandoff() {
+			history = nil
 		}
 		history = append(history, item)
 		if item.ID == through {

@@ -134,11 +134,11 @@ Agent 的工具分四组：
 
 这组工具让 Agent 把工作交给子 Agent，并和它们协调。实际用起来是什么样，见[子 Agent](../guides/conversations.md#子-agent)。
 
-- `spawn_agent`：启动一个子 Agent。参数：`task_name` 和 `message`（必填）；`agent_name`（任何一个已配置的 Agent；默认和当前 Agent 相同）；`model`（`provider/model`）和 `reasoning_effort`；`fork_turns`：继承多少已完成的历史，可以是 `none`（默认）、`all`，或者最近几个 Turn 的数量。子 Agent 每完成一轮都会自动汇报。
-- `send_message`：给子 Agent 或者自己的直接父 Agent 发消息。`mode` 是 `normal`（开始新一轮，忙时排队）或 `steer`（补充进正在进行的这一轮）。发给子 Agent 时，可以用 `model` 和 `reasoning_effort` 换掉它的模型。
+- `spawn_agent`：启动一个子 Agent。参数：`task_name` 和 `message`（必填）；`agent_name`（任何一个已配置的 Agent；默认和当前 Agent 相同）；`model`（`provider/model`）和 `reasoning_effort`；`fork_turns`：继承多少已完成的历史，可以是 `none`（默认）、`all`，或者最近几个 Turn 的数量。子 Agent 默认在每轮结束时自动汇报，只有兄弟来信的轮次除外。
+- `send_message`：给后代、直接父 Agent 或同一父 Agent 下的兄弟发消息。`mode` 是 `normal`（开始新一轮，忙时排队）或 `steer`（补充进正在进行的这一轮）。只有发给后代时，才能用 `model` 和 `reasoning_effort` 换掉它的模型。
 - `wait_agent`：等到子 Agent 汇报，或者有补充消息到达（来自你或其他 Agent）。`timeout_seconds` 是 1 到 600；默认 30。它返回被唤醒的原因；消息本身在下一次请求时交给模型。
 - `interrupt_agent`：取消子 Agent 正在运行的那一轮。
-- `list_agents`：列出所有子 Agent，带着状态、token 用量和上下文窗口。
+- `list_agents`：列出后代和同一父 Agent 下的兄弟，带着状态、token 用量和上下文窗口。
 - `read_session_history`：分页读取子 Agent 的历史，最新的在前。
 
 ## 限制 Agent 能用的工具

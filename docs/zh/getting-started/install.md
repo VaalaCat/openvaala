@@ -22,7 +22,7 @@ OpenVaala 支持 Linux 和 macOS，amd64 和 arm64 都可以，不支持 Windows
   openvaala --version
   ```
 
-- **桌面端安装包**，有 macOS 版（同时支持 Apple 芯片和 Intel 的通用版，需要 macOS 12 或更高）和 Linux 版。桌面端里也带着完整的命令行工具；怎么在终端里用它、Linux 需要装什么，见[桌面端](../guides/desktop.md)。
+- **桌面端安装包**，有 macOS 版（同时支持 Apple 芯片和 Intel 的通用版，需要 macOS 13 或更高）和 Linux 版。桌面端里也带着完整的命令行工具；怎么在终端里用它、Linux 需要装什么，见[桌面端](../guides/desktop.md)。
 
 ## 用 go install 安装
 
@@ -32,15 +32,15 @@ OpenVaala 支持 Linux 和 macOS，amd64 和 arm64 都可以，不支持 Windows
 go install github.com/VaalaCat/openvaala/cmd/openvaala@latest
 ```
 
-同一条命令换成 `cmd/openvaala-desktop`，会另外装一个名叫 `openvaala-desktop` 的程序，也放在 `$(go env GOPATH)/bin`。直接运行它会打开桌面窗口，里面同样有完整的命令行工具。这不是桌面端安装包：没有 `.app`、磁盘映像，也不会出现在应用菜单里。Linux 上仍然需要 GTK 3，WebView 还需要 WebKitGTK 4.1。见[桌面端](../guides/desktop.md)。
+同一条命令换成 `cmd/openvaala-app`，会另外装一个名叫 `openvaala-app` 的程序，也放在 `$(go env GOPATH)/bin`。直接运行它会打开桌面窗口，里面同样有完整的命令行工具。这不是桌面端安装包：没有 `.app`、磁盘映像，也不会出现在应用菜单里。Linux 上仍然需要 GTK 3，WebView 还需要 WebKitGTK 4.1。见[桌面端](../guides/desktop.md)。
 
 ```bash
-go install github.com/VaalaCat/openvaala/cmd/openvaala-desktop@latest
-openvaala-desktop                  # 原生界面
-openvaala-desktop app --webview     # WebView 窗口
+go install github.com/VaalaCat/openvaala/cmd/openvaala-app@latest
+openvaala-app                  # 原生界面
+openvaala-app app --webview     # WebView 窗口
 ```
 
-发布版本的 tag 包含已经构建好的 Web 页面，所以用 `@latest` 或指定发布版本安装上面两个程序后，都可以直接使用 Web 界面，不需要 Node.js 或 pnpm。开发分支不把生成的页面放进 Git，因此 `@main` 无法给浏览器或 WebView 提供本机的 Web 界面。这不影响原生界面，也不影响用 WebView 连接提供 Web 界面的远端服务。要从开发版提供 Web 界面，请按下面的说明从源码构建。在本仓库的检出目录里，用 `go install ./cmd/openvaala` 或 `go install ./cmd/openvaala-desktop` 安装你当前检出的版本。
+发布版本的 tag 包含已经构建好的 Web 页面，所以用 `@latest` 或指定发布版本安装上面两个程序后，都可以直接使用 Web 界面，不需要 Node.js 或 pnpm。开发分支不把生成的页面放进 Git，因此 `@main` 无法给浏览器或 WebView 提供本机的 Web 界面。这不影响原生界面，也不影响用 WebView 连接提供 Web 界面的远端服务。要从开发版提供 Web 界面，请按下面的说明从源码构建。在本仓库的检出目录里，用 `go install ./cmd/openvaala` 或 `go install ./cmd/openvaala-app` 安装你当前检出的版本。
 
 需要 Go 1.27.3 或更高版本。
 

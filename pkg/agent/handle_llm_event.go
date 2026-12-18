@@ -340,10 +340,18 @@ func (a *agentImpl) handleModelCallFinished(ctx context.Context, request *agentT
 		result.Err = err
 		return result
 	}
+	// 4. 保存拒收标记并清理上下文。生成任务用 withoutReasoning 清理本次请求，两处须保持一致。
 	if request.CallErr != nil {
+		if isEncryptedReasoningRejected(request.CallErr, a.opt.Model.ClearReasoningOnErrors) && a.opt.Context.IsReasoningPresent() {
+			marker := &defs.Item{ID: defs.NewItemID(), TurnID: a.opt.TurnID, Kind: defs.ItemEncryptedReasoningRejected}
+			a.appendDraftItem(marker)
+			a.sendEvents([]*AgentEvent{a.newItemEvent(AgentEventItemStarted, marker, nil),
+				a.finishItemWithReason(marker, AgentEventItemCompleted)})
+			result.Err = a.opt.Context.AppendItems(marker)
+		}
 		return result
 	}
-	// 4. 追加已完成的模型输出、发送用量，再把完整调用的独立副本交给生成任务。
+	// 5. 追加已完成的模型输出、发送用量，再把完整调用的独立副本交给生成任务。
 	completed, toolCalls := a.collectCompletedDraftItems(output)
 	if err := a.opt.Context.AppendItems(completed...); err != nil {
 		result.Err = fmt.Errorf("append agent output: %w", err)

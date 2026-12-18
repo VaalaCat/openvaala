@@ -12,6 +12,7 @@ type PageAncestor = {
 export type PageNavigation = {
   locationKey: string
   title: string
+  subtitle?: string
   parent?: PageAncestor
   parents?: PageAncestor[]
   // 点顶栏标题时调用，例如对话页改名；有它时标题是按钮，没有时标题只是文字

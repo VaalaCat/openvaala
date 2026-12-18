@@ -438,8 +438,8 @@ data: [DONE]
 			if err != nil || !found {
 				t.Fatalf("GetTurn() = %+v, %v, %v", record, found, err)
 			}
-			if !slices.Equal(turnResult.InputItemIDs, []defs.ItemID{input.ID}) {
-				t.Fatalf("InputItemIDs = %v, want [%s]", turnResult.InputItemIDs, input.ID)
+			if !slices.Equal(defs.GetItemIDs(turnResult.InputItems), []defs.ItemID{input.ID}) {
+				t.Fatalf("InputItems = %v, want [%s]", defs.GetItemIDs(turnResult.InputItems), input.ID)
 			}
 			if record.SessionID != sessionID || record.Status != tt.wantStatus {
 				t.Fatalf("Turn = %+v, want session %q and status %q", record, sessionID, tt.wantStatus)
@@ -3256,8 +3256,8 @@ func TestTurnWritesModelChange(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !slices.Equal(result.InputItemIDs, []defs.ItemID{input.ID}) {
-				t.Fatalf("input item IDs = %v, want only the input %s", result.InputItemIDs, input.ID)
+			if !slices.Equal(defs.GetItemIDs(result.InputItems), []defs.ItemID{input.ID}) {
+				t.Fatalf("input item IDs = %v, want only the input %s", defs.GetItemIDs(result.InputItems), input.ID)
 			}
 			page, err := store.query.ListItems(t.Context(), dao.ListItemsRequest{
 				ConversationID: conversationID,
@@ -3596,8 +3596,13 @@ func TestTurnSteerFinishBoundary(t *testing.T) {
 				t.Fatalf("missing terminal identity: %+v", got.result)
 			}
 			wantInputs := []defs.ItemID{first.ID, steer.ID}[:tt.wantInputs]
-			if !slices.Equal(got.result.InputItemIDs, wantInputs) {
-				t.Fatalf("InputItemIDs = %v, want %v", got.result.InputItemIDs, wantInputs)
+			if !slices.Equal(defs.GetItemIDs(got.result.InputItems), wantInputs) {
+				t.Fatalf("InputItems = %v, want %v", defs.GetItemIDs(got.result.InputItems), wantInputs)
+			}
+			for i, input := range got.result.InputItems {
+				if input.Message.Content[0].Text.Text != []string{"first", "steer"}[i] {
+					t.Fatalf("input %d=%+v", i, input)
+				}
 			}
 			pending, finished, turnIDs := inbox.get()
 			if len(pending) != tt.wantInboxItems || finished != tt.wantFinished {
@@ -4417,9 +4422,9 @@ func TestTurnHooks(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// 2. 检查被拦下的输入仍计入 InputItemIDs、本轮为 completed，最后一次模型请求包含或不含指定文本。
-			if result.Status != defs.TurnStatusCompleted || !slices.Equal(result.InputItemIDs, wantInputs) {
-				t.Fatalf("result status %q input IDs %v, want completed with %v", result.Status, result.InputItemIDs, wantInputs)
+			// 2. 检查被拦下的输入仍计入 InputItems、本轮为 completed，最后一次模型请求包含或不含指定文本。
+			if result.Status != defs.TurnStatusCompleted || !slices.Equal(defs.GetItemIDs(result.InputItems), wantInputs) {
+				t.Fatalf("result status %q input IDs %v, want completed with %v", result.Status, defs.GetItemIDs(result.InputItems), wantInputs)
 			}
 			if len(client.requests) != tt.wantModelCalls {
 				t.Fatalf("model calls = %d, want %d", len(client.requests), tt.wantModelCalls)
@@ -4711,6 +4716,10 @@ func TestTurnResumeConversation(t *testing.T) {
 			opening := turnUserMessage("opening")
 			opening.TurnID = opt.TurnID
 			opening.HandedOffInputItemID = opening.ID
+			if tt.steer {
+				opening.Message.From = &defs.Address{Kind: defs.IdentityAgent, ID: string(defs.NewSessionID())}
+				opening.Message.AgentSender = &defs.AgentSender{Relation: defs.AgentRelationSibling}
+			}
 			cp := &defs.TurnCheckpoint{TurnID: opt.TurnID, Step: 3, Phase: defs.TurnCheckpointPhaseRequest, StopHookContinuations: 7, IsContinuedByStopHook: true, Request: &defs.TurnRequestCheckpoint{Purpose: defs.ModelCallPurposeConversation, ModelCallID: "original-call", ModelCallThroughItemID: opening.ID}}
 			rec := defs.Turn{ID: opt.TurnID, ConversationID: opt.ConversationID, SessionID: opt.SessionID, Model: defs.ModelSelection{Ref: model.Ref}, Status: defs.TurnStatusRunning, ItemsRange: defs.TurnItemRange{FirstOrdinal: 1}}
 			if err := store.mutation.SetTurn(ctx, rec); err != nil {
@@ -4744,8 +4753,7 @@ func TestTurnResumeConversation(t *testing.T) {
 			if tt.steer {
 				s := turnUserMessage("already handed off")
 				s.TurnID = opt.TurnID
-				s.HandedOffInputItemID = s.ID
-				history = append(history, s)
+				history = append(history, s, &defs.Item{ID: defs.NewItemID(), TurnID: opt.TurnID, Kind: defs.ItemHookRun, HookRun: &defs.HookRun{ID: defs.NewHookRunID(), Event: defs.HookEventUserPromptSubmit, Status: defs.HookRunCompleted}, HandedOffInputItemID: s.ID})
 				wantInputIDs = append(wantInputIDs, s.ID)
 			}
 			if _, err := store.mutation.AppendItems(ctx, opt.ConversationID, opt.SessionID, history...); err != nil {
@@ -4792,8 +4800,11 @@ func TestTurnResumeConversation(t *testing.T) {
 			}
 			result, err := instance.Run(ctx, nil, events)
 			close(events)
-			if err != nil || result.Status != defs.TurnStatusCompleted || !slices.Equal(result.InputItemIDs, wantInputIDs) {
+			if err != nil || result.Status != defs.TurnStatusCompleted || !slices.Equal(defs.GetItemIDs(result.InputItems), wantInputIDs) {
 				t.Fatalf("resume result=%+v, err=%v", result, err)
+			}
+			if tt.steer && (result.InputItems[0].Message.AgentSender.Relation != defs.AgentRelationSibling || result.InputItems[1].Message.Content[0].Text.Text != "already handed off") {
+				t.Fatalf("recovered inputs=%+v", result.InputItems)
 			}
 			for event := range events {
 				if ev, ok := event.(*turn.TurnAgentEvent); ok && ev.Event.Item != nil && slices.ContainsFunc(opt.Resume.Items, func(old dao.LoggedItem) bool { return old.Item.ID == ev.Event.Item.ID }) {
@@ -5592,4 +5603,70 @@ type compactionResumeTurnClient struct {
 func (c *compactionResumeTurnClient) Call(ctx context.Context, req llmkit.Request, target llmkit.Target, opt llmkit.CallOptions) (<-chan llmkit.Event, error) {
 	c.targets = append(c.targets, target.Model)
 	return c.usageTurnClient.Call(ctx, req, target, opt)
+}
+
+func TestTurnPersistsReasoningResetBeforeRetry(t *testing.T) {
+	saveErr := errors.New("recovery marker storage failed")
+	for _, tt := range []struct {
+		name      string
+		writeErr  error
+		wantCalls int
+	}{{"persisted", nil, 2}, {"not persisted", saveErr, 1}} {
+		t.Run(tt.name, func(t *testing.T) {
+			stores := openTurnStorage(t)
+			conversation, session := defs.NewConversationID(), defs.NewSessionID()
+			history := &defs.Item{ID: defs.NewItemID(), TurnID: "old-turn", ModelCallID: "old-call", Kind: defs.ItemReasoning, Reasoning: &defs.Reasoning{Status: defs.ReasoningCompleted, Summary: []string{"old thinking"}}}
+			if _, err := stores.mutation.AppendItems(t.Context(), conversation, session, history); err != nil {
+				t.Fatal(err)
+			}
+			mutation := &reasoningResetMutation{Mutation: stores.mutation, err: tt.writeErr}
+			var calls atomic.Int32
+			savedBeforeRetry := make(chan bool, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprint(w, `{"error":{"code":"invalid_encrypted_content"}}`)
+					return
+				}
+				found := false
+				for item, err := range stores.query.ScanItems(r.Context(), conversation, session, storage.DirectionAsc) {
+					if err == nil && item.Kind == defs.ItemEncryptedReasoningRejected {
+						found = true
+						break
+					}
+				}
+				savedBeforeRetry <- found
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+			}))
+			defer server.Close()
+			opt := turn.NewTurnOpt(conversation, session, &agent.AgentDefinition{Name: "assistant"}, stores.query, mutation, llmkit.NewClient(llmkit.ClientOptions{}))
+			opt.Model = newTestModel(&llmkit.Target{Protocol: llmkit.ProtocolOpenAIChat, BaseURL: server.URL, Model: "provider-model"}, 0)
+			instance, err := newTestTurn(opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = instance.Run(t.Context(), []*defs.Item{turnUserMessage("retry")}, nil)
+			if got := int(calls.Load()); got != tt.wantCalls || !errors.Is(err, tt.writeErr) {
+				t.Fatalf("Run error=%v, requests=%d; want error=%v requests=%d", err, got, tt.writeErr, tt.wantCalls)
+			}
+			if tt.writeErr == nil && !<-savedBeforeRetry {
+				t.Fatal("retry reached upstream before reset marker was persisted")
+			}
+		})
+	}
+}
+
+type reasoningResetMutation struct {
+	dao.Mutation
+	err error
+}
+
+// AppendItems 写入 Item，按用例注入思考拒收标记的保存错误。
+func (m *reasoningResetMutation) AppendItems(ctx context.Context, conversation defs.ConversationID, session defs.SessionID, items ...*defs.Item) ([]dao.LoggedItem, error) {
+	// 1. 保存错误仅作用于拒收标记的写入。
+	if m.err != nil && slices.ContainsFunc(items, func(item *defs.Item) bool { return item.Kind == defs.ItemEncryptedReasoningRejected }) {
+		return nil, m.err
+	}
+	return m.Mutation.AppendItems(ctx, conversation, session, items...)
 }

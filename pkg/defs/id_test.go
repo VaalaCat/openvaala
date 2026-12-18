@@ -60,3 +60,17 @@ func TestNewSortableIDs(t *testing.T) {
 		})
 	}
 }
+
+// TestConversationBrowserSessionName 核对同前缀对话和非标准 ID 的浏览器会话名。
+func TestConversationBrowserSessionName(t *testing.T) {
+	// 1. 对照去掉连字符后的末尾 12 位检查名称。
+	for id, want := range map[defs.ConversationID]string{
+		"01a2827d-369c-755f-85bd-ba897bf884f6": "ov-ba897bf884f6",
+		"01a2827d-369c-755f-85bd-ba897bf884f7": "ov-ba897bf884f7",
+		"012345-6789ab":                        "ov-0123456789ab", "012345-6789a": "", "": "",
+	} {
+		if got := id.GetBrowserSessionName(); got != want {
+			t.Errorf("%q: got %q, want %q", id, got, want)
+		}
+	}
+}

@@ -39,7 +39,7 @@ func TestSessionInboxNativeHandoff(t *testing.T) {
 				if err != nil || len(opening) != 1 || opening[0].Items[0].ID != ids[0] {
 					t.Fatalf("TakeTurnInput() = %+v, %v; want opening %s", opening, err, ids[0])
 				}
-				if got := inboxItemIDs(inbox.GetUnreadSteer()); !slices.Equal(got, ids[1:]) {
+				if got := defs.GetItemIDs(inbox.GetUnreadSteer()); !slices.Equal(got, ids[1:]) {
 					t.Fatalf("unread = %v, want %v", got, ids[1:])
 				}
 				if err := inbox.ConfirmSteer(t.Context(), turnID, ids[:1]); err != nil {
@@ -140,7 +140,7 @@ func TestSessionInboxExternalHandoff(t *testing.T) {
 				t.Fatalf("next turn = %v, %v; want only %s", inboxBatchIDs(batch), err, next)
 			}
 			if test.startFailed {
-				if got := inboxItemIDs(readSessionLog(t, query, "inbox-conversation", "inbox-session")); !slices.Equal(got, want) {
+				if got := defs.GetItemIDs(readSessionLog(t, query, "inbox-conversation", "inbox-session")); !slices.Equal(got, want) {
 					t.Fatalf("failed turn items = %v, want %v", got, want)
 				}
 			}
@@ -178,8 +178,8 @@ func TestSessionInboxInputIDAndWithdraw(t *testing.T) {
 				t.Fatalf("duplicate got %s, want %s", got, item.ID)
 			}
 			got, err := inbox.Withdraw(ctx, item.ID)
-			if err != nil || !slices.Equal(inboxItemIDs(got), inboxItemIDs(items)) {
-				t.Fatalf("Withdraw() = %v, %v; want %v", inboxItemIDs(got), err, inboxItemIDs(items))
+			if err != nil || !slices.Equal(defs.GetItemIDs(got), defs.GetItemIDs(items)) {
+				t.Fatalf("Withdraw() = %v, %v; want %v", defs.GetItemIDs(got), err, defs.GetItemIDs(items))
 			}
 			if batch, err := inbox.TakeWholeBatch(ctx, defs.NewTurnID()); err != nil || len(batch) != 0 {
 				t.Fatalf("remaining batch = %v, %v", inboxBatchIDs(batch), err)
@@ -209,14 +209,6 @@ func addInboxInput(t *testing.T, inbox *session.SessionInbox, item *defs.Item, i
 	return itemID
 }
 
-func inboxItemIDs(items []*defs.Item) []defs.ItemID {
-	ids := make([]defs.ItemID, len(items))
-	for i, item := range items {
-		ids[i] = item.ID
-	}
-	return ids
-}
-
 func inboxBatchIDs(batch defs.SessionInputBatch) []defs.ItemID {
 	ids := make([]defs.ItemID, len(batch))
 	for i, group := range batch {
@@ -237,4 +229,63 @@ func (m *inboxCheckpointMutation) AppendSessionCheckpoint(ctx context.Context, c
 		return errInboxCheckpoint
 	}
 	return m.Mutation.AppendSessionCheckpoint(ctx, cid, sid, checkpoint)
+}
+
+// TestExternalInboxRecovery 校验崩溃时点不同的开场和补充回队规则。
+func TestExternalInboxRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		written, replayed, wantErr bool
+	}{{"allocated", false, false, false}, {"delivered", true, true, false}, {"uncertain", true, false, true}, {"same-text-different-delivery", true, true, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, m := openSessionDAO(t)
+			in := newSessionInbox(t, q, m)
+			ctx := t.Context()
+			items := []*defs.Item{sessionInput("one"), sessionInput("two")}
+			for _, item := range items {
+				addInboxInput(t, in, item, "")
+			}
+			if _, err := in.TakeWholeBatch(ctx, defs.NewTurnID()); err != nil {
+				t.Fatal(err)
+			}
+			if tc.written {
+				if err := in.BeginExternalDelivery(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			restarted := newSessionInbox(t, q, m)
+			if err := restarted.Load(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var replay []*defs.Item
+			if tc.replayed {
+				replay = items
+				if tc.wantErr {
+					replay = defs.CloneItems(items)
+					for _, item := range replay {
+						item.ID = defs.NewItemID()
+					}
+				}
+			}
+			if err := restarted.RecoverExternalInputs(ctx, replay); (err != nil) != tc.wantErr {
+				t.Fatalf("recovery: %v", err)
+			}
+			if tc.wantErr {
+				if !restarted.HasTurnInputs() {
+					t.Fatal("uncertain input deleted")
+				}
+				return
+			}
+			if restarted.HasTurnInputs() {
+				t.Fatal("stale turn")
+			}
+			batch, err := restarted.TakeWholeBatch(ctx, defs.NewTurnID())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.replayed && len(batch) != 0 || !tc.replayed && !slices.Equal(inboxBatchIDs(batch), defs.GetItemIDs(items)) {
+				t.Fatalf("requeued %+v", batch)
+			}
+		})
+	}
 }

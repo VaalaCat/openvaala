@@ -110,7 +110,7 @@ func TestForkConversation(t *testing.T) {
 					t.Fatalf("source store holds fork Turns %+v", turns)
 				}
 				if items := listSessionItems(t, sourceStore, forked.ID, forked.RootSessionID); len(items) != 0 {
-					t.Fatalf("source store holds fork Items %v", getItemIDs(items))
+					t.Fatalf("source store holds fork Items %v", defs.GetItemIDs(items))
 				}
 				if items := listSessionItems(t, sourceStore, source.record.ID, source.record.RootSessionID); len(items) != source.itemCount {
 					t.Fatalf("source Items = %d, want %d", len(items), source.itemCount)
@@ -179,8 +179,8 @@ func TestForkConversation(t *testing.T) {
 				if second.ForkedFromID != forked.ID {
 					t.Fatalf("ForkedFromID = %s, want %s", second.ForkedFromID, forked.ID)
 				}
-				want := getItemIDs(getTurnItems(listSessionItems(t, sourceStore, source.record.ID, source.record.RootSessionID), source.turnIDs[:1]))
-				if got := getItemIDs(listSessionItems(t, targetStore, second.ID, second.RootSessionID)); len(want) == 0 || !slices.Equal(got, want) {
+				want := defs.GetItemIDs(getTurnItems(listSessionItems(t, sourceStore, source.record.ID, source.record.RootSessionID), source.turnIDs[:1]))
+				if got := defs.GetItemIDs(listSessionItems(t, targetStore, second.ID, second.RootSessionID)); len(want) == 0 || !slices.Equal(got, want) {
 					t.Fatalf("second fork Items = %v, want first source Turn %v", got, want)
 				}
 				if first := readFirstLogItem(t, targetStore, second.ID, second.RootSessionID); first.Kind == defs.ItemSessionFork {
@@ -335,12 +335,12 @@ func TestForkConversation(t *testing.T) {
 			wantItems := getTurnItems(listSessionItems(t, store, source.record.ID, source.record.RootSessionID), source.turnIDs[:tt.wantTurns])
 			gotItems := listSessionItems(t, target, forked.ID, forked.RootSessionID)
 			if len(wantItems) == 0 || !reflect.DeepEqual(withoutUpdatedAt(gotItems), withoutUpdatedAt(wantItems)) {
-				t.Fatalf("forked Items = %v, want %v", getItemIDs(gotItems), getItemIDs(wantItems))
+				t.Fatalf("forked Items = %v, want %v", defs.GetItemIDs(gotItems), defs.GetItemIDs(wantItems))
 			}
 			if tt.wantItemsOfRunningTurn > 0 {
 				runningItems := getTurnItems(gotItems, source.turnIDs[len(source.turnIDs)-1:])
 				if len(runningItems) != tt.wantItemsOfRunningTurn {
-					t.Fatalf("forked running Turn Items = %v, want %d", getItemIDs(runningItems), tt.wantItemsOfRunningTurn)
+					t.Fatalf("forked running Turn Items = %v, want %d", defs.GetItemIDs(runningItems), tt.wantItemsOfRunningTurn)
 				}
 			}
 			if tt.check != nil {
@@ -517,7 +517,7 @@ func getContextItemIDs(t *testing.T, store *conversationStore, conversationID de
 	if err != nil {
 		t.Fatal(err)
 	}
-	return getItemIDs(history)
+	return defs.GetItemIDs(history)
 }
 
 // requireConversationIDs 检查没归档的对话正好是 ids。
@@ -549,16 +549,6 @@ func getTurnItems(items []*defs.Item, turnIDs []defs.TurnID) []*defs.Item {
 		}
 	}
 	return kept
-}
-
-// getItemIDs 按顺序提取 Item ID。
-func getItemIDs(items []*defs.Item) []defs.ItemID {
-	// 1. 按输入顺序提取 ID。
-	ids := make([]defs.ItemID, len(items))
-	for index, item := range items {
-		ids[index] = item.ID
-	}
-	return ids
 }
 
 // withoutUpdatedAt 返回 UpdatedAt 清零的 Item 副本。

@@ -125,11 +125,11 @@ pkg/dao   对话 · Session · Turn · Item
 
 | 路径 | 里面有什么 |
 | --- | --- |
-| `cmd/openvaala`、`cmd/openvaala-desktop` | CLI 和桌面端的入口 |
+| `cmd/openvaala`、`cmd/openvaala-app` | CLI 和桌面端的入口 |
 | `internal/cli` | 各个命令、启动和查找 Runtime 服务、ACP 适配 |
 | `internal/config` | 加载和校验配置、插件 |
 | `internal/tui` | 终端界面 |
-| `internal/desktop` | 桌面端的原生界面和 WebView 窗口 |
+| `internal/app` | 桌面端的原生界面和 WebView 窗口 |
 | `internal/appserver` | Codex app-server 适配 |
 | `internal/modelcatalog` | 添加 Provider 时用的 models.dev 目录 |
 | `pkg/runtimeserver`、`pkg/runtimeprotocol` | WebSocket 服务和它的协议类型 |

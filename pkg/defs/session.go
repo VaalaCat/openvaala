@@ -30,6 +30,8 @@ type Session struct {
 	Model ModelSelection `json:"model,omitzero"`
 	// External 保存外部后端的恢复句柄。
 	External *ExternalSession `json:"external,omitempty"`
+	// AgentHandoff 在新任首次接收任务前保留原来的恢复信息。
+	AgentHandoff *AgentHandoff `json:"agent_handoff,omitempty"`
 	// Labels 是会话标签。
 	Labels map[string]string `json:"labels,omitempty"`
 	// Background 是否在默认会话列表中隐藏？
@@ -54,6 +56,15 @@ type ExternalSession struct {
 	Metadata   map[string]any `json:"metadata,omitempty"`
 	// OptionSelections 是用户在这个会话里选定、Agent 已接受的选项。
 	OptionSelections []ExternalOptionSelection `json:"option_selections,omitempty"`
+}
+
+// AgentHandoff 记录最后实际执行任务的 Agent，不保存历史正文。
+type AgentHandoff struct {
+	// ChangeID 标识本次原生交接，重启时按它确认提示是否已写入。
+	ChangeID         ItemID           `json:"change_id,omitempty"`
+	PreviousAgent    string           `json:"previous_agent"`
+	PreviousModel    ModelSelection   `json:"previous_model,omitzero"`
+	PreviousExternal *ExternalSession `json:"previous_external,omitempty"`
 }
 
 // AgentConfig 是 agents/ 下一个 Agent 文件的内容；原生 default Agent 沿用未指定的内置字段。
@@ -211,10 +222,24 @@ type SessionInputGroup struct {
 
 // SessionTurnInputs 保存已分配到原 Turn 的待交接输入。
 type SessionTurnInputs struct {
+	// ExternalDeliveryStarted 表示外部驱动可能已经收到这批输入，重启时须核对回放。
+	ExternalDeliveryStarted bool `json:"external_delivery_started,omitempty"`
 	// TurnID 是这批输入已分配到的轮次，重启不重新分配。
 	TurnID TurnID `json:"turn_id"`
 	// OpeningInput 是启动该轮的第一组输入。交接完即为 nil，不从补充输入中递补。
 	OpeningInput *SessionInputGroup `json:"opening_input,omitempty"`
 	// SteerInputs 是该轮未交接的补充输入，依投递顺序逐组交接；没有时为空。
 	SteerInputs []SessionInputGroup `json:"steer_inputs,omitempty"`
+}
+
+// GetHistorySource 返回已提交历史的身份，未开轮时仍使用前任绑定。
+func (s Session) GetHistorySource() string {
+	name, binding := s.AgentName, s.External
+	if h := s.AgentHandoff; h != nil {
+		name, binding = h.PreviousAgent, h.PreviousExternal
+	}
+	if binding == nil {
+		return "native:" + string(s.ID)
+	}
+	return "external:" + name + ":" + binding.ExecutorID + ":" + binding.SessionID
 }

@@ -22,7 +22,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/world"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
 // maxItemsPageBytes 是一页日志累计 JSON 字节数的截取值，超过后保留当前 Item 再截断。
@@ -155,6 +155,7 @@ var openvaalaMethods = map[string]methodHandler{
 	"session/history":                     newMethodHandler(handleSessionHistory),
 	"session/contextUsage":                newMethodHandler(handleSessionContextUsage),
 	"session/details":                     newMethodHandler(handleSessionDetails),
+	"session/setAgent":                    newMethodHandler(handleSessionSetAgent),
 	"session/setModel":                    newMethodHandler(handleSessionSetModel),
 	"model/list":                          newMethodHandler(handleModelList),
 	"agent/list":                          newMethodHandler(handleAgentList),
@@ -196,6 +197,11 @@ var openvaalaMethods = map[string]methodHandler{
 	"conversation/running/unsubscribe":    newMethodHandler(handleRunningConversationsUnsubscribe),
 	"session/subscribe":                   newMethodHandler(handleSessionSubscribe),
 	"session/unsubscribe":                 newMethodHandler(handleSessionUnsubscribe),
+	"browser/list":                        newMethodHandler(handleBrowserList),
+	"browser/attach":                      newMethodHandler(handleBrowserAttach),
+	"browser/control":                     newMethodHandler(handleBrowserControl),
+	"browser/pick":                        newMethodHandlerWithResult[runtimeprotocol.BrowserPickParams, *runtime.BrowserElementInfo](handleBrowserPick),
+	"browser/detach":                      newMethodHandler(handleBrowserDetach),
 	"terminal/open":                       newMethodHandler(handleTerminalOpen),
 	"terminal/attach":                     newMethodHandler(handleTerminalAttach),
 	"terminal/input":                      newMethodHandler(handleTerminalInput),
@@ -1177,10 +1183,10 @@ func handleSessionSubscribe(ctx context.Context, connection *serverConnection, p
 		forwardOpenVaalaSubscription(ctx, connection, key, registration, subscription.Events, newOpenVaalaNotification, subscription.GetCloseReason)
 	})
 	result := &runtimeprotocol.SubscribeSessionResult{
-		Restoring:        subscription.Restoring,
-		LastSavedOrdinal: subscription.LastSavedOrdinal,
-		StreamingItems:   toStreamingItems(subscription.StreamingItems),
-		PendingInputs:    subscription.PendingInputs,
+		Restoring:     subscription.Restoring,
+		HistorySource: subscription.HistorySource, LastSavedOrdinal: subscription.LastSavedOrdinal,
+		StreamingItems: toStreamingItems(subscription.StreamingItems),
+		PendingInputs:  subscription.PendingInputs,
 	}
 	if state := subscription.ExternalState; state != nil {
 		result.Options = &state.Options
@@ -1325,7 +1331,7 @@ func newOpenVaalaNotification(key subscriptionKey, event conversation.Conversati
 func newOpenVaalaSessionNotification(target runtimeprotocol.NotificationTarget, event session.SessionEvent) *runtimeprotocol.JSONRPCMessage {
 	// 1. 按 Session 事件填入通知参数；Agent 测量和模型调用结束事件不生成内容通知。
 	switch event := event.(type) {
-	case *session.SessionExternalBindingUpdated, *session.SessionHistoryRestored:
+	case *session.SessionAgentDelivered, *session.SessionExternalBindingUpdated, *session.SessionHistoryRestored:
 		return nil
 	case *session.SessionExternalStateUpdated:
 		return &runtimeprotocol.JSONRPCMessage{Method: "session/externalStateUpdated", Params: &runtimeprotocol.SessionExternalStateUpdatedParams{NotificationTarget: target, Options: event.Options, Capabilities: event.Capabilities, Commands: event.Commands}}
@@ -1352,7 +1358,7 @@ func newOpenVaalaSessionNotification(target runtimeprotocol.NotificationTarget, 
 				NotificationTarget: target,
 				TurnID:             event.TurnID,
 				Status:             event.Status,
-				InputItemIDs:       getNonNilSlice(event.InputItemIDs),
+				InputItemIDs:       defs.GetItemIDs(event.InputItems),
 				FinalModelCallID:   event.FinalModelCallID,
 				Error:              getErrorText(event.Err),
 			},
@@ -1818,14 +1824,14 @@ func handleSetWorld(ctx context.Context, c *serverConnection, p *runtimeprotocol
 	if err != nil {
 		return nil, err
 	}
-	var registration *worldserver.RegisterNodeResponse
+	var registration *worldprotocol.RegisterNodeResponse
 	var serverURL string
 	if join := p.Join; join != nil {
 		identity, err := world.LoadOrCreateIdentity(c.worldIdentityPath)
 		if err != nil {
 			return nil, err
 		}
-		serverURL, err = worldserver.ParseJoinCode(join.InviteCode)
+		serverURL, err = worldprotocol.ParseJoinCode(join.InviteCode)
 		if err != nil {
 			return nil, err
 		}
@@ -1895,4 +1901,13 @@ func handleWriteFile(ctx context.Context, c *serverConnection, p *runtime.WriteF
 // GetGitStatus 列出会话工作目录的 Git 改动。
 func handleGetGitStatus(ctx context.Context, c *serverConnection, p *runtime.GitStatusParams) (*runtime.GitStatusResult, error) {
 	return c.runtime.GetGitStatus(ctx, p)
+}
+
+// handleSessionSetAgent 等待目标驱动就绪后返回会话的新配置。
+func handleSessionSetAgent(ctx context.Context, c *serverConnection, p *runtimeprotocol.SetSessionAgentParams) (*runtimeprotocol.SessionResult, error) {
+	record, err := c.runtime.SetSessionAgent(ctx, (*runtime.SetSessionAgentRequest)(p))
+	if err != nil {
+		return nil, err
+	}
+	return &runtimeprotocol.SessionResult{Session: record}, nil
 }

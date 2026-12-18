@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/VaalaCat/openvaala/internal/localruntime"
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 )
@@ -140,7 +141,7 @@ func openReindexOpt(t *testing.T, dataDirectory string) (*dao.DAOOpt, func()) {
 	if err := ensureDataDirectory(dataDirectory); err != nil {
 		t.Fatal(err)
 	}
-	opt, closeStorage, err := openStorage(dataDirectory)
+	opt, closeStorage, err := localruntime.OpenStorage(dataDirectory)
 	if err != nil {
 		t.Fatal(err)
 	}

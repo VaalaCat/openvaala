@@ -142,7 +142,7 @@ export function ProjectGroup({
     <DropdownMenuItem
       variant={hasConversations ? "default" : "destructive"}
       disabled={hasConversations}
-      className="text-ui data-disabled:pointer-events-auto"
+      className="data-disabled:pointer-events-auto"
       onClick={() => {
         remove.reset()
         setDialog("delete")
@@ -292,7 +292,6 @@ export function ProjectGroup({
               <DropdownMenuContent align="end" className="sidebar-action-menu">
                 <DropdownMenuGroup>
                   <DropdownMenuItem
-                    className="text-ui"
                     onClick={() => {
                       rename.reset()
                       setDialog("rename")

@@ -68,6 +68,22 @@ const (
 	ErrorCodeTerminalNotFound     = -32004
 )
 
+// ── 多路传输帧 ──
+
+// MuxFrame 是一条底层消息中的多路头和载荷。
+type MuxFrame struct {
+	Flags    byte
+	Kind     uint16
+	StreamID uint32
+	Payload  []byte
+}
+
+// BrowserFrameMetadata 保存随 JPEG 一起传输的序号和上游元信息。
+type BrowserFrameMetadata struct {
+	Seq      uint64          `json:"seq"`
+	Metadata json.RawMessage `json:"metadata"`
+}
+
 // ── OpenVaala 请求参数 ──
 
 // InitializeParams 是 initialize 的参数：客户端信息和它使用的协议版本。
@@ -230,6 +246,9 @@ type TestSSHExecutorResult struct {
 type ListSSHConfigHostsResult struct {
 	Hosts []defs.SSHConfigHost `json:"hosts"`
 }
+
+// SetSessionAgentParams 指定要接管当前会话的 Agent。
+type SetSessionAgentParams conversation.SetSessionAgentRequest
 
 // SetSessionModelParams 是 session/setModel 的参数。
 type SetSessionModelParams struct {
@@ -648,6 +667,8 @@ type SubscribeSessionResult struct {
 	Options      *defs.ExternalOptions      `json:"options,omitempty"`
 	Capabilities *defs.ExternalCapabilities `json:"capabilities,omitempty"`
 	Commands     []defs.ExternalCommand     `json:"commands,omitempty"`
+	// HistorySource 变化后客户端丢弃旧位置，重新同步历史。
+	HistorySource string `json:"history_source"`
 	// LastSavedOrdinal 及之前的日志用 session/items/list 补齐。
 	LastSavedOrdinal storage.Ordinal `json:"last_saved_ordinal"`
 	// StreamingItems 是正在生成的 Item，后续 item/delta 按 item_index 接上。
@@ -956,4 +977,46 @@ type WorldTokenParams struct {
 
 type WorldDomainParams struct {
 	Domain string `json:"domain"`
+}
+
+// ── 浏览器接入请求、响应与通知 ──
+
+// BrowserAttachResult 返回本连接新建的浏览器接入。
+type BrowserAttachResult struct {
+	// AttachmentID 是本次接入的标识。
+	AttachmentID string `json:"attachment_id"`
+	// StreamID 是二进制画面使用的连接内编号。
+	StreamID uint32 `json:"stream_id"`
+}
+
+// BrowserPickParams 指定本连接已接入的画面和点击位置。
+type BrowserPickParams struct {
+	// AttachmentID 是当前连接中的浏览器接入标识。
+	AttachmentID string `json:"attachment_id"`
+	// X 是距视口左边的 CSS 像素数。
+	X int `json:"x"`
+	// Y 是距视口顶边的 CSS 像素数。
+	Y int `json:"y"`
+}
+
+// BrowserDetachParams 指定本连接要断开的浏览器接入。
+type BrowserDetachParams struct {
+	// AttachmentID 是要断开的接入标识。
+	AttachmentID string `json:"attachment_id"`
+}
+
+// BrowserMessageParams 携带客户端输入或服务端转发的浏览器事件。
+type BrowserMessageParams struct {
+	// AttachmentID 是收发消息的接入标识。
+	AttachmentID string `json:"attachment_id"`
+	// Payload 是浏览器串流的 JSON 对象。
+	Payload json.RawMessage `json:"payload"`
+}
+
+// BrowserClosedParams 由服务端在浏览器串流结束时发给所属连接。
+type BrowserClosedParams struct {
+	// AttachmentID 是已结束的接入标识。
+	AttachmentID string `json:"attachment_id"`
+	// Reason 是可展示的结束原因。
+	Reason string `json:"reason"`
 }

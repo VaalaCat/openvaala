@@ -5,6 +5,10 @@ import { cn, createTimeOrderedUUID } from "./utils"
 test("文字角色合并保留主题颜色，并由最后的角色覆盖字号", () => {
   const cases = [
     {
+      classes: ["text-ui text-muted-foreground", "text-code"],
+      expected: "text-muted-foreground text-code",
+    },
+    {
       classes: ["text-xs text-primary-foreground", "text-ui"],
       expected: "text-primary-foreground text-ui",
     },

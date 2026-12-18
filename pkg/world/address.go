@@ -3,8 +3,9 @@ package world
 import (
 	"errors"
 	"fmt"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
 	"regexp"
+
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 
 	"strings"
 )
@@ -23,7 +24,7 @@ func ParseAddress(raw, defaultDomain string) (Address, error) {
 		domain = defaultDomain
 	}
 	// 2. 校验节点、域名和显式指定的目标。
-	if !nodeOrTargetPattern.MatchString(node) || !worldserver.IsValidDomain(domain) || (hasTarget && !nodeOrTargetPattern.MatchString(target)) {
+	if !nodeOrTargetPattern.MatchString(node) || !worldprotocol.IsValidDomain(domain) || (hasTarget && !nodeOrTargetPattern.MatchString(target)) {
 		return Address{}, fmt.Errorf("%w: invalid world address %q", ErrInvalidWorldAddress, raw)
 	}
 	return Address{

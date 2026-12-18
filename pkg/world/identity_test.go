@@ -14,7 +14,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
 func testNodeIdentity(t *testing.T) NodeIdentity {
@@ -129,7 +129,7 @@ func TestRegisterNode(t *testing.T) {
 		t.Run(code, func(t *testing.T) {
 			id := testNodeIdentity(t)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var req worldserver.RegisterNodeRequest
+				var req worldprotocol.RegisterNodeRequest
 				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.NodeName != "one" || len(req.Signature) == 0 || r.URL.Path != "/world/v1/nodes/register" {
 					t.Errorf("register: %+v %v", req, err)
 				}
@@ -137,7 +137,7 @@ func TestRegisterNode(t *testing.T) {
 					http.Error(w, "world_join_token_invalid", http.StatusForbidden)
 					return
 				}
-				json.NewEncoder(w).Encode(worldserver.RegisterNodeResponse{NodeName: "one", NodeID: id.NodeID, Domain: "team"})
+				json.NewEncoder(w).Encode(worldprotocol.RegisterNodeResponse{NodeName: "one", NodeID: id.NodeID, Domain: "team"})
 			}))
 			defer server.Close()
 			result, err := RegisterNode(t.Context(), id, server.URL, "one", code)

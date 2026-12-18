@@ -461,7 +461,10 @@ for (const {
           )
           return
         }
-        assert.deepEqual(await messages, ['{"id":1,"result":{}}', expected])
+        assert.deepEqual(await messages, [
+          new TextEncoder().encode('{"id":1,"result":{}}'),
+          expected,
+        ])
         if (stalled) assert.deepEqual(closedHosts, [stalled])
         if (slowDiscovery) assert.equal(discoveryCancelled, true)
         events.emit("drop")

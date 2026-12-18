@@ -12,12 +12,14 @@ import {
 import { i18n, initializeI18n } from "../../i18n"
 import {
   ErrorCodeConversationNotFound,
+  type BrowserAttachResult,
   type ExecutorSettings,
   type MethodParams,
   type SessionRuntimeInfo,
   type TerminalItem,
 } from "../api/protocol.gen"
 import type { ServerConnection } from "../api/server-connection"
+import { clearDraft, getDraft } from "../drafts"
 import { RpcError } from "../rpc-error"
 import { sideConversationInstruction } from "./side-conversation"
 import { TabWorkspace } from "./tab-workspace"
@@ -44,11 +46,28 @@ class FakeConnection {
   private readonly forkedConversationIDs = ["side-1", "side-2"]
   private terminalCount = 0
 
-  call(method: keyof MethodParams, params: unknown): Promise<unknown> {
+  call(
+    method: keyof MethodParams,
+    params: unknown,
+    onAttached?: (result: BrowserAttachResult) => void
+  ): Promise<unknown> {
     this.calls.push({ method, params })
     if (this.failingMethods.has(method))
       return Promise.reject(new RpcError(-32603, "boom", method))
     switch (method) {
+      case "browser/list":
+        return Promise.resolve({
+          executor_id: "ssh",
+          default_session_name: "preview",
+          sessions: [],
+        })
+      case "browser/attach": {
+        const result = { attachment_id: "attachment", stream_id: 1 }
+        onAttached?.(result)
+        return Promise.resolve(result)
+      }
+      case "browser/detach":
+        return Promise.resolve({})
       case "conversation/fork":
         return Promise.resolve({
           conversation: {
@@ -80,6 +99,7 @@ class FakeConnection {
         return Promise.resolve({ title: "", sessions: [] })
       case "session/subscribe":
         return Promise.resolve({
+          history_source: "native:root",
           last_saved_ordinal: 0,
           streaming_items: [],
           pending_inputs: { inputs: [] },
@@ -135,6 +155,10 @@ class FakeConnection {
   }
 
   notify(): void {}
+
+  listenBrowserFrames(): () => void {
+    return () => {}
+  }
 
   listenServer(): () => void {
     return () => {}
@@ -1831,4 +1855,93 @@ test("file and diff titles use the shortest distinguishing path", async () => {
   )
   await workspace.closeTab(tabs[1])
   assert.equal(workspace.getTabTitle(tabs[0]), "src/index.ts")
+})
+
+test("browser tabs reuse each executor/session pair and only detach on release", async () => {
+  for (const release of ["tab", "workspace"]) {
+    const { workspace, connection } = createWorkspace()
+    workspace.openMain()
+    const id = workspace.openBrowser("ssh", "preview")
+    const session = workspace.getBrowserSession(id)!
+    session.setVisible(true)
+    await session.attach("https://example.org")
+    assert.notEqual(workspace.openBrowser("local", "preview"), id)
+    assert.notEqual(workspace.openBrowser("ssh", "other"), id)
+    assert.equal(workspace.openBrowser("ssh", "preview"), id)
+    assert.equal(workspace.$selectedTabID.get(), id)
+    assert.equal(workspace.getBrowserSession(id), session)
+    assert.equal(workspace.getTabTitle(id), "ssh preview")
+    if (release === "tab") await workspace.closeTab(id)
+    else workspace.release()
+    assert.equal(workspace.getBrowserSession(id), undefined)
+    assert.deepEqual(
+      connection.calls
+        .map(({ method }) => method)
+        .filter((method) => method.startsWith("browser/")),
+      ["browser/list", "browser/attach", "browser/detach"]
+    )
+  }
+})
+
+test("browser references and standalone screenshots return to the same input tab", () => {
+  for (const side of [false, true]) {
+    const { workspace } = createWorkspace(
+      createSavedTabs({ main: { kind: "main" }, side: createSideTab("side-1") })
+    )
+    const target = side ? "side" : "main"
+    const id = side ? "side-1" : "c1"
+    workspace.selectTab(target)
+    const browser = workspace.openBrowser("local", "shared")
+    const reference = {
+      source: {
+        kind: "browser_element",
+        uri: "https://example.org",
+        browser_element: {
+          executor_id: "local",
+          session_name: "shared",
+          selector: "button",
+        },
+      },
+      excerpt: "Save",
+      comment: "",
+    }
+    workspace.addReferences([reference])
+    assert.equal(workspace.$selectedTabID.get(), target)
+    workspace.selectTab(browser)
+    const image = { data_url: "data:image/png;base64,AAAA" }
+    workspace.addReferences([], image)
+    assert.equal(workspace.$selectedTabID.get(), target)
+    assert.deepEqual(getDraft(serverID, id).content, [
+      { kind: "reference", reference },
+      { kind: "image", image },
+    ])
+    workspace.release()
+    clearDraft(serverID, id)
+  }
+})
+
+test("attaches browser logs to the root draft after using a side draft", () => {
+  const { workspace } = createWorkspace(
+    createSavedTabs({ main: { kind: "main" }, side: createSideTab("side-1") })
+  )
+  const reference = {
+    source: {
+      kind: "browser_log",
+      uri: "https://example.org",
+      log_level: "error",
+    },
+    excerpt: "failed",
+    comment: "",
+  }
+  workspace.selectTab("side")
+  workspace.openBrowser("local", "shared")
+  const side = getDraft(serverID, "side-1").content
+  assert.ok(workspace.addReferences([reference], undefined, "root"))
+  assert.equal(workspace.$selectedTabID.get(), "main")
+  assert.deepEqual(getDraft(serverID, "side-1").content, side)
+  assert.deepEqual(getDraft(serverID, "c1").content, [
+    { kind: "reference", reference },
+  ])
+  workspace.release()
+  clearDraft(serverID, "c1")
 })

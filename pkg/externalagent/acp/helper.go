@@ -159,12 +159,24 @@ func normalizeACPToolCall(call *protocolToolCall, status sdk.ToolCallStatus, ima
 		output = call.content
 	}
 
-	// 2. OpenVaala MCP 与第一方工具使用相同的工具名和参数。
+	// 2. 核对前缀后的内置工具名，保留原有参数和结果。
 	for _, name := range []string{call.name, call.title} {
 		name = strings.TrimPrefix(name, "Run ")
-		for _, prefix := range []string{"mcp__openvaala__", "mcp_openvaala_", "openvaala/", "openvaala:"} {
-			if toolName, ok := strings.CutPrefix(name, prefix); ok && strings.TrimSpace(toolName) != "" {
-				return strings.TrimSpace(toolName), call.input, output
+		for _, prefix := range []string{"mcp__openvaala__", "mcp_openvaala_", "openvaala/", "openvaala:", "MCP Tool "} {
+			toolName, ok := strings.CutPrefix(name, prefix)
+			if !ok {
+				continue
+			}
+			toolName = strings.TrimSpace(toolName)
+			switch toolName {
+			case "bash", "read_command_output", "write_stdin", "stop_command", "list_commands",
+				"apply_patch", "read_file", "edit_file", "write_file", "glob", "grep",
+				"spawn_agent", "send_message", "wait_agent", "interrupt_agent", "list_agents", "read_session_history", "list_executors",
+				"list_agent_definitions", "get_agent_options", "set_agent_option", "reload_agent",
+				"send_world_message", "list_world_peers", "get_world_message", "inspect_world_peer", "read_world_conversation", "interrupt_world_session",
+				"terminal_list", "terminal_open", "terminal_close", "terminal_send_keys", "terminal_capture",
+				"list_skills", "search_skills", "get_skill":
+				return toolName, call.input, output
 			}
 		}
 	}
@@ -451,7 +463,7 @@ func parseSearchCursor(cursor string) (string, int, error) {
 
 // restoreUserBlocks 在一条消息内按 URI 出现顺序配对标签和资源，保留未识别的原文。
 func restoreUserBlocks(blocks []sdk.ContentBlock) []*defs.Content {
-	// 1. 记录同 URI 的资源位置；消息内的 XML 可能先于资源到达。
+	// 1. 记录同 URI 的资源位置；消息内的引用可能先于资源到达。
 	resources := map[string][]int{}
 	used := make([]bool, len(blocks))
 	for i, b := range blocks {
@@ -480,27 +492,32 @@ func restoreUserBlocks(blocks []sdk.ContentBlock) []*defs.Content {
 			}
 			body := joined.String()
 			for {
-				at := strings.Index(body, "<reference ")
+				at := strings.Index(body, "<reference>\n")
+				closing := "\n</reference>"
+				if legacy := strings.Index(body, "<reference "); legacy >= 0 && (at < 0 || legacy < at) {
+					at, closing = legacy, "</reference>"
+				}
 				if at < 0 {
 					appendText(body)
 					break
 				}
 				appendText(body[:at])
 				body = body[at:]
-				end := strings.Index(body, "</reference>")
-				if end < 0 {
-					appendText(body)
-					break
-				}
-				end += len("</reference>")
-				tag := body[:end]
-				body = body[end:]
+				end := strings.Index(body, closing)
 				r := new(defs.ReferenceContent)
-				if !r.FromACP(tag, nil) {
-					appendText(tag)
+				if end < 0 || !r.FromACP(body[:end+len(closing)], nil) {
+					// 未闭合的引用保留为正文，从下一个引用重新读取。
+					next := strings.Index(body[1:], "<reference")
+					if next < 0 {
+						appendText(body)
+						break
+					}
+					appendText(body[:next+1])
+					body = body[next+1:]
 					continue
 				}
-				if q := resources[r.Source.URI]; len(q) > 0 {
+				body = body[end+len(closing):]
+				if q := resources[r.Source.URI]; r.Source.Kind == "file" && len(q) > 0 {
 					index := q[0]
 					r.Excerpt = blocks[index].Resource.Resource.TextResourceContents.Text
 					resources[r.Source.URI] = q[1:]
@@ -566,56 +583,62 @@ func restoreUserContent(parts []*defs.Content) []*defs.Content {
 	return suffix
 }
 
-// restoreAgentMessages 还原一条回放输入中成批发送的 Agent 来信和结束通知，不拆普通用户正文。
-func restoreAgentMessages(text string) []*defs.Message {
-	var messages []*defs.Message
+// restoreReplayInputs 只还原完全由协作块组成的消息或独立的系统提示。
+func restoreReplayInputs(parts []*defs.Content) []*defs.Item {
+	// 1. 带附件或其他内容的消息仍由用户持有。
+	if len(parts) != 1 || parts[0].Text == nil {
+		return nil
+	}
+	text := parts[0].Text.Text
+	if item := prompt.ParseSystemInfo(text); item != nil {
+		return []*defs.Item{item}
+	}
+
+	// 2. 整条文本都能还原时才交付协作来信。
+	var items []*defs.Item
 	for {
-		// 1. 按当前块的闭标签取出一个完整包装。
-		var end string
+		var closingTag string
 		switch {
 		case strings.HasPrefix(text, "<openvaala-agent-message>\n"):
-			end = "</openvaala-agent-message>"
+			closingTag = "</openvaala-agent-message>"
 		case strings.HasPrefix(text, "<openvaala-subagent-notification>\n"):
-			end = "</openvaala-subagent-notification>"
+			closingTag = "</openvaala-subagent-notification>"
 		default:
 			return nil
 		}
-		start := strings.Index(text, end)
-		if start < 0 {
+		body, rest, closed := strings.Cut(text, closingTag)
+		if !closed {
 			return nil
 		}
-		block, rest := text[:start+len(end)], text[start+len(end):]
-
-		// 2. 还原每条消息的来源、通知和正文。
-		message := &defs.Message{}
-		var body string
-		if sender, notification, content, ok := prompt.ParseSubagentNotification(block); ok {
-			message.From = &defs.Address{Kind: defs.IdentityAgent, ID: string(sender)}
-			message.SubagentNotification = &notification
-			message.AgentSender = &defs.AgentSender{Relation: defs.AgentRelationChild}
-			body = content
-		} else if sender, agentSender, content, ok := prompt.ParseAgentMessage(block); ok {
-			message.From = &defs.Address{Kind: defs.IdentityAgent, ID: string(sender)}
-			message.AgentSender = &agentSender
-			body = content
+		block := body + closingTag
+		if sender, notification, body, ok := prompt.ParseSubagentNotification(block); ok {
+			item := replayAgentMessage(sender, defs.AgentSender{Relation: defs.AgentRelationChild}, body)
+			item.Message.SubagentNotification = &notification
+			items = append(items, item)
+		} else if sender, agentSender, body, ok := prompt.ParseAgentMessage(block); ok {
+			items = append(items, replayAgentMessage(sender, agentSender, body))
 		} else {
 			return nil
 		}
-		if body != "" {
-			message.Content = []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: body}}}
-		}
-		messages = append(messages, message)
 		if rest == "" {
-			return messages
+			return items
 		}
-
-		// 3. 只接受以两个换行分隔且全部校验通过的一批包装。
 		var separated bool
 		text, separated = strings.CutPrefix(rest, "\n\n")
 		if !separated {
 			return nil
 		}
 	}
+}
+
+// replayAgentMessage 组装已恢复发送方的 Agent 来信。
+func replayAgentMessage(sender defs.SessionID, agentSender defs.AgentSender, body string) *defs.Item {
+	// 1. 还原发送方和正文。
+	message := &defs.Message{From: &defs.Address{Kind: defs.IdentityAgent, ID: string(sender)}, AgentSender: &agentSender}
+	if body != "" {
+		message.Content = []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: body}}}
+	}
+	return &defs.Item{Kind: defs.ItemMessage, Message: message}
 }
 
 // RequestPermission 按优先级自动选择后端提供的许可选项。
@@ -652,4 +675,20 @@ func (s *acpAgentSession) ReleaseTerminal(context.Context, sdk.ReleaseTerminalRe
 }
 func (s *acpAgentSession) WaitForTerminalExit(context.Context, sdk.WaitForTerminalExitRequest) (sdk.WaitForTerminalExitResponse, error) {
 	return sdk.WaitForTerminalExitResponse{}, sdk.NewMethodNotFound("terminal/wait_for_exit")
+}
+
+// parseAgentHandoff 去掉宿主附加的交接正文，后面的协作消息仍按原始身份还原。
+func parseAgentHandoff(parts []*defs.Content) (*defs.AgentChange, []*defs.Content) {
+	if len(parts) == 0 || parts[0].Text == nil {
+		return nil, parts
+	}
+	change, rest := prompt.ParseAgentHandoff(parts[0].Text.Text)
+	if change == nil {
+		return nil, parts
+	}
+	parts[0].Text.Text = rest
+	if rest == "" && len(parts) > 1 {
+		parts = parts[1:]
+	}
+	return change, parts
 }

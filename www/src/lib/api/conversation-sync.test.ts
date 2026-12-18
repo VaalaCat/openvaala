@@ -127,6 +127,7 @@ function createHarness() {
   }))
   connection.reply("session/subscribe", () => ({
     pending_inputs: { inputs: [] },
+    history_source: "native:root",
     last_saved_ordinal: 0,
     streaming_items: [],
   }))
@@ -321,6 +322,7 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
     async run(h) {
       h.connection.reply("session/subscribe", () => ({
         pending_inputs: { inputs: [] },
+        history_source: "native:root",
         last_saved_ordinal: 2,
         streaming_items: [
           { item_index: 0, item: messageItem("snapshot", "t1", "中途打开") },
@@ -346,6 +348,7 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
       // 1. 重连补齐和期间暂存通知仍作为已有内容展示。
       h.connection.reply("session/subscribe", () => ({
         pending_inputs: { inputs: [] },
+        history_source: "native:root",
         last_saved_ordinal: 3,
         streaming_items: [],
       }))
@@ -438,6 +441,7 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
       // 1. 最近一页按 desc 返回 3 条和下一页游标。
       h.connection.reply("session/subscribe", () => ({
         pending_inputs: { inputs: [] },
+        history_source: "native:root",
         last_saved_ordinal: 3,
         streaming_items: [],
       }))
@@ -457,6 +461,7 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
       // 1. 最近一页是 5、4、3，下一页游标 3。
       h.connection.reply("session/subscribe", () => ({
         pending_inputs: { inputs: [] },
+        history_source: "native:root",
         last_saved_ordinal: 5,
         streaming_items: [],
       }))
@@ -490,6 +495,7 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
       // 1. 首次同步已交付到流水号 3。
       h.connection.reply("session/subscribe", () => ({
         pending_inputs: { inputs: [] },
+        history_source: "native:root",
         last_saved_ordinal: 3,
         streaming_items: [],
       }))
@@ -501,6 +507,7 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
       h.connection.clearCalls()
       h.connection.reply("session/subscribe", () => ({
         pending_inputs: { inputs: [] },
+        history_source: "native:root",
         last_saved_ordinal: 6,
         streaming_items: [],
       }))
@@ -564,6 +571,7 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
       })
       h.connection.reply("session/subscribe", () => ({
         pending_inputs: { inputs: [] },
+        history_source: "native:root",
         last_saved_ordinal: 0,
         streaming_items: [
           { item_index: 0, item: messageItem("reply", "t1", "今天sunny") },
@@ -602,6 +610,7 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
       // 2. 断开期间工具调用被中断且不保存，重新同步的生成中列表里只剩回复。
       h.connection.reply("session/subscribe", () => ({
         pending_inputs: { inputs: [] },
+        history_source: "native:root",
         last_saved_ordinal: 0,
         streaming_items: [
           { item_index: 0, item: messageItem("reply", "t1", "答案") },
@@ -791,6 +800,7 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
       // 1. 读 Item 期间推来开始和两段增量，同步完成前不交付。
       h.connection.reply("session/subscribe", () => ({
         pending_inputs: { inputs: [] },
+        history_source: "native:root",
         last_saved_ordinal: 1,
         streaming_items: [],
       }))
@@ -819,6 +829,7 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
       // 1. 同步已交付到流水号 3。
       h.connection.reply("session/subscribe", () => ({
         pending_inputs: { inputs: [] },
+        history_source: "native:root",
         last_saved_ordinal: 3,
         streaming_items: [],
       }))
@@ -846,6 +857,7 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
       // 1. 已保存一条输入，之后生成回复和工具调用。
       h.connection.reply("session/subscribe", () => ({
         pending_inputs: { inputs: [] },
+        history_source: "native:root",
         last_saved_ordinal: 1,
         streaming_items: [],
       }))
@@ -949,6 +961,7 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
       // 1. 工具执行中途打开页面：tool_call 执行前已保存，只能从 items/list 的历史读到，没有生成时的位置。
       h.connection.reply("session/subscribe", () => ({
         pending_inputs: { inputs: [] },
+        history_source: "native:root",
         last_saved_ordinal: 1,
         streaming_items: [],
       }))
@@ -1054,6 +1067,7 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
         ],
       }
       h.connection.reply("session/subscribe", () => ({
+        history_source: "native:root",
         last_saved_ordinal: 0,
         streaming_items: [],
         pending_inputs: pendingInputs,
@@ -1110,6 +1124,7 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
         ],
       }
       h.connection.reply("session/subscribe", () => ({
+        history_source: "native:root",
         last_saved_ordinal: 0,
         streaming_items: [],
         pending_inputs: queued,
@@ -1126,6 +1141,7 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
       await h.start()
       assert.deepEqual(h.sync.$pendingInputs.get(), { inputs: [] })
       h.connection.reply("session/subscribe", () => ({
+        history_source: "native:root",
         last_saved_ordinal: 0,
         streaming_items: [],
         pending_inputs: queued,
@@ -1166,6 +1182,7 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
         ],
       }
       h.connection.reply("session/subscribe", () => ({
+        history_source: "native:root",
         last_saved_ordinal: 0,
         streaming_items: [],
         pending_inputs: queued,
@@ -1446,6 +1463,7 @@ for (const event of [
         case "subscription/closed":
           h.connection.reply("session/subscribe", () => ({
             pending_inputs: { inputs: [] },
+            history_source: "native:root",
             last_saved_ordinal: 0,
             streaming_items: [{ item_index: 0, item: final }],
           }))
@@ -1482,6 +1500,7 @@ test("pending_deltas_find_their_item_after_history_is_prepended", async (t) => {
   const h = createHarness()
   h.connection.reply("session/subscribe", () => ({
     pending_inputs: { inputs: [] },
+    history_source: "native:root",
     last_saved_ordinal: 2,
     streaming_items: [],
   }))
@@ -1660,6 +1679,7 @@ for (const stage of [
     if (stage === "pagination") {
       h.connection.reply("session/subscribe", () => ({
         pending_inputs: { inputs: [] },
+        history_source: "native:root",
         last_saved_ordinal: 3,
         streaming_items: [],
       }))
@@ -1722,6 +1742,7 @@ for (const stage of [
     }))
     h.connection.reply("session/subscribe", () => ({
       pending_inputs: { inputs: [] },
+      history_source: "native:root",
       last_saved_ordinal: 0,
       streaming_items: [],
     }))
@@ -2058,6 +2079,7 @@ for (const restoring of [true, false]) {
           )
         return {
           restoring: waiting,
+          history_source: "external:agent:local:1",
           last_saved_ordinal: waiting ? 0 : 2,
           streaming_items: [],
           pending_inputs: { inputs: [] },
@@ -2086,3 +2108,118 @@ for (const restoring of [true, false]) {
     }
   )
 }
+
+for (const reconnect of [false, true])
+  test(`history source replaces equal ordinals after ${reconnect ? "reconnect" : "subscription closure"}`, async () => {
+    const h = createHarness()
+    let source = "external:old:local:1"
+    const info = sessionInfo(rootSessionID)
+    info.session.agent_name = "old"
+    info.session.external = { agent_type: "acp" }
+    h.connection.reply("conversation/subscribe", () => ({
+      title: "",
+      sessions: [info],
+    }))
+    h.connection.reply("session/subscribe", () => ({
+      history_source: source,
+      last_saved_ordinal: 2,
+      streaming_items: [],
+      pending_inputs: { inputs: [] },
+    }))
+    h.connection.reply("session/items/list", () => ({
+      items: [logged(2, messageItem(source, "turn", source))],
+      next_cursor: source.startsWith("external") ? 2 : undefined,
+    }))
+    const stop = await h.start()
+    const previous = info.session
+    h.connection.reply("session/setAgent", () => ({
+      session: {
+        ...previous,
+        agent_name: "default",
+        external: undefined,
+        agent_handoff: {
+          previous_agent: "old",
+          previous_external: previous.external,
+        },
+      },
+    }))
+    const model = { ref: { provider_id: "local", model_id: "small" } }
+    await h.sync.setAgent("default", model)
+    assert.deepEqual(h.connection.getParams("session/setAgent"), [
+      {
+        conversation_id: conversationID,
+        session_id: rootSessionID,
+        agent_name: "default",
+        model,
+      },
+    ])
+    info.session = h.sync.$sessions.get()[rootSessionID].session
+    assert.equal(info.session.agent_name, "default")
+    const generation = h.sync.$historyGeneration.get()
+    h.connection.connect()
+    await flush()
+    assert.deepEqual(getKeys(h.sync), [source])
+    assert.equal(h.sync.$historyGeneration.get(), generation)
+    assert.equal(h.sync.$hasEarlierItems.get(), true)
+    source = "native:root"
+    delete info.session.agent_handoff
+    if (reconnect) h.connection.connect()
+    else
+      h.connection.push(
+        notification("subscription/closed", {
+          reason: "external history ready",
+        })
+      )
+    await flush()
+    assert.deepEqual(getKeys(h.sync), [source])
+    assert.equal(h.sync.$hasEarlierItems.get(), false)
+    assert.deepEqual(
+      h.connection
+        .getParams("session/items/list")
+        .map((p) => [p.order, p.cursor]),
+      [
+        ["desc", undefined],
+        ["desc", undefined],
+      ]
+    )
+    stop()
+  })
+
+test("first Native to ACP resync blocks late pages from the old history", async () => {
+  // 1. 首次同步原生历史，保留向前翻页的游标。
+  const h = createHarness()
+  let source = "native:root"
+  h.connection.reply("session/subscribe", () => ({
+    history_source: source,
+    last_saved_ordinal: 2,
+    streaming_items: [],
+    pending_inputs: { inputs: [] },
+  }))
+  let finishPage!: (page: MethodResult["session/items/list"]) => void
+  const late = new Promise<MethodResult["session/items/list"]>((resolve) => {
+    finishPage = resolve
+  })
+  h.connection.reply("session/items/list", ({ cursor }) =>
+    cursor === 2
+      ? late
+      : {
+          items: [logged(2, messageItem(source, "turn", source))],
+          next_cursor: source === "native:root" ? 2 : undefined,
+        }
+  )
+  const stop = await h.start()
+  assert.equal(h.sync.$historyGeneration.get(), 0)
+  // 2. 切换期间滚到顶部，旧分页即使晚于新快照返回也不能混入。
+  source = "external:agent:local:1"
+  h.connection.push(
+    notification("subscription/closed", { reason: "external history ready" })
+  )
+  const loading = h.sync.loadEarlierItems()
+  await flush()
+  assert.deepEqual(getKeys(h.sync), [source])
+  finishPage({ items: loggedMessages(1) })
+  await loading
+  assert.deepEqual(getKeys(h.sync), [source])
+  assert.equal(h.connection.getParams("session/items/list").length, 2)
+  stop()
+})

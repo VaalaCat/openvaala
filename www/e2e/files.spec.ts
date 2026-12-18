@@ -184,6 +184,68 @@ test("five working tree changes open the right diff sides", async ({
   }
 })
 
+for (const mobile of [false, true]) {
+  test(`Git diff shows distant edits and expands both sides on ${mobile ? "mobile" : "desktop"}`, async ({
+    page,
+    fixture,
+  }) => {
+    const root = fixture.state.workspaceDirectory
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: root })
+    const file = path.join(root, "large.txt")
+    const lines = Array.from({ length: 1000 }, (_, i) => `line ${i + 1}`)
+    git("init", "-q")
+    try {
+      await writeFile(file, lines.join("\n"))
+      git("add", "large.txt")
+      git(
+        "-c",
+        "user.name=fixture",
+        "-c",
+        "user.email=fixture@example.org",
+        "commit",
+        "-qm",
+        "base"
+      )
+      lines[608] = "first edit"
+      lines[610] = "second edit"
+      await writeFile(file, lines.join("\n"))
+      await fixture.replies({ text: "请查看改动。" })
+      if (mobile) await page.setViewportSize({ width: 390, height: 844 })
+      await fixture.openApp(page)
+      await startConversation(page, "检查大文件")
+      async function openDiff() {
+        if (mobile)
+          await page.getByRole("button", { name: "切换对话详情" }).click()
+        else await openRightPanel(page)
+        await page.getByRole("tab", { name: "改动", exact: true }).click()
+        await page.getByRole("button", { name: /large\.txt/ }).click()
+      }
+      await openDiff()
+
+      const diff = page.locator(".file-comparison:visible")
+      for (const text of ["line 609", "line 611", "first edit", "second edit"])
+        await expect(diff.getByText(text, { exact: true })).toBeInViewport()
+      const expand = diff.getByRole("button", { name: "展开 605 行" })
+      const switchToUnified = page.getByRole("button", { name: "切换为单栏" })
+      if (mobile) {
+        await expect(expand).toHaveCount(1)
+        await page.getByRole("button", { name: "切换为并排" }).click()
+        await expect(switchToUnified).toBeVisible()
+        await expect(expand).toHaveCount(2)
+        await page.reload()
+        await openDiff()
+      }
+      await expect(switchToUnified).toBeVisible()
+      await expect(expand).toHaveCount(2)
+      await expand.first().click()
+      await expect(diff.getByText("line 1", { exact: true })).toHaveCount(2)
+    } finally {
+      await rm(path.join(root, ".git"), { recursive: true, force: true })
+      await rm(file, { force: true })
+    }
+  })
+}
+
 test("mobile drawer opens a full width editor and unsupported files show notices", async ({
   page,
   fixture,

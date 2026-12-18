@@ -20,11 +20,11 @@ openvaala app --webview     # WebView window (same as openvaala --webview)
 
 Here `openvaala` is the desktop app's own executable (see [Use the CLI from the desktop app](#use-the-cli-from-the-desktop-app)). Each interface runs at most one window; launching the same one again brings the existing window to the front. You can have a native window and a WebView window open at the same time.
 
-A binary installed with [`go install`](../getting-started/install.md#with-go-install) is named `openvaala-desktop`, so it does not replace a command-line `openvaala`. With `$(go env GOPATH)/bin` on your `PATH`:
+A binary installed with [`go install`](../getting-started/install.md#with-go-install) is named `openvaala-app`, so it does not replace a command-line `openvaala`. With `$(go env GOPATH)/bin` on your `PATH`:
 
 ```bash
-openvaala-desktop                  # native interface
-openvaala-desktop app --webview     # WebView window
+openvaala-app                  # native interface
+openvaala-app app --webview     # WebView window
 ```
 
 If no model provider is configured yet, add one in **Settings → Model providers**. The native interface offers an **Add a model provider** button on its empty screen.
@@ -72,7 +72,7 @@ Both interfaces can switch between English and Chinese and between light and dar
 
 ### macOS
 
-- macOS 12 or later. The app is a universal build for Apple silicon and Intel.
+- macOS 13 or later. The app is a universal build for Apple silicon and Intel.
 - The WebView interface uses the system WebKit, so nothing else is needed.
 - Release packages are not signed with an Apple Developer ID or notarized.
 
@@ -85,7 +85,7 @@ Windows is not supported.
 
 ## Use the CLI from the desktop app
 
-The desktop package contains every `openvaala` command — `tui`, `serve`, `web`, `acp`, `codex` and the rest — but it does not put itself on your `PATH` or replace an `openvaala` you installed separately. The `openvaala-desktop` binary from `go install` is already on your `PATH` when `$(go env GOPATH)/bin` is. To use the package's CLI, run the executable inside the app:
+The desktop package contains every `openvaala` command — `tui`, `serve`, `web`, `acp`, `codex` and the rest — but it does not put itself on your `PATH` or replace an `openvaala` you installed separately. The `openvaala-app` binary from `go install` is already on your `PATH` when `$(go env GOPATH)/bin` is. To use the package's CLI, run the executable inside the app:
 
 ```bash
 # macOS

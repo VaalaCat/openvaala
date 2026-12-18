@@ -36,6 +36,8 @@ type LocalWorkspaceOpt struct {
 	RootDirectory string
 	// Environment 是执行命令用的环境变量，格式同 os.Environ；为 nil 时继承当前进程的环境。
 	Environment []string
+	// DisableLocalExec 是否拒绝本机子进程和交互终端？
+	DisableLocalExec bool
 }
 
 // NewLocalWorkspaceOpt 保存本机工作区根目录。
@@ -57,7 +59,9 @@ func NewLocalWorkspace(opt *LocalWorkspaceOpt) (Workspace, error) {
 	if opt == nil || !filepath.IsAbs(opt.RootDirectory) {
 		return nil, errors.New("local workspace requires an absolute root directory")
 	}
-	return &localWorkspaceImpl{opt: NewLocalWorkspaceOpt(filepath.Clean(opt.RootDirectory)).WithEnvironment(opt.Environment)}, nil
+	cfg := *opt
+	cfg.RootDirectory = filepath.Clean(opt.RootDirectory)
+	return &localWorkspaceImpl{opt: &cfg}, nil
 }
 
 // GetRootDirectory 返回本机工作区根目录。
@@ -260,6 +264,9 @@ func (w *localWorkspaceImpl) StartProcess(ctx context.Context, request *ProcessR
 	// 1. 检查取消、TTY 输入和工作目录。
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if w.opt.DisableLocalExec {
+		return nil, errors.New("local process execution is disabled on this device")
 	}
 	if request.TTY && request.Stdin != nil {
 		return nil, ErrTTYStdinUnsupported

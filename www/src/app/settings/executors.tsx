@@ -487,7 +487,7 @@ function SSHExecutorEditor({
                 value={selectedSSHHost}
                 onValueChange={handleImportSSHHost}
               >
-                <SelectTrigger className="h-7 w-48 text-caption">
+                <SelectTrigger className="h-7 w-48">
                   <SelectValue
                     placeholder={t(
                       "settings.executors.importSSHConfigPlaceholder"

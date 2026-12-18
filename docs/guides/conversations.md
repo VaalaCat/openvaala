@@ -48,13 +48,13 @@ An agent can hand parts of a task to *subagents* with the `spawn_agent` tool, fo
 - runs with its own context, starting from the task message and, if asked, some of the parent's finished history;
 - can be any configured [agent](../configuration/agents.md) — the model picks one by its `description` — and uses the parent's model or its own;
 - shares the conversation's executors and working directories;
-- reports back to its parent automatically every time it finishes a turn;
+- reports back to its parent automatically after each turn unless all inputs came from siblings;
 - can start subagents of its own.
 
-<!-- scene: subagents | Subagents run in parallel and report back after every turn -->
+<!-- scene: subagents | Subagents run in parallel and report back by default -->
 ```text
                      parent agent
-          spawn_agent ×3 │   ▲ each reports back after a turn
+          spawn_agent ×3 │   ▲ reports back by default
        ┌─────────────────┼───┴─────────────┐
        ▼                 ▼                 ▼
    subagent          subagent          subagent

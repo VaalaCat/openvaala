@@ -1,4 +1,8 @@
-import type { Conversation, ExecutorSettings } from "./api/protocol.gen"
+import type {
+  Conversation,
+  ExecutorDetails,
+  ExecutorSettings,
+} from "./api/protocol.gen"
 
 // 默认 Executor 为空的对话使用的 Executor
 const fallbackExecutorID = "local"
@@ -108,4 +112,11 @@ export function getRecentDirectories(
     if (directories.size === limit) break
   }
   return [...directories]
+}
+
+// 返回已有对话顶栏中的非本机执行器名称。
+export function getExecutorSubtitle(executor?: ExecutorDetails): string | undefined {
+  // 1. 执行器未加载或使用本机时不显示副标题。
+  if (!executor?.kind || executor.kind === "local") return
+  return executor.description?.trim().replace(/\s+/g, " ") || executor.id
 }

@@ -412,7 +412,7 @@ function NewConversationDraft({
         id={serverFieldID}
         aria-label={t("conversationList.newServer")}
         className={
-          isMobile ? "w-full min-w-0 text-ui" : "max-w-1/3 min-w-0 text-ui"
+          isMobile ? "w-full min-w-0" : "max-w-1/3 min-w-0"
         }
       >
         <SelectValue className="min-w-0">
@@ -423,7 +423,7 @@ function NewConversationDraft({
       <SelectContent align="start" alignItemWithTrigger={false}>
         <SelectGroup>
           {servers.map((entry) => (
-            <SelectItem key={entry.url} value={entry.url} className="text-ui">
+            <SelectItem key={entry.url} value={entry.url}>
               {getServerDisplay(entry).name}
             </SelectItem>
           ))}

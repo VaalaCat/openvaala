@@ -30,6 +30,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/storage/sqlite"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -162,9 +163,9 @@ func (f *testFederation) register(t *testing.T, name string) NodeIdentity {
 	t.Helper()
 	// 1. 签发一次性凭据并使用本机真实身份入网。
 	identity := testNodeIdentity(t)
-	token := decodeWorld[worldserver.CreateJoinTokenResponse](t, worldHTTP(t, "POST", f.url+"/world/v1/admin/tokens", worldserver.CreateJoinTokenRequest{Owner: "integration", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()}, 201))
-	req := worldserver.RegisterNodeRequest{NodeName: name, JoinToken: token.Token, SignPublic: identity.SignPublic, BoxPublic: identity.BoxPublic}
-	req.Signature, _ = identity.Sign(worldserver.RegisterSignBytes(req))
+	token := decodeWorld[worldprotocol.CreateJoinTokenResponse](t, worldHTTP(t, "POST", f.url+"/world/v1/admin/tokens", worldprotocol.CreateJoinTokenRequest{Owner: "integration", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()}, 201))
+	req := worldprotocol.RegisterNodeRequest{NodeName: name, JoinToken: token.Token, SignPublic: identity.SignPublic, BoxPublic: identity.BoxPublic}
+	req.Signature, _ = identity.Sign(worldprotocol.RegisterSignBytes(req))
 	worldHTTP(t, "POST", f.url+"/world/v1/nodes/register", req, 201)
 	return identity
 }
@@ -188,7 +189,7 @@ func (f *testFederation) node(t *testing.T, name, direct string, relays ...strin
 	opt := NewWorldNodeOpt(db.Record(), f.register(t, name), name, testDomain, f.url)
 	opt.Relays = relays
 	opt.DefaultTarget = "assistant"
-	opt.AdvertiseTargets = []worldserver.AdvertisedTarget{{Name: "assistant", Description: "测试助手", Visibility: "domain"}}
+	opt.AdvertiseTargets = []worldprotocol.AdvertisedTarget{{Name: "assistant", Description: "测试助手", Visibility: "domain"}}
 	opt.DefaultWait = 2 * time.Second
 	if direct == "self" {
 		direct = addr
@@ -427,7 +428,7 @@ func TestWorldInboundThread(t *testing.T) {
 			b := f.node(t, "bob", "")
 			b.model.release = make(chan struct{}, 2)
 			if tc.target != "" {
-				worldHTTP(t, "PUT", f.url+"/world/v1/admin/acl", []worldserver.ACLRule{{
+				worldHTTP(t, "PUT", f.url+"/world/v1/admin/acl", []worldprotocol.ACLRule{{
 					From: []string{"node:alice"}, To: []string{"node:bob"}, Action: "deny", Capabilities: []string{"control"},
 				}}, 204)
 			}
@@ -499,17 +500,17 @@ func replaceControlConnection(t *testing.T, w *testWorldNode) {
 		t.Fatal(err)
 	}
 	defer conn.CloseNow()
-	var envelope worldserver.ControlEnvelope
+	var envelope worldprotocol.ControlEnvelope
 	if err := wsjson.Read(ctx, conn, &envelope); err != nil {
 		t.Fatal(err)
 	}
-	challenge := decodeWorld[worldserver.ChallengeMessage](t, envelope.Payload)
-	response := worldserver.ChallengeResponse{PublicKey: w.opt.Identity.SignPublic, NodeID: w.opt.Identity.NodeID, Timestamp: time.Now().Unix()}
-	response.Signature, _ = w.opt.Identity.Sign(worldserver.ChallengeSignBytes(worldserver.ChallengeConnect, challenge.Challenge, response.NodeID, response.Timestamp))
-	if err := writeControl(ctx, conn, worldserver.ControlTypeChallengeResponse, response); err != nil {
+	challenge := decodeWorld[worldprotocol.ChallengeMessage](t, envelope.Payload)
+	response := worldprotocol.ChallengeResponse{PublicKey: w.opt.Identity.SignPublic, NodeID: w.opt.Identity.NodeID, Timestamp: time.Now().Unix()}
+	response.Signature, _ = w.opt.Identity.Sign(worldprotocol.ChallengeSignBytes(worldprotocol.ChallengeConnect, challenge.Challenge, response.NodeID, response.Timestamp))
+	if err := writeControl(ctx, conn, worldprotocol.ControlTypeChallengeResponse, response); err != nil {
 		t.Fatal(err)
 	}
-	if err := wsjson.Read(ctx, conn, &envelope); err != nil || envelope.Type != worldserver.ControlTypeRelayAttached && envelope.Type != worldserver.ControlTypeDirectory {
+	if err := wsjson.Read(ctx, conn, &envelope); err != nil || envelope.Type != worldprotocol.ControlTypeRelayAttached && envelope.Type != worldprotocol.ControlTypeDirectory {
 		t.Fatalf("replacement authentication: %+v %v", envelope, err)
 	}
 }
@@ -612,8 +613,8 @@ func TestWorldAsyncReplyWakesConversation(t *testing.T) {
 			if tc.active {
 				want = []defs.ItemID{openingID, replyIDs[0]}
 			}
-			if !slices.Equal(finished.InputItemIDs, want) {
-				t.Fatalf("first turn inputs = %v, want %v", finished.InputItemIDs, want)
+			if !slices.Equal(defs.GetItemIDs(finished.InputItems), want) {
+				t.Fatalf("first turn inputs = %v, want %v", defs.GetItemIDs(finished.InputItems), want)
 			}
 		})
 	}
@@ -742,9 +743,9 @@ func TestWorldDirectDirectoryWithdrawal(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name  string
-		rules []worldserver.ACLRule
+		rules []worldprotocol.ACLRule
 	}{
-		{"remove contact", []worldserver.ACLRule{{From: []string{"*"}, To: []string{"*"}, Action: "deny"}}},
+		{"remove contact", []worldprotocol.ACLRule{{From: []string{"*"}, To: []string{"*"}, Action: "deny"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// 1. 保持直连打开，再通过真实管理接口移除通讯录授权。
@@ -1020,15 +1021,15 @@ func TestWorldHomeRelayAttachment(t *testing.T) {
 							if err != nil {
 								return
 							}
-							var frame worldserver.ControlEnvelope
+							var frame worldprotocol.ControlEnvelope
 							if kind != websocket.MessageText || json.Unmarshal(data, &frame) != nil {
 								unexpected.Add(1)
 								return
 							}
 							switch frame.Type {
-							case worldserver.ControlTypeRelayIncoming:
+							case worldprotocol.ControlTypeRelayIncoming:
 								notices.Add(1)
-							case worldserver.ControlTypeRelayAttached, worldserver.ControlTypeChallenge, worldserver.ControlTypeChallengeResponse, worldserver.ControlTypeDirectory, worldserver.ControlTypeNodeAnnounce, worldserver.ControlTypePing, worldserver.ControlTypePong:
+							case worldprotocol.ControlTypeRelayAttached, worldprotocol.ControlTypeChallenge, worldprotocol.ControlTypeChallengeResponse, worldprotocol.ControlTypeDirectory, worldprotocol.ControlTypeNodeAnnounce, worldprotocol.ControlTypePing, worldprotocol.ControlTypePong:
 							default:
 								unexpected.Add(1)
 							}
@@ -1072,7 +1073,7 @@ func TestWorldHomeRelayAttachment(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
-			channel, _, err := new(PeerDialer).DialPeer(ctx, RemoteAccessTarget{Name: "bob@" + testDomain, PublicKey: bob.opt.Identity.SignPublic, Entries: worldserver.PeerEntries{Relays: []string{proxy.URL}}}, &alice, ChannelPurposeWorld)
+			channel, _, err := new(PeerDialer).DialPeer(ctx, RemoteAccessTarget{Name: "bob@" + testDomain, PublicKey: bob.opt.Identity.SignPublic, Entries: worldprotocol.PeerEntries{Relays: []string{proxy.URL}}}, &alice, ChannelPurposeWorld)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1092,7 +1093,7 @@ func TestWorldReceiveACL(t *testing.T) {
 			f := newTestFederation(t)
 			a := f.node(t, "alice", "")
 			b := f.node(t, "bob", "self")
-			rules := []worldserver.ACLRule{{From: []string{"node:alice"}, To: []string{"node:bob"}, Action: "deny"}, {From: []string{"node:bob"}, To: []string{"node:alice"}, Action: "allow"}}
+			rules := []worldprotocol.ACLRule{{From: []string{"node:alice"}, To: []string{"node:bob"}, Action: "deny"}, {From: []string{"node:bob"}, To: []string{"node:alice"}, Action: "allow"}}
 			worldHTTP(t, "PUT", f.url+"/world/v1/admin/acl", rules, 204)
 			a.start(t)
 			b.start(t)
@@ -1103,9 +1104,9 @@ func TestWorldReceiveACL(t *testing.T) {
 				_, err := a.node.SendMessage(t.Context(), req)
 				return ErrorCode(err) == "world_sender_not_allowed" && err.Error() == want
 			})
-			entries := worldserver.PeerEntries{Relays: []string{f.url}}
+			entries := worldprotocol.PeerEntries{Relays: []string{f.url}}
 			if route == "direct" {
-				entries = worldserver.PeerEntries{DirectURLs: []string{b.url}}
+				entries = worldprotocol.PeerEntries{DirectURLs: []string{b.url}}
 			}
 			ch, _, err := new(PeerDialer).DialPeer(t.Context(), RemoteAccessTarget{Name: "bob@" + testDomain, PublicKey: b.opt.Identity.SignPublic, Entries: entries}, &a.opt.Identity, ChannelPurposeWorld)
 			if err != nil {
@@ -1154,7 +1155,7 @@ func TestWorldInboundChannelProof(t *testing.T) {
 			if scenario == "delayed relay accept" {
 				relayCtx, stop := context.WithTimeout(ctx, 1400*time.Millisecond)
 				defer stop()
-				ch, _, err := new(PeerDialer).DialPeer(relayCtx, RemoteAccessTarget{Name: "bob@" + testDomain, PublicKey: b.opt.Identity.SignPublic, Entries: worldserver.PeerEntries{Relays: []string{f.url}}}, &a.opt.Identity, ChannelPurposeWorld)
+				ch, _, err := new(PeerDialer).DialPeer(relayCtx, RemoteAccessTarget{Name: "bob@" + testDomain, PublicKey: b.opt.Identity.SignPublic, Entries: worldprotocol.PeerEntries{Relays: []string{f.url}}}, &a.opt.Identity, ChannelPurposeWorld)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1247,18 +1248,18 @@ func TestWorldIdentityCacheAndTrust(t *testing.T) {
 	f := newTestFederation(t)
 	alice := f.node(t, "alice", "")
 	bob := f.node(t, "bob", "self")
-	peer := worldserver.PeerDomain{Domain: "other.home", PublicKey: alice.opt.Identity.BoxPublic, Entries: worldserver.PeerEntries{Relays: []string{f.url}}}
-	card := func(p worldserver.PeerDomain) worldserver.AddDomainRequest {
+	peer := worldprotocol.PeerDomain{Domain: "other.home", PublicKey: alice.opt.Identity.BoxPublic, Entries: worldprotocol.PeerEntries{Relays: []string{f.url}}}
+	card := func(p worldprotocol.PeerDomain) worldprotocol.AddDomainRequest {
 		data, _ := json.Marshal(p)
-		return worldserver.AddDomainRequest{Card: p.Domain + "#" + base64.RawURLEncoding.EncodeToString(data)}
+		return worldprotocol.AddDomainRequest{Card: p.Domain + "#" + base64.RawURLEncoding.EncodeToString(data)}
 	}
 	key := memberCacheKey{peer.Domain, string(peer.PublicKey), "alice"}
 	n := bob.node.(*worldNodeImpl)
 	now := time.Now()
-	n.memberCache.Store(key, cachedMember{worldserver.DomainMember{PublicKey: alice.opt.Identity.SignPublic, Owner: "team"}, now.Add(time.Hour)})
+	n.memberCache.Store(key, cachedMember{worldprotocol.DomainMember{PublicKey: alice.opt.Identity.SignPublic, Owner: "team"}, now.Add(time.Hour)})
 	url := f.url + "/world/v1/admin/domains"
 	worldHTTP(t, "POST", url, card(peer), 201)
-	if _, err := f.control.ReceiveTrust(t.Context(), peer.PublicKey, worldserver.DomainTrustMessage{Op: "trust_response", Domain: peer.Domain, Decision: "accepted"}); err != nil {
+	if _, err := f.control.ReceiveTrust(t.Context(), peer.PublicKey, worldprotocol.DomainTrustMessage{Op: "trust_response", Domain: peer.Domain, Decision: "accepted"}); err != nil {
 		t.Fatal(err)
 	}
 	bob.start(t)
@@ -1281,7 +1282,7 @@ func TestWorldIdentityCacheAndTrust(t *testing.T) {
 		{"replaced", "world_identity_unverified", func() {
 			peer.PublicKey = bob.opt.Identity.BoxPublic
 			worldHTTP(t, "POST", url, card(peer), 201)
-			if _, err := f.control.ReceiveTrust(t.Context(), peer.PublicKey, worldserver.DomainTrustMessage{Op: "trust_response", Domain: peer.Domain, Decision: "accepted"}); err != nil {
+			if _, err := f.control.ReceiveTrust(t.Context(), peer.PublicKey, worldprotocol.DomainTrustMessage{Op: "trust_response", Domain: peer.Domain, Decision: "accepted"}); err != nil {
 				t.Fatal(err)
 			}
 		}},
@@ -1296,15 +1297,15 @@ func TestWorldIdentityCacheAndTrust(t *testing.T) {
 func TestWorldMessagePermissions(t *testing.T) {
 	f := newTestFederation(t)
 	a, b := f.node(t, "alice", ""), f.node(t, "bob", "self")
-	trusted := worldserver.PeerDomain{Domain: "remote.test", PublicKey: b.opt.Identity.BoxPublic, Entries: worldserver.PeerEntries{Relays: []string{f.url}}}
+	trusted := worldprotocol.PeerDomain{Domain: "remote.test", PublicKey: b.opt.Identity.BoxPublic, Entries: worldprotocol.PeerEntries{Relays: []string{f.url}}}
 	data, _ := json.Marshal(trusted)
-	worldHTTP(t, "POST", f.url+"/world/v1/admin/domains", worldserver.AddDomainRequest{Card: trusted.Domain + "#" + base64.RawURLEncoding.EncodeToString(data)}, 201)
-	if _, err := f.control.ReceiveTrust(t.Context(), trusted.PublicKey, worldserver.DomainTrustMessage{Op: "trust_response", Domain: trusted.Domain, Decision: "accepted"}); err != nil {
+	worldHTTP(t, "POST", f.url+"/world/v1/admin/domains", worldprotocol.AddDomainRequest{Card: trusted.Domain + "#" + base64.RawURLEncoding.EncodeToString(data)}, 201)
+	if _, err := f.control.ReceiveTrust(t.Context(), trusted.PublicKey, worldprotocol.DomainTrustMessage{Op: "trust_response", Domain: trusted.Domain, Decision: "accepted"}); err != nil {
 		t.Fatal(err)
 	}
 	n := b.node.(*worldNodeImpl)
-	n.opt.AdvertiseTargets = append(n.opt.AdvertiseTargets, worldserver.AdvertisedTarget{Name: "public", Visibility: "public"})
-	n.memberCache.Store(memberCacheKey{trusted.Domain, string(trusted.PublicKey), "valid"}, cachedMember{worldserver.DomainMember{PublicKey: a.opt.Identity.SignPublic}, time.Now().Add(time.Hour)})
+	n.opt.AdvertiseTargets = append(n.opt.AdvertiseTargets, worldprotocol.AdvertisedTarget{Name: "public", Visibility: "public"})
+	n.memberCache.Store(memberCacheKey{trusted.Domain, string(trusted.PublicKey), "valid"}, cachedMember{worldprotocol.DomainMember{PublicKey: a.opt.Identity.SignPublic}, time.Now().Add(time.Hour)})
 	b.start(t)
 	b.waitPeer(t, "alice", false)
 	for _, tc := range []struct {
@@ -1501,7 +1502,7 @@ func TestWorldControlledMessage(t *testing.T) {
 				if again.Status != WorldMessageStatusReplied {
 					t.Fatalf("child continuation = %+v", again)
 				}
-				worldHTTP(t, "PUT", f.url+"/world/v1/admin/acl", []worldserver.ACLRule{{
+				worldHTTP(t, "PUT", f.url+"/world/v1/admin/acl", []worldprotocol.ACLRule{{
 					From: []string{"node:alice"}, To: []string{"node:bob"}, Action: "deny", Capabilities: []string{"control"},
 				}}, 204)
 				awaitWorld(t, func() bool {
@@ -1512,7 +1513,7 @@ func TestWorldControlledMessage(t *testing.T) {
 				if denied.Status != WorldMessageStatusFailed || denied.ErrorCode != "world_control_not_allowed" {
 					t.Fatalf("continuation after revoke = %+v", denied)
 				}
-				worldHTTP(t, "PUT", f.url+"/world/v1/admin/acl", []worldserver.ACLRule{}, 204)
+				worldHTTP(t, "PUT", f.url+"/world/v1/admin/acl", []worldprotocol.ACLRule{}, 204)
 				awaitWorld(t, func() bool {
 					peers, err := a.node.ListPeers(ctx)
 					return err == nil && len(peers.Peers) == 1 && peers.Peers[0].CanControl
@@ -1674,7 +1675,7 @@ func TestWorldQueuedControlRechecksPermission(t *testing.T) {
 	awaitWorld(t, func() bool { return b.model.calls.Load() == 1 })
 
 	// 2. 在前一轮结束前确认收件端已撤权。
-	worldHTTP(t, "PUT", f.url+"/world/v1/admin/acl", []worldserver.ACLRule{{
+	worldHTTP(t, "PUT", f.url+"/world/v1/admin/acl", []worldprotocol.ACLRule{{
 		From: []string{"node:alice"}, To: []string{"node:bob"}, Action: "deny", Capabilities: []string{"control"},
 	}}, 204)
 	awaitWorld(t, func() bool {

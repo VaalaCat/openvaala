@@ -28,6 +28,7 @@ func TestProtocolNotificationNames(t *testing.T) {
 				"item/started", "item/delta", "item/completed", "item/interrupted", "item/toolProgress",
 				"hook/started", "hook/completed",
 				"clientMCP/connect", "clientMCP/message", "clientMCP/disconnect",
+				"browser/event", "browser/closed",
 				"terminal/output", "terminal/exited", "terminal/listChanged", "terminal/listClosed",
 				"world/messageUpdated", "world/messageUpdatedClosed",
 			},
@@ -35,7 +36,7 @@ func TestProtocolNotificationNames(t *testing.T) {
 		{
 			name:          "client_notifications",
 			notifications: ClientNotifications,
-			want:          []string{"clientMCP/message", "clientMCP/closed", "terminal/input", "terminal/resize"},
+			want:          []string{"clientMCP/message", "clientMCP/closed", "terminal/input", "terminal/resize", "browser/send"},
 		},
 	}
 	// 2. 逐项核对通知名集合，登记时不允许重复。

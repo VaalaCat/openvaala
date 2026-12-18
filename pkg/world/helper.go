@@ -20,7 +20,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/storage"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
 // getRelayCandidates 按目标公钥选择实例；没有发现实例时直接使用入口。
@@ -74,7 +74,7 @@ func channelNonce(sequence uint64) [12]byte {
 
 // GetWorldSocketURL 补齐控制面或直连 WebSocket 路径。
 func GetWorldSocketURL(base, path string) (string, error) {
-	u, err := worldserver.ParseWorldBaseURL(base, true)
+	u, err := worldprotocol.ParseWorldBaseURL(base, true)
 	if err != nil {
 		return "", err
 	}
@@ -99,7 +99,7 @@ func GetWorldSocketURL(base, path string) (string, error) {
 
 // relayInstancesURL 保留入口的部署前缀，使用对应的 HTTP 协议取实例列表。
 func relayInstancesURL(base string) (string, error) {
-	u, err := worldserver.ParseWorldBaseURL(base, true)
+	u, err := worldprotocol.ParseWorldBaseURL(base, true)
 	if err != nil {
 		return "", err
 	}
@@ -155,9 +155,9 @@ func messageText(item *defs.Item) string {
 	return b.String()
 }
 
-func isTargetAdvertised(targets []worldserver.AdvertisedTarget, name string) bool {
+func isTargetAdvertised(targets []worldprotocol.AdvertisedTarget, name string) bool {
 	// 1. 是否通告了同名目标？
-	return slices.ContainsFunc(targets, func(t worldserver.AdvertisedTarget) bool { return t.Name == name })
+	return slices.ContainsFunc(targets, func(t worldprotocol.AdvertisedTarget) bool { return t.Name == name })
 }
 
 type worldError struct{ code, text string }
@@ -259,9 +259,9 @@ func senderNotAllowed(addr string) error {
 	return &worldError{"world_sender_not_allowed", fmt.Sprintf("sender %q is not allowed to message this node", addr)}
 }
 
-func domainNodeIdentity(local worldserver.DomainIdentity) NodeIdentity {
+func domainNodeIdentity(local worldprotocol.DomainIdentity) NodeIdentity {
 	return NodeIdentity{
-		NodeID:     worldserver.GetNodeIDFromSignPublic(local.SignPublic),
+		NodeID:     worldprotocol.GetNodeIDFromSignPublic(local.SignPublic),
 		SignPublic: local.SignPublic, SignPrivate: local.SignPrivate,
 		BoxPublic: local.BoxPublic, BoxPrivate: local.BoxPrivate,
 	}

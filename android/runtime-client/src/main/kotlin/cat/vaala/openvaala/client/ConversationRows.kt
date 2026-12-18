@@ -80,6 +80,7 @@ fun conversationRows(
         if (view.turnId.isNotEmpty()) {
             when (val item = view.item) {
                 is Item.ModelError -> group = ConversationMessageRow.Group.ModelErrors
+                is Item.EncryptedReasoningRejected -> group = ConversationMessageRow.Group.Process
                 is Item.Reasoning -> if (aggregation.reasoning) group = ConversationMessageRow.Group.Process
                 is Item.ToolCall, is Item.ToolResult -> if (aggregation.tools) group = ConversationMessageRow.Group.Process
                 is Item.Message -> {

@@ -29,7 +29,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/VaalaCat/openvaala/pkg/world"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
@@ -116,7 +116,8 @@ type Config struct {
 		CaptureContent bool `mapstructure:"capture_content" yaml:"capture_content" default:"true"`
 	} `mapstructure:"telemetry" yaml:"telemetry"`
 	// home 是加载这份配置用的用户主目录，加载后只读。
-	home string
+	home             string
+	disableLocalExec bool
 	// httpHeaders 是 http.headers 合并内置默认后的结果，加载后只读。
 	httpHeaders map[string]string
 	// agentDefinitions 是按名字索引的 Agent 配置，没有 default.yaml 时也有内置 default Agent；加载后只读。
@@ -181,6 +182,8 @@ func IsWindowsPath(value string) bool {
 
 // LoadConfigOpt 指定从哪里加载配置；零值加载当前用户的默认配置。
 type LoadConfigOpt struct {
+	// DisableLocalExec 是否以虚拟工作区为默认环境并禁止本机子进程？
+	DisableLocalExec bool
 	// Home 是用户主目录，为空时取系统用户目录。
 	Home string
 	// Path 是配置文件路径，为空时先看 OPENVAALA_CONFIG，再用 ~/.config/openvaala/config.yaml。
@@ -323,6 +326,7 @@ func LoadConfigSettings(opt *LoadConfigOpt) (*Config, string, error) {
 	cfg.httpHeaders = httpclient.MergeHeaders(defaultHTTPHeaders, userHeaders)
 	// 5. 按配置文件位置展开实体目录和日志路径。
 	cfg.home = opt.Home
+	cfg.disableLocalExec = opt.DisableLocalExec
 	if cfg.DataDirectory != "" {
 		cfg.DataDirectory = expandPath(cfg.DataDirectory, opt.Home, filepath.Dir(path))
 	}
@@ -444,7 +448,7 @@ func (cfg *Config) Validate() error {
 		return errors.New("world.server.domain must not be empty")
 	}
 	if publicURL := cfg.World.Server.PublicURL; publicURL != "" {
-		if _, err := worldserver.ParseWorldBaseURL(publicURL, false); err != nil {
+		if _, err := worldprotocol.ParseWorldBaseURL(publicURL, false); err != nil {
 			return errors.New("world.server.public_url must be an HTTP or HTTPS base URL")
 		}
 	}
@@ -452,7 +456,7 @@ func (cfg *Config) Validate() error {
 		return errors.New("world.relay_instances requires world.relay_mode public")
 	}
 	for i, base := range cfg.World.RelayInstances {
-		_, err := worldserver.ParseWorldBaseURL(base, true)
+		_, err := worldprotocol.ParseWorldBaseURL(base, true)
 		if err != nil {
 			return fmt.Errorf("world.relay_instances[%d] must be an HTTP or WebSocket URL", i)
 		}
@@ -473,7 +477,7 @@ func (cfg *Config) Validate() error {
 		{"world.relays", cfg.World.Relays}, {"world.node.direct_urls", node.DirectURLs},
 	} {
 		for _, base := range group.urls {
-			if _, err := worldserver.ParseWorldBaseURL(base, true); err != nil {
+			if _, err := worldprotocol.ParseWorldBaseURL(base, true); err != nil {
 				return fmt.Errorf("invalid %s URL %q", group.field, base)
 			}
 		}
@@ -693,6 +697,7 @@ func (cfg *Config) newModelDefinition(provider *defs.ProviderConfig, modelID str
 	definition.MergeMessageRoles = mergeRoles
 	definition.ReasoningContext = reasoningContext
 	definition.Capabilities.Input = modelInputs
+	definition.ClearReasoningOnErrors = slices.Concat(provider.ClearReasoningOnErrors, model.ClearReasoningOnErrors)
 	return definition, nil
 }
 
@@ -763,7 +768,7 @@ func (cfg *Config) GetHooks() []*hook.HookDefinition {
 
 // GetRuntimeDefinitions 组装 Runtime 使用的整份定义：Executor、共用 skill、Agent、模型、MCP server 和 hook。
 func (cfg *Config) GetRuntimeDefinitions(ctx context.Context) (*runtime.Definitions, error) {
-	// 1. 先放 local、内置 Executor 和 memory，再按 ID 顺序追加 executors/ 里的 Executor。
+	// 1. 默认工作区排在首位，禁用本机进程时优先使用虚拟工作区。
 	localExecutor, err := cfg.newLocalExecutor()
 	if err != nil {
 		return nil, err
@@ -773,8 +778,20 @@ func (cfg *Config) GetRuntimeDefinitions(ctx context.Context) (*runtime.Definiti
 		return nil, err
 	}
 	executors := []executor.Executor{localExecutor, builtinExecutor, cfg.newMemoryExecutor()}
+	if cfg.disableLocalExec {
+		virtual := cfg.executorDefinitions["virtual"]
+		if virtual == nil {
+			virtual = &defs.ExecutorConfig{ID: "virtual", Kind: defs.ExecutorKindVirtual, WorkspaceDirectory: virtualWorkspaceDirectory}
+		} else if virtual.Kind != defs.ExecutorKindVirtual {
+			return nil, errors.New(`executor "virtual" must use the virtual kind when local execution is disabled`)
+		}
+		executors = slices.Insert(executors, 0, cfg.newConfiguredExecutor(virtual))
+	}
 	for _, executorConfig := range cfg.GetExecutors() {
-		executors = append(executors, newConfiguredExecutor(executorConfig))
+		if cfg.disableLocalExec && executorConfig.ID == "virtual" {
+			continue
+		}
+		executors = append(executors, cfg.newConfiguredExecutor(executorConfig))
 	}
 	// 2. 加载共用 skill，和 Agent、默认 Agent 名、模型、MCP server、hook、Executor 一起返回。
 	skills, err := cfg.loadSharedSkills(ctx, localExecutor, builtinExecutor)
@@ -797,6 +814,9 @@ func (cfg *Config) GetRuntimeDefinitions(ctx context.Context) (*runtime.Definiti
 func (cfg *Config) newLocalExecutor() (executor.Executor, error) {
 	// 1. 工作目录用 server.workspace_directory，没写时取 serve 的启动目录。
 	workspaceDirectory := cfg.Server.WorkspaceDirectory
+	if cfg.disableLocalExec {
+		workspaceDirectory = cfg.GetDataDirectory()
+	}
 	if workspaceDirectory == "" {
 		var err error
 		if workspaceDirectory, err = os.Getwd(); err != nil {
@@ -805,6 +825,7 @@ func (cfg *Config) newLocalExecutor() (executor.Executor, error) {
 	}
 	return executor.NewLocalExecutor(&defs.ExecutorDefinition{
 		ID:                 defs.LocalExecutorID,
+		DisableLocalExec:   cfg.disableLocalExec,
 		Kind:               defs.ExecutorKindLocal,
 		Description:        prompt.LocalExecutorDescription,
 		WorkspaceDirectory: workspaceDirectory,
@@ -998,7 +1019,7 @@ func (cfg *Config) WorldNodeWithDefaults() WorldNodeConfig {
 	// 1. 未通告目标时补齐默认 Agent，仅通告 default 且未指定默认目标时使用 default。
 	if len(node.AdvertiseTargets) == 0 {
 		node.DefaultTarget = cmp.Or(node.DefaultTarget, cfg.Run.AgentName)
-		node.AdvertiseTargets = []worldserver.AdvertisedTarget{{Name: node.DefaultTarget, Visibility: "domain"}}
+		node.AdvertiseTargets = []worldprotocol.AdvertisedTarget{{Name: node.DefaultTarget, Visibility: "domain"}}
 	} else if node.DefaultTarget == "" && len(node.AdvertiseTargets) == 1 && node.AdvertiseTargets[0].Name == "default" {
 		node.DefaultTarget = "default"
 	}

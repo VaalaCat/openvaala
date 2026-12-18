@@ -17,9 +17,8 @@ import (
 	"time"
 
 	"github.com/VaalaCat/openvaala/internal/config"
-	"github.com/VaalaCat/openvaala/internal/modelcatalog"
+	"github.com/VaalaCat/openvaala/internal/localruntime"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
-	"github.com/VaalaCat/openvaala/pkg/httpclient"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/runtimeserver"
@@ -194,28 +193,13 @@ func runServeOnce(ctx context.Context, args *AppArgs) (restart *runtimeserver.Se
 		}
 		files.ExtraTools = node
 	}
-	// 4. 使用同一组附加工具创建 Runtime 和配置重载入口。
-	tokenSecret := sessiontoken.NewSecret(token)
-	rt, closeRuntimeResources, err := newRuntime(ctx, args.Config, tel, connection, tokenSecret, files.ExtraTools)
-	if err != nil {
-		return nil, err
-	}
+	// 4. 在同一路由器上提供节点直连和 Runtime 服务。
 	world.RegisterDirectRoutes(engine, node, worldServer)
-	// Runtime 停止后关闭存储。
-	defer func() {
-		err = errors.Join(err, closeRuntimeResources())
-	}()
-	// 5. 打开 models.dev 模型目录缓存，创建 Runtime Server。
 	cacheDirectory, err := os.UserCacheDir()
 	if err != nil {
 		return nil, fmt.Errorf("locate cache directory: %w", err)
 	}
-	catalogHTTPClient := httpclient.NewHTTPClient(httpclient.NewHTTPClientOpt().WithHeaders(args.Config.GetHTTPHeaders()))
-	modelCatalog, err := modelcatalog.NewCatalog(modelcatalog.NewCatalogOpt(filepath.Join(cacheDirectory, "openvaala", "models-dev.json")).WithHTTPClient(catalogHTTPClient))
-	if err != nil {
-		return nil, err
-	}
-	serverOpt := &runtimeserver.RuntimeServerOpt{Runtime: rt, TokenSecret: tokenSecret}
+	serverOpt := &runtimeserver.RuntimeServerOpt{TokenSecret: sessiontoken.NewSecret(token)}
 	restartRequests := make(chan runtimeserver.ServeRestartRequest, 1)
 	serverOpt.ConnectionFile = getRuntimeServerFilePath(args.Config)
 	serverOpt.ConfiguredToken = args.Config.Server.Token
@@ -231,24 +215,17 @@ func runServeOnce(ctx context.Context, args *AppArgs) (restart *runtimeserver.Se
 	serverOpt.RestartRequests = restartRequests
 	serverOpt.ServerID = serverID
 	serverOpt.Telemetry = tel
-	serverOpt.Configuration = files
-	serverOpt.ModelCatalog = modelCatalog
 	serverOpt.WebUI = www.GetAssets()
 	if !remote.Enabled && node == nil && worldServer == nil && publicRelay == nil {
 		serverOpt.IdleTimeout = args.IdleTimeout
 	}
-	server, err := runtimeserver.NewRuntimeServer(serverOpt)
+	// 5. 加载定义、打开存储并启动 Runtime，HTTP 和 World 退出后再关闭。
+	server, stopRuntime, err := localruntime.StartRuntimeServer(ctx, args.Config, files, connection.URL, filepath.Join(cacheDirectory, "openvaala"), serverOpt)
 	if err != nil {
 		return nil, err
 	}
-
-	// 6. 启动 Runtime；返回时等 Server 关闭全部连接后再停止并等待 Runtime。
-	stopRuntime := startDetachedRun(ctx, rt.Run)
-	defer func() {
-		err = errors.Join(err, stopRuntime())
-	}()
-
-	// 7. 挂载 Runtime 路由并运行共享的 HTTP 服务。
+	defer func() { err = errors.Join(err, stopRuntime()) }()
+	// 6. 挂载 Runtime 路由并运行共享的 HTTP 服务。
 	server.RegisterRoutes(engine)
 	address := listener.Addr().(*net.TCPAddr)
 	if host, port, _ := net.SplitHostPort(args.Config.Server.Listen); port == "0" {
@@ -258,7 +235,7 @@ func runServeOnce(ctx context.Context, args *AppArgs) (restart *runtimeserver.Se
 	serverCtx = telemetry.ContextWithAttrs(serverCtx, telemetry.ServerAddress(address.IP.String()), telemetry.ServerPort(address.Port))
 	telemetry.GetLogger(serverCtx).Info("runtime server listening")
 	fmt.Fprintf(args.Stdout, "serving OpenVaala on %s, WebSocket path /api/v1/openvaala\n", args.Config.Server.Listen)
-	return runServeHTTP(serverCtx, listener, engine, server, rt, node, worldServer, publicRelay, restartRequests, remote.Enabled && len(publicRelays) > 0)
+	return runServeHTTP(serverCtx, listener, engine, server, serverOpt.Runtime, node, worldServer, publicRelay, restartRequests, remote.Enabled && len(publicRelays) > 0)
 }
 
 // runServeHTTP 运行已装配的服务，取消长连接并等待各服务退出。

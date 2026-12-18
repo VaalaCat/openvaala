@@ -29,6 +29,7 @@ import type {
   LoggedItem,
   MethodParams,
   MethodResult,
+  ModelSelection,
   NotificationTarget,
   Ordinal,
   SessionID,
@@ -111,6 +112,7 @@ export class ConversationSync {
   private followedSessionID: SessionID | undefined
   // 已交付的最后一个已保存 Item 的流水号：items/saved 按它去重，重新同步从它往后补
   private lastDeliveredOrdinal: Ordinal = 0
+  private historySource?: string
   // 是否完成过一次同步？原生会话据此选择补拉或读取最近一页。
   private hasSynced = false
   private followingNewSubscriptions = false
@@ -197,10 +199,7 @@ export class ConversationSync {
 
   // 向前加载一页更早的 Item（session/items/list，desc，从上一页的 next_cursor 往前）；加载中再调用时等同一次
   loadEarlierItems(): Promise<void> {
-    if (
-      this.$restoring.get() ||
-      (this.$historyGeneration.get() && this.$syncState.get() !== "synced")
-    )
+    if (this.$restoring.get() || this.$syncState.get() !== "synced")
       return Promise.resolve()
     if (this.earlierItemsLoading) return this.earlierItemsLoading
     const cursor = this.earlierItemsCursor
@@ -209,6 +208,38 @@ export class ConversationSync {
       this.earlierItemsLoading = undefined
     })
     return this.earlierItemsLoading
+  }
+
+  // 切换跟随的 Session 的 Agent，保留已提交的历史直到服务端切换来源。
+  async setAgent(agentName: string, model?: ModelSelection): Promise<void> {
+    // 1. 只向当前 Session 发送切换请求。
+    const sessionID = this.getFollowedSessionID()
+    const generation = this.syncGeneration
+    const { session } = await this.connection.call("session/setAgent", {
+      conversation_id: this.conversationID,
+      session_id: sessionID,
+      agent_name: agentName,
+      ...(model && { model }),
+    })
+    // 2. 已有运行推送时保留其最新状态，未收到推送时立即应用 RPC 返回的会话。
+    const info = this.$sessions.get()[sessionID]
+    if (
+      info &&
+      info.session.agent_name !== session.agent_name &&
+      generation === this.syncGeneration
+    ) {
+      this.$sessions.setKey(sessionID, { ...info, session })
+    }
+    // 3. 刷新模型目录、Skill 和新驱动的选项、命令。
+    invalidateAfterConversationReconfigured(
+      this.queryClient,
+      this.serverID,
+      this.conversationID
+    )
+    void this.queryClient.invalidateQueries({
+      queryKey: [this.serverID, "models", agentName],
+    })
+    if (generation === this.syncGeneration) this.startSync(true)
   }
 
   // 重载驱动，重建已经结束的内容订阅。
@@ -351,11 +382,14 @@ export class ConversationSync {
       conversationStatus?.sessions.find(
         (info) => info.session.id === sessionID
       ) ?? this.$sessions.get()[sessionID]
-    const replaceHistory = !!followed?.session.external
     // 4. 内容订阅被拒绝时仍交付会话身份，让聊天区能够重载。
     if (followed && !this.rootSync) this.$sessions.setKey(sessionID, followed)
     if (snapshot.status === "rejected") throw snapshot.reason
     const content = snapshot.value
+    // 零轮交接仍读前任的日志；普通 ACP 重连按新回放替换相同序号的旧记录。
+    const replaceHistory =
+      (isResync && this.historySource !== content.history_source) ||
+      (!!followed?.session.external && !followed.session.agent_handoff)
     const result = {
       conversationStatus,
       snapshot: content,
@@ -438,12 +472,13 @@ export class ConversationSync {
           info
         )
     }
+    this.historySource = result.snapshot.history_source
     if (result.replaceHistory) {
       this.$historyGeneration.set(generation)
       this.$items.set([])
       this.$turns.set({})
       this.$toolProgress.set({})
-      if (!result.snapshot.restoring) this.lastDeliveredOrdinal = 0
+      this.lastDeliveredOrdinal = 0
     }
     this.$externalState.set({
       options: result.snapshot.options,

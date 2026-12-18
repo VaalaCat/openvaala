@@ -20,11 +20,11 @@ openvaala app --webview     # WebView 窗口（与 openvaala --webview 相同）
 
 这里的 `openvaala` 指桌面端自己的可执行文件（见[从桌面端使用 CLI](#从桌面端使用-cli)）。每种界面最多开一个窗口，再次启动同一种界面会把已有窗口切到前面。原生窗口和 WebView 窗口可以同时开着。
 
-用 [`go install`](../getting-started/install.md#用-go-install-安装) 装上的程序名叫 `openvaala-desktop`，不会替换命令行里的 `openvaala`。`$(go env GOPATH)/bin` 在 `PATH` 里时：
+用 [`go install`](../getting-started/install.md#用-go-install-安装) 装上的程序名叫 `openvaala-app`，不会替换命令行里的 `openvaala`。`$(go env GOPATH)/bin` 在 `PATH` 里时：
 
 ```bash
-openvaala-desktop                  # 原生界面
-openvaala-desktop app --webview     # WebView 窗口
+openvaala-app                  # 原生界面
+openvaala-app app --webview     # WebView 窗口
 ```
 
 还没有配置模型 Provider 时，在 **设置 → 模型服务** 里添加。原生界面的空白页上也有一个 **添加模型服务** 按钮。
@@ -72,7 +72,7 @@ openvaala-desktop app --webview     # WebView 窗口
 
 ### macOS
 
-- 需要 macOS 12 或更高版本。应用是同时支持 Apple 芯片和 Intel 的通用版。
+- 需要 macOS 13 或更高版本。应用是同时支持 Apple 芯片和 Intel 的通用版。
 - WebView 界面用系统自带的 WebKit，不需要额外安装。
 - 发布的安装包暂未经过 Apple Developer ID 签名和公证。
 
@@ -85,7 +85,7 @@ openvaala-desktop app --webview     # WebView 窗口
 
 ## 从桌面端使用 CLI
 
-桌面端安装包包含所有 `openvaala` 命令（`tui`、`serve`、`web`、`acp`、`codex` 等），但它不会把自己加进 `PATH`，也不会替换你另外安装的 `openvaala`。`go install` 装上的 `openvaala-desktop` 在 `$(go env GOPATH)/bin` 已经在 `PATH` 里时，可以直接运行。要用安装包里的 CLI，直接运行应用里的可执行文件：
+桌面端安装包包含所有 `openvaala` 命令（`tui`、`serve`、`web`、`acp`、`codex` 等），但它不会把自己加进 `PATH`，也不会替换你另外安装的 `openvaala`。`go install` 装上的 `openvaala-app` 在 `$(go env GOPATH)/bin` 已经在 `PATH` 里时，可以直接运行。要用安装包里的 CLI，直接运行应用里的可执行文件：
 
 ```bash
 # macOS

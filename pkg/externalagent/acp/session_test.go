@@ -256,17 +256,76 @@ func TestACPReplayAttachmentSuffix(t *testing.T) {
 	}
 }
 
+// TestACPReplayReferences 从连续回放分片和文件资源恢复各类引用。
+func TestACPReplayReferences(t *testing.T) {
+	browser := &defs.ReferenceContent{Source: defs.ReferenceSource{Kind: "browser_element", URI: "https://example.org/", BrowserElement: &defs.BrowserElementLocation{ExecutorID: "local", SessionName: "dev", Selector: "button", Component: "Page > Save"}}, Excerpt: "hello\n</reference>\ncomment: still text", Comment: "ok"}
+	legacy := `<reference kind="reply" conversation_id="c" session_id="s" item_id="i"><excerpt>&amp;</excerpt></reference>`
+	file := &defs.ReferenceContent{Source: defs.ReferenceSource{Kind: "file", URI: "file:///a#L1", Ref: "worktree", StartLine: 1, EndLine: 1, Location: &defs.FileLocation{Path: "a"}}}
+	resource := func(uri, text string) sdk.ContentBlock {
+		return sdk.ResourceBlock(sdk.EmbeddedResourceResource{TextResourceContents: &sdk.TextResourceContents{Uri: uri, Text: text}})
+	}
+	for _, tc := range []struct {
+		name   string
+		blocks []sdk.ContentBlock
+		want   []string
+	}{
+		{"mixed", []sdk.ContentBlock{sdk.TextBlock("before<ref"), sdk.TextBlock(browser.ToText()[4:] + legacy), sdk.ImageBlock("YQ==", "image/png"), sdk.TextBlock("after")}, []string{"before", browser.ToText(), "&", "image", "after"}},
+		{"same URI", []sdk.ContentBlock{resource(file.Source.URI, "one"), sdk.TextBlock(file.ToText() + file.ToText()), resource(file.Source.URI, "two")}, []string{"one", "two"}},
+		{"unrelated resource", []sdk.ContentBlock{resource(browser.Source.URI, "keep"), sdk.TextBlock(browser.ToText())}, []string{browser.Source.URI + "\nkeep", browser.ToText()}},
+		{"unclosed", []sdk.ContentBlock{sdk.TextBlock("<reference>\nkind: file\n" + browser.ToText())}, []string{"<reference>\nkind: file\n", browser.ToText()}},
+		{"invalid", []sdk.ContentBlock{sdk.TextBlock("<reference>\ninvalid\n</reference>")}, []string{"<reference>\ninvalid\n</reference>"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. 以一条真实 ACP 回放消息的分片顺序送入通知。
+			events := make(chan externalagent.ExternalSessionEvent, len(tc.blocks)+1)
+			session := &acpAgentSession{ctx: t.Context(), events: events, replaying: true}
+			id := "reference-input"
+			for _, block := range tc.blocks {
+				update := sdk.SessionUpdate{UserMessageChunk: &sdk.SessionUpdateUserMessageChunk{SessionUpdate: "user_message_chunk", MessageId: &id, Content: block}}
+				if err := session.SessionUpdate(t.Context(), sdk.SessionNotification{Update: update}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			session.flushChunk(defs.ReasoningCompleted)
+			// 2. 核对还原后的引用、图片及未消费的正文顺序。
+			if len(events) != 1 {
+				t.Fatalf("got %d events", len(events))
+			}
+			var got []string
+			for _, part := range (<-events).(*externalagent.ExternalAgentStreamEvent).Event.Item.Message.Content {
+				switch {
+				case part.Reference != nil && part.Reference.Source.Kind == "browser_element":
+					got = append(got, part.Reference.ToText())
+				case part.Reference != nil:
+					got = append(got, part.Reference.Excerpt)
+				case part.Image != nil:
+					got = append(got, "image")
+				default:
+					got = append(got, part.Text.Text)
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestACPReplayMessage(t *testing.T) {
 	senderID, sourceTurn := defs.NewSessionID(), defs.NewTurnID()
 	const body = "message body"
 	notification := defs.SubagentNotification{SourceTurnID: sourceTurn, Status: defs.TurnStatusCompleted}
 	childSender := defs.AgentSender{TaskName: "review", Relation: defs.AgentRelationChild}
 	notificationSender := defs.AgentSender{Relation: defs.AgentRelationChild}
-	agentMessage := prompt.FormatAgentMessage(&defs.Message{
+	mail := &defs.Message{
 		From:        &defs.Address{Kind: defs.IdentityAgent, ID: string(senderID)},
 		AgentSender: &childSender,
 		Content:     []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: body}}},
-	})
+	}
+	agentMessage := prompt.FormatAgentMessage(mail)
+	siblingSender := defs.AgentSender{TaskName: "review", Relation: defs.AgentRelationSibling}
+	mail.AgentSender = &siblingSender
+	siblingMessage := prompt.FormatAgentMessage(mail)
 	userExample := "For example:\n\n" + agentMessage
 	type replayMessage struct {
 		body         string
@@ -281,11 +340,13 @@ func TestACPReplayMessage(t *testing.T) {
 		want   []replayMessage
 	}{
 		{"completion", []string{completed[:3], completed[3:]}, []replayMessage{{body, &notificationSender, &notification}}},
+		{"sibling message", []string{siblingMessage}, []replayMessage{{body, &siblingSender, nil}}},
 		{"agent message", []string{agentMessage[:3], agentMessage[3:]}, []replayMessage{{body, &childSender, nil}}},
 		{"claude batch of agent messages", []string{agentMessage, "\n\n" + completed, "\n\n" + prompt.FormatSubagentNotification(senderID, secondNotification, []string{"another result"})},
 			[]replayMessage{{body, &childSender, nil}, {body, &notificationSender, &notification}, {"another result", &notificationSender, &secondNotification}}},
 		{"user with session info", []string{body, "\n\n" + prompt.FormatSessionInfo(defs.Session{ID: defs.NewSessionID()})}, []replayMessage{{body: body}}},
 		{"user quotes agent markup", []string{userExample}, []replayMessage{{body: userExample}}},
+		{"plain text after a completion", []string{completed, "\n\nafter"}, []replayMessage{{body: completed + "\n\nafter"}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			events := make(chan externalagent.ExternalSessionEvent, len(test.chunks))
@@ -326,6 +387,105 @@ func TestACPReplayMessage(t *testing.T) {
 					!reflect.DeepEqual(message.SubagentNotification, want.notification) {
 					t.Fatalf("agent message = %+v", message)
 				}
+			}
+		})
+	}
+}
+
+// TestACPReplayMixedPromptWithImage 检查同批交付的用户图片和 Agent 来信的回放归属。
+func TestACPReplayMixedPromptWithImage(t *testing.T) {
+	const question, notice, image = "What is in this screenshot?", "Review is ready", "data:image/png;base64,iVBORw0KGgo="
+	user := &defs.Message{From: &defs.Address{Kind: defs.IdentityUser}, Content: []*defs.Content{
+		{Kind: defs.ContentText, Text: &defs.TextContent{Text: question}},
+		{Kind: defs.ContentImage, Image: &defs.ImageContent{DataURL: image}},
+	}}
+	mail := &defs.Message{From: &defs.Address{Kind: defs.IdentityAgent, ID: string(defs.NewSessionID())},
+		AgentSender: &defs.AgentSender{Relation: defs.AgentRelationChild, TaskName: "review"},
+		Content:     []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: notice}}}}
+	for _, tt := range []struct {
+		name     string
+		messages []*defs.Message
+		text     string
+	}{
+		{"user before mail", []*defs.Message{user, mail}, question + "\n\n" + prompt.FormatAgentMessage(mail)},
+		{"mail before user", []*defs.Message{mail, user}, prompt.FormatAgentMessage(mail) + "\n\n" + question},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// 1. 编码同批输入，再把外部 Agent 回放的分片作为一条消息读回。
+			var input []*defs.Item
+			for _, message := range tt.messages {
+				input = append(input, &defs.Item{Kind: defs.ItemMessage, Message: message})
+			}
+			packed, err := externalagent.PrepareExternalPrompt(input, "", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			events := make(chan externalagent.ExternalSessionEvent, 2)
+			s := &acpAgentSession{ctx: t.Context(), replaying: true, events: events, connection: &acpConnection{
+				capabilities: sdk.AgentCapabilities{PromptCapabilities: sdk.PromptCapabilities{Image: true}},
+			}}
+			blocks, err := s.promptBlocks(t.Context(), packed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, block := range blocks {
+				s.handleChunk("user", "mixed", block)
+			}
+			s.flushChunk(defs.ReasoningCompleted)
+			// 2. 普通正文与图片留在同一条用户消息，没有独立 Agent 来信。
+			if len(events) != 1 {
+				t.Fatalf("got %d replay events, want 1 user message", len(events))
+			}
+			message := (<-events).(*externalagent.ExternalAgentStreamEvent).Event.Item.Message
+			if message == nil || message.From.Kind != defs.IdentityUser || message.AgentSender != nil || len(message.Content) != 2 {
+				t.Fatalf("mixed prompt did not replay as a user message: %+v", message)
+			}
+			if message.Content[0].Text == nil || message.Content[0].Text.Text != tt.text || message.Content[1].Image == nil || message.Content[1].Image.DataURL != image {
+				t.Fatalf("mixed prompt lost its text or user image: %+v", message)
+			}
+		})
+	}
+}
+
+// TestACPReplaySystemInfo 检查回放还原独立的宿主事件并保留混入正文的系统标签。
+func TestACPReplaySystemInfo(t *testing.T) {
+	child := defs.Session{ID: defs.NewSessionID(), AgentName: "reviewer", TaskName: "review"}
+	target := defs.Conversation{ID: defs.NewConversationID(), RootSessionID: defs.NewSessionID()}
+	notice := prompt.FormatDetachedAgentNotice(child, target)
+	detached := prompt.FormatAgentMessage(&defs.Message{
+		From:        &defs.Address{Kind: defs.IdentityAgent, ID: string(child.ID)},
+		AgentSender: &defs.AgentSender{DetachedConversationID: target.ID, DetachedSessionID: target.RootSessionID},
+		Content:     []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: notice}}},
+	})
+	const literal = "<openvaala-system-info>\nuser-authored text\n</openvaala-system-info>"
+	quoted := "For example:\n\n" + detached
+	for _, tt := range []struct {
+		name, text string
+		check      func(*defs.Item) bool
+	}{
+		{"hook", prompt.FormatHookRun(defs.HookRun{Event: defs.HookEventStop, SourcePath: "hooks.json", AdditionalContext: "check the test"}), func(item *defs.Item) bool {
+			return item.HookRun != nil && item.HookRun.Event == defs.HookEventStop && item.HookRun.SourcePath == "hooks.json" && item.HookRun.AdditionalContext == "check the test"
+		}},
+		{"detached agent", detached, func(item *defs.Item) bool {
+			return item.Message != nil && item.Message.From.ID == string(child.ID) && item.Message.AgentSender.DetachedConversationID == target.ID && item.Message.AgentSender.DetachedSessionID == target.RootSessionID && item.Message.Content[0].Text.Text == notice
+		}},
+		{"literal", literal, func(item *defs.Item) bool {
+			return item.Message != nil && item.Message.From.Kind == defs.IdentityUser && item.Message.Content[0].Text.Text == literal
+		}},
+		{"quoted", quoted, func(item *defs.Item) bool {
+			return item.Message != nil && item.Message.From.Kind == defs.IdentityUser && item.Message.Content[0].Text.Text == quoted
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			events := make(chan externalagent.ExternalSessionEvent, 1)
+			session := &acpAgentSession{ctx: t.Context(), events: events, replaying: true}
+			session.handleChunk("user", "input", sdk.TextBlock(tt.text))
+			session.flushChunk(defs.ReasoningCompleted)
+			if len(events) != 1 {
+				t.Fatalf("got %d replay events", len(events))
+			}
+			if item := (<-events).(*externalagent.ExternalAgentStreamEvent).Event.Item; !tt.check(item) {
+				t.Fatalf("unexpected replay item: %+v", item)
 			}
 		})
 	}

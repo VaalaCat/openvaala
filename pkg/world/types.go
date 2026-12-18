@@ -8,7 +8,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/coder/websocket"
 )
 
@@ -242,9 +242,9 @@ type WorldPeer struct {
 	// 联系人是否可以投递？
 	Online bool `json:"online"`
 	// 联系人是否授予本节点控制权限？
-	CanControl  bool                           `json:"can_control"`
-	Description string                         `json:"description,omitempty"`
-	Targets     []worldserver.AdvertisedTarget `json:"targets"`
+	CanControl  bool                             `json:"can_control"`
+	Description string                           `json:"description,omitempty"`
+	Targets     []worldprotocol.AdvertisedTarget `json:"targets"`
 }
 
 // NodeNotification 是节点发布的状态、联系人或消息更新。
@@ -403,11 +403,11 @@ type peerChannel struct {
 type memberCacheKey struct{ domain, domainKey, node string }
 type memberLookupWaiter struct {
 	key    memberCacheKey
-	result chan worldserver.DomainLookupResult
+	result chan worldprotocol.DomainLookupResult
 }
 
 type cachedMember struct {
-	member  worldserver.DomainMember
+	member  worldprotocol.DomainMember
 	expires time.Time
 }
 
@@ -421,7 +421,7 @@ type nodeEvent interface{ isNodeEvent() }
 // controlReceived 由控制连接任务在收到控制帧时提交，断线时提交空信封。
 type controlReceived struct {
 	socket   *websocket.Conn
-	envelope worldserver.ControlEnvelope
+	envelope worldprotocol.ControlEnvelope
 }
 
 // ── Relay 挂靠事件 ──

@@ -56,7 +56,7 @@ func runStartCommand(arguments []string) error {
 	}
 	_ = os.RemoveAll(filepath.Join(directory, "shots"))
 	// 2. 编译带自动化入口的桌面程序；它同时是完整 CLI，serve 也用它启动。
-	desktopBinary := filepath.Join(directory, "bin", "openvaala-desktop")
+	desktopBinary := filepath.Join(directory, "bin", "openvaala-app")
 	switch {
 	case *binary != "":
 		absolute, err := filepath.Abs(*binary)
@@ -66,7 +66,7 @@ func runStartCommand(arguments []string) error {
 		desktopBinary = absolute
 	case !*skipBuild:
 		fmt.Println("building desktop (tags desktop_e2e)...")
-		build := exec.Command("go", "build", "-tags", "desktop_e2e", "-ldflags", "-X github.com/VaalaCat/openvaala/pkg/defs.buildVersion=desktopdrive", "-o", desktopBinary, "github.com/VaalaCat/openvaala/cmd/openvaala-desktop")
+		build := exec.Command("go", "build", "-tags", "desktop_e2e", "-ldflags", "-X github.com/VaalaCat/openvaala/pkg/defs.buildVersion=desktopdrive", "-o", desktopBinary, "github.com/VaalaCat/openvaala/cmd/openvaala-app")
 		if output, err := build.CombinedOutput(); err != nil {
 			return fmt.Errorf("build desktop: %w\n%s", err, output)
 		}

@@ -321,6 +321,14 @@ func (c *runtimeConversation) handleConversationEvent(ctx context.Context, event
 	if !IsSameSessionRuntimeInfo(projection.info, before) {
 		c.publishConversationEvent(ctx, projection.info)
 	}
+	if h := projection.info.Session.AgentHandoff; h != nil && (h.PreviousExternal != nil || projection.info.Session.External != nil) {
+		if e, ok := event.(*conversation.ConversationSessionEvent); ok {
+			switch e.Event.(type) {
+			case *session.SessionItemsSaved, *session.SessionTurnStarted, *session.SessionAgentEvent:
+				return
+			}
+		}
+	}
 	c.forwardContentEvent(ctx, sessionID, event)
 }
 
@@ -456,8 +464,19 @@ func (c *runtimeConversation) applySessionEvent(ctx context.Context, sessionID d
 		p.info.Session.External = &event.Binding
 	case *session.SessionExternalStateUpdated:
 		c.runtimeSessions[sessionID].externalState = event
+	case *session.SessionAgentDelivered:
+		p := c.runtimeSessions[sessionID]
+		h := p.info.Session.AgentHandoff
+		p.info.Session.AgentHandoff = nil
+		if h != nil && (h.PreviousExternal != nil || p.info.Session.External != nil) {
+			c.lastSavedOrdinals[sessionID] = storage.Ordinal(event.LastSavedOrdinal)
+			c.closeSessionSubscribers(sessionID, ErrSessionHistoryRestored)
+		}
 	case *session.SessionHistoryRestored:
 		p := c.runtimeSessions[sessionID]
+		if p.info.Session.AgentHandoff != nil {
+			return
+		}
 		p.restoring = false
 		p.restoreErr = event.Err
 		if sessionID == c.record.RootSessionID && c.rootCreated != nil {
@@ -486,7 +505,9 @@ func (c *runtimeConversation) applySessionEvent(ctx context.Context, sessionID d
 		c.streamingTurns[sessionID].applyAgentEvent(event.Event)
 	case *session.SessionItemsSaved:
 		for _, logged := range event.Items {
-			c.lastSavedOrdinals[sessionID] = logged.Ordinal
+			if c.runtimeSessions[sessionID].info.Session.AgentHandoff == nil {
+				c.lastSavedOrdinals[sessionID] = logged.Ordinal
+			}
 			c.streamingTurns[sessionID].removeItem(logged.Item.ID)
 		}
 		if sessionID == c.conversation.GetRootSessionID() {
@@ -556,12 +577,13 @@ func (c *runtimeConversation) handleSubscribeRequested(request *subscribeRequest
 		c.lastSavedOrdinals[request.sessionID] = lastSavedOrdinal
 	}
 	// 3. 复制生成中 Item，登记内容订阅后回复初始信息与事件流。
-	reply := subscribeReply{lastSavedOrdinal: lastSavedOrdinal, pendingInputs: session.SessionPendingInputs{Inputs: []session.PendingInput{}}}
+	reply := subscribeReply{historySource: "native:" + string(request.sessionID), lastSavedOrdinal: lastSavedOrdinal, pendingInputs: session.SessionPendingInputs{Inputs: []session.PendingInput{}}}
 	if p := c.runtimeSessions[request.sessionID]; p != nil {
 		if p.restoreErr != nil {
 			request.reply <- subscribeReply{err: p.restoreErr}
 			return
 		}
+		reply.historySource = p.info.Session.GetHistorySource()
 		reply.restoring = p.restoring
 		reply.externalState = p.externalState
 		if p.restoring {

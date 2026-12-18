@@ -235,6 +235,10 @@ func (t *transcript) handleSavedItem(item *defs.Item) []string {
 		return lines
 	case defs.ItemHookRun:
 		return t.handleSavedHookRun(item)
+	case defs.ItemEncryptedReasoningRejected:
+		group, lines := t.loadOrOpenStepGroup(item.TurnID, time.Time{})
+		group.hasEncryptedReasoningRejection = true
+		return lines
 	case defs.ItemModelChange:
 		return append(t.closeStepGroup(), t.formatHistoryLine(item.TurnID, styledText{
 			style: t.styles.faint,
@@ -496,7 +500,7 @@ func (t *transcript) getLiveLines(spinner string) []string {
 	// 1. 先渲染未写出的非空步骤组。
 	var lines []string
 	for _, group := range t.stepGroups {
-		if !group.isPrinted && len(group.steps) > 0 {
+		if !group.isPrinted && (len(group.steps) > 0 || group.hasEncryptedReasoningRejection) {
 			lines = append(lines, formatRunningStepGroup(group, t.now(), spinner, t.renderer.width, t.styles, t.statuses, t.getDefaultExecutorID())...)
 		}
 	}

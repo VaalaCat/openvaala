@@ -1,12 +1,16 @@
-import { getDefaultExecutorID } from "@/hooks/use-work-location"
+import {
+  getDefaultExecutorID,
+  getSessionExecutorID,
+} from "@/hooks/use-work-location"
 import { NavigationButton } from "@/components/base/navigation-button"
 import { motion } from "motion/react"
 import { BrandIcon } from "@/components/base/brand-icon"
+import { ConfigurationChangeDialog } from "@/components/base/configuration-change-dialog"
 import { RequestError } from "@/components/base/request-error"
 import { agentCatalogOptions } from "@/lib/query/agent-settings"
 import { executorListOptions } from "@/lib/query/executor"
 import { uploadAttachment } from "@/lib/attachments"
-import { useCallback, useMemo, type ComponentProps } from "react"
+import { useCallback, useMemo, useState, type ComponentProps } from "react"
 import { useMutation, useQuery } from "@tanstack/react-query"
 import { useStore } from "@nanostores/react"
 import type { ReadableAtom } from "nanostores"
@@ -147,24 +151,89 @@ export function ConversationTab({
   const defaultID =
     conversation.data &&
     getDefaultExecutorID(settings, executors.data?.executors)
+  const sessionExecutorID = getSessionExecutorID(
+    external?.executor_id,
+    settings,
+    executors.data?.executors
+  )
+  // 1. 当前驱动内直接切模型，换外部驱动时确认交接。
+  type SwitchTarget = { agentName: string; model: ModelSelection }
+  const [target, setTarget] = useState<SwitchTarget>()
+  const switchAgent = useMutation({
+    mutationFn: ({ agentName, model }: SwitchTarget) =>
+      sync.setAgent(agentName, model),
+    onSuccess: () => setTarget(undefined),
+    onError: (error) => {
+      if (!target) onError(error)
+    },
+  })
+  const running = !!sessionInfo?.active_turn_id
+  const blocked =
+    !sessionInfo ||
+    !isReady ||
+    !isConnected ||
+    !!detached ||
+    switchAgent.isPending
   const sessionControls = (
-    <SessionControls
-      agentName={sessionInfo?.session.agent_name}
-      scope={scope}
-      value={
-        agent
-          ? { ref: { provider_id: agent.name, model_id: externalModel } }
-          : sessionInfo?.session.model
-      }
-      onChange={(model) => {
-        if (agent)
-          setOption.mutate({ kind: "model", value: model.ref.model_id })
-        else setModel.mutate(model)
-      }}
-      externalOptions={externalState.options}
-      onOption={setOption.mutate}
-      disabled={!sessionInfo || !isReady || !isConnected || !!detached}
-    />
+    <>
+      <SessionControls
+        key={sessionInfo?.session.agent_name}
+        agentName={sessionInfo?.session.agent_name}
+        scope={scope}
+        catalogScope={{
+          executor_id: sessionExecutorID,
+          cwd:
+            external?.cwd ||
+            settings?.workspace_directories?.[sessionExecutorID ?? ""],
+        }}
+        running={running}
+        value={
+          agent
+            ? { ref: { provider_id: agent.name, model_id: externalModel } }
+            : sessionInfo?.session.model
+        }
+        onChange={(model, nextAgent) => {
+          if (nextAgent && nextAgent !== sessionInfo?.session.agent_name) {
+            if (running || blocked) return
+            switchAgent.reset()
+            if (
+              external ||
+              agents.data?.agents.some(
+                (a) => a.name === nextAgent && a.type === "acp"
+              )
+            )
+              setTarget({ agentName: nextAgent, model })
+            else switchAgent.mutate({ agentName: nextAgent, model })
+          } else if (agent)
+            setOption.mutate({ kind: "model", value: model.ref.model_id })
+          else setModel.mutate(model)
+        }}
+        externalOptions={externalState.options}
+        onOption={setOption.mutate}
+        disabled={blocked}
+      />
+      <ConfigurationChangeDialog
+        open={!!target}
+        onOpenChange={(open) => {
+          if (!open) setTarget(undefined)
+        }}
+        title={t("sessionAgent.title", { agent: target?.agentName })}
+        description={t("sessionAgent.description")}
+        confirmLabel={t("sessionAgent.confirm")}
+        pending={switchAgent.isPending}
+        confirmDisabled={blocked || running}
+        onConfirm={() => {
+          if (target) switchAgent.mutate(target)
+        }}
+        preview={
+          switchAgent.isError ? (
+            <RequestError error={switchAgent.error} />
+          ) : running ? (
+            t("sessionAgent.running")
+          ) : undefined
+        }
+      />
+    </>
   )
   const contextUsage = (
     <ContextUsageButton
@@ -255,17 +324,7 @@ export function ConversationTab({
                 commands={externalState.commands}
                 supportsSteer={externalState.capabilities?.supports_steer}
                 uploadFile={(file) => {
-                  const settings =
-                    conversation.data?.conversation.executor_settings
-                  const executor =
-                    sessionInfo?.session.external?.executor_id ||
-                    settings?.default_executor_id ||
-                    executors.data?.executors.find(
-                      (e) =>
-                        e.kind !== "memory" &&
-                        (!settings?.executor_ids?.length ||
-                          settings.executor_ids.includes(e.id))
-                    )?.id
+                  const executor = sessionExecutorID
                   if (!executor)
                     return Promise.reject(new Error(t("workLocation.executor")))
                   return uploadAttachment(

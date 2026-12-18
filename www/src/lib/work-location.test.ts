@@ -6,6 +6,7 @@ import {
   getRecentDirectories,
   getWorkDirectoryParts,
   getWorkLocationSettings,
+  getExecutorSubtitle,
   truncateWorkPath,
 } from "./work-location"
 
@@ -172,4 +173,14 @@ test("recent directories keep the newest order for the chosen executor", () => {
       item.want,
       item.name
     )
+})
+
+test("conversation subtitle uses executor kind rather than ID", () => {
+  for (const [executor, expected] of [
+    [undefined, undefined],
+    [{ id: "mac", kind: "local", description: "Mac" }, undefined],
+    [{ id: "local", kind: "ssh", description: " Studio\nMac " }, "Studio Mac"],
+    [{ id: "sandbox", kind: "virtual" }, "sandbox"],
+    [{ id: "memory", kind: "memory", description: "Sandbox" }, "Sandbox"],
+  ] as const) assert.equal(getExecutorSubtitle(executor), expected)
 })

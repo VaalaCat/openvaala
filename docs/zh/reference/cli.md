@@ -168,9 +168,9 @@ openvaala codex app [directory]
 会话 CLI 与本地 `openvaala` MCP 工具提供等价的协作能力。使用注入的会话 Token 时，两种方式采用相同的对话和会话权限。在 Codex 等带网络沙箱的 Agent 中，如果 CLI 连不上 OpenVaala，请使用 `openvaala` MCP 工具。没有来源会话时，操作者可用 `spawn` 创建独立对话。
 
 - `openvaala session spawn <prompt>` 对应 `spawn_agent`。用 `--agent <name>` 选 Agent，`--model <provider/model>` 选模型，`--reasoning-effort <value>` 指定原生模型的推理强度。可重复传 `--initial-option <kind:id=value>` 设置外部 Agent 的启动选项。用 `--executor <id>`、`--cwd <path>`、`--task <name>`、`--label <key=value>`、`--background` 设置工作位置和会话信息。派生子会话时，`--fork-turns <none|all|n>` 选择继承的已结束轮次，`--notify-on-finish=false` 关闭完成回报。
-- `openvaala session send <session-id> <prompt>` 对应 `send_message`。用 `--prompt-file <path>` 可改从本机文件读取正文。`--mode <normal|steer>` 选择排队开轮或补充活动轮，`--interrupt` 中断活动轮后再发送。`--model <provider/model>` 和 `--reasoning-effort <value>` 在发送前更新后代的模型选择。
-- `spawn` 和 `send` 默认等到本轮结束并打印最终正文。加 `--no-wait` 时，输入一被接收就打印会话和输入 ID。
-- `openvaala session ls [--conversation <id>]` 对应 `list_agents`。用 `--session-id <id>`、`--status <idle,running,stopping,stopped>`、`--cwd <path>`（`*` 表示所有目录）、`--since-hours <n>`（默认 24，0 表示不限）或 `--label <key=value>` 筛选。用 `--all` 包括后台会话，`--limit <n>` 设置条数。
+- `openvaala session send <session-id> <prompt>` 对应 `send_message`。Agent 可发给后代、直接父方或同父兄弟，只有对后代才能中断或换模型。用 `--prompt-file <path>` 可改从本机文件读取正文。`--mode <normal|steer>` 选择排队开轮或补充活动轮，`--interrupt` 中断活动轮后再发送。`--model <provider/model>` 和 `--reasoning-effort <value>` 在发送前更新后代的模型选择。
+- `spawn` 和 `send` 默认等到本轮结束并打印最终正文。加 `--no-wait` 时，输入一被接收就打印会话和输入 ID。发给父方或兄弟时只返回接收凭据；需要回复时，由对方显式发送。
+- `openvaala session ls [--conversation <id>]` 对应 `list_agents`。Agent 可查看后代和同父兄弟。用 `--session-id <id>`、`--status <idle,running,stopping,stopped>`、`--cwd <path>`（`*` 表示所有目录）、`--since-hours <n>`（默认 24，0 表示不限）或 `--label <key=value>` 筛选。用 `--all` 包括后台会话，`--limit <n>` 设置条数。
 - `openvaala session logs <session-id> [--limit <n>] [--cursor <n>]` 对应 `read_session_history`。把输出的 `next_cursor` 传给 `--cursor` 可读更早一页。有来源会话时，只查看后代在分叉之后产生的历史。
 - `openvaala session wait [session-id] [--timeout <秒数>] [--wait-for subagent_result]` 对应 `wait_agent`。省略 ID 时等待来源会话。指定 `subagent_result` 后，如果没有未读消息也没有运行中的后代，会立即返回。
 - `openvaala session stop <session-id>` 对应 `interrupt_agent`，请求取消活动轮。
@@ -265,7 +265,7 @@ openvaala app --webview     # 改为打开 WebView
 openvaala --webview         # 同上
 ```
 
-安装包里的这个可执行文件叫 `openvaala`（macOS 上是 `OpenVaala`）。`go install github.com/VaalaCat/openvaala/cmd/openvaala-desktop@latest` 装上的是同一套命令，程序名叫 `openvaala-desktop`。见[安装](../getting-started/install.md)。
+安装包里的这个可执行文件叫 `openvaala`（macOS 上是 `OpenVaala`）。`go install github.com/VaalaCat/openvaala/cmd/openvaala-app@latest` 装上的是同一套命令，程序名叫 `openvaala-app`。见[安装](../getting-started/install.md)。
 
 在桌面端版本里，`tui` 启动终端界面。显式传入的 `--url` 优先。未传时，原生界面恢复上次选择的服务器（包括本机 Runtime 服务）；从未选过时才使用 `client.url`，没有配置则连接本机 Runtime 服务。WebView 依次使用 `--url`、`client.url`、本机 Runtime 服务。见[桌面端](../guides/desktop.md)。
 

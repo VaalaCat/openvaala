@@ -44,10 +44,10 @@ func newConversationConfig(ctx context.Context, conversationID defs.Conversation
 	return config, nil
 }
 
-// BorrowExecutorWorkspace 经对话循环登记命令，返回工作区和随对话停止的命令上下文。
-func (c *conversationImpl) BorrowExecutorWorkspace(ctx context.Context, executorID string) (workspace.Workspace, context.Context, func(), error) {
+// BorrowExecutorWorkspace 经对话循环登记命令或串流，返回工作区和随对话停止的上下文。
+func (c *conversationImpl) BorrowExecutorWorkspace(ctx context.Context, executorID string, isStream bool) (workspace.Workspace, context.Context, func(), error) {
 	// 1. 提交借用请求并接收结果。
-	request := executorWorkspaceBorrowRequested{executorID: executorID, reply: make(chan executorWorkspaceBorrowReply, 1)}
+	request := executorWorkspaceBorrowRequested{executorID: executorID, isStream: isStream, reply: make(chan executorWorkspaceBorrowReply, 1)}
 	select {
 	case c.workspaceBorrows <- request:
 	case <-c.stopped:
@@ -65,24 +65,34 @@ func (c *conversationImpl) BorrowExecutorWorkspace(ctx context.Context, executor
 	return reply.work, commandCtx, func() {
 		stop()
 		cancel()
-		c.executorCommands.Add(-1)
+		if isStream {
+			c.executorStreams.Add(-1)
+		} else {
+			c.executorCommands.Add(-1)
+		}
 		c.tasks.Done()
 	}, nil
 }
 
-// handleExecutorWorkspaceBorrow 在当前配置中查找工作区并登记命令。
+// handleExecutorWorkspaceBorrow 在当前配置中查找工作区并按用途登记借用。
 func (c *conversationImpl) handleExecutorWorkspaceBorrow(request executorWorkspaceBorrowRequested) {
+	// 1. 查找工作区，将命令和串流分别计数。
 	work, err := c.config.Load().getExecutorWorkspace(request.executorID)
 	if err == nil {
 		c.tasks.Add(1)
-		c.executorCommands.Add(1)
+		if request.isStream {
+			c.executorStreams.Add(1)
+		} else {
+			c.executorCommands.Add(1)
+		}
 	}
 	request.reply <- executorWorkspaceBorrowReply{work: work, err: err}
 }
 
-// IsExecutorCommandRunning 对话是否有尚未结束的 Executor 命令？
+// IsExecutorCommandRunning 对话是否有尚未结束的 Executor 命令或串流？
 func (c *conversationImpl) IsExecutorCommandRunning() bool {
-	return c.executorCommands.Load() > 0
+	// 1. 检查两类工作区借用。
+	return c.executorCommands.Load() > 0 || c.executorStreams.Load() > 0
 }
 
 // GetExecutorDetails 返回对话中已装配的执行环境和默认项。
@@ -195,8 +205,9 @@ func assembleExecutors(ctx context.Context, conversationID defs.ConversationID, 
 			continue
 		}
 		executorWorkspace, err := availableExecutor.NewWorkspace(ctx, &executor.NewWorkspaceRequest{
-			RootDirectory: cmp.Or(config.settings.WorkspaceDirectories[definition.ID], definition.WorkspaceDirectory),
-			Environment:   opt.Environment,
+			RootDirectory:      cmp.Or(config.settings.WorkspaceDirectories[definition.ID], definition.WorkspaceDirectory),
+			Environment:        opt.Environment,
+			BrowserSessionName: conversationID.GetBrowserSessionName(),
 		})
 		if err != nil {
 			return fmt.Errorf("executor %q: %w", definition.ID, err)
@@ -568,6 +579,7 @@ func NewExternalAgentProvider(definition agent.AgentDefinition) (externalagent.E
 
 // newExternalSessionLaunch 按同一套定义、工作位置和会话身份装配驱动；Skill 工作区随本次运行关闭。
 func (c *conversationImpl) newExternalSessionLaunch(ctx context.Context, config *conversationConfig, record defs.Session, definition *agent.AgentDefinition, spawn *SpawnAgentParam) (externalagent.ExternalSessionLaunch, error) {
+	// 1. 选择外部 Agent 的运行位置和附件目录。
 	var launch externalagent.ExternalSessionLaunch
 	provider, err := NewExternalAgentProvider(*definition)
 	if err != nil {
@@ -588,6 +600,7 @@ func (c *conversationImpl) newExternalSessionLaunch(ctx context.Context, config 
 	if err != nil {
 		return launch, err
 	}
+	// 2. 装配会话身份、浏览器会话名和协作地址。
 	launch = externalagent.ExternalSessionLaunch{
 		Ephemeral:           c.opt.Ephemeral,
 		Provider:            provider,
@@ -603,6 +616,9 @@ func (c *conversationImpl) newExternalSessionLaunch(ctx context.Context, config 
 			"OPENVAALA_SESSION_ID":      string(record.ID),
 		},
 	}
+	if name := c.id.GetBrowserSessionName(); name != "" {
+		launch.LaunchEnv["AGENT_BROWSER_SESSION"] = name
+	}
 	if c.opt.ServerURL != "" {
 		endpoint, err := url.Parse(c.opt.ServerURL)
 		if err != nil {
@@ -617,6 +633,7 @@ func (c *conversationImpl) newExternalSessionLaunch(ctx context.Context, config 
 		endpoint.Path, endpoint.RawPath, endpoint.RawQuery, endpoint.Fragment = CollaborationMCPPath, "", "", ""
 		launch.LocalMCPURL = endpoint.String()
 	}
+	// 3. 选取初始选项和 MCP 服务，按需打开 Skill 工作区。
 	if record.ID == c.rootSessionID {
 		launch.InitialOptions = c.opt.InitialOptions
 	} else if spawn != nil {

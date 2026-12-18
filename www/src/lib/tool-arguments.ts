@@ -57,9 +57,9 @@ export const toolActionKeys: Record<string, ParseKeys> = {
 export function normalizeToolName(name: string): string {
   // 1. 只识别 OpenVaala 的命名格式，并核对登记表。
   const tool =
-    /^(?:Run\s+)?(?:mcp__openvaala__|mcp_openvaala_|openvaala\/)(.+)$/.exec(
-      name
-    )?.[1]
+    /^(?:Run\s+)?(?:mcp__openvaala__|mcp_openvaala_|openvaala[/:]|MCP Tool )(.+)$/
+      .exec(name)?.[1]
+      .trim()
   return tool && Object.hasOwn(toolActionKeys, tool) ? tool : name
 }
 

@@ -36,9 +36,9 @@ type TurnResume struct {
 
 // TurnResult 是 Turn 一次 Run 的结果。
 type TurnResult struct {
-	// InputItemIDs 在终态中包含本轮的开场（含停止时丢弃的开场）及已交接补充的组首 ID，拦截记录也算交接。
+	// InputItems 在终态中包含本轮的开场（含停止时丢弃的开场）及已交接补充的组首 Item，拦截记录也算交接。
 	// 写入失败而未结算时也包含已尝试写入的补充；未结算结果不作为终态发布。
-	InputItemIDs []defs.ItemID
+	InputItems []*defs.Item
 	// Outputs 是 Agent 返回的全部草稿；Agent 没运行时为空。
 	Outputs []*defs.Item
 	// FinalModelCallID 是最后一次成功的普通模型调用，只在 completed 时填写。

@@ -492,3 +492,42 @@ func (b *SessionInbox) GetAcceptedInputID(inputID defs.InputID) (defs.ItemID, bo
 	id, found := b.acceptedInputs[inputID]
 	return id, found
 }
+
+// HasTurnInputs 是否还有尚未交付完的活动轮输入？
+func (b *SessionInbox) HasTurnInputs() bool { return b.checkpoint.TurnInputs != nil }
+
+// RecoverExternalInputs 对照外部回放结算上次分配的开场和补充。没有发送记录时一并放回队首。
+func (b *SessionInbox) RecoverExternalInputs(ctx context.Context, replay []*defs.Item) error {
+	next := cloneSessionCheckpoint(&b.checkpoint)
+	inputs := next.TurnInputs
+	if inputs == nil {
+		return nil
+	}
+	groups := inputs.SteerInputs
+	if inputs.OpeningInput != nil {
+		groups = append(defs.SessionInputBatch{*inputs.OpeningInput}, groups...)
+	}
+	if inputs.ExternalDeliveryStarted {
+		if len(replay) < len(groups) {
+			return errors.New("external input delivery uncertain: incomplete replay")
+		}
+		for i, group := range groups {
+			want, got := group.Items[0], replay[len(replay)-len(groups)+i]
+			if want.ID == "" || got.ID != want.ID {
+				return errors.New("external input delivery uncertain: replay mismatch")
+			}
+		}
+	} else {
+		prependPendingGroups(next, groups)
+	}
+	next.TurnInputs = nil
+	next.StopRequestedTurnID = ""
+	return b.appendSessionCheckpoint(ctx, next)
+}
+
+// BeginExternalDelivery 在向外部进程写入前记下本批可能已经交付。
+func (b *SessionInbox) BeginExternalDelivery(ctx context.Context) error {
+	next := cloneSessionCheckpoint(&b.checkpoint)
+	next.TurnInputs.ExternalDeliveryStarted = true
+	return b.appendSessionCheckpoint(ctx, next)
+}

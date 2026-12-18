@@ -1,3 +1,4 @@
+import { getAppRequestURL } from "./app-bridge"
 import type { ServerConnection } from "./server-connection"
 import type {
   ACLRule,
@@ -121,12 +122,15 @@ async function request(
 ) {
   const headers = new Headers({ Authorization: "Bearer " + connection.token })
   if (init.body) headers.set("Content-Type", "application/json")
-  const response = await fetch(new URL(path, connection.apiURL), {
-    ...init,
-    headers,
-    cache: "no-store",
-    redirect: "error",
-  })
+  const response = await fetch(
+    getAppRequestURL(new URL(path, connection.apiURL)),
+    {
+      ...init,
+      headers,
+      cache: "no-store",
+      redirect: "error",
+    }
+  )
   if (
     Array.isArray(expected)
       ? expected.includes(response.status)

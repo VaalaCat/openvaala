@@ -1,3 +1,4 @@
+import { getAppRequestURL } from "./app-bridge"
 import type { TFunction } from "i18next"
 import { i18n } from "../../i18n"
 import type { WebSocketLike } from "./server-connection"
@@ -227,7 +228,7 @@ async function fetchRelayInstances(
     url.protocol = url.protocol.replace("ws", "http")
     url.pathname =
       url.pathname.replace(/\/+$/, "") + "/world/v1/relay/instances"
-    const response = await fetch(url, {
+    const response = await fetch(getAppRequestURL(url), {
       signal: AbortSignal.any([
         signal,
         AbortSignal.timeout(relayInstancesTimeout),
@@ -608,7 +609,7 @@ export class WorldTransport implements WebSocketLike {
         () => this.finish()
       )
       while (!this.stopped) {
-        const data = decoder.decode(await channel.decrypt(await read()))
+        const data = await channel.decrypt(await read())
         this.onmessage?.(new MessageEvent("message", { data }))
       }
     } finally {

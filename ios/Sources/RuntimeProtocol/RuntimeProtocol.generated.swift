@@ -60,6 +60,11 @@ public enum RuntimeMethods {
     public static let agentPreviewSession = RPCMethod<ExternalSessionRequest, ExternalSessionPreview>(name: "agent/previewSession")
     public static let agentSet = RPCMethod<SetAgentParams, SetDefinitionsResult>(name: "agent/set")
     public static let attachmentUploadChunk = RPCMethod<UploadAttachmentChunkParams, UploadAttachmentChunkResult>(name: "attachment/uploadChunk")
+    public static let browserAttach = RPCMethod<AttachBrowserParams, BrowserAttachResult>(name: "browser/attach")
+    public static let browserControl = RPCMethod<ControlBrowserParams, EmptyResult>(name: "browser/control")
+    public static let browserDetach = RPCMethod<BrowserDetachParams, EmptyResult>(name: "browser/detach")
+    public static let browserList = RPCMethod<ListBrowserSessionsParams, ListBrowserSessionsResult>(name: "browser/list")
+    public static let browserPick = RPCMethod<BrowserPickParams, BrowserElementInfo>(name: "browser/pick")
     public static let catalogAgentsList = RPCMethod<EmptyParams, ListAgentPresetsResult>(name: "catalog/agents/list")
     public static let catalogModelsList = RPCMethod<ProviderIDParams, ProviderModelsResult>(name: "catalog/models/list")
     public static let catalogProvidersList = RPCMethod<EmptyParams, ListCatalogProvidersResult>(name: "catalog/providers/list")
@@ -177,6 +182,8 @@ public enum RuntimeMethods {
 }
 
 public enum ServerNotification: Codable, Sendable {
+    case browserClosed(BrowserClosedParams)
+    case browserEvent(BrowserMessageParams)
     case clientMCPConnect(ClientMCPConnectParams)
     case clientMCPDisconnect(ClientMCPDisconnectParams)
     case clientMCPMessage(ClientMCPMessageParams)
@@ -216,6 +223,8 @@ public enum ServerNotification: Codable, Sendable {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         let method = try fields.decode(String.self, forKey: .method)
         switch method {
+        case "browser/closed": self = .browserClosed(try fields.decode(BrowserClosedParams.self, forKey: .params))
+        case "browser/event": self = .browserEvent(try fields.decode(BrowserMessageParams.self, forKey: .params))
         case "clientMCP/connect": self = .clientMCPConnect(try fields.decode(ClientMCPConnectParams.self, forKey: .params))
         case "clientMCP/disconnect": self = .clientMCPDisconnect(try fields.decode(ClientMCPDisconnectParams.self, forKey: .params))
         case "clientMCP/message": self = .clientMCPMessage(try fields.decode(ClientMCPMessageParams.self, forKey: .params))
@@ -253,6 +262,12 @@ public enum ServerNotification: Codable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var fields = encoder.container(keyedBy: CodingKeys.self)
         switch self {
+        case .browserClosed(let params):
+            try fields.encode("browser/closed", forKey: .method)
+            try fields.encode(params, forKey: .params)
+        case .browserEvent(let params):
+            try fields.encode("browser/event", forKey: .method)
+            try fields.encode(params, forKey: .params)
         case .clientMCPConnect(let params):
             try fields.encode("clientMCP/connect", forKey: .method)
             try fields.encode(params, forKey: .params)
@@ -345,6 +360,7 @@ public enum ServerNotification: Codable, Sendable {
 }
 
 public enum ClientNotification: Codable, Sendable {
+    case browserSend(BrowserMessageParams)
     case clientMCPClosed(ClientMCPClosedParams)
     case clientMCPMessage(ClientMCPMessageParams)
     case terminalInput(TerminalInputParams)
@@ -360,6 +376,7 @@ public enum ClientNotification: Codable, Sendable {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         let method = try fields.decode(String.self, forKey: .method)
         switch method {
+        case "browser/send": self = .browserSend(try fields.decode(BrowserMessageParams.self, forKey: .params))
         case "clientMCP/closed": self = .clientMCPClosed(try fields.decode(ClientMCPClosedParams.self, forKey: .params))
         case "clientMCP/message": self = .clientMCPMessage(try fields.decode(ClientMCPMessageParams.self, forKey: .params))
         case "terminal/input": self = .terminalInput(try fields.decode(TerminalInputParams.self, forKey: .params))
@@ -373,6 +390,9 @@ public enum ClientNotification: Codable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var fields = encoder.container(keyedBy: CodingKeys.self)
         switch self {
+        case .browserSend(let params):
+            try fields.encode("browser/send", forKey: .method)
+            try fields.encode(params, forKey: .params)
         case .clientMCPClosed(let params):
             try fields.encode("clientMCP/closed", forKey: .method)
             try fields.encode(params, forKey: .params)
@@ -1267,12 +1287,14 @@ public struct AgentModelConfig: Codable, Sendable {
 public enum AgentRelation: RawRepresentable, Codable, Sendable, Equatable {
     case ancestor
     case child
+    case sibling
     case unknownValue(String)
 
     public init(rawValue: String) {
         switch rawValue {
         case "ancestor": self = .ancestor
         case "child": self = .child
+        case "sibling": self = .sibling
         default: self = .unknownValue(rawValue)
         }
     }
@@ -1281,6 +1303,7 @@ public enum AgentRelation: RawRepresentable, Codable, Sendable, Equatable {
         switch self {
         case .ancestor: "ancestor"
         case .child: "child"
+        case .sibling: "sibling"
         case .unknownValue(let value): value
         }
     }
@@ -1365,6 +1388,27 @@ public struct AgentsInstruction: Codable, Sendable {
         case path = "path"
         case text = "text"
         case isGlobal = "is_global"
+    }
+}
+
+public struct BrowserElementLocation: Codable, Sendable {
+    public var executorID: String
+    public var sessionName: String
+    public var selector: String
+    public var component: String?
+
+    public init(executorID: String, sessionName: String, selector: String, component: String? = nil) {
+        self.executorID = executorID
+        self.sessionName = sessionName
+        self.selector = selector
+        self.component = component
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case executorID = "executor_id"
+        case sessionName = "session_name"
+        case selector = "selector"
+        case component = "component"
     }
 }
 
@@ -2122,6 +2166,7 @@ public enum Item: Codable, Sendable {
     case agentsInstruction(Metadata, AgentsInstruction?)
     case clientInstruction(Metadata, ClientInstruction?)
     case contextSummary(Metadata, ContextSummary?)
+    case encryptedReasoningRejected(Metadata)
     case executorsChange(Metadata, ExecutorsChange?)
     case hookRun(Metadata, HookRun?)
     case memoryIndex(Metadata, MemoryIndex?)
@@ -2142,6 +2187,7 @@ public enum Item: Codable, Sendable {
         case .agentsInstruction: .agentsInstruction
         case .clientInstruction: .clientInstruction
         case .contextSummary: .contextSummary
+        case .encryptedReasoningRejected: .encryptedReasoningRejected
         case .executorsChange: .executorsChange
         case .hookRun: .hookRun
         case .memoryIndex: .memoryIndex
@@ -2164,6 +2210,7 @@ public enum Item: Codable, Sendable {
         case .agentsInstruction(let metadata, _): metadata
         case .clientInstruction(let metadata, _): metadata
         case .contextSummary(let metadata, _): metadata
+        case .encryptedReasoningRejected(let metadata): metadata
         case .executorsChange(let metadata, _): metadata
         case .hookRun(let metadata, _): metadata
         case .memoryIndex(let metadata, _): metadata
@@ -2235,6 +2282,7 @@ public enum Item: Codable, Sendable {
         case .agentsInstruction: self = .agentsInstruction(try Metadata(from: decoder), try fields.decodeIfPresent(AgentsInstruction.self, forKey: .agentsInstruction))
         case .clientInstruction: self = .clientInstruction(try Metadata(from: decoder), try fields.decodeIfPresent(ClientInstruction.self, forKey: .clientInstruction))
         case .contextSummary: self = .contextSummary(try Metadata(from: decoder), try fields.decodeIfPresent(ContextSummary.self, forKey: .contextSummary))
+        case .encryptedReasoningRejected: self = .encryptedReasoningRejected(try Metadata(from: decoder))
         case .executorsChange: self = .executorsChange(try Metadata(from: decoder), try fields.decodeIfPresent(ExecutorsChange.self, forKey: .executorsChange))
         case .hookRun: self = .hookRun(try Metadata(from: decoder), try fields.decodeIfPresent(HookRun.self, forKey: .hookRun))
         case .memoryIndex: self = .memoryIndex(try Metadata(from: decoder), try fields.decodeIfPresent(MemoryIndex.self, forKey: .memoryIndex))
@@ -2267,6 +2315,8 @@ public enum Item: Codable, Sendable {
         case .contextSummary(let metadata, let payload):
             try metadata.encode(to: encoder)
             try fields.encodeIfPresent(payload, forKey: .contextSummary)
+        case .encryptedReasoningRejected(let metadata):
+            try metadata.encode(to: encoder)
         case .executorsChange(let metadata, let payload):
             try metadata.encode(to: encoder)
             try fields.encodeIfPresent(payload, forKey: .executorsChange)
@@ -2316,6 +2366,7 @@ public enum ItemKind: RawRepresentable, Codable, Sendable, Equatable {
     case agentsInstruction
     case clientInstruction
     case contextSummary
+    case encryptedReasoningRejected
     case executorsChange
     case hookRun
     case memoryIndex
@@ -2336,6 +2387,7 @@ public enum ItemKind: RawRepresentable, Codable, Sendable, Equatable {
         case "agents_instruction": self = .agentsInstruction
         case "client_instruction": self = .clientInstruction
         case "context_summary": self = .contextSummary
+        case "encrypted_reasoning_rejected": self = .encryptedReasoningRejected
         case "executors_change": self = .executorsChange
         case "hook_run": self = .hookRun
         case "memory_index": self = .memoryIndex
@@ -2358,6 +2410,7 @@ public enum ItemKind: RawRepresentable, Codable, Sendable, Equatable {
         case .agentsInstruction: "agents_instruction"
         case .clientInstruction: "client_instruction"
         case .contextSummary: "context_summary"
+        case .encryptedReasoningRejected: "encrypted_reasoning_rejected"
         case .executorsChange: "executors_change"
         case .hookRun: "hook_run"
         case .memoryIndex: "memory_index"
@@ -2584,8 +2637,9 @@ public struct ModelDefinition: Codable, Sendable {
     public var mergeMessageRoles: [Role]?
     public var reasoningContext: ReasoningContext?
     public var capabilities: ModelCapabilities
+    public var clearReasoningOnErrors: [String]?
 
-    public init(ref: ModelRef, displayName: String, icon: String? = nil, description: String? = nil, harnessToolProfile: HarnessToolProfile, contextWindow: Int, maxOutputTokens: Int, thinkingEnabled: Bool, reasoningEfforts: [String]? = nil, defaultReasoningEffort: String? = nil, mergeMessageRoles: [Role]? = nil, reasoningContext: ReasoningContext? = nil, capabilities: ModelCapabilities) {
+    public init(ref: ModelRef, displayName: String, icon: String? = nil, description: String? = nil, harnessToolProfile: HarnessToolProfile, contextWindow: Int, maxOutputTokens: Int, thinkingEnabled: Bool, reasoningEfforts: [String]? = nil, defaultReasoningEffort: String? = nil, mergeMessageRoles: [Role]? = nil, reasoningContext: ReasoningContext? = nil, capabilities: ModelCapabilities, clearReasoningOnErrors: [String]? = nil) {
         self.ref = ref
         self.displayName = displayName
         self.icon = icon
@@ -2599,6 +2653,7 @@ public struct ModelDefinition: Codable, Sendable {
         self.mergeMessageRoles = mergeMessageRoles
         self.reasoningContext = reasoningContext
         self.capabilities = capabilities
+        self.clearReasoningOnErrors = clearReasoningOnErrors
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -2615,6 +2670,7 @@ public struct ModelDefinition: Codable, Sendable {
         case mergeMessageRoles = "merge_message_roles"
         case reasoningContext = "reasoning_context"
         case capabilities = "capabilities"
+        case clearReasoningOnErrors = "clear_reasoning_on_errors"
     }
 
     public init(from decoder: Decoder) throws {
@@ -2632,6 +2688,7 @@ public struct ModelDefinition: Codable, Sendable {
         self.mergeMessageRoles = try fields.decodeIfPresent([Role].self, forKey: .mergeMessageRoles)
         self.reasoningContext = try fields.decodeIfPresent(ReasoningContext.self, forKey: .reasoningContext)
         self.capabilities = try fields.decode(ModelCapabilities.self, forKey: .capabilities)
+        self.clearReasoningOnErrors = try fields.decodeIfPresent([String].self, forKey: .clearReasoningOnErrors)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -2649,6 +2706,7 @@ public struct ModelDefinition: Codable, Sendable {
         try fields.encodeIfPresent(self.mergeMessageRoles, forKey: .mergeMessageRoles)
         try fields.encodeIfPresent(self.reasoningContext, forKey: .reasoningContext)
         try fields.encode(self.capabilities, forKey: .capabilities)
+        try fields.encodeIfPresent(self.clearReasoningOnErrors, forKey: .clearReasoningOnErrors)
     }
 }
 
@@ -2748,8 +2806,9 @@ public struct ProviderConfig: Codable, Sendable {
     public var apiKey: String
     public var headers: [String: String]?
     public var models: [String: ProviderModelConfig?]?
+    public var clearReasoningOnErrors: [String]?
 
-    public init(id: String, `protocol`: String? = nil, harnessToolProfile: String? = nil, baseURL: String, endpoints: [String: String]? = nil, apiKey: String, headers: [String: String]? = nil, models: [String: ProviderModelConfig?]? = nil) {
+    public init(id: String, `protocol`: String? = nil, harnessToolProfile: String? = nil, baseURL: String, endpoints: [String: String]? = nil, apiKey: String, headers: [String: String]? = nil, models: [String: ProviderModelConfig?]? = nil, clearReasoningOnErrors: [String]? = nil) {
         self.id = id
         self.`protocol` = `protocol`
         self.harnessToolProfile = harnessToolProfile
@@ -2758,6 +2817,7 @@ public struct ProviderConfig: Codable, Sendable {
         self.apiKey = apiKey
         self.headers = headers
         self.models = models
+        self.clearReasoningOnErrors = clearReasoningOnErrors
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -2769,6 +2829,7 @@ public struct ProviderConfig: Codable, Sendable {
         case apiKey = "api_key"
         case headers = "headers"
         case models = "models"
+        case clearReasoningOnErrors = "clear_reasoning_on_errors"
     }
 
     public init(from decoder: Decoder) throws {
@@ -2781,6 +2842,7 @@ public struct ProviderConfig: Codable, Sendable {
         self.apiKey = try fields.decode(String.self, forKey: .apiKey)
         self.headers = try fields.decodeIfPresent([String: String].self, forKey: .headers)
         self.models = try fields.decodeIfPresent([String: ProviderModelConfig?].self, forKey: .models)
+        self.clearReasoningOnErrors = try fields.decodeIfPresent([String].self, forKey: .clearReasoningOnErrors)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -2793,6 +2855,7 @@ public struct ProviderConfig: Codable, Sendable {
         try fields.encode(self.apiKey, forKey: .apiKey)
         try fields.encodeIfPresent(self.headers, forKey: .headers)
         try fields.encode(self.models, forKey: .models)
+        try fields.encodeIfPresent(self.clearReasoningOnErrors, forKey: .clearReasoningOnErrors)
     }
 }
 
@@ -2822,8 +2885,9 @@ public struct ProviderModelConfig: Codable, Sendable {
     public var mergeMessageRoles: OptionalStringList?
     public var reasoningContext: String?
     public var capabilities: ProviderModelCapabilities?
+    public var clearReasoningOnErrors: [String]?
 
-    public init(harnessToolProfile: String? = nil, `protocol`: String? = nil, upstreamModel: String? = nil, displayName: String? = nil, description: String? = nil, contextWindow: Int? = nil, maxOutputTokens: Int? = nil, thinking: Bool? = nil, reasoningEfforts: OptionalStringList? = nil, defaultReasoningEffort: String? = nil, mergeMessageRoles: OptionalStringList? = nil, reasoningContext: String? = nil, capabilities: ProviderModelCapabilities? = nil) {
+    public init(harnessToolProfile: String? = nil, `protocol`: String? = nil, upstreamModel: String? = nil, displayName: String? = nil, description: String? = nil, contextWindow: Int? = nil, maxOutputTokens: Int? = nil, thinking: Bool? = nil, reasoningEfforts: OptionalStringList? = nil, defaultReasoningEffort: String? = nil, mergeMessageRoles: OptionalStringList? = nil, reasoningContext: String? = nil, capabilities: ProviderModelCapabilities? = nil, clearReasoningOnErrors: [String]? = nil) {
         self.harnessToolProfile = harnessToolProfile
         self.`protocol` = `protocol`
         self.upstreamModel = upstreamModel
@@ -2837,6 +2901,7 @@ public struct ProviderModelConfig: Codable, Sendable {
         self.mergeMessageRoles = mergeMessageRoles
         self.reasoningContext = reasoningContext
         self.capabilities = capabilities
+        self.clearReasoningOnErrors = clearReasoningOnErrors
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -2853,6 +2918,7 @@ public struct ProviderModelConfig: Codable, Sendable {
         case mergeMessageRoles = "merge_message_roles"
         case reasoningContext = "reasoning_context"
         case capabilities = "capabilities"
+        case clearReasoningOnErrors = "clear_reasoning_on_errors"
     }
 }
 
@@ -2950,6 +3016,10 @@ public struct ReferenceContent: Codable, Sendable {
 public struct ReferenceSource: Codable, Sendable {
     public var kind: String
     public var location: FileLocation?
+    public var browserElement: BrowserElementLocation?
+    public var logLevel: String?
+    public var sourceURL: String?
+    public var column: Int?
     public var uri: String?
     public var startLine: Int?
     public var endLine: Int?
@@ -2958,9 +3028,13 @@ public struct ReferenceSource: Codable, Sendable {
     public var sessionID: SessionID?
     public var itemID: ItemID?
 
-    public init(kind: String, location: FileLocation? = nil, uri: String? = nil, startLine: Int? = nil, endLine: Int? = nil, ref: String? = nil, conversationID: ConversationID? = nil, sessionID: SessionID? = nil, itemID: ItemID? = nil) {
+    public init(kind: String, location: FileLocation? = nil, browserElement: BrowserElementLocation? = nil, logLevel: String? = nil, sourceURL: String? = nil, column: Int? = nil, uri: String? = nil, startLine: Int? = nil, endLine: Int? = nil, ref: String? = nil, conversationID: ConversationID? = nil, sessionID: SessionID? = nil, itemID: ItemID? = nil) {
         self.kind = kind
         self.location = location
+        self.browserElement = browserElement
+        self.logLevel = logLevel
+        self.sourceURL = sourceURL
+        self.column = column
         self.uri = uri
         self.startLine = startLine
         self.endLine = endLine
@@ -2973,6 +3047,10 @@ public struct ReferenceSource: Codable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case kind = "kind"
         case location = "location"
+        case browserElement = "browser_element"
+        case logLevel = "log_level"
+        case sourceURL = "source_url"
+        case column = "column"
         case uri = "uri"
         case startLine = "start_line"
         case endLine = "end_line"
@@ -3635,6 +3713,180 @@ public struct AgentOptionsRequest: Codable, Sendable {
     }
 }
 
+public struct AttachBrowserParams: Codable, Sendable {
+    public var conversationID: ConversationID
+    public var executorID: String
+    public var sessionName: String
+    public var openURL: String?
+    public var config: JSONValue?
+    public var quality: Int?
+
+    public init(conversationID: ConversationID, executorID: String, sessionName: String, openURL: String? = nil, config: JSONValue? = nil, quality: Int? = nil) {
+        self.conversationID = conversationID
+        self.executorID = executorID
+        self.sessionName = sessionName
+        self.openURL = openURL
+        self.config = config
+        self.quality = quality
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case conversationID = "conversation_id"
+        case executorID = "executor_id"
+        case sessionName = "session_name"
+        case openURL = "open_url"
+        case config = "config"
+        case quality = "quality"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        self.conversationID = try fields.decode(ConversationID.self, forKey: .conversationID)
+        self.executorID = try fields.decode(String.self, forKey: .executorID)
+        self.sessionName = try fields.decode(String.self, forKey: .sessionName)
+        self.openURL = try fields.decodeIfPresent(String.self, forKey: .openURL)
+        self.config = fields.contains(.config) ? try fields.decode(JSONValue.self, forKey: .config) : nil
+        self.quality = try fields.decodeIfPresent(Int.self, forKey: .quality)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(self.conversationID, forKey: .conversationID)
+        try fields.encode(self.executorID, forKey: .executorID)
+        try fields.encode(self.sessionName, forKey: .sessionName)
+        try fields.encodeIfPresent(self.openURL, forKey: .openURL)
+        try fields.encodeIfPresent(self.config, forKey: .config)
+        try fields.encodeIfPresent(self.quality, forKey: .quality)
+    }
+}
+
+public enum BrowserAction: RawRepresentable, Codable, Sendable, Equatable {
+    case back
+    case close
+    case forward
+    case `open`
+    case reload
+    case tabClose
+    case tabNew
+    case tabSelect
+    case viewport
+    case unknownValue(String)
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "back": self = .back
+        case "close": self = .close
+        case "forward": self = .forward
+        case "open": self = .`open`
+        case "reload": self = .reload
+        case "tab_close": self = .tabClose
+        case "tab_new": self = .tabNew
+        case "tab_select": self = .tabSelect
+        case "viewport": self = .viewport
+        default: self = .unknownValue(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .back: "back"
+        case .close: "close"
+        case .forward: "forward"
+        case .`open`: "open"
+        case .reload: "reload"
+        case .tabClose: "tab_close"
+        case .tabNew: "tab_new"
+        case .tabSelect: "tab_select"
+        case .viewport: "viewport"
+        case .unknownValue(let value): value
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        try value.encode(rawValue)
+    }
+}
+
+public struct BrowserElementInfo: Codable, Sendable {
+    public var url: String
+    public var title: String
+    public var selector: String
+    public var component: String?
+    public var text: String
+    public var rect: BrowserRect
+    public var viewportWidth: Int
+    public var viewportHeight: Int
+
+    public init(url: String, title: String, selector: String, component: String? = nil, text: String, rect: BrowserRect, viewportWidth: Int, viewportHeight: Int) {
+        self.url = url
+        self.title = title
+        self.selector = selector
+        self.component = component
+        self.text = text
+        self.rect = rect
+        self.viewportWidth = viewportWidth
+        self.viewportHeight = viewportHeight
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case url = "url"
+        case title = "title"
+        case selector = "selector"
+        case component = "component"
+        case text = "text"
+        case rect = "rect"
+        case viewportWidth = "viewport_width"
+        case viewportHeight = "viewport_height"
+    }
+}
+
+public struct BrowserRect: Codable, Sendable {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case x = "x"
+        case y = "y"
+        case width = "width"
+        case height = "height"
+    }
+}
+
+public struct BrowserSessionInfo: Codable, Sendable {
+    public var sessionName: String
+    public var enabled: Bool
+    public var connected: Bool
+    public var screencasting: Bool
+
+    public init(sessionName: String, enabled: Bool, connected: Bool, screencasting: Bool) {
+        self.sessionName = sessionName
+        self.enabled = enabled
+        self.connected = connected
+        self.screencasting = screencasting
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionName = "session_name"
+        case enabled = "enabled"
+        case connected = "connected"
+        case screencasting = "screencasting"
+    }
+}
+
 public struct ContextUsage: Codable, Sendable {
     public var window: Int
     public var tokens: Int
@@ -3684,6 +3936,39 @@ public enum ContextUsageSource: RawRepresentable, Codable, Sendable, Equatable {
     public func encode(to encoder: Encoder) throws {
         var value = encoder.singleValueContainer()
         try value.encode(rawValue)
+    }
+}
+
+public struct ControlBrowserParams: Codable, Sendable {
+    public var conversationID: ConversationID
+    public var executorID: String
+    public var sessionName: String
+    public var action: BrowserAction
+    public var tabID: String?
+    public var url: String?
+    public var width: Int?
+    public var height: Int?
+
+    public init(conversationID: ConversationID, executorID: String, sessionName: String, action: BrowserAction, tabID: String? = nil, url: String? = nil, width: Int? = nil, height: Int? = nil) {
+        self.conversationID = conversationID
+        self.executorID = executorID
+        self.sessionName = sessionName
+        self.action = action
+        self.tabID = tabID
+        self.url = url
+        self.width = width
+        self.height = height
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case conversationID = "conversation_id"
+        case executorID = "executor_id"
+        case sessionName = "session_name"
+        case action = "action"
+        case tabID = "tab_id"
+        case url = "url"
+        case width = "width"
+        case height = "height"
     }
 }
 
@@ -3957,6 +4242,53 @@ public struct LastRequestUsage: Codable, Sendable {
         case model = "model"
         case usage = "usage"
         case estimatedTokens = "estimated_tokens"
+    }
+}
+
+public struct ListBrowserSessionsParams: Codable, Sendable {
+    public var conversationID: ConversationID
+    public var executorID: String
+
+    public init(conversationID: ConversationID, executorID: String) {
+        self.conversationID = conversationID
+        self.executorID = executorID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case conversationID = "conversation_id"
+        case executorID = "executor_id"
+    }
+}
+
+public struct ListBrowserSessionsResult: Codable, Sendable {
+    public var executorID: String
+    public var defaultSessionName: String
+    public var sessions: [BrowserSessionInfo]?
+
+    public init(executorID: String, defaultSessionName: String, sessions: [BrowserSessionInfo]? = nil) {
+        self.executorID = executorID
+        self.defaultSessionName = defaultSessionName
+        self.sessions = sessions
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case executorID = "executor_id"
+        case defaultSessionName = "default_session_name"
+        case sessions = "sessions"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        self.executorID = try fields.decode(String.self, forKey: .executorID)
+        self.defaultSessionName = try fields.decode(String.self, forKey: .defaultSessionName)
+        self.sessions = try fields.decodeIfPresent([BrowserSessionInfo].self, forKey: .sessions)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(self.executorID, forKey: .executorID)
+        try fields.encode(self.defaultSessionName, forKey: .defaultSessionName)
+        try fields.encode(self.sessions, forKey: .sessions)
     }
 }
 
@@ -4274,6 +4606,81 @@ public struct AppendContextItemsParams: Codable, Sendable {
         var fields = encoder.container(keyedBy: CodingKeys.self)
         try fields.encode(self.conversationID, forKey: .conversationID)
         try fields.encode(self.items, forKey: .items)
+    }
+}
+
+public struct BrowserAttachResult: Codable, Sendable {
+    public var attachmentID: String
+    public var streamID: UInt32
+
+    public init(attachmentID: String, streamID: UInt32) {
+        self.attachmentID = attachmentID
+        self.streamID = streamID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case attachmentID = "attachment_id"
+        case streamID = "stream_id"
+    }
+}
+
+public struct BrowserClosedParams: Codable, Sendable {
+    public var attachmentID: String
+    public var reason: String
+
+    public init(attachmentID: String, reason: String) {
+        self.attachmentID = attachmentID
+        self.reason = reason
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case attachmentID = "attachment_id"
+        case reason = "reason"
+    }
+}
+
+public struct BrowserDetachParams: Codable, Sendable {
+    public var attachmentID: String
+
+    public init(attachmentID: String) {
+        self.attachmentID = attachmentID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case attachmentID = "attachment_id"
+    }
+}
+
+public struct BrowserMessageParams: Codable, Sendable {
+    public var attachmentID: String
+    public var payload: JSONValue
+
+    public init(attachmentID: String, payload: JSONValue) {
+        self.attachmentID = attachmentID
+        self.payload = payload
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case attachmentID = "attachment_id"
+        case payload = "payload"
+    }
+}
+
+public struct BrowserPickParams: Codable, Sendable {
+    public var attachmentID: String
+    public var x: Int
+    public var y: Int
+
+    public init(attachmentID: String, x: Int, y: Int) {
+        self.attachmentID = attachmentID
+        self.x = x
+        self.y = y
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case attachmentID = "attachment_id"
+        case x = "x"
+        case y = "y"
     }
 }
 

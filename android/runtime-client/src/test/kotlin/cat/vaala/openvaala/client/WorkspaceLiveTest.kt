@@ -72,7 +72,10 @@ class WorkspaceLiveTest {
                 until("actual PTY size") { "\n32 96\r\n" in text() }
                 val location = text().lineSequence().first { it.startsWith("PID=") }
                 assertTrue(Regex("PID=[0-9]+ CWD=.+").matches(location))
-                assertTrue(location.endsWith("CWD=${session.screen.value.directory}"))
+                // 目录可能经由符号链接访问，比较两端指向的真实路径。
+                val shellDirectory = Path.of(location.substringAfter(" CWD="))
+                val serverDirectory = Path.of(requireNotNull(session.screen.value.directory))
+                assertEquals(serverDirectory.toRealPath(), shellDirectory.toRealPath())
                 session.sendInput("N=\$((N+1))".toByteArray())
                 session.sendInput(byteArrayOf(13))
                 command("printf '\\nCOUNT=%s\\n' \"\$N\"")

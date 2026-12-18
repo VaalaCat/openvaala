@@ -155,6 +155,18 @@ type Client interface {
 	// SendClientMCPClosed 发出 clientMCP/closed 通知，告知 serve streamID 这条流已结束：连不上本机 MCP server 或它退出了；
 	// err 是失败原因，nil 表示正常结束。送达规则与 ctx 的要求同 SendClientMCPMessage。
 	SendClientMCPClosed(ctx context.Context, streamID string, err error) error
+	// ListBrowserSessions 查询对话执行器上的浏览器会话。
+	ListBrowserSessions(ctx context.Context, params *runtime.ListBrowserSessionsParams) (result *runtime.ListBrowserSessionsResult, err error)
+	// AttachBrowser 接入浏览器串流并返回接入标识。
+	AttachBrowser(ctx context.Context, params *runtime.AttachBrowserParams) (result *runtimeprotocol.BrowserAttachResult, err error)
+	// PickBrowserElement 获取当前接入画面中点击的元素。
+	PickBrowserElement(ctx context.Context, params *runtimeprotocol.BrowserPickParams) (element *runtime.BrowserElementInfo, err error)
+	// DetachBrowser 断开本连接指定的浏览器接入。
+	DetachBrowser(ctx context.Context, params *runtimeprotocol.BrowserDetachParams) (err error)
+	// ControlBrowser 在指定浏览器会话执行导航或标签页操作。
+	ControlBrowser(ctx context.Context, params *runtime.ControlBrowserParams) (err error)
+	// SendBrowser 通过单向通知发送浏览器输入或帧确认。
+	SendBrowser(ctx context.Context, params *runtimeprotocol.BrowserMessageParams) (err error)
 	// OpenTerminal 调 terminal/open，在 Executor 上新开一个终端并返回它的 ID、实际 Executor 和起始目录，本连接自动接入。
 	// 输出和结束分别经 Events 交付 TerminalOutput 与 TerminalExited；终端属于 serve，连接断开后继续运行，
 	// 重连后用 AttachTerminal 从已收到的位置接回。virtual Executor 不支持终端，返回错误。
@@ -207,6 +219,8 @@ type Client interface {
 	GetContextUsage(ctx context.Context, conversationID defs.ConversationID, sessionID defs.SessionID) (runtime.SessionContextUsage, error)
 	// GetSessionDetails 返回对话内一个 Session 的静态配置：所选模型与摘要模型、Executor、skills、工具名。
 	GetSessionDetails(ctx context.Context, conversationID defs.ConversationID, sessionID defs.SessionID) (conversation.SessionDetails, error)
+	// SetSessionAgent 更换空闲会话的执行 Agent，保留会话身份。
+	SetSessionAgent(ctx context.Context, params *runtimeprotocol.SetSessionAgentParams) (defs.Session, error)
 	// SetSessionModel 保存 Session 所选的模型与推理强度，从下一个 Turn 开始生效，返回保存后的记录；成功后服务端推送 session/statusUpdated。
 	SetSessionModel(ctx context.Context, request *SetSessionModelRequest) (defs.Session, error)
 	// ListConversations 返回一页对话记录：Archived 为 true 时只列归档的，否则只列没归档的；NextCursor 非零时可作为下一页的 Cursor。
@@ -348,6 +362,7 @@ type conversationSessionSubscription struct {
 	request          OpenConversationRequest
 	openReplies      []chan conversationOpenResult
 	lastSavedOrdinal storage.Ordinal
+	historySource    string
 	restoring        bool
 	subscribed       bool
 	subscribeStarted bool
@@ -554,6 +569,19 @@ func (c *clientImpl) handleLoopInput(ctx context.Context, input clientLoopInput)
 		c.handleConnectionLost(ctx, input)
 	case *notificationReceived:
 		c.handleNotificationReceived(ctx, input)
+	case *browserFrameReceived:
+		if input.connection == c.connection {
+			c.emit(ctx, input.frame)
+		}
+	case *browserStreamDisconnected:
+		if input.connection == c.connection {
+			if _, removed := input.connection.browserStreams.LoadAndDelete(input.streamID); removed {
+				c.tasks.Go(func() {
+					_ = input.connection.call(ctx, "browser/detach", &runtimeprotocol.BrowserDetachParams{AttachmentID: input.attachmentID}, &runtimeprotocol.EmptyResult{})
+				})
+				c.emit(ctx, &BrowserClosedEvent{AttachmentID: input.attachmentID, Reason: runtime.ErrBrowserStreamDisconnected.Error()})
+			}
+		}
 	case *readingSubscriptionsReleased:
 		if c.conversationUnsubscribeDone == input.done {
 			c.conversationUnsubscribeDone = nil
@@ -715,6 +743,47 @@ func (c *clientImpl) SendClientMCPClosed(ctx context.Context, streamID string, e
 		params.Error = err.Error()
 	}
 	return c.notify(ctx, "clientMCP/closed", params)
+}
+
+// ListBrowserSessions 查询对话执行器上的浏览器会话。
+func (c *clientImpl) ListBrowserSessions(ctx context.Context, params *runtime.ListBrowserSessionsParams) (*runtime.ListBrowserSessionsResult, error) {
+	// 1. 请求并解码服务端结果。
+	return callResult[*runtime.ListBrowserSessionsResult](ctx, c, "browser/list", params)
+}
+
+// AttachBrowser 接入浏览器串流并返回接入标识。
+func (c *clientImpl) AttachBrowser(ctx context.Context, params *runtime.AttachBrowserParams) (*runtimeprotocol.BrowserAttachResult, error) {
+	// 1. 请求并解码服务端结果。
+	return callResult[*runtimeprotocol.BrowserAttachResult](ctx, c, "browser/attach", params)
+}
+
+// PickBrowserElement 请求服务端在已接入的浏览器中拾取网页元素。
+func (c *clientImpl) PickBrowserElement(ctx context.Context, params *runtimeprotocol.BrowserPickParams) (*runtime.BrowserElementInfo, error) {
+	// 1. 发送接入标识与坐标并解码元素信息。
+	return callResult[*runtime.BrowserElementInfo](ctx, c, "browser/pick", params)
+}
+
+// DetachBrowser 断开本连接指定的浏览器接入。
+func (c *clientImpl) DetachBrowser(ctx context.Context, params *runtimeprotocol.BrowserDetachParams) error {
+	// 1. 取得连接，停止本地收图并等待服务端释放接入。
+	connection, err := c.getConnection(ctx, !c.opt.FailRequestsWhenDisconnected)
+	if err != nil {
+		return err
+	}
+	connection.removeBrowserStream(params.AttachmentID)
+	return connection.call(ctx, "browser/detach", params, nil)
+}
+
+// ControlBrowser 在指定浏览器会话执行导航或标签页操作。
+func (c *clientImpl) ControlBrowser(ctx context.Context, params *runtime.ControlBrowserParams) error {
+	// 1. 提交操作并等待服务端完成。
+	return c.call(ctx, "browser/control", params, nil)
+}
+
+// SendBrowser 通过单向通知发送浏览器输入或帧确认。
+func (c *clientImpl) SendBrowser(ctx context.Context, params *runtimeprotocol.BrowserMessageParams) error {
+	// 1. 写出通知，不等待服务端响应。
+	return c.notify(ctx, "browser/send", params)
 }
 
 // OpenTerminal 请求 serve 为本连接新开一个终端。
@@ -912,6 +981,12 @@ func (c *clientImpl) GetSessionDetails(ctx context.Context, conversationID defs.
 	var result conversation.SessionDetails
 	err := c.call(ctx, "session/details", map[string]any{"conversation_id": conversationID, "session_id": sessionID}, &result)
 	return result, err
+}
+
+// SetSessionAgent 返回切换后的记录；历史来源由订阅快照决定。
+func (c *clientImpl) SetSessionAgent(ctx context.Context, params *runtimeprotocol.SetSessionAgentParams) (defs.Session, error) {
+	result, err := callResult[runtimeprotocol.SessionResult](ctx, c, "session/setAgent", params)
+	return result.Session, err
 }
 
 // SetSessionModel 保存 Session 模型和推理强度，返回更新后的记录。
@@ -1451,6 +1526,9 @@ func (c *clientImpl) handleConnectionLost(ctx context.Context, input *connection
 				s.sync.cancel()
 				s.sync = nil
 			}
+			if open.isMultiSessionReading && s.subscribed {
+				c.emit(ctx, &SessionSyncing{ConversationID: open.id, SessionID: s.request.SessionID})
+			}
 			s.subscribed = false
 			s.subscribeStarted = false
 		}
@@ -1758,7 +1836,7 @@ func (c *clientImpl) startSessionSync(ctx context.Context, open *openedConversat
 	syncCtx, cancel := context.WithCancel(ctx)
 	sync := &readingSync{cancel: cancel}
 	session.sync = sync
-	req, from := session.request, session.lastSavedOrdinal
+	req, from, source := session.request, session.lastSavedOrdinal, session.historySource
 	sessionInfos := open.snapshot.SessionInfos
 	connection, previous := c.connection, c.conversationUnsubscribeDone
 	c.tasks.Go(func() {
@@ -1790,9 +1868,14 @@ func (c *clientImpl) startSessionSync(ctx context.Context, open *openedConversat
 				return
 			}
 		}
-		external := slices.ContainsFunc(sessionInfos, func(info runtime.SessionRuntimeInfo) bool {
-			return info.Session.ID == req.SessionID && info.Session.External != nil
-		})
+		var record defs.Session
+		for _, info := range sessionInfos {
+			if info.Session.ID == req.SessionID {
+				record = info.Session
+				break
+			}
+		}
+		external := record.External != nil
 		var rpcErr *ResponseError
 		if external && errors.As(event.err, &rpcErr) && !errors.Is(event.err, ErrExternalSessionRestore) {
 			event.err = fmt.Errorf("%w: %w", ErrExternalSessionRestore, event.err)
@@ -1801,6 +1884,7 @@ func (c *clientImpl) startSessionSync(ctx context.Context, open *openedConversat
 			ConversationID:   req.ConversationID,
 			SessionID:        req.SessionID,
 			External:         external,
+			HistorySource:    content.HistorySource,
 			Restoring:        content.Restoring,
 			LastSavedOrdinal: content.LastSavedOrdinal,
 			PendingInputs:    content.PendingInputs,
@@ -1809,14 +1893,15 @@ func (c *clientImpl) startSessionSync(ctx context.Context, open *openedConversat
 			Capabilities:     content.Capabilities,
 			Commands:         content.Commands,
 		}
-		// 4. 原生会话按序号追加，外部新库从最近一页或完整历史开始。
+		// 4. 零轮交接沿用前任历史；换源后旧序号失效，普通外部回放也须替换同序号内容。
+		changed := source != "" && source != content.HistorySource
 		limit := historyPageSize
 		if content.Restoring {
 			snapshot.HistoryAction = HistoryWait
-		} else if external {
+		} else if changed || external && record.AgentHandoff == nil {
 			snapshot.HistoryAction = HistoryReplace
 			from = 0
-			if !req.WaitForHistory {
+			if !changed && !req.WaitForHistory {
 				limit = 50
 				from = content.LastSavedOrdinal - min(content.LastSavedOrdinal, storage.Ordinal(limit))
 			}
@@ -1850,6 +1935,7 @@ func (c *clientImpl) handleSessionSubscriptionSynced(ctx context.Context, input 
 	session.restoring = snapshot.Restoring
 	session.subscribed = true
 	if !snapshot.Restoring {
+		session.historySource = snapshot.HistorySource
 		session.lastSavedOrdinal = snapshot.LastSavedOrdinal
 	}
 	if !session.request.WaitForHistory || !snapshot.Restoring {
@@ -1949,6 +2035,7 @@ func (c *clientImpl) handleReadingNotification(ctx context.Context, open *opened
 	}
 	// 3. 单目标恢复时重新打开对话记录；多目标仅重建收到关闭通知的订阅。
 	if session != nil && open.isMultiSessionReading {
+		c.emit(ctx, &SessionSyncing{ConversationID: open.id, SessionID: session.request.SessionID})
 		session.subscribed = false
 		c.startSessionSync(ctx, open, session, true, nil, nil)
 	} else {
@@ -1976,8 +2063,15 @@ func (c *clientImpl) handleNotificationReceived(ctx context.Context, input *noti
 		telemetry.GetLogger(ctx).Warn("notification dropped", "rpc.method", input.message.Method, "error", err)
 		return
 	}
-	// 2. MCP 转发通知和终端通知直接交付给调用方。
+	// 2. MCP、浏览器和终端通知直接交付给调用方。
 	switch params := notification.params; notification.method {
+	case "browser/event":
+		c.emit(ctx, &BrowserEventReceived{AttachmentID: params.AttachmentID, Payload: params.Payload})
+		return
+	case "browser/closed":
+		input.connection.removeBrowserStream(params.AttachmentID)
+		c.emit(ctx, &BrowserClosedEvent{AttachmentID: params.AttachmentID, Reason: params.Reason})
+		return
 	case "clientMCP/connect":
 		c.emit(ctx, &ClientMCPConnectRequested{
 			StreamID: params.StreamID,

@@ -211,7 +211,6 @@ export function ServerConnectionControl({
                         ? statusDescription
                         : undefined
                     }
-                    className="text-ui"
                   >
                     <span
                       aria-hidden
@@ -231,7 +230,6 @@ export function ServerConnectionControl({
             </DropdownMenuRadioGroup>
             <DropdownMenuSeparator />
             <DropdownMenuItem
-              className="text-ui"
               onClick={() => setManagerOpen(true)}
             >
               {t("connection.servers.manageAction")}

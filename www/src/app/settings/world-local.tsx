@@ -94,12 +94,12 @@ function Choice({
             if (v !== null) onChange(v)
           }}
         >
-          <SelectTrigger id={id} className="w-full min-w-0 text-ui">
+          <SelectTrigger id={id} className="w-full min-w-0">
             <SelectValue className="truncate" />
           </SelectTrigger>
           <SelectContent alignItemWithTrigger={false} align="start">
             {items.map((v) => (
-              <SelectItem key={v.value} value={v.value} className="text-table">
+              <SelectItem key={v.value} value={v.value}>
                 {v.label}
               </SelectItem>
             ))}

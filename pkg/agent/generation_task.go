@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"slices"
 	"sync"
 	"time"
@@ -169,14 +170,41 @@ func (g *generationTaskImpl) Run(ctx context.Context, input agentTaskInput, even
 			})
 		}
 		req.StreamOptions = agent_context.GetUsageStreamOptions(req.StreamOptions, g.opt.Model.Target.Protocol)
+		isReasoningCleared := false
+		var keyword string
 		err := failsafe.With(newModelRetryPolicy()).WithContext(stepCtx).Run(func() error {
 			var err error
 			modelResult, err = g.callModel(stepCtx, req, modelInput.InputThroughItemID, modelInput.IsCompacted, isLastStep, events)
 			if modelResult.Err != nil {
 				return nil
 			}
-			return err
+			if !isEncryptedReasoningRejected(err, g.opt.Model.ClearReasoningOnErrors) {
+				return err
+			}
+			if isReasoningCleared {
+				modelResult.Err = err
+				return nil
+			}
+			isReasoningCleared = true
+			var upstream *llmkit.Error
+			errors.As(err, &upstream)
+			keyword = getEncryptedReasoningErrorKeyword(upstream.Code, upstream.Message, g.opt.Model.ClearReasoningOnErrors)
+			req = withoutReasoning(req)
+			return &llmkit.Error{Stage: upstream.Stage, StatusCode: upstream.StatusCode,
+				Code: upstream.Code, Message: upstream.Message, Retryable: true, Cause: err}
 		})
+		if isReasoningCleared {
+			outcome := "succeeded"
+			failure := errors.Join(modelResult.Err, err)
+			switch {
+			case stepCtx.Err() != nil || errors.Is(failure, context.Canceled) || errors.Is(failure, context.DeadlineExceeded):
+				outcome = "canceled"
+			case failure != nil:
+				outcome = "failed"
+			}
+			telemetry.GetLogger(stepCtx).Warn("encrypted reasoning rejected", "provider_id", g.opt.Model.Ref.ProviderID,
+				"model_id", g.opt.Model.Ref.ModelID, "step", g.step, "keyword", keyword, "retry_result", outcome)
+		}
 		if modelResult.Err != nil {
 			return result, modelResult.Err
 		}
@@ -379,11 +407,14 @@ func forwardModelEvents(ctx context.Context, modelEvents <-chan llmkit.Event, re
 			events <- &agentTaskModelEvent{Event: event, ModelCallResult: modelCallResult}
 			switch event.Type {
 			case llmkit.EventError:
-				err := errors.New("model stream reported an error without details")
+				streamError := &llmkit.Error{Stage: llmkit.ErrorStageStream, Retryable: true,
+					Cause: errors.New("model stream reported an error without details")}
 				if event.Error != nil {
-					err = fmt.Errorf("model stream has error: %s", event.Error.Message)
+					streamError.Code = event.Error.Code
+					streamError.Message = event.Error.Message
+					streamError.Cause = fmt.Errorf("model stream has error: %s", event.Error.Message)
 				}
-				return &llmkit.Error{Stage: llmkit.ErrorStageStream, Retryable: true, Cause: err}
+				return streamError
 			case llmkit.EventDone:
 				return nil
 			}
@@ -471,10 +502,12 @@ func isRetryableModelError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	// 2. llmkit 错误按它的 Retryable 判断，其他错误只重试流提前关闭。
+	// 2. 保留 llmkit 的重试判定，并重试上游 HTTP 401 和 403。
 	var modelError *llmkit.Error
 	if errors.As(err, &modelError) {
-		return modelError.Retryable
+		return modelError.Retryable || (modelError.Stage == llmkit.ErrorStageUpstream &&
+			(modelError.StatusCode == http.StatusUnauthorized || modelError.StatusCode == http.StatusForbidden))
 	}
+	// 3. 其他错误只重试流提前关闭。
 	return errors.Is(err, io.ErrUnexpectedEOF)
 }

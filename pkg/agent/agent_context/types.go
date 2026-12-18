@@ -61,6 +61,7 @@ const (
 	ContextCategoryToolCall        ContextCategory = "tool_call"
 	ContextCategoryToolResult      ContextCategory = "tool_result"
 	ContextCategoryModelError      ContextCategory = "model_error"
+	ContextCategoryAgentChange     ContextCategory = "agent_change"     // Agent 交接提示
 	ContextCategoryModelChange     ContextCategory = "model_change"     // 模型切换提示
 	ContextCategoryExecutorsChange ContextCategory = "executors_change" // Executor 列表变化提示
 	ContextCategoryTurnInterrupted ContextCategory = "turn_interrupted" // 上一轮被中断提示

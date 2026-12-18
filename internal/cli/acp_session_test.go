@@ -451,7 +451,7 @@ func TestACPTurnStreaming(t *testing.T) {
 					select {
 					case event := <-progress.Events:
 						finished := getACPTestTurnFinished(event)
-						if finished == nil || !slices.Contains(finished.InputItemIDs, foreignInputID) {
+						if finished == nil || !slices.ContainsFunc(finished.InputItems, func(item *defs.Item) bool { return item.ID == foreignInputID }) {
 							continue
 						}
 						if finished.Status != defs.TurnStatusInterrupted {

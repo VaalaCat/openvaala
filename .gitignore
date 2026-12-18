@@ -7,3 +7,6 @@
 /dist
 __debug*
 /node_modules
+/.mygo/
+/go.work
+/go.work.sum

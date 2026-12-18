@@ -26,6 +26,7 @@ export type ProviderDraft = {
   baseURL: string
   apiKey: string
   harnessToolProfile?: string
+  clearReasoningOnErrors?: string[]
   models: string[]
   modelAliases: Record<string, string>
   modelConfigs: Record<string, ProviderModelDraft>
@@ -105,6 +106,7 @@ export function fromProviderConfig(config: ProviderConfig): ProviderDraft {
     baseURL: config.base_url,
     apiKey: config.api_key,
     harnessToolProfile: config.harness_tool_profile,
+    clearReasoningOnErrors: config.clear_reasoning_on_errors,
     models,
     modelAliases: Object.fromEntries(models.map((id) => [id, id])),
     modelConfigs: Object.fromEntries(
@@ -239,6 +241,9 @@ export function toProviderConfig(draft: ProviderDraft): ProviderConfig {
     api_key: draft.apiKey.trim(),
     ...(draft.harnessToolProfile !== undefined && {
       harness_tool_profile: draft.harnessToolProfile,
+    }),
+    ...(draft.clearReasoningOnErrors && {
+      clear_reasoning_on_errors: draft.clearReasoningOnErrors,
     }),
     models,
   }

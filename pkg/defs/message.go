@@ -250,4 +250,6 @@ const (
 	AgentRelationChild AgentRelation = "child"
 	// AgentRelationAncestor 发送方是接收方的父 Agent 或更上层的 Agent，例如 spawn_agent 交下的任务。
 	AgentRelationAncestor AgentRelation = "ancestor"
+	// AgentRelationSibling 发送方和接收方有同一个父 Agent，例如两个子任务互相咨询。
+	AgentRelationSibling AgentRelation = "sibling"
 )

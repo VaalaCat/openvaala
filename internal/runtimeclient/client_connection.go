@@ -57,13 +57,17 @@ type clientConnection struct {
 	// nextID 是上一个分配出去的请求 id。
 	nextID atomic.Int64
 	// pendingCalls 是已发出、等待响应的请求：读循环收到响应时取出并回复。
-	pendingCalls syncmap.SyncMap[int64, chan *wireMessage]
+	pendingCalls syncmap.SyncMap[int64, pendingClientCall]
+	// browserStreams 将本连接的浏览器流号对应到接入标识。
+	browserStreams syncmap.SyncMap[uint32, string]
 	// closed 在读循环结束、连接关闭后关闭；等待中的请求随之返回 ErrConnectionLost。
 	closed chan struct{}
 }
 
 // outgoingClientFrame 由请求或心跳提交给写循环，written 报告是否写出了完整帧。
 type outgoingClientFrame struct {
+	// method 是待写入的请求或通知名称。
+	method     string
 	requestCtx context.Context
 	payload    []byte
 	minIdle    time.Duration
@@ -91,7 +95,7 @@ func (c *clientConnection) initialize(ctx context.Context, worldConnection bool,
 			ProtocolVersion: runtimeprotocol.ProtocolVersion,
 		},
 	})
-	c.observeRPCFrame(RPCSent, payload)
+	c.observeRPCFrame(RPCSent, runtimeprotocol.InitializeMethod, payload)
 	if err := c.conn.WriteMessage(ctx, payload); err != nil {
 		return result, err
 	}
@@ -120,7 +124,7 @@ func (c *clientConnection) initialize(ctx context.Context, worldConnection bool,
 	if err != nil {
 		return result, err
 	}
-	c.observeRPCFrame(RPCReceived, data)
+	c.observeRPCFrame(RPCReceived, runtimeprotocol.InitializeMethod, data)
 	var response wireMessage
 	if err := json.Unmarshal(data, &response); err != nil {
 		return result, err
@@ -203,9 +207,23 @@ func (c *clientConnection) Run() error {
 			return err
 		}
 		c.receivedFrames.Add(1)
-		c.observeRPCFrame(RPCReceived, frame)
+		if len(frame) == 0 {
+			continue
+		}
+		switch frame[0] {
+		case runtimeprotocol.MuxVersion:
+			if err := c.handleBrowserMuxFrame(ctx, frame); err != nil {
+				return err
+			}
+			continue
+		case '{':
+		default:
+			continue
+		}
 		var message wireMessage
-		if err := json.Unmarshal(frame, &message); err != nil {
+		err = json.Unmarshal(frame, &message)
+		c.observeRPCFrame(RPCReceived, message.Method, frame)
+		if err != nil {
 			return fmt.Errorf("decode frame: %w", err)
 		}
 		// 3. 将通知交给客户端事件循环。
@@ -225,10 +243,60 @@ func (c *clientConnection) Run() error {
 		if err != nil {
 			continue
 		}
-		if reply, found := c.pendingCalls.LoadAndDelete(id); found {
-			reply <- &message
+		if pending, found := c.pendingCalls.LoadAndDelete(id); found {
+			if pending.method == "browser/attach" && message.Error == nil {
+				var result runtimeprotocol.BrowserAttachResult
+				if json.Unmarshal(message.Result, &result) == nil {
+					c.browserStreams.Store(result.StreamID, result.AttachmentID)
+				}
+			}
+			pending.reply <- &message
 		}
 	}
+}
+
+// handleBrowserMuxFrame 确认图片后交付给客户端循环，坏帧报告接入断开。
+func (c *clientConnection) handleBrowserMuxFrame(ctx context.Context, data []byte) error {
+	// 1. 解析多路头并查找本连接的接入。
+	muxFrame, err := runtimeprotocol.DecodeMuxFrame(data)
+	if err != nil {
+		return nil
+	}
+	attachmentID, found := c.browserStreams.Load(muxFrame.StreamID)
+	if !found {
+		return nil
+	}
+	// 2. 确认已解析的序号，或交付坏帧事件。
+	meta, jpeg, err := runtimeprotocol.DecodeBrowserFrame(muxFrame.Payload)
+	var input clientLoopInput
+	if err != nil {
+		input = &browserStreamDisconnected{connection: c, streamID: muxFrame.StreamID, attachmentID: attachmentID}
+	} else {
+		payload := fmt.Appendf(nil, `{"type":"ack","seq":%d}`, meta.Seq)
+		if err := c.notify(ctx, "browser/send", &runtimeprotocol.BrowserMessageParams{AttachmentID: attachmentID, Payload: payload}); err != nil {
+			return err
+		}
+		input = &browserFrameReceived{connection: c, frame: &BrowserFrameReceived{AttachmentID: attachmentID, Metadata: meta.Metadata, JPEG: jpeg}}
+	}
+	// 3. 与文本通知使用同一个事件入口。
+	select {
+	case c.loopInputs <- input:
+		return nil
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+}
+
+// removeBrowserStream 移除接入对应的流号。
+func (c *clientConnection) removeBrowserStream(attachmentID string) {
+	// 1. 从本连接的流表找到并移除该接入。
+	c.browserStreams.Range(func(streamID uint32, id string) bool {
+		if id != attachmentID {
+			return true
+		}
+		c.browserStreams.Delete(streamID)
+		return false
+	})
 }
 
 // runHeartbeat 在上行静默时探测，连续两次没有下行消息时结束连接。
@@ -300,7 +368,7 @@ func (c *clientConnection) call(ctx context.Context, method string, params any, 
 	// 1. 分配请求 ID，登记等待响应的通道。
 	id := c.nextID.Add(1)
 	reply := make(chan *wireMessage, 1)
-	c.pendingCalls.Store(id, reply)
+	c.pendingCalls.Store(id, pendingClientCall{method: method, reply: reply})
 	defer c.pendingCalls.Delete(id)
 	// 2. 编码并写出请求。
 	payload, err := json.Marshal(&wireRequest{
@@ -355,6 +423,7 @@ func (c *clientConnection) writeFrame(ctx context.Context, method string, payloa
 	// 2. 等待写循环接收；连接和调用方都能结束等待。
 	written := make(chan bool, 1)
 	frame := outgoingClientFrame{
+		method:     method,
 		requestCtx: ctx,
 		payload:    payload,
 		minIdle:    minIdle,
@@ -398,7 +467,7 @@ func (c *clientConnection) writeOutgoing(openedAt time.Time) error {
 		}
 		// 2. 只用连接上下文写出，记录最后一次成功发送并回复调用方。
 		c.writingFrame.Store(true)
-		c.observeRPCFrame(RPCSent, frame.payload)
+		c.observeRPCFrame(RPCSent, frame.method, frame.payload)
 		err := c.conn.WriteMessage(ctx, frame.payload)
 		if err == nil {
 			c.lastSentOffset.Store(int64(time.Since(openedAt)))

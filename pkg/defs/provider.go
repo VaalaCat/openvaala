@@ -33,7 +33,8 @@ type ProviderConfig struct {
 	// Headers 是只发给这个 Provider 的 header 模板，同名覆盖 http.headers；值为 "" 表示不发。
 	Headers map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
 	// Models 是模型 id 到模型配置的映射；值为 nil 时全部用默认。
-	Models map[string]*ProviderModelConfig `yaml:"models" json:"models"`
+	Models                 map[string]*ProviderModelConfig `yaml:"models" json:"models"`
+	ClearReasoningOnErrors []string                        `yaml:"clear_reasoning_on_errors,omitempty" json:"clear_reasoning_on_errors,omitempty"`
 }
 
 // ProviderModelConfig 将本地模型别名映射为上游模型名，给出用途说明和请求参数；省略的请求参数取 config.yaml 的 models.defaults。
@@ -57,8 +58,9 @@ type ProviderModelConfig struct {
 	MergeMessageRoles OptionalStringList `yaml:"merge_message_roles,omitempty" json:"merge_message_roles,omitzero"`
 	// ReasoningContext 是请求要求保留的思考上下文，可写 all_turns 或 current_turn；省略时请求不发送、
 	// 服务端按默认处理，不从 models.defaults 继承，只用于 openai-responses 协议。
-	ReasoningContext string                    `yaml:"reasoning_context,omitempty" json:"reasoning_context,omitempty"`
-	Capabilities     ProviderModelCapabilities `yaml:"capabilities,omitempty" json:"capabilities,omitzero"`
+	ReasoningContext       string                    `yaml:"reasoning_context,omitempty" json:"reasoning_context,omitempty"`
+	Capabilities           ProviderModelCapabilities `yaml:"capabilities,omitempty" json:"capabilities,omitzero"`
+	ClearReasoningOnErrors []string                  `yaml:"clear_reasoning_on_errors,omitempty" json:"clear_reasoning_on_errors,omitempty"`
 }
 
 // ProviderModelCapabilities 是模型配置里的 capabilities 段。

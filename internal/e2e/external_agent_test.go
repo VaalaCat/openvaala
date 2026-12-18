@@ -420,7 +420,9 @@ func TestExternalSideConversation(t *testing.T) {
 	}
 }
 
+// TestExternalAgentConversation 检查本机 ACP 的启动环境、初始选项与对话恢复。
 func TestExternalAgentConversation(t *testing.T) {
+	// 1. 分别用指定模型和默认模型启动对话。
 	for _, tt := range []struct {
 		model         string
 		wantModelSets int
@@ -437,7 +439,11 @@ func TestExternalAgentConversation(t *testing.T) {
 				f.reloadConfig(t)
 			}
 			c := f.create(t, model)
+			// 2. 核对进程环境和初始选项，再运行并恢复对话。
 			wire, err := os.ReadFile(f.audit)
+			if !bytes.Contains(wire, []byte(`"browserSession":"`+c.ID.GetBrowserSessionName()+`"`)) {
+				t.Fatalf("missing local ACP browser session for %s", c.ID)
+			}
 			if !bytes.Contains(wire, []byte(c.RootSessionID)) || !bytes.Contains(wire, []byte(c.ID)) || !bytes.Contains(wire, []byte(`"hasToken":true`)) {
 				t.Fatal("session identity missing from ACP environment")
 			}
@@ -848,7 +854,10 @@ func TestExternalAgentRecoveryErrors(t *testing.T) {
 		})
 	}
 }
+
+// TestExternalAgentLocations 检查外部 Agent 在本机和 SSH 工作区的恢复与运行位置。
 func TestExternalAgentLocations(t *testing.T) {
+	// 1. 在本机重新加载会话历史。
 	t.Run("reloaded_history_projection", func(t *testing.T) {
 		gate := filepath.Join(t.TempDir(), "ready")
 		f := newExternalFixture(t)
@@ -881,6 +890,7 @@ func TestExternalAgentLocations(t *testing.T) {
 			t.Fatalf("restored info: %+v; last=%+v", info, last)
 		}
 	})
+	// 2. 检查远端 ACP 进程的浏览器会话和重载后的协作服务。
 	t.Run("ssh_reload", func(t *testing.T) {
 		f := newExternalFixture(t)
 		remote := t.TempDir()
@@ -911,6 +921,9 @@ func TestExternalAgentLocations(t *testing.T) {
 		audit, err := os.ReadFile(f.audit)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if !bytes.Contains(audit, []byte(`"browserSession":"`+c.ID.GetBrowserSessionName()+`"`)) {
+			t.Fatalf("missing SSH ACP browser session for %s", c.ID)
 		}
 		var bridgeCommand string
 		for _, line := range bytes.Split(bytes.TrimSpace(audit), []byte("\n")) {

@@ -23,7 +23,9 @@ type wireMessage struct {
 }
 type object = map[string]any
 
+// main 记录启动环境并按测试参数响应 ACP 请求。
 func main() {
+	// 1. 解析测试参数，打开调用记录。
 	record := flag.String("record", "", "写测试用 JSONL 方法记录")
 	load := flag.Bool("load", true, "声明恢复能力")
 	list := flag.Bool("list", true, "声明列举能力")
@@ -51,6 +53,7 @@ func main() {
 	removedModeOnLoad := flag.Bool("removed-mode-on-load", false, "恢复时不再提供 code 模式")
 	legacyMode := flag.Bool("legacy-mode", false, "同时报告旧模式字段")
 	number := flag.Int("sessions", 5, "可列举的会话数")
+	injectedHistory := flag.Bool("injected-history", false, "在标题和回放中返回宿主提示")
 	exerciseMCP := flag.Bool("exercise-mcp", false, "每轮调用本地 MCP 工具")
 	perm := flag.String("permission", "", "请求权限：always、once 或 none")
 	flag.Parse()
@@ -70,8 +73,8 @@ func main() {
 			}
 		}
 	}
-	// 测试记录仅含验收用的变量。
-	logCall("started", object{"path": os.Getenv("PATH"), "overlay": os.Getenv("TEST_OVERLAY"), "session": os.Getenv("OPENVAALA_SESSION_ID"), "conversation": os.Getenv("OPENVAALA_CONVERSATION_ID"), "server": os.Getenv("OPENVAALA_URL"), "hasToken": os.Getenv("OPENVAALA_TOKEN") != "", "fixtureToken": os.Getenv("OPENVAALA_TOKEN") == "fixture-session-token"})
+	// 2. 记录验收用的环境变量并处理协议消息。
+	logCall("started", object{"browserSession": os.Getenv("AGENT_BROWSER_SESSION"), "path": os.Getenv("PATH"), "overlay": os.Getenv("TEST_OVERLAY"), "session": os.Getenv("OPENVAALA_SESSION_ID"), "conversation": os.Getenv("OPENVAALA_CONVERSATION_ID"), "server": os.Getenv("OPENVAALA_URL"), "hasToken": os.Getenv("OPENVAALA_TOKEN") != "", "fixtureToken": os.Getenv("OPENVAALA_TOKEN") == "fixture-session-token"})
 	output := json.NewEncoder(os.Stdout)
 	write := func(m object) {
 		m["jsonrpc"] = "2.0"
@@ -190,6 +193,9 @@ func main() {
 						notify("user_message_chunk", object{"messageId": "saved", "content": b})
 					}
 				} else {
+					if *injectedHistory {
+						chunk("user_message_chunk", "hook", prompt.FormatHookRun(defs.HookRun{Event: defs.HookEventUserPromptSubmit, SourcePath: "fixture-hook.json", AdditionalContext: "review context"}))
+					}
 					chunk("user_message_chunk", "one", "hello ")
 					chunk("user_message_chunk", "one", "world")
 					chunk("agent_message_chunk", "answer", "history answer")
@@ -212,6 +218,9 @@ func main() {
 				title := fmt.Sprintf("chat %d", i)
 				if i == 2 || i == 4 {
 					title = "Needle"
+				}
+				if *injectedHistory {
+					title += "\n\n" + prompt.FormatSessionInfo(defs.Session{ID: "previous"})
 				}
 				rows = append(rows, object{"sessionId": fmt.Sprintf("id-%d", i), "cwd": p.Cwd, "title": title, "updatedAt": "2025-01-03T12:00:00Z"})
 			}

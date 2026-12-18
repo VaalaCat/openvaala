@@ -5067,7 +5067,7 @@ func TestRuntimeTaskWorkflow(t *testing.T) {
 			// 4. 从订阅读取模型调用、工具结果和终态，与日志顺序及保存的 Turn 对照。
 			events = append(events, collectUntil(t, watcher.Events, isTurnFinished)...)
 			finished := getSessionEvent(events[len(events)-1]).(*session.SessionTurnFinished)
-			if finished.Status != tt.wantStatus || !slices.Equal(finished.InputItemIDs, []defs.ItemID{inputID}) {
+			if finished.Status != tt.wantStatus || !slices.Equal(defs.GetItemIDs(finished.InputItems), []defs.ItemID{inputID}) {
 				t.Fatalf("finished Turn = %+v, want %s for input %s", finished, tt.wantStatus, inputID)
 			}
 			if tt.interrupt {
@@ -6715,6 +6715,36 @@ func TestRuntimeTerminals(t *testing.T) {
 		run  func(t *testing.T, f *terminalFixture)
 	}{
 		{
+			name: "browser_session",
+			run: func(t *testing.T, f *terminalFixture) {
+				// 1. 分别为对话和通用终端启动独立的登录 shell。
+				conv := f.h.create(t)
+				for _, id := range []defs.ConversationID{conv.ID, ""} {
+					opened, err := f.h.rt.OpenTerminal(t.Context(), &runtime.OpenTerminalRequest{ConversationID: id, Environment: []string{"SHELL=/bin/bash", "HOME=" + t.TempDir(), "PATH=/usr/bin:/bin"}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					// 2. 读取展开后的环境变量，排除输入回显。
+					if _, err := opened.Terminal.WriteInput(t.Context(), `printf 'browser=<%s>\n' "$AGENT_BROWSER_SESSION"`+"\n"); err != nil {
+						t.Fatal(err)
+					}
+					want := "browser=<" + id.GetBrowserSessionName() + ">"
+					var text string
+					var cursor uint64
+					for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && !strings.Contains(text, want); {
+						output, err := opened.Terminal.ReadOutput(t.Context(), cursor, 200*time.Millisecond)
+						if err != nil {
+							t.Fatal(err)
+						}
+						text += output.Text
+						cursor = output.NextCursor
+					}
+					if !strings.Contains(text, want) {
+						t.Fatalf("terminal output = %q, want %q", text, want)
+					}
+				}
+			},
+		}, {
 			name: "open_is_listed_with_conversation",
 			run: func(t *testing.T, f *terminalFixture) {
 				if f.subscription.Initial == nil || len(f.subscription.Initial) != 0 {
@@ -7932,4 +7962,297 @@ type unwritableProjectLog struct {
 
 func (l *unwritableProjectLog) Append(context.Context, storage.StreamPath, storage.StreamID, ...json.RawMessage) ([]storage.LogEntryInfo, error) {
 	return nil, l.err
+}
+
+// TestSetSessionAgent 验证切换期间的历史来源、零轮反悔和首次输入的交接。
+func TestSetSessionAgent(t *testing.T) {
+	external := externalRuntimeDefinitions(t)
+	for _, tc := range []struct {
+		name                           string
+		fromExternal, toExternal, undo bool
+	}{{"native-native", false, false, false}, {"native-acp", false, true, false}, {"acp-native", true, false, false}, {"acp-acp", true, true, false}, {"rollback-undo", true, false, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			store, model := openRuntimeStore(t), newRuntimeModel(t)
+			opt := newTestRuntimeOpt(store, model)
+			opt.DataDirectory = t.TempDir()
+			opt.Definitions.Executors = external.Executors
+			a := external.Agents[1]
+			file := filepath.Join(t.TempDir(), "history.json")
+			if err := os.WriteFile(file, []byte("[]"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			opt.Definitions.Agents = append(opt.Definitions.Agents, a, &agent.AgentDefinition{Name: "other", Model: opt.Definitions.Models[1].Ref}, &agent.AgentDefinition{Name: "other-acp", Type: defs.AgentTypeACP, ACP: &defs.ACPCommand{Command: a.ACP.Command, Args: []string{"--history-file", file}}}, &agent.AgentDefinition{Name: "broken-acp", Type: defs.AgentTypeACP, ACP: &defs.ACPCommand{Command: filepath.Join(t.TempDir(), "missing")}})
+			h := startTestRuntimeWithOpt(t, store, model, opt)
+			source := "assistant"
+			if tc.fromExternal {
+				source = a.Name
+			}
+			dest := "other"
+			if tc.toExternal {
+				dest = "other-acp"
+			}
+			conv, err := h.rt.CreateConversation(ctx, &runtime.CreateConversationRequest{AgentName: source})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.fromExternal {
+				h.runRootTurn(t, conv, h.subscribeSession(t, conv.ID, conv.RootSessionID), "before switch", runtimeModelResponse{chunks: []string{"old answer"}})
+			} else {
+				if err = h.rt.CloseConversation(ctx, &runtime.CloseConversationRequest{ConversationID: conv.ID}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old := h.listRootItems(t, conv)
+			before, err := h.rt.GetSession(ctx, conv.ID, conv.RootSessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			set := func(name string) (defs.Session, error) {
+				return h.rt.SetSessionAgent(ctx, &runtime.SetSessionAgentRequest{ConversationID: conv.ID, SessionID: conv.RootSessionID, AgentName: name})
+			}
+			changed, err := set(dest)
+			if err != nil || changed.AgentName != dest || changed.ID != before.ID || changed.AgentHandoff == nil || changed.AgentHandoff.PreviousAgent != source {
+				t.Fatalf("switch=%+v, %v", changed, err)
+			}
+			if got := h.listRootItems(t, conv); len(got) != len(old) {
+				t.Fatalf("pending items %d, want %d", len(got), len(old))
+			}
+			if !tc.undo && (tc.fromExternal || tc.toExternal) {
+				if err := h.rt.CloseConversation(ctx, &runtime.CloseConversationRequest{ConversationID: conv.ID}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := h.rt.OpenConversation(ctx, &runtime.OpenConversationRequest{ConversationID: conv.ID}); err != nil {
+					t.Fatal(err)
+				}
+				if got := h.listRootItems(t, conv); len(got) != len(old) {
+					t.Fatalf("cold pending items %d, want %d", len(got), len(old))
+				}
+			}
+			watcher := h.subscribeSession(t, conv.ID, conv.RootSessionID)
+			if watcher.HistorySource != before.GetHistorySource() {
+				t.Fatalf("source %s, want %s", watcher.HistorySource, before.GetHistorySource())
+			}
+			if tc.undo {
+				if _, err = set("broken-acp"); err == nil {
+					t.Fatal("missing driver accepted")
+				}
+				back, err := h.rt.GetSession(ctx, conv.ID, conv.RootSessionID)
+				if err != nil || back.AgentName != dest || back.AgentHandoff == nil || back.AgentHandoff.PreviousAgent != source {
+					t.Fatalf("rollback=%+v %v", back, err)
+				}
+				restored, err := set(source)
+				if err != nil || restored.AgentHandoff != nil || restored.External == nil || restored.External.SessionID != before.External.SessionID {
+					t.Fatalf("undo=%+v %v", restored, err)
+				}
+				return
+			}
+			h.submit(t, conv.ID, "after switch", "")
+			if !tc.toExternal {
+				call := model.receive(t)
+				body, _ := json.Marshal(call.body["messages"])
+				call.reply <- runtimeModelResponse{chunks: []string{"new answer"}}
+				if !strings.Contains(string(body), "openvaala-agent-change-event") {
+					t.Fatalf("missing agent change %s", body)
+				}
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				after, err := h.rt.GetSession(ctx, conv.ID, conv.RootSessionID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if after.AgentHandoff == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("still pending")
+				}
+				time.Sleep(time.Millisecond * 10)
+			}
+			rows := h.listRootItems(t, conv)
+			index := slices.IndexFunc(rows, func(row dao.LoggedItem) bool { return row.Item.Kind == defs.ItemAgentChange })
+			if index < 0 || rows[index].Item.AgentChange.PreviousAgent != source || rows[index].Item.AgentChange.Agent != dest {
+				t.Fatalf("change missing: %+v", rows)
+			}
+			if tc.fromExternal && !tc.toExternal && !rows[index].Item.IsAgentHandoff() {
+				t.Fatal("missing cross-agent summary")
+			}
+			if tc.toExternal || tc.fromExternal {
+				select {
+				case <-time.After(5 * time.Second):
+					t.Fatal("old subscription still open")
+				case _, ok := <-watcher.Events:
+					if ok {
+						for range watcher.Events {
+						}
+					}
+				}
+				refreshed := h.subscribeSession(t, conv.ID, conv.RootSessionID)
+				if refreshed.HistorySource == watcher.HistorySource {
+					t.Fatal("reused history source")
+				}
+			}
+			instance, err := h.rt.GetCollaborationConversation(ctx, conv.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for {
+				busy, err := instance.IsBusy(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !busy {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("turn did not finish")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if tc.toExternal {
+				data, err := os.ReadFile(file)
+				if err != nil || !strings.Contains(string(data), "openvaala-agent-handoff") {
+					t.Fatalf("ACP prompt: %s, %v", data, err)
+				}
+				if err := h.rt.CloseConversation(ctx, &runtime.CloseConversationRequest{ConversationID: conv.ID}); err != nil {
+					t.Fatal(err)
+				}
+				// 模拟 ACP 已保存首轮，宿主尚未清除前任的退出窗口。
+				if err := store.mutation.SetSession(ctx, changed); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := h.rt.OpenConversation(ctx, &runtime.OpenConversationRequest{ConversationID: conv.ID}); err != nil {
+					t.Fatal(err)
+				}
+				for {
+					saved, err := h.rt.GetSession(ctx, conv.ID, conv.RootSessionID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if saved.AgentHandoff == nil {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("replayed handoff not settled")
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				replay := h.listRootItems(t, conv)
+				count := 0
+				for _, row := range replay {
+					if row.Item.Kind == defs.ItemAgentChange {
+						count++
+					}
+					if data, _ := json.Marshal(row.Item.Message); strings.Contains(string(data), "openvaala-agent-handoff") {
+						t.Fatal("raw history leaked")
+					}
+				}
+				if count != 1 {
+					t.Fatalf("replay changes=%d rows=%d", count, len(replay))
+				}
+				// 旧原生日志仍可展示，但重新接管的原生模型只读最后一次跨端交接。
+				if !tc.fromExternal {
+					if _, err := set("other"); err != nil {
+						t.Fatal(err)
+					}
+					h.submit(t, conv.ID, "back to native", "")
+					call := model.receive(t)
+					body, _ := json.Marshal(call.body["messages"])
+					call.reply <- runtimeModelResponse{chunks: []string{"back"}}
+					if strings.Contains(string(body), "before switch") || !strings.Contains(string(body), "after switch") {
+						t.Fatalf("cross-back messages: %s", body)
+					}
+					history := h.listRootItems(t, conv)
+					if history[0].Item.ID != old[0].Item.ID || !slices.ContainsFunc(history, func(row dao.LoggedItem) bool { return row.Item.IsAgentHandoff() }) {
+						t.Fatalf("missing native prefix or new context: %+v", history)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestSetAgentDuringChildTurn 让新 ACP 等在 session/new，期间子任务完成、用户继续发消息。
+func TestSetAgentDuringChildTurn(t *testing.T) {
+	for _, user := range []bool{false, true} {
+		t.Run(fmt.Sprint(user), func(t *testing.T) {
+			ctx := t.Context()
+			store, model := openRuntimeStore(t), newRuntimeModel(t)
+			opt := newTestRuntimeOpt(store, model)
+			opt.DataDirectory = t.TempDir()
+			ext := externalRuntimeDefinitions(t)
+			opt.Definitions.Executors = ext.Executors
+			dir := t.TempDir()
+			gate, audit, file := filepath.Join(dir, "gate"), filepath.Join(dir, "audit"), filepath.Join(dir, "history")
+			opt.Definitions.Agents = append(opt.Definitions.Agents, &agent.AgentDefinition{Name: "incoming", Type: defs.AgentTypeACP, ACP: &defs.ACPCommand{Command: ext.Agents[1].ACP.Command, Args: []string{"--new-gate", gate, "--record", audit, "--history-file", file}}})
+			h := startTestRuntimeWithOpt(t, store, model, opt)
+			conv, err := h.rt.CreateConversation(ctx, &runtime.CreateConversationRequest{AgentName: "assistant"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sub := h.subscribeSession(t, conv.ID, conv.RootSessionID)
+			h.submit(t, conv.ID, "delegate", "")
+			model.receive(t).reply <- runtimeModelResponse{calls: []llmkit.ToolCall{{ID: "spawn", Name: "spawn_agent", Arguments: `{"task_name":"review","message":"original child work"}`}}}
+			root, child := model.receiveRootAndTask(t, "review")
+			childID := h.getChildSessionID(t, conv)
+			if _, err := h.rt.SetSessionAgent(ctx, &runtime.SetSessionAgentRequest{ConversationID: conv.ID, SessionID: childID, AgentName: "incoming"}); !errors.Is(err, session.ErrSessionBusy) {
+				t.Fatalf("busy child: %v", err)
+			}
+			root.reply <- runtimeModelResponse{chunks: []string{"waiting"}}
+			collectUntil(t, sub.Events, isTurnFinished)
+			done := make(chan error, 1)
+			go func() {
+				_, err := h.rt.SetSessionAgent(ctx, &runtime.SetSessionAgentRequest{ConversationID: conv.ID, SessionID: conv.RootSessionID, AgentName: "incoming"})
+				done <- err
+			}()
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				data, _ := os.ReadFile(audit)
+				if strings.Contains(string(data), "session/new") {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("driver not started: %s", data)
+				}
+				time.Sleep(time.Millisecond * 5)
+			}
+			child.reply <- runtimeModelResponse{chunks: []string{"team-report"}}
+			if user {
+				h.submit(t, conv.ID, "user-during-change", "")
+			}
+			for {
+				cp, err := store.query.GetSessionCheckpoint(ctx, conv.ID, conv.RootSessionID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cp != nil && len(cp.PendingAgentMessages) > 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("missing notification %+v", cp)
+				}
+				time.Sleep(time.Millisecond * 5)
+			}
+			if err := os.WriteFile(gate, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			for {
+				data, _ := os.ReadFile(file)
+				if strings.Contains(string(data), "team-report") && strings.Contains(string(data), "openvaala-agent-handoff") && (!user || strings.Contains(string(data), "user-during-change")) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("missing queued input: %s", data)
+				}
+				time.Sleep(time.Millisecond * 5)
+			}
+			if changed, err := h.rt.SetSessionAgent(ctx, &runtime.SetSessionAgentRequest{ConversationID: conv.ID, SessionID: childID, AgentName: "incoming"}); err != nil || changed.ParentSessionID != conv.RootSessionID || changed.ID != childID {
+				t.Fatalf("child switch %+v, %v", changed, err)
+			}
+		})
+	}
 }

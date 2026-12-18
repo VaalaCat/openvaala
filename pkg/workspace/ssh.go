@@ -49,6 +49,8 @@ type SSHWorkspaceOpt struct {
 	Address string
 	// IdentityFile 是本机私钥路径，可为空。
 	IdentityFile string
+	// BrowserSessionName 是远端命令和终端使用的默认浏览器会话名。
+	BrowserSessionName string
 	// Telemetry 是遥测管道，用于连接建立、断开与保活失败的日志；nil 时使用全局兜底。
 	Telemetry *telemetry.Telemetry
 }
@@ -332,7 +334,7 @@ func (w *sshWorkspaceImpl) StartProcess(ctx context.Context, request *ProcessReq
 		session.Stdin = request.Stdin
 	}
 	// 4. 启动记录进程组号的远端命令，失败时关闭会话。
-	if err := session.Start(getSSHProcessCommand(request, pgidPath)); err != nil {
+	if err := session.Start(getSSHProcessCommand(request, pgidPath, w.opt.BrowserSessionName)); err != nil {
 		_ = session.Close()
 		return nil, err
 	}

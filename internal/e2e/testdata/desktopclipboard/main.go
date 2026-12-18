@@ -6,7 +6,7 @@ import (
 	"io"
 	"os"
 
-	"github.com/egoist/mygo"
+	"github.com/VaalaCat/mygo"
 )
 
 func main() {

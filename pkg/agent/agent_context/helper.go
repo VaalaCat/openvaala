@@ -194,6 +194,13 @@ func itemsToLLMKitMessages(items []*defs.Item, isImageInputSupported bool) ([]*l
 			appendMessage(modelErrorToMessage(item.ModelError), index)
 			continue
 		}
+		if item.Kind == defs.ItemAgentChange {
+			if item.AgentChange == nil {
+				return nil, nil, fmt.Errorf("context item %d has no agent change", index)
+			}
+			appendMessage(&llmkit.Message{Role: llmkit.RoleUser, Content: []llmkit.ContentBlock{{Type: llmkit.ContentTypeText, Text: prompt.FormatAgentChange(*item.AgentChange)}}}, index)
+			continue
+		}
 		if item.Kind == defs.ItemModelChange {
 			if item.ModelChange == nil {
 				return nil, nil, fmt.Errorf("context item %d has no model change", index)
@@ -452,7 +459,7 @@ func isImageContent(content *defs.Content) bool {
 
 // IsSentToModel 这条 Item 是否会进入模型请求？
 func IsSentToModel(item *defs.Item) bool {
-	// 1. 排除空内容 hook、中断推理及缺少 CallID、工具名或完整 JSON 参数的中断调用。
+	// 1. 排除调用结算和思考拒收记录、空 hook、中断推理、不完整的中断调用。
 	switch {
 	case item.Kind == defs.ItemHookRun && item.HookRun != nil && prompt.FormatHookRun(*item.HookRun) == "":
 		return false
@@ -461,7 +468,7 @@ func IsSentToModel(item *defs.Item) bool {
 	case item.Kind == defs.ItemToolCall && item.ToolCall != nil && item.ToolCall.Status == defs.ToolCallInterrupted &&
 		(item.ToolCall.CallID == "" || item.ToolCall.Name == "" || !json.Valid([]byte(item.ToolCall.Arguments))):
 		return false
-	case item.Kind == defs.ItemModelCallResult:
+	case item.Kind == defs.ItemModelCallResult || item.Kind == defs.ItemEncryptedReasoningRejected:
 		return false
 	}
 	return true
@@ -483,6 +490,8 @@ func GetContextCategory(item *defs.Item) ContextCategory {
 		return ContextCategoryToolResult
 	case defs.ItemModelError:
 		return ContextCategoryModelError
+	case defs.ItemAgentChange:
+		return ContextCategoryAgentChange
 	case defs.ItemModelChange:
 		return ContextCategoryModelChange
 	case defs.ItemExecutorsChange:
@@ -606,9 +615,9 @@ func subagentNotificationToMessage(item *defs.Item, message *llmkit.Message) (*l
 
 // agentMessageToMessage 检查其他 Agent 消息，并包装发送方和回复方式。
 func agentMessageToMessage(item *defs.Item, message *llmkit.Message) (*llmkit.Message, error) {
-	// 1. 检查发送方为 Agent，且关系是下级或祖先。
+	// 1. 检查发送方为 Agent，且关系是子 Agent、祖先或兄弟。
 	sender := item.Message.AgentSender
-	validRelation := sender.Relation == defs.AgentRelationChild || sender.Relation == defs.AgentRelationAncestor
+	validRelation := sender.Relation == defs.AgentRelationChild || sender.Relation == defs.AgentRelationAncestor || sender.Relation == defs.AgentRelationSibling
 	if item.Message.From.Kind != defs.IdentityAgent || !validRelation {
 		return nil, errors.New("invalid agent message sender")
 	}

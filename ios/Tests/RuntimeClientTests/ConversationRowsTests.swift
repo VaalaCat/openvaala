@@ -25,6 +25,7 @@ struct ConversationRowsTests {
             case "result": item = .toolResult(meta, ToolResult(callID: key == "result" ? "call" : "missing"))
             case "model-result": item = .modelCallResult(meta)
             case "error": item = .modelError(meta, nil)
+            case "reset": item = .encryptedReasoningRejected(meta)
             case "notice": item = .unknown(kind: "notice", fields: ["id": .string(key), "turn_id": .string(turn)])
             default:
                 let sender = kind == "parent" ? AgentSender(relation: .ancestor) : nil
@@ -38,6 +39,7 @@ struct ConversationRowsTests {
         let child = view("child", "agent"), parent = view("parent", "parent")
         let user = view("user", "user"), notice = view("notice", "notice"), other = view("other", "thinking", turn: "other")
         let first = view("first", "error", ordinal: 2), second = view("second", "error", ordinal: 3)
+        let reset = view("reset", "reset")
         let items = [parent, thinking, reply, call, orphan, child, final]
         return [
             // Web: getMessageRows retains Item references, order, CallID pairing and stable page seams。
@@ -62,6 +64,8 @@ struct ConversationRowsTests {
             .init("later_reply", [reply, final], settings: .init(progressReplies: true), ["[reply]", "final"]),
             .init("other_turn", [reply, other], settings: .init(progressReplies: true), ["reply", "[other]"]),
             // Web: model errors group only across adjacent records in one loaded turn segment。
+            .init("recovery_only", [first, reset, final], ["![first]", "[reset]", "final"]),
+            .init("recovery_with_steps", [first, reset, thinking, call, final], ["![first]", "[reset,thinking,call]", "final"]),
             .init("different_errors_remain_members", [first, second], ["![first,second]"]),
             .init("ordinary_item_breaks_group", [first, notice, second], ["![first]", "notice", "![second]"]),
             .init("paired_result_still_breaks_raw_adjacency", [call, first, result, second], ["[call+result]", "![first]", "![second]"]),

@@ -420,6 +420,8 @@ import SwiftUI
                 ToolFact("出错原因", run.errorMessage)
                 if let arguments = run.updatedToolArguments { ToolOutput(title: "改写后的参数", text: arguments) }
             }
+        case .encryptedReasoningRejected:
+            record(encryptedReasoningRejectedNotice, details: nil, icon: "arrow.clockwise")
         case .modelError(_, let error?):
             record("模型错误", details: error.message, icon: "exclamationmark.circle")
         case .sessionFork(_, let fork?):
@@ -440,6 +442,8 @@ import SwiftUI
         default: EmptyView()
         }
     }
+
+    private let encryptedReasoningRejectedNotice = "已清理上游拒收的思考记录，正在重试"
 
     private func processRow(_ group: ConversationMessageRow.Group, members: [ConversationRowMember], isTail: Bool, screen: ConversationScreen) -> some View {
         let turnRunning = members.first.flatMap { screen.turns[$0.view.turnID]?.status } == .running
@@ -468,10 +472,12 @@ import SwiftUI
         let counts = [toolCount > 0 ? "执行 \(toolCount) 次工具" : nil,
                       reasoningCount > 0 ? "思考 \(reasoningCount) 次" : nil,
                       agentCount > 0 ? "\(agentCount) 条 Agent 消息" : nil].compactMap { $0 }
+        let emptyProcessLabel = members.contains { $0.view.item.kind == .encryptedReasoningRejected }
+            ? encryptedReasoningRejectedNotice : "工具结果"
         return CompactDisclosure(identifier: "process-group") { chevron in
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
-                    Text(group == .modelErrors ? "模型错误" : (counts.isEmpty ? "工具结果" : counts.joined(separator: "，")))
+                    Text(group == .modelErrors ? "模型错误" : (counts.isEmpty ? emptyProcessLabel : counts.joined(separator: "，")))
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     chevron
                 }

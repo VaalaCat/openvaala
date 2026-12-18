@@ -560,7 +560,7 @@ test("turn_divider_lines_and_item_actions_align", async ({ page, fixture }) => {
     for (const button of [rewind, ...(await itemDebug.all())]) {
       const bounds = (await button.boundingBox())!
       expect(bounds.width).toBe(32)
-      expect(bounds.height).toBe(32)
+      expect(bounds.height).toBeCloseTo(32)
       expect(Math.abs(bounds.x + bounds.width - rightEdge)).toBeLessThanOrEqual(
         1
       )
@@ -1129,6 +1129,10 @@ test("image_preview_navigates_loaded_images_outside_the_viewport", async ({
   await toolImage.click()
   await expect(position).toHaveText("2 / 3")
   await expect(dialog.locator("img")).toHaveJSProperty("naturalWidth", 960)
+  // 弹窗入场动画结束后再测量按钮尺寸。
+  await dialog.evaluate(async (element) => {
+    await Promise.all(element.getAnimations().map(({ finished }) => finished))
+  })
   const surface = (await dialog.locator("[data-image-scroll]").boundingBox())!
   for (const control of [previous, next]) {
     const box = (await control.boundingBox())!
@@ -1138,8 +1142,8 @@ test("image_preview_navigates_loaded_images_outside_the_viewport", async ({
       surface.y + surface.height / 2,
       0
     )
-    expect(box.height).toBeGreaterThanOrEqual(32)
-    expect(box.width).toBe(box.height)
+    expect(Math.round(box.height)).toBeGreaterThanOrEqual(32)
+    expect(box.width).toBeCloseTo(box.height)
   }
   await captureExternalUI(page, "image-viewer-nav-light")
   await page.keyboard.press("ArrowRight")

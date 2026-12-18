@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/VaalaCat/openvaala/pkg/agent"
+	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/externalagent"
@@ -212,7 +213,9 @@ type conversationConfig struct {
 // executorWorkspaceBorrowRequested 由 Executor 命令调用方提交，登记命令并借用当前配置的工作区。
 type executorWorkspaceBorrowRequested struct {
 	executorID string
-	reply      chan executorWorkspaceBorrowReply
+	// isStream 是否是随对话关闭取消的串流？
+	isStream bool
+	reply    chan executorWorkspaceBorrowReply
 }
 
 type executorWorkspaceBorrowReply struct {
@@ -274,9 +277,9 @@ type SpawnAgentParam struct {
 	ReasoningEffort string                         `json:"reasoning_effort,omitempty" jsonschema:"description=推理强度，必须是所选模型支持的取值；省略时沿用继承的强度或模型默认值"`
 }
 
-// SendMessageParam 是 send_message 的模型参数，向后代或直接父方提交一次输入。
+// SendMessageParam 是 send_message 的模型参数，向后代、直接父方或兄弟提交一次输入。
 type SendMessageParam struct {
-	SessionID defs.SessionID           `json:"session_id" jsonschema:"description=接收方 SessionID；仅允许自己的后代或直接父方,minLength=1"`
+	SessionID defs.SessionID           `json:"session_id" jsonschema:"description=接收方 SessionID；可以是自己的后代、直接父方，或同一父 Agent 下的兄弟（list_agents 可查）,minLength=1"`
 	Message   string                   `json:"message" jsonschema:"description=发送给接收方的任务、补充要求或信息,minLength=1"`
 	Mode      session.SessionInputMode `json:"mode,omitempty" jsonschema:"description=normal 安排新 Turn，忙碌时排队；steer 补充活动 Turn，在模型边界读入，无可接收 Turn 时自动按 normal 安排,enum=normal,enum=steer,default=normal"`
 	// Model 和 ReasoningEffort 只能用于后代；任一非空时先替换接收方的模型选择，再提交输入。
@@ -398,7 +401,7 @@ type SessionInfo struct {
 	ContextWindow int `json:"context_window"`
 }
 
-// ListAgentsResult 包含本页后代、实际过滤条件和截断前的匹配数。
+// ListAgentsResult 包含本页会话、实际过滤条件和截断前的匹配数。
 type ListAgentsResult struct {
 	Agents        []SessionInfo   `json:"agents"`
 	AppliedFilter ListAgentsParam `json:"applied_filter"`
@@ -457,4 +460,59 @@ type ExecutorDetails struct {
 type MCPServerInfo struct {
 	ExecutorID string `json:"executor_id"`
 	mcpclient.ConnectionInfo
+}
+
+// SetSessionAgentRequest 指定要接管既有会话的 Agent 及首次启动选项。
+type SetSessionAgentRequest struct {
+	ConversationID defs.ConversationID            `json:"conversation_id"`
+	SessionID      defs.SessionID                 `json:"session_id"`
+	AgentName      string                         `json:"agent_name"`
+	Model          defs.ModelSelection            `json:"model,omitzero"`
+	InitialOptions []defs.ExternalOptionSelection `json:"initial_options,omitempty"`
+	ExecutorID     string                         `json:"executor_id,omitempty"`
+	Cwd            string                         `json:"cwd,omitempty"`
+}
+
+// sessionAgentRequested 由操作者提交到对话循环，切换期间循环继续接收输入。
+type sessionAgentRequested struct {
+	request SetSessionAgentRequest
+	reply   chan sessionAgentReply
+}
+type sessionAgentReply struct {
+	record defs.Session
+	err    error
+}
+
+// sessionAgentReady 是单个实例启动或回滚结束的结果。
+type sessionAgentReady struct {
+	reply    chan error
+	id       defs.SessionID
+	instance session.Session
+}
+
+// sessionInputRequested 统一用户输入、Agent 来信和任务结果的投递顺序。
+type sessionInputRequested struct {
+	ctx    context.Context
+	id     defs.SessionID
+	input  *session.SessionInput
+	action *SendMessageParam
+	reply  chan sessionInputReply
+}
+type sessionInputReply struct {
+	id  defs.ItemID
+	err error
+}
+
+// sessionExecution 只管理单个运行实例的取消、退出和换岗期间的启停。
+type sessionExecution struct {
+	cancel    context.CancelCauseFunc
+	done      chan struct{}
+	replacing atomic.Bool
+}
+
+// sessionHandoffHistory 仅在前任历史仍可见时持有其只读内存库。
+type sessionHandoffHistory struct {
+	query   dao.Query
+	close   func() error
+	summary string
 }

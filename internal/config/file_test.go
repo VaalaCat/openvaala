@@ -21,7 +21,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/mcpclient"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/skill"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
 func TestSetSkillDisabled(t *testing.T) {
@@ -1930,20 +1930,20 @@ func TestSaveWorldSettings(t *testing.T) {
 			settings.Node.Name, settings.Node.Domain, settings.Node.ServerURL = "forged", "forged", "forged"
 			settings.Server.Domain = "updated"
 			settings.Server.IsDatabaseCreated = true
-			var join *worldserver.RegisterNodeResponse
+			var join *worldprotocol.RegisterNodeResponse
 			wantError := ""
 			switch mode {
 			case "join":
-				join = &worldserver.RegisterNodeResponse{NodeName: "two", Domain: "new.example"}
+				join = &worldprotocol.RegisterNodeResponse{NodeName: "two", Domain: "new.example"}
 				settings.Node.Enabled = true
 			case "unknown default":
 				settings.Node.DefaultTarget = "unknown"
 				wantError = "unknown agent unknown in world settings"
 			case "unknown target":
-				settings.Node.AdvertiseTargets = []worldserver.AdvertisedTarget{{Name: "missing", Visibility: "domain"}}
+				settings.Node.AdvertiseTargets = []worldprotocol.AdvertisedTarget{{Name: "missing", Visibility: "domain"}}
 				wantError = "unknown agent missing in world settings"
 			case "invalid visibility":
-				settings.Node.AdvertiseTargets = []worldserver.AdvertisedTarget{{Name: "default", Visibility: "private"}}
+				settings.Node.AdvertiseTargets = []worldprotocol.AdvertisedTarget{{Name: "default", Visibility: "private"}}
 				wantError = "invalid exposed world target"
 			}
 			update, err := files.PrepareWorldSettings(settings, join != nil)

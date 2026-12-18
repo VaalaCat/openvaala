@@ -4590,3 +4590,37 @@ func TestWorldRelaySettings(t *testing.T) {
 		})
 	}
 }
+
+// TestConfigModelDefinitionsReasoningRejectionKeywords 检查两级关键词按顺序合并，且不影响其他模型。
+func TestConfigModelDefinitionsReasoningRejectionKeywords(t *testing.T) {
+	for _, tt := range []struct {
+		name, provider, model string
+		modelWant, otherWant  []string
+	}{
+		{"omitted", "", "", nil, nil},
+		{"provider", "clear_reasoning_on_errors: [-4003]\n", "", []string{"-4003"}, []string{"-4003"}},
+		{"model", "", "    clear_reasoning_on_errors: [cannot decode reasoning]\n", []string{"cannot decode reasoning"}, nil},
+		{"both", "clear_reasoning_on_errors: [-4003]\n", "    clear_reasoning_on_errors: [cannot decode reasoning]\n", []string{"-4003", "cannot decode reasoning"}, []string{"-4003"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			directory := writeDefinitionConfig(t)
+			body := "id: local\nbase_url: https://example.com\n" + tt.provider + "models:\n  MyModel:\n    upstream_model: first\n" + tt.model + "  other: {}\n"
+			if err := os.WriteFile(filepath.Join(directory, "models", "local.yaml"), []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.LoadConfig(&config.LoadConfigOpt{Home: directory, Path: filepath.Join(directory, "config.yaml")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			keywords := map[string][]string{}
+			for _, m := range cfg.GetModels() {
+				if m.Ref.ProviderID == "local" {
+					keywords[m.Ref.ModelID] = m.ClearReasoningOnErrors
+				}
+			}
+			if len(keywords) != 2 || !slices.Equal(keywords["MyModel"], tt.modelWant) || !slices.Equal(keywords["other"], tt.otherWant) {
+				t.Fatalf("keywords = %v, want %v and %v", keywords, tt.modelWant, tt.otherWant)
+			}
+		})
+	}
+}

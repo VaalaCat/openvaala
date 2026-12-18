@@ -434,7 +434,7 @@ export function ProviderEditor({
                 >
                   <SelectTrigger
                     id="provider-protocol"
-                    className="w-full min-w-0 text-ui"
+                    className="w-full min-w-0"
                   >
                     <SelectValue className="truncate" />
                   </SelectTrigger>
@@ -444,7 +444,6 @@ export function ProviderEditor({
                         <SelectItem
                           key={each}
                           value={each}
-                          className="text-table"
                         >
                           {t(providerProtocolLabelKeys[each])}
                         </SelectItem>
@@ -776,7 +775,7 @@ export function ProviderEditor({
               >
                 <SelectTrigger
                   id="provider-default-model"
-                  className="w-full max-w-96 min-w-0 text-ui"
+                  className="w-full max-w-96 min-w-0"
                   aria-invalid={isDefaultModelRemoved || undefined}
                 >
                   <OverflowTooltip
@@ -790,7 +789,7 @@ export function ProviderEditor({
                       <SelectItem
                         key={option.value ?? "__default"}
                         value={option.value}
-                        className="text-table [&>span:first-child]:min-w-0 [&>span:first-child]:shrink"
+                        className="[&>span:first-child]:min-w-0 [&>span:first-child]:shrink"
                       >
                         <OverflowTooltip
                           render={<span className="min-w-0 truncate" />}
@@ -1303,7 +1302,7 @@ function ProviderFieldSelect({
       <Select value={value} items={options} onValueChange={onChange}>
         <SelectTrigger
           id={id}
-          className="w-full min-w-0 text-ui"
+          className="w-full min-w-0"
           aria-invalid={!!error}
         >
           <SelectValue className="truncate" />
@@ -1312,7 +1311,7 @@ function ProviderFieldSelect({
           <SelectGroup>
             {options.map((option) => (
               <SelectItem
-                className="text-table [&>span:first-child]:min-w-0 [&>span:first-child]:shrink"
+                className="[&>span:first-child]:min-w-0 [&>span:first-child]:shrink"
                 key={option.value ?? "__inherit"}
                 value={option.value}
               >

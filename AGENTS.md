@@ -89,3 +89,25 @@
 - 调用方直接使用 `SyncMap` 方法，不为单纯转发 `Load`、`Store`、`Delete` 新增短封装函数。
 - 能用多个 `SyncMap` 替换一个锁的场景，优先使用多个 `SyncMap`，不要为了少数边界情况增加锁的粒度。
 - 保持实现简洁，不为少见边界增加冗余抽象或防御代码。
+
+## UI 与设计系统
+
+以下通用视觉与交互原则适用于所有端（Web 与 Native）：
+
+- 嵌套圆角遵循同心圆角原则：内部元素贴近外框角（水平与垂直内边距均为 `d` 且 `d < R`）时，外圆角与内圆角满足 `R = r + d`（内圆角不低于最小可读圆角），不贴角的元素不硬套公式；Native 端统一通过 `Theme.ConcentricRadius` / `Theme.NestedRadius` 计算，不写死数字。
+- 所有带圆角高亮、悬停、按压或选中底框的文字和选项控件必须保留对称且充足的水平安全留白（按内容到实际底框边缘计算），禁止将水平内边距清零导致常态正常、展开或按压时底框切字。
+- 同类操作图标必须统一视觉尺寸、描边粗细、状态色与点击热区；触控端同一竖列的操作按钮共用同宽点击槽位与右边距，保证竖向中心对齐。
+- 避免白卡内再套重边框输入框或卡片套卡片的框套框；子面板（浏览器、文件、工具卡片、终端等）按实际可用宽度自动收起低频操作，不靠设备类型硬猜布局。
+
+Web 菜单与选择控件的字号由 `www/src/components/ui/` 的默认文字角色统一提供（选项与触发值 `text-ui`，分组标题与快捷键 `text-caption`），业务调用点不重复声明或覆写常规字号，仅等宽代码等明确特例（如 `text-code`）允许覆写。
+
+Native UI（`mygo-kit` + `internal/app`）额外遵守：
+
+- 通用配色、字号阶梯、触控/桌面尺寸、图标按钮、列表行、表单行与浮层起点均由 `mygo-kit` 统一提供；业务层不得在 `mygo-kit` 组件返回值上继续 `.Style()` 覆写字号、字重、高度、圆角或颜色，也不得硬写裸像素尺寸和 `RGBA` 颜色。
+- 业务层不写散落的 `if t.Touch` 样式分支；设备密度由 `mygo-kit` 主题一次算完，布局差异按可用宽度（窄屏/宽屏）交给 `Workspace` 与响应式容器处理。
+- 纯图标按钮统一使用 `mygo-kit` 图标按钮入口（按档位选型，统一热区、居中对齐、响应式选中与独立角标），禁止用 `GhostButton` / `ButtonBase` 自拼图标按钮或业务层手改宽高、圆角与背景；表单由 `FormRow` 按控件类型自动排布。
+- `internal/app` 不直接使用 `ui.Overlay`、`ui.PopoverBase`、`ui.DialogBase`、`ui/mobile` 或 `kit.StylePopupPanel`；仅 `browser_selection.go` 的网页框选高亮可用 `ui.Overlay`。弹层开关使用长期 `*ui.Signal[bool]` 直接传给 Kit，禁止外套 `ui.Show`。
+- 业务层不手写 `ui.Animation`、`ui.Transition`、`ui.NewAnimated` 或 `ui.ContentTransition`，动效统一使用 Kit 提供的组件和主题预设。
+- 面板标题、表单与列表行只用 `SheetSection`、`FormRow`、`SheetItem`，不手插行间距占位。列表行尾操作统一通过 `ListRowOpt.Buttons` 提供，`Trailing` 只放文字或徽标。
+- 弹层及其开关信号、带进出场动画的控件、Spinner 等有状态或动效组件必须挂在稳定作用域，禁止放进高频 `ui.Dynamic` 内；只在内部刷新变化的内容。
+- `ui.Dynamic` 只处理结构变化，优先用 `DynamicOn(结构键)`；数值变化用响应式属性。弹层、输入框、滚动区、动画和本地状态不得放在广播驱动的 `ui.Dynamic` 里；弹层的开关由所属对象持有。界面订阅按实体划分的细粒度信号，不新增全局脏信号。

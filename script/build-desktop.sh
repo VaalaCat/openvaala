@@ -95,8 +95,6 @@ if [[ ",$platforms," == *,darwin/* ]]; then
 fi
 
 # 5. 调用同版本 MyGo 构建工具，保留所有 CLI 命令并按平台打包。
-mygo_version=$(go list -m -f '{{.Version}}' github.com/egoist/mygo)
-[[ "$mygo_version" == v0.7.3 ]] || fail "MyGo 版本必须为 v0.7.3，实际为 $mygo_version"
 app_version=$(sed -nE 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' mygo.json)
 [[ "$app_version" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || fail 'mygo.json 中的 version 不是有效版本号'
 export MYGO_LDFLAGS="${MYGO_LDFLAGS:-} -X github.com/VaalaCat/openvaala/pkg/defs.buildVersion=$app_version"
@@ -113,7 +111,7 @@ if [[ "$(go env GOHOSTOS)" != darwin ]]; then
 fi
 if "$skip_dmg"; then args+=(-skip-dmg); fi
 if "$skip_notarize"; then args+=(-skip-notarize); fi
-CGO_ENABLED=0 go run "github.com/egoist/mygo/cmd/mygo@$mygo_version" "${args[@]}"
+CGO_ENABLED=0 go run "github.com/VaalaCat/mygo/cmd/mygo" "${args[@]}"
 
 # 6. 列出实际构建位置，不将交叉编译计为目标系统实机验收。
 printf '构建产物: %s\n' "$output_dir"

@@ -1,6 +1,37 @@
+import { atom } from "nanostores"
+import {
+  isOpenVaalaAppHost,
+  subscribeAppState,
+  setAppPreference,
+} from "./api/app-bridge"
 import { persistentAtom } from "@nanostores/persistent"
 import type { Conversation, Project } from "./api/protocol.gen"
 import { getConversationWorkLocation } from "./work-location"
+
+export type LinkOpenBehavior = "ask" | "system" | "workspace"
+
+// 对话里的网页链接按本机偏好打开，未设置时每次询问。
+export const $linkOpenBehavior = isOpenVaalaAppHost()
+  ? atom<LinkOpenBehavior>("ask")
+  : persistentAtom<LinkOpenBehavior>("openvaala.linkOpenBehavior", "ask", {
+      encode: (value) => value,
+      decode: (value) =>
+        value === "system" || value === "workspace" ? value : "ask",
+    })
+
+if (isOpenVaalaAppHost()) {
+  subscribeAppState(({ linkOpenBehavior }) =>
+    $linkOpenBehavior.set(
+      linkOpenBehavior === "system" || linkOpenBehavior === "workspace"
+        ? linkOpenBehavior
+        : "ask"
+    )
+  )
+  $linkOpenBehavior.listen(
+    (linkOpenBehavior) =>
+      void setAppPreference({ linkOpenBehavior }).catch(console.error)
+  )
+}
 
 export type ConversationListView = "directory" | "time"
 

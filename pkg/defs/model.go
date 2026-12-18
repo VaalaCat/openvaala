@@ -86,8 +86,9 @@ type ModelDefinition struct {
 	// MergeMessageRoles 是发送前需要合并相邻同角色消息的角色；为空表示不合并。
 	MergeMessageRoles []llmkit.Role `json:"merge_message_roles,omitempty"`
 	// ReasoningContext 是请求要求保留的思考上下文；为空表示请求不发送，服务端按默认处理，只用于 openai-responses 协议。
-	ReasoningContext llmkit.ReasoningContext `json:"reasoning_context,omitempty"`
-	Capabilities     ModelCapabilities       `json:"capabilities"`
+	ReasoningContext       llmkit.ReasoningContext `json:"reasoning_context,omitempty"`
+	Capabilities           ModelCapabilities       `json:"capabilities"`
+	ClearReasoningOnErrors []string                `json:"clear_reasoning_on_errors,omitempty"`
 }
 
 // ModelInput 是模型能接收的一种输入。
@@ -162,10 +163,11 @@ func (model *ModelDefinition) Clone() *ModelDefinition {
 		}
 		cloned.Target = &target
 	}
-	// 2. 复制推理强度、合并角色和输入能力列表。
+	// 2. 复制推理强度、合并角色、输入能力和拒收关键词列表。
 	cloned.ReasoningEfforts = slices.Clone(model.ReasoningEfforts)
 	cloned.MergeMessageRoles = slices.Clone(model.MergeMessageRoles)
 	cloned.Capabilities.Input = slices.Clone(model.Capabilities.Input)
+	cloned.ClearReasoningOnErrors = slices.Clone(model.ClearReasoningOnErrors)
 	return &cloned
 }
 

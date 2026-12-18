@@ -1,0 +1,319 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import type { AppBootstrap } from "./app-bridge"
+import { ProtocolVersion } from "./protocol.gen"
+
+const local = {
+  id: "local",
+  url: "ws://127.0.0.1/api/v1/openvaala",
+  proxyBase: "http://127.0.0.1:3010/_app/secret/local",
+  isLocal: true,
+}
+const remote = {
+  id: "remote",
+  name: "Office",
+  url: "wss://office.example/api/v1/openvaala",
+  proxyBase: "http://127.0.0.1:3010/_app/secret/remote",
+  hidden: true,
+}
+const bootstrap: AppBootstrap = {
+  platform: "mobile",
+  uiMode: "webview",
+  language: "en",
+  theme: "dark",
+  linkOpenBehavior: "system",
+  activeServerId: "local",
+  servers: [local, remote],
+}
+
+test("standalone pages keep original HTTP addresses and have no host IPC", async () => {
+  const bridge = await import("./app-bridge.ts?standalone" as string)
+  assert.equal(bridge.isOpenVaalaAppHost(), false)
+  assert.equal(bridge.$appBootstrapStatus.get(), "standalone")
+  assert.equal(await bridge.getAppBootstrap(), undefined)
+  const url = new URL("https://office.example/world/v1/relay/instances")
+  assert.equal(bridge.getAppRequestURL(url), url)
+  await bridge.setAppPreference({ uiMode: "native" })
+})
+
+test("MyGo bootstrap, profile changes and runtime requests share the host state", async (t) => {
+  // 1. 在第一次读取网页档案之前注入 MyGo。
+  const calls: unknown[][] = []
+  let testResult: { ok: boolean; authError?: boolean; error?: string } = {
+    ok: true,
+  }
+  let emit!: (state: AppBootstrap) => void
+  const mygo = {
+    async call(method: string, ...args: unknown[]) {
+      calls.push([method, ...args])
+      if (method === "openvaalaApp.GetBootstrap") return bootstrap
+      if (method === "openvaalaApp.TestServer") return testResult
+    },
+    on(name: string, listener: typeof emit) {
+      assert.equal(name, "openvaala:app-state")
+      emit = listener
+      return () => {}
+    },
+  }
+  Object.defineProperty(globalThis, "window", {
+    value: Object.assign(new EventTarget(), { mygo }),
+    configurable: true,
+  })
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "window")
+  })
+  const originalParse = Object.getOwnPropertyDescriptor(URL, "parse")
+  Reflect.deleteProperty(URL, "parse")
+  t.after(() => {
+    if (originalParse) Object.defineProperty(URL, "parse", originalParse)
+  })
+  const bridge = await import("./app-bridge")
+  const servers = await import("./servers")
+  assert.equal(bridge.isOpenVaalaAppHost(), true)
+  assert.equal(
+    servers.getPageServerURL({ protocol: "https:", host: "mygo.localhost" }),
+    local.url
+  )
+  assert.equal(servers.$activeServerURL.get(), local.url)
+  assert.deepEqual(servers.$hiddenSidebarServers.get(), [remote.url])
+  assert.equal(servers.$servers.get()[1].url, remote.url)
+  assert.equal(bridge.getAppProxyBase("remote"), remote.proxyBase)
+  for (const path of [
+    "/api/v1/openvaala",
+    "/world/v1/admin/nodes",
+    "/world/v1/relay/instances",
+    "/future/file?q=x%2Fy",
+  ]) {
+    assert.equal(
+      bridge.getAppRequestURL(new URL("https://office.example" + path)).href,
+      remote.proxyBase + path
+    )
+  }
+  // 2. 代理换端口时只更新本地状态，不反向保存。
+  const changed = {
+    ...bootstrap,
+    servers: [
+      { ...local, proxyBase: local.proxyBase.replace("3010", "5010") },
+      remote,
+    ],
+  }
+  emit(changed)
+  await Promise.resolve()
+  assert.deepEqual(calls, [["openvaalaApp.GetBootstrap"]])
+  assert.equal(bridge.getAppProxyBase(local.url), changed.servers[0].proxyBase)
+  servers.setSidebarServerVisible(remote.url, true)
+  servers.setActiveServerURL(remote.url, local.url)
+  await Promise.resolve()
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls[1].slice(0, 2), ["openvaalaApp.SaveServers", "remote"])
+  assert.ok(!JSON.stringify(calls[1]).includes("secret"))
+  await bridge.setAppPreference({ uiMode: "native" })
+  await bridge.setAppActiveConversation("remote", "c1")
+  assert.deepEqual(calls.slice(-2), [
+    ["openvaalaApp.SetPreference", { uiMode: "native" }],
+    ["openvaalaApp.SetActiveConversation", "remote", "c1"],
+  ])
+  // 3. 新建档案带新凭据，后续修改、删除只沿用档案 ID。
+  const added = servers.upsertServer({
+    url: "ws://new.example",
+    token: "new-token",
+  })!
+  await Promise.resolve()
+  const newID = servers.$servers
+    .get()
+    .find((entry) => entry.url === added)?.serverID
+  assert.ok(newID)
+  assert.match(newID, /^[a-f0-9-]{36}$/)
+  assert.ok(JSON.stringify(calls.at(-1)).includes("new-token"))
+  servers.upsertServer({
+    previousURL: added,
+    url: added,
+    token: "",
+    name: "renamed",
+  })
+  await Promise.resolve()
+  assert.equal(
+    servers.$servers.get().find((entry) => entry.name === "renamed")?.serverID,
+    newID
+  )
+  assert.ok(!JSON.stringify(calls.at(-1)).includes("new-token"))
+  servers.removeServer(added)
+  await Promise.resolve()
+  assert.ok(!JSON.stringify(calls.at(-1)).includes(newID))
+  // 4. World 管理请求保留指定的管理 Token，不使用 Runtime 凭据。
+  const admin = await import("./world-admin")
+  const fetchMock = t.mock.method(globalThis, "fetch", async () =>
+    Response.json([])
+  )
+  await admin.getWorldAdminNodes(
+    admin.externalWorldAdmin("https://office.example", "admin-token"),
+    new AbortController().signal
+  )
+  const [requestURL, options] = fetchMock.mock.calls[0].arguments
+  assert.equal(String(requestURL), remote.proxyBase + "/world/v1/admin/nodes")
+  assert.equal(
+    new Headers(options?.headers).get("Authorization"),
+    "Bearer admin-token"
+  )
+  // 5. 真实 ServerConnection 通过回环 WebSocket 握手和分发二进制帧。
+  const { ServerConnection } = await import("./server-connection")
+  const original = globalThis.WebSocket
+  const sockets: Socket[] = []
+  class Socket {
+    url: string
+    binaryType = ""
+    onopen?: () => void
+    onmessage?: (e: MessageEvent) => void
+    sent: string[] = []
+    constructor(url: string) {
+      this.url = url
+      sockets.push(this)
+    }
+    send(value: string) {
+      this.sent.push(value)
+    }
+    close() {}
+  }
+  Object.defineProperty(globalThis, "WebSocket", {
+    value: Socket,
+    configurable: true,
+  })
+  t.after(() =>
+    Object.defineProperty(globalThis, "WebSocket", {
+      value: original,
+      configurable: true,
+    })
+  )
+  const connection = new ServerConnection(servers.$servers.get()[0])
+  const stop = connection.run()
+  const socket = sockets[0]
+  t.after(stop)
+  assert.equal(
+    socket.url,
+    "ws://127.0.0.1:5010/_app/secret/local/api/v1/openvaala"
+  )
+  assert.equal(socket.binaryType, "arraybuffer")
+  socket.onopen?.()
+  const reply = (result: unknown) =>
+    socket.onmessage?.(
+      new MessageEvent("message", {
+        data: JSON.stringify({
+          id: JSON.parse(socket.sent.at(-1)!).id,
+          result,
+        }),
+      })
+    )
+  reply({ server_id: "runtime-identity", protocol_version: ProtocolVersion })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(connection.getServerID(), "local")
+  let seq = 0
+  connection.listenBrowserFrames((id, image) => {
+    assert.equal(id, "a1")
+    seq = image.seq
+  })
+  const attached = connection.call("browser/attach", {
+    conversation_id: "c1",
+    executor_id: "local",
+    session_name: "preview",
+  })
+  reply({ attachment_id: "a1", stream_id: 1 })
+  await attached
+  const meta = new TextEncoder().encode('{"seq":7,"metadata":{}}')
+  socket.onmessage?.(
+    new MessageEvent("message", {
+      data: Uint8Array.of(
+        1,
+        5,
+        0,
+        1,
+        0,
+        0,
+        0,
+        1,
+        0,
+        meta.length,
+        ...meta,
+        255,
+        216,
+        255,
+        217
+      ).buffer,
+    })
+  )
+  assert.equal(seq, 7)
+  // 6. 测试新地址或替换凭据只走宿主临时连接，不写入已有档案。
+  for (const [url, token, result, expected] of [
+    ["ws://new.example/api/v1/openvaala", "first", { ok: true }, { ok: true }],
+    [
+      remote.url,
+      "replacement",
+      { ok: false, authError: true },
+      { ok: false, reason: "unauthorized" },
+    ],
+    [
+      remote.url,
+      "",
+      { ok: false, error: "offline" },
+      { ok: false, reason: "unreachable", detail: "offline" },
+    ],
+  ] as const) {
+    testResult = result
+    const entry = servers.parseServerInput(url, token)
+    assert.ok(entry.ok)
+    assert.deepEqual(await servers.testServerConnection(entry), expected)
+    assert.deepEqual(calls.at(-1), [
+      "openvaalaApp.TestServer",
+      {
+        id: url === remote.url ? remote.id : undefined,
+        url,
+        token: token || undefined,
+        publicKey: undefined,
+      },
+    ])
+  }
+  assert.equal(sockets.length, 1)
+})
+
+test("host marker waits for late IPC and retries the first rejected bootstrap", async (t) => {
+  // 1. 页面头已由宿主标记，桥接在模块加载之后才注入。
+  const page = {}
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: page,
+  })
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: { querySelector: () => ({}) },
+  })
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "window")
+    Reflect.deleteProperty(globalThis, "document")
+  })
+  const bridge: typeof import("./app-bridge") = await import(
+    "./app-bridge.ts?late" as string
+  )
+  assert.equal(bridge.$appBootstrapStatus.get(), "loading")
+  let attempts = 0
+  let emit!: (state: AppBootstrap) => void
+  Object.assign(page, {
+    mygo: {
+      async call() {
+        if (++attempts === 1) throw new Error("not ready")
+        return bootstrap
+      },
+      on(name: string, listener: typeof emit) {
+        assert.equal(name, "openvaala:app-state")
+        emit = listener
+      },
+    },
+  })
+  // 2. 成功后继续监听宿主变更。
+  await new Promise<void>((resolve) =>
+    bridge.$appBootstrapStatus.listen((status) => {
+      if (status === "ready") resolve()
+    })
+  )
+  assert.equal(attempts, 2)
+  emit({ ...bootstrap, activeServerId: "remote" })
+  assert.equal(bridge.$appState.get()?.activeServerId, "remote")
+})

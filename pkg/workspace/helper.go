@@ -238,7 +238,7 @@ func getTerminalSize(rows, cols uint16) *pty.Winsize {
 }
 
 // getSSHProcessCommand 生成远端 bash 命令，记录命令进程组号。
-func getSSHProcessCommand(request *ProcessRequest, pgidPath string) string {
+func getSSHProcessCommand(request *ProcessRequest, pgidPath, browserSessionName string) string {
 	// 1. 引用工作目录、命令和进程组号文件路径。
 	directory := QuoteShellWord(request.Directory)
 	command := QuoteShellWord(request.Command)
@@ -260,6 +260,10 @@ func getSSHProcessCommand(request *ProcessRequest, pgidPath string) string {
 			"echo \"$pgid\" > " + pgidFile + "\n" +
 			"cd -- " + directory + " || exit 1\n" +
 			"exec bash -c " + command + "\n"
+	}
+	// 4. 给普通命令和终端脚本设置默认浏览器会话。
+	if browserSessionName != "" {
+		script = "export AGENT_BROWSER_SESSION=" + QuoteShellWord(browserSessionName) + "\n" + script
 	}
 	return getSSHBashCommand(script)
 }

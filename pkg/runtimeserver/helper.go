@@ -52,7 +52,18 @@ func getJSONRPCError(err error) *runtimeprotocol.JSONRPCError {
 	if errors.As(err, &protocolErr) {
 		return protocolErr
 	}
-	// 2. Executor 设置无效和分叉截取点错误用 -32602，Session 忙用 -32001，对话、Session 或终端不存在分别用 -32002、-32003、-32004。
+	// 2. 浏览器错误仅返回预定义文本。
+	for _, target := range []error{runtime.ErrInvalidBrowserCoordinates, runtime.ErrInvalidBrowserSession, runtime.ErrInvalidBrowserTabID, runtime.ErrInvalidBrowserURL, runtime.ErrInvalidBrowserAction, runtime.ErrInvalidBrowserViewport, runtime.ErrInvalidBrowserConfig, runtime.ErrInvalidBrowserExecutor, runtime.ErrInvalidBrowserConversationID} {
+		if errors.Is(err, target) {
+			return newJSONRPCError(runtimeprotocol.ErrorCodeInvalidParams, target.Error())
+		}
+	}
+	for _, target := range []error{runtime.ErrBrowserElementNotFound, runtime.ErrBrowserInSubframe, runtime.ErrBrowserUnavailable, runtime.ErrBrowserNotExecutable, runtime.ErrUnsupportedBrowserResponse, runtime.ErrBrowserSessionNotFound, runtime.ErrBrowserStreamUnavailable, runtime.ErrBrowserCommandFailed, runtime.ErrBrowserOperationTimedOut, runtime.ErrBrowserExecutorUnavailable} {
+		if errors.Is(err, target) {
+			return newJSONRPCError(runtimeprotocol.ErrorCodeRuntime, target.Error())
+		}
+	}
+	// 3. 将其余已知业务错误映射到对应错误码。
 	switch {
 	case errors.Is(err, conversation.ErrInvalidExecutorSettings),
 		errors.Is(err, conversation.ErrForkBoundaryConflict),
@@ -69,7 +80,7 @@ func getJSONRPCError(err error) *runtimeprotocol.JSONRPCError {
 	case errors.Is(err, terminal.ErrTerminalNotFound):
 		return newJSONRPCError(runtimeprotocol.ErrorCodeTerminalNotFound, "terminal not found")
 	}
-	// 3. 其余错误用 -32000。
+	// 4. 其余错误用 -32000。
 	return newJSONRPCError(runtimeprotocol.ErrorCodeRuntime, err.Error())
 }
 

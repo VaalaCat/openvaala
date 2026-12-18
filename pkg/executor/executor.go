@@ -2,6 +2,9 @@ package executor
 
 import (
 	"context"
+	"os"
+	"slices"
+	"strings"
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
@@ -35,6 +38,8 @@ type NewWorkspaceRequest struct {
 	RootDirectory string
 	// Environment 是客户端的环境变量，格式同 os.Environ，只有 local 用；nil 时继承 serve 进程。
 	Environment []string
+	// BrowserSessionName 是本机和 SSH 命令共用的默认浏览器会话名。
+	BrowserSessionName string
 	// MemoryProjectName 是 memory 工作区的项目记忆目录，相对记忆根目录。
 	MemoryProjectName string
 }
@@ -74,8 +79,21 @@ func (e *localExecutorImpl) GetDefinition() *defs.ExecutorDefinition {
 
 // NewWorkspace 以请求的根目录和命令环境变量打开本机工作区。
 func (e *localExecutorImpl) NewWorkspace(ctx context.Context, request *NewWorkspaceRequest) (workspace.Workspace, error) {
-	// 1. 创建本机工作区。
-	return workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(request.RootDirectory).WithEnvironment(request.Environment))
+	// 1. 有默认浏览器会话时，在独立环境里替换同名变量。
+	environment := request.Environment
+	if request.BrowserSessionName != "" {
+		if environment == nil {
+			environment = os.Environ()
+		} else {
+			environment = slices.Clone(environment)
+		}
+		environment = slices.DeleteFunc(environment, func(variable string) bool { return strings.HasPrefix(variable, "AGENT_BROWSER_SESSION=") })
+		environment = append(environment, "AGENT_BROWSER_SESSION="+request.BrowserSessionName)
+	}
+	// 2. 用命令环境创建本机工作区。
+	opt := workspace.NewLocalWorkspaceOpt(request.RootDirectory).WithEnvironment(environment)
+	opt.DisableLocalExec = e.definition.DisableLocalExec
+	return workspace.NewLocalWorkspace(opt)
 }
 
 // SSHExecutorOpt 是 SSH Executor 的配置。
@@ -111,6 +129,7 @@ func (e *sshExecutorImpl) GetDefinition() *defs.ExecutorDefinition {
 func (e *sshExecutorImpl) NewWorkspace(ctx context.Context, request *NewWorkspaceRequest) (workspace.Workspace, error) {
 	// 1. 创建 SSH 工作区，遥测取自 ctx。
 	sshOpt := workspace.NewSSHWorkspaceOpt(request.RootDirectory, e.opt.Address, e.opt.IdentityFile)
+	sshOpt.BrowserSessionName = request.BrowserSessionName
 	sshOpt.Telemetry = telemetry.GetTelemetry(ctx)
 	return workspace.NewSSHWorkspace(sshOpt)
 }

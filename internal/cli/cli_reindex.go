@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"github.com/VaalaCat/openvaala/internal/config"
+	"github.com/VaalaCat/openvaala/internal/localruntime"
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/spf13/cobra"
 )
@@ -48,7 +49,7 @@ func runReindexCommand(ctx context.Context, dataDirectory string, stdout, stderr
 		err = errors.Join(err, unlock())
 	}()
 	// 2. 打开存储，返回时关闭。
-	opt, closeStorage, err := openStorage(dataDirectory)
+	opt, closeStorage, err := localruntime.OpenStorage(dataDirectory)
 	if err != nil {
 		return err
 	}

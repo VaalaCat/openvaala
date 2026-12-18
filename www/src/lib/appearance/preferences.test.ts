@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { defaultAppearance, parseAppearance } from "./preferences"
+import { useTestStorageEngine, setTestStorageKey } from "@nanostores/persistent"
+import { $browserStream } from "./preferences"
 
 for (const scenario of [
   { name: "broken JSON", saved: "{broken", expected: defaultAppearance },
@@ -70,5 +72,16 @@ for (const scenario of [
 ]) {
   test(`saved appearance: ${scenario.name}`, () => {
     assert.deepEqual(parseAppearance(scenario.saved), scenario.expected)
+  })
+}
+
+for (const [stored, quality, max_fps] of [
+  ["{broken", 85, 30],
+  ['{"quality":92,"max_fps":60}', 92, 60],
+] as const) {
+  test(`restores browser stream preferences from ${stored}`, () => {
+    useTestStorageEngine()
+    setTestStorageKey("openvaala.browserStream", stored)
+    assert.deepEqual($browserStream.get(), { quality, max_fps })
   })
 }

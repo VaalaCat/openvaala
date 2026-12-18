@@ -2441,7 +2441,7 @@ func (h *sessionHarness) waitModelStreaming(t *testing.T) {
 func requireFinished(t *testing.T, finished *session.SessionTurnFinished, inputs []defs.ItemID, status defs.TurnStatus) {
 	t.Helper()
 	// 1. 检查 TurnID 非空、inputs 不为 nil 时输入一致、终态一致；completed 时不能带错误。
-	if finished.TurnID == "" || (inputs != nil && !slices.Equal(finished.InputItemIDs, inputs)) || finished.Status != status {
+	if finished.TurnID == "" || (inputs != nil && !slices.Equal(defs.GetItemIDs(finished.InputItems), inputs)) || finished.Status != status {
 		t.Fatalf("finished = %+v, want inputs %v and status %q", finished, inputs, status)
 	}
 	if status == defs.TurnStatusCompleted && finished.Err != nil {
@@ -3289,7 +3289,7 @@ func TestSessionCompactContext(t *testing.T) {
 				}
 				finished := h.nextTurnFinished(t)
 				requireFinished(t, finished, nil, defs.TurnStatusCompleted)
-				if finished.TurnID != turnID || len(finished.InputItemIDs) != 0 || len(finished.Outputs) != 0 {
+				if finished.TurnID != turnID || len(finished.InputItems) != 0 || len(finished.Outputs) != 0 {
 					t.Fatalf("finished = %+v, want no input and no output for Turn %s", finished, turnID)
 				}
 				if count := h.model.count.Load(); count != 0 {
@@ -3346,7 +3346,7 @@ func TestSessionCompactContext(t *testing.T) {
 				}
 				finished := h.nextTurnFinished(t)
 				requireFinished(t, finished, nil, defs.TurnStatusCompleted)
-				if len(finished.InputItemIDs) != 0 || len(finished.Outputs) != 1 || finished.Outputs[0].Kind != defs.ItemContextSummary {
+				if len(finished.InputItems) != 0 || len(finished.Outputs) != 1 || finished.Outputs[0].Kind != defs.ItemContextSummary {
 					t.Fatalf("finished = %+v, want only a context summary output", finished)
 				}
 

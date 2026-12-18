@@ -140,8 +140,8 @@ type SessionTurnFinished struct {
 	// Usage 是后端在轮结束时报告的总用量；原生会话逐次发布模型调用用量。
 	Usage  defs.TokenUsage
 	TurnID defs.TurnID
-	// InputItemIDs 是本轮读入的全部输入，包括补充输入。
-	InputItemIDs []defs.ItemID
+	// InputItems 是本轮读入的全部输入，包括补充输入。
+	InputItems []*defs.Item
 	// Status 是本轮的终态，只在终态已保存时填写。
 	Status defs.TurnStatus
 	// Outputs 是本轮的输出 Item。
@@ -359,3 +359,16 @@ type SessionInboxOpt struct {
 	Query          dao.Query
 	Mutation       dao.Mutation
 }
+
+// agentPauseRequested 由对话在停用旧实例或启用新实例时提交。
+type agentPauseRequested struct {
+	pause bool
+	reply chan error
+}
+
+func (agentPauseRequested) isSessionRequest() {}
+
+// SessionAgentDelivered 表示外部驱动已收到新 Agent 首轮，切换已提交。
+type SessionAgentDelivered struct{ LastSavedOrdinal int64 }
+
+func (*SessionAgentDelivered) isSessionEvent() {}

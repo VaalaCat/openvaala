@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -34,7 +35,7 @@ func TestDialPeerRelayCandidates(t *testing.T) {
 			var instances []string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/world/v1/relay/instances" {
-					_ = json.NewEncoder(w).Encode(worldserver.RelayInstancesResult{Instances: instances})
+					_ = json.NewEncoder(w).Encode(worldprotocol.RelayInstancesResult{Instances: instances})
 					return
 				}
 				if !tc.winner {
@@ -63,7 +64,7 @@ func TestDialPeerRelayCandidates(t *testing.T) {
 			}))
 			defer server.Close()
 			instances = []string{server.URL + "/a", server.URL + "/b"}
-			entries := worldserver.PeerEntries{Relays: []string{server.URL}}
+			entries := worldprotocol.PeerEntries{Relays: []string{server.URL}}
 			if !tc.winner {
 				entries.DirectURLs = []string{server.URL + "/direct"}
 			}
@@ -133,11 +134,11 @@ func TestRelayAttachmentHeartbeat(t *testing.T) {
 					return
 				}
 				defer socket.CloseNow()
-				if writeControl(ctx, socket, worldserver.ControlTypeChallenge, worldserver.ChallengeMessage{Challenge: make([]byte, 32)}) != nil {
+				if writeControl(ctx, socket, worldprotocol.ControlTypeChallenge, worldprotocol.ChallengeMessage{Challenge: make([]byte, 32)}) != nil {
 					return
 				}
-				var proof worldserver.ControlEnvelope
-				if wsjson.Read(ctx, socket, &proof) != nil || writeControl(ctx, socket, worldserver.ControlTypeRelayAttached, nil) != nil {
+				var proof worldprotocol.ControlEnvelope
+				if wsjson.Read(ctx, socket, &proof) != nil || writeControl(ctx, socket, worldprotocol.ControlTypeRelayAttached, nil) != nil {
 					return
 				}
 				if number == 1 && tc.stalled {
@@ -225,7 +226,7 @@ func TestDialPeerHandshakeBudget(t *testing.T) {
 			t.Cleanup(endpoint.Close)
 			ctx, cancel := context.WithTimeout(t.Context(), tc.budget)
 			defer cancel()
-			ch, route, err := new(PeerDialer).DialPeer(ctx, RemoteAccessTarget{Name: "bob@home", PublicKey: peer.SignPublic, Entries: worldserver.PeerEntries{DirectURLs: []string{stall.URL}, Relays: []string{endpoint.URL}}}, nil, ChannelPurposeRPC)
+			ch, route, err := new(PeerDialer).DialPeer(ctx, RemoteAccessTarget{Name: "bob@home", PublicKey: peer.SignPublic, Entries: worldprotocol.PeerEntries{DirectURLs: []string{stall.URL}, Relays: []string{endpoint.URL}}}, nil, ChannelPurposeRPC)
 			if !tc.fallback {
 				if !errors.Is(err, context.DeadlineExceeded) || relay.Load() != 0 || route != (PeerRoute{}) {
 					t.Fatalf("dial=%v relays=%d route=%+v", err, relay.Load(), route)
@@ -274,7 +275,7 @@ func TestDialPeerCachesFailedRelayInstances(t *testing.T) {
 	t.Cleanup(endpoint.Close)
 	dialer := new(PeerDialer)
 	for range 2 {
-		ch, _, err := dialer.DialPeer(t.Context(), RemoteAccessTarget{Name: "bob@home", PublicKey: peer.SignPublic, Entries: worldserver.PeerEntries{Relays: []string{endpoint.URL}}}, nil, ChannelPurposeRPC)
+		ch, _, err := dialer.DialPeer(t.Context(), RemoteAccessTarget{Name: "bob@home", PublicKey: peer.SignPublic, Entries: worldprotocol.PeerEntries{Relays: []string{endpoint.URL}}}, nil, ChannelPurposeRPC)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -366,7 +367,7 @@ func TestRelayAttachmentRefresh(t *testing.T) {
 			return
 		}
 		if list := published.Load(); list != nil {
-			_ = json.NewEncoder(w).Encode(worldserver.RelayInstancesResult{Instances: *list})
+			_ = json.NewEncoder(w).Encode(worldprotocol.RelayInstancesResult{Instances: *list})
 		} else {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			select {

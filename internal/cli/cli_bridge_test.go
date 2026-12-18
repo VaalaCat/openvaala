@@ -19,7 +19,7 @@ import (
 	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/world"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
 func TestBridgeCLI(t *testing.T) {
@@ -160,7 +160,7 @@ func TestBridgeCLIJoinExternalTarget(t *testing.T) {
 			appendConfigText(t, path, "world:\n  server: {enabled: true, domain: example.test, admin_token: test-admin}\n")
 			serve := startTestServe(t, path, listen)
 			waitWorldHTTP(t, base+"/world/v1/healthz")
-			var ticket worldserver.CreateJoinTokenResponse
+			var ticket worldprotocol.CreateJoinTokenResponse
 			worldCommandResult(t, path, &ticket, "token", "create", "--server", base, "--admin-token", "test-admin", "--owner", "team", "--reusable")
 			worldCommandResult(t, path, nil, "join", ticket.Token, "--name", "sender")
 
@@ -216,7 +216,7 @@ func TestBridgeCLIJoinExternalTarget(t *testing.T) {
 			}
 			deadline := time.Now().Add(5 * time.Second)
 			for {
-				var peers struct{ Peers []worldserver.DirectoryNode }
+				var peers struct{ Peers []worldprotocol.DirectoryNode }
 				worldCommandResult(t, path, &peers, "peers")
 				online := false
 				for _, peer := range peers.Peers {

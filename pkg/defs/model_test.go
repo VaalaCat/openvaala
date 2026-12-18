@@ -199,9 +199,10 @@ func TestModelDefinitionClone(t *testing.T) {
 			APIKey:  "secret",
 			Headers: map[string][]string{"X-Key": {"v"}},
 		},
-		ReasoningEfforts:  []string{"low"},
-		MergeMessageRoles: []llmkit.Role{llmkit.RoleUser},
-		Capabilities:      defs.ModelCapabilities{Input: []defs.ModelInput{defs.ModelInputText}},
+		ClearReasoningOnErrors: []string{"-4003"},
+		ReasoningEfforts:       []string{"low"},
+		MergeMessageRoles:      []llmkit.Role{llmkit.RoleUser},
+		Capabilities:           defs.ModelCapabilities{Input: []defs.ModelInput{defs.ModelInputText}},
 	}
 	tests := []struct {
 		name  string
@@ -216,11 +217,12 @@ func TestModelDefinitionClone(t *testing.T) {
 					t.Fatalf("Clone() = %+v, want %+v", got, original)
 				}
 				got.Target.Headers["X-Key"][0] = "changed"
+				got.ClearReasoningOnErrors[0] = "changed"
 				got.ReasoningEfforts[0] = "changed"
 				got.MergeMessageRoles[0] = llmkit.RoleAssistant
 				got.Capabilities.Input[0] = defs.ModelInputImage
 				if original.Target.Headers["X-Key"][0] != "v" || original.ReasoningEfforts[0] != "low" || original.MergeMessageRoles[0] != llmkit.RoleUser ||
-					original.Capabilities.Input[0] != defs.ModelInputText {
+					original.Capabilities.Input[0] != defs.ModelInputText || original.ClearReasoningOnErrors[0] != "-4003" {
 					t.Fatal("Clone shares nested values with the original")
 				}
 			},

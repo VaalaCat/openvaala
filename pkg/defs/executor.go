@@ -20,4 +20,6 @@ type ExecutorDefinition struct {
 	// WorkspaceDirectory 是对话设置里没给目录时用的根目录：local 是 server.workspace_directory，
 	// 没配时是 serve 的启动目录；virtual 没配时是 /workspace。
 	WorkspaceDirectory string
+	// DisableLocalExec 是否禁止本机工作区启动子进程？
+	DisableLocalExec bool `json:"-"`
 }

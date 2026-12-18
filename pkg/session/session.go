@@ -23,12 +23,14 @@ import (
 
 // Session 接收输入、串行执行 Turn，管理本 Session 的补充输入和后台命令。
 type Session interface {
+	// SetAgentPaused 暂停空闲实例的开轮，或接管交接期间持久化的输入。
+	SetAgentPaused(ctx context.Context, pause bool) error
 	// GetID 返回 Session ID。
 	GetID() defs.SessionID
 	// Run 恢复本 Session 未完成的轮次后处理收件箱；停止服务时保留排队输入，等 Turn 和后台命令结束后返回。
 	// events 不能为 nil，调用方要一直读到它关闭；events 关闭时，其他方法已经按 Session 已停止处理。
 	Run(ctx context.Context, events chan<- SessionEvent) error
-	// HandleInput 接收输入并返回 ItemID，同一 InputID 在本次运行内只接收一次；哪个 Turn 处理了它，看 SessionTurnFinished.InputItemIDs。
+	// HandleInput 接收输入并返回 ItemID，同一 InputID 在本次运行内只接收一次；哪个 Turn 处理了它，看 SessionTurnFinished.InputItems。
 	// 输入无效、Session 已开始停止、所选模型不在目录里、选中的 Skill 读不出来或 idle_only 遇到活动 Turn 时返回错误，这条输入不排队；
 	// 重新选择模型后可以再提交。
 	HandleInput(ctx context.Context, input *SessionInput) (defs.ItemID, error)
@@ -85,7 +87,9 @@ type sessionImpl struct {
 	tasks sync.WaitGroup
 
 	// inbox 持有输入归属和待办，由 Session 的事件循环调用。
-	inbox *SessionInbox
+	inbox       *SessionInbox
+	agentPaused bool
+	agentChange *defs.AgentChange
 	// activeTurnID 是正在执行的 Turn，没有时为空。
 	activeTurnID defs.TurnID
 	// cancelActiveTurn 取消活动 Turn 的 ctx。
@@ -117,6 +121,12 @@ type sessionImpl struct {
 
 // SessionOpt 是创建 Session 用的配置：Session 记录、DAO、模型客户端、Agent 定义，以及 Conversation 交来的执行环境、工具、Skill 和 hook。
 type SessionOpt struct {
+	// ForkParent 是尚未写入原生日志的子会话来源。
+	ForkParent defs.SessionID
+	// AgentPaused 让新实例等对话完成交接后才开轮。
+	AgentPaused bool
+	// AgentChange 是首轮应写入的 Agent 变更。
+	AgentChange *defs.AgentChange
 	// Session 是持久化的 Session 记录。
 	Session  defs.Session
 	Query    dao.Query
@@ -191,7 +201,7 @@ func NewSession(opt *SessionOpt) (Session, error) {
 		return nil, err
 	}
 	return &sessionImpl{
-		inbox:           inbox,
+		inbox: inbox, agentPaused: opt.AgentPaused, agentChange: opt.AgentChange,
 		opt:             sessionOpt,
 		sessionTools:    sessionTools,
 		terminalManager: terminalManager,
@@ -269,6 +279,22 @@ func (s *sessionImpl) runEventLoop(ctx context.Context, events chan<- SessionEve
 		select {
 		case request := <-s.requests:
 			switch request := request.(type) {
+			case agentPauseRequested:
+				if request.pause && (s.stopReason != nil || s.activeTurnID != "" || s.inbox.HasTurnInputs() || len(s.pendingContextItems) > 0) {
+					request.reply <- ErrSessionBusy
+					continue
+				}
+				if !request.pause {
+					if err := s.inbox.Load(ctx); err != nil {
+						request.reply <- err
+						continue
+					}
+				}
+				s.agentPaused = request.pause
+				request.reply <- nil
+				if !s.agentPaused {
+					s.startNextTurn(ctx, events)
+				}
 			case inputRequested:
 				s.handleInputRequested(ctx, events, request)
 			case steerTakeRequested:
@@ -340,6 +366,15 @@ func (s *sessionImpl) HandleInput(ctx context.Context, input *SessionInput) (def
 	}
 	accepted := <-reply
 	return accepted.itemID, accepted.err
+}
+
+// SetAgentPaused 在事件循环中检查空闲状态并切换收件箱的使用权。
+func (s *sessionImpl) SetAgentPaused(ctx context.Context, pause bool) error {
+	reply := make(chan error, 1)
+	if err := s.sendRequest(ctx, agentPauseRequested{pause, reply}); err != nil {
+		return err
+	}
+	return <-reply
 }
 
 // GetStatus 查询执行状态和最近 Turn。
@@ -536,6 +571,10 @@ func (s *sessionImpl) sendRequest(ctx context.Context, request sessionRequest) e
 
 // handleAppendContextItemsRequested 把校验过的 Item 追加到待交给 Turn 的队列；已开始停止时拒收。
 func (s *sessionImpl) handleAppendContextItemsRequested(request appendContextItemsRequested) {
+	if s.agentPaused {
+		request.reply <- ErrSessionBusy
+		return
+	}
 	// 1. 已开始停止时拒收，否则按收到的顺序追加。
 	if s.stopReason != nil {
 		request.reply <- fmt.Errorf("session is stopping: %w", s.stopReason)
@@ -637,7 +676,7 @@ func (s *sessionImpl) handleCompactRequested(ctx context.Context, events chan<- 
 		request.reply <- compactAccepted{err: err}
 		return
 	}
-	if s.activeTurnID != "" || len(s.inbox.checkpoint.PendingUserInputs) > 0 {
+	if s.agentPaused || s.agentChange != nil || s.activeTurnID != "" || len(s.inbox.checkpoint.PendingUserInputs) > 0 {
 		request.reply <- compactAccepted{err: ErrSessionBusy}
 		return
 	}
@@ -779,7 +818,7 @@ func (s *sessionImpl) handleTurnFinished(ctx context.Context, events chan<- Sess
 // startNextTurn 从收件箱分配输入并启动普通 Turn。
 func (s *sessionImpl) startNextTurn(ctx context.Context, events chan<- SessionEvent) {
 	// 1. 空闲时分配新轮的输入；没有可投递批次时等待后续请求。
-	if s.stopReason != nil || ctx.Err() != nil || s.activeTurnID != "" {
+	if s.agentPaused || s.stopReason != nil || ctx.Err() != nil || s.activeTurnID != "" {
 		return
 	}
 	turnID := defs.NewTurnID()
@@ -854,6 +893,11 @@ func (s *sessionImpl) startTurn(ctx context.Context, events chan<- SessionEvent,
 			s.lastTurnExecutors = executor.GetTurnExecutors(turnOpt.Environments)
 			turnOpt.HookStartSource = s.pendingHookStartSource
 			turnOpt.ContextItems, s.pendingContextItems = s.pendingContextItems, nil
+			turnOpt.AgentChange, s.agentChange = s.agentChange, nil
+			turnOpt.ForkParent = s.opt.ForkParent
+			if turnOpt.AgentChange != nil {
+				turnOpt.PreviousContextUsage = nil
+			}
 		}
 		s.pendingHookStartSource = ""
 	}
@@ -903,7 +947,7 @@ func (s *sessionImpl) startTurn(ctx context.Context, events chan<- SessionEvent,
 		if result.Status != "" {
 			events <- &SessionTurnFinished{
 				TurnID:           turnID,
-				InputItemIDs:     result.InputItemIDs,
+				InputItems:       result.InputItems,
 				Status:           result.Status,
 				Outputs:          result.Outputs,
 				FinalModelCallID: result.FinalModelCallID,

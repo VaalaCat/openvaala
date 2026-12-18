@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 )
@@ -26,20 +27,20 @@ func TestWorldRelayAttachmentReplacement(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Cleanup(func() { s.CloseNow() })
-				purpose := ChallengeRelayAttach
+				purpose := worldprotocol.ChallengeRelayAttach
 				if path == "connect" {
-					purpose = ChallengeConnect
+					purpose = worldprotocol.ChallengeConnect
 				}
-				challenge := receiveWorldPayload[ChallengeMessage](t, s, ControlTypeChallenge)
+				challenge := receiveWorldPayload[worldprotocol.ChallengeMessage](t, s, worldprotocol.ControlTypeChallenge)
 				sendWorldProof(t, s, purpose, challenge.Challenge, id, key, time.Now().Unix())
-				readWorldControl(t, s, ControlTypeRelayAttached)
+				readWorldControl(t, s, worldprotocol.ControlTypeRelayAttached)
 				return s
 			}
 			first := attach(tc.first)
 			second := attach(tc.second)
 			if tc.first == "connect" {
-				writeWorldControl(t, first, ControlTypePing, nil)
-				readWorldControl(t, first, ControlTypePong)
+				writeWorldControl(t, first, worldprotocol.ControlTypePing, nil)
+				readWorldControl(t, first, worldprotocol.ControlTypePong)
 			} else {
 				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 				defer cancel()
@@ -52,7 +53,7 @@ func TestWorldRelayAttachmentReplacement(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer dial.CloseNow()
-			if got := receiveWorldPayload[RelayIncoming](t, second, ControlTypeRelayIncoming); got.ConnectionID == "" {
+			if got := receiveWorldPayload[worldprotocol.RelayIncoming](t, second, worldprotocol.ControlTypeRelayIncoming); got.ConnectionID == "" {
 				t.Fatal(got)
 			}
 		})

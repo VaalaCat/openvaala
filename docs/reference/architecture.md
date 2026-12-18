@@ -125,11 +125,11 @@ Configuration is a directory of YAML files (see [Configuration](../configuration
 
 | Path | What lives there |
 | --- | --- |
-| `cmd/openvaala`, `cmd/openvaala-desktop` | Entry points for the CLI and the desktop app |
+| `cmd/openvaala`, `cmd/openvaala-app` | Entry points for the CLI and the desktop app |
 | `internal/cli` | Commands, starting and finding the runtime server, the ACP adapter |
 | `internal/config` | Loading and validating configuration, plugins |
 | `internal/tui` | The terminal UI |
-| `internal/desktop` | The native desktop interface and the WebView window |
+| `internal/app` | The native desktop interface and the WebView window |
 | `internal/appserver` | The Codex app-server adapter |
 | `internal/modelcatalog` | The models.dev catalog used by provider setup |
 | `pkg/runtimeserver`, `pkg/runtimeprotocol` | The WebSocket server and its protocol types |

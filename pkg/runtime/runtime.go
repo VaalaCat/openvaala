@@ -40,6 +40,12 @@ import (
 // Runtime 保存共享定义和运行中的对话，按 ConversationID 处理对话操作与订阅。
 // 对话的装配、设置更新和客户端 MCP 登记在调用方 goroutine 里执行，运行表与定义只由 Runtime 事件循环修改。
 type Runtime interface {
+	// ListBrowserSessions 查询已打开对话中指定执行器的浏览器会话。
+	ListBrowserSessions(ctx context.Context, params *ListBrowserSessionsParams) (result *ListBrowserSessionsResult, err error)
+	// AttachBrowser 接入指定浏览器会话，按请求打开页面。
+	AttachBrowser(ctx context.Context, params *AttachBrowserParams) (attachment BrowserAttachment, err error)
+	// ControlBrowser 在指定执行器上执行浏览器操作。
+	ControlBrowser(ctx context.Context, params *ControlBrowserParams) (err error)
 	// GetAgentOptions 按定义和工作位置读取或刷新选项。
 	GetAgentOptions(context.Context, AgentOptionsRequest) (defs.ExternalOptions, error)
 	// ListExternalSessions 分页列举可导入会话。
@@ -162,6 +168,8 @@ type Runtime interface {
 	GetSkill(ctx context.Context, request *GetSkillsRequest, name, file string) (string, error)
 	// SetSessionModel 保存已打开对话中 Session 的模型和推理强度，下个 Turn 起生效，返回记录并推送运行信息；已保存但通知 Session 失败时，仍推送运行信息并返回记录和错误。
 	SetSessionModel(ctx context.Context, request *SetSessionModelRequest) (defs.Session, error)
+	// SetSessionAgent 保留身份并切换空闲会话的执行者。
+	SetSessionAgent(ctx context.Context, request *SetSessionAgentRequest) (defs.Session, error)
 
 	// ListSessions 分页读取对话内的 Session 记录。
 	ListSessions(ctx context.Context, request *dao.ListSessionsRequest) (storage.Page[defs.Session, dao.RecordCursor[defs.SessionID]], error)
@@ -1436,6 +1444,7 @@ func (r *runtimeImpl) SubscribeSession(ctx context.Context, request *SubscribeSe
 	return &SessionSubscription{
 		Restoring:        reply.restoring,
 		ExternalState:    reply.externalState,
+		HistorySource:    reply.historySource,
 		LastSavedOrdinal: reply.lastSavedOrdinal,
 		StreamingItems:   reply.streamingItems,
 		PendingInputs:    reply.pendingInputs,
@@ -1685,7 +1694,11 @@ func (r *runtimeImpl) newTerminalRequest(ctx context.Context, request *OpenTermi
 		directory = resolved
 	}
 	// 3. 以起始目录为根打开这个终端独占的工作区。
-	terminalWorkspace, err := selected.NewWorkspace(ctx, &executor.NewWorkspaceRequest{RootDirectory: directory, Environment: request.Environment})
+	terminalWorkspace, err := selected.NewWorkspace(ctx, &executor.NewWorkspaceRequest{
+		RootDirectory:      directory,
+		Environment:        request.Environment,
+		BrowserSessionName: request.ConversationID.GetBrowserSessionName(),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -2329,7 +2342,7 @@ func (r *runtimeImpl) getSessionDAO(ctx context.Context, conversationID defs.Con
 	if err != nil {
 		return nil, err
 	}
-	if record.External == nil {
+	if record.External == nil && record.AgentHandoff == nil {
 		query, _, _ := r.getConversationDAO(conversationID)
 		return query, nil
 	}
@@ -2456,7 +2469,7 @@ func (r *runtimeImpl) Exec(ctx context.Context, p *ExecutorExecRequest) (Executo
 			return result, err
 		}
 		var release func()
-		ws, ctx, release, err = run.conversation.BorrowExecutorWorkspace(ctx, p.ExecutorID)
+		ws, ctx, release, err = run.conversation.BorrowExecutorWorkspace(ctx, p.ExecutorID, false)
 		if err != nil {
 			return result, err
 		}
@@ -2501,4 +2514,18 @@ func (r *runtimeImpl) Exec(ctx context.Context, p *ExecutorExecRequest) (Executo
 		return result, ctx.Err()
 	}
 	return ExecutorExecResult{ExitCode: code, Stdout: stdout.String(), Stderr: stderr.String()}, err
+}
+
+// SetSessionAgent 在所属对话中切换单个会话，外部模型作为启动选项传入。
+func (r *runtimeImpl) SetSessionAgent(ctx context.Context, request *SetSessionAgentRequest) (defs.Session, error) {
+	running, err := r.getSessionConversation(ctx, request.ConversationID, request.SessionID)
+	if err != nil {
+		return defs.Session{}, err
+	}
+	p := conversation.SetSessionAgentRequest(*request)
+	if p.AgentName == p.Model.Ref.ProviderID {
+		resolved := resolveCreateModel(CreateConversationRequest{AgentName: p.AgentName, Model: p.Model, InitialOptions: p.InitialOptions}, r.definitions.Load().conversationDefinitions.Agents)
+		p.Model, p.InitialOptions = resolved.Model, resolved.InitialOptions
+	}
+	return running.conversation.SetSessionAgent(ctx, &p)
 }

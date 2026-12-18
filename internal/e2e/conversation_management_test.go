@@ -2,9 +2,11 @@ package e2e
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/color"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
+	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	vaalaruntime "github.com/VaalaCat/openvaala/pkg/runtime"
@@ -114,6 +117,98 @@ func TestConversationManagement(t *testing.T) {
 				if got, want := getLoggedItemKeys(f.listItems(t, sourceID, sourceRootID)), getLoggedItemKeys(sourceItems); !slices.Equal(got, want) {
 					t.Fatalf("source history after the fork =\n%s\nwant unchanged\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 				}
+			},
+		},
+		{
+			name: "sibling_messages",
+			run: func(t *testing.T, f *conversationManagementFixture) {
+				// 1. 父 Agent 派出两个任务，先让 B 完成首轮并向父方汇报。
+				source := f.openNewConversation(t)
+				source.startTurn(t, "委派两个任务")
+				f.model.next(t).reply <- e2eModelReply{tool: "spawn_agent", arguments: `{"task_name":"A","message":"询问编号"}`}
+				root, a := f.model.nextRootAndTask(t, "A")
+				root.reply <- e2eModelReply{tool: "spawn_agent", arguments: `{"task_name":"B","message":"准备编号"}`}
+				root, b := f.model.nextRootAndTask(t, "B")
+				root.reply <- e2eModelReply{text: "已委派"}
+				readTurnFinished(t, source, defs.TurnStatusCompleted)
+				b.reply <- e2eModelReply{text: "编号已备好"}
+				f.model.next(t).reply <- e2eModelReply{text: "准备完成"}
+				readTurnFinished(t, source, defs.TurnStatusCompleted)
+
+				// 2. A 查到 B，向空闲的 B 提问。B 收到兄弟来信并用 steer 回复。
+				aID, bID := a.header.Get("Session-Id"), b.header.Get("Session-Id")
+				a.reply <- e2eModelReply{tool: "list_agents", arguments: `{}`}
+				listed := f.model.next(t)
+				messages := getConversationMessageTexts(listed.body)
+				if got := messages[len(messages)-1]; got.role != "tool" || !strings.Contains(got.text, bID) {
+					t.Fatalf("A did not discover B %s: %+v", bID, got)
+				}
+				listed.reply <- e2eModelReply{tool: "send_message", arguments: fmt.Sprintf(`{"session_id":%q,"message":"编号是什么？"}`, bID)}
+				afterSend, question := f.model.nextRootAndTask(t, "B")
+				if question.header.Get("Session-Id") != bID || !strings.Contains(fmt.Sprint(question.body), "编号是什么？") || !strings.Contains(fmt.Sprint(question.body), "兄弟 Agent") {
+					t.Fatalf("B did not receive the question: %v", question.body)
+				}
+				question.reply <- e2eModelReply{tool: "send_message", arguments: fmt.Sprintf(`{"session_id":%q,"message":"编号是 4862","mode":"steer"}`, aID)}
+				afterReply := f.model.next(t)
+
+				// 3. A 无权中断 B，下一次模型请求同时读到 B 的答案。
+				afterSend.reply <- e2eModelReply{tool: "interrupt_agent", arguments: fmt.Sprintf(`{"session_id":%q}`, bID)}
+				answer := f.model.next(t)
+				if answer.header.Get("Session-Id") != aID || !strings.Contains(fmt.Sprint(answer.body), "编号是 4862") || !strings.Contains(fmt.Sprint(answer.body), "not a descendant") {
+					t.Fatalf("A did not receive the reply and interrupt denial: %v", answer.body)
+				}
+
+				// 4. B 仅收到兄弟来信，不再汇报；父 Agent 只收到 B 首轮和 A 最终两份汇报。
+				afterReply.reply <- e2eModelReply{text: "B 已回复"}
+				f.waitTurnsCompleted(t, source.conversation.ID, defs.SessionID(bID), 2)
+				answer.reply <- e2eModelReply{text: "A 已核对"}
+				notification := f.model.next(t)
+				messages = getConversationMessageTexts(notification.body)
+				last := messages[len(messages)-1].text
+				if notification.header.Get("Session-Id") != string(source.conversation.RootSessionID) || !strings.Contains(last, aID) || !strings.Contains(last, "A 已核对") {
+					t.Fatalf("unexpected report to parent: %s", last)
+				}
+				notification.reply <- e2eModelReply{text: "收到汇报"}
+				readTurnFinished(t, source, defs.TurnStatusCompleted)
+				var reports []string
+				for _, logged := range f.listItems(t, source.conversation.ID, source.conversation.RootSessionID) {
+					if msg := logged.Item.Message; msg != nil && msg.SubagentNotification != nil {
+						reports = append(reports, msg.From.ID)
+					}
+				}
+				if !slices.Equal(reports, []string{bID, aID}) {
+					t.Fatalf("reports=%v, want B then A", reports)
+				}
+
+				// 5. 再由 A 唤醒 B，父方中途补充要求；B 读到后照常汇报。
+				for _, input := range []struct {
+					from defs.SessionID
+					mode session.SessionInputMode
+					text string
+				}{
+					{defs.SessionID(aID), session.SessionInputModeNormal, "请再核对一次"},
+					{source.conversation.RootSessionID, session.SessionInputModeSteer, "核对完请汇报"},
+				} {
+					_, err := f.control.SendSession(t.Context(), &runtimeprotocol.SendSessionParams{CollaborationSource: runtimeprotocol.CollaborationSource{ConversationID: source.conversation.ID, SourceSessionID: input.from}, SendMessageParam: conversation.SendMessageParam{SessionID: defs.SessionID(bID), Mode: input.mode, Message: input.text}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if input.mode == session.SessionInputModeNormal {
+						question = f.model.next(t)
+					}
+				}
+				question.reply <- e2eModelReply{tool: "list_agents", arguments: `{}`}
+				mixed := f.model.next(t)
+				if mixed.header.Get("Session-Id") != bID || !strings.Contains(fmt.Sprint(mixed.body), "核对完请汇报") {
+					t.Fatalf("B missed parent steer: %v", mixed.body)
+				}
+				mixed.reply <- e2eModelReply{text: "B 再次核对完成"}
+				notification = f.model.next(t)
+				if notification.header.Get("Session-Id") != string(source.conversation.RootSessionID) || !strings.Contains(fmt.Sprint(notification.body), "B 再次核对完成") {
+					t.Fatalf("missing mixed-input report: %v", notification.body)
+				}
+				notification.reply <- e2eModelReply{text: "核对结束"}
+				readTurnFinished(t, source, defs.TurnStatusCompleted)
 			},
 		},
 		{
@@ -722,11 +817,25 @@ func getConversationMessageTexts(body map[string]any) []modelMessageText {
 	return slices.DeleteFunc(getModelMessageTexts(body), func(message modelMessageText) bool { return message.role == "system" })
 }
 
+// browserReferenceInput 生成网页引用和随引用一起提交的截图片段。
+func browserReferenceInput(t *testing.T) []*defs.Content {
+	t.Helper()
+	ref := &defs.ReferenceContent{
+		Source: defs.ReferenceSource{Kind: "browser_element", URI: "http://localhost:5173/settings", BrowserElement: &defs.BrowserElementLocation{
+			ExecutorID: "local", SessionName: "preview", Selector: "button#save", Component: "Settings > Button",
+		}},
+		Excerpt: "Save", Comment: "调整间距\n保留文字",
+	}
+	image := &defs.ImageContent{DataURL: "data:image/png;base64," + base64.StdEncoding.EncodeToString(newE2EPNG(t, color.White))}
+	return []*defs.Content{{Kind: defs.ContentReference, Reference: ref}, {Kind: defs.ContentImage, Image: image}}
+}
+
 func TestConversationReference(t *testing.T) {
 	f := newConversationManagementFixture(t, buildOpenVaala(t))
 	o := f.openNewConversation(t)
 	ref := &defs.ReferenceContent{Source: defs.ReferenceSource{Kind: "reply", ConversationID: o.conversation.ID, SessionID: o.conversation.RootSessionID, ItemID: "reply"}, Excerpt: "review_target", Comment: "why_this_line"}
-	id, err := o.client.SubmitInput(t.Context(), &runtimeclient.SubmitInputRequest{ConversationID: o.conversation.ID, Content: []*defs.Content{{Kind: defs.ContentReference, Reference: ref}}})
+	content := append(browserReferenceInput(t), &defs.Content{Kind: defs.ContentReference, Reference: ref})
+	id, err := o.client.SubmitInput(t.Context(), &runtimeclient.SubmitInputRequest{ConversationID: o.conversation.ID, Content: content})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -736,13 +845,20 @@ func TestConversationReference(t *testing.T) {
 	if !strings.Contains(fmt.Sprint(req.body), ref.ToText()) {
 		t.Fatalf("model did not receive reference: %v", req.body)
 	}
+	// 内置模型按输入顺序收到网页引用、截图和后续的回复引用。
+	messages := req.body["messages"].([]any)
+	parts := messages[len(messages)-1].(map[string]any)["content"].([]any)
+	index := slices.IndexFunc(parts, func(p any) bool { return strings.Contains(fmt.Sprint(p), content[0].Reference.ToText()) })
+	if index < 0 || index+2 >= len(parts) || !strings.Contains(fmt.Sprint(parts[index+1]), content[1].Image.DataURL) || !strings.Contains(fmt.Sprint(parts[index+2]), ref.ToText()) {
+		t.Fatalf("model got %v", parts)
+	}
 	f.stopServe(t)
 	f.startServe(t)
 	for _, logged := range f.listItems(t, o.conversation.ID, o.conversation.RootSessionID) {
 		if logged.Item.ID == id {
-			part := logged.Item.Message.Content[0]
-			if part.Reference == nil || part.Reference.ToText() != ref.ToText() {
-				t.Fatalf("stored reference: %+v", part)
+			got := logged.Item.Message.Content
+			if len(got) != 3 || got[0].Reference == nil || got[0].Reference.ToText() != content[0].Reference.ToText() || got[1].Image == nil || got[1].Image.DataURL != content[1].Image.DataURL || got[2].Reference == nil || got[2].Reference.ToText() != ref.ToText() {
+				t.Fatalf("stored content: %+v", got)
 			}
 			return
 		}

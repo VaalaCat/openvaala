@@ -1,3 +1,7 @@
+import { getSessionExecutorID } from "@/hooks/use-work-location"
+import { executorListOptions } from "@/lib/query/executor"
+import { conversationOptions } from "@/lib/query/conversation"
+import { getExecutorSubtitle } from "@/lib/work-location"
 import { useSearchParams } from "react-router"
 import {
   Tooltip,
@@ -95,7 +99,7 @@ export function WorkspaceTopBar({
         {/* 宽屏有标签栏，窄屏才用这个按钮拉起标签页列表 */}
         <Button
           variant="ghost"
-          className="shrink-0 gap-1 px-2 text-ui selection-value md:hidden"
+          className="selection-value shrink-0 gap-1 px-2 text-ui md:hidden"
           aria-label={t("workspace.tabs.open")}
           onClick={onOpenTabDrawer}
         >
@@ -203,6 +207,16 @@ function ConversationTabTitle({
     ? sync.getFollowedSessionID()
     : (sessionID ?? "")
   const sessionInfo = sessions[followedSessionID]
+  const record = useQuery(conversationOptions(connection, sync.conversationID))
+    .data?.conversation
+  // 外部会话可以绑定到不同机器，其余会话和输入框共用默认执行器。
+  const executors = useQuery(executorListOptions(connection)).data?.executors
+  const executorID = getSessionExecutorID(
+    sessionInfo?.session.external?.executor_id,
+    record?.executor_settings,
+    executors
+  )
+  const executor = executors?.find((item) => item.id === executorID)
   const pageTitle = isSubSession
     ? sessionInfo
       ? getSessionName(sessionInfo, rootName)
@@ -230,7 +244,8 @@ function ConversationTabTitle({
             },
           ]
         : undefined,
-    isSubSession || !isReady ? undefined : openRenameDialog
+    isSubSession || !isReady ? undefined : openRenameDialog,
+    getExecutorSubtitle(executor)
   )
   return (
     <>

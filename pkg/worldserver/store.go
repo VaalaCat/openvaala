@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/google/uuid"
 	"gorm.io/datatypes"
 	"gorm.io/driver/sqlite"
@@ -55,7 +56,7 @@ func (ACLRuleRecord) TableName() string {
 }
 
 // openSQLiteDB 打开并初始化控制面数据库。
-func openSQLiteDB(path, domain string, staticACL []ACLRule) (_ *gorm.DB, closeDB func() error, err error) {
+func openSQLiteDB(path, domain string, staticACL []worldprotocol.ACLRule) (_ *gorm.DB, closeDB func() error, err error) {
 	// 1. 创建私有目录和数据库文件。
 	path, err = filepath.Abs(path)
 	if err != nil {
@@ -107,7 +108,7 @@ func openSQLiteDB(path, domain string, staticACL []ACLRule) (_ *gorm.DB, closeDB
 	}
 
 	// 3. 创建业务表，首次启动一起写入域身份和初始规则。
-	if err = db.AutoMigrate(&ServerMetaRecord{}, &JoinTokenRecord{}, &NodeRecord{}, &ACLRuleRecord{}, &PeerDomain{}); err != nil {
+	if err = db.AutoMigrate(&ServerMetaRecord{}, &JoinTokenRecord{}, &NodeRecord{}, &ACLRuleRecord{}, &worldprotocol.PeerDomain{}); err != nil {
 		return nil, nil, err
 	}
 	if err = db.Transaction(func(tx *gorm.DB) error {
@@ -143,7 +144,7 @@ func openSQLiteDB(path, domain string, staticACL []ACLRule) (_ *gorm.DB, closeDB
 		meta = ServerMetaRecord{
 			ID:             1,
 			Domain:         domain,
-			DomainIdentity: DomainIdentity{SignPublic: public, SignPrivate: private, BoxPublic: box.PublicKey().Bytes(), BoxPrivate: box.Bytes()},
+			DomainIdentity: worldprotocol.DomainIdentity{SignPublic: public, SignPrivate: private, BoxPublic: box.PublicKey().Bytes(), BoxPrivate: box.Bytes()},
 		}
 		if err := tx.Create(&meta).Error; err != nil {
 			return err
@@ -159,7 +160,7 @@ func openSQLiteDB(path, domain string, staticACL []ACLRule) (_ *gorm.DB, closeDB
 }
 
 // createJoinToken 签发入网码并只保存其哈希。
-func createJoinToken(db *gorm.DB, req CreateJoinTokenRequest, serverURL string) (CreateJoinTokenResponse, error) {
+func createJoinToken(db *gorm.DB, req worldprotocol.CreateJoinTokenRequest, serverURL string) (worldprotocol.CreateJoinTokenResponse, error) {
 	// 1. 生成入网码明文及独立的管理标识。
 	token := serverURL + "#" + rand.Text()
 	record := JoinTokenRecord{
@@ -173,22 +174,22 @@ func createJoinToken(db *gorm.DB, req CreateJoinTokenRequest, serverURL string) 
 
 	// 2. 写入记录并返回一次性明文。
 	if err := db.Create(&record).Error; err != nil {
-		return CreateJoinTokenResponse{}, err
+		return worldprotocol.CreateJoinTokenResponse{}, err
 	}
-	return CreateJoinTokenResponse{
+	return worldprotocol.CreateJoinTokenResponse{
 		JoinTokenInfo: joinTokenInfo(record),
 		Token:         token,
 	}, nil
 }
 
 // getJoinTokens 按创建顺序读取入网码状态。
-func getJoinTokens(db *gorm.DB) ([]JoinTokenInfo, error) {
+func getJoinTokens(db *gorm.DB) ([]worldprotocol.JoinTokenInfo, error) {
 	// 1. 读取记录并提取管理面可见字段。
 	var records []JoinTokenRecord
 	if err := db.Order("created_at, id").Find(&records).Error; err != nil {
 		return nil, err
 	}
-	tokens := make([]JoinTokenInfo, 0, len(records))
+	tokens := make([]worldprotocol.JoinTokenInfo, 0, len(records))
 	for _, record := range records {
 		tokens = append(tokens, joinTokenInfo(record))
 	}
@@ -203,7 +204,7 @@ func revokeJoinToken(db *gorm.DB, id string) error {
 }
 
 // registerNode 同事务核销入网码并登记已验签的节点。
-func registerNode(db *gorm.DB, req RegisterNodeRequest) (NodeRecord, error) {
+func registerNode(db *gorm.DB, req worldprotocol.RegisterNodeRequest) (NodeRecord, error) {
 	var node NodeRecord
 	err := db.Transaction(func(tx *gorm.DB) error {
 		// 1. 读取未过期、未吊销且仍可使用的入网码。
@@ -222,7 +223,7 @@ func registerNode(db *gorm.DB, req RegisterNodeRequest) (NodeRecord, error) {
 			return err
 		}
 		node = NodeRecord{
-			NodeID:     GetNodeIDFromSignPublic(req.SignPublic),
+			NodeID:     worldprotocol.GetNodeIDFromSignPublic(req.SignPublic),
 			NodeName:   req.NodeName,
 			Owner:      token.Owner,
 			Tags:       token.Tags,
@@ -282,15 +283,15 @@ func revokeNodes(db *gorm.DB, nodeID, owner string) ([]NodeRecord, error) {
 }
 
 // getACL 按优先级和提交顺序读取规则。
-func getACL(db *gorm.DB) ([]ACLRule, error) {
+func getACL(db *gorm.DB) ([]worldprotocol.ACLRule, error) {
 	// 1. 读取有序规则并转换为协议结构。
 	var records []ACLRuleRecord
 	if err := db.Order("priority, id").Find(&records).Error; err != nil {
 		return nil, err
 	}
-	rules := make([]ACLRule, 0, len(records))
+	rules := make([]worldprotocol.ACLRule, 0, len(records))
 	for _, record := range records {
-		rules = append(rules, ACLRule{
+		rules = append(rules, worldprotocol.ACLRule{
 			Priority:     record.Priority,
 			From:         record.From,
 			To:           record.To,
@@ -302,7 +303,7 @@ func getACL(db *gorm.DB) ([]ACLRule, error) {
 }
 
 // replaceACL 在一个事务内用提交的规则替换整份 ACL。
-func replaceACL(db *gorm.DB, rules []ACLRule) error {
+func replaceACL(db *gorm.DB, rules []worldprotocol.ACLRule) error {
 	// 1. 在同一事务删除旧规则并按提交顺序写入新规则。
 	return db.Transaction(func(tx *gorm.DB) error {
 		// 1. 删除全部旧规则。
@@ -318,7 +319,7 @@ func replaceACL(db *gorm.DB, rules []ACLRule) error {
 }
 
 // aclRuleRecords 将协议规则转换为持久化记录。
-func aclRuleRecords(rules []ACLRule) []ACLRuleRecord {
+func aclRuleRecords(rules []worldprotocol.ACLRule) []ACLRuleRecord {
 	// 1. 按提交顺序转换规则。
 	records := make([]ACLRuleRecord, 0, len(rules))
 	for _, rule := range rules {
@@ -334,7 +335,7 @@ func aclRuleRecords(rules []ACLRule) []ACLRuleRecord {
 }
 
 // validateJoinTokenRequest 校验入网码的归属与过期时间。
-func validateJoinTokenRequest(req CreateJoinTokenRequest) error {
+func validateJoinTokenRequest(req worldprotocol.CreateJoinTokenRequest) error {
 	// 1. 要求非空归属及未来的过期时间。
 	if strings.TrimSpace(req.Owner) == "" || req.ExpiresAt <= time.Now().UnixMilli() {
 		return errors.New("join token requires an owner and a future expires_at")
@@ -343,16 +344,16 @@ func validateJoinTokenRequest(req CreateJoinTokenRequest) error {
 }
 
 // getPeerDomains 返回按域名排序的互通域快照。
-func getPeerDomains(db *gorm.DB) ([]PeerDomain, error) {
-	domains := []PeerDomain{}
+func getPeerDomains(db *gorm.DB) ([]worldprotocol.PeerDomain, error) {
+	domains := []worldprotocol.PeerDomain{}
 	err := db.Order("domain").Find(&domains).Error
 	return domains, err
 }
 
 // importPeerDomain 在同一事务内绑定域公钥，同钥名片可以更新进入方式。
-func importPeerDomain(db *gorm.DB, peer PeerDomain) (record PeerDomain, previous string, changed bool, err error) {
+func importPeerDomain(db *gorm.DB, peer worldprotocol.PeerDomain) (record worldprotocol.PeerDomain, previous string, changed bool, err error) {
 	err = db.Transaction(func(tx *gorm.DB) error {
-		var saved PeerDomain
+		var saved worldprotocol.PeerDomain
 		err := tx.Take(&saved, "domain = ?", peer.Domain).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			changed = true
@@ -362,14 +363,14 @@ func importPeerDomain(db *gorm.DB, peer PeerDomain) (record PeerDomain, previous
 			return err
 		}
 		if !bytes.Equal(saved.PublicKey, peer.PublicKey) {
-			return ErrDomainKeyConflict
+			return worldprotocol.ErrDomainKeyConflict
 		}
 		previous = saved.Status
 		switch {
-		case saved.Status == DomainMutual, peer.Status == DomainPendingInbound && saved.Status == DomainRejected:
+		case saved.Status == worldprotocol.DomainMutual, peer.Status == worldprotocol.DomainPendingInbound && saved.Status == worldprotocol.DomainRejected:
 			peer.Status = saved.Status
-		case saved.Status == DomainPendingInbound && peer.Status == DomainPendingOutbound, saved.Status == DomainPendingOutbound && peer.Status == DomainPendingInbound:
-			peer.Status = DomainMutual
+		case saved.Status == worldprotocol.DomainPendingInbound && peer.Status == worldprotocol.DomainPendingOutbound, saved.Status == worldprotocol.DomainPendingOutbound && peer.Status == worldprotocol.DomainPendingInbound:
+			peer.Status = worldprotocol.DomainMutual
 		}
 		if peer.Status == saved.Status && slices.Equal(saved.Entries.DirectURLs, peer.Entries.DirectURLs) && slices.Equal(saved.Entries.Relays, peer.Entries.Relays) {
 			peer = saved

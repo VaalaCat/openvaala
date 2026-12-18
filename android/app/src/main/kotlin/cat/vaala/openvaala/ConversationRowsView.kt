@@ -160,6 +160,7 @@ fun ConversationRowItemView(
                 MarkdownMessage(text = summary.text, isStreaming = false)
             }
         }
+        is Item.EncryptedReasoningRejected -> RecordInlineRow(encryptedReasoningRejectedNotice, null, R.drawable.ic_refresh)
         is Item.ModelChange -> {
             val change = item.payload ?: return
             RecordInlineRow(
@@ -253,6 +254,8 @@ fun ConversationRowItemView(
     }
 }
 
+private const val encryptedReasoningRejectedNotice = "已清理上游拒收的思考记录，正在重试"
+
 // ProcessGroupRow 折叠时呈现无框轻小字行，展开后用左侧 1.5dp hairline 竖线串起所有步骤。
 @Composable
 fun ProcessGroupRow(
@@ -335,7 +338,7 @@ fun ProcessGroupRow(
     val headerLabel = if (group == ConversationMessageRow.Group.ModelErrors) {
         "模型错误"
     } else if (summaryParts.isEmpty()) {
-        "工具结果"
+        if (members.any { it.view.item.kind == ItemKind.EncryptedReasoningRejected }) encryptedReasoningRejectedNotice else "工具结果"
     } else {
         summaryParts.joinToString("，")
     }

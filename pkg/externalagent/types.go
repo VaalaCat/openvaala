@@ -263,10 +263,11 @@ func (interruptReturned) isSessionRequest() {}
 
 // inputDelivery 保存已经借给一次驱动调用的输入，收到结果后结算归属。
 type inputDelivery struct {
-	opening  bool
-	items    []*defs.Item
-	groupIDs []defs.ItemID
-	reply    chan error
+	opening bool
+	items   []*defs.Item
+	// inputMessages 按交付顺序保存每组输入中的消息 Item。
+	inputMessages []*defs.Item
+	reply         chan error
 }
 
 // draftItem 对应驱动的一条输出；index 用于增量，工具调用另按 CallID 关联。
@@ -275,3 +276,11 @@ type draftItem struct {
 	item     *defs.Item
 	complete bool
 }
+
+// agentPauseRequested 在外部驱动事件循环中交接收件箱。
+type agentPauseRequested struct {
+	pause bool
+	reply chan sessionReply[struct{}]
+}
+
+func (agentPauseRequested) isSessionRequest() {}

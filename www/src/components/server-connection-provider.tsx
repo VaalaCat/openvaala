@@ -1,4 +1,11 @@
 import {
+  $appState,
+  $appBootstrapStatus,
+  getAppBootstrap,
+  getAppProxyBase,
+  setAppActiveConversation,
+} from "@/lib/api/app-bridge"
+import {
   createContext,
   useCallback,
   useContext,
@@ -129,19 +136,71 @@ function takePageToken(): boolean {
   return true
 }
 
-// 建立并保持当前选定 serve 的连接；连上之前显示 token 输入页、连接中或版本不一致的提示，连上之后渲染子树
+// 宿主启动完成后才进入服务器选择与连接流程。
 export function ServerConnectionProvider({
   children,
 }: {
   children: ReactNode
 }) {
+  // 1. 等待期间只显示加载提示，超时后允许重新握手。
+  const status = useStore($appBootstrapStatus)
+  const { t } = useTranslation()
+  if (status === "loading")
+    return (
+      <StandalonePage title={t("connection.connecting.title")}>
+        <LatticeLoader aria-label={t("common.loading")} />
+      </StandalonePage>
+    )
+  if (status === "failed")
+    return (
+      <StandalonePage title={t("connection.hostUnavailable")}>
+        <Button className="text-ui" onClick={() => void getAppBootstrap()}>
+          {t("common.actions.retry")}
+        </Button>
+      </StandalonePage>
+    )
+  // 2. 普通网页和已获取宿主档案的页面进入连接池。
+  return <ServerConnections>{children}</ServerConnections>
+}
+
+// 建立并保持当前选定 serve 的连接；连上之前显示 token 输入页、连接中或版本不一致的提示，连上之后渲染子树
+function ServerConnections({ children }: { children: ReactNode }) {
   const pageURL = getPageServerURL(window.location)
   const routeServerID = useMatch("/s/:serverID/*")?.params.serverID
   const navigate = useNavigate()
   const role = document.documentElement.dataset.pageRole
-  const hasPageRuntime = role === "runtime"
+  const app = useStore($appState)
+  const hasPageRuntime = !app && role === "runtime"
+  const conversationID = useMatch("/s/:serverID/c/:conversationID/*")?.params
+    .conversationID
+  const previousApp = useRef<typeof app>(undefined)
+  useEffect(() => {
+    if (!app) return
+    // 1. 仅在宿主切换服务器或对话时更新路由，不打断设置页操作。
+    const previous = previousApp.current
+    previousApp.current = app
+    if (
+      previous?.activeServerId === app.activeServerId &&
+      previous.activeConversationId === app.activeConversationId
+    )
+      return
+    if (!app.activeServerId || (!previous && routeServerID)) return
+    const path =
+      getServerPath(app.activeServerId) +
+      (app.activeConversationId ? "/c/" + app.activeConversationId : "")
+    if (
+      routeServerID !== app.activeServerId ||
+      conversationID !== app.activeConversationId
+    )
+      void navigate(path, { replace: true })
+  }, [app, conversationID, navigate, routeServerID])
+  useEffect(() => {
+    if (routeServerID && conversationID)
+      void setAppActiveConversation(routeServerID, conversationID)
+  }, [routeServerID, conversationID])
   const [showHome, setShowHome] = useState(
     () =>
+      !app &&
       !window.location.hash &&
       new URLSearchParams(window.location.search).get("launch") !== "pwa" &&
       ["/", "/web/v1/"].includes(window.location.pathname)
@@ -233,7 +292,7 @@ export function ServerConnectionProvider({
     [activeURL]
   )
   const target = parsed?.ok ? parsed.worldTarget : undefined
-  const needsSecurePage = !!target && !globalThis.crypto?.subtle
+  const needsSecurePage = !app && !!target && !globalThis.crypto?.subtle
   const token = worldLink ? undefined : activeEntry?.token
   const serverLabel =
     isRemote && parsed?.ok !== false
@@ -244,10 +303,17 @@ export function ServerConnectionProvider({
   const { connections: desired, overflow } = showServerList
     ? { connections: [], overflow: [] }
     : getServerConnectionPlan(
-        servers.filter(
-          (entry) => !entry.publicKey || !!globalThis.crypto?.subtle
+        servers.filter((entry) =>
+          app
+            ? !!getAppProxyBase(entry.url)
+            : !entry.publicKey || !!globalThis.crypto?.subtle
         ),
-        activeEntry && !needsSecurePage && !worldLink ? activeEntry : undefined,
+        activeEntry &&
+          (!app || getAppProxyBase(activeEntry.url)) &&
+          !needsSecurePage &&
+          !worldLink
+          ? activeEntry
+          : undefined,
         hidden
       )
   const [pool, setPool] = useState<PoolConnection[]>([])
@@ -257,7 +323,9 @@ export function ServerConnectionProvider({
     desiredKeys.some(
       (key, index) =>
         pool[index]?.key !== key ||
-        pool[index]?.connection.entry.token !== desired[index].token
+        pool[index]?.connection.entry.token !== desired[index].token ||
+        pool[index]?.connection.proxyBase !==
+          getAppProxyBase(desired[index].url)
     )
   ) {
     setPool(
@@ -265,7 +333,9 @@ export function ServerConnectionProvider({
         const key = desiredKeys[index]
         const existing = pool.find(
           (item) =>
-            item.key === key && item.connection.entry.token === entry.token
+            item.key === key &&
+            item.connection.entry.token === entry.token &&
+            item.connection.proxyBase === getAppProxyBase(entry.url)
         )
         if (existing) return existing
         const connection = new ServerConnection({ ...entry })
@@ -324,7 +394,9 @@ export function ServerConnectionProvider({
 
   const runtimePage = (
     <>
-      {!connection ? (
+      {app && !connection ? (
+        <StandalonePage title={t("connection.connecting.title")} />
+      ) : !connection ? (
         <TokenEntryPage
           isTokenInvalid={false}
           serverLabel={serverLabel}
@@ -359,7 +431,7 @@ export function ServerConnectionProvider({
             <Button
               key={server.url}
               variant="outline"
-              className="h-auto min-w-0 justify-start py-2 text-ui selection-value"
+              className="selection-value h-auto min-w-0 justify-start py-2 text-ui"
               onClick={() => {
                 setActiveServerURL(server.url, pageURL)
                 setSidebarServerVisible(server.url, true)
@@ -408,7 +480,9 @@ export function ServerConnectionProvider({
             foreground={item === active}
           />
         ))}
-        <RecordSidebarServerNameContext.Provider value={recordSidebarServerName}>
+        <RecordSidebarServerNameContext.Provider
+          value={recordSidebarServerName}
+        >
           {runtimePage}
         </RecordSidebarServerNameContext.Provider>
       </ServerPoolContext.Provider>

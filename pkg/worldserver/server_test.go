@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/gin-gonic/gin"
@@ -65,11 +66,11 @@ func TestWorldServerRegistration(t *testing.T) {
 
 	// 2. 登记原始节点并检查归属和入网码复用拒绝。
 	request.NodeName = "office"
-	registration := decodeWorldJSON[RegisterNodeResponse](t,
+	registration := decodeWorldJSON[worldprotocol.RegisterNodeResponse](t,
 		worldHTTP(t, server, http.MethodPost, "/nodes/register", "", request, http.StatusCreated))
 	if registration.Domain != testDomain || registration.Owner != "alice" ||
 		registration.NodeName != "office" || !slices.Equal(registration.Tags, []string{"trusted"}) ||
-		registration.NodeID != GetNodeIDFromSignPublic(request.SignPublic) {
+		registration.NodeID != worldprotocol.GetNodeIDFromSignPublic(request.SignPublic) {
 		t.Fatalf("unexpected registration: %+v", registration)
 	}
 	second, _ := signedWorldRegistration(t, "laptop", token.Token)
@@ -77,7 +78,7 @@ func TestWorldServerRegistration(t *testing.T) {
 
 	// 3. 检查列表隐藏入网明文并验证管理面吊销。
 	tokens := worldHTTP(t, server, http.MethodGet, "/admin/tokens", testAdminToken, nil, http.StatusOK)
-	list := decodeWorldJSON[[]JoinTokenInfo](t, tokens)
+	list := decodeWorldJSON[[]worldprotocol.JoinTokenInfo](t, tokens)
 	if len(list) != 1 || list[0].UsedCount != 1 || bytes.Contains(tokens, []byte(token.Token)) {
 		t.Fatalf("unexpected token list: %s", tokens)
 	}
@@ -94,43 +95,43 @@ func TestWorldServerDirectory(t *testing.T) {
 	homeID, homeKey := registerWorldNode(t, server, "home", "bob", nil)
 	office := connectWorldNode(t, server, officeID, officeKey)
 	home := connectWorldNode(t, server, homeID, homeKey)
-	directory := receiveWorldPayload[Directory](t, office, ControlTypeDirectory)
+	directory := receiveWorldPayload[worldprotocol.Directory](t, office, worldprotocol.ControlTypeDirectory)
 	if len(directory.Nodes) != 1 || directory.Nodes[0].NodeID != officeID {
 		t.Fatalf("default ACL directory: %+v", directory)
 	}
-	receiveWorldPayload[Directory](t, home, ControlTypeDirectory)
+	receiveWorldPayload[worldprotocol.Directory](t, home, worldprotocol.ControlTypeDirectory)
 	// 2. 替换 ACL，检查通讯录的两个授权方向。
-	rules := []ACLRule{{
+	rules := []worldprotocol.ACLRule{{
 		From:   []string{"tag:trusted"},
 		To:     []string{"node:home"},
 		Action: "allow",
 	}}
 	worldHTTP(t, server, http.MethodPut, "/admin/acl", testAdminToken, rules, http.StatusNoContent)
-	stored := decodeWorldJSON[[]ACLRule](t,
+	stored := decodeWorldJSON[[]worldprotocol.ACLRule](t,
 		worldHTTP(t, server, http.MethodGet, "/admin/acl", testAdminToken, nil, http.StatusOK))
 	if len(stored) != 1 || stored[0].Action != "allow" {
 		t.Fatalf("unexpected ACL: %+v", stored)
 	}
-	announcement := NodeAnnounce{
-		Entries: PeerEntries{DirectURLs: []string{"ws://home.example.com/world/v1/direct"}},
-		Targets: []AdvertisedTarget{{
+	announcement := worldprotocol.NodeAnnounce{
+		Entries: worldprotocol.PeerEntries{DirectURLs: []string{"ws://home.example.com/world/v1/direct"}},
+		Targets: []worldprotocol.AdvertisedTarget{{
 			Name:        "ops",
 			Description: "Operations",
 			Visibility:  "domain",
 		}},
 	}
-	writeWorldControl(t, home, ControlTypeNodeAnnounce, announcement)
-	waitForWorldNode(t, office, homeID, func(node DirectoryNode) bool {
+	writeWorldControl(t, home, worldprotocol.ControlTypeNodeAnnounce, announcement)
+	waitForWorldNode(t, office, homeID, func(node worldprotocol.DirectoryNode) bool {
 		return node.Online && node.CanSend && !node.CanReceive && !node.CanControl && !node.AllowPeerControl &&
 			slices.Equal(node.Entries.DirectURLs, announcement.Entries.DirectURLs) &&
 			slices.Equal(node.Targets, announcement.Targets)
 	})
 
-	waitForWorldNode(t, home, officeID, func(node DirectoryNode) bool { return !node.CanSend && node.CanReceive })
+	waitForWorldNode(t, home, officeID, func(node worldprotocol.DirectoryNode) bool { return !node.CanSend && node.CanReceive })
 	if err := home.Close(websocket.StatusNormalClosure, "offline"); err != nil {
 		t.Fatal(err)
 	}
-	waitForWorldNode(t, office, homeID, func(node DirectoryNode) bool { return !node.Online })
+	waitForWorldNode(t, office, homeID, func(node worldprotocol.DirectoryNode) bool { return !node.Online })
 
 }
 
@@ -153,29 +154,29 @@ func TestWorldServerReconnectAndRevoke(t *testing.T) {
 			server := serveWorldForTest(t)
 			nodeID, private := registerWorldNode(t, server, "office", "alice", nil)
 			old := connectWorldNode(t, server, nodeID, private)
-			writeWorldControl(t, old, ControlTypePing, nil)
-			readWorldControl(t, old, ControlTypePong)
+			writeWorldControl(t, old, worldprotocol.ControlTypePing, nil)
+			readWorldControl(t, old, worldprotocol.ControlTypePong)
 			next := connectWorldNode(t, server, nodeID, private)
 			expectWorldSocketClose(t, old, websocket.StatusPolicyViolation)
 
-			announcement := NodeAnnounce{Targets: []AdvertisedTarget{{
+			announcement := worldprotocol.NodeAnnounce{Targets: []worldprotocol.AdvertisedTarget{{
 				Name:       "ops",
 				Visibility: "public",
 			}}}
-			writeWorldControl(t, next, ControlTypeNodeAnnounce, announcement)
-			waitForWorldNode(t, next, nodeID, func(node DirectoryNode) bool {
+			writeWorldControl(t, next, worldprotocol.ControlTypeNodeAnnounce, announcement)
+			waitForWorldNode(t, next, nodeID, func(node worldprotocol.DirectoryNode) bool {
 				return node.Online && slices.Equal(node.Targets, announcement.Targets)
 			})
 
 			// 2. 吊销节点，验证通知、断线和拒绝重新连接。
 			worldHTTP(t, server, http.MethodPost, tt.revokeRoute(nodeID), testAdminToken, nil, http.StatusNoContent)
-			revoked := receiveWorldPayload[NodeRevoked](t, next, ControlTypeNodeRevoked)
+			revoked := receiveWorldPayload[worldprotocol.NodeRevoked](t, next, worldprotocol.ControlTypeNodeRevoked)
 			if revoked.NodeID != nodeID {
 				t.Fatalf("revoked node: %+v", revoked)
 			}
 			expectWorldSocketClose(t, next, -1)
 			rejected := connectWorldNode(t, server, nodeID, private)
-			if got := receiveWorldPayload[NodeRevoked](t, rejected, ControlTypeNodeRevoked); got.Code != "world_node_revoked" {
+			if got := receiveWorldPayload[worldprotocol.NodeRevoked](t, rejected, worldprotocol.ControlTypeNodeRevoked); got.Code != "world_node_revoked" {
 				t.Fatal(got)
 			}
 			expectWorldSocketClose(t, rejected, websocket.StatusPolicyViolation)
@@ -192,19 +193,19 @@ func TestWorldServerAdminNodes(t *testing.T) {
 	server := serveWorldForTest(t)
 	nodeID, key := registerWorldNode(t, server, "office", "alice", []string{"team"})
 	var socket *websocket.Conn
-	announcement := NodeAnnounce{Targets: []AdvertisedTarget{{Name: "assistant", Visibility: "domain"}}}
+	announcement := worldprotocol.NodeAnnounce{Targets: []worldprotocol.AdvertisedTarget{{Name: "assistant", Visibility: "domain"}}}
 	for _, tc := range []struct {
 		name    string
 		change  func()
 		online  bool
 		revoked bool
-		targets []AdvertisedTarget
+		targets []worldprotocol.AdvertisedTarget
 	}{
 		{name: "registered offline"},
 		{name: "online announcement", online: true, targets: announcement.Targets, change: func() {
 			socket = connectWorldNode(t, server, nodeID, key)
-			writeWorldControl(t, socket, ControlTypeNodeAnnounce, announcement)
-			waitForWorldNode(t, socket, nodeID, func(node DirectoryNode) bool {
+			writeWorldControl(t, socket, worldprotocol.ControlTypeNodeAnnounce, announcement)
+			waitForWorldNode(t, socket, nodeID, func(node worldprotocol.DirectoryNode) bool {
 				return slices.Equal(node.Targets, announcement.Targets)
 			})
 		}},
@@ -216,7 +217,7 @@ func TestWorldServerAdminNodes(t *testing.T) {
 			if tc.change != nil {
 				tc.change()
 			}
-			nodes := decodeWorldJSON[[]AdminNode](t,
+			nodes := decodeWorldJSON[[]worldprotocol.AdminNode](t,
 				worldHTTP(t, server, http.MethodGet, "/admin/nodes", testAdminToken, nil, http.StatusOK))
 			if len(nodes) != 1 {
 				t.Fatalf("nodes = %+v", nodes)
@@ -252,8 +253,8 @@ func TestWorldServerRejectsBadChallenge(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// 1. 回复错误或过期的证明并检查拒绝结果。
 			socket := dialWorldSocket(t, server)
-			challenge := receiveWorldPayload[ChallengeMessage](t, socket, ControlTypeChallenge)
-			sendWorldProof(t, socket, ChallengeConnect, tt.challenge(challenge.Challenge), nodeID, private, tt.timestamp())
+			challenge := receiveWorldPayload[worldprotocol.ChallengeMessage](t, socket, worldprotocol.ControlTypeChallenge)
+			sendWorldProof(t, socket, worldprotocol.ChallengeConnect, tt.challenge(challenge.Challenge), nodeID, private, tt.timestamp())
 			expectWorldSocketClose(t, socket, websocket.StatusPolicyViolation)
 		})
 	}
@@ -350,33 +351,33 @@ func decodeWorldJSON[T any](t *testing.T, data []byte) T {
 	return result
 }
 
-func createWorldToken(t *testing.T, server, owner string, tags []string) CreateJoinTokenResponse {
+func createWorldToken(t *testing.T, server, owner string, tags []string) worldprotocol.CreateJoinTokenResponse {
 	t.Helper()
 	// 1. 通过管理路由签发入网码。
-	request := CreateJoinTokenRequest{
+	request := worldprotocol.CreateJoinTokenRequest{
 		Owner:     owner,
 		Tags:      tags,
 		ExpiresAt: time.Now().Add(time.Hour).UnixMilli(),
 	}
-	return decodeWorldJSON[CreateJoinTokenResponse](t,
+	return decodeWorldJSON[worldprotocol.CreateJoinTokenResponse](t,
 		worldHTTP(t, server, http.MethodPost, "/admin/tokens", testAdminToken, request, http.StatusCreated))
 }
 
-func signedWorldRegistration(t *testing.T, name, token string) (RegisterNodeRequest, ed25519.PrivateKey) {
+func signedWorldRegistration(t *testing.T, name, token string) (worldprotocol.RegisterNodeRequest, ed25519.PrivateKey) {
 	t.Helper()
 	// 1. 生成节点密钥并签名入网请求。
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := RegisterNodeRequest{
+	request := worldprotocol.RegisterNodeRequest{
 		NodeName:   name,
 		JoinToken:  token,
 		SignPublic: public,
 		BoxPublic:  make([]byte, 32),
 	}
 	rand.Read(request.BoxPublic)
-	request.Signature = ed25519.Sign(private, RegisterSignBytes(request))
+	request.Signature = ed25519.Sign(private, worldprotocol.RegisterSignBytes(request))
 	return request, private
 }
 
@@ -385,7 +386,7 @@ func registerWorldNode(t *testing.T, server, name, owner string, tags []string) 
 	// 1. 发起入网并返回节点自身的身份。
 	token := createWorldToken(t, server, owner, tags)
 	request, private := signedWorldRegistration(t, name, token.Token)
-	response := decodeWorldJSON[RegisterNodeResponse](t,
+	response := decodeWorldJSON[worldprotocol.RegisterNodeResponse](t,
 		worldHTTP(t, server, http.MethodPost, "/nodes/register", "", request, http.StatusCreated))
 	return response.NodeID, private
 }
@@ -407,23 +408,23 @@ func connectWorldNode(t *testing.T, server, nodeID string, private ed25519.Priva
 	t.Helper()
 	// 1. 连接并用节点身份签署服务端挑战。
 	socket := dialWorldSocket(t, server)
-	challenge := receiveWorldPayload[ChallengeMessage](t, socket, ControlTypeChallenge)
+	challenge := receiveWorldPayload[worldprotocol.ChallengeMessage](t, socket, worldprotocol.ControlTypeChallenge)
 	if len(challenge.Challenge) != 32 {
 		t.Fatalf("challenge length = %d", len(challenge.Challenge))
 	}
-	sendWorldProof(t, socket, ChallengeConnect, challenge.Challenge, nodeID, private, time.Now().Unix())
+	sendWorldProof(t, socket, worldprotocol.ChallengeConnect, challenge.Challenge, nodeID, private, time.Now().Unix())
 	return socket
 }
 
-func sendWorldProof(t *testing.T, socket *websocket.Conn, purpose ChallengePurpose, challenge []byte, nodeID string, private ed25519.PrivateKey, timestamp int64) {
+func sendWorldProof(t *testing.T, socket *websocket.Conn, purpose worldprotocol.ChallengePurpose, challenge []byte, nodeID string, private ed25519.PrivateKey, timestamp int64) {
 	t.Helper()
 	// 1. 使用指定的节点、挑战和时间戳发送签名。
-	proof := ChallengeResponse{PublicKey: private.Public().(ed25519.PublicKey),
+	proof := worldprotocol.ChallengeResponse{PublicKey: private.Public().(ed25519.PublicKey),
 		NodeID:    nodeID,
 		Timestamp: timestamp,
-		Signature: ed25519.Sign(private, ChallengeSignBytes(purpose, challenge, nodeID, timestamp)),
+		Signature: ed25519.Sign(private, worldprotocol.ChallengeSignBytes(purpose, challenge, nodeID, timestamp)),
 	}
-	writeWorldControl(t, socket, ControlTypeChallengeResponse, proof)
+	writeWorldControl(t, socket, worldprotocol.ControlTypeChallengeResponse, proof)
 }
 
 func writeWorldControl(t *testing.T, socket *websocket.Conn, messageType string, payload any) {
@@ -436,20 +437,20 @@ func writeWorldControl(t *testing.T, socket *websocket.Conn, messageType string,
 	}
 }
 
-func readWorldControl(t *testing.T, socket *websocket.Conn, messageType string) ControlEnvelope {
+func readWorldControl(t *testing.T, socket *websocket.Conn, messageType string) worldprotocol.ControlEnvelope {
 	t.Helper()
 	// 1. 跳过可独立到达的通讯录更新，读取待验证的消息。
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	for {
-		var envelope ControlEnvelope
+		var envelope worldprotocol.ControlEnvelope
 		if err := wsjson.Read(ctx, socket, &envelope); err != nil {
 			t.Fatalf("read %s: %v", messageType, err)
 		}
 		if envelope.Type == messageType {
 			return envelope
 		}
-		if envelope.Type != ControlTypeDirectory && envelope.Type != ControlTypeRelayAttached {
+		if envelope.Type != worldprotocol.ControlTypeDirectory && envelope.Type != worldprotocol.ControlTypeRelayAttached {
 			t.Fatalf("received %s, want %s", envelope.Type, messageType)
 		}
 	}
@@ -461,11 +462,11 @@ func receiveWorldPayload[T any](t *testing.T, socket *websocket.Conn, messageTyp
 	return decodeWorldJSON[T](t, readWorldControl(t, socket, messageType).Payload)
 }
 
-func waitForWorldNode(t *testing.T, socket *websocket.Conn, nodeID string, predicate func(DirectoryNode) bool) {
+func waitForWorldNode(t *testing.T, socket *websocket.Conn, nodeID string, predicate func(worldprotocol.DirectoryNode) bool) {
 	t.Helper()
 	// 1. 在通讯录更新中等待目标节点出现期望属性。
 	for range 8 {
-		directory := receiveWorldPayload[Directory](t, socket, ControlTypeDirectory)
+		directory := receiveWorldPayload[worldprotocol.Directory](t, socket, worldprotocol.ControlTypeDirectory)
 		for _, node := range directory.Nodes {
 			if node.NodeID == nodeID && predicate(node) {
 				return
@@ -493,7 +494,7 @@ func TestWorldRelayPairLifecycle(t *testing.T) {
 	server := serveWorldForTest(t)
 	nodeID, key := registerWorldNode(t, server, "target", "relay-user", nil)
 	home := connectWorldNode(t, server, nodeID, key)
-	receiveWorldPayload[Directory](t, home, ControlTypeDirectory)
+	receiveWorldPayload[worldprotocol.Directory](t, home, worldprotocol.ControlTypeDirectory)
 	open := func(t *testing.T, base, path string) *websocket.Conn {
 		t.Helper()
 		var options *websocket.DialOptions
@@ -504,7 +505,7 @@ func TestWorldRelayPairLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		conn.SetReadLimit(ChannelFrameLimit)
+		conn.SetReadLimit(worldprotocol.ChannelFrameLimit)
 		t.Cleanup(func() { conn.CloseNow() })
 		return conn
 	}
@@ -520,7 +521,7 @@ func TestWorldRelayPairLifecycle(t *testing.T) {
 				return
 			}
 			dial := open(t, server, dialPath)
-			incoming := receiveWorldPayload[RelayIncoming](t, home, ControlTypeRelayIncoming)
+			incoming := receiveWorldPayload[worldprotocol.RelayIncoming](t, home, worldprotocol.ControlTypeRelayIncoming)
 			id, err := base64.RawURLEncoding.DecodeString(incoming.ConnectionID)
 			if err != nil || len(id) != 16 {
 				t.Fatal(incoming)
@@ -551,7 +552,7 @@ func TestWorldRelayPairLifecycle(t *testing.T) {
 			accept := open(t, server, acceptPath)
 			payload := []byte("binary handshake")
 			if scenario == "frame limit" {
-				payload = bytes.Repeat([]byte{0xa5}, ChannelFrameLimit)
+				payload = bytes.Repeat([]byte{0xa5}, worldprotocol.ChannelFrameLimit)
 			}
 			for _, pair := range [][2]*websocket.Conn{{dial, accept}, {accept, dial}} {
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -601,19 +602,19 @@ func TestWorldRelayPairLifecycle(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				id, private = GetNodeIDFromSignPublic(pub), k
+				id, private = worldprotocol.GetNodeIDFromSignPublic(pub), k
 			}
 			conn := open(t, tc.base, "attach")
-			challenge := receiveWorldPayload[ChallengeMessage](t, conn, ControlTypeChallenge)
-			sendWorldProof(t, conn, ChallengeRelayAttach, challenge.Challenge, id, private, time.Now().Unix())
+			challenge := receiveWorldPayload[worldprotocol.ChallengeMessage](t, conn, worldprotocol.ControlTypeChallenge)
+			sendWorldProof(t, conn, worldprotocol.ChallengeRelayAttach, challenge.Challenge, id, private, time.Now().Unix())
 			if !tc.allowed {
 				expectWorldSocketClose(t, conn, websocket.StatusPolicyViolation)
 				return
 			}
-			readWorldControl(t, conn, ControlTypeRelayAttached)
+			readWorldControl(t, conn, worldprotocol.ControlTypeRelayAttached)
 			path := "dial?target=" + relayKey(private.Public().(ed25519.PublicKey))
 			dial := open(t, tc.base, path)
-			incoming := receiveWorldPayload[RelayIncoming](t, conn, ControlTypeRelayIncoming)
+			incoming := receiveWorldPayload[worldprotocol.RelayIncoming](t, conn, worldprotocol.ControlTypeRelayIncoming)
 			if incoming.ConnectionID == "" {
 				t.Fatal("missing relay notification")
 			}
@@ -622,8 +623,8 @@ func TestWorldRelayPairLifecycle(t *testing.T) {
 				worldHTTP(t, server, http.MethodPost, "/admin/nodes/"+id+"/revoke", testAdminToken, nil, http.StatusNoContent)
 				expectWorldSocketClose(t, open(t, server, path), 4004)
 				reconnect := open(t, server, "attach")
-				challenge := receiveWorldPayload[ChallengeMessage](t, reconnect, ControlTypeChallenge)
-				sendWorldProof(t, reconnect, ChallengeRelayAttach, challenge.Challenge, id, private, time.Now().Unix())
+				challenge := receiveWorldPayload[worldprotocol.ChallengeMessage](t, reconnect, worldprotocol.ControlTypeChallenge)
+				sendWorldProof(t, reconnect, worldprotocol.ChallengeRelayAttach, challenge.Challenge, id, private, time.Now().Unix())
 				expectWorldSocketClose(t, reconnect, websocket.StatusPolicyViolation)
 			} else {
 				expectWorldSocketClose(t, open(t, server, path), 4004)
@@ -646,9 +647,9 @@ func TestWorldChallengeEndpoints(t *testing.T) {
 	id, key := registerWorldNode(t, server, "node", "team", nil)
 	for _, tc := range []struct {
 		path  string
-		proof ChallengePurpose
+		proof worldprotocol.ChallengePurpose
 	}{
-		{"connect", ChallengeRelayAttach}, {"relay/attach", ChallengeConnect},
+		{"connect", worldprotocol.ChallengeRelayAttach}, {"relay/attach", worldprotocol.ChallengeConnect},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			socket, _, err := websocket.Dial(t.Context(), server+"/world/v1/"+tc.path, nil)
@@ -656,7 +657,7 @@ func TestWorldChallengeEndpoints(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer socket.CloseNow()
-			challenge := receiveWorldPayload[ChallengeMessage](t, socket, ControlTypeChallenge)
+			challenge := receiveWorldPayload[worldprotocol.ChallengeMessage](t, socket, worldprotocol.ControlTypeChallenge)
 			sendWorldProof(t, socket, tc.proof, challenge.Challenge, id, key, time.Now().Unix())
 			expectWorldSocketClose(t, socket, websocket.StatusPolicyViolation)
 		})
@@ -667,7 +668,7 @@ func TestWorldAdminACLMatrix(t *testing.T) {
 	base, server := serveWorldDirectoryForTest(t)
 	officeID, officeKey := registerWorldNode(t, base, "office", "alice", nil)
 	homeID, homeKey := registerWorldNode(t, base, "home", "bob", nil)
-	rules := []ACLRule{{Priority: 10, From: []string{"owner:alice"}, To: []string{"owner:bob"}, Action: "allow", Capabilities: []string{ACLCapabilityControl}}}
+	rules := []worldprotocol.ACLRule{{Priority: 10, From: []string{"owner:alice"}, To: []string{"owner:bob"}, Action: "allow", Capabilities: []string{worldprotocol.ACLCapabilityControl}}}
 	submitted := cloneACL(rules)
 	if err := server.ReplaceACL(t.Context(), submitted); err != nil {
 		t.Fatal(err)
@@ -676,7 +677,7 @@ func TestWorldAdminACLMatrix(t *testing.T) {
 	submitted[0].From[0] = "owner:bob"
 	submitted[0].To[0] = "owner:alice"
 	submitted[0].Action = "deny"
-	submitted[0].Capabilities[0] = ACLCapabilityMessage
+	submitted[0].Capabilities[0] = worldprotocol.ACLCapabilityMessage
 	matrix, err := server.GetACLMatrix(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -691,7 +692,7 @@ func TestWorldAdminACLMatrix(t *testing.T) {
 	} {
 		t.Run(row.name+" after caller reuses ACL", func(t *testing.T) {
 			// 1. 核对管理矩阵的发信权限和通讯录的双向控制权限。
-			directory := receiveWorldPayload[Directory](t, row.socket, ControlTypeDirectory)
+			directory := receiveWorldPayload[worldprotocol.Directory](t, row.socket, worldprotocol.ControlTypeDirectory)
 			if len(directory.Nodes) != 2 {
 				t.Fatalf("directory = %+v, matrix = %+v", directory, matrix)
 			}
@@ -705,20 +706,20 @@ func TestWorldAdminACLMatrix(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name    string
-		rules   []ACLRule
+		rules   []worldprotocol.ACLRule
 		allowed bool
 		index   int
 	}{
 		{"saved", nil, true, 0},
-		{"empty draft", []ACLRule{}, false, -1},
-		{"unordered draft", []ACLRule{
+		{"empty draft", []worldprotocol.ACLRule{}, false, -1},
+		{"unordered draft", []worldprotocol.ACLRule{
 			{Priority: 20, From: []string{"*"}, To: []string{"*"}, Action: "allow"},
 			{Priority: 10, From: []string{"*"}, To: []string{"*"}, Action: "deny"},
 		}, false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			preview, err := server.GetACLMatrix(t.Context(), tc.rules)
-			if err != nil || preview.Cells[1][0] != (ACLMatrixCell{tc.allowed, tc.index}) {
+			if err != nil || preview.Cells[1][0] != (worldprotocol.ACLMatrixCell{Allowed: tc.allowed, RuleIndex: tc.index}) {
 				t.Fatalf("preview = %+v, err = %v", preview, err)
 			}
 			saved, err := server.GetACL(t.Context())
@@ -727,7 +728,7 @@ func TestWorldAdminACLMatrix(t *testing.T) {
 			}
 		})
 	}
-	invalid := []ACLRule{{Action: "deny"}}
+	invalid := []worldprotocol.ACLRule{{Action: "deny"}}
 	_, previewErr := server.GetACLMatrix(t.Context(), invalid)
 	saveErr := server.ReplaceACL(t.Context(), invalid)
 	if previewErr == nil || saveErr == nil || previewErr.Error() != saveErr.Error() || reflect.TypeOf(previewErr) != reflect.TypeOf(saveErr) {
@@ -766,7 +767,7 @@ func TestWorldAdminListUsers(t *testing.T) {
 	base, server := serveWorldDirectoryForTest(t)
 	id, key := registerWorldNode(t, base, "office", "alice", nil)
 	socket := connectWorldNode(t, base, id, key)
-	waitForWorldNode(t, socket, id, func(n DirectoryNode) bool { return n.Online })
+	waitForWorldNode(t, socket, id, func(n worldprotocol.DirectoryNode) bool { return n.Online })
 	createWorldToken(t, base, "alice", nil)
 	createWorldToken(t, base, "bob", nil)
 	revoked := createWorldToken(t, base, "bob", nil)
@@ -781,7 +782,7 @@ func TestWorldAdminListUsers(t *testing.T) {
 	if err := db.Model(&JoinTokenRecord{}).Where("id = ?", expired.ID).Update("expires_at", time.Now().Add(-time.Hour).UnixMilli()).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := server.ReplaceACL(t.Context(), []ACLRule{{From: []string{"owner:carol", "owner:*"}, To: []string{"owner:alice", "owner:carol"}, Action: "allow"}}); err != nil {
+	if err := server.ReplaceACL(t.Context(), []worldprotocol.ACLRule{{From: []string{"owner:carol", "owner:*"}, To: []string{"owner:alice", "owner:carol"}, Action: "allow"}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -798,7 +799,7 @@ func TestWorldAdminListUsers(t *testing.T) {
 				}
 			}
 			users, err := server.ListUsers(t.Context())
-			want := []WorldUser{{"alice", tc.nodes, tc.online, 1, 1}, {"bob", 0, 0, 1, 0}, {"carol", 0, 0, 0, 1}}
+			want := []worldprotocol.WorldUser{{Owner: "alice", NodeCount: tc.nodes, OnlineCount: tc.online, TokenCount: 1, RuleCount: 1}, {Owner: "bob", TokenCount: 1}, {Owner: "carol", RuleCount: 1}}
 			if err != nil || !slices.Equal(users, want) {
 				t.Fatalf("users = %+v, want %+v, err = %v", users, want, err)
 			}
@@ -821,7 +822,7 @@ func TestWorldJoinCodeAddress(t *testing.T) {
 			}
 			address, _ := serveWorldDirectoryForTest(t, entries...)
 			code := createWorldToken(t, address, "alice", nil)
-			base, err := ParseJoinCode(code.Token)
+			base, err := worldprotocol.ParseJoinCode(code.Token)
 			if err != nil || base != cmp.Or(tc.want, address) {
 				t.Fatalf("issued control URL = %q, %v", base, err)
 			}
@@ -836,7 +837,7 @@ func TestWorldJoinCode(t *testing.T) {
 		{"bare-token", ""}, {"https://control.test#", ""}, {"file:///tmp#code", ""},
 		{"https://control.test?a=1#secret", ""}, {"https://control.test#one#two", ""},
 	} {
-		base, err := ParseJoinCode(tc.code)
+		base, err := worldprotocol.ParseJoinCode(tc.code)
 		if base != tc.base || (err != nil) != (tc.base == "") {
 			t.Errorf("parse %q: %q, %v", tc.code, base, err)
 		}

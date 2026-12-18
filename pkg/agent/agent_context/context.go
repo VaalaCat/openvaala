@@ -20,7 +20,7 @@ import (
 type AgentContext interface {
 	// Load 检查并替换全部指令和历史；检查失败时保留原内容。
 	Load(param *ContextLoadParam) error
-	// AppendItems 检查并追加一批 Item，遇到摘要时裁剪已覆盖的历史；失败时保留原内容。
+	// AppendItems 检查并追加 Item，应用摘要和思考拒收标记；失败时保留原内容。
 	AppendItems(items ...*defs.Item) error
 	// BuildModelRequest 将指令、历史和工具组装成模型请求，补齐缺失的工具结果。
 	// 模型不能看图时图片换成占位文字；能看图时只发送最近 20 张，更早的换成占位文字。
@@ -37,6 +37,8 @@ type AgentContext interface {
 	BuildCompactionRequest(tools []llmkit.Tool, source []*defs.Item, compactModel *defs.ModelDefinition) (request *llmkit.Request, model *defs.ModelDefinition, client llmkit.Client, err error)
 	// IsCompacted 当前历史是否以摘要开头？
 	IsCompacted() bool
+	// IsReasoningPresent 历史中是否还有思考 Item？
+	IsReasoningPresent() bool
 	// IsAgentsInstructionLoaded 当前历史里是否已有这个 Executor 下这个路径的目录规则？
 	IsAgentsInstructionLoaded(executorID, path string) bool
 	// IsMemoryIndexLoaded 当前历史里是否已有这个路径、这个项目的记忆目录？
@@ -133,7 +135,7 @@ func (c *agentContextImpl) Load(param *ContextLoadParam) error {
 	return nil
 }
 
-// AppendItems 追加一批 Item，并应用摘要覆盖范围。
+// AppendItems 追加一批 Item，并应用摘要和思考拒收标记。
 func (c *agentContextImpl) AppendItems(items ...*defs.Item) error {
 	// 1. 检查本批所有 Item。
 	for index, item := range items {
@@ -141,9 +143,17 @@ func (c *agentContextImpl) AppendItems(items ...*defs.Item) error {
 			return fmt.Errorf("append context item %d: %w", index, err)
 		}
 	}
-	// 2. 在候选历史中追加副本，遇到摘要时裁剪已覆盖内容。
+	// 2. 在候选历史中追加副本，应用摘要或思考拒收标记。
 	candidate := c.items
 	for _, item := range items {
+		if item.IsAgentHandoff() {
+			candidate = nil
+		}
+		if item.Kind == defs.ItemAgentChange || item.Kind == defs.ItemEncryptedReasoningRejected {
+			candidate = slices.DeleteFunc(slices.Clone(candidate), func(previous *defs.Item) bool {
+				return previous.Kind == defs.ItemReasoning
+			})
+		}
 		if item.Kind != defs.ItemContextSummary {
 			candidate = append(candidate, item.Clone())
 			continue
@@ -154,10 +164,10 @@ func (c *agentContextImpl) AppendItems(items ...*defs.Item) error {
 		}
 		candidate = compacted
 	}
-	// 3. 全部追加成功后替换历史；摘要替换历史时数值基准失效，实际思考模式保留。
+	// 3. 替换历史；裁剪历史时清除数值基准和计数缓存，保留实际思考模式。
 	c.items = candidate
 	for _, item := range items {
-		if item.Kind == defs.ItemContextSummary {
+		if item.Kind == defs.ItemAgentChange || item.Kind == defs.ItemContextSummary || item.Kind == defs.ItemEncryptedReasoningRejected {
 			c.invalidateLastRequestUsage()
 			clear(c.textTokenCounts)
 			clear(c.reasoningTokenCounts)
@@ -387,6 +397,12 @@ func (c *agentContextImpl) getLastRequestInputTokens(systemTokens, toolTokens in
 func (c *agentContextImpl) IsCompacted() bool {
 	// 1. 检查首个 Item 的类别。
 	return len(c.items) > 0 && c.items[0].Kind == defs.ItemContextSummary
+}
+
+// IsReasoningPresent 历史中是否还有思考 Item？
+func (c *agentContextImpl) IsReasoningPresent() bool {
+	// 1. 检查现有历史中的 Item 类别。
+	return slices.ContainsFunc(c.items, func(item *defs.Item) bool { return item.Kind == defs.ItemReasoning })
 }
 
 // IsAgentsInstructionLoaded 当前历史里是否已有这个 Executor 下这个路径的目录规则？

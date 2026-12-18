@@ -249,7 +249,7 @@ export function EntityCombobox(
                 key={value}
                 value={value}
                 disabled={known.get(value)?.disabled}
-                className="min-h-8 min-w-0 text-table"
+                className="min-h-8 min-w-0"
               >
                 {known.get(value)?.icon}
                 <OverflowTooltip render={<span className="min-w-0 truncate" />}>

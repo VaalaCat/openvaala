@@ -433,7 +433,7 @@ final class StageTwoConversationTests: XCTestCase {
         app.buttons["local"].tap()
         XCTAssertTrue(app.buttons["settings-directory"].label.contains("/workspace/release"))
         app.buttons["MCP"].tap()
-        XCTAssertTrue(app.staticTexts["服务器未响应"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["连接失败"].waitForExistence(timeout: 8))
         app.buttons["技能"].tap()
         XCTAssertTrue(app.staticTexts["review-release"].waitForExistence(timeout: 8))
         app.buttons["完成"].tap()

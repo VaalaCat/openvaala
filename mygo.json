@@ -3,12 +3,12 @@
   "slug": "openvaala",
   "identifier": "cloud.vaala.openvaala.desktop",
   "version": "0.2.0",
-  "main": "./cmd/openvaala-desktop",
+  "main": "./cmd/openvaala-app",
   "out": "dist/desktop",
   "resources": [
-    "internal/desktop/fonts/NotoSerif-OFL.txt",
+    "internal/app/fonts/NotoSerif-OFL.txt",
     "resources/licenses/IBM-Plex-Sans.txt",
-    "resources/licenses/Lilex.txt",
+    "resources/licenses/JetBrains-Mono.txt",
     "resources/licenses/Lucide.txt",
     "resources/licenses/MyGo.txt",
     "resources/licenses/Zed-One.txt",
@@ -17,7 +17,18 @@
   ],
   "macos": {
     "icon": "dist/desktop-assets/AppIcon.icns",
-    "minimumSystemVersion": "12.0"
+    "minimumSystemVersion": "13.0"
+  },
+  "ios": {
+    "identifier": "cat.vaala.openvaala.mobile",
+    "minimumSystemVersion": "17.0",
+    "multipleWindows": true,
+    "infoPlist": {"NSAppTransportSecurity": {"NSAllowsLocalNetworking": true}}
+  },
+  "android": {
+    "identifier": "cat.vaala.openvaala.mobile",
+    "minSdk": 26,
+    "cleartextLocalhost": true
   },
   "linux": {
     "webview": true,

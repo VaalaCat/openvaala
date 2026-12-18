@@ -533,43 +533,54 @@ func (s *acpAgentSession) flushChunk(status defs.ReasoningStatus) {
 		return
 	}
 	s.chunk = nil
+	// 1. 还原用户输入里的正文、协作来信和系统提示。
 	if c.role == "user" {
-		c.item.Message.Content = restoreUserBlocks(c.userBlocks)
-		if len(c.item.Message.Content) == 0 {
+		parts := restoreUserBlocks(c.userBlocks)
+		if len(parts) == 0 {
 			return
 		}
-		message := c.item.Message
-		parts := restoreUserContent(message.Content)
-		message.Content = parts
-		if len(parts) > 0 && parts[0].Text != nil {
-			if messages := restoreAgentMessages(parts[0].Text.Text); len(messages) > 0 {
-				last := messages[len(messages)-1]
-				last.Content = append(last.Content, parts[1:]...)
-				c.item.Message = messages[0]
-				s.stream(agent.AgentEventItemCompleted, c.index, c.item, nil)
-				for _, message := range messages[1:] {
-					item := &defs.Item{ID: defs.NewItemID(), Kind: defs.ItemMessage, Message: message}
-					s.stream(agent.AgentEventItemCompleted, s.itemIndex, item, nil)
-					s.itemIndex++
-				}
-				return
-			}
+		change, parts := parseAgentHandoff(parts)
+		parts = restoreUserContent(parts)
+		if len(parts) == 0 {
+			return
 		}
-		if s.events == nil {
-			var words []string
-			for _, part := range parts {
-				if part.Text != nil {
-					words = append(words, part.Text.Text)
-				}
-			}
-			text := strings.Join(words, "\n")
-			if !s.previewHasUser {
-				s.preview.FirstUserMessage = text
-				s.previewHasUser = true
-			}
-			s.preview.LastUserMessage = text
+		items := restoreReplayInputs(parts)
+		if len(items) == 0 {
+			c.item.Message.Content = parts
+			items = []*defs.Item{c.item}
 		}
+		if change != nil && s.events != nil {
+			items = append([]*defs.Item{{Kind: defs.ItemAgentChange, AgentChange: change}}, items...)
+		}
+		for i, item := range items {
+			if s.events == nil {
+				if item.Message == nil || item.Message.From.Kind != defs.IdentityUser {
+					continue
+				}
+				var words []string
+				for _, part := range item.Message.Content {
+					if part.Text != nil {
+						words = append(words, part.Text.Text)
+					}
+				}
+				text := strings.Join(words, "\n")
+				if !s.previewHasUser {
+					s.preview.FirstUserMessage, s.previewHasUser = text, true
+				}
+				s.preview.LastUserMessage = text
+				continue
+			}
+			index := c.index
+			item.ID = c.item.ID
+			if i > 0 {
+				index, item.ID = s.itemIndex, defs.NewItemID()
+				s.itemIndex++
+			}
+			s.stream(agent.AgentEventItemCompleted, index, item, nil)
+		}
+		return
 	}
+	// 2. 完成回复或推理草稿。
 	kind := agent.AgentEventItemCompleted
 	if c.item.Reasoning != nil {
 		c.item.Reasoning.Status = status

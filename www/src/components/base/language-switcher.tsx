@@ -35,7 +35,6 @@ export function LanguageSwitcher({
         >
           {supportedLanguages.map(({ value, label }) => (
             <DropdownMenuRadioItem
-              className="text-ui"
               key={value}
               value={value}
               closeOnClick

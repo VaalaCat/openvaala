@@ -8,7 +8,8 @@ export function usePageNavigation(
   title: string,
   parent?: PageNavigation["parent"],
   parents?: PageNavigation["parents"],
-  onTitleClick?: PageNavigation["onTitleClick"]
+  onTitleClick?: PageNavigation["onTitleClick"],
+  subtitle?: string
 ): void {
   const { key } = useLocation()
   const setNavigation = useOutletContext<
@@ -23,6 +24,7 @@ export function usePageNavigation(
     setNavigation?.({
       locationKey: key,
       title,
+      subtitle,
       parents: parentsKey ? JSON.parse(parentsKey) : undefined,
       parent: parentLabel
         ? {
@@ -37,6 +39,7 @@ export function usePageNavigation(
   }, [
     key,
     title,
+    subtitle,
     parentLabel,
     parentPath,
     parentIcon,

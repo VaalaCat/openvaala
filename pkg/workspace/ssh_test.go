@@ -20,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/telemetry/telemetrytest"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
@@ -1186,6 +1188,35 @@ func TestSSHWorkspaceLoginShells(t *testing.T) {
 				}, true); code != -1 || err != nil {
 					t.Fatalf("terminate tty=%v code = %d, err = %v", tty, code, err)
 				}
+			}
+		})
+	}
+}
+
+// TestSSHBrowserSession 检查首次连接时机以及普通命令和 PTY 收到的远端环境。
+func TestSSHBrowserSession(t *testing.T) {
+	// 1. 通过 SSH Executor 打开带客户端标记的工作区。
+	server := newSSHTestServer(t)
+	root := t.TempDir()
+	remote := executor.NewSSHExecutor(executor.NewSSHExecutorOpt(&defs.ExecutorDefinition{ID: "remote", Kind: defs.ExecutorKindSSH}, "tester@"+server.address, server.identityFile))
+	ws, err := remote.NewWorkspace(t.Context(), &executor.NewWorkspaceRequest{RootDirectory: root, Environment: []string{"OV_CLIENT_ONLY=private"}, BrowserSessionName: "ov-ba897bf884f6"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	if got := server.acceptedConnections.Load(); got != 0 {
+		t.Fatalf("connections before first command = %d", got)
+	}
+	// 2. 两种命令都只读到会话名，读不到客户端标记。
+	for name, tty := range map[string]bool{"bash": false, "pty": true} {
+		t.Run(name, func(t *testing.T) {
+			var out bytes.Buffer
+			process, err := ws.StartProcess(t.Context(), &workspace.ProcessRequest{Directory: root, TTY: tty, Command: `printf '%s:%s' "$AGENT_BROWSER_SESSION" "$OV_CLIENT_ONLY"`, Stdout: &out})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if code, err := process.Wait(); err != nil || code != 0 || out.String() != "ov-ba897bf884f6:" {
+				t.Fatalf("exit=%d err=%v output=%q", code, err, out.String())
 			}
 		})
 	}

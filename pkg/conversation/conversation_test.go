@@ -282,7 +282,7 @@ func TestConversationRun(t *testing.T) {
 				}
 				notified.reply <- modelResponse{text: "summary for user"}
 				finished, completed := h.nextTurnFinished(t)
-				if finished.Status != defs.TurnStatusCompleted || slices.Contains(finished.InputItemIDs, id) || !slices.Contains(completed, "summary for user") {
+				if finished.Status != defs.TurnStatusCompleted || slices.Contains(defs.GetItemIDs(finished.InputItems), id) || !slices.Contains(completed, "summary for user") {
 					t.Fatalf("summary Turn=%+v completed=%v", finished, completed)
 				}
 			},
@@ -311,7 +311,7 @@ func TestConversationRun(t *testing.T) {
 					t.Fatalf("interrupt=%s %v", turnID, err)
 				}
 				interrupted, _ := h.waitTurnFinished(t, id)
-				if interrupted.Status != defs.TurnStatusInterrupted || slices.Contains(interrupted.InputItemIDs, steer[0].ID) {
+				if interrupted.Status != defs.TurnStatusInterrupted || slices.Contains(defs.GetItemIDs(interrupted.InputItems), steer[0].ID) {
 					t.Fatalf("interrupted Turn=%+v", interrupted)
 				}
 				// 用户中断主 Agent 后通知只排队：下一条用户输入先开一轮，通知在它之后开一轮。
@@ -2589,7 +2589,7 @@ func (h *conversationHarness) nextTurnFinished(t *testing.T) (*session.SessionTu
 // waitTurnFinished 等读入了 itemID 的根 Turn 结束，返回结束事件和期间完成的消息文本。
 func (h *conversationHarness) waitTurnFinished(t *testing.T, itemID defs.ItemID) (*session.SessionTurnFinished, []string) {
 	t.Helper()
-	// 1. 五秒内收集已完成的消息，遇到 InputItemIDs 含 itemID 的 Turn 结束事件时返回；itemID 为空时任一轮都算。
+	// 1. 五秒内收集已完成的消息，遇到 InputItems 含 itemID 的 Turn 结束事件时返回；itemID 为空时任一轮都算。
 	var completed []string
 	timeout := time.After(5 * time.Second)
 	for {
@@ -2604,7 +2604,7 @@ func (h *conversationHarness) waitTurnFinished(t *testing.T, itemID defs.ItemID)
 					completed = append(completed, itemText(event.Event.Item))
 				}
 			case *session.SessionTurnFinished:
-				if itemID == "" || slices.Contains(event.InputItemIDs, itemID) {
+				if itemID == "" || slices.Contains(defs.GetItemIDs(event.InputItems), itemID) {
 					return event, completed
 				}
 			}
@@ -2624,7 +2624,7 @@ func (h *conversationHarness) ackUntilTurnFinished(t *testing.T, itemID defs.Ite
 		case request := <-h.model.requests:
 			request.reply <- modelResponse{text: "ack"}
 		case event := <-h.events:
-			if finished, ok := event.(*session.SessionTurnFinished); ok && slices.Contains(finished.InputItemIDs, itemID) {
+			if finished, ok := event.(*session.SessionTurnFinished); ok && slices.Contains(defs.GetItemIDs(finished.InputItems), itemID) {
 				return finished
 			}
 		case <-timeout:
@@ -4472,6 +4472,239 @@ func TestConversationHookStartSource(t *testing.T) {
 			}
 			if !slices.Equal(got, tt.wantStarts) {
 				t.Fatalf("start hooks = %v, want %v", got, tt.wantStarts)
+			}
+		})
+	}
+}
+
+// TestTurnNeedReport 检查子 Agent 读入不同来源的输入后是否汇报。
+func TestTurnNeedReport(t *testing.T) {
+	// 1. 准备同一子任务收到的兄弟、父方及用户消息。
+	c := &conversationImpl{rootSessionID: "root"}
+	child := defs.Session{ID: "child", ParentSessionID: c.rootSessionID}
+	sibling := newAgentMessage(defs.Session{ID: "peer"}, child.ID, defs.AgentRelationSibling, "请核对")
+	parent := newAgentMessage(defs.Session{ID: c.rootSessionID}, child.ID, defs.AgentRelationAncestor, "请汇报")
+	user := &defs.Item{Kind: defs.ItemMessage, Message: &defs.Message{From: &defs.Address{Kind: defs.IdentityUser}}}
+	// 2. 只按本轮实际读入的内容判断。
+	for _, tt := range []struct {
+		name   string
+		inputs []*defs.Item
+		want   bool
+	}{
+		{"empty", nil, true},
+		{"only siblings", []*defs.Item{sibling, sibling}, false},
+		{"sibling then parent", []*defs.Item{sibling, parent}, true},
+		{"parent then sibling", []*defs.Item{parent, sibling}, true},
+		{"sibling then user", []*defs.Item{sibling, user}, true},
+		{"user", []*defs.Item{user}, true},
+		{"unknown", []*defs.Item{sibling, {ID: "blocked"}}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := c.isTurnNeedReport(child, tt.inputs); got != tt.want {
+				t.Fatalf("report=%t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestConversationRequeuedParentSteer 检查父方补充回队后只有实际处理它的轮次汇报。
+func TestConversationRequeuedParentSteer(t *testing.T) {
+	// 1. 用兄弟消息唤醒空闲子任务，在模型仍在执行时提交父方补充。
+	store := openConversationDAO(t)
+	model := newConversationModel(t)
+	created := createTestConversation(t, store, model)
+	root := created.GetRootSessionID()
+	a := saveHistoricalAgent(t, store, created.GetID(), root, "A", nil)
+	b := saveHistoricalAgent(t, store, created.GetID(), root, "B", nil)
+	c, err := reopenTestConversation(t, created, conversationOpt(store, model))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := startTestConversation(t, store, model, c)
+	if _, err := c.SendMessage(t.Context(), a, &SendMessageParam{SessionID: b, Message: "请核对编号"}); err != nil {
+		t.Fatal(err)
+	}
+	receiveModelRequest(t, model).reply <- modelResponse{reasoning: "checking", hold: true}
+	steer, err := c.SendMessage(t.Context(), root, &SendMessageParam{SessionID: b, Mode: session.SessionInputModeSteer, Message: "补充父方要求"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, _ := h.impl().runningSessions.Load(b)
+	unread, err := child.GetUnreadSteer(t.Context())
+	if err != nil || len(unread) != 1 || unread[0].ID != steer {
+		t.Fatalf("unread=%+v, err=%v", unread, err)
+	}
+	// 2. 中断兄弟开启的轮次，下一轮由未读的父方补充开启。
+	interrupted, err := c.StopAgent(t.Context(), root, b)
+	if err != nil || interrupted == "" {
+		t.Fatalf("interrupt=%s, err=%v", interrupted, err)
+	}
+	next := receiveModelRequest(t, model)
+	if !strings.Contains(requestJSON(next), "补充父方要求") || !strings.Contains(requestJSON(next), "SessionID: "+string(b)) {
+		t.Fatalf("unexpected next request: %s", requestJSON(next))
+	}
+	next.reply <- modelResponse{text: "父方要求已完成"}
+	// 3. 核对父方只收到第二轮的完成通知。
+	report := receiveModelRequest(t, model)
+	if !strings.Contains(requestJSON(report), "父方要求已完成") {
+		t.Fatalf("unexpected report: %s", requestJSON(report))
+	}
+	report.reply <- modelResponse{text: "收到"}
+	finished, _ := h.nextTurnFinished(t)
+	latest := latestTurn(t, store, b)
+	if latest.ID == interrupted || len(finished.InputItems) != 1 || finished.InputItems[0].Message.SubagentNotification.SourceTurnID != latest.ID {
+		t.Fatalf("child=%+v, parent=%+v", latest, finished)
+	}
+}
+
+// takeoverQuery 仅在新任接管收件箱时注入一次读失败。
+type takeoverQuery struct {
+	dao.Query
+	remaining  atomic.Int32
+	persistent atomic.Bool
+}
+
+func (q *takeoverQuery) GetSessionCheckpoint(ctx context.Context, cid defs.ConversationID, id defs.SessionID) (*defs.SessionCheckpoint, error) {
+	if q.persistent.Load() || q.remaining.Add(-1) == 0 {
+		return nil, errors.New("inbox read failed")
+	}
+	return q.Query.GetSessionCheckpoint(ctx, cid, id)
+}
+
+// TestAgentTakeoverRecovery 检查加载失败后前任仍能开轮，以及已写入的交接不会在重启后重复。
+func TestAgentTakeoverRecovery(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint(fail), func(t *testing.T) {
+			ctx := t.Context()
+			store, model := openConversationDAO(t), newConversationModel(t)
+			opt := conversationOpt(store, model)
+			q := &takeoverQuery{Query: store.query}
+			opt.Query = q
+			c, err := CreateConversation(ctx, defs.NewConversationID(), "assistant", defs.ModelSelection{}, defs.ExecutorSettings{}, defs.ExecutorSettings{}, opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := startTestConversation(t, store, model, c)
+			id := c.GetRootSessionID()
+			instance, _ := h.impl().runningSessions.Load(id)
+			if _, err := instance.GetStatus(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if fail {
+				q.remaining.Store(3)
+			}
+			next, err := c.SetSessionAgent(ctx, &SetSessionAgentRequest{SessionID: id, AgentName: "worker"})
+			if fail {
+				if err == nil || !strings.Contains(err.Error(), "inbox read failed") || h.record(t, id).AgentName != "assistant" {
+					t.Fatalf("rollback: %+v %v", next, err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			// 持有过期的外部记录时，实际原生实例不能被当成外部驱动使用。
+			stale := h.record(t, id)
+			stale.External = &defs.ExternalSession{SessionID: "old"}
+			if _, err := h.impl().getExternalSession(ctx, stale); !errors.Is(err, session.ErrSessionBusy) {
+				t.Fatalf("stale binding: %v", err)
+			}
+			item := h.input(t, session.SessionInputModeNormal, "continue")
+			receiveModelRequest(t, model).reply <- modelResponse{text: "ok"}
+			h.waitTurnFinished(t, item)
+			if fail {
+				return
+			}
+			h.stop(t)
+			if err := store.mutation.SetSession(ctx, next); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := reopenTestConversation(t, c, opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			again := startTestConversation(t, store, model, reopened)
+			if again.record(t, id).AgentHandoff != nil {
+				t.Fatal("committed handoff still pending")
+			}
+		})
+	}
+}
+
+// TestAgentChangeBlockedInput 检查未就绪外部驱动和恢复旧收件箱失败都不会卡住对话。
+func TestAgentChangeBlockedInput(t *testing.T) {
+	for _, scenario := range []string{"restoring", "persistent-read-failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			store, model := openConversationDAO(t), newConversationModel(t)
+			opt := conversationOpt(store, model)
+			q := &takeoverQuery{Query: store.query}
+			opt.Query = q
+			c, err := CreateConversation(ctx, defs.NewConversationID(), "assistant", defs.ModelSelection{}, defs.ExecutorSettings{}, defs.ExecutorSettings{}, opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := startTestConversation(t, store, model, c)
+			id := c.GetRootSessionID()
+			old, _ := h.impl().runningSessions.Load(id)
+			if _, err := old.GetStatus(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "restoring" {
+				child := defs.Session{ID: defs.NewSessionID(), ConversationID: c.GetID(), ParentSessionID: id, AgentName: "worker", External: &defs.ExternalSession{AgentType: defs.AgentTypeACP}}
+				h.impl().sessionRecords.Store(child.ID, child)
+				h.impl().runningSessions.Store(child.ID, &conversationExternalSession{ready: make(chan struct{})})
+				defer h.impl().runningSessions.Delete(child.ID)
+				_, err = c.SendMessage(ctx, id, &SendMessageParam{SessionID: child.ID, Message: "continue", Model: "worker/large"})
+				if !errors.Is(err, session.ErrSessionBusy) {
+					t.Fatalf("model change during replay: %v", err)
+				}
+			} else {
+				q.persistent.Store(true)
+				_, err = c.SetSessionAgent(ctx, &SetSessionAgentRequest{SessionID: id, AgentName: "worker"})
+				if err == nil || strings.Count(err.Error(), "inbox read failed") != 2 {
+					t.Fatalf("resume error: %v", err)
+				}
+				if _, ok := h.impl().runningSessions.Load(id); ok {
+					t.Fatal("paused instance remains registered")
+				}
+				q.persistent.Store(false)
+			}
+			item := h.input(t, session.SessionInputModeNormal, "continue")
+			receiveModelRequest(t, model).reply <- modelResponse{text: "ok"}
+			h.waitTurnFinished(t, item)
+		})
+	}
+}
+
+// TestUndoAgentModel 反悔时显式模型应覆盖旧选择，非法选择不改变当前会话。
+func TestUndoAgentModel(t *testing.T) {
+	for _, tc := range []struct{ model, want string }{{"", "test"}, {"other", "other"}, {"missing", ""}} {
+		t.Run(tc.model, func(t *testing.T) {
+			ctx := t.Context()
+			store, model := openConversationDAO(t), newConversationModel(t)
+			opt := conversationOpt(store, model)
+			c, err := CreateConversation(ctx, defs.NewConversationID(), "assistant", defs.ModelSelection{}, defs.ExecutorSettings{}, defs.ExecutorSettings{}, opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := startTestConversation(t, store, model, c)
+			id := c.GetRootSessionID()
+			if _, err := c.SetSessionAgent(ctx, &SetSessionAgentRequest{SessionID: id, AgentName: "worker"}); err != nil {
+				t.Fatal(err)
+			}
+			req := &SetSessionAgentRequest{SessionID: id, AgentName: "assistant"}
+			if tc.model != "" {
+				req.Model.Ref = defs.ModelRef{ProviderID: "test", ModelID: tc.model}
+			}
+			got, err := c.SetSessionAgent(ctx, req)
+			if tc.want == "" {
+				if err == nil || h.record(t, id).AgentName != "worker" {
+					t.Fatalf("invalid choice: %+v %v", got, err)
+				}
+				return
+			}
+			if err != nil || got.Model.Ref.ModelID != tc.want || got.AgentHandoff != nil {
+				t.Fatalf("undo: %+v %v", got, err)
 			}
 		})
 	}

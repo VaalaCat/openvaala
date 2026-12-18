@@ -231,15 +231,15 @@ func TestWorldChannelFrameLimit(t *testing.T) {
 
 func TestWorldChannelCompression(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		size       int
-		random     bool
-		compressed bool
+		name    string
+		size    int
+		random  bool
+		markers []byte
 	}{
-		{"threshold", 16 << 10, false, false},
-		{"compressible", 16<<10 + 1, false, true},
-		{"incompressible", 16<<10 + 1, true, false},
-		{"decompressed over limit", 32<<20 + 1, false, true},
+		{"threshold", 16 << 10, false, []byte{0}},
+		{"compressible with interleaved raw write", 20 << 10, false, []byte{1, 0, 1}},
+		{"incompressible", 16<<10 + 1, true, []byte{0}},
+		{"decompressed over limit", 32<<20 + 1, false, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -274,16 +274,26 @@ func TestWorldChannelCompression(t *testing.T) {
 				}
 				return
 			}
-			if err := dial.WriteMessage(ctx, message); err != nil {
-				t.Fatal(err)
-			}
-			frame := <-b.in
-			if got := len(frame) < len(message)+25; got != tc.compressed {
-				t.Fatalf("frame length %d, compressed = %v, want %v", len(frame), got, tc.compressed)
-			}
-			b.in <- frame
-			if got, err := accept.Channel.ReadMessage(ctx); err != nil || !bytes.Equal(got, message) {
-				t.Fatalf("message length %d: %v", len(got), err)
+			// 1. 交替发送普通和原始消息，核对标记和对端还原的载荷。
+			channel := dial.(*secureChannelImpl)
+			for i, want := range tc.markers {
+				write := dial.WriteMessage
+				if i == 1 {
+					write = dial.WriteMessageRaw
+				}
+				if err := write(ctx, message); err != nil {
+					t.Fatal(err)
+				}
+				frame := <-b.in
+				nonce := channelNonce(uint64(i + 1))
+				plaintext, err := channel.sendCipher.Open(nil, nonce[:], frame[8:], channel.channelID)
+				if err != nil || len(plaintext) == 0 || plaintext[0] != want {
+					t.Fatalf("message %d: expected encoding marker %d (%v)", i, want, err)
+				}
+				b.in <- frame
+				if got, err := accept.Channel.ReadMessage(ctx); err != nil || !bytes.Equal(got, message) {
+					t.Fatalf("message %d length %d: %v", i, len(got), err)
+				}
 			}
 		})
 	}

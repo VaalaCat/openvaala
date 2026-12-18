@@ -382,6 +382,11 @@ func TestItemValidateContextItem(t *testing.T) {
 			wantErr: `context item kind "model_change" is written by the runtime`,
 		},
 		{
+			name:    "reasoning_rejection_written_by_runtime",
+			item:    &defs.Item{ID: "i", Kind: defs.ItemEncryptedReasoningRejected},
+			wantErr: `context item kind "encrypted_reasoning_rejected" is written by the runtime`,
+		},
+		{
 			name:    "executors_change_written_by_runtime",
 			item:    &defs.Item{ID: "i", Kind: defs.ItemExecutorsChange},
 			wantErr: `context item kind "executors_change" is written by the runtime`,

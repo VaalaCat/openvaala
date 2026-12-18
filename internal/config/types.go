@@ -4,7 +4,7 @@ import (
 	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
 // ── Config 配置错误 ──
@@ -59,24 +59,24 @@ type WorldRemoteAccessConfig struct {
 // WorldNodeConfig 描述本机节点的注册信息与对外开放的 Agent。
 type WorldNodeConfig struct {
 	// 是否在 serve 中运行本机节点？
-	Enabled          bool                           `mapstructure:"enabled" yaml:"enabled" default:"false"`
-	Name             string                         `mapstructure:"name" yaml:"name"`
-	Domain           string                         `mapstructure:"domain" yaml:"domain"`
-	ServerURL        string                         `mapstructure:"server_url" yaml:"server_url"`
-	DirectURLs       []string                       `mapstructure:"direct_urls" yaml:"direct_urls,omitempty"`
-	DefaultTarget    string                         `mapstructure:"default_target" yaml:"default_target,omitempty"`
-	AdvertiseTargets []worldserver.AdvertisedTarget `mapstructure:"advertise_targets" yaml:"advertise_targets,omitempty"`
+	Enabled          bool                             `mapstructure:"enabled" yaml:"enabled" default:"false"`
+	Name             string                           `mapstructure:"name" yaml:"name"`
+	Domain           string                           `mapstructure:"domain" yaml:"domain"`
+	ServerURL        string                           `mapstructure:"server_url" yaml:"server_url"`
+	DirectURLs       []string                         `mapstructure:"direct_urls" yaml:"direct_urls,omitempty"`
+	DefaultTarget    string                           `mapstructure:"default_target" yaml:"default_target,omitempty"`
+	AdvertiseTargets []worldprotocol.AdvertisedTarget `mapstructure:"advertise_targets" yaml:"advertise_targets,omitempty"`
 }
 
 // WorldServerConfig 描述本域控制面的监听地址、管理凭据和初始规则。
 type WorldServerConfig struct {
 	// 是否启用域控制面？
-	Enabled    bool                  `mapstructure:"enabled" yaml:"enabled" default:"false"`
-	Listen     string                `mapstructure:"listen" yaml:"listen"`
-	Domain     string                `mapstructure:"domain" yaml:"domain"`
-	PublicURL  string                `mapstructure:"public_url" yaml:"public_url,omitempty"`
-	AdminToken string                `mapstructure:"admin_token" yaml:"admin_token"`
-	ACL        []worldserver.ACLRule `mapstructure:"acl" yaml:"acl,omitempty"`
+	Enabled    bool                    `mapstructure:"enabled" yaml:"enabled" default:"false"`
+	Listen     string                  `mapstructure:"listen" yaml:"listen"`
+	Domain     string                  `mapstructure:"domain" yaml:"domain"`
+	PublicURL  string                  `mapstructure:"public_url" yaml:"public_url,omitempty"`
+	AdminToken string                  `mapstructure:"admin_token" yaml:"admin_token"`
+	ACL        []worldprotocol.ACLRule `mapstructure:"acl" yaml:"acl,omitempty"`
 }
 
 // WorldSettings 是设置页可见的本机节点和控制面配置。
@@ -99,13 +99,13 @@ type WorldSettingsUpdate struct {
 }
 
 type WorldNodeSettings struct {
-	Enabled          bool                           `json:"enabled"`
-	Name             string                         `json:"name"`
-	Domain           string                         `json:"domain"`
-	ServerURL        string                         `json:"server_url"`
-	DirectURLs       []string                       `json:"direct_urls"`
-	DefaultTarget    string                         `json:"default_target"`
-	AdvertiseTargets []worldserver.AdvertisedTarget `json:"advertise_targets"`
+	Enabled          bool                             `json:"enabled"`
+	Name             string                           `json:"name"`
+	Domain           string                           `json:"domain"`
+	ServerURL        string                           `json:"server_url"`
+	DirectURLs       []string                         `json:"direct_urls"`
+	DefaultTarget    string                           `json:"default_target"`
+	AdvertiseTargets []worldprotocol.AdvertisedTarget `json:"advertise_targets"`
 }
 
 type WorldServerSettings struct {

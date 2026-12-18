@@ -412,7 +412,7 @@ func TestExternalSessionAutonomousTurn(t *testing.T) {
 			}
 			send(t, h.updates, ExternalSessionEvent(&ExternalTurnFinishedEvent{TurnID: id, Status: defs.TurnStatusCompleted}))
 			finished := nextEvent[*session.SessionTurnFinished](t, h)
-			if finished.TurnID != id || len(finished.InputItemIDs) != 0 || (len(finished.Outputs) == 1) != withReply {
+			if finished.TurnID != id || len(finished.InputItems) != 0 || (len(finished.Outputs) == 1) != withReply {
 				t.Fatalf("finished autonomous turn = %+v", finished)
 			}
 			q, _ := h.GetHistoryDAO()
@@ -498,7 +498,7 @@ func TestExternalSessionInput(t *testing.T) {
 				h.provider.driver.crash <- errors.New("pipe closed")
 			}
 			finished := nextEvent[*session.SessionTurnFinished](t, h)
-			if !slices.Equal(finished.InputItemIDs, ids) || finished.Status != want || len(h.history(t)) != 3 {
+			if !slices.Equal(defs.GetItemIDs(finished.InputItems), ids) || finished.InputItems[1].Message.Content[0].Text.Text != "two" || finished.Status != want || len(h.history(t)) != 3 {
 				t.Fatalf("finished %+v", finished)
 			}
 			cp, err = q.GetSessionCheckpoint(t.Context(), h.record.ConversationID, h.record.ID)
@@ -523,7 +523,7 @@ func TestExternalSessionInput(t *testing.T) {
 				if outcome == "reopen fails" {
 					h.provider.driver.crash <- errors.New("history missing")
 					end := nextEvent[*session.SessionTurnFinished](t, h)
-					if end.Err == nil || end.Err.Error() != "external session cannot be restored: history missing" || !slices.Equal(end.InputItemIDs, []defs.ItemID{nextID}) || end.Status != defs.TurnStatusFailed {
+					if end.Err == nil || end.Err.Error() != "external session cannot be restored: history missing" || !slices.Equal(defs.GetItemIDs(end.InputItems), []defs.ItemID{nextID}) || end.Status != defs.TurnStatusFailed {
 						t.Fatalf("restore failure %+v", end)
 					}
 					if _, err := h.HandleInput(t.Context(), &session.SessionInput{Item: message(defs.IdentityUser, "new"), Mode: session.SessionInputModeNormal}); err == nil || err.Error() != end.Err.Error() {
@@ -613,8 +613,8 @@ func TestExternalSessionAppendContextItems(t *testing.T) {
 		}
 		start.reply <- nil
 		send(t, h.updates, ExternalSessionEvent(&ExternalTurnFinishedEvent{TurnID: start.id, Status: defs.TurnStatusCompleted}))
-		if done := nextEvent[*session.SessionTurnFinished](t, h); !slices.Equal(done.InputItemIDs, []defs.ItemID{id}) {
-			t.Fatalf("turn input IDs = %v", done.InputItemIDs)
+		if done := nextEvent[*session.SessionTurnFinished](t, h); !slices.Equal(defs.GetItemIDs(done.InputItems), []defs.ItemID{id}) {
+			t.Fatalf("turn input IDs = %v", defs.GetItemIDs(done.InputItems))
 		}
 	}
 }
@@ -745,6 +745,7 @@ func TestExternalSessionLifecycle(t *testing.T) {
 					got <- items
 				}()
 				queued := message(defs.IdentityAgent, "report")
+				queued.Message.AgentSender = &defs.AgentSender{Relation: defs.AgentRelationAncestor}
 				_, err := h.HandleInput(t.Context(), &session.SessionInput{Mode: session.SessionInputModeSteer, Item: queued})
 				if err != nil {
 					t.Fatal(err)
@@ -778,6 +779,14 @@ func TestExternalSessionLifecycle(t *testing.T) {
 					wantNextID = h.input(t, "next question")
 				}
 				send(t, h.updates, ExternalSessionEvent(&ExternalTurnFinishedEvent{TurnID: start.id, Status: defs.TurnStatusCompleted}))
+				finished := nextEvent[*session.SessionTurnFinished](t, h)
+				wantIDs := []defs.ItemID{start.items[0].ID}
+				if name == "read agent message" {
+					wantIDs = append(wantIDs, queued.ID)
+				}
+				if !slices.Equal(defs.GetItemIDs(finished.InputItems), wantIDs) || name == "read agent message" && finished.InputItems[1].Message.AgentSender.Relation != defs.AgentRelationAncestor {
+					t.Fatalf("turn inputs=%+v", finished.InputItems)
+				}
 				second := recv(t, d.starts)
 				if len(second.items) != 1 || second.items[0].ID != wantNextID {
 					t.Fatal(second.items)
@@ -792,8 +801,8 @@ func TestExternalSessionLifecycle(t *testing.T) {
 				if name == "start fails before steer" {
 					start.reply <- errors.New("send failed")
 					end := nextEvent[*session.SessionTurnFinished](t, h)
-					if len(end.InputItemIDs) != 1 {
-						t.Fatal(end.InputItemIDs)
+					if len(end.InputItems) != 1 {
+						t.Fatal(defs.GetItemIDs(end.InputItems))
 					}
 					second := recv(t, d.starts)
 					if len(second.items) != 1 || second.items[0].ID != id {
@@ -808,8 +817,8 @@ func TestExternalSessionLifecycle(t *testing.T) {
 					send(t, h.updates, ExternalSessionEvent(&ExternalTurnFinishedEvent{TurnID: start.id, Status: defs.TurnStatusCompleted}))
 					steer.reply <- nil
 					end := nextEvent[*session.SessionTurnFinished](t, h)
-					if len(end.InputItemIDs) != 2 || end.InputItemIDs[1] != id {
-						t.Fatal(end.InputItemIDs)
+					if len(end.InputItems) != 2 || end.InputItems[1].ID != id || end.InputItems[1].Message.Content[0].Text.Text != "extra" {
+						t.Fatal(defs.GetItemIDs(end.InputItems))
 					}
 				}
 			case "shutdown during turn":

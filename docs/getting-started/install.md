@@ -22,7 +22,7 @@ Each [release](https://github.com/VaalaCat/openvaala/releases) has:
   openvaala --version
   ```
 
-- **Desktop packages** for macOS (a universal app for Apple silicon and Intel, macOS 12 or later) and Linux. The desktop app contains the full command-line tool as well; see [Desktop](../guides/desktop.md) for how to use it from a terminal and what Linux needs.
+- **Desktop packages** for macOS (a universal app for Apple silicon and Intel, macOS 13 or later) and Linux. The desktop app contains the full command-line tool as well; see [Desktop](../guides/desktop.md) for how to use it from a terminal and what Linux needs.
 
 ## With go install
 
@@ -32,15 +32,15 @@ If you have Go, this installs the command-line tool into `$(go env GOPATH)/bin`:
 go install github.com/VaalaCat/openvaala/cmd/openvaala@latest
 ```
 
-The same command with `cmd/openvaala-desktop` installs a separate binary named `openvaala-desktop`, also into `$(go env GOPATH)/bin`. Running it opens the desktop window, and it contains the same command-line tool. It is not the desktop package: no app bundle, disk image or menu entry. On Linux it still needs GTK 3, and WebKitGTK 4.1 for the WebView. See [Desktop](../guides/desktop.md).
+The same command with `cmd/openvaala-app` installs a separate binary named `openvaala-app`, also into `$(go env GOPATH)/bin`. Running it opens the desktop window, and it contains the same command-line tool. It is not the desktop package: no app bundle, disk image or menu entry. On Linux it still needs GTK 3, and WebKitGTK 4.1 for the WebView. See [Desktop](../guides/desktop.md).
 
 ```bash
-go install github.com/VaalaCat/openvaala/cmd/openvaala-desktop@latest
-openvaala-desktop                  # native interface
-openvaala-desktop app --webview     # WebView window
+go install github.com/VaalaCat/openvaala/cmd/openvaala-app@latest
+openvaala-app                  # native interface
+openvaala-app app --webview     # WebView window
 ```
 
-Published version tags include the built web UI, so `@latest` and an explicit release version of either binary work with the web UI, without Node.js or pnpm. The development branch keeps generated pages out of Git, so `@main` cannot serve the local web UI to a browser or WebView. This does not affect the native interface or a WebView connected to a remote server that provides the web UI. To serve the web UI from a development checkout, build from source as described below. In a checkout of this repository, install the version you have with `go install ./cmd/openvaala` or `go install ./cmd/openvaala-desktop`.
+Published version tags include the built web UI, so `@latest` and an explicit release version of either binary work with the web UI, without Node.js or pnpm. The development branch keeps generated pages out of Git, so `@main` cannot serve the local web UI to a browser or WebView. This does not affect the native interface or a WebView connected to a remote server that provides the web UI. To serve the web UI from a development checkout, build from source as described below. In a checkout of this repository, install the version you have with `go install ./cmd/openvaala` or `go install ./cmd/openvaala-app`.
 
 Go 1.27.3 or later is required.
 

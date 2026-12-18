@@ -134,11 +134,11 @@ The built-in `openvaala` executor and other virtual executors run commands in an
 
 These let an agent hand work to subagents and coordinate with them. See [Subagents](../guides/conversations.md#subagents) for how this looks in practice.
 
-- `spawn_agent` — start a subagent. Arguments: `task_name` and `message` (required); `agent_name` (any configured agent; default: the same agent); `model` (`provider/model`) and `reasoning_effort`; `fork_turns` — how much finished history to inherit: `none` (default), `all`, or a number of recent turns. The subagent reports back automatically each time it finishes a turn.
-- `send_message` — send a message to a subagent, or to the agent's direct parent. `mode` is `normal` (start a new turn, queued if busy) or `steer` (add to the turn in progress). When sending to a subagent, `model` and `reasoning_effort` can switch its model.
+- `spawn_agent` — start a subagent. Arguments: `task_name` and `message` (required); `agent_name` (any configured agent; default: the same agent); `model` (`provider/model`) and `reasoning_effort`; `fork_turns` — how much finished history to inherit: `none` (default), `all`, or a number of recent turns. The subagent reports back automatically after each turn unless all inputs came from siblings.
+- `send_message` — send a message to a descendant, the agent's direct parent, or a sibling with the same parent. `mode` is `normal` (start a new turn, queued if busy) or `steer` (add to the turn in progress). Only when sending to a descendant, `model` and `reasoning_effort` can switch its model.
 - `wait_agent` — wait until a subagent reports back or a steering message arrives, from you or another agent. `timeout_seconds` from 1 to 600; default 30. It returns why it woke; the message itself reaches the model with its next request.
 - `interrupt_agent` — cancel a subagent's running turn.
-- `list_agents` — list all subagents with their status, token usage and context window.
+- `list_agents` — list descendants and siblings with their status, token usage and context window.
 - `read_session_history` — page through a subagent's history, newest first.
 
 ## Limit the tools an agent can use

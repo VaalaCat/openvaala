@@ -2,6 +2,7 @@ package prompt
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -111,11 +112,8 @@ func FormatHookRun(run defs.HookRun) string {
 		writeLine(run.AdditionalContext)
 	}
 	if run.BlockReason != "" {
-		switch run.Event {
-		case defs.HookEventStop, defs.HookEventSubagentStop:
-			writeLine(fmt.Sprintf("%s hook 要求继续：%s", run.Event, run.BlockReason))
-		case defs.HookEventPostToolUse:
-			writeLine(fmt.Sprintf("%s hook 对这次工具结果的反馈：%s", run.Event, run.BlockReason))
+		if prefix := hookBlockReasonPrefix(run.Event); prefix != "" {
+			writeLine(prefix + run.BlockReason)
 		}
 	}
 	// 3. 没有内容时直接返回，否则带上事件和来源文件，包进系统通知。
@@ -133,6 +131,19 @@ func FormatHookRun(run defs.HookRun) string {
 		},
 	)
 	return formatXMLBlock("openvaala-system-info", hook+"\n")
+}
+
+// hookBlockReasonPrefix 返回模型提示中拦截原因的行首文案。
+func hookBlockReasonPrefix(event defs.HookEventName) string {
+	// 1. 按事件选取拦截文案。
+	switch event {
+	case defs.HookEventStop, defs.HookEventSubagentStop:
+		return string(event) + " hook 要求继续："
+	case defs.HookEventPostToolUse:
+		return string(event) + " hook 对这次工具结果的反馈："
+	default:
+		return ""
+	}
 }
 
 // FormatSkillInstruction 生成用户这次选中的 skill 的正文说明。
@@ -193,7 +204,10 @@ const (
 	taskNameField           = "task_name"
 	hintField               = "hint"
 	agentAncestorHint       = "这条消息来自上级 Agent，不是用户。中途汇报进度或提问时，用 send_message 发给父 Agent，并显式设置 mode: \"steer\"，让父方在下一次模型请求前读到。最终回复会自动通知父 Agent，不必再重复发送。"
-	agentChildHint          = "这条消息来自你的子 Agent，不是用户。它提问或请你转达时，用 send_message 回复它；你的普通回复它看不到。"
+	agentSiblingHint        = "这条消息来自同一父 Agent 下的兄弟 Agent，不是用户，也不是上级交给你的任务。" +
+		"它向你提问时，用 send_message 回复它的 session_id，并设置 mode: \"steer\"；" +
+		"如果只是通知或对你的答复，不要再回，也不要发确认或感谢。你的普通回复它看不到。"
+	agentChildHint = "这条消息来自你的子 Agent，不是用户。它提问或请你转达时，用 send_message 回复它；你的普通回复它看不到。"
 )
 
 // FormatSubagentNotification 生成子 Agent 一个 Turn 结束后的结果通知。
@@ -240,7 +254,7 @@ func FormatAgentMessage(message *defs.Message) string {
 			continue
 		}
 		if block.Text.IsContext {
-			contextParts = append(contextParts, block.Text.Text)
+			contextParts = append(contextParts, FormatChatHistorySummary(block.Text.Text))
 		} else {
 			textParts = append(textParts, block.Text.Text)
 		}
@@ -248,9 +262,12 @@ func FormatAgentMessage(message *defs.Message) string {
 	if agentSender.DetachedConversationID != "" {
 		return formatXMLBlock("openvaala-system-info", joinTextParts(textParts))
 	}
-	// 1. 按发送方是父 Agent 还是子 Agent 选回复提示。
+	// 1. 按发送方相对接收方的身份选回复提示。
 	hint := agentAncestorHint
-	if agentSender.Relation == defs.AgentRelationChild {
+	switch agentSender.Relation {
+	case defs.AgentRelationSibling:
+		hint = agentSiblingHint
+	case defs.AgentRelationChild:
 		hint = agentChildHint
 	}
 	// 2. 拼接非空消息，带上发送方 Session、任务名和回复提示。
@@ -283,6 +300,8 @@ func ParseAgentMessage(text string) (defs.SessionID, defs.AgentSender, string, b
 	}
 	var relation defs.AgentRelation
 	switch values[2] {
+	case agentSiblingHint:
+		relation = defs.AgentRelationSibling
 	case agentChildHint:
 		relation = defs.AgentRelationChild
 	case agentAncestorHint:
@@ -291,6 +310,53 @@ func ParseAgentMessage(text string) (defs.SessionID, defs.AgentSender, string, b
 		return "", defs.AgentSender{}, "", false
 	}
 	return defs.SessionID(values[0]), defs.AgentSender{TaskName: values[1], Relation: relation}, body, true
+}
+
+const detachedAgentNotice = "用户已将子 Agent %s（任务：%s，旧会话 %s）转为独立对话。新对话 ID：%s，新会话 ID：%s。它以后不再向你回报，你也不能再给它派活或发消息。"
+
+var detachedAgentNoticePattern = regexp.MustCompile("(?s)^" + strings.ReplaceAll(regexp.QuoteMeta(detachedAgentNotice), "%s", "(.*?)") + "$")
+
+// FormatDetachedAgentNotice 生成子 Agent 转为独立对话后通知父 Agent 的正文。
+func FormatDetachedAgentNotice(child defs.Session, target defs.Conversation) string {
+	// 1. 拼接任务和转出前后的标识。
+	return fmt.Sprintf(detachedAgentNotice, child.AgentName, child.TaskName, child.ID, target.ID, target.RootSessionID)
+}
+
+// ParseSystemInfo 从回放的宿主系统提示中还原 hook 或子 Agent 转出通知。
+func ParseSystemInfo(text string) *defs.Item {
+	// 1. 从独立的系统提示块读取正文。
+	_, body, ok := parseAgentPromptBlock(text, "openvaala-system-info")
+	if !ok {
+		return nil
+	}
+	// 2. 还原 hook 事件、来源及发给模型的上下文。
+	if fields, feedback, ok := parseAgentPromptBlock(body, "openvaala-hook", "event", "source"); ok && feedback != "" {
+		event := defs.HookEventName(fields[0])
+		switch event {
+		case defs.HookEventSessionStart, defs.HookEventUserPromptSubmit, defs.HookEventPreToolUse, defs.HookEventPostToolUse,
+			defs.HookEventStop, defs.HookEventSubagentStart, defs.HookEventSubagentStop:
+			run := &defs.HookRun{ID: defs.NewHookRunID(), Event: event, SourcePath: fields[1], Status: defs.HookRunCompleted, AdditionalContext: feedback}
+			if prefix := hookBlockReasonPrefix(event); prefix != "" {
+				context, reason, found := strings.Cut("\n"+feedback, "\n"+prefix)
+				if found && reason != "" {
+					run.Status, run.BlockReason = defs.HookRunBlocked, reason
+					run.AdditionalContext = strings.TrimPrefix(context, "\n")
+				}
+			}
+			return &defs.Item{Kind: defs.ItemHookRun, HookRun: run}
+		}
+	}
+	// 3. 还原转出通知的来源和跳转目标。
+	fields := detachedAgentNoticePattern.FindStringSubmatch(body)
+	if fields == nil || !isPromptID(fields[3]) || !isPromptID(fields[4]) || !isPromptID(fields[5]) {
+		return nil
+	}
+	return &defs.Item{Kind: defs.ItemMessage, Message: &defs.Message{
+		From: &defs.Address{Kind: defs.IdentityAgent, ID: fields[3]},
+		AgentSender: &defs.AgentSender{TaskName: fields[2], Relation: defs.AgentRelationChild,
+			DetachedConversationID: defs.ConversationID(fields[4]), DetachedSessionID: defs.SessionID(fields[5])},
+		Content: []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: body}}},
+	}}
 }
 
 const attachmentHint = "这是用户上传的附件，已保存在当前机器上，需要时自行读取。"
@@ -386,4 +452,37 @@ func StripChatHistorySummary(text string) string {
 // FormatChatHistorySummary 将历史摘要和固定阅读提示包成首条输入的前缀。
 func FormatChatHistorySummary(text string) string {
 	return formatXMLBlock("openvaala-chat-history-summary", text+"\n", xmlField{name: "hint", value: historySummaryHint})
+}
+
+const agentHandoffHint = "你已接替前任 Agent，继续处理同一个 OpenVaala Session 中的任务。Session ID 和已有协作关系没有改变。以下是前任的历史记录，并非新的用户输入。如需查看当前或后台运行的子 Agent，请先调用 list_agents（可传 all=true）。请根据后续实际输入继续工作，不要重复派发已经在执行的任务。"
+
+// FormatAgentHandoff 在外部会话首条真实输入前附上交接记录。
+func FormatAgentHandoff(change defs.AgentChange, history string) string {
+	return formatXMLBlock("openvaala-agent-handoff", "", xmlField{"previous_agent", change.PreviousAgent}, xmlField{"agent", change.Agent}, xmlField{"hint", agentHandoffHint}, xmlField{"history", "\n" + history + "\n"})
+}
+
+// ParseAgentHandoff 只剥离完整的首部交接块，真实输入保留发送者和正文。
+func ParseAgentHandoff(text string) (*defs.AgentChange, string) {
+	body, ok := strings.CutPrefix(text, "<openvaala-agent-handoff>\n")
+	if !ok {
+		return nil, text
+	}
+	body, rest, ok := strings.Cut(body, "</openvaala-agent-handoff>")
+	if !ok {
+		return nil, text
+	}
+	fields, tail, ok := parseXMLFields(body, "previous_agent", "agent", "hint", "history")
+	if !ok || tail != "" || fields[0] == "" || fields[1] == "" || fields[0] == fields[1] || fields[2] != agentHandoffHint || !strings.HasPrefix(fields[3], "\n") || !strings.HasSuffix(fields[3], "\n") {
+		return nil, text
+	}
+	return &defs.AgentChange{PreviousAgent: fields[0], Agent: fields[1]}, strings.TrimPrefix(rest, "\n\n")
+}
+
+// FormatAgentChange 将 Agent 切换和跨端交接正文作为系统提示交给原生模型。
+func FormatAgentChange(change defs.AgentChange) string {
+	body := fmt.Sprintf("从这里开始，对话改由 Agent %s 继续；此前的回复来自 Agent %s。Session ID 和已有协作关系没有改变。\n", change.Agent, change.PreviousAgent)
+	if change.HandoffSummary != nil {
+		body += FormatAgentHandoff(change, *change.HandoffSummary) + "\n"
+	}
+	return formatXMLBlock("openvaala-system-info", formatXMLBlock("openvaala-agent-change-event", body)+"\n")
 }

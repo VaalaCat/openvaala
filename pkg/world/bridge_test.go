@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/storage/sqlite"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
 type testBridgeHost struct {
@@ -33,7 +33,7 @@ func newTestBridgeOpt(t *testing.T, f *testFederation) *WorldNodeOpt {
 	t.Cleanup(func() { db.Close() })
 	opt := NewWorldNodeOpt(db.Record(), f.register(t, "bridge"), "bridge", testDomain, f.url)
 	opt.DefaultTarget = "host-agent"
-	opt.AdvertiseTargets = []worldserver.AdvertisedTarget{{Name: opt.DefaultTarget, Visibility: "domain"}}
+	opt.AdvertiseTargets = []worldprotocol.AdvertisedTarget{{Name: opt.DefaultTarget, Visibility: "domain"}}
 	opt.DefaultWait = 5 * time.Second
 	return opt
 }
@@ -138,10 +138,10 @@ func (h *testBridgeHost) initialize(t *testing.T) {
 	t.Helper()
 	h.request(t, `"init"`, "world/initialize", map[string]any{"protocol_version": 1, "host_name": "test host"})
 	result := decodeWorld[struct {
-		ProtocolVersion int                            `json:"protocol_version"`
-		NodeAddr        string                         `json:"node_addr"`
-		DefaultTarget   string                         `json:"default_target"`
-		Targets         []worldserver.AdvertisedTarget `json:"targets"`
+		ProtocolVersion int                              `json:"protocol_version"`
+		NodeAddr        string                           `json:"node_addr"`
+		DefaultTarget   string                           `json:"default_target"`
+		Targets         []worldprotocol.AdvertisedTarget `json:"targets"`
 	}](t, expectBridgeResponse(t, h.next(t), `"init"`))
 	if result.ProtocolVersion != 1 || result.NodeAddr != "bridge@"+testDomain ||
 		result.DefaultTarget != "host-agent" || len(result.Targets) != 1 || result.Targets[0].Name != result.DefaultTarget {

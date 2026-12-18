@@ -91,6 +91,11 @@ object RuntimeMethods {
     val agentPreviewSession = RPCMethod("agent/previewSession", ExternalSessionRequest.serializer(), ExternalSessionPreview.serializer())
     val agentSet = RPCMethod("agent/set", SetAgentParams.serializer(), SetDefinitionsResult.serializer())
     val attachmentUploadChunk = RPCMethod("attachment/uploadChunk", UploadAttachmentChunkParams.serializer(), UploadAttachmentChunkResult.serializer())
+    val browserAttach = RPCMethod("browser/attach", AttachBrowserParams.serializer(), BrowserAttachResult.serializer())
+    val browserControl = RPCMethod("browser/control", ControlBrowserParams.serializer(), EmptyResult.serializer())
+    val browserDetach = RPCMethod("browser/detach", BrowserDetachParams.serializer(), EmptyResult.serializer())
+    val browserList = RPCMethod("browser/list", ListBrowserSessionsParams.serializer(), ListBrowserSessionsResult.serializer())
+    val browserPick = RPCMethod("browser/pick", BrowserPickParams.serializer(), BrowserElementInfo.serializer())
     val catalogAgentsList = RPCMethod("catalog/agents/list", EmptyParams.serializer(), ListAgentPresetsResult.serializer())
     val catalogModelsList = RPCMethod("catalog/models/list", ProviderIDParams.serializer(), ProviderModelsResult.serializer())
     val catalogProvidersList = RPCMethod("catalog/providers/list", EmptyParams.serializer(), ListCatalogProvidersResult.serializer())
@@ -210,6 +215,14 @@ object RuntimeMethods {
 @Serializable(with = ServerNotification.Serializer::class)
 sealed interface ServerNotification {
     val method: String
+
+    data class BrowserClosed(val params: cat.vaala.openvaala.protocol.BrowserClosedParams) : ServerNotification {
+        override val method: String get() = "browser/closed"
+    }
+
+    data class BrowserEvent(val params: cat.vaala.openvaala.protocol.BrowserMessageParams) : ServerNotification {
+        override val method: String get() = "browser/event"
+    }
 
     data class ClientMCPConnect(val params: cat.vaala.openvaala.protocol.ClientMCPConnectParams) : ServerNotification {
         override val method: String get() = "clientMCP/connect"
@@ -333,6 +346,8 @@ sealed interface ServerNotification {
             val fields = decoder.decodeJsonElement().jsonObject
             val method = fields["method"]?.jsonPrimitive?.content ?: throw SerializationException("ServerNotification has no method")
             return when (method) {
+                "browser/closed" -> BrowserClosed(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.BrowserClosedParams.serializer(), fields["params"] ?: JsonNull))
+                "browser/event" -> BrowserEvent(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.BrowserMessageParams.serializer(), fields["params"] ?: JsonNull))
                 "clientMCP/connect" -> ClientMCPConnect(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.ClientMCPConnectParams.serializer(), fields["params"] ?: JsonNull))
                 "clientMCP/disconnect" -> ClientMCPDisconnect(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.ClientMCPDisconnectParams.serializer(), fields["params"] ?: JsonNull))
                 "clientMCP/message" -> ClientMCPMessage(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.ClientMCPMessageParams.serializer(), fields["params"] ?: JsonNull))
@@ -368,6 +383,8 @@ sealed interface ServerNotification {
         override fun serialize(encoder: Encoder, value: ServerNotification) {
             val json = (encoder as JsonEncoder).json
             val params: JsonElement? = when (value) {
+                is BrowserClosed -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.BrowserClosedParams.serializer(), value.params)
+                is BrowserEvent -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.BrowserMessageParams.serializer(), value.params)
                 is ClientMCPConnect -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.ClientMCPConnectParams.serializer(), value.params)
                 is ClientMCPDisconnect -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.ClientMCPDisconnectParams.serializer(), value.params)
                 is ClientMCPMessage -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.ClientMCPMessageParams.serializer(), value.params)
@@ -410,6 +427,10 @@ sealed interface ServerNotification {
 sealed interface ClientNotification {
     val method: String
 
+    data class BrowserSend(val params: cat.vaala.openvaala.protocol.BrowserMessageParams) : ClientNotification {
+        override val method: String get() = "browser/send"
+    }
+
     data class ClientMCPClosed(val params: cat.vaala.openvaala.protocol.ClientMCPClosedParams) : ClientNotification {
         override val method: String get() = "clientMCP/closed"
     }
@@ -436,6 +457,7 @@ sealed interface ClientNotification {
             val fields = decoder.decodeJsonElement().jsonObject
             val method = fields["method"]?.jsonPrimitive?.content ?: throw SerializationException("ClientNotification has no method")
             return when (method) {
+                "browser/send" -> BrowserSend(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.BrowserMessageParams.serializer(), fields["params"] ?: JsonNull))
                 "clientMCP/closed" -> ClientMCPClosed(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.ClientMCPClosedParams.serializer(), fields["params"] ?: JsonNull))
                 "clientMCP/message" -> ClientMCPMessage(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.ClientMCPMessageParams.serializer(), fields["params"] ?: JsonNull))
                 "terminal/input" -> TerminalInput(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.TerminalInputParams.serializer(), fields["params"] ?: JsonNull))
@@ -447,6 +469,7 @@ sealed interface ClientNotification {
         override fun serialize(encoder: Encoder, value: ClientNotification) {
             val json = (encoder as JsonEncoder).json
             val params: JsonElement? = when (value) {
+                is BrowserSend -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.BrowserMessageParams.serializer(), value.params)
                 is ClientMCPClosed -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.ClientMCPClosedParams.serializer(), value.params)
                 is ClientMCPMessage -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.ClientMCPMessageParams.serializer(), value.params)
                 is TerminalInput -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.TerminalInputParams.serializer(), value.params)
@@ -739,6 +762,7 @@ value class AgentRelation(val rawValue: String) {
     companion object {
         val Ancestor = AgentRelation("ancestor")
         val Child = AgentRelation("child")
+        val Sibling = AgentRelation("sibling")
     }
 }
 
@@ -765,6 +789,14 @@ data class AgentsInstruction(
     @SerialName("path") val path: String,
     @SerialName("text") val text: String,
     @SerialName("is_global") @EncodeDefault(EncodeDefault.Mode.NEVER) val isGlobal: Boolean? = null,
+)
+
+@Serializable
+data class BrowserElementLocation(
+    @SerialName("executor_id") val executorID: String,
+    @SerialName("session_name") val sessionName: String,
+    @SerialName("selector") val selector: String,
+    @SerialName("component") @EncodeDefault(EncodeDefault.Mode.NEVER) val component: String? = null,
 )
 
 @Serializable
@@ -1080,6 +1112,10 @@ sealed interface Item {
         override val kind: cat.vaala.openvaala.protocol.ItemKind get() = cat.vaala.openvaala.protocol.ItemKind.ContextSummary
     }
 
+    data class EncryptedReasoningRejected(override val metadata: Metadata) : Item {
+        override val kind: cat.vaala.openvaala.protocol.ItemKind get() = cat.vaala.openvaala.protocol.ItemKind.EncryptedReasoningRejected
+    }
+
     data class ExecutorsChange(override val metadata: Metadata, val payload: cat.vaala.openvaala.protocol.ExecutorsChange?) : Item {
         override val kind: cat.vaala.openvaala.protocol.ItemKind get() = cat.vaala.openvaala.protocol.ItemKind.ExecutorsChange
     }
@@ -1159,6 +1195,7 @@ sealed interface Item {
                 "agents_instruction" -> AgentsInstruction(json.decodeFromJsonElement(Metadata.serializer(), fields), fields["agents_instruction"]?.let { json.decodeFromJsonElement(cat.vaala.openvaala.protocol.AgentsInstruction.serializer().nullable, it) })
                 "client_instruction" -> ClientInstruction(json.decodeFromJsonElement(Metadata.serializer(), fields), fields["client_instruction"]?.let { json.decodeFromJsonElement(cat.vaala.openvaala.protocol.ClientInstruction.serializer().nullable, it) })
                 "context_summary" -> ContextSummary(json.decodeFromJsonElement(Metadata.serializer(), fields), fields["context_summary"]?.let { json.decodeFromJsonElement(cat.vaala.openvaala.protocol.ContextSummary.serializer().nullable, it) })
+                "encrypted_reasoning_rejected" -> EncryptedReasoningRejected(json.decodeFromJsonElement(Metadata.serializer(), fields))
                 "executors_change" -> ExecutorsChange(json.decodeFromJsonElement(Metadata.serializer(), fields), fields["executors_change"]?.let { json.decodeFromJsonElement(cat.vaala.openvaala.protocol.ExecutorsChange.serializer().nullable, it) })
                 "hook_run" -> HookRun(json.decodeFromJsonElement(Metadata.serializer(), fields), fields["hook_run"]?.let { json.decodeFromJsonElement(cat.vaala.openvaala.protocol.HookRun.serializer().nullable, it) })
                 "memory_index" -> MemoryIndex(json.decodeFromJsonElement(Metadata.serializer(), fields), fields["memory_index"]?.let { json.decodeFromJsonElement(cat.vaala.openvaala.protocol.MemoryIndex.serializer().nullable, it) })
@@ -1190,6 +1227,9 @@ sealed interface Item {
                 is ContextSummary -> buildMap {
                     putAll(json.encodeToJsonElement(Metadata.serializer(), value.metadata).jsonObject)
                     value.payload?.let { put("context_summary", json.encodeToJsonElement(cat.vaala.openvaala.protocol.ContextSummary.serializer(), it)) }
+                }
+                is EncryptedReasoningRejected -> buildMap {
+                    putAll(json.encodeToJsonElement(Metadata.serializer(), value.metadata).jsonObject)
                 }
                 is ExecutorsChange -> buildMap {
                     putAll(json.encodeToJsonElement(Metadata.serializer(), value.metadata).jsonObject)
@@ -1257,6 +1297,7 @@ value class ItemKind(val rawValue: String) {
         val AgentsInstruction = ItemKind("agents_instruction")
         val ClientInstruction = ItemKind("client_instruction")
         val ContextSummary = ItemKind("context_summary")
+        val EncryptedReasoningRejected = ItemKind("encrypted_reasoning_rejected")
         val ExecutorsChange = ItemKind("executors_change")
         val HookRun = ItemKind("hook_run")
         val MemoryIndex = ItemKind("memory_index")
@@ -1338,6 +1379,7 @@ data class ModelDefinition(
     @SerialName("merge_message_roles") @EncodeDefault(EncodeDefault.Mode.NEVER) val mergeMessageRoles: List<Role>? = null,
     @SerialName("reasoning_context") @EncodeDefault(EncodeDefault.Mode.NEVER) val reasoningContext: ReasoningContext? = null,
     @SerialName("capabilities") val capabilities: ModelCapabilities,
+    @SerialName("clear_reasoning_on_errors") @EncodeDefault(EncodeDefault.Mode.NEVER) val clearReasoningOnErrors: List<String>? = null,
 )
 
 @Serializable
@@ -1382,6 +1424,7 @@ data class ProviderConfig(
     @SerialName("api_key") val apiKey: String,
     @SerialName("headers") @EncodeDefault(EncodeDefault.Mode.NEVER) val headers: Map<String, String>? = null,
     @SerialName("models") val models: Map<String, ProviderModelConfig?>? = null,
+    @SerialName("clear_reasoning_on_errors") @EncodeDefault(EncodeDefault.Mode.NEVER) val clearReasoningOnErrors: List<String>? = null,
 )
 
 @Serializable
@@ -1404,6 +1447,7 @@ data class ProviderModelConfig(
     @SerialName("merge_message_roles") @EncodeDefault(EncodeDefault.Mode.NEVER) val mergeMessageRoles: OptionalStringList? = null,
     @SerialName("reasoning_context") @EncodeDefault(EncodeDefault.Mode.NEVER) val reasoningContext: String? = null,
     @SerialName("capabilities") @EncodeDefault(EncodeDefault.Mode.NEVER) val capabilities: ProviderModelCapabilities? = null,
+    @SerialName("clear_reasoning_on_errors") @EncodeDefault(EncodeDefault.Mode.NEVER) val clearReasoningOnErrors: List<String>? = null,
 )
 
 @Serializable
@@ -1435,6 +1479,10 @@ data class ReferenceContent(
 data class ReferenceSource(
     @SerialName("kind") val kind: String,
     @SerialName("location") @EncodeDefault(EncodeDefault.Mode.NEVER) val location: FileLocation? = null,
+    @SerialName("browser_element") @EncodeDefault(EncodeDefault.Mode.NEVER) val browserElement: BrowserElementLocation? = null,
+    @SerialName("log_level") @EncodeDefault(EncodeDefault.Mode.NEVER) val logLevel: String? = null,
+    @SerialName("source_url") @EncodeDefault(EncodeDefault.Mode.NEVER) val sourceURL: String? = null,
+    @SerialName("column") @EncodeDefault(EncodeDefault.Mode.NEVER) val column: Long? = null,
     @SerialName("uri") @EncodeDefault(EncodeDefault.Mode.NEVER) val uri: String? = null,
     @SerialName("start_line") @EncodeDefault(EncodeDefault.Mode.NEVER) val startLine: Long? = null,
     @SerialName("end_line") @EncodeDefault(EncodeDefault.Mode.NEVER) val endLine: Long? = null,
@@ -1674,6 +1722,60 @@ data class AgentOptionsRequest(
 )
 
 @Serializable
+data class AttachBrowserParams(
+    @SerialName("conversation_id") val conversationID: ConversationID,
+    @SerialName("executor_id") val executorID: String,
+    @SerialName("session_name") val sessionName: String,
+    @SerialName("open_url") @EncodeDefault(EncodeDefault.Mode.NEVER) val openURL: String? = null,
+    @SerialName("config") @EncodeDefault(EncodeDefault.Mode.NEVER) val config: @Serializable(with = PresentJsonElementSerializer::class) JsonElement? = null,
+    @SerialName("quality") @EncodeDefault(EncodeDefault.Mode.NEVER) val quality: Long? = null,
+)
+
+@Serializable
+@JvmInline
+value class BrowserAction(val rawValue: String) {
+    companion object {
+        val Back = BrowserAction("back")
+        val Close = BrowserAction("close")
+        val Forward = BrowserAction("forward")
+        val Open = BrowserAction("open")
+        val Reload = BrowserAction("reload")
+        val TabClose = BrowserAction("tab_close")
+        val TabNew = BrowserAction("tab_new")
+        val TabSelect = BrowserAction("tab_select")
+        val Viewport = BrowserAction("viewport")
+    }
+}
+
+@Serializable
+data class BrowserElementInfo(
+    @SerialName("url") val url: String,
+    @SerialName("title") val title: String,
+    @SerialName("selector") val selector: String,
+    @SerialName("component") @EncodeDefault(EncodeDefault.Mode.NEVER) val component: String? = null,
+    @SerialName("text") val text: String,
+    @SerialName("rect") val rect: BrowserRect,
+    @SerialName("viewport_width") val viewportWidth: Long,
+    @SerialName("viewport_height") val viewportHeight: Long,
+)
+
+@Serializable
+data class BrowserRect(
+    @SerialName("x") val x: Double,
+    @SerialName("y") val y: Double,
+    @SerialName("width") val width: Double,
+    @SerialName("height") val height: Double,
+)
+
+@Serializable
+data class BrowserSessionInfo(
+    @SerialName("session_name") val sessionName: String,
+    @SerialName("enabled") val enabled: Boolean,
+    @SerialName("connected") val connected: Boolean,
+    @SerialName("screencasting") val screencasting: Boolean,
+)
+
+@Serializable
 data class ContextUsage(
     @SerialName("window") val window: Long,
     @SerialName("tokens") val tokens: Long,
@@ -1689,6 +1791,18 @@ value class ContextUsageSource(val rawValue: String) {
         val Unknown = ContextUsageSource("unknown")
     }
 }
+
+@Serializable
+data class ControlBrowserParams(
+    @SerialName("conversation_id") val conversationID: ConversationID,
+    @SerialName("executor_id") val executorID: String,
+    @SerialName("session_name") val sessionName: String,
+    @SerialName("action") val action: BrowserAction,
+    @SerialName("tab_id") @EncodeDefault(EncodeDefault.Mode.NEVER) val tabID: String? = null,
+    @SerialName("url") @EncodeDefault(EncodeDefault.Mode.NEVER) val url: String? = null,
+    @SerialName("width") @EncodeDefault(EncodeDefault.Mode.NEVER) val width: Long? = null,
+    @SerialName("height") @EncodeDefault(EncodeDefault.Mode.NEVER) val height: Long? = null,
+)
 
 @Serializable
 data class ExecutorExecRequest(
@@ -1777,6 +1891,19 @@ data class LastRequestUsage(
     @SerialName("model") val model: ModelRef,
     @SerialName("usage") val usage: TokenUsage,
     @SerialName("estimated_tokens") val estimatedTokens: Long,
+)
+
+@Serializable
+data class ListBrowserSessionsParams(
+    @SerialName("conversation_id") val conversationID: ConversationID,
+    @SerialName("executor_id") val executorID: String,
+)
+
+@Serializable
+data class ListBrowserSessionsResult(
+    @SerialName("executor_id") val executorID: String,
+    @SerialName("default_session_name") val defaultSessionName: String,
+    @SerialName("sessions") val sessions: List<BrowserSessionInfo>? = null,
 )
 
 @Serializable
@@ -1869,6 +1996,36 @@ data class AgentNameParams(
 data class AppendContextItemsParams(
     @SerialName("conversation_id") val conversationID: ConversationID,
     @SerialName("items") val items: List<Item?>? = null,
+)
+
+@Serializable
+data class BrowserAttachResult(
+    @SerialName("attachment_id") val attachmentID: String,
+    @SerialName("stream_id") val streamID: @Serializable(with = ULongAsJsonNumberSerializer::class) ULong,
+)
+
+@Serializable
+data class BrowserClosedParams(
+    @SerialName("attachment_id") val attachmentID: String,
+    @SerialName("reason") val reason: String,
+)
+
+@Serializable
+data class BrowserDetachParams(
+    @SerialName("attachment_id") val attachmentID: String,
+)
+
+@Serializable
+data class BrowserMessageParams(
+    @SerialName("attachment_id") val attachmentID: String,
+    @SerialName("payload") val payload: JsonElement,
+)
+
+@Serializable
+data class BrowserPickParams(
+    @SerialName("attachment_id") val attachmentID: String,
+    @SerialName("x") val x: Long,
+    @SerialName("y") val y: Long,
 )
 
 @Serializable

@@ -698,7 +698,9 @@ function SummaryButton({
   )
   const label = isModelErrors
     ? t("conversation.modelError.title")
-    : t("conversation.notice.toolResult")
+    : rows.some(({ view }) => view.item.kind === "encrypted_reasoning_rejected")
+      ? t("conversation.notice.encryptedReasoningRejected")
+      : t("conversation.notice.toolResult")
   const countsText = isModelErrors
     ? [label]
     : [

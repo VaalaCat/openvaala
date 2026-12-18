@@ -1,3 +1,8 @@
+import {
+  isOpenVaalaAppHost,
+  subscribeAppState,
+  setAppPreference,
+} from "../api/app-bridge"
 import { persistentAtom } from "@nanostores/persistent"
 import { atom, onSet } from "nanostores"
 
@@ -115,9 +120,24 @@ function getSavedAppearance(): AppearancePreferences {
 
 export const $appearance = atom<AppearancePreferences>(getSavedAppearance())
 
+subscribeAppState(({ theme }) => {
+  if (
+    (theme === "light" || theme === "dark" || theme === "system") &&
+    $appearance.get().mode !== theme
+  )
+    $appearance.set({ ...$appearance.get(), mode: theme })
+})
+
 onSet($appearance, ({ newValue }) => {
+  if (isOpenVaalaAppHost() && newValue.mode !== $appearance.get().mode)
+    void setAppPreference({ theme: newValue.mode }).catch(console.error)
   try {
-    localStorage.setItem("openvaala.appearance", JSON.stringify(newValue))
+    localStorage.setItem(
+      "openvaala.appearance",
+      JSON.stringify(
+        isOpenVaalaAppHost() ? { ...newValue, mode: undefined } : newValue
+      )
+    )
   } catch {
     // 本次选择仍写入内存。
   }
@@ -196,6 +216,12 @@ export const $isSidebarOpen = persistentAtom<boolean>(
   { encode: String, decode: (value) => value !== "false" }
 )
 
+// Git 改动标签共用手动选择的布局，未选择时跟随视口宽度。
+export type GitDiffLayout = "split" | "unified"
+export const $gitDiffLayout = persistentAtom<GitDiffLayout | undefined>(
+  "openvaala.gitDiffLayout"
+)
+
 // RightPanelTab 是对话页右栏的页签
 export type RightPanelTab =
   "agents" | "context" | "turns" | "rpc" | "debug" | "files" | "changes"
@@ -251,3 +277,36 @@ function parseLayout(value: string): Record<string, number> {
   }
   return {}
 }
+
+export const browserFrameRates = [15, 30, 60] as const
+export const browserQualities = [70, 85, 92] as const
+export type BrowserStreamPreferences = { quality: number; max_fps: number }
+const defaultBrowserStream: BrowserStreamPreferences = {
+  quality: 85,
+  max_fps: 30,
+}
+
+// 保存新开浏览器的画质与接入帧率。
+export const $browserStream = persistentAtom(
+  "openvaala.browserStream",
+  defaultBrowserStream,
+  {
+    encode: JSON.stringify,
+    decode(value) {
+      // 1. 读取已保存的档位，数据损坏时使用默认档位。
+      try {
+        const saved = JSON.parse(value) as BrowserStreamPreferences
+        return {
+          quality: browserQualities.some((option) => option === saved.quality)
+            ? saved.quality
+            : 85,
+          max_fps: browserFrameRates.some((option) => option === saved.max_fps)
+            ? saved.max_fps
+            : 30,
+        }
+      } catch {
+        return defaultBrowserStream
+      }
+    },
+  }
+)

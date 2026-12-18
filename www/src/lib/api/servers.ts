@@ -1,3 +1,11 @@
+import { atom, onSet } from "nanostores"
+import {
+  $appState,
+  isOpenVaalaAppHost,
+  saveAppServers,
+  subscribeAppState,
+  testAppServer,
+} from "./app-bridge"
 import {
   parseWorldLink,
   connectionBudget,
@@ -97,24 +105,88 @@ function parseServers(value: string): ServerEntry[] {
   return []
 }
 
-export const $servers = persistentAtom<ServerEntry[]>("openvaala.servers", [], {
-  encode: JSON.stringify,
-  decode: parseServers,
-})
+export const $servers = isOpenVaalaAppHost()
+  ? atom<ServerEntry[]>([])
+  : persistentAtom<ServerEntry[]>("openvaala.servers", [], {
+      encode: JSON.stringify,
+      decode: parseServers,
+    })
 
 // 当前标签页选择的 serve；保留选择供下次打开，不跟随其他标签页切换。空串表示本页默认 serve。
-export const $activeServerURL = persistentAtom<string>(
-  "openvaala.activeServerURL",
-  "",
-  { listen: false }
-)
+export const $activeServerURL = isOpenVaalaAppHost()
+  ? atom("")
+  : persistentAtom<string>("openvaala.activeServerURL", "", { listen: false })
 
 // 左栏按档案地址保存取消勾选的服务器，新加入的服务器默认显示。
-export const $hiddenSidebarServers = persistentAtom<string[]>(
-  "openvaala.hiddenSidebarServers",
-  [],
-  { encode: JSON.stringify, decode: parseHiddenServers }
-)
+export const $hiddenSidebarServers = isOpenVaalaAppHost()
+  ? atom<string[]>([])
+  : persistentAtom<string[]>("openvaala.hiddenSidebarServers", [], {
+      encode: JSON.stringify,
+      decode: parseHiddenServers,
+    })
+
+// 宿主保存凭据和服务器档案，页面只持有本次编辑的 Token。
+if (isOpenVaalaAppHost()) {
+  let applying = false
+  let queued = false
+  subscribeAppState((state) => {
+    // 1. 从同一份宿主通知更新列表、当前选择和隐藏记录。
+    applying = true
+    $servers.set(
+      state.servers.map(({ id, name, url, publicKey, nodeAddr }) => ({
+        serverID: id,
+        name,
+        url,
+        publicKey,
+        nodeAddr,
+        token: "",
+      }))
+    )
+    $activeServerURL.set(
+      state.servers.find((server) => server.id === state.activeServerId)?.url ??
+        ""
+    )
+    $hiddenSidebarServers.set(
+      state.servers
+        .filter((server) => server.hidden)
+        .map((server) => server.url)
+    )
+    applying = false
+  })
+  // 2. 一次编辑可能同时改变地址、选中和隐藏状态，合并后交给宿主。
+  const save = () => {
+    if (applying || queued) return
+    queued = true
+    queueMicrotask(() => {
+      queued = false
+      const hidden = $hiddenSidebarServers.get()
+      const servers = $servers
+        .get()
+        .map(({ serverID, name, url, token, publicKey, nodeAddr }) => ({
+          id: serverID!,
+          name,
+          url,
+          token: token || undefined,
+          publicKey,
+          nodeAddr,
+          hidden: hidden.includes(url),
+          isLocal: serverID === "local",
+        }))
+      const active =
+        servers.find((server) => server.url === $activeServerURL.get()) ??
+        servers.find((server) => server.isLocal) ??
+        servers[0]
+      void saveAppServers(active?.id ?? "", servers).catch((error) =>
+        console.error("SaveServers", error)
+      )
+    })
+  }
+  onSet($servers, save)
+  onSet($activeServerURL, ({ newValue }) => {
+    if (newValue !== $activeServerURL.get()) save()
+  })
+  onSet($hiddenSidebarServers, save)
+}
 
 function parseHiddenServers(value: string): string[] {
   try {
@@ -159,6 +231,8 @@ export function getServerConnectionPlan(
 export function getPageServerURL(
   location: Pick<Location, "protocol" | "host">
 ): string {
+  if (isOpenVaalaAppHost())
+    return $appState.get()?.servers.find((server) => server.isLocal)?.url ?? ""
   const protocol = location.protocol === "https:" ? "wss:" : "ws:"
   return `${protocol}//${location.host}${runtimeServerWSPath}`
 }
@@ -317,9 +391,11 @@ export function upsertServer(input: {
     ...(key ? { publicKey: key } : {}),
     ...(name ? { name } : {}),
     ...(sameServer ? { nodeAddr: existing?.nodeAddr } : {}),
-    ...(existing?.serverID && sameServer
-      ? { serverID: existing.serverID }
-      : {}),
+    ...(isOpenVaalaAppHost()
+      ? { serverID: existing?.serverID ?? crypto.randomUUID() }
+      : existing?.serverID && sameServer
+        ? { serverID: existing.serverID }
+        : {}),
   }
   const filtered = servers.filter(
     (server) =>
@@ -354,7 +430,9 @@ export function removeServer(url: string): void {
 
 // 切换当前活跃服务器；传空串或等于 pageURL 时表示回到页面默认服务器
 export function setActiveServerURL(url: string, pageURL: string): void {
-  $activeServerURL.set(!url || url === pageURL ? "" : url)
+  $activeServerURL.set(
+    isOpenVaalaAppHost() ? url || pageURL : !url || url === pageURL ? "" : url
+  )
 }
 
 // 握手后记下服务端身份；本页使用 Runtime 的名字，远端保留已保存或链接指定的名字。
@@ -362,6 +440,7 @@ export function saveServerIdentity(
   entry: ServerConnection["entry"],
   result: InitializeResult
 ): void {
+  if (isOpenVaalaAppHost()) return
   $servers.set(
     $servers.get().map((server) => {
       if (server.url !== entry.url) return server
@@ -389,6 +468,7 @@ export function syncWorldServerTarget(
   remoteAccessURL?: string
 ): void {
   // 1. 解析节点链接，核对公钥和当前页面的档案地址。
+  if (isOpenVaalaAppHost()) return
   const { url, worldTarget } = connection.entry
   if (!worldTarget || !remoteAccessURL) return
 
@@ -423,10 +503,33 @@ export function syncWorldServerTarget(
 }
 
 // 用独立临时连接测试目标地址的连通性、Token 和协议版本，结束后立即断开，不影响当前主连接
-export function testServerConnection(
+export async function testServerConnection(
   entry: Extract<ParseServerInputResult, { ok: true }>,
   timeoutMs = connectionBudget(entry.worldTarget)
 ): Promise<ServerTestResult> {
+  // 1. 宿主按表单输入临时拨号，未保存的地址和新凭据不经过已有代理。
+  if (isOpenVaalaAppHost()) {
+    const publicKey = entry.worldTarget?.public_key
+    const saved = $servers
+      .get()
+      .find((server) =>
+        publicKey ? server.publicKey === publicKey : server.url === entry.url
+      )
+    try {
+      const result = await testAppServer({
+        id: saved?.serverID,
+        url: entry.url,
+        token: entry.token || undefined,
+        publicKey,
+      })
+      if (result.ok) return { ok: true }
+      if (result.authError) return { ok: false, reason: "unauthorized" }
+      return { ok: false, reason: "unreachable", detail: result.error }
+    } catch {
+      return { ok: false, reason: "unreachable" }
+    }
+  }
+  // 2. 独立网页仍用临时连接检查握手和超时。
   return new Promise((resolve) => {
     const connection = new ServerConnection(entry)
     let settled = false

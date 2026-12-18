@@ -100,13 +100,13 @@ test("external_spawn_waits_for_arguments_and_shows_success_or_failure", async ({
           .locator('[data-tool-state="succeeded"]')
           .filter({ hasText: "acp-review" })
         await expect(success).toContainText(
-          "default local/default acp-review"
+          /default\s*local\/default\s*acp-review/
         )
         const failure = messages
           .locator('[data-tool-state="failed"]')
           .filter({ hasText: "acp-invalid-model" })
         await expect(failure).toContainText(
-          "claude-code local/default acp-invalid-model"
+          /claude-code\s*local\/default\s*acp-invalid-model/
         )
         await expect(failure.getByRole("img", { name: "失败" })).toBeVisible()
         await failure
@@ -432,4 +432,108 @@ test("stopped_native_task_keeps_agent_name", async ({ page, fixture }) => {
   await expect(row).toContainText("已停止")
   await expect(row).toContainText("default")
   await captureExternalUI(page, "stopped-native")
+})
+
+test("session agent switch confirms ACP and preserves history before first input", async ({
+  page,
+  fixture,
+}) => {
+  await fixture.withExternalAgent([], async () => {
+    const requests = recordRequests(page)
+    await fixture.openApp(page)
+    await startConversation(page, "保留这条历史")
+    const picker = page.getByLabel("模型", { exact: true }).first()
+    await expect(picker).toBeEnabled()
+    // 1. 桌面用原模型框跨到 ACP；取消后不能发出切换请求。
+    const chooseACP = async () => {
+      await picker.click()
+      await page
+        .getByRole("group")
+        .filter({ has: page.getByText("codex-acp", { exact: true }) })
+        .last()
+        .getByRole("option")
+        .first()
+        .click()
+    }
+    const dialog = page.getByRole("alertdialog")
+    await chooseACP()
+    await expect(dialog).toContainText("交互终端和浏览器不受影响")
+    await dialog.getByRole("button", { name: "取消" }).click()
+    expect(
+      requests.some((request) => request.method === "session/setAgent")
+    ).toBe(false)
+    await chooseACP()
+    await dialog
+      .getByRole("button", { name: "切换 Agent", exact: true })
+      .click()
+    await expect(dialog).toBeHidden()
+    await expect(
+      getMessages(page).getByText("保留这条历史", { exact: true })
+    ).toBeVisible()
+    // 2. 手机继续用模型抽屉选择原生模型，零轮反悔时仍保留原始消息。
+    await page.setViewportSize({ width: 390, height: 844 })
+    await picker.click()
+    const drawer = page.getByRole("dialog", { name: "模型", exact: true })
+    await drawer
+      .getByText("local", { exact: true })
+      .locator("..")
+      .getByRole("button")
+      .first()
+      .click()
+    await dialog
+      .getByRole("button", { name: "切换 Agent", exact: true })
+      .click()
+    await expect(dialog).toBeHidden()
+    await expect(picker).toContainText("default")
+    await expect(
+      getMessages(page).getByText("保留这条历史", { exact: true })
+    ).toBeVisible()
+    expect(
+      requests.filter((request) => request.method === "session/setAgent")
+    ).toHaveLength(2)
+    expect(
+      requests.filter((request) => request.method === "session/setModel")
+    ).toHaveLength(0)
+  })
+})
+
+test("narrow conversation title follows the bound executor instead of guessing local", async ({
+  page,
+  fixture,
+}) => {
+  // 1. 在已有对话中模拟外部驱动绑定到另一台执行器，保留对话的本机默认设置。
+  await fixture.openApp(page)
+  await startConversation(page, "查看执行位置")
+  await expect(getMessages(page).getByText("ok", { exact: true })).toBeVisible()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.routeWebSocket(/\/api\/v1\/openvaala/, (socket) => {
+    const server = socket.connectToServer()
+    const methods = new Map<number, string>()
+    socket.onMessage((frame) => {
+      const rpc = JSON.parse(String(frame))
+      methods.set(rpc.id, rpc.method)
+      server.send(frame)
+    })
+    server.onMessage((frame) => {
+      const rpc = JSON.parse(String(frame))
+      if (methods.get(rpc.id) === "executor/list" && rpc.result)
+        rpc.result.executors.push({
+          id: "studio",
+          description: "Studio Mac",
+          kind: "ssh",
+        })
+      if (methods.get(rpc.id) === "conversation/subscribe" && rpc.result)
+        rpc.result.sessions[0].session.external = {
+          executor_id: "studio",
+          agent_type: "acp",
+        }
+      socket.send(JSON.stringify(rpc))
+    })
+  })
+  // 2. 手机副标题和桌面内联名称来自同一个活动会话。
+  await page.reload()
+  const header = page.locator("header").filter({ hasText: "Studio Mac" })
+  await expect(header).toHaveCSS("height", "48px")
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await expect(header).toHaveCSS("height", "40px")
 })

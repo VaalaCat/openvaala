@@ -32,6 +32,7 @@ class ConversationRowsTest {
             "result" -> Item.ToolResult(meta, ToolResult(callID = if (key == "result") "call" else "missing"))
             "model-result" -> Item.ModelCallResult(meta)
             "error" -> Item.ModelError(meta, null)
+            "reset" -> Item.EncryptedReasoningRejected(meta)
             "notice" -> Item.Unknown("notice", JsonObject(mapOf("id" to JsonPrimitive(key), "turn_id" to JsonPrimitive(turn))))
             else -> {
                 val sender = if (kind == "parent") AgentSender(relation = AgentRelation.Ancestor) else null
@@ -63,6 +64,7 @@ class ConversationRowsTest {
         val other = view("other", "thinking", turn = "other")
         val first = view("first", "error", ordinal = 2uL)
         val second = view("second", "error", ordinal = 3uL)
+        val reset = view("reset", "reset")
         val items = listOf(parent, thinking, reply, call, orphan, child, final)
 
         val examples = listOf(
@@ -84,6 +86,8 @@ class ConversationRowsTest {
             Example("later_tool", listOf(reply, call), settings = ProcessAggregation(progressReplies = true), want = listOf("[reply,call]")),
             Example("later_reply", listOf(reply, final), settings = ProcessAggregation(progressReplies = true), want = listOf("[reply]", "final")),
             Example("other_turn", listOf(reply, other), settings = ProcessAggregation(progressReplies = true), want = listOf("reply", "[other]")),
+            Example("recovery_only", listOf(first, reset, final), want = listOf("![first]", "[reset]", "final")),
+            Example("recovery_with_steps", listOf(first, reset, thinking, call, final), want = listOf("![first]", "[reset,thinking,call]", "final")),
             Example("different_errors_remain_members", listOf(first, second), want = listOf("![first,second]")),
             Example("ordinary_item_breaks_group", listOf(first, notice, second), want = listOf("![first]", "notice", "![second]")),
             Example("paired_result_still_breaks_raw_adjacency", listOf(call, first, result, second), want = listOf("[call+result]", "![first]", "![second]")),

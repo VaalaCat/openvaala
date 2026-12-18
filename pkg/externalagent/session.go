@@ -32,6 +32,8 @@ type ExternalSession interface {
 	GetHistoryDAO() (query dao.Query, restoring bool)
 	// SetOption 通过驱动选择模型、模式等选项；原生 SelectModel 只选择模型。
 	SetOption(ctx context.Context, selection defs.ExternalOptionSelection) error
+	// ReleaseHistory 取回停用驱动时保留的内存历史。
+	ReleaseHistory() (dao.Query, sqlite.Database)
 	// Reload 用最新定义替换外部进程并等到就绪；原生无对应的单会话进程。
 	Reload(ctx context.Context, launch ExternalSessionLaunch) error
 }
@@ -42,6 +44,11 @@ type externalSessionImpl struct {
 	agentType       defs.AgentType
 	terminalManager terminal.TerminalManager
 	forkSummary     string
+	inboxOpt        session.SessionInboxOpt
+	agentPaused     bool
+	replayChange    *defs.AgentChange
+	replayedHandoff bool
+	replayInputs    []*defs.Item
 	started         atomic.Bool
 	stopped         chan struct{}
 	stopReason      error
@@ -75,8 +82,8 @@ type externalSessionImpl struct {
 	lastTurnID          defs.TurnID
 	lastTurnStatus      defs.TurnStatus
 
-	turn         *defs.Turn
-	turnInputIDs []defs.ItemID
+	turn       *defs.Turn
+	turnInputs []*defs.Item
 	// delivery 在驱动确认开轮或补充前持有整批借出记录。
 	delivery *inputDelivery
 	// pendingFinish 暂存早于输入 RPC 返回的轮次终态。
@@ -97,6 +104,10 @@ type ExternalSessionOpt struct {
 	Launch    ExternalSessionLaunch
 	// ForkSummary 是新会话首次发送时附上的摘要，只驻留在运行实例中。
 	ForkSummary string
+	// Inbox 指定所属对话的待办存储。
+	Inbox session.SessionInboxOpt
+	// AgentPaused 在接管排队输入前只恢复驱动。
+	AgentPaused bool
 }
 
 // NewExternalSession 只校验身份、执行位置和驱动依赖。
@@ -115,9 +126,9 @@ func NewExternalSession(opt *ExternalSessionOpt) (ExternalSession, error) {
 		record:          opt.Session,
 		agentType:       opt.AgentType,
 		terminalManager: terminals,
-		forkSummary:     opt.ForkSummary,
-		launch:          opt.Launch,
-		requests:        make(chan sessionRequest), stopped: make(chan struct{}),
+		forkSummary:     opt.ForkSummary, inboxOpt: opt.Inbox, agentPaused: opt.AgentPaused,
+		launch:   opt.Launch,
+		requests: make(chan sessionRequest), stopped: make(chan struct{}),
 	}, nil
 }
 
@@ -169,7 +180,7 @@ func (s *externalSessionImpl) Run(ctx context.Context, events chan<- session.Ses
 		runErr = errors.Join(runErr, err)
 	}
 	s.historyReady.Store(false)
-	if s.historyDB != nil {
+	if s.historyDB != nil && !s.agentPaused {
 		runErr = errors.Join(runErr, s.historyDB.Close())
 	}
 	s.stopReason = runErr
@@ -220,9 +231,26 @@ func (s *externalSessionImpl) activeTurnID() defs.TurnID {
 // handleRequest 串行处理收件箱操作、驱动调用和任务结果。
 func (s *externalSessionImpl) handleRequest(ctx context.Context, request sessionRequest) error {
 	switch req := request.(type) {
+	case agentPauseRequested:
+		if req.pause && (!s.historyReady.Load() || s.turn != nil || s.delivery != nil || s.reloadReply != nil || s.inbox.HasTurnInputs() || len(s.pendingContextItems) > 0) {
+			req.reply <- sessionReply[struct{}]{err: session.ErrSessionBusy}
+			return nil
+		}
+		if !req.pause {
+			if err := s.inbox.Load(ctx); err != nil {
+				req.reply <- sessionReply[struct{}]{err: err}
+				return nil
+			}
+		}
+		s.agentPaused = req.pause
+		req.reply <- sessionReply[struct{}]{}
 	case inputRequested:
 		s.handleInput(ctx, req)
 	case contextItemsRequested:
+		if s.agentPaused {
+			req.reply <- session.ErrSessionBusy
+			return nil
+		}
 		if s.restoreErr == nil {
 			s.pendingContextItems = append(s.pendingContextItems, req.items...)
 		}
@@ -334,6 +362,16 @@ func (s *externalSessionImpl) handleDriverEvent(ctx context.Context, event Exter
 				LastTurnStatus:   s.lastTurnStatus,
 				Usage:            usage,
 			}
+			if err := s.inbox.RecoverExternalInputs(ctx, s.replayInputs); err != nil {
+				return err
+			}
+			s.replayInputs = nil
+			if s.replayedHandoff && s.record.AgentHandoff != nil {
+				s.record.AgentHandoff = nil
+				s.forkSummary = ""
+				s.firstPromptUsed = true
+				s.events <- &session.SessionAgentDelivered{LastSavedOrdinal: s.lastSavedOrdinal}
+			}
 			s.historyReady.Store(true)
 		}
 		s.driverReady = true
@@ -365,7 +403,7 @@ func (s *externalSessionImpl) handleDriverEvent(ctx context.Context, event Exter
 			s.publishExternalState()
 		}
 	case *ExternalTurnStartedEvent:
-		if s.driverReady && s.turn == nil {
+		if !s.agentPaused && s.driverReady && s.turn == nil {
 			return s.startTurn(ctx, e.TurnID, nil, false)
 		}
 	case *ExternalAgentStreamEvent:
@@ -403,7 +441,15 @@ func (s *externalSessionImpl) openHistory(ctx context.Context) error {
 		return err
 	}
 	record := s.record
-	s.inbox, err = session.NewSessionInbox(&session.SessionInboxOpt{ConversationID: record.ConversationID, SessionID: record.ID, Query: s.historyQuery, Mutation: s.historyMut})
+	opt := s.inboxOpt
+	opt.ConversationID, opt.SessionID = record.ConversationID, record.ID
+	if opt.Query == nil {
+		opt.Query, opt.Mutation = s.historyQuery, s.historyMut
+	}
+	s.inbox, err = session.NewSessionInbox(&opt)
+	if err == nil && !s.agentPaused {
+		err = s.inbox.Load(ctx)
+	}
 	if err != nil {
 		return err
 	}
@@ -633,7 +679,7 @@ func (s *externalSessionImpl) isDriverReadyForInput() bool {
 
 // startQueuedTurn 整批分配输入，先记录轮次；驱动恢复失败时也把已经接收的这一批交代给订阅方。
 func (s *externalSessionImpl) startQueuedTurn(ctx context.Context) error {
-	if s.inbox.GetPendingInputCount() == 0 {
+	if s.agentPaused || s.inbox.GetPendingInputCount() == 0 {
 		return nil
 	}
 	id := defs.NewTurnID()
@@ -644,11 +690,15 @@ func (s *externalSessionImpl) startQueuedTurn(ctx context.Context) error {
 	delivery := &inputDelivery{opening: true, items: s.pendingContextItems}
 	s.pendingContextItems = nil
 	for _, group := range batch {
-		delivery.groupIDs = append(delivery.groupIDs, group.Items[0].ID)
+		delivery.inputMessages = append(delivery.inputMessages, group.Items[0])
 		delivery.items = append(delivery.items, group.Items...)
 	}
-	s.turnInputIDs = delivery.groupIDs
-	if err := s.startTurn(ctx, id, delivery.items, false); err != nil {
+	s.turnInputs = delivery.inputMessages
+	opening := delivery.items
+	if h := s.record.AgentHandoff; h != nil {
+		opening = append([]*defs.Item{{ID: defs.NewItemID(), Kind: defs.ItemAgentChange, AgentChange: &defs.AgentChange{PreviousAgent: h.PreviousAgent, Agent: s.record.AgentName}}}, opening...)
+	}
+	if err := s.startTurn(ctx, id, opening, false); err != nil {
 		return err
 	}
 	s.delivery = delivery
@@ -663,6 +713,9 @@ func (s *externalSessionImpl) startQueuedTurn(ctx context.Context) error {
 	items, err := PrepareExternalPrompt(delivery.items, s.forkSummary, sessionInfo)
 	if err != nil {
 		return s.handleDelivery(ctx, inputDelivered{id, err})
+	}
+	if err := s.inbox.BeginExternalDelivery(ctx); err != nil {
+		return err
 	}
 	driver, driverCtx := s.driver, s.driverCtx
 	s.tasks.Go(func() {
@@ -692,6 +745,9 @@ func (s *externalSessionImpl) handleSteerRead(ctx context.Context, req steerRead
 		req.reply <- sessionReply[[]*defs.Item]{err: err}
 		return
 	}
+	for _, group := range groups {
+		s.turnInputs = append(s.turnInputs, group[0].Clone())
+	}
 	s.publishPendingInputs()
 	req.reply <- sessionReply[[]*defs.Item]{value: items}
 }
@@ -704,7 +760,7 @@ func (s *externalSessionImpl) deliverSteer(ctx context.Context, reply chan error
 	}
 	delivery := &inputDelivery{reply: reply}
 	for _, group := range groups {
-		delivery.groupIDs = append(delivery.groupIDs, group[0].ID)
+		delivery.inputMessages = append(delivery.inputMessages, group[0])
 		delivery.items = append(delivery.items, group...)
 	}
 	s.delivery = delivery
@@ -734,14 +790,18 @@ func (s *externalSessionImpl) handleDelivery(ctx context.Context, result inputDe
 	if result.err == nil {
 		if delivery.opening {
 			s.firstPromptUsed = true
+			if s.record.AgentHandoff != nil {
+				s.record.AgentHandoff = nil
+				s.events <- &session.SessionAgentDelivered{LastSavedOrdinal: s.lastSavedOrdinal}
+			}
 			s.forkSummary = ""
 		} else {
 			if err := s.appendInputs(ctx, delivery.items, false); err != nil {
 				return err
 			}
-			s.turnInputIDs = append(s.turnInputIDs, delivery.groupIDs...)
+			s.turnInputs = append(s.turnInputs, delivery.inputMessages...)
 		}
-		if err := s.inbox.ConfirmSteer(ctx, result.turnID, delivery.groupIDs); err != nil {
+		if err := s.inbox.ConfirmSteer(ctx, result.turnID, defs.GetItemIDs(delivery.inputMessages)); err != nil {
 			return err
 		}
 	}
@@ -811,6 +871,10 @@ func (s *externalSessionImpl) handleReplay(ctx context.Context, e *agent.AgentEv
 	default:
 		return nil
 	}
+	if e.Item != nil && e.Item.Kind == defs.ItemAgentChange {
+		s.replayChange = e.Item.AgentChange
+		return nil
+	}
 	isReplayInput := isUserMessage(e.Item) || e.Item != nil && e.Item.Message != nil && e.Item.Message.AgentSender != nil
 	if pending := s.replayUser; pending != nil {
 		if e.ItemIndex == pending.index && (e.Item == nil || isReplayInput && e.Type != agent.AgentEventItemStarted) {
@@ -828,9 +892,22 @@ func (s *externalSessionImpl) handleReplay(ctx context.Context, e *agent.AgentEv
 			return err
 		}
 	}
-	// 2. 用恢复的输入开启回放轮次，其余事件写入本轮输出。
+	// 2. 将恢复的 hook 记录写入所在轮次或轮次之前的历史。
+	if e.Item != nil && e.Item.HookRun != nil && e.Type == agent.AgentEventItemCompleted {
+		item := e.Item.Clone()
+		if s.turn != nil {
+			item.TurnID = s.turn.ID
+			return s.saveItems(ctx, []*defs.Item{item}, true)
+		}
+		saved, err := s.historyMut.AppendItems(ctx, s.record.ConversationID, s.GetID(), item)
+		if err == nil {
+			s.lastSavedOrdinal = int64(saved[len(saved)-1].Ordinal)
+		}
+		return err
+	}
+	// 3. 用恢复的输入开启回放轮次，其余事件写入本轮输出。
 	if isReplayInput {
-		if e.Item.ID != "" && len(s.turnInputIDs) > 0 && s.turnInputIDs[0] == e.Item.ID {
+		if e.Item.ID != "" && len(s.turnInputs) > 0 && s.turnInputs[0].ID == e.Item.ID {
 			return nil
 		}
 		s.replayUser = &draftItem{index: e.ItemIndex, item: e.Item.Clone()}
@@ -862,8 +939,19 @@ func (s *externalSessionImpl) flushReplayUser(ctx context.Context) error {
 	if item.Message.AgentSender != nil {
 		item.Message.To = &defs.Address{Kind: defs.IdentityAgent, ID: string(s.GetID())}
 	}
-	s.turnInputIDs = []defs.ItemID{item.ID}
-	return s.startTurn(ctx, defs.NewTurnID(), []*defs.Item{item}, true)
+	s.turnInputs = []*defs.Item{item}
+	if s.inbox.HasTurnInputs() {
+		s.replayInputs = append(s.replayInputs, item)
+	}
+	items := []*defs.Item{item}
+	if s.replayChange != nil {
+		items = append([]*defs.Item{{ID: defs.NewItemID(), Kind: defs.ItemAgentChange, AgentChange: s.replayChange}}, items...)
+		if h := s.record.AgentHandoff; h != nil && h.PreviousAgent == s.replayChange.PreviousAgent && s.record.AgentName == s.replayChange.Agent {
+			s.replayedHandoff = true
+		}
+		s.replayChange = nil
+	}
+	return s.startTurn(ctx, defs.NewTurnID(), items, true)
 }
 
 // startTurn 建立 running 记录，实时订阅先看到开轮，随后看到这批输入。
@@ -1104,7 +1192,7 @@ func (s *externalSessionImpl) finishTurn(ctx context.Context, end *ExternalTurnF
 		s.wakeSteerWaiters(nil)
 		s.turn = nil
 		s.events <- &session.SessionTurnFinished{
-			TurnID: turn.ID, InputItemIDs: s.turnInputIDs, Outputs: outputs, Usage: turn.Usage,
+			TurnID: turn.ID, InputItems: s.turnInputs, Outputs: outputs, Usage: turn.Usage,
 			Status: turn.Status, FinalModelCallID: turn.FinalModelCallID, Err: end.Err,
 		}
 		s.publishPendingInputs()
@@ -1113,7 +1201,7 @@ func (s *externalSessionImpl) finishTurn(ctx context.Context, end *ExternalTurnF
 		}
 	}
 	s.turn, s.delivery, s.pendingFinish = nil, nil, nil
-	s.draftItems, s.turnInputIDs = nil, nil
+	s.draftItems, s.turnInputs = nil, nil
 	s.savedDraftCount = 0
 	s.modelCallID = ""
 	return nil
@@ -1315,4 +1403,19 @@ func sessionRequestReply[T any](ctx context.Context, s *externalSessionImpl, req
 	case <-s.stopped:
 		return zero, s.stopReason
 	}
+}
+
+// SetAgentPaused 在同一次请求中检查驱动状态并停止开轮，恢复时读取交接期间的输入。
+func (s *externalSessionImpl) SetAgentPaused(ctx context.Context, pause bool) error {
+	reply := make(chan sessionReply[struct{}], 1)
+	result, err := sessionRequestReply(ctx, s, agentPauseRequested{pause, reply}, reply)
+	if err != nil {
+		return err
+	}
+	return result.err
+}
+
+// ReleaseHistory 在 Run 已返回后将内存历史交给对话，直至新任接收首轮。
+func (s *externalSessionImpl) ReleaseHistory() (dao.Query, sqlite.Database) {
+	return s.historyQuery, s.historyDB
 }

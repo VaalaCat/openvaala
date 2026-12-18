@@ -952,7 +952,7 @@ func (f *environmentFixture) getRecord(t *testing.T, c Conversation) defs.Conver
 	return record
 }
 
-// runEcho 用带指定客户端环境变量的对话跑一次 bash，返回 TOOL_ENV_MARK 的输出。
+// runEcho 用带指定客户端环境变量的对话跑一次 bash，核对浏览器会话并返回输出。
 func (f *environmentFixture) runEcho(t *testing.T, environment []string) string {
 	t.Helper()
 	// 1. 只留 local，创建带指定客户端环境变量的对话。
@@ -963,8 +963,11 @@ func (f *environmentFixture) runEcho(t *testing.T, environment []string) string 
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 2. 调用 bash 输出 TOOL_ENV_MARK，返回工具正文。
-	result := f.runTool(t, startTestConversation(t, f.store, f.model, c), "bash", `{"command":"echo $TOOL_ENV_MARK"}`)
+	// 2. 调用 Bash 打印客户端标记和默认浏览器会话名，等待本轮完成。
+	result := f.runTool(t, startTestConversation(t, f.store, f.model, c), "bash", `{"command":"echo $TOOL_ENV_MARK $AGENT_BROWSER_SESSION"}`)
+	if !strings.Contains(string(result.Content), c.GetID().GetBrowserSessionName()) {
+		t.Fatalf("browser session missing from bash output: %s", result.Content)
+	}
 	return string(result.Content)
 }
 
@@ -1036,6 +1039,9 @@ func TestNewExternalSessionLaunchSkillWorkspace(t *testing.T) {
 			launch, err := c.newExternalSessionLaunch(t.Context(), config, defs.Session{ID: defs.NewSessionID()}, definition, nil)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if got := launch.LaunchEnv["AGENT_BROWSER_SESSION"]; got != c.id.GetBrowserSessionName() {
+				t.Fatalf("ACP browser session = %q", got)
 			}
 			if launch.SkillWorkspace != nil {
 				t.Cleanup(func() { _ = launch.SkillWorkspace.Close() })

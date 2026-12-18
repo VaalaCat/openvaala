@@ -2,16 +2,85 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/VaalaCat/llmkit"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 )
+
+var encryptedContentRejectedPattern = regexp.MustCompile(`encrypted[ _]content.*(was not issued to this caller|has expired|could not be verified)`)
+
+// isEncryptedReasoningRejected 上游是否明确拒收了加密思考块？
+func isEncryptedReasoningRejected(err error, extraKeywords []string) bool {
+	// 1. 排除取消、超时以及非上游 400 或流内的错误。
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var upstream *llmkit.Error
+	if !errors.As(err, &upstream) || (upstream.Stage != llmkit.ErrorStageStream &&
+		(upstream.Stage != llmkit.ErrorStageUpstream || upstream.StatusCode != http.StatusBadRequest)) {
+		return false
+	}
+	// 2. 检查错误码和文本。
+	return getEncryptedReasoningErrorKeyword(upstream.Code, upstream.Message, extraKeywords) != ""
+}
+
+// getEncryptedReasoningErrorKeyword 返回匹配的固定规则或配置关键词。
+func getEncryptedReasoningErrorKeyword(code, message string, extraKeywords []string) string {
+	// 1. 按顺序匹配内置规则。
+	message = strings.ToLower(message)
+	switch {
+	case code == "invalid_encrypted_content" || strings.Contains(message, "invalid_encrypted_content"):
+		return "invalid_encrypted_content"
+	case strings.Contains(message, "encrypted reasoning"):
+		return "encrypted reasoning"
+	case encryptedContentRejectedPattern.MatchString(message):
+		return "encrypted content rejected"
+	}
+	// 2. 匹配服务商和模型追加的非空关键词。
+	code = strings.ToLower(code)
+	for _, keyword := range extraKeywords {
+		if normalized := strings.ToLower(strings.TrimSpace(keyword)); normalized != "" &&
+			(strings.Contains(code, normalized) || strings.Contains(message, normalized)) {
+			return keyword
+		}
+	}
+	return ""
+}
+
+// withoutReasoning 从请求副本移除思考块。结果须与清理上下文后重新构造的请求一致；
+// TestWithoutReasoningMatchesModelRequest 验证两处行为，修改任一处时须同步。
+func withoutReasoning(req *llmkit.Request) *llmkit.Request {
+	// 1. 复制请求和消息切片，不改原请求。
+	cleaned := *req
+	cleaned.Messages = make([]llmkit.Message, 0, len(req.Messages))
+	// 2. 删除思考块和因此变空且没有工具调用的消息。
+	for _, message := range req.Messages {
+		if slices.ContainsFunc(message.Content, func(block llmkit.ContentBlock) bool { return block.Type == llmkit.ContentTypeThinking }) {
+			var content []llmkit.ContentBlock
+			for _, block := range message.Content {
+				if block.Type != llmkit.ContentTypeThinking {
+					content = append(content, block)
+				}
+			}
+			if len(content) == 0 && len(message.ToolCalls) == 0 {
+				continue
+			}
+			message.Content = content
+		}
+		cleaned.Messages = append(cleaned.Messages, message)
+	}
+	return &cleaned
+}
 
 // newItemEvent 创建带输出位置的 Item 事件。
 func (a *agentImpl) newItemEvent(eventType AgentEventType, item *defs.Item, delta *AgentItemDelta) *AgentEvent {

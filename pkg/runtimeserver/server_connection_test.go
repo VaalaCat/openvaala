@@ -24,6 +24,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/telemetry/telemetrytest"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -795,7 +796,190 @@ func (c testMessageConn) WriteMessage(ctx context.Context, b []byte) error {
 		return ctx.Err()
 	}
 }
+func (c testMessageConn) WriteMessageRaw(ctx context.Context, b []byte) error {
+	// 1. 使用相同的阻塞写入记录原始帧。
+	return c.WriteMessage(ctx, b)
+}
 func (c testMessageConn) Close() error { return nil }
+
+// browserForwardTestRuntime 为每次接入提供一个可控的事件流。
+type browserForwardTestRuntime struct {
+	runtime.Runtime
+	attachments chan *browserForwardTestAttachment
+}
+
+func (r browserForwardTestRuntime) AttachBrowser(ctx context.Context, _ *runtime.AttachBrowserParams) (runtime.BrowserAttachment, error) {
+	// 1. 返回本次请求对应的上游接入。
+	select {
+	case attachment := <-r.attachments:
+		return attachment, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// browserForwardTestAttachment 让测试逐条交付事件并观察运行结束。
+type browserForwardTestAttachment struct {
+	runtime.BrowserAttachment
+	events  chan runtime.BrowserAttachmentEvent
+	inputs  chan json.RawMessage
+	stopped chan struct{}
+}
+
+func (a *browserForwardTestAttachment) Run(ctx context.Context) error {
+	// 1. 接入被取消时关闭事件流并报告结束。
+	<-ctx.Done()
+	close(a.events)
+	close(a.stopped)
+	return ctx.Err()
+}
+
+func (a *browserForwardTestAttachment) Close() error {
+	// 1. 等待随连接取消的接入退出。
+	<-a.stopped
+	return nil
+}
+
+func (a *browserForwardTestAttachment) GetEvents() <-chan runtime.BrowserAttachmentEvent {
+	// 1. 返回本接入的下行事件流。
+	return a.events
+}
+
+func (a *browserForwardTestAttachment) Send(ctx context.Context, payload json.RawMessage) error {
+	// 1. 将已处理到的输入交给测试。
+	select {
+	case a.inputs <- payload:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// TestBrowserForwardBackpressure 检查图片满队列时的回复顺序和取消。
+func TestBrowserForwardBackpressure(t *testing.T) {
+	for _, action := range []string{"priority", "detach", "disconnect"} {
+		t.Run(action, func(t *testing.T) {
+			// 1. 创建测试连接，读端不取消息时暂停写任务。
+			attachments := make(chan *browserForwardTestAttachment, 2)
+			h := startTestServer(t, func(opt *runtimeserver.RuntimeServerOpt) {
+				opt.Runtime = browserForwardTestRuntime{Runtime: opt.Runtime, attachments: attachments}
+			})
+			ctx, timeout := context.WithTimeout(t.Context(), 5*time.Second)
+			defer timeout()
+			connectionCtx, disconnect := context.WithCancel(ctx)
+			defer disconnect()
+			conn := testMessageConn{in: make(chan []byte), out: make(chan []byte)}
+			connectionDone := make(chan error, 1)
+			go func() { connectionDone <- h.server.ServeMessageConn(connectionCtx, conn, testToken) }()
+			send := func(msg string) {
+				t.Helper()
+				select {
+				case conn.in <- []byte(msg):
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			read := func() []byte {
+				t.Helper()
+				for {
+					select {
+					case payload := <-conn.out:
+						var message clientMessage
+						if payload[0] == runtimeprotocol.MuxVersion || json.Unmarshal(payload, &message) != nil || message.Method != "browser/event" {
+							return payload
+						}
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+						return nil
+					}
+				}
+			}
+			readReply := func(id string) clientMessage {
+				t.Helper()
+				var reply clientMessage
+				require.NoError(t, json.Unmarshal(read(), &reply))
+				require.Nil(t, reply.Error)
+				require.Equal(t, id, string(reply.ID))
+				return reply
+			}
+			require.JSONEq(t, `{"ok":true}`, string(read()))
+			send(fmt.Sprintf(`{"id":1,"method":"initialize","params":{"protocol_version":%q}}`, runtimeprotocol.ProtocolVersion))
+			readReply("1")
+			var streams [2]*browserForwardTestAttachment
+			var results [2]runtimeprotocol.BrowserAttachResult
+			for i := range streams {
+				streams[i] = &browserForwardTestAttachment{
+					events: make(chan runtime.BrowserAttachmentEvent), inputs: make(chan json.RawMessage), stopped: make(chan struct{}),
+				}
+				attachments <- streams[i]
+				id := strconv.Itoa(i + 2)
+				send(fmt.Sprintf(`{"id":%s,"method":"browser/attach","params":{}}`, id))
+				require.NoError(t, json.Unmarshal(readReply(id).Result, &results[i]))
+				require.Equal(t, uint32(i+1), results[i].StreamID)
+			}
+			// 2. 用同一请求循环处理的输入作为顺序标记，让一个 P0 回复先到待写位置。
+			barrier := func() {
+				send(fmt.Sprintf(`{"method":"browser/send","params":{"attachment_id":%q,"payload":{"type":"input_mouse"}}}`, results[1].AttachmentID))
+				select {
+				case <-streams[1].inputs:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			send(`{"id":4,"method":"conversation/list","params":{}}`)
+			barrier()
+			// 3. 两个接入填满 P2，再向第一个接入交付第五张图。
+			jpeg := []byte{0xff, 0xd8, 0xff, 0xd9}
+			deliver := func(stream int, event runtime.BrowserAttachmentEvent) {
+				t.Helper()
+				select {
+				case streams[stream].events <- event:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			var wantFrames [][]byte
+			for i, stream := range []int{0, 0, 1, 1, 0} {
+				event := runtime.BrowserFrameEvent{Seq: uint64(i + 1), Metadata: json.RawMessage(`{}`), JPEG: jpeg}
+				deliver(stream, event)
+				data, err := runtimeprotocol.EncodeBrowserFrame(results[stream].StreamID, runtimeprotocol.BrowserFrameMetadata{Seq: event.Seq, Metadata: event.Metadata}, jpeg)
+				require.NoError(t, err)
+				wantFrames = append(wantFrames, data)
+				if i == 1 || i == 3 {
+					// 本接入接到状态时，前两张图已入队。
+					deliver(stream, runtime.BrowserJSONEvent{Type: "status", Payload: json.RawMessage(`{"type":"status"}`)})
+				}
+			}
+			// 4. 核对回复插队，或在不解除写入阻塞时结束接入及转发。
+			switch action {
+			case "priority":
+				send(`{"id":5,"method":"conversation/list","params":{}}`)
+				barrier()
+				readReply("4")
+				readReply("5")
+				for _, want := range wantFrames {
+					require.Equal(t, want, read())
+				}
+			case "detach":
+				send(fmt.Sprintf(`{"id":5,"method":"browser/detach","params":{"attachment_id":%q}}`, results[0].AttachmentID))
+				barrier()
+				select {
+				case <-streams[0].stopped:
+				default:
+					t.Fatal("detach returned before upstream stopped")
+				}
+				readReply("4")
+				readReply("5")
+			}
+			disconnect()
+			select {
+			case <-connectionDone:
+			case <-ctx.Done():
+				t.Fatal("connection left browser forwarding tasks running")
+			}
+		})
+	}
+}
 
 func TestWorldRPCTokenAndLifecycle(t *testing.T) {
 	for _, tc := range []struct {

@@ -10,6 +10,7 @@ import {
   FileCodeIcon,
   FileDiffIcon,
   GitBranchIcon,
+  GlobeIcon,
   MessageSquareIcon,
   TerminalIcon,
 } from "lucide-react"
@@ -25,9 +26,10 @@ const tabIcons = {
   "sub-agent": BotIcon,
   "side-conversation": GitBranchIcon,
   terminal: TerminalIcon,
+  browser: GlobeIcon,
 } as const satisfies Record<TabWorkspaceTab["kind"], unknown>
 
-// 标签页的图标：主对话、子 Agent、旁支、终端各一个；标签页换了种类时跟着更新
+// 标签页的图标：按标签种类选取；标签页换了种类时跟着更新
 export function WorkspaceTabIcon({
   workspace,
   tabID,

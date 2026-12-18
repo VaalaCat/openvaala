@@ -472,3 +472,134 @@ for (const scenario of ["standalone", "joined", "remote"] as const) {
     }
   })
 }
+
+for (const hosted of [false, true, "retry"] as const)
+  test(`interface mode is available only in the OpenVaala host: ${hosted}`, async ({
+    page,
+    fixture,
+  }) => {
+    // 1. 让测试宿主记录代理入口并替页面连接真实测试服务器。
+    const requests: string[] = []
+    const calls: unknown[][] = []
+    if (hosted) {
+      await page.exposeFunction("recordHostCall", (...args: unknown[]) =>
+        calls.push(args)
+      )
+      await page.exposeFunction("recordSocket", (url: string) =>
+        requests.push(url)
+      )
+      await page.addInitScript(
+        ({ url, token,retry }) => {
+          Reflect.deleteProperty(URL,"parse")
+          const listeners = new Map<string, (data: unknown) => void>()
+          const state = {
+            platform: "desktop",
+            uiMode: "webview",
+            language: "zh-CN",
+            theme: "dark",
+            linkOpenBehavior: "workspace",
+            activeServerId: "local",
+            servers: [
+              {
+                id: "local",
+                name: "MyGo host",
+                url: "ws://127.0.0.1/api/v1/openvaala",
+                proxyBase: url + "/_app/key/local",
+                isLocal: true,
+              },
+            ],
+          }
+          const host = window as Window &
+            typeof globalThis & {
+              recordSocket: (url: string) => void
+              recordHostCall: (...args: unknown[]) => void
+            }
+          Object.assign(window, {
+            mygo: {
+              on(name: string, handler: (data: unknown) => void) {
+                listeners.set(name, handler)
+                return () => listeners.delete(name)
+              },
+              async call(name: string, ...args: unknown[]) {
+                host.recordHostCall(name, ...args)
+                if (name === "openvaalaApp.GetBootstrap") return state
+              },
+            },
+            WebSocket: class extends WebSocket {
+              constructor(address: string) {
+                super(
+                  url.replace(/^http/, "ws") +
+                    "/api/v1/openvaala?token=" +
+                    encodeURIComponent(token)
+                )
+                host.recordSocket(address)
+              }
+            },
+          })
+          if(retry){
+            const observer = new MutationObserver(()=>{
+              if(!document.head)return
+              observer.disconnect()
+              const meta=document.createElement("meta")
+              meta.name="openvaala-app-host"
+              meta.content="1"
+              document.head.append(meta)
+            })
+            observer.observe(document,{childList:true,subtree:true})
+            const runtime=Reflect.get(window,"mygo")
+            Reflect.deleteProperty(window,"mygo")
+            window.addEventListener("install-bridge",()=>Object.assign(window,{mygo:runtime}))
+          }
+          window.addEventListener("change-proxy", () =>
+            listeners.get("openvaala:app-state")?.({
+              ...state,
+              servers: [
+                {
+                  ...state.servers[0],
+                  proxyBase: "http://127.0.0.1:12345/_app/new/local",
+                },
+              ],
+            })
+          )
+        },
+        { url: fixture.state.url, token: fixture.state.token,retry:hosted==="retry" }
+      )
+      await page.goto(fixture.state.url + "/web/v1/")
+      if(hosted==="retry"){
+        await expect(page.getByRole("heading",{name:"无法连接应用宿主"})).toBeVisible()
+        await expect(page.getByLabel("Token",{exact:true})).toHaveCount(0)
+        expect(requests).toEqual([])
+        await page.evaluate(()=>window.dispatchEvent(new Event("install-bridge")))
+        await page.getByRole("button",{name:"重试"}).click()
+      }
+      await expect(page).toHaveURL(/\/web\/v1\/s\/local$/)
+    } else await fixture.openApp(page)
+    // 2. 独立浏览器不展示该项，宿主切换模式只发一次偏好变更。
+    await page.getByRole("link", { name: "设置", exact: true }).click()
+    await expect(page.locator("#link-open-behavior")).toBeVisible()
+    const mode = page.locator("#app-ui-mode")
+    if (!hosted) {
+      await expect(mode).toHaveCount(0)
+      return
+    }
+    await expect(mode).toHaveText("WebView")
+    await expect(page.locator("#link-open-behavior")).toHaveText("工作区浏览器")
+    await expect(page.locator("html")).toHaveClass(/dark/)
+    expect(requests[0]).toBe(
+      fixture.state.url.replace(/^http/, "ws") +
+        "/_app/key/local/api/v1/openvaala"
+    )
+    expect(
+      await page.evaluate(() => localStorage.getItem("openvaala.servers"))
+    ).toBeNull()
+    await mode.click()
+    await page.getByRole("menuitemradio", { name: "原生" }).click()
+    await expect
+      .poll(() => calls)
+      .toContainEqual(["openvaalaApp.SetPreference", { uiMode: "native" }])
+    await page.evaluate(() => window.dispatchEvent(new Event("change-proxy")))
+    await expect
+      .poll(() => requests.at(-1))
+      .toBe("ws://127.0.0.1:12345/_app/new/local/api/v1/openvaala")
+    await expect(mode).toBeVisible()
+  })

@@ -4438,10 +4438,10 @@ func TestAgentModelRetryPolicy(t *testing.T) {
 			wantWait:  time.Second,
 		},
 		{
-			name: "401_stops",
+			name: "400_stops",
 			callError: &llmkit.Error{
 				Stage:      llmkit.ErrorStageUpstream,
-				StatusCode: 401,
+				StatusCode: http.StatusBadRequest,
 			},
 			wantCalls: 1,
 		},
@@ -5883,4 +5883,105 @@ func (c *indexedMeasurementContext) GetMeasurement(tools []llmkit.Tool) (*agent_
 		return nil, c.measureErr
 	}
 	return c.AgentContext.GetMeasurement(tools)
+}
+
+// TestAgentEncryptedReasoningRecoveryLog 检查每步拒收恢复的结果、历史记录和日志字段。
+func TestAgentEncryptedReasoningRecoveryLog(t *testing.T) {
+	const code = "invalid_encrypted_content"
+	const raw = "provider rejection with redacted-by-design marker text"
+	const oldCiphertext = "old-fake-ciphertext"
+	const newCiphertext = "new-fake-ciphertext"
+	rejectHTTP := &llmkit.Error{Stage: llmkit.ErrorStageUpstream, StatusCode: 400, Code: code, Message: raw, Cause: errors.New(raw)}
+	rejectStream := []llmkit.Event{{Type: llmkit.EventError, Error: &llmkit.ErrorPayload{Code: code, Message: raw}}}
+	toolLoop := newToolLoopResponses()
+	done := toolLoop[1]
+	toolWithReasoning := append([]llmkit.Event{{Type: llmkit.EventReasoningDone, Reasoning: &llmkit.ReasoningContent{Encrypted: newCiphertext}, ReasoningStatus: llmkit.ReasoningCompleted}}, toolLoop[0]...)
+	modelError, reset := defs.ItemModelError, defs.ItemEncryptedReasoningRejected
+	for _, tt := range []struct {
+		name          string
+		responses     [][]llmkit.Event
+		errors        []error
+		outcome       string
+		wait          time.Duration
+		ciphertexts   []string
+		itemKinds     []defs.ItemKind
+		recoverySteps int
+	}{
+		{"http 400", [][]llmkit.Event{nil, done}, []error{rejectHTTP}, "succeeded", time.Second, []string{oldCiphertext, ""}, []defs.ItemKind{modelError, reset}, 1},
+		{"no reasoning", [][]llmkit.Event{rejectStream, done}, nil, "succeeded", time.Second, []string{"", ""}, []defs.ItemKind{modelError}, 1},
+		{"stream rejected twice", [][]llmkit.Event{rejectStream, rejectStream}, nil, "failed", time.Second, []string{oldCiphertext, ""}, []defs.ItemKind{modelError, reset, modelError}, 1},
+		{"cancel in backoff", [][]llmkit.Event{rejectStream, done}, nil, "canceled", 500 * time.Millisecond, []string{oldCiphertext}, []defs.ItemKind{modelError, reset}, 1},
+		{"retry uses cleared request after unexpected EOF", [][]llmkit.Event{rejectStream, nil, done}, nil, "succeeded", 3 * time.Second, []string{oldCiphertext, "", ""}, []defs.ItemKind{modelError, reset, modelError}, 1},
+		{"next step can clear again", [][]llmkit.Event{rejectStream, toolWithReasoning, rejectStream, done}, nil, "succeeded", 2 * time.Second, []string{oldCiphertext, "", newCiphertext, ""}, []defs.ItemKind{modelError, reset, modelError, reset}, 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pipeline := telemetrytest.NewPipeline(t)
+				client := &sequenceAgentClient{responses: tt.responses, callErrors: tt.errors}
+				items := []*defs.Item{userMessage("continue")}
+				if tt.ciphertexts[0] != "" {
+					items = append(items, &defs.Item{ID: defs.NewItemID(), TurnID: testTurnID, ModelCallID: "old-call", Kind: defs.ItemReasoning, Reasoning: &defs.Reasoning{Status: defs.ReasoningCompleted, Encrypted: oldCiphertext}})
+				}
+				history := newTestContext(t, "recovery", items)
+				model := newTestModel(&llmkit.Target{Model: "reasoning-model"}, 0)
+				opt := agent.NewAgentOpt(testTurnID, testSessionID, client, model, history)
+				opt.ToolExecutor = &testToolExecutor{}
+				instance, err := agent.NewAgent(opt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(telemetry.ContextWithTelemetry(t.Context(), pipeline.Telemetry))
+				defer cancel()
+				if tt.outcome == "canceled" {
+					time.AfterFunc(500*time.Millisecond, cancel)
+				}
+				started := time.Now()
+				result, err := instance.Run(ctx, nil)
+				if (err == nil) != (tt.outcome == "succeeded") || len(client.requests) != len(tt.ciphertexts) || time.Since(started) != tt.wait {
+					t.Fatalf("Run error=%v calls=%d elapsed=%v", err, len(client.requests), time.Since(started))
+				}
+				for i, request := range client.requests {
+					var ciphertexts []string
+					for _, message := range request.Messages {
+						for _, block := range message.Content {
+							if block.Type == llmkit.ContentTypeThinking {
+								ciphertexts = append(ciphertexts, block.Reasoning.Encrypted)
+							}
+						}
+					}
+					var want []string
+					if tt.ciphertexts[i] != "" {
+						want = []string{tt.ciphertexts[i]}
+					}
+					if !slices.Equal(ciphertexts, want) {
+						t.Fatalf("request %d thinking ciphertexts=%q, want %q", i+1, ciphertexts, want)
+					}
+				}
+				var kinds []defs.ItemKind
+				for _, item := range result.Items {
+					if item.Kind == defs.ItemModelError || item.Kind == defs.ItemEncryptedReasoningRejected {
+						kinds = append(kinds, item.Kind)
+					}
+				}
+				if !slices.Equal(kinds, tt.itemKinds) {
+					t.Fatalf("recovery item kinds=%v, want %v", kinds, tt.itemKinds)
+				}
+				logs := pipeline.GetLogRecords(t, "encrypted reasoning rejected")
+				if len(logs) != tt.recoverySteps {
+					t.Fatalf("recovery logs=%v", logs)
+				}
+				for i, log := range logs {
+					for key, want := range map[string]any{"provider_id": model.Ref.ProviderID, "model_id": model.Ref.ModelID, "step": float64(i + 1), "keyword": code, "retry_result": tt.outcome, "level": "WARN"} {
+						if got := log[key]; got != want {
+							t.Errorf("recovery log %s=%#v, want %#v", key, got, want)
+						}
+					}
+					encoded, _ := json.Marshal(log)
+					if strings.Contains(string(encoded), raw) || strings.Contains(string(encoded), oldCiphertext) || strings.Contains(string(encoded), newCiphertext) {
+						t.Fatalf("recovery log leaks request or error: %s", encoded)
+					}
+				}
+			})
+		})
+	}
 }

@@ -1177,3 +1177,45 @@ func requireLive(t *testing.T, tr *transcript, want ...string) {
 	// 1. 读取实时行并交给定稿行比较函数检查。
 	requirePrinted(t, tr.getLiveLines("◐"), want...)
 }
+
+func TestEncryptedReasoningRejectionTranscript(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		hasReasoning bool
+	}{{"marker alone", false}, {"marker and reasoning", true}} {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := newTestTranscript()
+			tr.activeTurnID = "t1"
+			failure := &defs.Item{ID: "err", TurnID: "t1", Kind: defs.ItemModelError, ModelError: &defs.ModelError{Message: "rejected ciphertext"}}
+			marker := &defs.Item{ID: "reset", TurnID: "t1", Kind: defs.ItemEncryptedReasoningRejected}
+			items := []*defs.Item{failure, marker}
+			if tt.hasReasoning {
+				items = append(items, &defs.Item{ID: "reasoning", TurnID: "t1", Kind: defs.ItemReasoning, Reasoning: &defs.Reasoning{Summary: []string{"fresh reasoning"}}})
+			}
+			saved := logItems(items...)
+			printed := strings.Join(tr.handleItemsSaved(saved), "\n")
+			if !strings.Contains(printed, "rejected ciphertext") || strings.Contains(printed, encryptedReasoningRejectedNotice) {
+				t.Fatalf("first printed lines = %q", printed)
+			}
+			tr.handleItemsSaved(saved)
+			live := strings.Join(tr.getLiveLines("x"), "\n")
+			if strings.Count(live, encryptedReasoningRejectedNotice) != 1 {
+				t.Fatalf("live lines = %q", live)
+			}
+			group := tr.openStepGroup
+			wantReasoning := 0
+			if tt.hasReasoning {
+				wantReasoning = 1
+			}
+			expanded := strings.Join(tr.formatExpandedGroup(group), "\n")
+			if group.getReasoningCount() != wantReasoning || strings.Count(expanded, encryptedReasoningRejectedNotice) != 1 {
+				t.Fatalf("expanded lines = %q", expanded)
+			}
+			tr.closeStepGroup()
+			scrollback := strings.Join(tr.getScrollbackLines(), "\n")
+			if strings.Count(scrollback, encryptedReasoningRejectedNotice) != 1 || !strings.Contains(scrollback, "rejected ciphertext") {
+				t.Fatalf("scrollback = %q", scrollback)
+			}
+		})
+	}
+}

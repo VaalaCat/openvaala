@@ -1531,3 +1531,66 @@ function view(
   if (kind === "tool_result") item.tool_result = { call_id: callID }
   return { key, item, turnID, isStreaming: false, ordinal: 1 }
 }
+
+test("reasoning recovery has its own process group after the model error", () => {
+  const error = view("error", "t1", "model_error")
+  const marker = view("marker", "t1", "encrypted_reasoning_rejected")
+  const thinking = view("thinking", "t1", "reasoning")
+  const tool = view("tool", "t1", "tool_call", "call")
+  for (const steps of [[], [thinking, tool]]) {
+    const rows = getMessageRows([error, marker, ...steps])
+    const turn = rows[0]
+    assert.equal(turn.kind, "turn")
+    if (turn.kind !== "turn") continue
+    assert.deepEqual(
+      turn.rows.map((row) =>
+        row.kind === "group"
+          ? [row.groupKind, ...row.rows.map((member) => member.view.key)]
+          : [row.view.key]
+      ),
+      [
+        ["model_errors", "error"],
+        ["process", "marker", ...steps.map((item) => item.key)],
+      ]
+    )
+  }
+})
+
+test("agent change only displays the old and new agent names", async (t) => {
+  Object.assign(globalThis, { React: await import("react") })
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "React")
+  })
+  const { createElement } = await import("react")
+  const { renderToStaticMarkup } = await import("react-dom/server")
+  const { I18nextProvider } = await import("react-i18next")
+  const i18n = createInstance()
+  await i18n.init({
+    lng: "zh-CN",
+    resources: { "zh-CN": { translation: zhCN }, en: { translation: en } },
+  })
+  const entry = view("change", "t1", "agent_change")
+  entry.item.agent_change = {
+    previous_agent: "first",
+    agent: "second",
+    handoff_summary: "PRIVATE-HISTORY",
+  }
+  for (const [language, label] of [
+    ["zh-CN", "Agent 从 first 换成 second"],
+    ["en", "Agent switched from first to second"],
+  ]) {
+    await i18n.changeLanguage(language)
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nextProvider,
+        { i18n },
+        createElement(getItemRenderer(entry.item.kind), {
+          view: entry,
+          sync: null!,
+        })
+      )
+    )
+    assert.ok(html.includes(label))
+    assert.ok(!html.includes("PRIVATE-HISTORY"))
+  }
+})

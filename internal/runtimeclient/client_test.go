@@ -6042,3 +6042,221 @@ func TestClientConversationSessions(t *testing.T) {
 		})
 	}
 }
+
+// TestClientBrowser 检查浏览器请求、单向输入和未订阅对话时的事件交付。
+func TestClientBrowser(t *testing.T) {
+	// 1. 分别发送画面确认与输入，记录服务端收到的请求。
+	for _, payload := range []string{`{"type":"ack","seq":41}`, `{"type":"input_insert_text","text":"中文"}`} {
+		t.Run(payload, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			requests := make(chan runtimeprotocol.JSONRPCRequest, 6)
+			client, connections := startProtocolClient(t, runtimeclient.ClientOpt{}, func(ctx context.Context, conn *websocket.Conn, request runtimeprotocol.JSONRPCRequest) bool {
+				if !strings.HasPrefix(request.Method, "browser/") {
+					return false
+				}
+				requests <- request
+				var result any
+				switch request.Method {
+				case "browser/list":
+					result = runtime.ListBrowserSessionsResult{ExecutorID: "remote", DefaultSessionName: "shared", Sessions: []runtime.BrowserSessionInfo{{SessionName: "shared", Enabled: true}}}
+				case "browser/attach":
+					result = runtimeprotocol.BrowserAttachResult{AttachmentID: "a", StreamID: 1}
+				case "browser/pick":
+					result = runtime.BrowserElementInfo{Selector: "button", Component: "Page > Button", Rect: runtime.BrowserRect{X: 1.5}}
+				case "browser/send":
+					return true
+				default:
+					return false
+				}
+				data, _ := json.Marshal(runtimeprotocol.JSONRPCMessage{ID: request.ID, Result: result})
+				if err := conn.Write(ctx, websocket.MessageText, data); err != nil {
+					t.Error(err)
+				}
+				return true
+			})
+			waitProtocolEvent(t, client, isConnectionState(runtimeclient.ConnectionConnected))
+			conn := <-connections
+			// 2. 查询会话、接入并检查服务端返回的标识。
+			list := &runtime.ListBrowserSessionsParams{ConversationID: "conversation", ExecutorID: "remote"}
+			sessions, err := client.ListBrowserSessions(ctx, list)
+			if err != nil || sessions.ExecutorID != "remote" || sessions.DefaultSessionName != "shared" || len(sessions.Sessions) != 1 || !sessions.Sessions[0].Enabled {
+				t.Fatalf("sessions=%+v err=%v", sessions, err)
+			}
+			attach := &runtime.AttachBrowserParams{ConversationID: list.ConversationID, ExecutorID: list.ExecutorID, SessionName: sessions.Sessions[0].SessionName}
+			attached, err := client.AttachBrowser(ctx, attach)
+			if err != nil || attached.AttachmentID != "a" {
+				t.Fatalf("attach=%+v err=%v", attached, err)
+			}
+			pick := &runtimeprotocol.BrowserPickParams{AttachmentID: attached.AttachmentID, X: 12, Y: 34}
+			element, err := client.PickBrowserElement(ctx, pick)
+			if err != nil || element.Selector != "button" || element.Component != "Page > Button" || element.Rect.X != 1.5 {
+				t.Fatalf("pick=%+v err=%v", element, err)
+			}
+			// 3. 未订阅对话时也直接收到清屏与关闭通知。
+			const frame = `{"type":"frame_clear"}`
+			event := runtimeprotocol.BrowserMessageParams{AttachmentID: attached.AttachmentID, Payload: json.RawMessage(frame)}
+			closed := runtimeprotocol.BrowserClosedParams{AttachmentID: attached.AttachmentID, Reason: "browser stream disconnected"}
+			for _, message := range []runtimeprotocol.JSONRPCMessage{{Method: "browser/event", Params: event}, {Method: "browser/closed", Params: closed}} {
+				data, err := json.Marshal(message)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := conn.Write(ctx, websocket.MessageText, data); err != nil {
+					t.Fatal(err)
+				}
+				if message.Method == "browser/event" {
+					waitProtocolEvent(t, client, func(e runtimeclient.ClientEvent) bool {
+						got, ok := e.(*runtimeclient.BrowserEventReceived)
+						return ok && got.AttachmentID == event.AttachmentID && string(got.Payload) == frame
+					})
+				} else {
+					waitProtocolEvent(t, client, func(e runtimeclient.ClientEvent) bool {
+						got, ok := e.(*runtimeclient.BrowserClosedEvent)
+						return ok && got.AttachmentID == closed.AttachmentID && got.Reason == closed.Reason
+					})
+				}
+			}
+			// 4. 检查输入为无 ID 通知，控制和断开为普通请求。
+			input := &runtimeprotocol.BrowserMessageParams{AttachmentID: attached.AttachmentID, Payload: json.RawMessage(payload)}
+			if err := client.SendBrowser(ctx, input); err != nil {
+				t.Fatal(err)
+			}
+			control := &runtime.ControlBrowserParams{ConversationID: list.ConversationID, ExecutorID: list.ExecutorID, SessionName: attach.SessionName, Action: runtime.BrowserActionTabSelect, TabID: "t2"}
+			if err := client.ControlBrowser(ctx, control); err != nil {
+				t.Fatal(err)
+			}
+			detach := &runtimeprotocol.BrowserDetachParams{AttachmentID: attached.AttachmentID}
+			if err := client.DetachBrowser(ctx, detach); err != nil {
+				t.Fatal(err)
+			}
+			for i, method := range []string{"browser/list", "browser/attach", "browser/pick", "browser/send", "browser/control", "browser/detach"} {
+				want, _ := json.Marshal([]any{list, attach, pick, input, control, detach}[i])
+				select {
+				case got := <-requests:
+					if got.Method != method || !bytes.Equal(got.Params, want) || (len(got.ID) == 0) != (method == "browser/send") {
+						t.Fatalf("%s: %+v", method, got)
+					}
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+		})
+	}
+}
+
+// TestClientBrowserMalformedStream 检查已知流缺序号时只断开原接入。
+func TestClientBrowserMalformedStream(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	detaches := make(chan runtimeprotocol.JSONRPCRequest, 1)
+	client, peers := startProtocolClient(t, runtimeclient.ClientOpt{}, func(ctx context.Context, conn *websocket.Conn, request runtimeprotocol.JSONRPCRequest) bool {
+		switch request.Method {
+		case "browser/attach":
+			reply, _ := json.Marshal(runtimeprotocol.JSONRPCMessage{ID: request.ID, Result: runtimeprotocol.BrowserAttachResult{AttachmentID: "preview", StreamID: 1}})
+			if err := conn.Write(ctx, websocket.MessageText, reply); err != nil {
+				t.Error(err)
+			}
+			return true
+		case "browser/detach":
+			detaches <- request
+		}
+		return false
+	})
+	waitProtocolEvent(t, client, isConnectionState(runtimeclient.ConnectionConnected))
+	peer := <-peers
+	if _, err := client.AttachBrowser(ctx, &runtime.AttachBrowserParams{}); err != nil {
+		t.Fatal(err)
+	}
+	frame, err := runtimeprotocol.EncodeBrowserFrame(1, runtimeprotocol.BrowserFrameMetadata{Seq: 7}, []byte{255, 216, 255, 217})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.Write(ctx, websocket.MessageBinary, bytes.Replace(frame, []byte(`"seq"`), []byte(`"bad"`), 1)); err != nil {
+		t.Fatal(err)
+	}
+	closed := waitProtocolEvent(t, client, func(e runtimeclient.ClientEvent) bool { _, ok := e.(*runtimeclient.BrowserClosedEvent); return ok }).(*runtimeclient.BrowserClosedEvent)
+	if closed.AttachmentID != "preview" || closed.Reason != "browser stream disconnected" {
+		t.Fatal(closed)
+	}
+	select {
+	case request := <-detaches:
+		if len(request.ID) == 0 || string(request.Params) != `{"attachment_id":"preview"}` {
+			t.Fatal(request)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+// TestSessionHistorySource 在真实订阅上验证零轮、换源和重连时的游标。
+func TestSessionHistorySource(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		reconnect, zero bool
+	}{{"closed", false, false}, {"reconnect", true, false}, {"handoff", true, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rounds atomic.Int32
+			client, sockets := startProtocolClient(t, runtimeclient.ClientOpt{}, func(ctx context.Context, conn *websocket.Conn, req runtimeprotocol.JSONRPCRequest) bool {
+				var out any
+				switch req.Method {
+				case "conversation/open":
+					out = runtimeprotocol.ConversationResult{Conversation: defs.Conversation{ID: "c", RootSessionID: "s"}}
+				case "conversation/subscribe":
+					record := defs.Session{ID: "s", AgentName: "first"}
+					if tc.zero && rounds.Load() > 0 {
+						record.AgentName = "second"
+						record.AgentHandoff = &defs.AgentHandoff{PreviousAgent: "first"}
+						record.External = &defs.ExternalSession{SessionID: "pending"}
+					}
+					out = runtimeprotocol.SubscribeConversationResult{Sessions: []runtime.SessionRuntimeInfo{{Session: record}}}
+				case "session/subscribe":
+					source := "native:s"
+					if rounds.Add(1) > 1 && !tc.zero {
+						source = "external:second:local:next"
+					}
+					out = runtimeprotocol.SubscribeSessionResult{HistorySource: source, LastSavedOrdinal: 1}
+				case "session/items/list":
+					var p runtimeprotocol.ListItemsParams
+					_ = json.Unmarshal(req.Params, &p)
+					if p.Cursor != 0 {
+						t.Errorf("旧游标 %v", p.Cursor)
+					}
+					out = runtimeprotocol.ListItemsResult{Items: []runtimeprotocol.LoggedItem{{Ordinal: 1, Item: &defs.Item{ID: defs.ItemID(fmt.Sprint(rounds.Load()))}}}}
+				default:
+					return false
+				}
+				payload, _ := json.Marshal(runtimeprotocol.JSONRPCMessage{ID: req.ID, Result: out})
+				_ = conn.Write(ctx, websocket.MessageText, payload)
+				return true
+			})
+			waitProtocolEvent(t, client, func(e runtimeclient.ClientEvent) bool {
+				v, ok := e.(*runtimeclient.ConnectionChanged)
+				return ok && v.State == runtimeclient.ConnectionConnected
+			})
+			if _, err := client.OpenConversationSession(t.Context(), &runtimeclient.OpenConversationRequest{ConversationID: "c", SessionID: "s"}); err != nil {
+				t.Fatal(err)
+			}
+			next := func() *runtimeclient.SessionSynced {
+				return waitProtocolEvent(t, client, func(e runtimeclient.ClientEvent) bool { _, ok := e.(*runtimeclient.SessionSynced); return ok }).(*runtimeclient.SessionSynced)
+			}
+			if v := next(); len(v.Items) != 1 {
+				t.Fatal(v)
+			}
+			conn := <-sockets
+			if tc.reconnect {
+				conn.CloseNow()
+			} else if err := conn.Write(t.Context(), websocket.MessageText, []byte(`{"jsonrpc":"2.0","method":"subscription/closed","params":{"subscription":"session","conversation_id":"c","session_id":"s"}}`)); err != nil {
+				t.Fatal(err)
+			}
+			v := next()
+			if tc.zero {
+				if v.HistoryAction != runtimeclient.HistoryAppend || len(v.Items) != 0 {
+					t.Fatal(v)
+				}
+			} else if v.HistoryAction != runtimeclient.HistoryReplace || len(v.Items) != 1 || v.Items[0].Item.ID != "2" {
+				t.Fatal(v)
+			}
+		})
+	}
+}

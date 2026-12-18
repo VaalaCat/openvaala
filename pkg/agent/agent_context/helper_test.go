@@ -1563,3 +1563,26 @@ func TestNativeFilePrompt(t *testing.T) {
 		})
 	}
 }
+
+// TestAgentMessageToMessage 检查模型请求包含来信和对应的回复提示。
+func TestAgentMessageToMessage(t *testing.T) {
+	// 1. 将三种身份的来信分别加入上下文，读取模型请求。
+	for _, tt := range []struct {
+		relation defs.AgentRelation
+		hint     string
+	}{{defs.AgentRelationAncestor, "上级 Agent"}, {defs.AgentRelationChild, "你的子 Agent"}, {defs.AgentRelationSibling, "兄弟 Agent"}} {
+		t.Run(string(tt.relation), func(t *testing.T) {
+			c := newAgentContext(t)
+			mail := contextMessage("other-session", defs.IdentityAgent, "请核对编号")
+			mail.ID = defs.NewItemID()
+			mail.Message.AgentSender = &defs.AgentSender{Relation: tt.relation}
+			if err := c.AppendItems(mail); err != nil {
+				t.Fatal(err)
+			}
+			_, messages := buildContextView(t, c)
+			if len(messages) != 1 || !strings.Contains(messages[0].Content[0].Text, tt.hint) || !strings.Contains(messages[0].Content[0].Text, "请核对编号") {
+				t.Fatalf("messages=%+v", messages)
+			}
+		})
+	}
+}

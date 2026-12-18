@@ -10,17 +10,17 @@ import (
 
 // 内置协作工具和工作区工具给模型看的用途说明。
 const (
-	SendMessageDescription = "向已知后代或直接父 Agent 发送任务、补充要求或信息；重开对话后，发到原 SessionID 会先续跑其未完成轮次。" +
+	SendMessageDescription = "向后代、直接父 Agent 或兄弟 Agent 发送任务、补充要求或信息；重开对话后，发到原 SessionID 会先续跑其未完成轮次。" +
 		"normal 安排新 Turn，忙碌时排队；steer 补充活动 Turn，在下一次模型请求前读入，无可接收 Turn 时自动按 normal 安排。" +
 		"进度汇报、提问和对当前任务的补充要求应显式设置 mode: \"steer\"；独立的后续任务用 normal。" +
 		"返回 accepted 只表示已接收；steer 不会中断正在执行的模型或工具，需要中断时使用 interrupt_agent。" +
-		"给后代发送时可以用 model、reasoning_effort 换它的模型，可选值见 spawn_agent 的 model 列表；不能改直接父方的模型。"
+		"中断、model 和 reasoning_effort 只对后代有效，模型可选值见 spawn_agent 的 model 列表。"
 	InterruptAgentDescription = "请求取消指定后代当前正在执行的 Turn。" +
 		"返回 cancel_requested 和选定的 turn_id，或无活动 Turn 时返回 no_active_turn；不等待取消完成。" +
 		"排队输入和它的子任务继续运行；可通过 wait_agent 或 list_agents 查看后续结果与状态。"
-	ListAgentsDescription = "默认查询当前工作目录最近 24 小时内更新的非后台后代，最多 20 条。agents 中每项的 session 保存身份与父子关系，status 保存活动 Turn、排队数量和最近 Turn 状态，" +
+	ListAgentsDescription = "列出你的后代和兄弟（同一父 Agent 下的其他子 Agent）。默认查询当前工作目录最近 24 小时内更新的非后台会话，最多 20 条。agents 中每项的 session 保存身份与父子关系，status 保存活动 Turn、排队数量和最近 Turn 状态，" +
 		"usage 是已保存 Turn 的累计 token 用量，context_window 是该 Session 所选模型的上下文窗口。" +
-		"使用 session.id 选择通信或中断的目标；这是查询时的工作快照，不等待任务完成、不领取结果正文，也不启动历史任务。要等子 Agent 的消息或结果，用 wait_agent。"
+		"使用 session.id 选择通信目标，只有后代可以中断；这是查询时的工作快照，不等待任务完成、不领取结果正文，也不启动历史任务。要等子 Agent 的消息或结果，用 wait_agent。"
 	ListExecutorsDescription = "无参数时只查询当前在线的全部 Executor（含服务端与已连接客户端），返回默认标记、说明、工作目录和可用工具名，不影响前缀缓存。" +
 		"传入 refresh_tools: true 会在下一次模型请求前重建工具表，导致前缀缓存失效。仅在当前 Turn 确实需要立刻调用新上线的工具时使用，不要高频调用。"
 	ReadSessionHistoryDescription = "需要子任务的详细执行过程时，读取指定后代在 fork 之后自身已保存的消息、工具调用与结果。" +
@@ -81,7 +81,7 @@ func FormatSpawnAgentDescription(agents []AgentEntry, models []*defs.ModelDefini
 	var description strings.Builder
 	description.WriteString("将可独立执行的工作委派给一个直接子 Agent，子任务可以并行运行。" +
 		"message 应提供目标、必要材料和预期交付物；默认不继承历史，需要时明确设置 fork_turns。" +
-		"返回 session_id 和 input_item_id 表示首个任务已接收。默认在每轮结束时回报，notify_on_finish=false 关闭自动回报。" +
+		"返回 session_id 和 input_item_id 表示首个任务已接收。默认在每轮结束时回报，只有兄弟来信的轮次不回报。notify_on_finish=false 关闭自动回报。" +
 		"需要等待子任务结果时使用 wait_agent，可读取最终正文。")
 	// 2. 按名字排序列出 Agent 和用途说明。
 	description.WriteString("可选 agent_name（省略时与当前 Agent 相同）：")

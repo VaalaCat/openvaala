@@ -7,6 +7,26 @@ import (
 	sdk "github.com/coder/acp-go-sdk"
 )
 
+// TestNormalizeACPToolCallNames 检查工具名和标题里的前缀只会从已知工具剥离。
+func TestNormalizeACPToolCallNames(t *testing.T) {
+	for _, tt := range []struct{ name, title, want string }{
+		{title: "MCP Tool send_message", want: "send_message"},
+		{name: "MCP Tool wait_agent", title: "Waiting", want: "wait_agent"},
+		{title: "openvaala:bash", want: "bash"},
+		{title: "openvaala: bash", want: "bash"},
+		{title: "MCP Tool github_search", want: "MCP Tool github_search"},
+		{name: "openvaala:custom_tool", want: "openvaala:custom_tool"},
+	} {
+		t.Run(tt.want+"/"+tt.title, func(t *testing.T) {
+			call := &protocolToolCall{name: tt.name, title: tt.title, input: "input", rawOutput: "output"}
+			name, input, output := normalizeACPToolCall(call, sdk.ToolCallStatusCompleted, nil)
+			if name != tt.want || input != call.input || output != call.rawOutput {
+				t.Fatalf("normalized call = (%q, %v, %v), want (%q, %v, %v)", name, input, output, tt.want, call.input, call.rawOutput)
+			}
+		})
+	}
+}
+
 func TestMergeParamOverwrite(t *testing.T) {
 	req := sdk.NewSessionRequest{Cwd: "/main", McpServers: []sdk.McpServer{}, Meta: map[string]any{"keep": true}}
 	const method = "session/new"

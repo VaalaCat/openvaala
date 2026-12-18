@@ -22,7 +22,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/world"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"gopkg.in/yaml.v3"
 )
 
@@ -595,7 +595,7 @@ func (f *ConfigFiles) GetWorldSettings() (WorldSettings, error) {
 			Enabled: node.Enabled, Name: name, Domain: node.Domain, ServerURL: node.ServerURL,
 			DirectURLs:       append([]string{}, node.DirectURLs...),
 			DefaultTarget:    node.DefaultTarget,
-			AdvertiseTargets: append([]worldserver.AdvertisedTarget{}, node.AdvertiseTargets...),
+			AdvertiseTargets: append([]worldprotocol.AdvertisedTarget{}, node.AdvertiseTargets...),
 		},
 		Server: WorldServerSettings{Enabled: server.Enabled, Domain: server.Domain, IsDatabaseCreated: err == nil},
 	}, nil
@@ -638,7 +638,7 @@ func (f *ConfigFiles) PrepareWorldSettings(settings WorldSettings, joining bool)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	if cfg.World.Server.Domain != "" && !worldserver.IsValidDomain(cfg.World.Server.Domain) {
+	if cfg.World.Server.Domain != "" && !worldprotocol.IsValidDomain(cfg.World.Server.Domain) {
 		return nil, errors.New("world server requires a valid domain and a non-empty admin token")
 	}
 	targets := cfg.WorldNodeWithDefaults()
@@ -657,7 +657,7 @@ func (f *ConfigFiles) PrepareWorldSettings(settings WorldSettings, joining bool)
 }
 
 // SaveWorldSettings 将已校验的设置与控制面返回的注册信息一次写回。
-func (f *ConfigFiles) SaveWorldSettings(update *WorldSettingsUpdate, join *worldserver.RegisterNodeResponse, serverURL string) error {
+func (f *ConfigFiles) SaveWorldSettings(update *WorldSettingsUpdate, join *worldprotocol.RegisterNodeResponse, serverURL string) error {
 	update.node["enabled"] = update.NodeEnabled
 	if join != nil {
 		update.node["name"], update.node["domain"], update.node["server_url"] = join.NodeName, join.Domain, serverURL

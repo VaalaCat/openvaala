@@ -13,7 +13,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/coder/websocket"
 )
 
@@ -381,7 +381,7 @@ func TestWorldControlTools(t *testing.T) {
 	}
 
 	// 2. 撤掉节点控制授权后，工具直接返回明确错误。
-	worldHTTP(t, "PUT", f.url+"/world/v1/admin/acl", []worldserver.ACLRule{{
+	worldHTTP(t, "PUT", f.url+"/world/v1/admin/acl", []worldprotocol.ACLRule{{
 		From: []string{"node:alice"}, To: []string{"node:bob"}, Action: "deny", Capabilities: []string{"control"},
 	}}, 204)
 	awaitWorld(t, func() bool {

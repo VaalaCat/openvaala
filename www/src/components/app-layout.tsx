@@ -162,7 +162,10 @@ export function AppLayout() {
         <SidebarInset className="h-full min-h-0 min-w-0 [--header-bleed:0px] [--sidebar-occupied:0px] md:peer-data-[state=collapsed]:[--header-bleed:var(--sidebar-width-icon)] md:peer-data-[state=collapsed]:[--sidebar-occupied:var(--sidebar-width-icon)] md:peer-data-[state=expanded]:[--sidebar-occupied:var(--sidebar-width)]">
           {/* 桌面壳（macOS）里顶栏兼作窗口标题栏：整条可拖动，左侧避开红绿灯；其余环境没有 --mygo-titlebar-* 变量，样式不变。
               侧栏收起时顶栏向左延伸到窗口左缘，图标栏从顶栏下方开始，红绿灯不跨两种底色。 */}
-          <header className="relative z-10 flex h-10 shrink-0 items-center gap-2 border-b bg-background pr-4 pl-[max(1rem,calc(var(--mygo-titlebar-inset-left,0px)-var(--sidebar-occupied)+var(--header-bleed)+0.5rem))] in-data-[desktop-title-bar]:-ml-(--header-bleed) in-data-[desktop-title-bar]:border-b-0 in-data-[desktop-title-bar]:transition-[margin,padding] in-data-[desktop-title-bar]:duration-200 in-data-[desktop-title-bar]:ease-linear in-data-[desktop-title-bar]:[--app-region:drag]">
+          <header
+            data-subtitle={page?.subtitle ? "" : undefined}
+            className="relative z-10 flex h-10 shrink-0 items-center gap-2 border-b bg-background pr-4 pl-[max(1rem,calc(var(--mygo-titlebar-inset-left,0px)-var(--sidebar-occupied)+var(--header-bleed)+0.5rem))] in-data-[desktop-title-bar]:-ml-(--header-bleed) in-data-[desktop-title-bar]:border-b-0 in-data-[desktop-title-bar]:transition-[margin,padding] in-data-[desktop-title-bar]:duration-200 in-data-[desktop-title-bar]:ease-linear in-data-[desktop-title-bar]:[--app-region:drag] max-md:data-subtitle:min-h-12"
+          >
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -256,7 +259,12 @@ export function AppLayout() {
                       />
                     </Fragment>
                   ))}
-                  <BreadcrumbItem className="min-w-0">
+                  <BreadcrumbItem
+                    className={cn(
+                      "min-w-0",
+                      page?.subtitle && "flex-col items-start gap-0 md:flex-row md:items-center md:gap-2"
+                    )}
+                  >
                     {page?.onTitleClick ? (
                       // 能改名的标题是按钮，点开改名弹窗
                       <OverflowTooltip
@@ -266,7 +274,7 @@ export function AppLayout() {
                             aria-current="page"
                             aria-haspopup="dialog"
                             aria-description={t("common.actions.rename")}
-                            className="min-w-0 truncate text-foreground outline-none hover:bg-muted focus-visible:ring-1 focus-visible:ring-ring"
+                            className="max-w-full min-w-0 truncate text-foreground outline-none hover:bg-muted focus-visible:ring-1 focus-visible:ring-ring"
                             onClick={page.onTitleClick}
                           />
                         }
@@ -276,9 +284,20 @@ export function AppLayout() {
                     ) : (
                       <OverflowTooltip
                         data-slot="breadcrumb-page"
-                        render={<BreadcrumbPage className="truncate" />}
+                        render={
+                          <BreadcrumbPage className="max-w-full truncate" />
+                        }
                       >
                         {title}
+                      </OverflowTooltip>
+                    )}
+                    {page?.subtitle && (
+                      <OverflowTooltip
+                        render={
+                          <span className="max-w-full truncate text-caption color-muted md:max-w-56" />
+                        }
+                      >
+                        {page.subtitle}
                       </OverflowTooltip>
                     )}
                   </BreadcrumbItem>

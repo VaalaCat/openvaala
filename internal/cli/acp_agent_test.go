@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/VaalaCat/openvaala/internal/config"
+	"github.com/VaalaCat/openvaala/internal/localruntime"
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
@@ -314,7 +315,7 @@ func startACPTestServer(t *testing.T, cfg *config.Config, configureServer func(o
 	t.Helper()
 	// 1. 创建内存遥测和 Runtime。
 	pipeline := telemetrytest.NewPipeline(t)
-	rt, closeDAO, err := newRuntime(t.Context(), cfg, pipeline.Telemetry, RuntimeServerConnection{}, nil)
+	rt, closeDAO, err := localruntime.OpenRuntime(t.Context(), cfg, pipeline.Telemetry, "", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -842,7 +843,7 @@ func seedACPPaginationHistory(t *testing.T, dataDirectory, directory string, cou
 	if err := ensureDataDirectory(dataDirectory); err != nil {
 		t.Fatal(err)
 	}
-	opt, closeStorage, err := openStorage(dataDirectory)
+	opt, closeStorage, err := localruntime.OpenStorage(dataDirectory)
 	if err != nil {
 		t.Fatal(err)
 	}

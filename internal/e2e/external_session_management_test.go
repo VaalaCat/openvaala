@@ -18,8 +18,10 @@ import (
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/prompt"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
+	acp "github.com/coder/acp-go-sdk"
 )
 
 func TestExternalOptionsRPC(t *testing.T) {
@@ -137,7 +139,7 @@ func TestExternalModelList(t *testing.T) {
 }
 
 func TestExternalImportPreview(t *testing.T) {
-	f := newExternalFixture(t, "-sessions", "30")
+	f := newExternalFixture(t, "-sessions", "30", "-injected-history")
 	w := openExternalWire(t, f.config)
 	p := map[string]any{"agent_name": "codex-acp", "query": "chat"}
 	var result struct {
@@ -156,11 +158,19 @@ func TestExternalImportPreview(t *testing.T) {
 	if len(result.Sessions) != 8 {
 		t.Fatalf("last page: %+v", result)
 	}
+	selected := result.Sessions[0]
+	if selected.Title != "chat 22" {
+		t.Fatalf("unexpected external title %q", selected.Title)
+	}
+	w.call(t, "agent/listSessions", map[string]any{"agent_name": "codex-acp", "query": "openvaala-session-info"}, &result)
+	if len(result.Sessions) != 0 {
+		t.Fatalf("search matched hidden metadata: %+v", result)
+	}
 	audit, _ := os.ReadFile(f.audit)
 	if bytes.Contains(audit, []byte("session/load")) {
 		t.Fatal("listing loaded a session")
 	}
-	p = map[string]any{"agent_name": "codex-acp", "external_session_id": result.Sessions[0].SessionID}
+	p = map[string]any{"agent_name": "codex-acp", "external_session_id": selected.SessionID}
 	var preview struct {
 		First string `json:"first_user_message"`
 		Last  string `json:"last_user_message"`
@@ -169,16 +179,25 @@ func TestExternalImportPreview(t *testing.T) {
 	if preview.First != "hello world" || preview.Last != "latest" {
 		t.Fatalf("preview: %+v", preview)
 	}
-	for _, title := range []string{result.Sessions[0].Title, ""} {
-		p["title"] = title
+	for _, title := range []struct{ input, want string }{
+		{selected.Title + "\n\n" + prompt.FormatSessionInfo(defs.Session{ID: "previous"}), selected.Title},
+		{"", ""},
+	} {
+		p["title"] = title.input
 		var out runtimeprotocol.ConversationResult
 		w.call(t, "session/import", p, &out)
-		if out.Conversation.Title != title {
+		if out.Conversation.Title != title.want {
 			t.Fatalf("import title: %q", out.Conversation.Title)
 		}
 		items, err := f.control.ListItems(t.Context(), &runtimeclient.ListItemsRequest{ConversationID: out.Conversation.ID, SessionID: out.Conversation.RootSessionID})
 		if err != nil || len(items.Items) == 0 {
 			t.Fatalf("import items: %+v %v", items, err)
+		}
+		if !slices.ContainsFunc(items.Items, func(logged runtimeprotocol.LoggedItem) bool {
+			hook := logged.Item.HookRun
+			return hook != nil && hook.Event == defs.HookEventUserPromptSubmit && hook.AdditionalContext == "review context"
+		}) {
+			t.Fatalf("import history omitted the recovered hook: %+v", items)
 		}
 	}
 	f.configure(t, "-list=false", "-load=false")
@@ -369,6 +388,20 @@ func TestExternalForkBoundary(t *testing.T) {
 				t.Fatal("native child did not finish")
 			}
 			time.Sleep(20 * time.Millisecond)
+		}
+		stored, err := f.control.ListItems(t.Context(), &runtimeclient.ListItemsRequest{ConversationID: cid, SessionID: child.SessionID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(stored.Items, func(logged runtimeprotocol.LoggedItem) bool {
+			if logged.Item.Message == nil || logged.Item.Message.AgentSender == nil {
+				return false
+			}
+			return slices.ContainsFunc(logged.Item.Message.Content, func(part *defs.Content) bool {
+				return part.Text != nil && part.Text.IsContext && strings.Contains(part.Text.Text, "[User] hello world") && !strings.Contains(part.Text.Text, "<openvaala-chat-history-summary>")
+			})
+		}) {
+			t.Fatal("native child history does not contain the unwrapped fork summary")
 		}
 		var fork runtimeprotocol.ConversationResult
 		wire.call(t, "conversation/fork", map[string]any{"conversation_id": cid, "source_session_id": child.SessionID}, &fork)
@@ -682,7 +715,7 @@ func TestExternalReferences(t *testing.T) {
 			c := f.create(t, "default")
 			o := openRuntimeObserver(t, f.config, c.ID)
 			source := defs.ReferenceSource{Kind: "file", URI: "file:///a.go#L1:2", Location: &defs.FileLocation{ConversationID: c.ID, SessionID: c.RootSessionID, Path: "a.go"}, StartLine: 1, EndLine: 2, Ref: "worktree"}
-			var content []*defs.Content
+			content := browserReferenceInput(t)
 			for _, label := range []string{"before", "after"} {
 				content = append(content, &defs.Content{Kind: defs.ContentReference, Reference: &defs.ReferenceContent{Source: source, Excerpt: label, Comment: label + "?"}})
 			}
@@ -693,6 +726,24 @@ func TestExternalReferences(t *testing.T) {
 			data, err := os.ReadFile(path)
 			if err != nil || strings.Contains(string(data), `"type":"resource"`) != embedded {
 				t.Fatalf("prompt %s: %v", data, err)
+			}
+			// ACP 将图片放在这一批用户文字和引用之后。
+			var blocks []acp.ContentBlock
+			if err := json.Unmarshal(data, &blocks); err != nil {
+				t.Fatal(err)
+			}
+			var order []string
+			for _, block := range blocks {
+				if block.Image != nil {
+					order = append(order, "image")
+				} else if block.Text != nil && strings.Contains(block.Text.Text, content[0].Reference.ToText()) {
+					order = append(order, "element")
+				} else if block.Text != nil && strings.Contains(block.Text.Text, "after?") {
+					order = append(order, "after")
+				}
+			}
+			if !slices.Equal(order, []string{"element", "after", "image"}) {
+				t.Fatalf("ACP prompt order = %v", order)
 			}
 			f.stopServe(t)
 			f.startServe(t)
@@ -707,7 +758,7 @@ func TestExternalReferences(t *testing.T) {
 					}
 				}
 			}
-			if strings.Join(got, ",") != "beforebefore?,afterafter?" {
+			if strings.Join(got, ",") != "Save调整间距\n保留文字,beforebefore?,afterafter?" {
 				t.Fatalf("restored %v", got)
 			}
 			// 独立 ACP 编辑器冷开相同对话；两条同 URI 的引用逐组回显。
@@ -734,7 +785,7 @@ func TestExternalReferences(t *testing.T) {
 					}
 				}
 			}
-			if !slices.Equal(chunks, []string{"before", "before?", "after", "after?"}) {
+			if !slices.Equal(chunks, []string{"调整间距\n保留文字", "before", "before?", "after", "after?"}) {
 				t.Fatalf("editor got %v", chunks)
 			}
 

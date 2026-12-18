@@ -358,6 +358,13 @@ export function ReferenceSelection({
       <ContextMenuTrigger
         className="contents select-text"
         onContextMenuCapture={(e) => {
+          // 1. 没有选区的链接交给链接自己的右键菜单。
+          if (
+            e.target instanceof Element &&
+            e.target.closest("a") &&
+            !window.getSelection()?.toString()
+          )
+            return
           const selected = snapshot(e.target as HTMLElement)
           setMenu(selected)
           setOffer(undefined)

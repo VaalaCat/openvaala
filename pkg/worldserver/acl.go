@@ -4,18 +4,20 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
 // isAllowedByACL 当前规则是否允许来源节点向目标节点发信，命中了哪条规则？
-func isAllowedByACL(rules []ACLRule, from, to NodeRecord) (allowed bool, ruleIndex int) {
+func isAllowedByACL(rules []worldprotocol.ACLRule, from, to NodeRecord) (allowed bool, ruleIndex int) {
 	// 1. 管理矩阵按发信权限返回命中规则。
-	return isCapabilityAllowedByACL(rules, from, to, ACLCapabilityMessage)
+	return isCapabilityAllowedByACL(rules, from, to, worldprotocol.ACLCapabilityMessage)
 }
 
 // isCapabilityAllowedByACL 来源节点是否有权对目标节点使用该能力，命中了哪条规则？
-func isCapabilityAllowedByACL(rules []ACLRule, from, to NodeRecord, capability string) (allowed bool, ruleIndex int) {
+func isCapabilityAllowedByACL(rules []worldprotocol.ACLRule, from, to NodeRecord, capability string) (allowed bool, ruleIndex int) {
 	// 1. 控制权限要求同方向允许发信。
-	if capability == ACLCapabilityControl {
+	if capability == worldprotocol.ACLCapabilityControl {
 		if allowed, index := isAllowedByACL(rules, from, to); !allowed {
 			return false, index
 		}
@@ -28,13 +30,13 @@ func isCapabilityAllowedByACL(rules []ACLRule, from, to NodeRecord, capability s
 		}
 		allow := rule.Action == "allow"
 		if len(rule.Capabilities) == 0 {
-			if !allow || capability == ACLCapabilityMessage {
+			if !allow || capability == worldprotocol.ACLCapabilityMessage {
 				return allow, index
 			}
 			continue
 		}
 		if slices.Contains(rule.Capabilities, capability) ||
-			(allow && capability == ACLCapabilityMessage && slices.Contains(rule.Capabilities, ACLCapabilityControl)) {
+			(allow && capability == worldprotocol.ACLCapabilityMessage && slices.Contains(rule.Capabilities, worldprotocol.ACLCapabilityControl)) {
 			return allow, index
 		}
 	}
@@ -70,14 +72,14 @@ func isACLSelectorMatched(selectors []string, node NodeRecord) bool {
 }
 
 // validateACL 校验规则中的操作、能力和选择器。
-func validateACL(rules []ACLRule) error {
+func validateACL(rules []worldprotocol.ACLRule) error {
 	// 1. 逐条检查操作、能力和两侧的非空选择器列表。
 	for i, rule := range rules {
 		if rule.Action != "allow" && rule.Action != "deny" {
 			return fmt.Errorf("ACL rule %d has an invalid action", i+1)
 		}
 		for _, capability := range rule.Capabilities {
-			if capability != ACLCapabilityMessage && capability != ACLCapabilityControl {
+			if capability != worldprotocol.ACLCapabilityMessage && capability != worldprotocol.ACLCapabilityControl {
 				return fmt.Errorf("ACL rule %d: invalid acl capability %q", i+1, capability)
 			}
 		}

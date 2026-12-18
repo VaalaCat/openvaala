@@ -10,6 +10,15 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/prompt"
 )
 
+// CleanExternalSessionTitle 去掉外部会话标题中混入的协作提示。
+func CleanExternalSessionTitle(title string) string {
+	// 1. 保留协作提示开标签之前的正文。
+	if body, _, found := strings.Cut(title, "<openvaala-session-info>"); found {
+		return strings.TrimSpace(body)
+	}
+	return title
+}
+
 // UpsertOptionSelection 加入已接受的选项，或替换相同 Kind 和 ID 的旧值。
 func UpsertOptionSelection(selections []defs.ExternalOptionSelection, selection defs.ExternalOptionSelection) []defs.ExternalOptionSelection {
 	for i, previous := range selections {

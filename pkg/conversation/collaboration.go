@@ -18,42 +18,35 @@ import (
 
 // sendMessage 向目标 Session 提交操作者消息或授权范围内的 Agent 消息。
 func (c *conversationImpl) sendMessage(ctx context.Context, source defs.Session, param *SendMessageParam) (defs.ItemID, error) {
-	// 1. 校验消息内容和目标身份。
-	if source.ID != "" && !c.isAllowedTarget(source, param.SessionID) {
-		return "", fmt.Errorf("Session %s is outside the collaboration scope of %s: %w", param.SessionID, source.ID, source.WithDetachOriginHint(ErrSendPermissionDenied))
+	// 1. 校验 Agent 的协作范围和对后代的管理权限。
+	target, found := c.sessionRecords.Load(param.SessionID)
+	changeModel := param.Model != "" || param.ReasoningEffort != ""
+	var relation defs.AgentRelation
+	if source.ID != "" {
+		var ok bool
+		relation, ok = c.getTargetRelation(source, target)
+		if !ok {
+			return "", fmt.Errorf("Session %s is outside the collaboration scope of %s: %w", param.SessionID, source.ID, source.WithDetachOriginHint(ErrSendPermissionDenied))
+		}
+		if relation != defs.AgentRelationAncestor && param.Mode == session.SessionInputModeInterrupt {
+			return "", fmt.Errorf("send can only interrupt a descendant agent: %w", ErrSendPermissionDenied)
+		}
+		if relation != defs.AgentRelationAncestor && changeModel {
+			return "", fmt.Errorf("send_message can only change the model of a descendant agent: %w", ErrSendPermissionDenied)
+		}
 	}
 	if strings.TrimSpace(param.Message) == "" {
 		return "", errors.New("send requires a message")
 	}
 	// 2. 先确认目标 Session 能运行，再替换后代的模型选择。
-	target, found := c.sessionRecords.Load(param.SessionID)
 	if !found {
 		return "", fmt.Errorf("Session %s is not in Conversation %s", param.SessionID, c.id)
 	}
-	toParent := source.ID != "" && source.ParentSessionID == target.ID
-	if toParent && param.Mode == session.SessionInputModeInterrupt {
-		return "", fmt.Errorf("send can only interrupt a descendant agent: %w", ErrSendPermissionDenied)
-	}
-	changeModel := param.Model != "" || param.ReasoningEffort != ""
-	if changeModel && toParent {
-		return "", fmt.Errorf("send_message can only change the model of a descendant agent: %w", ErrSendPermissionDenied)
-	}
-	instance, err := c.getOrOpenSession(ctx, target, nil)
-	if err != nil {
-		return "", err
-	}
-	if changeModel {
-		if _, err = c.changeDescendantModel(ctx, target, param); err != nil {
-			return "", err
-		}
-	}
-	// 3. 按来源和目标的关系，以指定模式提交消息，目标接收后返回。
-	mode := param.Mode
-	if mode == session.SessionInputModeInterrupt {
-		if _, err := instance.InterruptTurn(ctx); err != nil {
-			return "", err
-		}
-		mode = session.SessionInputModeNormal
+
+	// 3. 选模和中断须与正文交给同一执行者。
+	var action *SendMessageParam
+	if changeModel || param.Mode == session.SessionInputModeInterrupt {
+		action = param
 	}
 	var item *defs.Item
 	if source.ID == "" {
@@ -66,13 +59,9 @@ func (c *conversationImpl) sendMessage(ctx context.Context, source defs.Session,
 			},
 		}
 	} else {
-		relation := defs.AgentRelationAncestor
-		if toParent {
-			relation = defs.AgentRelationChild
-		}
 		item = newAgentMessage(source, target.ID, relation, param.Message)
 	}
-	return instance.HandleInput(ctx, &session.SessionInput{Mode: cmp.Or(mode, session.SessionInputModeNormal), Item: item})
+	return c.submitAgentInput(ctx, target.ID, &session.SessionInput{Mode: cmp.Or(param.Mode, session.SessionInputModeNormal), Item: item}, action)
 }
 
 // changeDescendantModel 替换后代 Session 的模型选择，返回保存后的记录。
@@ -215,8 +204,11 @@ func (c *conversationImpl) ListAgents(ctx context.Context, sourceID defs.Session
 	cutoff := time.Now().Unix() - int64(hours)*3600
 	var records []defs.Session
 	for _, record := range c.sessionRecords.Values() {
-		if sourceID != "" && !c.isDescendant(sourceID, record.ID) {
-			continue
+		if sourceID != "" {
+			relation, ok := c.getTargetRelation(source, record)
+			if !ok || relation == defs.AgentRelationChild {
+				continue
+			}
 		}
 		if filter.SessionID != "" && record.ID != filter.SessionID || !filter.All && record.Background {
 			continue

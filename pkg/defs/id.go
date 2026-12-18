@@ -1,6 +1,10 @@
 package defs
 
-import "github.com/google/uuid"
+import (
+	"strings"
+
+	"github.com/google/uuid"
+)
 
 // ItemID 唯一标识一条由 OpenVaala 创建的 Item，并按创建时间排序。
 type ItemID string
@@ -52,6 +56,17 @@ func NewModelCallID() ModelCallID {
 
 // ConversationID 唯一标识一个对话，并按创建时间排序。
 type ConversationID string
+
+// GetBrowserSessionName 从对话 ID 的末尾生成默认浏览器会话名。
+func (id ConversationID) GetBrowserSessionName() string {
+	// 1. 去掉连字符，不足 12 位时返回空名称。
+	compact := strings.ReplaceAll(string(id), "-", "")
+	if len(compact) < 12 {
+		return ""
+	}
+	// 2. 给末尾 12 位加上会话前缀。
+	return "ov-" + compact[len(compact)-12:]
+}
 
 // NewConversationID 创建按时间排序的对话 ID。
 func NewConversationID() ConversationID {

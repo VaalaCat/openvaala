@@ -386,6 +386,13 @@ func validateItem(item *defs.Item) error {
 		}
 	}
 	// 3. 检查模型和 Executor 切换记录。
+	if change := item.AgentChange; item.Kind == defs.ItemAgentChange {
+		if item.ID == "" || item.TurnID == "" || item.ModelCallID != "" || change == nil || change.PreviousAgent == "" || change.Agent == "" || change.PreviousAgent == change.Agent {
+			return fmt.Errorf("invalid agent change %q", item.ID)
+		}
+	} else if change != nil {
+		return fmt.Errorf("item kind %q cannot carry an agent change", item.Kind)
+	}
 	if err := item.ValidateModelChange(); err != nil {
 		return fmt.Errorf("item %q: %w", item.ID, err)
 	}

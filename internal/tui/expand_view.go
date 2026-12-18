@@ -314,9 +314,12 @@ func (t *transcript) formatExpandedHookRun(run *defs.HookRun, toolName string) [
 
 // formatExpandedGroup 按组内原顺序展开推理和工具调用。
 func (t *transcript) formatExpandedGroup(group *stepGroup) []string {
-	// 1. 依次显示推理全文或工具标题，工具正文的非空行缩进两格。
+	// 1. 显示拒收提示，再依次展开推理和工具输出。
 	width := t.renderer.width
 	var lines []string
+	if group.hasEncryptedReasoningRejection {
+		lines = append(lines, t.formatLine(t.styles.faint, encryptedReasoningRejectedNotice)...)
+	}
 	for _, step := range group.steps {
 		if step.reasoning != nil {
 			lines = append(lines, t.formatExpandedReasoning(step.reasoning, width)...)

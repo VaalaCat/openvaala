@@ -122,7 +122,6 @@ export function ConversationActions({
         >
           <DropdownMenuGroup>
             <DropdownMenuItem
-              className="text-ui"
               onClick={() => setDialog("rename")}
             >
               <PencilIcon />
@@ -130,7 +129,6 @@ export function ConversationActions({
             </DropdownMenuItem>
             {world.data?.enabled && (
               <DropdownMenuItem
-                className="text-ui"
                 onClick={() => {
                   setOpenMobile(false)
                   const params = new URLSearchParams(
@@ -150,12 +148,11 @@ export function ConversationActions({
                 {t("world.forward")}
               </DropdownMenuItem>
             )}
-            <DropdownMenuItem className="text-ui" onClick={handleFork}>
+            <DropdownMenuItem onClick={handleFork}>
               <GitForkIcon />
               {t("conversationList.actions.fork")}
             </DropdownMenuItem>
             <DropdownMenuItem
-              className="text-ui"
               disabled={archive.isPending || !connected}
               onClick={() => void handleArchive()}
             >
@@ -170,7 +167,6 @@ export function ConversationActions({
           <DropdownMenuSeparator />
           <DropdownMenuGroup>
             <DropdownMenuItem
-              className="text-ui"
               variant="destructive"
               disabled={!connected}
               onClick={() => setDialog("delete")}

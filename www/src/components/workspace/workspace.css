@@ -293,18 +293,32 @@ button:is(:hover, :focus-visible) > .file-dirty-dot + svg {
 .file-pane .cm-mergeViewEditor + .cm-mergeViewEditor {
   border-left: 1px solid var(--border);
 }
+.file-pane .cm-editor .cm-content .cm-collapsedLines {
+  @apply flex h-8 items-center rounded-none px-2 py-0 text-ui color-supporting;
+  background: var(--muted);
+}
+.file-pane .cm-editor .cm-content .cm-collapsedLines:hover {
+  background: var(--accent);
+}
+.file-pane .cm-editor .cm-collapsedLines::before,
+.file-pane .cm-editor .cm-collapsedLines::after {
+  content: none;
+}
+.file-pane .cm-editor .cm-deletedChunk,
 .file-pane .cm-editor.cm-merge-a .cm-changedLine {
   background: color-mix(in srgb, var(--destructive) 12%, transparent);
 }
 .file-pane .cm-editor.cm-merge-b .cm-changedLine {
   background: color-mix(in srgb, var(--success) 12%, transparent);
 }
+.file-pane .cm-editor .cm-deletedChunk .cm-deletedText,
 .file-pane .cm-editor.cm-merge-a .cm-changedText {
   background: color-mix(in srgb, var(--destructive) 25%, transparent);
 }
 .file-pane .cm-editor.cm-merge-b .cm-changedText {
   background: color-mix(in srgb, var(--success) 25%, transparent);
 }
+.file-pane .cm-editor .cm-deletedLineGutter,
 .file-pane .cm-editor.cm-merge-a .cm-changedLineGutter {
   background: var(--destructive);
 }

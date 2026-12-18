@@ -7,7 +7,7 @@ import (
 
 	"github.com/VaalaCat/openvaala/internal/config"
 	"github.com/VaalaCat/openvaala/pkg/world"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
 // TestTUIRequiresTerminal 检查 TUI 拒绝非终端输入。
@@ -106,7 +106,7 @@ func TestWorldTUILink(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			link, err := world.FormatRemoteAccessURL(base, world.RemoteAccessTarget{Node: "b", Domain: "home", PublicKey: make([]byte, 32), Entries: worldserver.PeerEntries{Relays: []string{"wss://relay.test"}}})
+			link, err := world.FormatRemoteAccessURL(base, world.RemoteAccessTarget{Node: "b", Domain: "home", PublicKey: make([]byte, 32), Entries: worldprotocol.PeerEntries{Relays: []string{"wss://relay.test"}}})
 			if err != nil {
 				t.Fatal(err)
 			}

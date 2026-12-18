@@ -17,7 +17,7 @@ import (
 	"math"
 	"slices"
 
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"golang.org/x/crypto/hkdf"
 )
 
@@ -35,6 +35,8 @@ type FrameTransport interface {
 type SecureChannel interface {
 	// WriteMessage 加密并发送一条消息。
 	WriteMessage(ctx context.Context, payload []byte) error
+	// WriteMessageRaw 加密并发送未压缩的消息。
+	WriteMessageRaw(ctx context.Context, payload []byte) error
 	// ReadMessage 认证并解密下一条消息。
 	ReadMessage(ctx context.Context) ([]byte, error)
 	// Close 关闭通道，唤醒阻塞的收发操作。
@@ -258,7 +260,20 @@ func deriveSecureChannel(transport FrameTransport, id []byte, ephemeral *ecdh.Pr
 	return &secureChannelImpl{transport: transport, channelID: id, sendCipher: send, recvCipher: recv}, nil
 }
 
+// WriteMessage 按消息大小决定是否压缩，再加密发送。
 func (c *secureChannelImpl) WriteMessage(ctx context.Context, payload []byte) error {
+	// 1. 按消息大小决定是否压缩并加密发送。
+	return c.writeMessage(ctx, payload, true)
+}
+
+// WriteMessageRaw 加密并发送未压缩的消息。
+func (c *secureChannelImpl) WriteMessageRaw(ctx context.Context, payload []byte) error {
+	// 1. 按原始字节加密发送。
+	return c.writeMessage(ctx, payload, false)
+}
+
+// writeMessage 编号、编码并加密完整消息。
+func (c *secureChannelImpl) writeMessage(ctx context.Context, payload []byte, allowCompression bool) error {
 	// 1. 分配下一个序号，耗尽时关闭通道。
 	if len(payload) > maxChannelMessage {
 		return errors.New("world message exceeds 32 MiB")
@@ -271,7 +286,7 @@ func (c *secureChannelImpl) WriteMessage(ctx context.Context, payload []byte) er
 	nonce := channelNonce(c.sentNonce)
 	// 2. 明文前置编码标记，大帧仅在裸 DEFLATE 更短时使用压缩。
 	var plaintext []byte
-	if len(payload) > minCompressedSize {
+	if allowCompression && len(payload) > minCompressedSize {
 		var compressed bytes.Buffer
 		compressed.WriteByte(1)
 		writer, _ := flate.NewWriter(&compressed, flate.BestSpeed)
@@ -307,7 +322,7 @@ func (c *secureChannelImpl) ReadMessage(ctx context.Context) (_ []byte, err erro
 	if err != nil {
 		return nil, err
 	}
-	if len(frame) > worldserver.ChannelFrameLimit {
+	if len(frame) > worldprotocol.ChannelFrameLimit {
 		return nil, errors.New("world frame exceeds limit")
 	}
 	if len(frame) < 8+1+c.recvCipher.Overhead() {

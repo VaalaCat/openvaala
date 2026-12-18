@@ -3139,3 +3139,59 @@ func TestContextUsageNegativeAdjustmentFallsBack(t *testing.T) {
 		})
 	}
 }
+
+// TestAgentContextReasoningReset 检查拒收标记只移除旧思考，保留摘要和正文并重置用量基准。
+func TestAgentContextReasoningReset(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		summary bool
+	}{{"without summary", false}, {"with summary", true}} {
+		t.Run(tt.name, func(t *testing.T) {
+			history := newAgentContext(t)
+			reply := contextSource("reply", "body retained")
+			reasoning := &defs.Item{ID: "old", TurnID: contextTurnID, ModelCallID: "old-call", Kind: defs.ItemReasoning, Reasoning: &defs.Reasoning{Status: defs.ReasoningCompleted, Summary: []string{"old reasoning"}}}
+			items := []*defs.Item{reasoning, reply}
+			if tt.summary {
+				items = append([]*defs.Item{contextSummary("summary", "earlier", "summary retained")}, items...)
+			}
+			err := history.Load(&agent_context.ContextLoadParam{Items: items, ContextUsage: &defs.TurnContextUsage{ModelCallID: "last", InputThroughItemID: reply.ID, Usage: defs.TokenUsage{Input: 10000}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := history.GetMeasurement(nil)
+			if err != nil || before.RequestTokens != 10000 {
+				t.Fatalf("usage before reset = %+v, %v", before, err)
+			}
+			marker := &defs.Item{ID: "reset", TurnID: contextTurnID, Kind: defs.ItemEncryptedReasoningRejected}
+			if !history.IsReasoningPresent() {
+				t.Fatal("old reasoning absent before clearing")
+			}
+			if err := history.AppendItems(marker); err != nil {
+				t.Fatal(err)
+			}
+			after, err := history.GetMeasurement(nil)
+			if err != nil || after.RequestTokens != after.EstimatedTokens {
+				t.Fatalf("usage after reset = %+v, %v", after, err)
+			}
+			req, through, err := history.BuildModelRequest(nil)
+			if err != nil || history.IsReasoningPresent() || through != marker.ID {
+				t.Fatalf("after reset through=%q, err=%v", through, err)
+			}
+			encoded, err := json.Marshal(req.Messages)
+			if err != nil || !strings.Contains(string(encoded), "body retained") || (strings.Contains(string(encoded), "summary retained") != tt.summary) || strings.Contains(string(encoded), "old reasoning") {
+				t.Fatalf("cleaned request = %s, err=%v", encoded, err)
+			}
+			fresh := reasoning.Clone()
+			fresh.ID = "fresh"
+			fresh.ModelCallID = "fresh-call"
+			fresh.Reasoning.Summary = []string{"fresh reasoning"}
+			if err := history.AppendItems(fresh); err != nil {
+				t.Fatal(err)
+			}
+			req, through, err = history.BuildModelRequest(nil)
+			if err != nil || !history.IsReasoningPresent() || through != fresh.ID || req.Messages[len(req.Messages)-1].Content[0].Type != llmkit.ContentTypeThinking {
+				t.Fatalf("fresh reasoning missing: %q, %v", through, err)
+			}
+		})
+	}
+}

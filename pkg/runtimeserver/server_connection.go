@@ -17,7 +17,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
 	"github.com/VaalaCat/openvaala/pkg/world"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/google/uuid"
 )
 
@@ -32,7 +32,7 @@ type serverConnection struct {
 	configuration           Configuration
 	worldRunning            runtimeprotocol.WorldRunning
 	worldNode               world.WorldNode
-	worldServer             worldserver.WorldServer
+	worldServer             worldprotocol.Admin
 	worldIdentityPath       string
 	restartRequests         chan<- ServeRestartRequest
 	restartAfterResponse    *ServeRestartRequest
@@ -43,8 +43,8 @@ type serverConnection struct {
 	// sessionCaller 是会话 Token 绑定的身份；操作者连接为空。
 	sessionCaller *sessionCaller
 
-	// outgoing 是待写出的响应与通知，按入队顺序写出。
-	outgoing chan outgoingFrame
+	// outgoingByPriority 保存待写消息，同一级按入队顺序写出。
+	outgoingByPriority [4]chan outgoingFrame
 	// isInitialized 这个连接是否已经 initialize 成功？只由请求主循环读写。
 	isInitialized bool
 	// tasksAfterResponse 保存当前请求登记的订阅转发和延后回复任务；普通响应先入队。
@@ -63,6 +63,10 @@ type serverConnection struct {
 	// terminalAttachments 是本连接接入的终端，键是 terminal_id：terminal/open 和 terminal/attach 登记，终端结束或被新的接入替换时移除；
 	// 接入的 ctx 派生自 connectionCtx，转发任务在 tasks 里，连接结束时随之取消并由 Run 等待，终端进程不受影响。
 	terminalAttachments syncmap.SyncMap[string, *terminalAttachment]
+	// browserAttachments 按接入 ID 保存本连接的浏览器串流。
+	browserAttachments syncmap.SyncMap[string, *browserAttachment]
+	// nextBrowserStreamID 由请求主循环为每次成功接入递增。
+	nextBrowserStreamID uint32
 	// tasks 是读任务、writer、各订阅转发任务与终端接入转发任务；Run 返回前等待。
 	tasks sync.WaitGroup
 }
@@ -70,8 +74,7 @@ type serverConnection struct {
 const (
 	// maxFrameBytes 是服务端单帧读取上限，容纳 4 MiB 文件经 JSON 转义后的保存请求。
 	// prompt 中的 <、>、& 经 JSON 转义后可能变长，超过上限的请求由 runtimeclient 拒绝。
-	maxFrameBytes      = 32 << 20
-	outgoingBufferSize = 16
+	maxFrameBytes = 32 << 20
 	// incomingBufferSize 是读任务已读、请求主循环还没取走的帧数上限；满了读任务就停在交帧上，不再读新帧。
 	incomingBufferSize       = 4
 	serverMessageIdleTimeout = 60 * time.Second
@@ -97,7 +100,12 @@ func newServerConnection(conn RuntimeMessageConn, server *runtimeServerImpl, cal
 		modelCatalog:      opt.ModelCatalog,
 		serverID:          opt.ServerID,
 		sessionCaller:     caller,
-		outgoing:          make(chan outgoingFrame, outgoingBufferSize),
+		outgoingByPriority: [4]chan outgoingFrame{
+			make(chan outgoingFrame, 32),
+			make(chan outgoingFrame, 16),
+			make(chan outgoingFrame, 4),
+			make(chan outgoingFrame, 4),
+		},
 
 		connectionID:    uuid.NewString(),
 		clientExecutors: make(map[defs.ConversationID]string),
@@ -111,6 +119,11 @@ func (c *serverConnection) Run(ctx context.Context) (closeReason error) {
 	c.connectionCtx = ctx
 	defer func() {
 		cancel(closeReason)
+		c.browserAttachments.Range(func(id string, a *browserAttachment) bool {
+			c.browserAttachments.Delete(id)
+			_ = a.stream.Close()
+			return true
+		})
 		c.releaseClientExecutors(ctx)
 		c.tasks.Wait()
 	}()
@@ -139,7 +152,7 @@ func (c *serverConnection) handleRequest(ctx context.Context, frames <-chan rece
 		if c.restartAfterResponse != nil || c.disconnectAfterResponse != nil {
 			written := make(chan struct{})
 			select {
-			case c.outgoing <- outgoingFrame{message: response, written: written}:
+			case c.outgoingByPriority[0] <- outgoingFrame{message: response, written: written}:
 				select {
 				case <-written:
 				case <-ctx.Done():
@@ -236,13 +249,21 @@ func (c *serverConnection) handleFrame(ctx context.Context, frame *receivedFrame
 	return response(result, err)
 }
 
-// handleNotification 将客户端 MCP 消息与关闭通知交给对应转发流，把终端输入和尺寸变化交给本连接对该终端的接入；都不阻塞请求循环。
+// handleNotification 将客户端通知交给本连接的 MCP、浏览器或终端接入。
 func (c *serverConnection) handleNotification(ctx context.Context, request *runtimeprotocol.JSONRPCRequest) {
 	if c.sessionCaller != nil && (request.Method != "terminal/input" || c.authorizeSessionMethod(ctx, request.Method, request.Params) != nil) {
 		return
 	}
 	// 1. 按方法解析并交付；流已结束或本连接没有接入该终端时丢弃通知，未知方法和无效参数记 Warn。
 	switch request.Method {
+	case "browser/send":
+		var params runtimeprotocol.BrowserMessageParams
+		if json.Unmarshal(request.Params, &params) != nil {
+			return
+		}
+		if a, ok := c.browserAttachments.Load(params.AttachmentID); ok {
+			_ = a.stream.Send(ctx, params.Payload)
+		}
 	case "clientMCP/message":
 		var params runtimeprotocol.ClientMCPMessageParams
 		if err := json.Unmarshal(request.Params, &params); err != nil {
@@ -391,7 +412,7 @@ func (c *serverConnection) authorizeSessionMethod(ctx context.Context, method st
 func (c *serverConnection) send(ctx context.Context, message *runtimeprotocol.JSONRPCMessage) bool {
 	// 1. 入队成功返回 true，ctx 先结束时返回 false。
 	select {
-	case c.outgoing <- outgoingFrame{message: message}:
+	case c.outgoingByPriority[0] <- outgoingFrame{message: message}:
 		return true
 	case <-ctx.Done():
 		return false
@@ -416,19 +437,37 @@ func (c *serverConnection) startAfterResponse(task func()) {
 	c.tasksAfterResponse = append(c.tasksAfterResponse, task)
 }
 
-// writeOutgoing 按入队顺序编码并写出响应和通知。
+// writeOutgoing 按优先级逐条写出消息，并通知等待写入的调用方。
 func (c *serverConnection) writeOutgoing(ctx context.Context) error {
-	// 1. 等待待写消息，上下文结束时返回 nil。
 	for {
+		// 1. 按优先级取一条待发消息，队列全空时等待。
+		if ctx.Err() != nil {
+			return nil
+		}
 		var frame outgoingFrame
+		for _, queue := range c.outgoingByPriority {
+			select {
+			case frame = <-queue:
+				goto writeFrame
+			default:
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return nil
-		case frame = <-c.outgoing:
+		case frame = <-c.outgoingByPriority[0]:
+		case frame = <-c.outgoingByPriority[1]:
+		case frame = <-c.outgoingByPriority[2]:
+		case frame = <-c.outgoingByPriority[3]:
 		}
+	writeFrame:
 		// 2. 编码消息；通知无法编码时记 Warn 并丢弃，响应无法编码时改为 -32000 错误响应。
 		message := frame.message
-		payload, err := json.Marshal(message)
+		payload := frame.payload
+		var err error
+		if payload == nil {
+			payload, err = json.Marshal(message)
+		}
 		if err != nil {
 			if message.ID == nil {
 				telemetry.GetLogger(ctx).Warn("notification dropped", "rpc.method", message.Method, "error", err)
@@ -436,8 +475,12 @@ func (c *serverConnection) writeOutgoing(ctx context.Context) error {
 			}
 			payload, _ = json.Marshal(newErrorResponse(message.ID, err))
 		}
-		// 3. 写出文本帧，失败时返回写错误。
-		err = c.conn.WriteMessage(ctx, payload)
+		// 3. 按多路头标记选择传输方式，并通知等待写入的调用方。
+		if payload[0] == runtimeprotocol.MuxVersion && payload[1]&runtimeprotocol.MuxFlagNoCompress != 0 {
+			err = c.conn.WriteMessageRaw(ctx, payload)
+		} else {
+			err = c.conn.WriteMessage(ctx, payload)
+		}
 		if frame.written != nil {
 			close(frame.written)
 		}

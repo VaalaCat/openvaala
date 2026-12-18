@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -583,6 +584,8 @@ const subscriptionBufferSize = 256
 
 // SessionSubscription 是一个 Session 的内容订阅。
 type SessionSubscription struct {
+	// HistorySource 标识订阅游标所属的历史。
+	HistorySource string
 	Restoring     bool
 	ExternalState *session.SessionExternalStateUpdated
 	// LastSavedOrdinal 是订阅时已转发的最后一条已保存日志的流水号；它及之前的日志用 ListItems 补齐。
@@ -798,6 +801,7 @@ type subscribeReply struct {
 	statusStream     *subscriptionStream[ConversationEvent]
 	title            string
 	sessions         []SessionRuntimeInfo
+	historySource    string
 	lastSavedOrdinal storage.Ordinal
 	streamingItems   []StreamingItem
 	pendingInputs    session.SessionPendingInputs
@@ -1020,3 +1024,187 @@ type GitFileChange struct {
 	OldPath string `json:"old_path,omitempty"`
 	Kind    string `json:"kind"`
 }
+
+// ── Runtime 浏览器请求与结果 ──
+
+// ListBrowserSessionsParams 指定要查询的对话执行器。
+type ListBrowserSessionsParams struct {
+	// ConversationID 是已打开的对话。
+	ConversationID defs.ConversationID `json:"conversation_id"`
+	// ExecutorID 为空时使用对话默认执行器。
+	ExecutorID string `json:"executor_id"`
+}
+
+// BrowserSessionInfo 是目标机器上一个浏览器会话的串流状态。
+type BrowserSessionInfo struct {
+	// SessionName 是 CLI 会话名。
+	SessionName string `json:"session_name"`
+	// Enabled 是否启用了串流？
+	Enabled bool `json:"enabled"`
+	// Connected 是否已有客户端连接？
+	Connected bool `json:"connected"`
+	// Screencasting 是否正在传送画面？
+	Screencasting bool `json:"screencasting"`
+}
+
+// ListBrowserSessionsResult 返回执行器、默认名称和已发现的会话。
+type ListBrowserSessionsResult struct {
+	// ExecutorID 是查询的目标执行器。
+	ExecutorID string `json:"executor_id"`
+	// DefaultSessionName 是对话进程使用的默认名称。
+	DefaultSessionName string `json:"default_session_name"`
+	// Sessions 是本次查询得到的活跃会话。
+	Sessions []BrowserSessionInfo `json:"sessions"`
+}
+
+// AttachBrowserParams 指定接入的会话和可选的初次导航。
+type AttachBrowserParams struct {
+	// ConversationID 是已打开的对话。
+	ConversationID defs.ConversationID `json:"conversation_id"`
+	// ExecutorID 为空时使用对话默认执行器。
+	ExecutorID string `json:"executor_id"`
+	// SessionName 是要连接的会话。
+	SessionName string `json:"session_name"`
+	// OpenURL 为空时只接入已有会话。
+	OpenURL string `json:"open_url,omitempty"`
+	// Config 指定帧率和上游推送配置。
+	Config json.RawMessage `json:"config,omitempty"`
+	// Quality 是新开浏览器的 JPEG 画质，0 使用 85。
+	Quality int `json:"quality,omitempty"`
+}
+
+// BrowserAction 是浏览器支持的操作。
+type BrowserAction string
+
+const (
+	BrowserActionOpen      BrowserAction = "open"
+	BrowserActionBack      BrowserAction = "back"
+	BrowserActionForward   BrowserAction = "forward"
+	BrowserActionReload    BrowserAction = "reload"
+	BrowserActionViewport  BrowserAction = "viewport"
+	BrowserActionClose     BrowserAction = "close"
+	BrowserActionTabNew    BrowserAction = "tab_new"
+	BrowserActionTabSelect BrowserAction = "tab_select"
+	BrowserActionTabClose  BrowserAction = "tab_close"
+)
+
+// ControlBrowserParams 指定会话、操作及对应参数。
+type ControlBrowserParams struct {
+	// ConversationID 是已打开的对话。
+	ConversationID defs.ConversationID `json:"conversation_id"`
+	// ExecutorID 为空时使用对话默认执行器。
+	ExecutorID string `json:"executor_id"`
+	// SessionName 是要操作的会话。
+	SessionName string `json:"session_name"`
+	// Action 是本次操作。
+	Action BrowserAction `json:"action"`
+	// TabID 是切换或关闭的 Chrome 标签页标识。
+	TabID string `json:"tab_id,omitempty"`
+	// URL 是 open 或 tab_new 打开的页面地址。
+	URL string `json:"url,omitempty"`
+	// Width 是视口宽度。
+	Width int `json:"width,omitempty"`
+	// Height 是视口高度。
+	Height int `json:"height,omitempty"`
+}
+
+// PickBrowserElementParams 指定浏览器视口中的 CSS 像素坐标。
+type PickBrowserElementParams struct {
+	// X 是距视口左边的距离。
+	X int `json:"x"`
+	// Y 是距视口顶边的距离。
+	Y int `json:"y"`
+}
+
+// BrowserRect 是网页元素在视口中的 CSS 像素矩形。
+type BrowserRect struct {
+	// X 是矩形左边的位置。
+	X float64 `json:"x"`
+	// Y 是矩形顶边的位置。
+	Y float64 `json:"y"`
+	// Width 是矩形宽度。
+	Width float64 `json:"width"`
+	// Height 是矩形高度。
+	Height float64 `json:"height"`
+}
+
+// BrowserElementInfo 是点选时的页面、元素定位和可见内容。
+type BrowserElementInfo struct {
+	// URL 是移除用户名和密码后的页面地址。
+	URL string `json:"url"`
+	// Title 是页面标题。
+	Title string `json:"title"`
+	// Selector 是元素的 CSS 选择器。
+	Selector string `json:"selector"`
+	// Component 是开发构建可提供的组件名链。
+	Component string `json:"component,omitempty"`
+	// Text 是最多 500 个字符的可见文字。
+	Text string `json:"text"`
+	// Rect 是元素在视口中的位置。
+	Rect BrowserRect `json:"rect"`
+	// ViewportWidth 是页面视口宽度。
+	ViewportWidth int `json:"viewport_width"`
+	// ViewportHeight 是页面视口高度。
+	ViewportHeight int `json:"viewport_height"`
+}
+
+// ── Runtime 浏览器接入事件 ──
+
+// BrowserAttachmentEvent 由 Runtime 在本次接入收到可交付的上游消息时发出。
+type BrowserAttachmentEvent interface{ isBrowserAttachmentEvent() }
+
+// BrowserFrameEvent 由 Runtime 在窗口有空位且上游图片可交付时发出。
+type BrowserFrameEvent struct {
+	Seq      uint64
+	Metadata json.RawMessage
+	JPEG     []byte
+}
+
+// BrowserJSONEvent 由 Runtime 在收到清屏或其他允许转发的小事件时发出。
+type BrowserJSONEvent struct {
+	Type    string
+	Payload json.RawMessage
+}
+
+func (BrowserFrameEvent) isBrowserAttachmentEvent() {}
+func (BrowserJSONEvent) isBrowserAttachmentEvent()  {}
+
+// browserCommandEvent 由上游开始或完成浏览器命令时发出。
+type browserCommandEvent struct {
+	Type       string `json:"type"`
+	ID         string `json:"id"`
+	Action     string `json:"action"`
+	Timestamp  int64  `json:"timestamp"`
+	Success    *bool  `json:"success,omitempty"`
+	DurationMS *int64 `json:"duration_ms,omitempty"`
+}
+
+// ── Runtime 浏览器错误 ──
+var (
+	ErrInvalidBrowserCoordinates    = errors.New("invalid browser coordinates")
+	ErrBrowserInSubframe            = errors.New("browser is in a subframe")
+	ErrBrowserElementNotFound       = errors.New("browser element not found")
+	ErrInvalidBrowserSession        = errors.New("invalid browser session name")
+	ErrInvalidBrowserURL            = errors.New("invalid browser URL")
+	ErrInvalidBrowserTabID          = errors.New("invalid browser tab ID")
+	ErrInvalidBrowserAction         = errors.New("invalid browser action")
+	ErrInvalidBrowserViewport       = errors.New("invalid browser viewport")
+	ErrInvalidBrowserConfig         = errors.New("invalid browser config")
+	ErrInvalidBrowserExecutor       = errors.New("invalid browser executor")
+	ErrInvalidBrowserConversationID = errors.New("invalid browser conversation ID")
+	ErrBrowserUnavailable           = errors.New("agent-browser is not installed")
+	ErrBrowserNotExecutable         = errors.New("agent-browser cannot be executed")
+	ErrUnsupportedBrowserResponse   = errors.New("unsupported agent-browser response")
+	ErrBrowserSessionNotFound       = errors.New("browser session not found")
+	ErrBrowserStreamUnavailable     = errors.New("browser stream unavailable")
+	ErrBrowserCommandFailed         = errors.New("browser command failed")
+	ErrBrowserOperationTimedOut     = errors.New("browser operation timed out")
+	ErrBrowserExecutorUnavailable   = errors.New("browser executor unavailable")
+	ErrBrowserStreamDisconnected    = errors.New("browser stream disconnected")
+	ErrBrowserFrameTooLarge         = errors.New("browser frame too large")
+	ErrBrowserInputOverloaded       = errors.New("browser input overloaded")
+	ErrBrowserSessionEnded          = errors.New("browser session ended")
+)
+
+// SetSessionAgentRequest 指定现有会话和目标 Agent。
+type SetSessionAgentRequest conversation.SetSessionAgentRequest

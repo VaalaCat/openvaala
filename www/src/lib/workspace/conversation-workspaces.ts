@@ -305,6 +305,12 @@ function isTabWorkspaceTab(value: unknown): value is TabWorkspaceTab {
             typeof value.change.old_path === "string"))
       )
     }
+    case "browser":
+      return (
+        typeof value.executorID === "string" &&
+        typeof value.sessionName === "string" &&
+        Object.keys(value).length === 3
+      )
     case "terminal":
       return (
         typeof value.executorID === "string" &&

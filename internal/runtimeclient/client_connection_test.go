@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
+	"github.com/stretchr/testify/require"
 )
 
 // heartbeatTestChannel 让测试控制回复到达和一次业务写入结束的时间。
@@ -44,7 +45,65 @@ func (s *heartbeatTestChannel) WriteMessage(ctx context.Context, payload []byte)
 	return nil
 }
 
+func (s *heartbeatTestChannel) WriteMessageRaw(ctx context.Context, payload []byte) error {
+	// 1. 与普通消息共用写入时序。
+	return s.WriteMessage(ctx, payload)
+}
+
 func (s *heartbeatTestChannel) Close() error { return nil }
+
+// TestClientConnectionBrowserFrames 检查接入回包后立即确认已登记流，并按序交付画面和清屏。
+func TestClientConnectionBrowserFrames(t *testing.T) {
+	// 1. 启动读写循环，接入请求完成后调用方暂不读取结果。
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second*5)
+	inputs := make(chan clientLoopInput)
+	transport := &heartbeatTestChannel{incoming: make(chan []byte, 5), outgoing: make(chan runtimeprotocol.JSONRPCRequest, 5)}
+	connection := newClientConnection(ctx, transport, inputs)
+	done := make(chan error, 1)
+	go func() { done <- connection.Run() }()
+	defer func() { cancel(); <-done }()
+	attached := make(chan error, 1)
+	go func() {
+		var result runtimeprotocol.BrowserAttachResult
+		attached <- connection.call(ctx, "browser/attach", struct{}{}, &result)
+	}()
+	select {
+	case request := <-transport.outgoing:
+		require.Equal(t, "browser/attach", request.Method)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	transport.incoming <- []byte(`{"id":1,"result":{"stream_id":1,"attachment_id":"preview"}}`)
+	jpeg := []byte{255, 216, 255, 217}
+	frame, err := runtimeprotocol.EncodeBrowserFrame(1, runtimeprotocol.BrowserFrameMetadata{Seq: 7, Metadata: json.RawMessage(`{}`)}, jpeg)
+	require.NoError(t, err)
+	transport.incoming <- frame
+	transport.incoming <- []byte{9}
+	transport.incoming <- []byte(`{"method":"browser/event","params":{"attachment_id":"preview","payload":{"type":"frame_clear"}}}`)
+	// 2. 先收到确认，再读取客户端循环的画面事件；坏图不确认。
+	select {
+	case request := <-transport.outgoing:
+		require.Equal(t, "browser/send", request.Method)
+		require.JSONEq(t, `{"attachment_id":"preview","payload":{"type":"ack","seq":7}}`, string(request.Params))
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case event := <-inputs:
+		require.Equal(t, &browserFrameReceived{connection: connection, frame: &BrowserFrameReceived{AttachmentID: "preview", Metadata: json.RawMessage(`{}`), JPEG: jpeg}}, event)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case event := <-inputs:
+		notification, ok := event.(*notificationReceived)
+		require.True(t, ok)
+		require.Equal(t, "browser/event", notification.message.Method)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.NoError(t, <-attached)
+}
 
 func TestClientConnectionWorldInitialize(t *testing.T) {
 	for _, tc := range []struct {

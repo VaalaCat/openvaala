@@ -277,10 +277,15 @@ func (t *transcript) flushStepGroup(group *stepGroup) []string {
 	return formatBlock(formatStepGroupSummary(group, t.renderer.width, t.styles, t.statuses, t.getDefaultExecutorID()))
 }
 
+const encryptedReasoningRejectedNotice = "已清理上游拒收的思考记录，正在重试"
+
 // formatReasoningLines 为纯推理组生成逐段的暗色推理行。
 func (t *transcript) formatReasoningLines(group *stepGroup) []string {
-	// 1. 跳过无文字推理，把其余推理作为独立显示块。
+	// 1. 显示拒收提示，再逐段显示非空推理。
 	var lines []string
+	if group.hasEncryptedReasoningRejection {
+		lines = append(lines, t.formatLine(t.styles.faint, encryptedReasoningRejectedNotice)...)
+	}
 	for _, step := range group.steps {
 		if text := step.reasoning.getText(); text != "" {
 			lines = append(lines, t.formatLine(t.styles.faint, "∴ "+text)...)
@@ -340,7 +345,11 @@ func formatStepGroupHeadline(group *stepGroup, width int, styles tuiStyles) stri
 		mark, markState = "✗", stateFailed
 	}
 	// 2. 组合思考工具次数、失败计数和已知耗时，按宽度截断。
-	text := styles.faint.Render(formatStepCounts(group)) + formatFailureCounts(failed, notExecuted, styles)
+	counts := formatStepCounts(group)
+	if group.hasEncryptedReasoningRejection {
+		counts = encryptedReasoningRejectedNotice + "  " + counts
+	}
+	text := styles.faint.Render(counts) + formatFailureCounts(failed, notExecuted, styles)
 	if duration, found := group.getSavedDuration(); found {
 		text += styles.faint.Render(" · " + formatToolDuration(duration))
 	}
@@ -356,7 +365,16 @@ func formatStepGroupSummary(group *stepGroup, width int, styles tuiStyles, statu
 // formatRunningStepGroup 生成运行中的步骤组汇总、工具树和实时推理。
 func formatRunningStepGroup(group *stepGroup, now time.Time, spinner string, width int, styles tuiStyles, statuses *sessionStatuses, defaultExecutorID string) []string {
 	// 1. 生成思考、工具次数和运行耗时，再读取工具节点。
-	text := formatStepCounts(group) + " · 运行中"
+	text := formatStepCounts(group)
+	if group.hasEncryptedReasoningRejection {
+		if text == "" {
+			text = encryptedReasoningRejectedNotice
+		} else {
+			text = encryptedReasoningRejectedNotice + "  " + text
+		}
+	} else {
+		text += " · 运行中"
+	}
 	if !group.startedAt.IsZero() {
 		text += " " + formatElapsed(now.Sub(group.startedAt))
 	}

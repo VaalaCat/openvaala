@@ -16,13 +16,7 @@ import (
 
 	"github.com/VaalaCat/openvaala/internal/config"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
-	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
-	"github.com/VaalaCat/openvaala/pkg/executor"
-	"github.com/VaalaCat/openvaala/pkg/runtime"
-	"github.com/VaalaCat/openvaala/pkg/sessiontoken"
-	storagefile "github.com/VaalaCat/openvaala/pkg/storage/file"
-	storagesqlite "github.com/VaalaCat/openvaala/pkg/storage/sqlite"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -302,40 +296,6 @@ func startDetachedRun(ctx context.Context, run func(context.Context) error) (sto
 	}
 }
 
-// newRuntime 读取 Runtime 定义、打开存储并创建 Runtime，同时返回关闭存储的函数。
-func newRuntime(ctx context.Context, cfg *config.Config, tel *telemetry.Telemetry, connection RuntimeServerConnection, tokenSecret *sessiontoken.Secret, extraTools ...executor.ToolProvider) (runtime.Runtime, func() error, error) {
-	// 1. 加载 Runtime 定义。
-	definitions, err := cfg.GetRuntimeDefinitions(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(extraTools) > 0 {
-		definitions.ExtraTools = extraTools[0]
-	}
-	// 2. 创建数据目录并打开存储。
-	dataDirectory := cfg.GetDataDirectory()
-	if err := ensureDataDirectory(dataDirectory); err != nil {
-		return nil, nil, err
-	}
-	storageOpt, closeStorage, err := openStorage(dataDirectory)
-	if err != nil {
-		return nil, nil, err
-	}
-	// 3. 带上遥测和图片大小上限创建 Runtime；创建失败时关闭存储并返回错误。
-	opt := runtime.NewRuntimeOpt(storageOpt.Records, storageOpt.Logs, storageOpt.ProjectLogs, definitions)
-	opt.DataDirectory = dataDirectory
-	opt.SessionTokenSecret = tokenSecret
-	opt.ServerURL = connection.URL
-	opt.Telemetry = tel
-	opt.MaxImageBytes = cfg.Tools.MaxImageKB << 10
-	opt.SavedConversationIdleTimeout = cfg.Server.ConversationIdleTimeout
-	rt, err := runtime.NewRuntime(opt)
-	if err != nil {
-		return nil, nil, errors.Join(err, closeStorage())
-	}
-	return rt, closeStorage, nil
-}
-
 // ensureDataDirectory 创建本机数据目录。
 func ensureDataDirectory(dataDirectory string) error {
 	// 1. 以 0700 创建数据目录。
@@ -377,30 +337,6 @@ func isDataDirectoryLocked(dataDirectory string) bool {
 	}
 	_ = unlock()
 	return false
-}
-
-// openStorage 打开元数据索引、对话日志和项目日志，返回 DAO 配置和关闭索引的函数。
-func openStorage(dataDirectory string) (*dao.DAOOpt, func() error, error) {
-	// 1. 打开 metadata.db。
-	database, err := storagesqlite.OpenDatabase(
-		storagesqlite.NewDatabaseOpt(filepath.Join(dataDirectory, "metadata.db"), dao.RecordNamespaces()...),
-	)
-	if err != nil {
-		return nil, nil, fmt.Errorf("open metadata index: %w", err)
-	}
-	// 2. 打开 conversations 日志目录；失败时关闭索引。
-	logs, err := storagefile.NewLogStorage(
-		storagefile.NewLogStorageOpt(filepath.Join(dataDirectory, "conversations")),
-	)
-	if err != nil {
-		return nil, nil, errors.Join(fmt.Errorf("open conversation log: %w", err), database.Close())
-	}
-	// 3. 项目日志与对话目录平行，独立打开。
-	projectLogs, err := storagefile.NewLogStorage(storagefile.NewLogStorageOpt(filepath.Join(dataDirectory, "projects")))
-	if err != nil {
-		return nil, nil, errors.Join(fmt.Errorf("open project log: %w", err), database.Close())
-	}
-	return dao.NewDAOOpt(database.Record(), logs, projectLogs), database.Close, nil
 }
 
 // addRuntimeCommandFlags 注册一次性客户端命令共用的连接参数。

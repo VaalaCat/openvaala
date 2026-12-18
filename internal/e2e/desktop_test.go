@@ -34,7 +34,7 @@ import (
 	ovruntime "github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
 	"github.com/VaalaCat/openvaala/pkg/world"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"gopkg.in/yaml.v3"
 )
 
@@ -56,12 +56,12 @@ var buildDesktopOnce = sync.OnceValues(func() (string, error) {
 		return absolute, nil
 	}
 	// 2. 使用已有测试构建目录和 race 设置，自动化只进入本次测试程序。
-	binary := filepath.Join(e2eBuildDirectory, "openvaala-desktop")
+	binary := filepath.Join(e2eBuildDirectory, "openvaala-app")
 	arguments := []string{"build", "-tags", "desktop_e2e", "-ldflags", "-X github.com/VaalaCat/openvaala/pkg/defs.buildVersion=desktop-e2e", "-o", binary}
 	if isRaceEnabled() {
 		arguments = append(arguments, "-race")
 	}
-	if output, err := exec.Command("go", append(arguments, "../../cmd/openvaala-desktop")...).CombinedOutput(); err != nil {
+	if output, err := exec.Command("go", append(arguments, "../../cmd/openvaala-app")...).CombinedOutput(); err != nil {
 		return "", fmt.Errorf("build desktop: %w\n%s", err, output)
 	}
 	return binary, nil
@@ -87,7 +87,7 @@ func TestDesktopCLI(t *testing.T) {
 		{"version", []string{"--version"}, []string{"openvaala version "}, 0},
 		{"configuration", []string{"config", "show"}, []string{"agent_name: assistant", "127.0.0.1:"}, 0},
 		{"unknown_command", []string{"not-a-command"}, []string{"unknown command"}, 1},
-		{"unknown_flag", []string{"--not-a-flag"}, []string{"invalid flags"}, 1},
+		{"unknown_flag", []string{"--not-a-flag"}, []string{"unknown flag: --not-a-flag"}, 1},
 	}
 	for _, command := range []string{"app", "tui", "serve", "acp", "app-server", "codex", "web", "config", "plugin", "reindex", "completion"} {
 		cases = append(cases, struct {
@@ -840,7 +840,7 @@ func TestDesktopGUIProviders(t *testing.T) {
 			case "duplicate_id":
 				// 2. 新增同名服务显示字段错误，原模型集合仍保持完整。
 				a.press(t, window, "新增服务")
-				a.setField(t, window, "Provider ID", "local")
+				a.setField(t, window, "服务标识", "local")
 				a.press(t, window, "应用")
 				a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "text" && n.Label == "模型服务 ID 已存在" })
 				after, _, _, err := client.ListProviders(t.Context())
@@ -860,7 +860,7 @@ func TestDesktopGUIProviders(t *testing.T) {
 				a.waitNode(t, window, func(n desktopAutomationNode) bool {
 					return n.Role == "button" && n.Label == "应用" && !slices.Contains(n.States, "disabled")
 				})
-				field := a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "textField" && n.Label == "Base URL" })
+				field := a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "textField" && n.Label == "服务地址" })
 				a.call(t, "act", map[string]any{"window": window, "id": field.ID, "action": "scrollIntoView"}, nil)
 				a.call(t, "act", map[string]any{"window": window, "id": field.ID, "action": "focus"}, nil)
 				a.call(t, "act", map[string]any{"window": window, "id": field.ID, "action": "selectText", "from": 0, "to": len([]rune(field.Value))}, nil)
@@ -873,7 +873,7 @@ func TestDesktopGUIProviders(t *testing.T) {
 					{"type": "click", "x": apply.Bounds.X + apply.Bounds.Width/2, "y": apply.Bounds.Y + apply.Bounds.Height/2},
 				}}, nil)
 				a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "text" && n.Label == "模型服务已保存" })
-				visible := a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "textField" && n.Label == "Base URL" })
+				visible := a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "textField" && n.Label == "服务地址" })
 				providers, _, _, err := client.ListProviders(t.Context())
 				if err != nil {
 					t.Fatal(err)
@@ -3394,7 +3394,7 @@ func TestDesktopGUIOnboarding(t *testing.T) {
 	a.capture(t, window, "onboarding-send-failed")
 	// 3. 引导直接打开新增表单，选择预设前目录项保持收起。
 	a.press(t, window, "添加模型服务")
-	a.waitLabel(t, window, "Provider ID")
+	a.waitLabel(t, window, "服务标识")
 	preset := a.waitNode(t, window, func(n desktopAutomationNode) bool {
 		return n.Role == "popUpButton" && n.Label == "从预设填充" && !slices.Contains(n.States, "disabled")
 	})
@@ -3404,9 +3404,9 @@ func TestDesktopGUIOnboarding(t *testing.T) {
 	a.call(t, "act", map[string]any{"window": window, "id": option.ID, "action": "press"}, nil)
 	// 4. 核对预设填充的字段，再添加模型并应用。
 	for _, field := range []struct{ role, label, value string }{
-		{"textField", "Provider ID", "compat"},
+		{"textField", "服务标识", "compat"},
 		{"popUpButton", "协议", "openai_chat"},
-		{"textField", "Base URL", "https://compat.example/v1"},
+		{"textField", "服务地址", "https://compat.example/v1"},
 	} {
 		a.waitNode(t, window, func(n desktopAutomationNode) bool {
 			return n.Role == field.role && n.Label == field.label && n.Value == field.value
@@ -3457,7 +3457,7 @@ func TestDesktopGUIConnectionBanner(t *testing.T) {
 	a.press(t, window, "+ 添加服务器")
 	a.waitLabel(t, window, "地址")
 	a.waitNodeAbsent(t, window, func(n desktopAutomationNode) bool { return fmt.Sprint(n.Key) == "server-token-input" })
-	link, err := world.FormatRemoteAccessURL("https://relay.test", world.RemoteAccessTarget{Name: "工作站", Token: "desktop-fixture", PublicKey: make([]byte, 32), Entries: worldserver.PeerEntries{Relays: []string{"https://relay.test"}}})
+	link, err := world.FormatRemoteAccessURL("https://relay.test", world.RemoteAccessTarget{Name: "工作站", Token: "desktop-fixture", PublicKey: make([]byte, 32), Entries: worldprotocol.PeerEntries{Relays: []string{"https://relay.test"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3818,8 +3818,8 @@ func TestDesktopGUIWorldSettings(t *testing.T) {
 	a.waitNode(t, window, func(n desktopAutomationNode) bool { return n.Role == "textField" && n.Value == "desktop.test" })
 	control := newFederationServer(t, "domain")
 	control.register(t, filepath.Join(t.TempDir(), "identity"), "offline", "studio")
-	invite := federationJSON[worldserver.CreateJoinTokenResponse](t, "POST", control.url+"/world/v1/admin/tokens",
-		worldserver.CreateJoinTokenRequest{Owner: "studio", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()}, 201)
+	invite := federationJSON[worldprotocol.CreateJoinTokenResponse](t, "POST", control.url+"/world/v1/admin/tokens",
+		worldprotocol.CreateJoinTokenRequest{Owner: "studio", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()}, 201)
 	inviteField := a.waitNode(t, window, func(n desktopAutomationNode) bool {
 		return n.Label == "入网码" && slices.Contains(n.States, "password")
 	})

@@ -211,6 +211,91 @@ test("initialize_sends_protocol_version", async () => {
   assert.equal(harness.connection.getServerID(), "srv")
 })
 
+for (const transport of ["direct", "world"] as const) {
+  test(`${transport} frames are acknowledged before dispatch and malformed streams detach`, async () => {
+    const harness = createHarness()
+    const { connection } = harness
+    const { socket, stop } = await start(harness)
+    try {
+      const feed = (data: Uint8Array<ArrayBuffer>) =>
+        socket.onmessage?.(
+          new MessageEvent("message", {
+            data: transport === "direct" ? data.buffer : data,
+          })
+        )
+      const deliverImage = (metadata: string) => {
+        const meta = new TextEncoder().encode(metadata)
+        feed(
+          Uint8Array.of(
+            1,
+            5,
+            0,
+            1,
+            0,
+            0,
+            0,
+            1,
+            0,
+            meta.length,
+            ...meta,
+            255,
+            216,
+            255,
+            217
+          )
+        )
+      }
+      const received: string[] = []
+      let attachmentID: string | undefined
+      connection.listenBrowserFrames((id, image) => {
+        assert.equal(id, attachmentID)
+        assert.deepEqual(socket.getSentFrame(socket.sent.length - 1), {
+          method: "browser/send",
+          params: {
+            attachment_id: id,
+            payload: { type: "ack", seq: image.seq },
+          },
+        })
+        assert.deepEqual(image.jpeg, Uint8Array.of(255, 216, 255, 217))
+        received.push(`frame ${image.seq}`)
+      })
+      connection.listenServer(({ method }) => received.push(method))
+      const attached = connection.call(
+        "browser/attach",
+        { conversation_id: "c", executor_id: "local", session_name: "preview" },
+        (result) => {
+          attachmentID = result.attachment_id
+        }
+      )
+      const result = { attachment_id: "a1", stream_id: 1 }
+      feed(
+        new TextEncoder().encode(
+          JSON.stringify({ id: socket.getSentFrame(1).id, result })
+        )
+      )
+      const logLength = connection.$rpcLog.get().length
+      deliverImage('{"seq":7,"metadata":{}}')
+      feed(Uint8Array.of(9, 123))
+      assert.equal(connection.$rpcLog.get().length, logLength)
+      socket.receive({
+        method: "browser/event",
+        params: { attachment_id: "a1", payload: { type: "frame_clear" } },
+      })
+      deliverImage('{"metadata":{}}')
+      assert.deepEqual(received, ["frame 7", "browser/event", "browser/closed"])
+      const detach = socket.getSentFrame(socket.sent.length - 1)
+      assert.equal(detach.method, "browser/detach")
+      assert.deepEqual(detach.params, { attachment_id: "a1" })
+      deliverImage('{"seq":8}')
+      assert.equal(socket.getSentFrame(socket.sent.length - 1).id, detach.id)
+      socket.receive({ id: detach.id, result: {} })
+      assert.deepEqual(await attached, result)
+    } finally {
+      stop()
+    }
+  })
+}
+
 test("publishes an authenticated World route only while the RPC connection is initialized", async (t) => {
   let finishDiscovery!: (response: Response) => void
   const discovery = new Promise<Response>((resolve) => {
@@ -1233,4 +1318,53 @@ test("expired_attempt_callbacks_cannot_close_or_change_the_new_connection", asyn
       )
       stop()
     })
+})
+
+test("RPC log skips browser frames and input but records requests and close notifications", async () => {
+  const harness = createHarness()
+  const { socket, stop } = await start(harness)
+  const { connection } = harness
+  connection.clearRpcLog()
+  const log = connection.$rpcLog.get()
+  const attachment_id = "a"
+  socket.receive({
+    method: "browser/event",
+    params: { attachment_id, payload: { type: "frame", seq: 1, data: "jpeg" } },
+  })
+  connection.notify("browser/send", {
+    attachment_id,
+    payload: { type: "ack", seq: 1 },
+  })
+  assert.equal(connection.$rpcLog.get(), log)
+  const target = {
+    conversation_id: "c",
+    executor_id: "local",
+    session_name: "preview",
+  }
+  for (const [method, params] of [
+    ["browser/list", target],
+    ["browser/attach", target],
+    ["browser/control", { ...target, action: "reload" }],
+    ["browser/detach", { attachment_id }],
+  ] as const) {
+    const result = connection.call(method, params)
+    socket.receive({
+      id: socket.getSentFrame(socket.sent.length - 1).id,
+      result: {},
+    })
+    await result
+    assert.deepEqual(
+      connection.$rpcLog
+        .get()
+        .slice(-2)
+        .map((frame) => frame.method),
+      [method, method]
+    )
+  }
+  socket.receive({
+    method: "browser/closed",
+    params: { attachment_id, reason: "browser session ended" },
+  })
+  assert.equal(connection.$rpcLog.get().at(-1)?.method, "browser/closed")
+  stop()
 })

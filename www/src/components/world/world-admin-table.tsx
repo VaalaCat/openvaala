@@ -140,14 +140,13 @@ export function AdminRowMenu({
       <DropdownMenuContent align="end" className="w-max">
         {action && (
           <>
-            <DropdownMenuItem className="text-ui" onClick={action.run}>
+            <DropdownMenuItem onClick={action.run}>
               {action.label}
             </DropdownMenuItem>
             <DropdownMenuSeparator />
           </>
         )}
         <DropdownMenuItem
-          className="text-ui"
           variant="destructive"
           disabled={disabled}
           onClick={onRemove}

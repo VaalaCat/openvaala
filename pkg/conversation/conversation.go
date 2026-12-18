@@ -41,15 +41,15 @@ type Conversation interface {
 	PrepareSessionDetach(context.Context, defs.SessionID) (defs.Session, error)
 	// FinishSessionDetach 保存新对话入口并通知父会话；目标为空时解除转出状态。
 	FinishSessionDetach(context.Context, defs.SessionID, defs.Conversation) (defs.Session, error)
-	// BorrowExecutorWorkspace 登记命令并借出工作区。命令结束或启动失败后，调用方须调用 release。
-	BorrowExecutorWorkspace(ctx context.Context, executorID string) (work workspace.Workspace, commandCtx context.Context, release func(), err error)
+	// BorrowExecutorWorkspace 登记工作区借用，串流随对话关闭取消，调用方结束后须调用 release。
+	BorrowExecutorWorkspace(ctx context.Context, executorID string, isStream bool) (work workspace.Workspace, commandCtx context.Context, release func(), err error)
 	// GetExecutor 返回对话能使用的 Executor，供创建独立工作区。
 	GetExecutor(executorID string) (executor.Executor, error)
 	// IsExecutorCommandRunning 对话是否有尚未结束的 Executor 命令？
 	IsExecutorCommandRunning() bool
 	// SpawnAgent 在来源会话的活动轮上创建子会话。
 	SpawnAgent(context.Context, defs.SessionID, *SpawnAgentParam) (SpawnAgentResult, error)
-	// SendMessage 将消息交给后代或直接父会话。
+	// SendMessage 将消息交给后代、直接父会话或兄弟会话。
 	SendMessage(context.Context, defs.SessionID, *SendMessageParam) (defs.ItemID, error)
 	// WaitAgent 等待来源会话收件箱里的消息。
 	WaitAgent(context.Context, defs.SessionID, *WaitAgentParam) (WaitAgentResult, error)
@@ -57,6 +57,8 @@ type Conversation interface {
 	StopAgent(context.Context, defs.SessionID, defs.SessionID) (defs.TurnID, error)
 	// ListAgents 按来源范围和实际过滤条件列出会话。
 	ListAgents(context.Context, defs.SessionID, *ListAgentsParam) (ListAgentsResult, error)
+	// SetSessionAgent 替换一个空闲会话的执行 Agent，保留协作身份。
+	SetSessionAgent(context.Context, *SetSessionAgentRequest) (defs.Session, error)
 	// UpdateSession 将指定元数据合并到最新会话记录。
 	UpdateSession(context.Context, defs.SessionID, SessionUpdate) (defs.Session, error)
 	// GetCollaborationTools 获取绑定来源会话的工具执行器。
@@ -139,11 +141,22 @@ type conversationImpl struct {
 	// clientMCPRunCancels 按 ExecutorID 保存客户端环境任务；只由 Run 读写。
 	clientMCPRunCancels map[string]clientExecutorRun
 	// configChanges 是交给 Run 串行处理的换配置请求。
-	configChanges    chan *configChange
-	sessionOpens     chan sessionOpenRequested
+	configChanges chan *configChange
+	sessionOpens  chan sessionOpenRequested
+	agentChanges  chan sessionAgentRequested
+	agentReady    chan sessionAgentReady
+	sessionInputs chan sessionInputRequested
+	// changingInboxes 仅由对话循环在两个实例交接收件箱期间访问。
+	changingInboxes  map[defs.SessionID]*session.SessionInbox
+	executions       syncmap.SyncMap[defs.SessionID, *sessionExecution]
+	handoffHistory   syncmap.SyncMap[defs.SessionID, *sessionHandoffHistory]
 	workspaceBorrows chan executorWorkspaceBorrowRequested
 	// executorCommands 记录借出工作区后尚未结束的命令。Run 登记，命令返回时移除。
 	executorCommands atomic.Int64
+	// pendingReports 记录子任务已结束但父会话还没接收的回报。
+	pendingReports atomic.Int64
+	// executorStreams 记录随对话关闭取消的工作区串流。
+	executorStreams atomic.Int64
 	// configBaseRequests 接收 setter 对装配 base 的查询。
 	configBaseRequests chan *configBaseRequested
 	// clientMCPChanges 是交给 Run 串行处理的客户端 MCP 登记。
@@ -310,6 +323,24 @@ func GetConversation(ctx context.Context, record defs.Conversation, storedSettin
 		if err != nil {
 			return nil, err
 		}
+		// 首轮批次可能已经落盘，而交接元数据尚未来得及清除。
+		if h := sessionRecord.AgentHandoff; h != nil && sessionRecord.External == nil {
+			for item, err := range opt.Query.ScanItems(ctx, id, sessionRecord.ID, storage.DirectionDesc) {
+				if err != nil {
+					return nil, err
+				}
+				if item.Kind != defs.ItemAgentChange {
+					continue
+				}
+				if h.ChangeID == item.ID {
+					sessionRecord.AgentHandoff = nil
+					if err := opt.Mutation.SetSession(ctx, sessionRecord); err != nil {
+						return nil, err
+					}
+				}
+				break
+			}
+		}
 		records = append(records, sessionRecord)
 	}
 	if err := validateSessionTree(record, records); err != nil {
@@ -324,6 +355,18 @@ func GetConversation(ctx context.Context, record defs.Conversation, storedSettin
 	if err != nil {
 		closeWorkspaces(ctx, config.workspaces)
 		return nil, err
+	}
+	// 4. 在启动对话循环前恢复前任的只读历史，驱动等待不占用运行中的对话循环。
+	for _, saved := range records {
+		if h := saved.AgentHandoff; h != nil && h.PreviousExternal != nil {
+			if _, err := c.getHandoffHistory(ctx, config, saved); err != nil {
+				for _, opened := range records {
+					c.releaseHandoffHistory(opened.ID)
+				}
+				closeWorkspaces(ctx, config.workspaces)
+				return nil, err
+			}
+		}
 	}
 	return c, nil
 }
@@ -344,6 +387,10 @@ func newConversation(record defs.Conversation, records []defs.Session, opt *Conv
 		clientMCPRunCancels: make(map[string]clientExecutorRun),
 		configChanges:       make(chan *configChange),
 		sessionOpens:        make(chan sessionOpenRequested),
+		agentChanges:        make(chan sessionAgentRequested),
+		agentReady:          make(chan sessionAgentReady),
+		sessionInputs:       make(chan sessionInputRequested),
+		changingInboxes:     make(map[defs.SessionID]*session.SessionInbox),
 		workspaceBorrows:    make(chan executorWorkspaceBorrowRequested),
 		configBaseRequests:  make(chan *configBaseRequested),
 		clientMCPChanges:    make(chan *clientMCPChange),
@@ -481,7 +528,25 @@ func (c *conversationImpl) Run(ctx context.Context, events chan<- ConversationEv
 		}
 		select {
 		case <-c.runCtx.Done():
+		case request := <-c.sessionInputs:
+			c.handleSessionInput(request)
+		case request := <-c.agentChanges:
+			c.handleAgentChange(request)
+		case ready := <-c.agentReady:
+			// 新实例成功接收全部待办后，才归还后续输入的投递权。
+			err := ready.instance.SetAgentPaused(c.runCtx, false)
+			if err == nil {
+				delete(c.changingInboxes, ready.id)
+				if execution, ok := c.executions.Load(ready.id); ok {
+					execution.replacing.Store(false)
+				}
+			}
+			ready.reply <- err
 		case request := <-c.sessionOpens:
+			if c.changingInboxes[request.record.ID] != nil {
+				request.reply <- sessionOpenReply{err: session.ErrSessionBusy}
+				continue
+			}
 			record, _ := c.sessionRecords.Load(request.record.ID)
 			instance, err := c.startSession(record, request.spawn)
 			request.reply <- sessionOpenReply{instance, err}
@@ -494,6 +559,11 @@ func (c *conversationImpl) Run(ctx context.Context, events chan<- ConversationEv
 			}
 			request.reply <- base
 		case change := <-c.configChanges:
+			if len(c.changingInboxes) > 0 {
+				closeWorkspaces(c.runCtx, change.next.workspaces)
+				change.reply <- configChangeReply{err: session.ErrSessionBusy}
+				continue
+			}
 			c.handleConfigChange(change)
 		case <-configApplyDue:
 			if _, err := c.applyPendingConfig(true); err != nil {
@@ -513,6 +583,11 @@ func (c *conversationImpl) Run(ctx context.Context, events chan<- ConversationEv
 		c.pendingConfig = nil
 	}
 	c.tasks.Wait()
+	for _, history := range c.handoffHistory.Values() {
+		if history.close != nil {
+			_ = history.close()
+		}
+	}
 	c.stopEnvironments(c.config.Load())
 	for _, run := range c.clientMCPRunCancels {
 		run.cancel()
@@ -565,6 +640,12 @@ func (c *conversationImpl) applyPendingConfig(deferIfBusy bool) (isPending bool,
 	if err := c.runCtx.Err(); err != nil {
 		return false, context.Cause(c.runCtx)
 	}
+	if len(c.changingInboxes) > 0 && c.pendingConfig != nil {
+		if c.configApplyTimer != nil {
+			c.configApplyTimer.Reset(c.opt.configApplyInterval)
+		}
+		return true, nil
+	}
 	if c.pendingConfig == nil {
 		return false, nil
 	}
@@ -572,7 +653,7 @@ func (c *conversationImpl) applyPendingConfig(deferIfBusy bool) (isPending bool,
 	if deferIfBusy {
 		ctx, cancel := context.WithTimeout(c.runCtx, time.Second)
 		defer cancel()
-		if busy, err := c.IsBusy(ctx); err != nil || ctx.Err() != nil || busy {
+		if busy, err := c.IsBusy(ctx); err != nil || ctx.Err() != nil || busy || c.executorStreams.Load() > 0 {
 			if c.configApplyTimer == nil {
 				c.configApplyTimer = time.NewTimer(c.opt.configApplyInterval)
 			} else {
@@ -812,23 +893,6 @@ func (c *conversationImpl) HandleInput(ctx context.Context, input *ConversationI
 	}
 	// 2. 使用已有实例；子 Session 尚未运行时按保存的记录打开。
 	id := cmp.Or(input.SessionID, c.rootSessionID)
-	record, found := c.sessionRecords.Load(id)
-	if !found {
-		return "", fmt.Errorf("%w: Session %s in Conversation %s", ErrSessionNotFound, id, c.id)
-	}
-	var instance session.Session
-	var err error
-	if id == c.rootSessionID && record.External == nil {
-		instance, found = c.runningSessions.Load(id)
-		if !found {
-			return "", errors.New("Conversation root Session is not running")
-		}
-	} else {
-		instance, err = c.getOrOpenSession(ctx, record, nil)
-		if err != nil {
-			return "", err
-		}
-	}
 	// 3. 保留消息身份和 InputID，由目标会话接收、去重并决定补充方式。
 	item := &defs.Item{
 		ID:   defs.NewItemID(),
@@ -842,7 +906,7 @@ func (c *conversationImpl) HandleInput(ctx context.Context, input *ConversationI
 			Content: cloneContent(input.Content),
 		},
 	}
-	return instance.HandleInput(ctx, &session.SessionInput{
+	return c.submitSessionInput(ctx, id, &session.SessionInput{
 		Mode:    input.Mode,
 		Item:    item,
 		InputID: input.InputID,
@@ -897,10 +961,11 @@ func (c *conversationImpl) AppendContextItems(ctx context.Context, items []*defs
 
 // IsBusy 对话内是否有活动 Turn、待处理输入或未结束的后台命令？
 func (c *conversationImpl) IsBusy(ctx context.Context) (bool, error) {
-	if c.IsExecutorCommandRunning() {
+	// 1. 检查需要等到执行结束的工作区命令。
+	if c.executorCommands.Load() > 0 {
 		return true, nil
 	}
-	// 1. 向各 Session 查询执行状态与待处理输入，再检查它的后台命令。
+	// 2. 向各 Session 查询执行状态与待处理输入，再检查它的后台命令。
 	for _, instance := range c.runningSessions.Values() {
 		if external, ok := instance.(*conversationExternalSession); ok {
 			if _, restoring := external.GetHistoryDAO(); restoring {
@@ -916,7 +981,7 @@ func (c *conversationImpl) IsBusy(ctx context.Context) (bool, error) {
 			return true, nil
 		}
 	}
-	return false, nil
+	return c.pendingReports.Load() != 0, nil
 }
 
 // IsTerminalBusy 对话内运行的 Session 是否还有未结束的后台命令？
@@ -1097,6 +1162,11 @@ func (c *conversationImpl) startUnfinishedSession(ctx context.Context, record de
 
 // startSession 返回 Session 的运行实例；没在运行时新建实例并启动它的 Run 和事件转发任务。
 func (c *conversationImpl) startSession(record defs.Session, spawn *SpawnAgentParam) (session.Session, error) {
+	return c.startSessionAgent(record, spawn, false)
+}
+
+// startSessionAgent 根据持久绑定创建单个实例，交接中的实例在接管收件箱前不开轮。
+func (c *conversationImpl) startSessionAgent(record defs.Session, spawn *SpawnAgentParam, paused bool) (session.Session, error) {
 	// 1. 已在运行时返回现有实例，否则检查这套配置的 Session 还没停止、Agent 在目录里。
 	if err := c.detachedSessionError(c.runCtx, record); err != nil {
 		return nil, err
@@ -1121,6 +1191,21 @@ func (c *conversationImpl) startSession(record defs.Session, spawn *SpawnAgentPa
 	if err := validateSessionAgentType(record, agentDefinition); err != nil {
 		return nil, err
 	}
+	var change *defs.AgentChange
+	if h := record.AgentHandoff; h != nil {
+		history, err := c.getHandoffHistory(config.sessionsCtx, config, record)
+		if err != nil {
+			return nil, err
+		}
+		lastSavedOrdinal, err = dao.GetLastOrdinal(config.sessionsCtx, history.query, c.id, record.ID)
+		if err != nil {
+			return nil, err
+		}
+		change = &defs.AgentChange{PreviousAgent: h.PreviousAgent, Agent: record.AgentName}
+		if h.PreviousExternal != nil {
+			change.HandoffSummary = &history.summary
+		}
+	}
 	if record.External != nil {
 		launch, launchErr := c.newExternalSessionLaunch(config.sessionsCtx, config, record, agentDefinition, spawn)
 		if launchErr != nil {
@@ -1134,8 +1219,23 @@ func (c *conversationImpl) startSession(record defs.Session, spawn *SpawnAgentPa
 			summary = c.forkSummary
 			c.forkSummary = ""
 		}
+		if change != nil {
+			history, _ := c.handoffHistory.Load(record.ID)
+			summary = prompt.FormatAgentHandoff(*change, history.summary)
+		}
+		if paused {
+			launch.InitialOptions = nil
+			if spawn != nil {
+				launch.InitialOptions = spawn.InitialOptions
+			}
+		}
 		external.ExternalSession, err = externalagent.NewExternalSession(&externalagent.ExternalSessionOpt{
-			AgentType: agentDefinition.Type, Session: record, Launch: launch, ForkSummary: summary,
+			AgentType:   agentDefinition.Type,
+			Session:     record,
+			Launch:      launch,
+			ForkSummary: summary,
+			AgentPaused: paused,
+			Inbox:       session.SessionInboxOpt{Query: c.opt.Query, Mutation: c.opt.Mutation},
 		})
 		if err != nil {
 			closeWorkspace(config.sessionsCtx, launch.SkillWorkspace)
@@ -1145,7 +1245,11 @@ func (c *conversationImpl) startSession(record defs.Session, spawn *SpawnAgentPa
 		skillWorkspace = launch.SkillWorkspace
 		instance = external
 	} else {
-		instance, lastSavedOrdinal, err = c.newNativeSession(config, record, agentDefinition, spawn != nil)
+		var nativeOrdinal storage.Ordinal
+		instance, nativeOrdinal, err = c.newNativeSession(config, record, agentDefinition, spawn != nil && !paused, paused, change)
+		if change == nil {
+			lastSavedOrdinal = nativeOrdinal
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1158,11 +1262,15 @@ func (c *conversationImpl) startSession(record defs.Session, spawn *SpawnAgentPa
 		}
 		return running, nil
 	}
+	runCtx, cancel := context.WithCancelCause(runCtx)
+	execution := &sessionExecution{cancel: cancel, done: make(chan struct{})}
+	execution.replacing.Store(paused)
+	c.executions.Store(record.ID, execution)
 	// 4. 先发出 ConversationSessionStarted，再启动 Session.Run 和事件转发任务。
 	c.sendEvent(&ConversationSessionStarted{
 		Session:          record,
 		LastSavedOrdinal: lastSavedOrdinal,
-		Restoring:        external != nil,
+		Restoring:        external != nil && record.AgentHandoff == nil,
 	})
 	events := make(chan session.SessionEvent)
 	runErrs := make(chan error, 1)
@@ -1171,7 +1279,15 @@ func (c *conversationImpl) startSession(record defs.Session, spawn *SpawnAgentPa
 	})
 	c.tasks.Go(func() {
 		c.routeSessionEvents(config, record, external, events)
-		c.handleSessionStopped(config, record, instance, <-runErrs)
+		err := <-runErrs
+		if execution.replacing.Load() || errors.Is(context.Cause(runCtx), errAgentReplaced) {
+			c.runningSessions.DeleteIf(record.ID, func(running session.Session) bool { return running == instance })
+		} else {
+			c.handleSessionStopped(config, record, instance, err)
+		}
+		cancel(nil)
+		c.executions.DeleteIf(record.ID, func(other *sessionExecution) bool { return execution == other })
+		defer close(execution.done)
 		if external != nil {
 			external.cancel()
 			close(external.stopped)
@@ -1181,7 +1297,7 @@ func (c *conversationImpl) startSession(record defs.Session, spawn *SpawnAgentPa
 }
 
 // newNativeSession 按原生模型和工具装配 Session，并取得本次启动的日志游标。
-func (c *conversationImpl) newNativeSession(config *conversationConfig, record defs.Session, agentDefinition *agent.AgentDefinition, isSpawned bool) (session.Session, storage.Ordinal, error) {
+func (c *conversationImpl) newNativeSession(config *conversationConfig, record defs.Session, agentDefinition *agent.AgentDefinition, isSpawned, paused bool, change *defs.AgentChange) (session.Session, storage.Ordinal, error) {
 	if !isSpawned && record.ID != c.rootSessionID {
 		if _, err := getAgentDefaultModel(config.models, agentDefinition); err != nil {
 			return nil, 0, err
@@ -1210,6 +1326,8 @@ func (c *conversationImpl) newNativeSession(config *conversationConfig, record d
 		return nil, 0, err
 	}
 	opt := session.NewSessionOpt(record, c.opt.Query, c.opt.Mutation, c.modelClient, &definition)
+	opt.AgentPaused = paused
+	opt.AgentChange = change
 	opt.Models = config.models
 	opt.Environments = config.environments
 	opt.AgentTools = append(collaborationTools, config.extraTools...)
@@ -1220,6 +1338,10 @@ func (c *conversationImpl) newNativeSession(config *conversationConfig, record d
 	if err != nil {
 		return nil, 0, err
 	}
+	// 从外部切回的子会话可能还没有原生日志，首次开轮时补上协作来源。
+	if lastSavedOrdinal == 0 && record.ParentSessionID != "" && change != nil {
+		opt.ForkParent = record.ParentSessionID
+	}
 	opt.HookStartSource = getHookStartSource(record, lastSavedOrdinal, isSpawned)
 	instance, err := session.NewSession(opt)
 	return instance, lastSavedOrdinal, err
@@ -1228,9 +1350,35 @@ func (c *conversationImpl) newNativeSession(config *conversationConfig, record d
 // routeSessionEvents 把 Session 事件转发给应用，子 Session 的 Turn 结束时通知父 Session。
 func (c *conversationImpl) routeSessionEvents(config *conversationConfig, record defs.Session, external *conversationExternalSession, events <-chan session.SessionEvent) {
 	// 1. 逐条转发事件；子 Session 的 Turn 结束时，按它启动时的配置把结果通知父 Session。
-	isRoot := record.ID == c.rootSessionID
 	var bindingErr error
 	for event := range events {
+		var delivered *session.SessionAgentDelivered
+		switch value := event.(type) {
+		case *session.SessionAgentDelivered:
+			delivered = value
+		case *session.SessionItemsSaved:
+			if external == nil && record.AgentHandoff != nil {
+				for _, logged := range value.Items {
+					if logged.Item.Kind == defs.ItemAgentChange {
+						delivered = &session.SessionAgentDelivered{LastSavedOrdinal: int64(logged.Ordinal)}
+						break
+					}
+				}
+			}
+		}
+		if delivered != nil {
+			latest, _ := c.sessionRecords.Load(record.ID)
+			latest.AgentHandoff = nil
+			if err := c.saveAgentRecord(context.WithoutCancel(config.sessionsCtx), latest); err != nil {
+				c.stopRun(err)
+				continue
+			}
+			record.AgentHandoff = nil
+			c.releaseHandoffHistory(record.ID)
+			if external == nil {
+				c.sendEvent(&ConversationSessionEvent{SessionID: record.ID, Event: delivered})
+			}
+		}
 		switch value := event.(type) {
 		case *session.SessionExternalBindingUpdated:
 			_, err := c.saveSessionUpdate(context.WithoutCancel(config.sessionsCtx), record.ID, SessionUpdate{}, nil, &value.Binding)
@@ -1257,11 +1405,25 @@ func (c *conversationImpl) routeSessionEvents(config *conversationConfig, record
 			SessionID: record.ID,
 			Event:     event,
 		})
-		if finished, ok := event.(*session.SessionTurnFinished); ok && !isRoot && (external == nil || !external.detaching.Load()) {
+		if finished, ok := event.(*session.SessionTurnFinished); ok && c.isTurnNeedReport(record, finished.InputItems) && (external == nil || !external.detaching.Load()) {
 			child, _ := c.sessionRecords.Load(record.ID)
 			c.notifyParent(config, child, newSubagentResultMessage(child, finished))
 		}
 	}
+}
+
+// isTurnNeedReport 子 Agent 这一轮结束后是否需要向父 Agent 汇报？
+func (c *conversationImpl) isTurnNeedReport(record defs.Session, inputs []*defs.Item) bool {
+	// 1. 根会话没有父 Agent，子会话仅接收兄弟来信时不汇报。
+	if record.ID == c.rootSessionID {
+		return false
+	}
+	for _, input := range inputs {
+		if input.Message == nil || input.Message.AgentSender == nil || input.Message.AgentSender.Relation != defs.AgentRelationSibling {
+			return true
+		}
+	}
+	return len(inputs) == 0
 }
 
 // sendEvent 把事件发给应用。
@@ -1357,6 +1519,18 @@ func (c *conversationImpl) GetSessionHistoryDAO(ctx context.Context, id defs.Ses
 	if !found {
 		return nil, false, fmt.Errorf("Session %s is not in Conversation %s", id, c.id)
 	}
+	if record.AgentHandoff != nil {
+		if history, ok := c.handoffHistory.Load(id); ok {
+			return history.query, false, nil
+		}
+		if _, err := c.getOrOpenSession(ctx, record, nil); err != nil {
+			return nil, false, err
+		}
+		if history, ok := c.handoffHistory.Load(id); ok {
+			return history.query, false, nil
+		}
+		record, _ = c.sessionRecords.Load(id)
+	}
 	if record.External == nil {
 		return c.opt.Query, false, nil
 	}
@@ -1390,7 +1564,12 @@ func (c *conversationImpl) getExternalSession(ctx context.Context, record defs.S
 	if err != nil {
 		return nil, err
 	}
-	return instance.(*conversationExternalSession), nil
+	ext, ok := instance.(*conversationExternalSession)
+	latest, _ := c.sessionRecords.Load(record.ID)
+	if !ok || latest.AgentName != record.AgentName || latest.External == nil || record.External.SessionID != "" && record.External.SessionID != latest.External.SessionID {
+		return nil, session.ErrSessionBusy
+	}
+	return ext, nil
 }
 
 // getOrOpenSession 复用运行实例，冷启动经对话循环与配置替换、停止按序交接。
@@ -1548,7 +1727,7 @@ func (c *conversationImpl) FinishSessionDetach(ctx context.Context, id defs.Sess
 	if err != nil {
 		return defs.Session{}, err
 	}
-	notice := fmt.Sprintf("用户已将子 Agent %s（任务：%s，旧会话 %s）转为独立对话。新对话 ID：%s，新会话 ID：%s。它以后不再向你回报，你也不能再给它派活或发消息。", child.AgentName, child.TaskName, child.ID, target.ID, target.RootSessionID)
+	notice := prompt.FormatDetachedAgentNotice(child, target)
 	msg := newAgentMessage(child, child.ParentSessionID, defs.AgentRelationChild, notice)
 	msg.Message.AgentSender.DetachedConversationID = target.ID
 	msg.Message.AgentSender.DetachedSessionID = target.RootSessionID
@@ -1562,7 +1741,7 @@ func (c *conversationImpl) FinishSessionDetach(ctx context.Context, id defs.Sess
 		if status.ActiveTurnID == "" {
 			err = instance.AppendContextItems(ctx, []*defs.Item{msg})
 		} else {
-			_, err = instance.HandleInput(ctx, &session.SessionInput{Mode: session.SessionInputModeSteer, Item: msg})
+			_, err = c.submitSessionInput(ctx, parent.ID, &session.SessionInput{Mode: session.SessionInputModeSteer, Item: msg})
 		}
 	}
 	if err != nil {

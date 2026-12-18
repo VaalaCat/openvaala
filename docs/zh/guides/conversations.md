@@ -48,13 +48,13 @@ Agent 可以用 `spawn_agent` 工具把任务的一部分交给*子 Agent*，比
 - 有自己的上下文，从任务消息开始；需要的话，还可以带上父 Agent 一部分已完成的历史；
 - 可以是任何一个配置好的 [Agent](../configuration/agents.md)，由模型按 `description` 来选，用父 Agent 的模型或它自己的模型；
 - 和对话共用同一批 Executor 和工作目录；
-- 每完成一轮就自动向父 Agent 汇报；
+- 默认在每轮结束时向父 Agent 汇报，只有兄弟来信的轮次除外；
 - 自己也可以再启动子 Agent。
 
-<!-- scene: subagents | 子 Agent 并行运行，每跑完一轮就向父 Agent 汇报 -->
+<!-- scene: subagents | 子 Agent 并行运行，默认向父 Agent 汇报 -->
 ```text
                      父 Agent
-          spawn_agent ×3 │   ▲ 每跑完一轮就汇报
+          spawn_agent ×3 │   ▲ 默认在轮末汇报
        ┌─────────────────┼───┴─────────────┐
        ▼                 ▼                 ▼
    子 Agent          子 Agent          子 Agent

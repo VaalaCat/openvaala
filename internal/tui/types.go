@@ -320,7 +320,8 @@ type replyStream struct {
 type stepGroup struct {
 	turnID defs.TurnID
 	// steps 是组内的推理与工具调用，按首次出现的顺序。
-	steps []*groupStep
+	steps                          []*groupStep
+	hasEncryptedReasoningRejection bool
 	// startedAt 是 TUI 观察到第一步开始的时刻，运行中的耗时从它算起；历史回放的组为零值。
 	startedAt time.Time
 	// isPrinted 这组的汇总是否已经写进 scrollback？写过之后不再出现在实时区域。

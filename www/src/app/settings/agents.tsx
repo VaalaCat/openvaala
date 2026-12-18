@@ -414,7 +414,7 @@ function AgentEditor({
                     { value: "acp", label: "ACP" },
                   ]}
                 >
-                  <SelectTrigger id="agent-type" className="text-ui">
+                  <SelectTrigger id="agent-type">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>

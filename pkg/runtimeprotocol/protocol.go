@@ -10,7 +10,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/VaalaCat/openvaala/pkg/world"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
 // ProtocolVersion 是 OpenVaala 协议版本，initialize 双方必须一致。
@@ -56,21 +56,21 @@ var Methods = []Method{
 	NewMethod[world.ListThreadsParams, *world.ThreadPage]("world/listThreads"),
 	NewMethod[EmptyParams, *EmptyResult]("world/subscribe"),
 	NewMethod[EmptyParams, *EmptyResult]("world/unsubscribe"),
-	NewMethod[EmptyParams, *worldserver.ListUsersResult]("world/admin/listUsers"),
-	NewMethod[worldserver.GetACLMatrixRequest, *worldserver.ACLMatrix]("world/admin/getACLMatrix"),
-	NewMethod[EmptyParams, []worldserver.AdminNode]("world/admin/listNodes"),
+	NewMethod[EmptyParams, *worldprotocol.ListUsersResult]("world/admin/listUsers"),
+	NewMethod[worldprotocol.GetACLMatrixRequest, *worldprotocol.ACLMatrix]("world/admin/getACLMatrix"),
+	NewMethod[EmptyParams, []worldprotocol.AdminNode]("world/admin/listNodes"),
 	NewMethod[WorldNodeParams, *EmptyResult]("world/admin/revokeNode"),
 	NewMethod[WorldOwnerParams, *EmptyResult]("world/admin/revokeOwner"),
-	NewMethod[EmptyParams, []worldserver.JoinTokenInfo]("world/admin/listTokens"),
-	NewMethod[worldserver.CreateJoinTokenRequest, *worldserver.CreateJoinTokenResponse]("world/admin/createToken"),
+	NewMethod[EmptyParams, []worldprotocol.JoinTokenInfo]("world/admin/listTokens"),
+	NewMethod[worldprotocol.CreateJoinTokenRequest, *worldprotocol.CreateJoinTokenResponse]("world/admin/createToken"),
 	NewMethod[WorldTokenParams, *EmptyResult]("world/admin/revokeToken"),
-	NewMethod[EmptyParams, *worldserver.ListDomainsResult]("world/admin/listDomains"),
-	NewMethod[worldserver.AddDomainRequest, *worldserver.PeerDomain]("world/admin/addDomain"),
+	NewMethod[EmptyParams, *worldprotocol.ListDomainsResult]("world/admin/listDomains"),
+	NewMethod[worldprotocol.AddDomainRequest, *worldprotocol.PeerDomain]("world/admin/addDomain"),
 	NewMethod[WorldDomainParams, *EmptyResult]("world/admin/acceptDomain"),
 	NewMethod[WorldDomainParams, *EmptyResult]("world/admin/rejectDomain"),
 	NewMethod[WorldDomainParams, *EmptyResult]("world/admin/deleteDomain"),
-	NewMethod[EmptyParams, []worldserver.ACLRule]("world/admin/getACL"),
-	NewMethod[[]worldserver.ACLRule, *EmptyResult]("world/admin/replaceACL"),
+	NewMethod[EmptyParams, []worldprotocol.ACLRule]("world/admin/getACL"),
+	NewMethod[[]worldprotocol.ACLRule, *EmptyResult]("world/admin/replaceACL"),
 
 	NewMethod[runtime.AgentOptionsRequest, *defs.ExternalOptions]("agent/getOptions"),
 	NewMethod[runtime.ExternalSessionsRequest, *runtime.ExternalSessionsResult]("agent/listSessions"),
@@ -119,6 +119,7 @@ var Methods = []Method{
 	NewMethod[ReadSessionHistoryParams, *ListItemsResult]("session/history"),
 	NewMethod[SessionParams, *runtime.SessionContextUsage]("session/contextUsage"),
 	NewMethod[SessionParams, *conversation.SessionDetails]("session/details"),
+	NewMethod[SetSessionAgentParams, *SessionResult]("session/setAgent"),
 	NewMethod[SetSessionModelParams, *SessionResult]("session/setModel"),
 	NewMethod[ListModelsParams, *runtime.ModelList]("model/list"),
 	NewMethod[EmptyParams, *ListAgentsResult]("agent/list"),
@@ -157,6 +158,11 @@ var Methods = []Method{
 	NewMethod[EmptyParams, *EmptyResult]("conversation/running/unsubscribe"),
 	NewMethod[SessionParams, *SubscribeSessionResult]("session/subscribe"),
 	NewMethod[SessionParams, *EmptyResult]("session/unsubscribe"),
+	NewMethod[runtime.ListBrowserSessionsParams, *runtime.ListBrowserSessionsResult]("browser/list"),
+	NewMethod[runtime.AttachBrowserParams, *BrowserAttachResult]("browser/attach"),
+	NewMethod[BrowserPickParams, *runtime.BrowserElementInfo]("browser/pick"),
+	NewMethod[BrowserDetachParams, *EmptyResult]("browser/detach"),
+	NewMethod[runtime.ControlBrowserParams, *EmptyResult]("browser/control"),
 	NewMethod[TerminalOpenParams, *TerminalOpenResult]("terminal/open"),
 	NewMethod[TerminalAttachParams, *TerminalAttachResult]("terminal/attach"),
 	NewMethod[TerminalInputParams, *EmptyResult]("terminal/input"),
@@ -208,16 +214,19 @@ var ServerNotifications = []Notification{
 	NewNotification[ClientMCPConnectParams]("clientMCP/connect"),
 	NewNotification[ClientMCPMessageParams]("clientMCP/message"),
 	NewNotification[ClientMCPDisconnectParams]("clientMCP/disconnect"),
+	NewNotification[BrowserMessageParams]("browser/event"),
+	NewNotification[BrowserClosedParams]("browser/closed"),
 	NewNotification[TerminalOutputParams]("terminal/output"),
 	NewNotification[TerminalExitedParams]("terminal/exited"),
 	NewNotification[TerminalListResult]("terminal/listChanged"),
 	NewNotification[TerminalsClosedParams]("terminal/listClosed"),
 }
 
-// ClientNotifications 是客户端发给 serve 的通知，共 4 种。
+// ClientNotifications 是客户端发给 serve 的通知。
 var ClientNotifications = []Notification{
 	NewNotification[ClientMCPMessageParams]("clientMCP/message"),
 	NewNotification[ClientMCPClosedParams]("clientMCP/closed"),
+	NewNotification[BrowserMessageParams]("browser/send"),
 	NewNotification[TerminalInputParams]("terminal/input"),
 	NewNotification[TerminalResizeParams]("terminal/resize"),
 }

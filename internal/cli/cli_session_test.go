@@ -10,7 +10,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/world"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
 func TestSessionMissingSourceHints(t *testing.T) {
@@ -103,7 +103,7 @@ func (c *submittedInputClient) GetTurns(_ context.Context, request *runtimeclien
 
 func TestWorldSessionPageURL(t *testing.T) {
 	link, err := world.FormatRemoteAccessURL("https://page.test", world.RemoteAccessTarget{
-		Node: "b", Domain: "home.test", PublicKey: make([]byte, 32), Entries: worldserver.PeerEntries{Relays: []string{"https://relay.test"}},
+		Node: "b", Domain: "home.test", PublicKey: make([]byte, 32), Entries: worldprotocol.PeerEntries{Relays: []string{"https://relay.test"}},
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -20,6 +20,7 @@ import (
 
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/gin-gonic/gin"
@@ -30,25 +31,9 @@ import (
 type WorldServer interface {
 	// RegisterRoutes 将控制面路由挂载到调用方的路由器。
 	RegisterRoutes(router gin.IRouter)
-	DomainDirectory
-	GetRelayAttachments() map[string]bool
+	worldprotocol.DomainDirectory
+	worldprotocol.Admin
 	ServeDomainDirect(c *gin.Context)
-	GetDomains(ctx context.Context) (ListDomainsResult, error)
-	AddDomain(ctx context.Context, card string) (PeerDomain, bool, error)
-	DecideDomain(ctx context.Context, domain string, accept bool) error
-	DeleteDomain(ctx context.Context, domain string) error
-	// ListUsers 汇总节点、有效入网码和规则提及的用户。
-	ListUsers(ctx context.Context) ([]WorldUser, error)
-	// GetACLMatrix 按已保存的规则或草稿计算节点之间的访问权限。
-	GetACLMatrix(ctx context.Context, rules []ACLRule) (ACLMatrix, error)
-	GetNodes(ctx context.Context) ([]AdminNode, error)
-	RevokeNode(ctx context.Context, nodeID string) error
-	RevokeOwner(ctx context.Context, owner string) error
-	GetJoinTokens(ctx context.Context) ([]JoinTokenInfo, error)
-	CreateJoinToken(ctx context.Context, req CreateJoinTokenRequest) (CreateJoinTokenResponse, error)
-	RevokeJoinToken(ctx context.Context, id string) error
-	GetACL(ctx context.Context) ([]ACLRule, error)
-	ReplaceACL(ctx context.Context, rules []ACLRule) error
 	// Run 运行控制面并在取消后等待所有连接退出，只能调用一次。
 	Run(ctx context.Context) (err error)
 }
@@ -63,18 +48,18 @@ type worldServerImpl struct {
 	tasks      sync.WaitGroup
 	stopped    chan struct{}
 
-	identity    DomainIdentity
+	identity    worldprotocol.DomainIdentity
 	db          *gorm.DB
 	events      chan worldServerEvent
 	onlineNodes syncmap.SyncMap[string, *worldServerNodeConnection]
 	nodeEpochs  map[string]uint64
-	acl         []ACLRule
+	acl         []worldprotocol.ACLRule
 }
 
 // WorldServerOpt 保存域名、数据库路径、管理凭据和初始 ACL。
 type WorldServerOpt struct {
-	Channels       DomainChannels
-	Entries        PeerEntries
+	Channels       worldprotocol.DomainChannels
+	Entries        worldprotocol.PeerEntries
 	LocalRelayURL  string
 	PublicURL      string
 	RelayInstances []string
@@ -82,7 +67,7 @@ type WorldServerOpt struct {
 	Domain         string
 	DBPath         string
 	AdminToken     string
-	StaticACL      []ACLRule
+	StaticACL      []worldprotocol.ACLRule
 	Telemetry      *telemetry.Telemetry
 }
 
@@ -108,7 +93,7 @@ func NewWorldServerOpt(domain, dbPath, adminToken string) *WorldServerOpt {
 // NewWorldServer 校验配置并创建控制面实例。
 func NewWorldServer(opt *WorldServerOpt) (WorldServer, error) {
 	// 1. 校验域名、管理凭据和初始 ACL。
-	if opt == nil || !IsValidDomain(opt.Domain) || strings.TrimSpace(opt.AdminToken) == "" {
+	if opt == nil || !worldprotocol.IsValidDomain(opt.Domain) || strings.TrimSpace(opt.AdminToken) == "" {
 		return nil, errors.New("world server requires a valid domain and a non-empty admin token")
 	}
 	if err := validateACL(opt.StaticACL); err != nil {
@@ -305,13 +290,13 @@ func (s *worldServerImpl) handleWorldRequest(c *gin.Context) {
 // handleRegisterNode 验证入网签名并使用入网码登记节点。
 func (s *worldServerImpl) handleRegisterNode(c *gin.Context) {
 	// 1. 读取请求并校验节点名、两把公钥和签名。
-	var req RegisterNodeRequest
+	var req worldprotocol.RegisterNodeRequest
 	if c.ShouldBindJSON(&req) != nil || !nodeNamePattern.MatchString(req.NodeName) ||
 		req.JoinToken == "" || len(req.SignPublic) != ed25519.PublicKeySize || len(req.BoxPublic) != 32 {
 		writeHTTPError(c, http.StatusBadRequest, "invalid registration")
 		return
 	}
-	if !ed25519.Verify(req.SignPublic, RegisterSignBytes(req), req.Signature) {
+	if !ed25519.Verify(req.SignPublic, worldprotocol.RegisterSignBytes(req), req.Signature) {
 		writeHTTPError(c, http.StatusUnauthorized, "invalid registration signature")
 		return
 	}
@@ -331,7 +316,7 @@ func (s *worldServerImpl) handleRegisterNode(c *gin.Context) {
 		return
 	}
 	_ = s.submitWorldServerEvent(context.WithoutCancel(ctx), worldServerDirectoryChanged{})
-	c.JSON(http.StatusCreated, RegisterNodeResponse{
+	c.JSON(http.StatusCreated, worldprotocol.RegisterNodeResponse{
 		NodeID:   node.NodeID,
 		NodeName: node.NodeName,
 		Domain:   s.opt.Domain,
@@ -371,7 +356,7 @@ func (s *worldServerImpl) handleConnect(c *gin.Context) {
 	if err := s.authenticateConnection(ctx, connection); err != nil {
 		if ctx.Err() == nil {
 			if errors.Is(err, errNodeRevoked) {
-				_ = writeControl(ctx, socket, ControlTypeNodeRevoked, NodeRevoked{Code: "world_node_revoked"})
+				_ = writeControl(ctx, socket, worldprotocol.ControlTypeNodeRevoked, worldprotocol.NodeRevoked{Code: "world_node_revoked"})
 			}
 			_ = socket.Close(websocket.StatusPolicyViolation, "authentication rejected")
 		}
@@ -379,13 +364,13 @@ func (s *worldServerImpl) handleConnect(c *gin.Context) {
 	}
 
 	if s.relay != nil {
-		if err := writeControl(ctx, socket, ControlTypeRelayAttached, nil); err != nil {
+		if err := writeControl(ctx, socket, worldprotocol.ControlTypeRelayAttached, nil); err != nil {
 			return
 		}
 	}
 	// 4. 读取控制信封并提交给事件循环。
 	for {
-		var envelope ControlEnvelope
+		var envelope worldprotocol.ControlEnvelope
 		if err := wsjson.Read(ctx, socket, &envelope); err != nil {
 			return
 		}
@@ -403,7 +388,7 @@ func (s *worldServerImpl) authenticateConnection(ctx context.Context, connection
 	// 1. 发出随机挑战，并在握手期限内读取证明。
 	ctx, cancel := context.WithTimeout(ctx, challengeTimeout)
 	defer cancel()
-	key, err := readChallengeProof(ctx, connection.socket, ChallengeConnect)
+	key, err := readChallengeProof(ctx, connection.socket, worldprotocol.ChallengeConnect)
 	if err != nil {
 		return err
 	}
@@ -455,15 +440,19 @@ func (s *worldServerImpl) handleWorldServerEvent(ctx context.Context, event worl
 		var node NodeRecord
 		err := s.db.WithContext(ctx).Where("node_name = ? AND revoked_at = 0", event.node).Take(&node).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			err = PeerNotFoundError(event.node + "@" + s.opt.Domain)
+			err = worldprotocol.PeerNotFoundError(event.node + "@" + s.opt.Domain)
 		}
-		event.result <- worldServerMemberResult{DomainMember{node.SignPublic, node.Owner, s.directoryNode(node).Entries}, err}
+		event.result <- worldServerMemberResult{worldprotocol.DomainMember{PublicKey: node.SignPublic, Owner: node.Owner, Entries: s.directoryNode(node).Entries}, err}
 	case worldServerNodesRequested:
 		nodes, err := getNodes(s.db.WithContext(event.ctx), true)
-		views := make([]AdminNode, len(nodes))
+		views := make([]worldprotocol.AdminNode, len(nodes))
 		for i, node := range nodes {
 			view := s.directoryNode(node)
-			views[i] = AdminNode{NodeRecord: node, Domain: view.Domain, Online: view.Online, Targets: append([]AdvertisedTarget{}, view.Targets...)}
+			views[i] = worldprotocol.AdminNode{
+				NodeID: node.NodeID, NodeName: node.NodeName, Owner: node.Owner, Tags: node.Tags,
+				SignPublic: node.SignPublic, BoxPublic: node.BoxPublic, RevokedAt: node.RevokedAt, CreatedAt: node.CreatedAt,
+				Domain: view.Domain, Online: view.Online, Targets: append([]worldprotocol.AdvertisedTarget{}, view.Targets...),
+			}
 		}
 		event.result <- worldServerNodesResult{nodes: views, err: err}
 	case worldServerRevocationRequested:
@@ -520,32 +509,32 @@ func (s *worldServerImpl) handleControlReceived(ctx context.Context, event world
 
 	// 2. 按控制帧更新公告或心跳。
 	switch event.envelope.Type {
-	case ControlTypeDomainLookup:
-		var req DomainLookup
+	case worldprotocol.ControlTypeDomainLookup:
+		var req worldprotocol.DomainLookup
 		if json.Unmarshal(event.envelope.Payload, &req) != nil || req.RequestID == "" {
 			return
 		}
 		s.tasks.Go(func() {
 			result := s.lookupDomainMember(connection.ctx, req)
-			_ = writeControl(connection.ctx, connection.socket, ControlTypeDomainLookupResult, result)
+			_ = writeControl(connection.ctx, connection.socket, worldprotocol.ControlTypeDomainLookupResult, result)
 		})
-	case ControlTypeNodeAnnounce:
-		var announcement NodeAnnounce
+	case worldprotocol.ControlTypeNodeAnnounce:
+		var announcement worldprotocol.NodeAnnounce
 		if json.Unmarshal(event.envelope.Payload, &announcement) == nil && isValidAnnouncement(announcement) {
 			connection.announcement = announcement
 			s.pushDirectories(ctx)
 		}
-	case ControlTypePing:
+	case worldprotocol.ControlTypePing:
 		connection.lastHeartbeat = time.Now()
-		_ = writeControl(ctx, connection.socket, ControlTypePong, nil)
-	case ControlTypePong:
+		_ = writeControl(ctx, connection.socket, worldprotocol.ControlTypePong, nil)
+	case worldprotocol.ControlTypePong:
 		connection.lastHeartbeat = time.Now()
 	}
 }
 
 // getActiveMember 按签名公钥查找未被吊销的域成员。
 func (s *worldServerImpl) getActiveMember(ctx context.Context, key []byte) (NodeRecord, error) {
-	node, err := getNode(s.db.WithContext(ctx), GetNodeIDFromSignPublic(key))
+	node, err := getNode(s.db.WithContext(ctx), worldprotocol.GetNodeIDFromSignPublic(key))
 	if err != nil {
 		return node, err
 	}
@@ -569,19 +558,19 @@ func (s *worldServerImpl) pushDirectories(ctx context.Context) {
 		telemetry.GetLogger(ctx).Warn("read world directory", "error", err)
 		return
 	}
-	domains, err := getPeerDomains(s.db.WithContext(ctx).Where("status = ?", DomainMutual))
+	domains, err := getPeerDomains(s.db.WithContext(ctx).Where("status = ?", worldprotocol.DomainMutual))
 	if err != nil {
 		telemetry.GetLogger(ctx).Warn("read peer domains", "error", err)
 		return
 	}
-	directory := make([]DirectoryNode, len(nodes))
+	directory := make([]worldprotocol.DirectoryNode, len(nodes))
 	for i, node := range nodes {
 		directory[i] = s.directoryNode(node)
 	}
 
 	// 2. 为接收方计算两个方向的发信和控制权限，下发至少一个发信方向获准的节点及其公钥。
 	s.onlineNodes.Range(func(_ string, connection *worldServerNodeConnection) bool {
-		visible := make([]DirectoryNode, 0, len(directory))
+		visible := make([]worldprotocol.DirectoryNode, 0, len(directory))
 		for i, node := range nodes {
 			canSend, _ := isAllowedByACL(s.acl, connection.node, node)
 			canReceive, _ := isAllowedByACL(s.acl, node, connection.node)
@@ -589,19 +578,19 @@ func (s *worldServerImpl) pushDirectories(ctx context.Context) {
 				directoryNode := directory[i]
 				directoryNode.CanSend = canSend
 				directoryNode.CanReceive = canReceive
-				directoryNode.CanControl, _ = isCapabilityAllowedByACL(s.acl, connection.node, node, ACLCapabilityControl)
-				directoryNode.AllowPeerControl, _ = isCapabilityAllowedByACL(s.acl, node, connection.node, ACLCapabilityControl)
+				directoryNode.CanControl, _ = isCapabilityAllowedByACL(s.acl, connection.node, node, worldprotocol.ACLCapabilityControl)
+				directoryNode.AllowPeerControl, _ = isCapabilityAllowedByACL(s.acl, node, connection.node, worldprotocol.ACLCapabilityControl)
 				visible = append(visible, directoryNode)
 			}
 		}
-		_ = writeControl(ctx, connection.socket, ControlTypeDirectory, Directory{Nodes: visible, Domains: domains})
+		_ = writeControl(ctx, connection.socket, worldprotocol.ControlTypeDirectory, worldprotocol.Directory{Nodes: visible, Domains: domains})
 		return ctx.Err() == nil
 	})
 }
 
 // directoryNode 合并事件循环持有的在线公告。
-func (s *worldServerImpl) directoryNode(node NodeRecord) DirectoryNode {
-	view := DirectoryNode{
+func (s *worldServerImpl) directoryNode(node NodeRecord) worldprotocol.DirectoryNode {
+	view := worldprotocol.DirectoryNode{
 		NodeID: node.NodeID, NodeName: node.NodeName, Domain: s.opt.Domain, Owner: node.Owner, Tags: node.Tags,
 		SignPublic: node.SignPublic,
 	}
@@ -624,7 +613,7 @@ func (s *worldServerImpl) handleHeartbeats(ctx context.Context, now time.Time) {
 			changed = true
 		} else if now.Sub(connection.lastPing) >= heartbeatInterval {
 			connection.lastPing = now
-			_ = writeControl(ctx, connection.socket, ControlTypePing, nil)
+			_ = writeControl(ctx, connection.socket, worldprotocol.ControlTypePing, nil)
 		}
 		return ctx.Err() == nil
 	})
@@ -646,7 +635,7 @@ func (s *worldServerImpl) handleRevocationRequested(ctx context.Context, event w
 	// 2. 移除在线登记，发送吊销通知并关闭连接。
 	for _, node := range nodes {
 		if connection, online := s.onlineNodes.LoadAndDelete(node.NodeName); online {
-			_ = writeControl(ctx, connection.socket, ControlTypeNodeRevoked, NodeRevoked{NodeID: connection.node.NodeID})
+			_ = writeControl(ctx, connection.socket, worldprotocol.ControlTypeNodeRevoked, worldprotocol.NodeRevoked{NodeID: connection.node.NodeID})
 			_ = connection.socket.CloseNow()
 		}
 		if s.relay != nil {
@@ -670,7 +659,7 @@ func (s *worldServerImpl) handleAdminToken(c *gin.Context) {
 	c.Next()
 }
 
-func (s *worldServerImpl) GetNodes(ctx context.Context) ([]AdminNode, error) {
+func (s *worldServerImpl) GetNodes(ctx context.Context) ([]worldprotocol.AdminNode, error) {
 	result := make(chan worldServerNodesResult, 1)
 	if err := s.submitWorldServerEvent(ctx, worldServerNodesRequested{ctx: ctx, result: result}); err != nil {
 		return nil, err
@@ -684,7 +673,7 @@ func (s *worldServerImpl) GetNodes(ctx context.Context) ([]AdminNode, error) {
 }
 
 // ListUsers 按人汇总节点在线状态、有效入网码和规则引用。
-func (s *worldServerImpl) ListUsers(ctx context.Context) ([]WorldUser, error) {
+func (s *worldServerImpl) ListUsers(ctx context.Context) ([]worldprotocol.WorldUser, error) {
 	// 1. 读取带在线状态的节点、入网码和规则。
 	nodes, err := s.GetNodes(ctx)
 	if err != nil {
@@ -700,10 +689,10 @@ func (s *worldServerImpl) ListUsers(ctx context.Context) ([]WorldUser, error) {
 	}
 
 	// 2. 按归属统计节点和入网码，每条规则对同一人只计一次。
-	users := make(map[string]*WorldUser)
-	user := func(owner string) *WorldUser {
+	users := make(map[string]*worldprotocol.WorldUser)
+	user := func(owner string) *worldprotocol.WorldUser {
 		if users[owner] == nil {
-			users[owner] = &WorldUser{Owner: owner}
+			users[owner] = &worldprotocol.WorldUser{Owner: owner}
 		}
 		return users[owner]
 	}
@@ -736,7 +725,7 @@ func (s *worldServerImpl) ListUsers(ctx context.Context) ([]WorldUser, error) {
 		}
 	}
 	// 3. 按归属名称返回汇总结果。
-	result := make([]WorldUser, 0, len(users))
+	result := make([]worldprotocol.WorldUser, 0, len(users))
 	for _, owner := range slices.Sorted(maps.Keys(users)) {
 		result = append(result, *users[owner])
 	}
@@ -744,21 +733,21 @@ func (s *worldServerImpl) ListUsers(ctx context.Context) ([]WorldUser, error) {
 }
 
 // GetACLMatrix 按已保存的规则或提交的草稿计算未吊销节点之间的访问权限。
-func (s *worldServerImpl) GetACLMatrix(ctx context.Context, rules []ACLRule) (ACLMatrix, error) {
+func (s *worldServerImpl) GetACLMatrix(ctx context.Context, rules []worldprotocol.ACLRule) (worldprotocol.ACLMatrix, error) {
 	// 1. 读取已保存的规则，或校验草稿并按优先级排序。
 	db, err := s.getAdminDB(ctx)
 	if err != nil {
-		return ACLMatrix{}, err
+		return worldprotocol.ACLMatrix{}, err
 	}
 	var draftIndices []int
 	if rules == nil {
 		rules, err = getACL(db)
 		if err != nil {
-			return ACLMatrix{}, err
+			return worldprotocol.ACLMatrix{}, err
 		}
 	} else {
 		if err := validateACL(rules); err != nil {
-			return ACLMatrix{}, &InvalidAdminRequestError{err}
+			return worldprotocol.ACLMatrix{}, &worldprotocol.InvalidAdminRequestError{Err: err}
 		}
 		// 保留草稿下标，预览结果引用请求中的那条规则。
 		draftIndices = make([]int, len(rules))
@@ -766,7 +755,7 @@ func (s *worldServerImpl) GetACLMatrix(ctx context.Context, rules []ACLRule) (AC
 			draftIndices[i] = i
 		}
 		slices.SortStableFunc(draftIndices, func(a, b int) int { return cmp.Compare(rules[a].Priority, rules[b].Priority) })
-		orderedRules := make([]ACLRule, len(rules))
+		orderedRules := make([]worldprotocol.ACLRule, len(rules))
 		for i, index := range draftIndices {
 			orderedRules[i] = rules[index]
 		}
@@ -775,21 +764,21 @@ func (s *worldServerImpl) GetACLMatrix(ctx context.Context, rules []ACLRule) (AC
 	// 2. 计算每一对未吊销节点的访问结果和命中规则。
 	nodes, err := getNodes(db, false)
 	if err != nil {
-		return ACLMatrix{}, err
+		return worldprotocol.ACLMatrix{}, err
 	}
-	matrix := ACLMatrix{
-		Nodes: make([]ACLMatrixNode, len(nodes)),
-		Cells: make([][]ACLMatrixCell, len(nodes)),
+	matrix := worldprotocol.ACLMatrix{
+		Nodes: make([]worldprotocol.ACLMatrixNode, len(nodes)),
+		Cells: make([][]worldprotocol.ACLMatrixCell, len(nodes)),
 	}
 	for i, from := range nodes {
-		matrix.Nodes[i] = ACLMatrixNode{Name: from.NodeName, Owner: from.Owner, Tags: append([]string{}, from.Tags...)}
-		matrix.Cells[i] = make([]ACLMatrixCell, len(nodes))
+		matrix.Nodes[i] = worldprotocol.ACLMatrixNode{Name: from.NodeName, Owner: from.Owner, Tags: append([]string{}, from.Tags...)}
+		matrix.Cells[i] = make([]worldprotocol.ACLMatrixCell, len(nodes))
 		for j, to := range nodes {
 			allowed, index := isAllowedByACL(rules, from, to)
 			if draftIndices != nil && index >= 0 {
 				index = draftIndices[index]
 			}
-			matrix.Cells[i][j] = ACLMatrixCell{Allowed: allowed, RuleIndex: index}
+			matrix.Cells[i][j] = worldprotocol.ACLMatrixCell{Allowed: allowed, RuleIndex: index}
 		}
 	}
 	return matrix, nil
@@ -797,14 +786,14 @@ func (s *worldServerImpl) GetACLMatrix(ctx context.Context, rules []ACLRule) (AC
 
 func (s *worldServerImpl) RevokeNode(ctx context.Context, nodeID string) error {
 	if nodeID == "" {
-		return &InvalidAdminRequestError{errors.New("node_id is required")}
+		return &worldprotocol.InvalidAdminRequestError{Err: errors.New("node_id is required")}
 	}
 	return s.revokeNodes(ctx, nodeID, "")
 }
 
 func (s *worldServerImpl) RevokeOwner(ctx context.Context, owner string) error {
 	if owner == "" {
-		return &InvalidAdminRequestError{errors.New("owner is required")}
+		return &worldprotocol.InvalidAdminRequestError{Err: errors.New("owner is required")}
 	}
 	return s.revokeNodes(ctx, "", owner)
 }
@@ -817,7 +806,7 @@ func (s *worldServerImpl) revokeNodes(ctx context.Context, nodeID, owner string)
 	return awaitWorldServerResult(ctx, result)
 }
 
-func (s *worldServerImpl) GetJoinTokens(ctx context.Context) ([]JoinTokenInfo, error) {
+func (s *worldServerImpl) GetJoinTokens(ctx context.Context) ([]worldprotocol.JoinTokenInfo, error) {
 	db, err := s.getAdminDB(ctx)
 	if err != nil {
 		return nil, err
@@ -825,13 +814,13 @@ func (s *worldServerImpl) GetJoinTokens(ctx context.Context) ([]JoinTokenInfo, e
 	return getJoinTokens(db)
 }
 
-func (s *worldServerImpl) CreateJoinToken(ctx context.Context, req CreateJoinTokenRequest) (CreateJoinTokenResponse, error) {
+func (s *worldServerImpl) CreateJoinToken(ctx context.Context, req worldprotocol.CreateJoinTokenRequest) (worldprotocol.CreateJoinTokenResponse, error) {
 	if err := validateJoinTokenRequest(req); err != nil {
-		return CreateJoinTokenResponse{}, &InvalidAdminRequestError{err}
+		return worldprotocol.CreateJoinTokenResponse{}, &worldprotocol.InvalidAdminRequestError{Err: err}
 	}
 	db, err := s.getAdminDB(ctx)
 	if err != nil {
-		return CreateJoinTokenResponse{}, err
+		return worldprotocol.CreateJoinTokenResponse{}, err
 	}
 	base := s.opt.LocalRelayURL
 	switch {
@@ -848,7 +837,7 @@ func (s *worldServerImpl) CreateJoinToken(ctx context.Context, req CreateJoinTok
 
 func (s *worldServerImpl) RevokeJoinToken(ctx context.Context, id string) error {
 	if id == "" {
-		return &InvalidAdminRequestError{errors.New("id is required")}
+		return &worldprotocol.InvalidAdminRequestError{Err: errors.New("id is required")}
 	}
 	db, err := s.getAdminDB(ctx)
 	if err != nil {
@@ -857,7 +846,7 @@ func (s *worldServerImpl) RevokeJoinToken(ctx context.Context, id string) error 
 	return revokeJoinToken(db, id)
 }
 
-func (s *worldServerImpl) GetACL(ctx context.Context) ([]ACLRule, error) {
+func (s *worldServerImpl) GetACL(ctx context.Context) ([]worldprotocol.ACLRule, error) {
 	db, err := s.getAdminDB(ctx)
 	if err != nil {
 		return nil, err
@@ -867,13 +856,13 @@ func (s *worldServerImpl) GetACL(ctx context.Context) ([]ACLRule, error) {
 
 const expectedACLRuleArray = "expected an ACL rule array"
 
-func (s *worldServerImpl) ReplaceACL(ctx context.Context, rules []ACLRule) error {
+func (s *worldServerImpl) ReplaceACL(ctx context.Context, rules []worldprotocol.ACLRule) error {
 	// 1. 校验提交的整份规则。
 	if rules == nil {
-		return &InvalidAdminRequestError{errors.New(expectedACLRuleArray)}
+		return &worldprotocol.InvalidAdminRequestError{Err: errors.New(expectedACLRuleArray)}
 	}
 	if err := validateACL(rules); err != nil {
-		return &InvalidAdminRequestError{err}
+		return &worldprotocol.InvalidAdminRequestError{Err: err}
 	}
 	// 2. 将规则副本交给控制面事件循环并等待保存结果。
 	result := make(chan error, 1)
@@ -893,7 +882,7 @@ func (s *worldServerImpl) getAdminDB(ctx context.Context) (*gorm.DB, error) {
 }
 
 func (s *worldServerImpl) handleCreateJoinToken(c *gin.Context) {
-	var req CreateJoinTokenRequest
+	var req worldprotocol.CreateJoinTokenRequest
 	if c.ShouldBindJSON(&req) != nil {
 		writeHTTPError(c, http.StatusBadRequest, "join token requires an owner and a future expires_at")
 		return
@@ -914,11 +903,11 @@ func (s *worldServerImpl) handleRevokeJoinToken(c *gin.Context) {
 
 func (s *worldServerImpl) handleListUsers(c *gin.Context) {
 	users, err := s.ListUsers(c.Request.Context())
-	writeAdminResponse(c, http.StatusOK, ListUsersResult{Users: users}, err)
+	writeAdminResponse(c, http.StatusOK, worldprotocol.ListUsersResult{Users: users}, err)
 }
 
 func (s *worldServerImpl) handleGetACLMatrix(c *gin.Context) {
-	var req GetACLMatrixRequest
+	var req worldprotocol.GetACLMatrixRequest
 	if c.ShouldBindJSON(&req) != nil {
 		writeHTTPError(c, http.StatusBadRequest, expectedACLRuleArray)
 		return
@@ -948,7 +937,7 @@ func (s *worldServerImpl) handleGetACL(c *gin.Context) {
 }
 
 func (s *worldServerImpl) handleReplaceACL(c *gin.Context) {
-	var rules []ACLRule
+	var rules []worldprotocol.ACLRule
 	if c.ShouldBindJSON(&rules) != nil {
 		writeHTTPError(c, http.StatusBadRequest, expectedACLRuleArray)
 		return

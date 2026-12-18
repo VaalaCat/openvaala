@@ -15,7 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
 // LoadOrCreateIdentity 从节点私有目录读取身份，首次启用时原子创建。
@@ -47,7 +47,7 @@ func LoadOrCreateIdentity(path string) (NodeIdentity, error) {
 		return NodeIdentity{}, err
 	}
 	id = NodeIdentity{
-		NodeID:      worldserver.GetNodeIDFromSignPublic(public),
+		NodeID:      worldprotocol.GetNodeIDFromSignPublic(public),
 		SignPublic:  public,
 		SignPrivate: private,
 		BoxPublic:   box.PublicKey().Bytes(),
@@ -114,7 +114,7 @@ func readIdentity(path string) (NodeIdentity, error) {
 func (id NodeIdentity) validateKeys() (*ecdh.PrivateKey, error) {
 	// 1. 从私钥种子核对完整签名密钥及节点标识。
 	if len(id.SignPrivate) != ed25519.PrivateKeySize || len(id.SignPublic) != ed25519.PublicKeySize ||
-		id.NodeID != worldserver.GetNodeIDFromSignPublic(id.SignPublic) {
+		id.NodeID != worldprotocol.GetNodeIDFromSignPublic(id.SignPublic) {
 		return nil, errors.New("invalid world signing identity")
 	}
 	derived := ed25519.NewKeyFromSeed(id.SignPrivate[:ed25519.SeedSize])
@@ -139,10 +139,10 @@ func (id NodeIdentity) Sign(message []byte) ([]byte, error) {
 }
 
 // RegisterNode 用节点身份向控制面注册，返回控制面确认的节点名和域。
-func RegisterNode(ctx context.Context, identity NodeIdentity, serverURL, nodeName, joinToken string) (worldserver.RegisterNodeResponse, error) {
-	var result worldserver.RegisterNodeResponse
-	req := worldserver.RegisterNodeRequest{NodeName: nodeName, JoinToken: joinToken, SignPublic: identity.SignPublic, BoxPublic: identity.BoxPublic}
-	signature, err := identity.Sign(worldserver.RegisterSignBytes(req))
+func RegisterNode(ctx context.Context, identity NodeIdentity, serverURL, nodeName, joinToken string) (worldprotocol.RegisterNodeResponse, error) {
+	var result worldprotocol.RegisterNodeResponse
+	req := worldprotocol.RegisterNodeRequest{NodeName: nodeName, JoinToken: joinToken, SignPublic: identity.SignPublic, BoxPublic: identity.BoxPublic}
+	signature, err := identity.Sign(worldprotocol.RegisterSignBytes(req))
 	if err != nil {
 		return result, err
 	}

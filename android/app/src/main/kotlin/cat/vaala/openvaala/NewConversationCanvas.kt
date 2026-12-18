@@ -1122,13 +1122,10 @@ private fun ImportExternalSessionSheet(
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(top = 6.dp)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(colors.quietFill)
-                                            .padding(10.dp),
+                                            .padding(top = 6.dp),
                                         verticalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
-                                        Text(preview!!.firstUserMessage, color = colors.ink, fontSize = 12.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        Text(preview!!.firstUserMessage, color = colors.secondaryInk, fontSize = 12.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                         if (preview!!.lastUserMessage != preview!!.firstUserMessage) {
                                             Text(preview!!.lastUserMessage, color = colors.secondaryInk, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                         }

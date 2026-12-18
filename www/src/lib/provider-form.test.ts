@@ -435,3 +435,20 @@ test("provider IDs and model groups use existing public rules", () => {
     ]
   )
 })
+
+test("saving a provider preserves both reasoning rejection keyword lists", () => {
+  for (const keywords of [undefined, ["cannot decode reasoning"]]) {
+    const original: ProviderConfig = {
+      id: "gateway",
+      base_url: "https://example.invalid",
+      api_key: "",
+      clear_reasoning_on_errors: ["-4003"],
+      models: { model: { clear_reasoning_on_errors: keywords } },
+    }
+    const draft = fromProviderConfig(original)
+    draft.baseURL = "https://other.example.invalid"
+    const saved = toProviderConfig(draft)
+    assert.deepEqual(saved.clear_reasoning_on_errors, ["-4003"])
+    assert.deepEqual(saved.models?.model?.clear_reasoning_on_errors, keywords)
+  }
+})

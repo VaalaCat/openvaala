@@ -115,6 +115,8 @@ type ServeRestartRequest struct{ ArchiveWorldServer bool }
 
 // outgoingFrame 是连接 writer 待写的帧，保存 World 设置的响应需要等待写出。
 type outgoingFrame struct {
+	// payload 是已编码并检查大小的浏览器事件。
+	payload []byte
 	message *runtimeprotocol.JSONRPCMessage
 	written chan struct{}
 }

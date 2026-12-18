@@ -22,7 +22,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/world"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/VaalaCat/openvaala/www"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -167,9 +167,9 @@ func TestWorldServeJoinTokenPublicURL(t *testing.T) {
 			})
 			base := "http://" + listen
 			waitWorldHTTP(t, base+"/world/v1/healthz")
-			var token worldserver.CreateJoinTokenResponse
+			var token worldprotocol.CreateJoinTokenResponse
 			worldCommandResult(t, path, &token, "token", "create", "--server", base, "--admin-token", adminToken, "--owner", "team")
-			got, err := worldserver.ParseJoinCode(token.Token)
+			got, err := worldprotocol.ParseJoinCode(token.Token)
 			want := tc.want
 			if want == "" {
 				want = base
@@ -387,17 +387,17 @@ func testWorldDelivery(t *testing.T, customDataDirectory bool) {
 	}
 	adminToken := cfg.World.Server.AdminToken
 	// 2. 用 CLI 签发入网码，在两个互相独立的用户目录下注册本机身份。
-	var ticket worldserver.CreateJoinTokenResponse
+	var ticket worldprotocol.CreateJoinTokenResponse
 	worldCommandResult(t, path, &ticket, "token", "create", "--owner", "team", "--tags", "a,b", "--ttl", "1h", "--reusable")
 	if !ticket.Reusable || !slices.Equal(ticket.Tags, []string{"a", "b"}) {
 		t.Fatalf("token flags were lost")
 	}
-	var tokens []worldserver.JoinTokenInfo
+	var tokens []worldprotocol.JoinTokenInfo
 	worldCommandResult(t, path, &tokens, "token", "ls", "--server", base, "--admin-token", adminToken)
 	if len(tokens) != 1 || tokens[0].ID != ticket.ID {
 		t.Fatalf("tokens = %+v", tokens)
 	}
-	var alice, bob worldserver.RegisterNodeResponse
+	var alice, bob worldprotocol.RegisterNodeResponse
 	worldCommandResult(t, path, &alice, "join", ticket.Token, "--name", "alice")
 	bobHome := t.TempDir()
 	bobListen := getFreeServeAddress(t)
@@ -549,16 +549,16 @@ func testWorldDelivery(t *testing.T, customDataDirectory bool) {
 	aclFile := filepath.Join(t.TempDir(), "acl.yaml")
 	writeTestFiles(t, map[string]string{aclFile: "- from: ['owner:*']\n  to: ['owner:*']\n  action: allow\n"})
 	worldCommandResult(t, path, nil, "acl", "set", "--file", aclFile)
-	var rules []worldserver.ACLRule
+	var rules []worldprotocol.ACLRule
 	worldCommandResult(t, path, &rules, "acl", "ls")
 	if len(rules) != 1 || rules[0].Action != "allow" {
 		t.Fatalf("acl = %+v", rules)
 	}
 	worldCommandResult(t, path, nil, "token", "revoke", ticket.ID)
 	worldCommandResult(t, path, nil, "node", "revoke", bob.NodeID)
-	var nodes []worldserver.NodeRecord
+	var nodes []worldprotocol.AdminNode
 	worldCommandResult(t, path, &nodes, "node", "ls")
-	if !slices.ContainsFunc(nodes, func(n worldserver.NodeRecord) bool { return n.NodeID == bob.NodeID && n.RevokedAt != 0 }) {
+	if !slices.ContainsFunc(nodes, func(n worldprotocol.AdminNode) bool { return n.NodeID == bob.NodeID && n.RevokedAt != 0 }) {
 		t.Fatalf("node revocation missing")
 	}
 	worldCommandResult(t, path, nil, "node", "revoke", "--owner", "team")
@@ -594,10 +594,10 @@ func waitWorldPeer(t *testing.T, path string, online bool) {
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		var result struct {
-			Peers []worldserver.DirectoryNode `json:"peers"`
+			Peers []worldprotocol.DirectoryNode `json:"peers"`
 		}
 		worldCommandResult(t, path, &result, "peers")
-		if slices.ContainsFunc(result.Peers, func(peer worldserver.DirectoryNode) bool { return peer.NodeName == "bob" && peer.Online == online }) {
+		if slices.ContainsFunc(result.Peers, func(peer worldprotocol.DirectoryNode) bool { return peer.NodeName == "bob" && peer.Online == online }) {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)

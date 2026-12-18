@@ -389,12 +389,21 @@ const (
 	HistoryReplace                             // 用新库中的历史替换旧页，并重置游标。
 )
 
+// SessionSyncing 在内容订阅失效时通知分页阅读器暂停翻页，直到下一份就绪快照。
+type SessionSyncing struct {
+	ConversationID defs.ConversationID
+	SessionID      defs.SessionID
+}
+
+func (*SessionSyncing) isClientEvent() {}
+
 // SessionSynced 由 Client 在一个会话完成同步时发出；之后的 ItemsSaved 紧接这个会话的 Items。
 type SessionSynced struct {
 	SessionID      defs.SessionID
 	ConversationID defs.ConversationID
 	HistoryAction  SessionHistoryAction
-	// External 表示历史来自外部会话，每次重新订阅都以本页替换旧页。
+	HistorySource  string
+	// External 表示当前驱动为外部 Agent，零轮交接时历史仍可来自原生会话。
 	External bool
 	// Restoring 时不读取历史，不移动旧游标。
 	Restoring    bool
@@ -542,6 +551,29 @@ type ClientMCPDisconnectRequested struct {
 	StreamID string
 }
 
+// BrowserEventReceived 由 Client 收到服务端转发的浏览器清屏或状态时发出。
+type BrowserEventReceived struct {
+	// AttachmentID 是接收事件的浏览器接入标识。
+	AttachmentID string
+	// Payload 是上游浏览器的原始 JSON 消息。
+	Payload json.RawMessage
+}
+
+// BrowserFrameReceived 由 Client 确认画面序号后发出，携带原始 JPEG。
+type BrowserFrameReceived struct {
+	AttachmentID string
+	Metadata     json.RawMessage
+	JPEG         []byte
+}
+
+// BrowserClosedEvent 由 Client 收到接入结束通知或无法确认画面时发出。
+type BrowserClosedEvent struct {
+	// AttachmentID 是已结束的浏览器接入标识。
+	AttachmentID string
+	// Reason 是服务端报告的结束原因。
+	Reason string
+}
+
 // TerminalOutput 由 Client 在收到 serve 的 terminal/output 通知时立即发出（不经同步暂存）：Data 是 TerminalID 这个终端新产生的一批输出，按产生顺序交付。
 type TerminalOutput struct {
 	TerminalID string
@@ -580,8 +612,11 @@ func (*ClientMCPConnectRequested) isClientEvent()    {}
 func (*ClientMCPMessageReceived) isClientEvent()     {}
 func (*ClientMCPDisconnectRequested) isClientEvent() {}
 
-func (*TerminalOutput) isClientEvent() {}
-func (*TerminalExited) isClientEvent() {}
+func (*BrowserEventReceived) isClientEvent() {}
+func (*BrowserFrameReceived) isClientEvent() {}
+func (*BrowserClosedEvent) isClientEvent()   {}
+func (*TerminalOutput) isClientEvent()       {}
+func (*TerminalExited) isClientEvent()       {}
 
 // ── Client 线上消息 ──
 
@@ -607,8 +642,18 @@ type wireMessage struct {
 	Error  *ResponseError  `json:"error"`
 }
 
+// pendingClientCall 保存本连接等待回复的请求方法和通道。
+type pendingClientCall struct {
+	method string
+	reply  chan *wireMessage
+}
+
 // notificationParams 汇集各通知可能带的字段，按通知名读取需要的部分。
 type notificationParams struct {
+	// AttachmentID 是浏览器事件所属的接入标识。
+	AttachmentID string `json:"attachment_id"`
+	// Payload 是 browser/event 携带的原始消息。
+	Payload        json.RawMessage              `json:"payload"`
 	Options        defs.ExternalOptions         `json:"options"`
 	Capabilities   defs.ExternalCapabilities    `json:"capabilities"`
 	Commands       []defs.ExternalCommand       `json:"commands"`
@@ -707,6 +752,19 @@ type notificationReceived struct {
 	message    *wireMessage
 }
 
+// browserFrameReceived 由连接读循环在确认图片时发出。
+type browserFrameReceived struct {
+	connection *clientConnection
+	frame      *BrowserFrameReceived
+}
+
+// browserStreamDisconnected 由连接读循环在已知流的画面无法确认时发出。
+type browserStreamDisconnected struct {
+	connection   *clientConnection
+	streamID     uint32
+	attachmentID string
+}
+
 // readingSubscriptionStarting 由同步任务在旧目标的退订完成、新订阅即将发出时交付。
 type readingSubscriptionStarting struct {
 	conversation *openedConversation
@@ -750,6 +808,8 @@ func (*connectionReady) isClientLoopInput()                {}
 func (*connectionFailed) isClientLoopInput()               {}
 func (*connectionLost) isClientLoopInput()                 {}
 func (*notificationReceived) isClientLoopInput()           {}
+func (*browserFrameReceived) isClientLoopInput()           {}
+func (*browserStreamDisconnected) isClientLoopInput()      {}
 func (*readingSubscriptionsReleased) isClientLoopInput()   {}
 func (*readingConversationOpened) isClientLoopInput()      {}
 func (*readingSubscriptionStarting) isClientLoopInput()    {}

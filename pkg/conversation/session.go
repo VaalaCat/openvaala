@@ -11,7 +11,6 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/agent"
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
-	"github.com/VaalaCat/openvaala/pkg/prompt"
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 )
@@ -87,7 +86,7 @@ func (c *conversationImpl) spawnAgent(ctx context.Context, source defs.Session, 
 		batch = selectForkHistory(history, limit)
 		if source.External != nil || definition.Type.IsExternal() {
 			if summary := renderChatHistorySummary(batch); summary != "" {
-				message.Message.Content = append([]*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: prompt.FormatChatHistorySummary(summary), IsContext: true}}}, message.Message.Content...)
+				message.Message.Content = append([]*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: summary, IsContext: true}}}, message.Message.Content...)
 			}
 			batch = nil
 		}
@@ -124,7 +123,7 @@ func (c *conversationImpl) spawnAgent(ctx context.Context, source defs.Session, 
 		err = external.waitForHistory(ctx)
 	}
 	if err == nil {
-		result.InputItemID, err = instance.HandleInput(ctx, &session.SessionInput{
+		result.InputItemID, err = c.submitSessionInput(ctx, newSessionRecord.ID, &session.SessionInput{
 			Mode: session.SessionInputModeNormal,
 			Item: message,
 		})
@@ -169,22 +168,18 @@ func (c *conversationImpl) notifyParent(config *conversationConfig, child defs.S
 	if child.SuppressFinishReport {
 		return
 	}
-	// 1. 取得或启动父 Session。
-	parent, _ := c.sessionRecords.Load(child.ParentSessionID)
-	instance, err := c.startSession(parent, nil)
-	// 2. 用子 Session 启动时那套配置的 sessionsCtx，以 steer 提交消息。
-	if err == nil {
-		_, err = instance.HandleInput(config.sessionsCtx, &session.SessionInput{
-			Mode: session.SessionInputModeSteer,
-			Item: message,
-		})
-	}
-	// 3. 通知失败且这套配置的 Session 还没停止时记警告；已经停止时直接丢弃消息。
-	if err != nil && config.sessionsCtx.Err() == nil {
-		telemetry.GetLogger(defs.ContextWithSessionCtxMeta(config.sessionsCtx,
-			defs.SessionCtxMeta{SessionID: child.ID, ParentSessionID: child.ParentSessionID})).
-			Warn("notify parent session failed", "error", err)
-	}
+	// 1. 事件转发继续排空子会话，不等待父会话接收。
+	c.pendingReports.Add(1)
+	c.tasks.Go(func() {
+		defer c.pendingReports.Add(-1)
+		_, err := c.submitSessionInput(config.sessionsCtx, child.ParentSessionID, &session.SessionInput{Mode: session.SessionInputModeSteer, Item: message})
+		// 2. 通知失败且这套配置的 Session 还没停止时记警告；已经停止时直接丢弃消息。
+		if err != nil && config.sessionsCtx.Err() == nil {
+			telemetry.GetLogger(defs.ContextWithSessionCtxMeta(config.sessionsCtx,
+				defs.SessionCtxMeta{SessionID: child.ID, ParentSessionID: child.ParentSessionID})).
+				Warn("notify parent session failed", "error", err)
+		}
+	})
 }
 
 // isDescendant target 是否为 source 的后代 Session，且不是 source 自身？
@@ -225,8 +220,17 @@ func IsSessionDescendant(source defs.SessionID, target defs.Session, lookup func
 	return false, nil
 }
 
-// isAllowedTarget target 是否为 source 可以发送消息的后代或直接父 Session？
-func (c *conversationImpl) isAllowedTarget(source defs.Session, target defs.SessionID) bool {
-	// 1. 检查 target 是否为后代或直接父 Session。
-	return c.isDescendant(source.ID, target) || (source.ParentSessionID != "" && source.ParentSessionID == target)
+// getTargetRelation 返回 source 相对 target 的身份；不在协作范围内时返回 false。
+func (c *conversationImpl) getTargetRelation(source, target defs.Session) (defs.AgentRelation, bool) {
+	// 1. 区分向后代、直接父方和同父的其他 Session 发信。
+	switch {
+	case c.isDescendant(source.ID, target.ID):
+		return defs.AgentRelationAncestor, true
+	case source.ParentSessionID != "" && source.ParentSessionID == target.ID:
+		return defs.AgentRelationChild, true
+	case source.ParentSessionID != "" && source.ParentSessionID == target.ParentSessionID && source.ID != target.ID:
+		return defs.AgentRelationSibling, true
+	default:
+		return "", false
+	}
 }

@@ -11,21 +11,21 @@ import (
 	"strings"
 	"time"
 
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
 // RemoteAccessTarget 是远程访问链接中公布的节点身份和拨号入口。
 type RemoteAccessTarget struct {
-	Name      string                  `json:"name,omitempty"`
-	Token     string                  `json:"-"`
-	Node      string                  `json:"node,omitempty"`
-	Domain    string                  `json:"domain,omitempty"`
-	PublicKey ed25519.PublicKey       `json:"public_key"`
-	Entries   worldserver.PeerEntries `json:"entries"`
+	Name      string                    `json:"name,omitempty"`
+	Token     string                    `json:"-"`
+	Node      string                    `json:"node,omitempty"`
+	Domain    string                    `json:"domain,omitempty"`
+	PublicKey ed25519.PublicKey         `json:"public_key"`
+	Entries   worldprotocol.PeerEntries `json:"entries"`
 }
 
 func (t RemoteAccessTarget) validate() error {
-	if (t.Node != "" && !nodeOrTargetPattern.MatchString(t.Node)) || (t.Domain != "" && !worldserver.IsValidDomain(t.Domain)) || len(t.PublicKey) != ed25519.PublicKeySize || !t.Entries.IsValid() {
+	if (t.Node != "" && !nodeOrTargetPattern.MatchString(t.Node)) || (t.Domain != "" && !worldprotocol.IsValidDomain(t.Domain)) || len(t.PublicKey) != ed25519.PublicKeySize || !t.Entries.IsValid() {
 		return errors.New("invalid world remote access target")
 	}
 	return nil
@@ -40,7 +40,7 @@ func (t RemoteAccessTarget) ConnectionTimeout() time.Duration {
 
 // ParseWebOrigin 读取 World 远程访问页面的 HTTP 或 HTTPS 来源。
 func ParseWebOrigin(raw string) (*url.URL, error) {
-	page, err := worldserver.ParseWorldBaseURL(raw, false)
+	page, err := worldprotocol.ParseWorldBaseURL(raw, false)
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +82,7 @@ func SelectRemoteAccessPage(webURL string, relays, direct []string) string {
 	var fallback, secureDirect string
 	for group, candidates := range [][]string{relays, direct} {
 		for _, raw := range candidates {
-			u, err := worldserver.ParseWorldBaseURL(raw, true)
+			u, err := worldprotocol.ParseWorldBaseURL(raw, true)
 			if err != nil {
 				continue
 			}

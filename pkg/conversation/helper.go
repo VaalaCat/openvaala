@@ -838,6 +838,11 @@ func renderChatHistorySummary(items []*defs.Item) string {
 	names := make(map[string]string)
 	for _, item := range items {
 		switch item.Kind {
+		case defs.ItemAgentChange:
+			if item.IsAgentHandoff() {
+				lines = []string{*item.AgentChange.HandoffSummary}
+				clear(names)
+			}
 		case defs.ItemMessage:
 			label := "User"
 			if item.ModelCallID != "" {

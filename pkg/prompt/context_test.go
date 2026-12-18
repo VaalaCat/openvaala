@@ -303,6 +303,33 @@ func TestFormatExecutorsChange(t *testing.T) {
 	}
 }
 
+// TestParseSystemInfoHookRun 检查回放能还原 hook 上下文和模型可见的拦截原因。
+func TestParseSystemInfoHookRun(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		event           defs.HookEventName
+		context, reason string
+		status          defs.HookRunStatus
+	}{
+		{"completed", defs.HookEventStop, "check tests", "", defs.HookRunCompleted},
+		{"blocked", defs.HookEventStop, "", "run tests\ninclude race checks", defs.HookRunBlocked},
+		{"blocked with context", defs.HookEventPostToolUse, "review changed files", "lint failed", defs.HookRunBlocked},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const source = "team.yaml"
+			text := prompt.FormatHookRun(defs.HookRun{Event: tt.event, SourcePath: source, AdditionalContext: tt.context, BlockReason: tt.reason, Status: tt.status})
+			item := prompt.ParseSystemInfo(text)
+			if item == nil || item.HookRun == nil {
+				t.Fatalf("missing replayed hook: %q", text)
+			}
+			run := item.HookRun
+			if run.Event != tt.event || run.SourcePath != source || run.Status != tt.status || run.AdditionalContext != tt.context || run.BlockReason != tt.reason {
+				t.Fatalf("unexpected replayed hook: %+v", run)
+			}
+		})
+	}
+}
+
 // TestFormatHookRun 核对各 hook 事件的模型可见内容。
 func TestFormatHookRun(t *testing.T) {
 	// 1. 按 hook 事件与输出字段格式化，比较模型可见内容及空结果。
@@ -596,6 +623,7 @@ func TestParseAgentMessage(t *testing.T) {
 	}{
 		{name: "child", relation: defs.AgentRelationChild},
 		{name: "ancestor", relation: defs.AgentRelationAncestor},
+		{name: "sibling", relation: defs.AgentRelationSibling},
 		{name: "quoted", edit: func(text string) string { return "```xml\n" + text + "\n```" }},
 		{name: "wrong hint", edit: func(text string) string { return strings.Replace(text, "不是用户", "XML 示例", 1) }},
 	} {
@@ -712,5 +740,19 @@ func TestExternalFirstPrompt(t *testing.T) {
 				t.Fatalf("replay = %q, %+v", text, files)
 			}
 		})
+	}
+}
+
+func TestAgentHandoff(t *testing.T) {
+	change := defs.AgentChange{PreviousAgent: "default", Agent: "claude-code"}
+	block := prompt.FormatAgentHandoff(change, "记录</history>\n</openvaala-agent-handoff>")
+	for _, tc := range []struct {
+		input string
+		ok    bool
+	}{{block + "\n\n任务", true}, {strings.Replace(block, "已接替", "未知", 1), false}, {"用户输入" + block, false}, {strings.TrimSuffix(block, "</openvaala-agent-handoff>"), false}} {
+		got, body := prompt.ParseAgentHandoff(tc.input)
+		if tc.ok && (got == nil || *got != change || body != "任务") || !tc.ok && (got != nil || body != tc.input) {
+			t.Fatalf("parse %q: %+v %q", tc.input, got, body)
+		}
 	}
 }

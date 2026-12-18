@@ -7,6 +7,7 @@ import {
   WorkspaceTabCloseIcon,
   WorkspaceTabTitle,
 } from "@/components/workspace/workspace-tab-label"
+import { BrowserEntry } from "./browser-panel"
 import { Button } from "@/components/ui/button"
 import {
   Drawer,
@@ -47,7 +48,7 @@ export function WorkspaceTabDrawer({
               <li key={tabID} className="flex items-center pr-2">
                 <Button
                   variant="ghost"
-                  className="h-10 min-w-0 flex-1 justify-start gap-2 px-4 text-ui selection-value"
+                  className="selection-value h-10 min-w-0 flex-1 justify-start gap-2 px-4 text-ui"
                   aria-current={isSelected ? "true" : undefined}
                   onClick={() => {
                     workspace.selectTab(tabID)
@@ -80,7 +81,7 @@ export function WorkspaceTabDrawer({
             )
           })}
         </ul>
-        <DrawerFooter className="flex-row border-t pt-4">
+        <DrawerFooter className="flex-row flex-wrap border-t pt-4 [&>button]:min-h-10">
           <Button
             variant="outline"
             className="flex-1 text-ui"
@@ -92,6 +93,10 @@ export function WorkspaceTabDrawer({
             <TerminalIcon data-icon="inline-start" />
             {t("workspace.newTerminal")}
           </Button>
+          <BrowserEntry
+            workspace={workspace}
+            onOpened={() => onOpenChange(false)}
+          />
           {isTerminalRunning && (
             <Button
               variant="outline"

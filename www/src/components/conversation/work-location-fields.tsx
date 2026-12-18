@@ -440,7 +440,6 @@ function ExecutorPicker({
             <ComboboxItem
               key={executor.id}
               value={executor}
-              className="text-table"
             >
               <ExecutorOptionDetails executor={executor} />
             </ComboboxItem>
@@ -626,14 +625,13 @@ function DirectoryField({
           <ComboboxList className="max-h-[min(--spacing(63),var(--available-height))] p-1">
             {recentChoices.length > 0 && (
               <ComboboxGroup>
-                <ComboboxLabel className="text-caption">
+                <ComboboxLabel>
                   {t("workLocation.recentDirectories")}
                 </ComboboxLabel>
                 {recentChoices.map((choice) => (
                   <ComboboxItem
                     key={choice.directory}
                     value={choice}
-                    className="text-table"
                   >
                     <OverflowTooltip
                       render={<span className="min-w-0 truncate" />}
@@ -652,7 +650,6 @@ function DirectoryField({
                 <ComboboxItem
                   key={choice.name}
                   value={choice}
-                  className="text-table"
                 >
                   <OverflowTooltip
                     render={<span className="min-w-0 truncate" />}

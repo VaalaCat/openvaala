@@ -12,20 +12,23 @@ import (
 type ItemKind string
 
 const (
-	ItemMessage           ItemKind = "message"
-	ItemReasoning         ItemKind = "reasoning"
-	ItemToolCall          ItemKind = "tool_call"
-	ItemToolResult        ItemKind = "tool_result"
-	ItemModelError        ItemKind = "model_error"
-	ItemContextSummary    ItemKind = "context_summary"
-	ItemSessionFork       ItemKind = "session_fork"
-	ItemModelChange       ItemKind = "model_change"
-	ItemExecutorsChange   ItemKind = "executors_change"
-	ItemSkillInstruction  ItemKind = "skill_instruction"
-	ItemAgentsInstruction ItemKind = "agents_instruction"
-	ItemMemoryIndex       ItemKind = "memory_index"
-	ItemClientInstruction ItemKind = "client_instruction"
-	ItemHookRun           ItemKind = "hook_run"
+	ItemMessage        ItemKind = "message"
+	ItemReasoning      ItemKind = "reasoning"
+	ItemToolCall       ItemKind = "tool_call"
+	ItemToolResult     ItemKind = "tool_result"
+	ItemModelError     ItemKind = "model_error"
+	ItemContextSummary ItemKind = "context_summary"
+	ItemSessionFork    ItemKind = "session_fork"
+	ItemAgentChange    ItemKind = "agent_change"
+	ItemModelChange    ItemKind = "model_change"
+	// ItemEncryptedReasoningRejected 由 Agent 在上游拒收旧思考块时写入，不含载荷。
+	ItemEncryptedReasoningRejected ItemKind = "encrypted_reasoning_rejected"
+	ItemExecutorsChange            ItemKind = "executors_change"
+	ItemSkillInstruction           ItemKind = "skill_instruction"
+	ItemAgentsInstruction          ItemKind = "agents_instruction"
+	ItemMemoryIndex                ItemKind = "memory_index"
+	ItemClientInstruction          ItemKind = "client_instruction"
+	ItemHookRun                    ItemKind = "hook_run"
 	// ItemTurnInterrupted 由 Turn 在以 interrupted 结束时写在本轮最后；没有载荷，TurnID 说明是哪一轮。
 	ItemTurnInterrupted ItemKind = "turn_interrupted"
 	// ItemModelCallResult 由 Turn 在无可挂载输出时写入，仅供日志判断调用是否完整结束。
@@ -61,6 +64,7 @@ type Item struct {
 	ModelError        *ModelError        `json:"model_error,omitempty"`
 	ContextSummary    *ContextSummary    `json:"context_summary,omitempty"`
 	SessionFork       *SessionFork       `json:"session_fork,omitempty"`
+	AgentChange       *AgentChange       `json:"agent_change,omitempty"`
 	ModelChange       *ModelChange       `json:"model_change,omitempty"`
 	ExecutorsChange   *ExecutorsChange   `json:"executors_change,omitempty"`
 	SkillInstruction  *SkillInstruction  `json:"skill_instruction,omitempty"`
@@ -161,7 +165,7 @@ func (item *Item) ValidateContextItem() error {
 		// 载荷已由 ValidateKindPayload 检查。
 	case ItemReasoning, ItemToolCall, ItemToolResult, ItemModelError:
 		return fmt.Errorf("context item kind %q requires a model call", item.Kind)
-	case ItemContextSummary, ItemSessionFork, ItemModelChange, ItemExecutorsChange, ItemTurnInterrupted:
+	case ItemContextSummary, ItemSessionFork, ItemAgentChange, ItemModelChange, ItemEncryptedReasoningRejected, ItemExecutorsChange, ItemTurnInterrupted:
 		return fmt.Errorf("context item kind %q is written by the runtime", item.Kind)
 	default:
 		return fmt.Errorf("unknown context item kind %q", item.Kind)
@@ -371,6 +375,18 @@ func (item *Item) ValidateSessionFork() error {
 		return fmt.Errorf("session fork continuation requires a source conversation and an end ordinal above 1")
 	}
 	return nil
+}
+
+// AgentChange 标出首轮输入前的交接；非空指针表示从这一条重建模型上下文。
+type AgentChange struct {
+	PreviousAgent  string  `json:"previous_agent"`
+	Agent          string  `json:"agent"`
+	HandoffSummary *string `json:"handoff_summary,omitempty"`
+}
+
+// IsAgentHandoff 这条记录是否开始了新的模型上下文？
+func (item *Item) IsAgentHandoff() bool {
+	return item.Kind == ItemAgentChange && item.AgentChange != nil && item.AgentChange.HandoffSummary != nil
 }
 
 // ModelChange 由 Turn 在本轮模型和上一轮不同时写在本轮输入之前：作为提示发给模型，它之前的推理不再发送。

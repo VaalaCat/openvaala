@@ -62,14 +62,18 @@ import type {
   ModelSelection,
 } from "@/lib/api/protocol.gen"
 import { agentCatalogOptions } from "@/lib/query/agent-settings"
-import { modelListOptions } from "@/lib/query/model"
+import {
+  modelListOptions,
+  getSessionModelChoices,
+  type SessionModelChoice,
+} from "@/lib/query/model"
 import { shouldShowLoadError } from "@/lib/rpc-error"
 import { cn, formatModelRef } from "@/lib/utils"
 
 // ModelGroup 是一个 Provider 的模型，按 model/list 里首次出现的顺序
 interface ModelGroup {
   value: string
-  items: ModelDefinition[]
+  items: SessionModelChoice[]
 }
 
 // 选模型和推理强度：模型按 Provider 分组、可搜索；选中的模型支持推理强度时旁边多一个强度选择框。
@@ -80,6 +84,8 @@ export function ModelPicker({
   value,
   onChange,
   scope,
+  catalogScope,
+  running,
   externalOptions,
   onOption,
   onRefreshOptions,
@@ -89,6 +95,8 @@ export function ModelPicker({
   disabled = false,
 }: {
   scope?: ListModelsParams
+  catalogScope?: Pick<ListModelsParams, "executor_id" | "cwd">
+  running?: boolean
   externalOptions?: ExternalOptions
   onOption?(option: ExternalOptionSelection): void
   onRefreshOptions?(): void
@@ -96,7 +104,7 @@ export function ModelPicker({
   disabled?: boolean
   agentName?: string
   value?: ModelSelection
-  onChange(selection: ModelSelection): void
+  onChange(selection: ModelSelection, agentName?: string): void
   // 顶栏用 ghost，表单里用 outline；浮层跟着分别右对齐、左对齐
   variant?: "ghost" | "outline"
   showReasoningEffort?: boolean
@@ -115,6 +123,10 @@ export function ModelPicker({
     enabled: agentName !== undefined,
   })
   const agents = useQuery(agentCatalogOptions(connection))
+  const catalog = useQuery({
+    ...modelListOptions(connection, "", catalogScope),
+    enabled: !!catalogScope && !!agentName && (compactOpen || modelOpen),
+  })
   const externalAgent = (name?: string) =>
     agents.data?.agents?.find(
       (agent) => agent.type !== "native" && agent.name === name
@@ -129,10 +141,16 @@ export function ModelPicker({
     setEffortOpen(false)
     setSearch("")
   }
-  const definitions = useMemo(
-    () => (modelData?.models ?? []).flatMap((model) => (model ? [model] : [])),
-    [modelData]
-  )
+  const definitions = useMemo<SessionModelChoice[]>(() => {
+    const live = (modelData?.models ?? []).filter((model) => !!model)
+    if (!catalogScope || !agentName || !agents.data) return live
+    return getSessionModelChoices(
+      agentName,
+      agents.data.agents,
+      live,
+      (catalog.data?.models ?? []).filter((model) => !!model)
+    )
+  }, [modelData, catalogScope, agentName, agents.data, catalog.data])
   const groups = useMemo(
     () => groupModelsByProvider(definitions),
     [definitions]
@@ -149,9 +167,33 @@ export function ModelPicker({
     externalOptions?.model?.current_value
       ? { ...requestedRef, model_id: externalOptions.model.current_value }
       : requestedRef
-  const selected = definitions.find((model) =>
+  const isSelected = (model: SessionModelChoice) =>
+    (!model.agentName || model.agentName === agentName) &&
     isSameModel(model.ref, selectedRef)
-  )
+  const selected = definitions.find(isSelected)
+  // 当前会话执行期间只锁定跨 Agent 的候选，保留原来的模型和选项操作。
+  const isBlocked = (model: SessionModelChoice) =>
+    !!running && model.agentName !== agentName
+  function chooseModel(model: SessionModelChoice) {
+    // 1. 桌面和手机按相同规则提交模型，跨 Agent 先关掉选择面板。
+    if (selectionDisabled || isBlocked(model)) return
+    if (model.agentName && model.agentName !== agentName) {
+      setCompactOpen(false)
+      setModelOpen(false)
+      setSearch("")
+    }
+    onChange(
+      {
+        ref: model.ref,
+        reasoning_effort:
+          value?.reasoning_effort &&
+          model.reasoning_efforts?.includes(value.reasoning_effort)
+            ? value.reasoning_effort
+            : undefined,
+      },
+      model.agentName
+    )
+  }
   const thought = externalOptions?.thought
   const effort =
     thought?.current_value ??
@@ -241,7 +283,7 @@ export function ModelPicker({
         }
       >
         <SelectTrigger
-          className="model-selection-value w-full text-ui"
+          className="model-selection-value w-full"
           aria-label={group.label}
         >
           <SelectValue className="text-table">
@@ -254,7 +296,7 @@ export function ModelPicker({
             <SelectItem
               key={o.value}
               value={o.value}
-              className="model-selection-option text-table"
+              className="model-selection-option"
             >
               {o.label}
             </SelectItem>
@@ -306,7 +348,13 @@ export function ModelPicker({
       .map((group) => ({
         ...group,
         items: group.items.filter((model) =>
-          (getModelName(model) + " " + formatModelRef(model.ref))
+          (
+            getModelName(model) +
+            " " +
+            formatModelRef(model.ref) +
+            " " +
+            (model.agentName ?? "")
+          )
             .toLowerCase()
             .includes(search.trim().toLowerCase())
         ),
@@ -397,6 +445,11 @@ export function ModelPicker({
               ))}
             </ToggleGroup>
           )}
+          {running && (
+            <p className="px-2 text-caption color-muted">
+              {t("sessionAgent.running")}
+            </p>
+          )}
           {models.isError && shouldShowLoadError(models.error) && (
             <RequestError
               error={models.error}
@@ -428,20 +481,9 @@ export function ModelPicker({
                     type="button"
                     variant="ghost"
                     className="model-selection-option w-full min-w-0 justify-start px-2 text-table"
-                    aria-pressed={isSameModel(model.ref, selectedRef)}
-                    disabled={selectionDisabled}
-                    onClick={() =>
-                      onChange({
-                        ref: model.ref,
-                        reasoning_effort:
-                          value?.reasoning_effort &&
-                          model.reasoning_efforts?.includes(
-                            value.reasoning_effort
-                          )
-                            ? value.reasoning_effort
-                            : undefined,
-                      })
-                    }
+                    aria-pressed={isSelected(model)}
+                    disabled={selectionDisabled || isBlocked(model)}
+                    onClick={() => chooseModel(model)}
                   >
                     <OverflowTooltip
                       render={
@@ -459,9 +501,7 @@ export function ModelPicker({
                     )}
                     <CheckIcon
                       aria-hidden
-                      className={cn(
-                        !isSameModel(model.ref, selectedRef) && "invisible"
-                      )}
+                      className={cn(!isSelected(model) && "invisible")}
                     />
                   </Button>
                 ))}
@@ -520,7 +560,7 @@ export function ModelPicker({
   }
   return (
     <div className="flex min-w-0 items-center">
-      <Combobox<ModelDefinition>
+      <Combobox<SessionModelChoice>
         disabled={selectionDisabled}
         open={modelOpen && !selectionDisabled}
         onOpenChange={(open) => {
@@ -530,20 +570,21 @@ export function ModelPicker({
         items={groups}
         value={selected ?? null}
         onValueChange={(model) => {
-          if (!model || selectionDisabled) return
-          onChange({
-            ref: model.ref,
-            reasoning_effort:
-              value?.reasoning_effort &&
-              model.reasoning_efforts?.includes(value.reasoning_effort)
-                ? value.reasoning_effort
-                : undefined,
-          })
+          if (model) chooseModel(model)
         }}
         itemToStringLabel={getModelName}
-        isItemEqualToValue={(model, other) => isSameModel(model.ref, other.ref)}
+        isItemEqualToValue={(model, other) =>
+          model.agentName === other.agentName &&
+          isSameModel(model.ref, other.ref)
+        }
         filter={(model, query) =>
-          (getModelName(model) + " " + formatModelRef(model.ref))
+          (
+            getModelName(model) +
+            " " +
+            formatModelRef(model.ref) +
+            " " +
+            (model.agentName ?? "")
+          )
             .toLowerCase()
             .includes(query.trim().toLowerCase())
         }
@@ -585,6 +626,11 @@ export function ModelPicker({
               />
             )}
           </ComboboxInput>
+          {running && (
+            <p className="px-2 text-caption color-muted">
+              {t("sessionAgent.running")}
+            </p>
+          )}
           {models.isError && shouldShowLoadError(models.error) && (
             <RequestError
               error={models.error}
@@ -609,18 +655,19 @@ export function ModelPicker({
                 <OverflowTooltip
                   data-slot="combobox-label"
                   render={
-                    <ComboboxLabel className="min-w-0 truncate text-caption" />
+                    <ComboboxLabel className="min-w-0 truncate" />
                   }
                 >
                   {groupIcon(group)}
                   {group.value}
                 </OverflowTooltip>
                 <ComboboxCollection>
-                  {(model: ModelDefinition) => (
+                  {(model: SessionModelChoice) => (
                     <ComboboxItem
                       key={model.ref.model_id}
                       value={model}
-                      className="model-selection-option popup-search-option h-8 min-w-0 py-1 text-table"
+                      disabled={isBlocked(model)}
+                      className="model-selection-option popup-search-option h-8 min-w-0 py-1"
                     >
                       <OverflowTooltip
                         render={<span className="min-w-0 flex-1 truncate" />}
@@ -680,7 +727,7 @@ export function ModelPicker({
                   effort: effort || t("modelPicker.defaultEffort"),
                 })}
                 className={cn(
-                  "model-selection-value shrink-0 text-ui transition-colors",
+                  "model-selection-value shrink-0 transition-colors",
                   variant === "ghost"
                     ? "w-auto border-transparent px-1 hover:bg-muted aria-expanded:bg-muted dark:bg-transparent dark:hover:bg-muted/50"
                     : "w-28"
@@ -696,7 +743,7 @@ export function ModelPicker({
                     <SelectItem
                       key={each}
                       value={each}
-                      className="model-selection-option text-table"
+                      className="model-selection-option"
                     >
                       {label}
                     </SelectItem>
@@ -727,12 +774,18 @@ function isSameModel(ref: ModelRef, other: ModelRef | undefined): boolean {
 }
 
 // 按 Provider 首次出现的顺序分组
-function groupModelsByProvider(models: ModelDefinition[]): ModelGroup[] {
+function groupModelsByProvider(models: SessionModelChoice[]): ModelGroup[] {
   const groups: ModelGroup[] = []
   for (const model of models) {
-    const group = groups.find((each) => each.value === model.ref.provider_id)
+    const value =
+      model.agentName &&
+      model.agentName !== "default" &&
+      model.agentName !== model.ref.provider_id
+        ? `${model.agentName} / ${model.ref.provider_id}`
+        : model.ref.provider_id
+    const group = groups.find((each) => each.value === value)
     if (group) group.items.push(model)
-    else groups.push({ value: model.ref.provider_id, items: [model] })
+    else groups.push({ value, items: [model] })
   }
   return groups
 }

@@ -46,7 +46,6 @@ export function ThemeSwitcher({
             const { labelKey, icon: Icon } = themes[value]
             return (
               <DropdownMenuRadioItem
-                className="text-ui"
                 key={value}
                 value={value}
                 closeOnClick

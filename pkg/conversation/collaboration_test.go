@@ -2,6 +2,7 @@ package conversation
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -36,7 +37,7 @@ func TestConversationWaitAgent(t *testing.T) {
 				t.Fatal(result)
 			}
 			next.reply <- modelResponse{text: "ok"}
-			if done, _ := h.waitTurnFinished(t, id); !slices.Contains(done.InputItemIDs, steer) {
+			if done, _ := h.waitTurnFinished(t, id); !slices.Contains(defs.GetItemIDs(done.InputItems), steer) {
 				t.Fatal(done)
 			}
 		}},
@@ -111,7 +112,7 @@ func TestConversationWaitAgent(t *testing.T) {
 					t.Fatalf("notification not in next request: %s", requestJSON(next))
 				}
 				next.reply <- modelResponse{text: "done"}
-				if finished, _ := h.waitTurnFinished(t, id); finished.Status != defs.TurnStatusCompleted || len(finished.InputItemIDs) != 2 {
+				if finished, _ := h.waitTurnFinished(t, id); finished.Status != defs.TurnStatusCompleted || len(finished.InputItems) != 2 {
 					t.Fatalf("finished=%+v", finished)
 				}
 			},
@@ -129,7 +130,7 @@ func TestConversationWaitAgent(t *testing.T) {
 					t.Fatalf("wait=%+v request=%s", waited, requestJSON(next))
 				}
 				next.reply <- modelResponse{text: "ok"}
-				if finished, _ := h.waitTurnFinished(t, id); !slices.Contains(finished.InputItemIDs, steer) {
+				if finished, _ := h.waitTurnFinished(t, id); !slices.Contains(defs.GetItemIDs(finished.InputItems), steer) {
 					t.Fatalf("steer not read by waiting Turn: %+v", finished)
 				}
 			},
@@ -449,7 +450,7 @@ func TestConversationSendMessageModel(t *testing.T) {
 	}
 }
 
-// TestConversationCollaborationScope 检查谁能给谁发消息、中断谁，以及 list_agents 列出的后代。
+// TestConversationCollaborationScope 检查谁能给谁发消息、中断谁，以及 list_agents 列出的后代和兄弟。
 func TestConversationCollaborationScope(t *testing.T) {
 	// 1. 创建两个直接子 Session 和一个孙 Session。
 	store := openConversationDAO(t)
@@ -477,83 +478,108 @@ func TestConversationCollaborationScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 2. 检查不同父子关系下能否发消息和中断。
+	// 2. 检查普通消息、插队消息和模型选择的权限。
 	for _, tt := range []struct {
 		name           string
 		source, target defs.SessionID
+		mode           session.SessionInputMode
+		model, effort  string
 		allowed        bool
 	}{
-		{
-			name:    "parent_to_child",
-			source:  h.c.GetRootSessionID(),
-			target:  a,
-			allowed: true,
-		},
-		{
-			name:    "root_to_grandchild",
-			source:  h.c.GetRootSessionID(),
-			target:  grandchild,
-			allowed: true,
-		},
-		{
-			name:    "child_to_direct_parent",
-			source:  a,
-			target:  h.c.GetRootSessionID(),
-			allowed: true,
-		},
-		{
-			name:   "grandchild_to_root",
-			source: grandchild,
-			target: h.c.GetRootSessionID(),
-		},
-		{
-			name:   "sibling",
-			source: a,
-			target: b,
-		},
-		{
-			name:   "self",
-			source: a,
-			target: a,
-		},
-		{
-			name:   "unknown",
-			source: a,
-			target: "unknown",
-		},
+		{name: "parent_to_child", source: root.ID, target: a, allowed: true},
+		{name: "root_to_grandchild", source: root.ID, target: grandchild, mode: session.SessionInputModeInterrupt, allowed: true},
+		{name: "child_to_direct_parent", source: a, target: root.ID, allowed: true},
+		{name: "parent_interrupt_denied", source: a, target: root.ID, mode: session.SessionInputModeInterrupt},
+		{name: "sibling_normal", source: a, target: b, mode: session.SessionInputModeNormal, allowed: true},
+		{name: "sibling_steer", source: b, target: a, mode: session.SessionInputModeSteer, allowed: true},
+		{name: "sibling_interrupt", source: a, target: b, mode: session.SessionInputModeInterrupt},
+		{name: "sibling_model", source: a, target: b, model: "test/other"},
+		{name: "sibling_effort", source: a, target: b, effort: "high"},
+		{name: "uncle_to_nephew", source: b, target: grandchild},
+		{name: "nephew_to_uncle", source: grandchild, target: b},
+		{name: "grandchild_to_root", source: grandchild, target: root.ID},
+		{name: "self", source: a, target: a},
+		{name: "unknown", source: a, target: "unknown"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			source := h.record(t, tt.source)
-			_, err := h.impl().sendMessage(t.Context(), source, &SendMessageParam{
-				SessionID: tt.target,
-				Mode:      session.SessionInputModeNormal,
-				Message:   "hello",
-			})
-			if (err == nil) != tt.allowed {
+			_, err := h.c.SendMessage(t.Context(), tt.source, &SendMessageParam{SessionID: tt.target, Message: "hello", Mode: tt.mode, Model: tt.model, ReasoningEffort: tt.effort})
+			if tt.allowed && err != nil || !tt.allowed && !errors.Is(err, ErrSendPermissionDenied) {
 				t.Fatalf("send=%v, allowed %v", err, tt.allowed)
-			}
-			if tt.target == h.c.GetRootSessionID() {
-				return
-			}
-			_, err = h.impl().interruptAgent(t.Context(), source, tt.target)
-			if (err == nil) != tt.allowed {
-				t.Fatalf("interrupt=%v, allowed %v", err, tt.allowed)
 			}
 		})
 	}
-	// 3. 查询根 Session 的全部后代，检查排序和运行状态；没有后代的 Session 查到空列表。
-	listed, err := h.c.ListAgents(t.Context(), root.ID, &ListAgentsParam{})
-	agents := listed.Agents
-	if err != nil || len(agents) != 3 || !slices.IsSortedFunc(agents, func(x, y SessionInfo) int { return strings.Compare(string(x.Session.ID), string(y.Session.ID)) }) {
-		t.Fatalf("agents=%+v %v", agents, err)
-	}
-	for _, agent := range agents {
-		if agent.Status.State == session.SessionStateStopped {
-			t.Fatalf("running agent reported stopped: %+v", agent)
+	// 3. 检查每个来源可见的会话、排序和运行状态。
+	for _, tt := range []struct {
+		source defs.SessionID
+		want   []defs.SessionID
+	}{
+		{root.ID, []defs.SessionID{a, b, grandchild}},
+		{a, []defs.SessionID{b, grandchild}},
+		{b, []defs.SessionID{a}},
+		{grandchild, nil},
+	} {
+		listed, err := h.c.ListAgents(t.Context(), tt.source, &ListAgentsParam{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []defs.SessionID
+		for _, agent := range listed.Agents {
+			if agent.Status.State == session.SessionStateStopped {
+				t.Fatalf("running agent reported stopped: %+v", agent)
+			}
+			got = append(got, agent.Session.ID)
+		}
+		slices.Sort(tt.want)
+		if !slices.Equal(got, tt.want) {
+			t.Fatalf("list_agents(%s)=%v, want %v", tt.source, got, tt.want)
 		}
 	}
-	if agents, err := h.c.ListAgents(t.Context(), b, &ListAgentsParam{}); err != nil || len(agents.Agents) != 0 {
-		t.Fatalf("leaf agents=%+v %v", agents, err)
+	// 4. 只有后代允许中断和读取历史。
+	for _, tt := range []struct {
+		source, target defs.SessionID
+		allowed        bool
+	}{{root.ID, a, true}, {root.ID, grandchild, true}, {a, b, false}, {a, root.ID, false}, {a, a, false}, {b, grandchild, false}} {
+		if _, err := h.c.StopAgent(t.Context(), tt.source, tt.target); (err == nil) != tt.allowed {
+			t.Fatalf("stop(%s,%s)=%v", tt.source, tt.target, err)
+		}
+		if _, err := h.c.ReadSessionHistory(t.Context(), tt.source, &SessionHistoryParam{SessionID: tt.target}); (err == nil) != tt.allowed {
+			t.Fatalf("history(%s,%s)=%v", tt.source, tt.target, err)
+		}
+	}
+}
+
+// TestConversationAgentMessageRelation 检查收件方保存的来信身份。
+func TestConversationAgentMessageRelation(t *testing.T) {
+	// 1. 打开含两个空闲子任务的对话。
+	store := openConversationDAO(t)
+	model := newConversationModel(t)
+	created := createTestConversation(t, store, model)
+	root := created.GetRootSessionID()
+	a := saveHistoricalAgent(t, store, created.GetID(), root, "A", nil)
+	b := saveHistoricalAgent(t, store, created.GetID(), root, "B", nil)
+	c, err := reopenTestConversation(t, created, conversationOpt(store, model))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := startTestConversation(t, store, model, c)
+	// 2. 每个收件方收到一封信，核对发送者和相对身份。
+	for _, tt := range []struct {
+		source, target defs.SessionID
+		relation       defs.AgentRelation
+	}{{root, a, defs.AgentRelationAncestor}, {a, b, defs.AgentRelationSibling}, {b, root, defs.AgentRelationChild}} {
+		t.Run(string(tt.relation), func(t *testing.T) {
+			id, err := h.c.SendMessage(t.Context(), tt.source, &SendMessageParam{SessionID: tt.target, Message: "hello"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			receiveSessionRequest(t, model, tt.target)
+			items := listSessionItems(t, store, c.GetID(), tt.target)
+			if !slices.ContainsFunc(items, func(item *defs.Item) bool {
+				return item.ID == id && item.Message.From.ID == string(tt.source) && item.Message.AgentSender.Relation == tt.relation
+			}) {
+				t.Fatalf("missing %s message %s from %s", tt.relation, id, tt.source)
+			}
+		})
 	}
 }
 

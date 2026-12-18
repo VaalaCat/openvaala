@@ -631,3 +631,53 @@ func TestModelRequestHistoryCutoff(t *testing.T) {
 		})
 	}
 }
+
+// TestDropReasoningBeforeReset 检查历史和请求末项按最后一个重置标记清理旧思考。
+func TestDropReasoningBeforeReset(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		changesFirst bool
+		through      defs.ItemID
+		want         []defs.ItemID
+	}{
+		{"rejection after model change", true, "new", []defs.ItemID{"change", "reset", "new"}},
+		{"model change after rejection", false, "new", []defs.ItemID{"reset", "change", "new"}},
+		{"checkpoint through rejection", true, "reset", []defs.ItemID{"change", "reset"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			query, mutation, _ := openDAO(t)
+			conv, sid := defs.NewConversationID(), defs.NewSessionID()
+			turn := defs.TurnID("turn")
+			reasoning := func(id defs.ItemID) *defs.Item {
+				item := (historyEntry{id: id, turn: turn, reasoning: true}).item()
+				item.ModelCallID = defs.ModelCallID(id)
+				return item
+			}
+			failed := &defs.Item{ID: "error", TurnID: turn, Kind: defs.ItemModelError, ModelCallID: "failed", ModelError: &defs.ModelError{Code: "invalid_encrypted_content"}}
+			change := (historyEntry{id: "change", turn: turn, change: true}).item()
+			reset := &defs.Item{ID: "reset", TurnID: turn, Kind: defs.ItemEncryptedReasoningRejected}
+			items := []*defs.Item{reasoning("old"), failed, reset, reasoning("middle"), change, reasoning("new")}
+			if tt.changesFirst {
+				items = []*defs.Item{reasoning("old"), change, reasoning("middle"), failed, reset, reasoning("new")}
+			}
+			cp := &defs.TurnCheckpoint{TurnID: turn, Step: 1, Phase: defs.TurnCheckpointPhaseRequest, Request: &defs.TurnRequestCheckpoint{Purpose: defs.ModelCallPurposeConversation, ModelCallID: "retry", ModelCallThroughItemID: tt.through}}
+			if err := mutation.AppendTurnCheckpoint(t.Context(), conv, sid, cp); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := mutation.AppendItems(t.Context(), conv, sid, items...); err != nil {
+				t.Fatal(err)
+			}
+			got, err := query.GetModelRequestHistory(t.Context(), conv, sid, cp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ids []defs.ItemID
+			for _, item := range got {
+				ids = append(ids, item.ID)
+			}
+			if !slices.Equal(ids, tt.want) {
+				t.Fatalf("request history = %v, want %v", ids, tt.want)
+			}
+		})
+	}
+}

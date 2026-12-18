@@ -53,7 +53,6 @@ export function SessionMenu({
       >
         <ContextMenuGroup>
           <ContextMenuItem
-            className="text-ui"
             disabled={action.isPending}
             onClick={() => action.mutate(false)}
           >
@@ -62,7 +61,6 @@ export function SessionMenu({
           </ContextMenuItem>
           {session.parent_session_id && (
             <ContextMenuItem
-              className="text-ui"
               disabled={action.isPending}
               onClick={() => action.mutate(true)}
             >

@@ -14,6 +14,7 @@ import {
   setActiveServerURL,
   syncWorldServerTarget,
   takeTokenFromHash,
+  testServerConnection,
   upsertServer,
 } from "./servers"
 
@@ -496,4 +497,35 @@ test("a new link updates a World profile by public key and preserves its custom 
     assert.equal($servers.get()[0].name, "My studio")
     assert.equal($servers.get()[0].token, token)
   }
+})
+
+test("standalone connection tests dial the entered address and token directly", async (t) => {
+  // 1. 记录临时 WebSocket 地址，未回复的握手按测试时限结束。
+  const original = globalThis.WebSocket
+  const addresses: string[] = []
+  class Socket {
+    constructor(url: string) {
+      addresses.push(url)
+    }
+    close() {}
+  }
+  Object.defineProperty(globalThis, "WebSocket", {
+    configurable: true,
+    value: Socket,
+  })
+  t.after(() => {
+    Object.defineProperty(globalThis, "WebSocket", {
+      configurable: true,
+      value: original,
+    })
+  })
+  const entry = parseServerInput("ws://new.example", "new token")
+  assert.ok(entry.ok)
+  assert.deepEqual(await testServerConnection(entry, 1), {
+    ok: false,
+    reason: "timeout",
+  })
+  assert.deepEqual(addresses, [
+    "ws://new.example/api/v1/openvaala?token=new%20token",
+  ])
 })

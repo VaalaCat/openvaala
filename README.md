@@ -31,7 +31,7 @@ OpenVaala runs on Linux and macOS (amd64 and arm64).
 
   ```bash
   go install github.com/VaalaCat/openvaala/cmd/openvaala@latest
-  go install github.com/VaalaCat/openvaala/cmd/openvaala-desktop@latest
+  go install github.com/VaalaCat/openvaala/cmd/openvaala-app@latest
   ```
 
 - **From source** — `script/build.sh` builds the CLI with the web UI (Go 1.27.3+, Node.js 24+, pnpm); `script/build-desktop.sh` builds the desktop app.

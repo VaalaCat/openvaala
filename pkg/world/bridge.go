@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
-	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
 const (
@@ -157,13 +157,13 @@ func (b *worldBridge) run(ctx context.Context, input io.ReadCloser, output io.Wr
 
 func (b *worldBridge) startNode(ctx context.Context, id json.RawMessage) error {
 	result := struct {
-		ProtocolVersion int                            `json:"protocol_version"`
-		NodeAddr        string                         `json:"node_addr"`
-		DefaultTarget   string                         `json:"default_target"`
-		Targets         []worldserver.AdvertisedTarget `json:"targets"`
+		ProtocolVersion int                              `json:"protocol_version"`
+		NodeAddr        string                           `json:"node_addr"`
+		DefaultTarget   string                           `json:"default_target"`
+		Targets         []worldprotocol.AdvertisedTarget `json:"targets"`
 	}{
 		bridgeProtocolVersion, b.node.address.String(), b.node.opt.DefaultTarget,
-		append([]worldserver.AdvertisedTarget{}, b.node.opt.AdvertiseTargets...),
+		append([]worldprotocol.AdvertisedTarget{}, b.node.opt.AdvertiseTargets...),
 	}
 	if err := b.write(ctx, bridgeResponse{Version: "2.0", ID: id, Result: result}, true); err != nil {
 		return err

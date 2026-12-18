@@ -241,3 +241,70 @@ func TestClientRPCLogKeepsTurnTerminal(t *testing.T) {
 		})
 	}
 }
+
+// TestClientBrowserRPCLog 检查高频浏览器收发不进日志，控制请求与关闭通知仍可查阅。
+func TestClientBrowserRPCLog(t *testing.T) {
+	// 1. 让服务端在收到浏览器输入后连续发送画面和关闭通知。
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client, _ := startProtocolClient(t, runtimeclient.ClientOpt{RPCFrameCapacity: 32}, func(ctx context.Context, conn *websocket.Conn, request runtimeprotocol.JSONRPCRequest) bool {
+		if request.Method == "browser/attach" {
+			reply, _ := json.Marshal(runtimeprotocol.JSONRPCMessage{ID: request.ID, Result: runtimeprotocol.BrowserAttachResult{AttachmentID: "a", StreamID: 1}})
+			if err := conn.Write(ctx, websocket.MessageText, reply); err != nil {
+				t.Error(err)
+			}
+			frame, err := runtimeprotocol.EncodeBrowserFrame(1, runtimeprotocol.BrowserFrameMetadata{Seq: 1}, []byte{255, 216, 255, 217})
+			if err != nil {
+				t.Error(err)
+			}
+			if err := conn.Write(ctx, websocket.MessageBinary, frame); err != nil {
+				t.Error(err)
+			}
+			return true
+		}
+		if request.Method != "browser/send" {
+			return false
+		}
+		if err := conn.Write(ctx, websocket.MessageText, []byte(`{"method":"browser/closed","params":{"attachment_id":"a","reason":"browser session ended"}}`)); err != nil {
+			t.Error(err)
+		}
+		return true
+	})
+	waitProtocolEvent(t, client, isConnectionState(runtimeclient.ConnectionConnected))
+	// 2. 执行完整请求序列，等待关闭事件到达。
+	if _, err := client.ListBrowserSessions(ctx, &ovruntime.ListBrowserSessionsParams{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.AttachBrowser(ctx, &ovruntime.AttachBrowserParams{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.ControlBrowser(ctx, &ovruntime.ControlBrowserParams{Action: "reload"}); err != nil {
+		t.Fatal(err)
+	}
+
+	waitProtocolEvent(t, client, func(e runtimeclient.ClientEvent) bool { _, ok := e.(*runtimeclient.BrowserClosedEvent); return ok })
+	if err := client.DetachBrowser(ctx, &runtimeprotocol.BrowserDetachParams{AttachmentID: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ListModels(ctx, &ovruntime.ListModelsRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	// 3. 核对两个方向的采样结果。
+	frames, err := client.GetRPCFrames(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for _, frame := range frames {
+		var request runtimeprotocol.JSONRPCRequest
+		if err := json.Unmarshal(frame.Payload, &request); err != nil {
+			t.Fatal(err)
+		}
+		counts[request.Method]++
+	}
+	for method, want := range map[string]int{"browser/event": 0, "browser/send": 0, "browser/list": 1, "browser/attach": 1, "browser/control": 1, "browser/detach": 1, "browser/closed": 1, "model/list": 1} {
+		if counts[method] != want {
+			t.Errorf("%s count=%d, want %d", method, counts[method], want)
+		}
+	}
+}

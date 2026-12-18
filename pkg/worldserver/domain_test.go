@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/coder/websocket/wsjson"
 )
 
@@ -19,12 +20,12 @@ func TestWorldPeerDomainCards(t *testing.T) {
 	server := serveWorldForTest(t)
 	id, observerKey := registerWorldNode(t, server, "observer", "team", nil)
 	observer := connectWorldNode(t, server, id, observerKey)
-	writeWorldControl(t, observer, ControlTypePing, nil)
-	readWorldControl(t, observer, ControlTypePong)
+	writeWorldControl(t, observer, worldprotocol.ControlTypePing, nil)
+	readWorldControl(t, observer, worldprotocol.ControlTypePong)
 	const path = "/admin/domains"
 	key, _, _ := ed25519.GenerateKey(rand.Reader)
 	card := func(domain string, key []byte, relay string) string {
-		data, _ := json.Marshal(PeerDomain{Domain: domain, PublicKey: key, Entries: PeerEntries{Relays: []string{relay}}})
+		data, _ := json.Marshal(worldprotocol.PeerDomain{Domain: domain, PublicKey: key, Entries: worldprotocol.PeerEntries{Relays: []string{relay}}})
 		return domain + "#" + base64.RawURLEncoding.EncodeToString(data)
 	}
 	const relay = "https://relay.example"
@@ -51,17 +52,17 @@ func TestWorldPeerDomainCards(t *testing.T) {
 			data := worldHTTP(t, server, tc.method, path+tc.suffix, tc.token, map[string]string{"card": tc.card}, tc.status)
 			switch tc.name {
 			case "add", "update entries":
-				saved := decodeWorldJSON[PeerDomain](t, data)
-				directory := receiveWorldPayload[Directory](t, observer, ControlTypeDirectory)
-				if len(directory.Domains) != 0 || saved.Status != DomainPendingOutbound {
+				saved := decodeWorldJSON[worldprotocol.PeerDomain](t, data)
+				directory := receiveWorldPayload[worldprotocol.Directory](t, observer, worldprotocol.ControlTypeDirectory)
+				if len(directory.Domains) != 0 || saved.Status != worldprotocol.DomainPendingOutbound {
 					t.Fatalf("directory = %+v, saved = %+v", directory.Domains, saved)
 				}
 			case "repeat":
-				writeWorldControl(t, observer, ControlTypePing, nil)
+				writeWorldControl(t, observer, worldprotocol.ControlTypePing, nil)
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
-				var next ControlEnvelope
-				if err := wsjson.Read(ctx, observer, &next); err != nil || next.Type != ControlTypePong {
+				var next worldprotocol.ControlEnvelope
+				if err := wsjson.Read(ctx, observer, &next); err != nil || next.Type != worldprotocol.ControlTypePong {
 					t.Fatalf("after duplicate import: frame = %s, error = %v", next.Type, err)
 				}
 			}
@@ -72,7 +73,7 @@ func TestWorldPeerDomainCards(t *testing.T) {
 				t.Fatal(string(data))
 			}
 			if tc.method == "GET" && tc.status == 200 {
-				result := decodeWorldJSON[ListDomainsResult](t, data)
+				result := decodeWorldJSON[worldprotocol.ListDomainsResult](t, data)
 				if result.Domain != testDomain || result.Domains == nil || result.SelfCard != "" {
 					t.Fatal(result)
 				}
@@ -88,18 +89,20 @@ func TestWorldDomainLookup(t *testing.T) {
 	base, server := serveWorldDirectoryForTest(t)
 	id, memberKey := registerWorldNode(t, base, "bob", "team", nil)
 	socket := connectWorldNode(t, base, id, memberKey)
-	entries := PeerEntries{DirectURLs: []string{"https://bob.test"}}
-	writeWorldControl(t, socket, ControlTypeNodeAnnounce, NodeAnnounce{Entries: entries})
-	waitForWorldNode(t, socket, id, func(n DirectoryNode) bool { return slices.Equal(n.Entries.DirectURLs, entries.DirectURLs) })
+	entries := worldprotocol.PeerEntries{DirectURLs: []string{"https://bob.test"}}
+	writeWorldControl(t, socket, worldprotocol.ControlTypeNodeAnnounce, worldprotocol.NodeAnnounce{Entries: entries})
+	waitForWorldNode(t, socket, id, func(n worldprotocol.DirectoryNode) bool {
+		return slices.Equal(n.Entries.DirectURLs, entries.DirectURLs)
+	})
 	domainKey, _, _ := ed25519.GenerateKey(rand.Reader)
-	data, _ := json.Marshal(PeerDomain{Domain: "peer.test", PublicKey: domainKey, Entries: entries})
+	data, _ := json.Marshal(worldprotocol.PeerDomain{Domain: "peer.test", PublicKey: domainKey, Entries: entries})
 	if _, _, err := server.AddDomain(t.Context(), "peer.test#"+base64.RawURLEncoding.EncodeToString(data)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := server.GetMember(t.Context(), domainKey, "bob"); !errors.Is(err, ErrDomainNotTrusted) {
 		t.Fatal(err)
 	}
-	if _, err := server.ReceiveTrust(t.Context(), domainKey, DomainTrustMessage{Op: "trust_response", Domain: "peer.test", Decision: "accepted"}); err != nil {
+	if _, err := server.ReceiveTrust(t.Context(), domainKey, worldprotocol.DomainTrustMessage{Op: "trust_response", Domain: "peer.test", Decision: "accepted"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -109,8 +112,8 @@ func TestWorldDomainLookup(t *testing.T) {
 	}{
 		{"trusted", "bob", domainKey, nil},
 		{"member key", "bob", memberKey.Public().(ed25519.PublicKey), ErrDomainNotTrusted},
-		{"unknown node", "absent", domainKey, PeerNotFoundError("absent@" + testDomain)},
-		{"revoked", "bob", domainKey, PeerNotFoundError("bob@" + testDomain)},
+		{"unknown node", "absent", domainKey, worldprotocol.PeerNotFoundError("absent@" + testDomain)},
+		{"revoked", "bob", domainKey, worldprotocol.PeerNotFoundError("bob@" + testDomain)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.name == "revoked" {
@@ -132,43 +135,43 @@ func TestWorldDomainLookup(t *testing.T) {
 func TestWorldDomainInvitations(t *testing.T) {
 	key, _, _ := ed25519.GenerateKey(rand.Reader)
 	other, _, _ := ed25519.GenerateKey(rand.Reader)
-	entries := PeerEntries{DirectURLs: []string{"https://guest"}}
-	data, _ := json.Marshal(PeerDomain{Domain: "guest", PublicKey: key, Entries: entries})
+	entries := worldprotocol.PeerEntries{DirectURLs: []string{"https://guest"}}
+	data, _ := json.Marshal(worldprotocol.PeerDomain{Domain: "guest", PublicKey: key, Entries: entries})
 	card := "guest#" + base64.RawURLEncoding.EncodeToString(data)
 	for _, tc := range []struct{ initial, op, want string }{
-		{"", "import", DomainPendingOutbound}, {"", "request", DomainPendingInbound},
-		{DomainPendingOutbound, "import", DomainPendingOutbound}, {DomainPendingOutbound, "request", DomainMutual},
-		{DomainPendingInbound, "import", DomainMutual}, {DomainPendingInbound, "request", DomainPendingInbound},
-		{DomainMutual, "request", DomainMutual}, {DomainMutual, "import", DomainMutual},
-		{DomainRejected, "request", DomainRejected}, {DomainRejected, "import", DomainPendingOutbound},
+		{"", "import", worldprotocol.DomainPendingOutbound}, {"", "request", worldprotocol.DomainPendingInbound},
+		{worldprotocol.DomainPendingOutbound, "import", worldprotocol.DomainPendingOutbound}, {worldprotocol.DomainPendingOutbound, "request", worldprotocol.DomainMutual},
+		{worldprotocol.DomainPendingInbound, "import", worldprotocol.DomainMutual}, {worldprotocol.DomainPendingInbound, "request", worldprotocol.DomainPendingInbound},
+		{worldprotocol.DomainMutual, "request", worldprotocol.DomainMutual}, {worldprotocol.DomainMutual, "import", worldprotocol.DomainMutual},
+		{worldprotocol.DomainRejected, "request", worldprotocol.DomainRejected}, {worldprotocol.DomainRejected, "import", worldprotocol.DomainPendingOutbound},
 	} {
 		t.Run(tc.initial+"/"+tc.op, func(t *testing.T) {
 			_, s := serveWorldDirectoryForTest(t)
 			ctx := t.Context()
-			invitation := DomainTrustMessage{Op: "trust_request", Card: card}
+			invitation := worldprotocol.DomainTrustMessage{Op: "trust_request", Card: card}
 			if _, err := s.ReceiveTrust(ctx, other, invitation); err == nil {
 				t.Fatal("accepted mismatched signing identity")
 			}
-			if tc.initial == DomainPendingOutbound {
+			if tc.initial == worldprotocol.DomainPendingOutbound {
 				if _, _, err := s.AddDomain(ctx, card); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if tc.initial != "" && tc.initial != DomainPendingOutbound {
+			if tc.initial != "" && tc.initial != worldprotocol.DomainPendingOutbound {
 				if _, err := s.ReceiveTrust(ctx, key, invitation); err != nil {
 					t.Fatal(err)
 				}
-				if tc.initial == DomainMutual || tc.initial == DomainRejected {
-					if err := s.DecideDomain(ctx, "guest", tc.initial == DomainMutual); err != nil {
+				if tc.initial == worldprotocol.DomainMutual || tc.initial == worldprotocol.DomainRejected {
+					if err := s.DecideDomain(ctx, "guest", tc.initial == worldprotocol.DomainMutual); err != nil {
 						t.Fatal(err)
 					}
 				}
 			}
 			var err error
 			if tc.op == "request" {
-				var reply DomainTrustMessage
+				var reply worldprotocol.DomainTrustMessage
 				reply, err = s.ReceiveTrust(ctx, key, invitation)
-				want := map[string]string{DomainMutual: "accepted", DomainRejected: "rejected"}[tc.want]
+				want := map[string]string{worldprotocol.DomainMutual: "accepted", worldprotocol.DomainRejected: "rejected"}[tc.want]
 				if reply.Decision != want {
 					t.Fatalf("reply = %+v, want decision %q", reply, want)
 				}
@@ -183,7 +186,7 @@ func TestWorldDomainInvitations(t *testing.T) {
 				t.Fatal(got, err)
 			}
 			_, err = s.GetMember(ctx, key, "absent")
-			if errors.Is(err, ErrDomainNotTrusted) != (tc.want != DomainMutual) {
+			if errors.Is(err, ErrDomainNotTrusted) != (tc.want != worldprotocol.DomainMutual) {
 				t.Fatal(tc.want, err)
 			}
 		})

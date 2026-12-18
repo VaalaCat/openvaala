@@ -23,7 +23,7 @@ import (
 type Turn interface {
 	// Run 保存输入、加载历史、执行 Agent 并返回本轮结果；写库不受 ctx 取消影响。
 	// 写输入前运行启动和用户输入 hook；输入被拦下或 hook 要求结束时跳过 Agent，记录 completed。
-	// 被拦下的输入不保存，但仍计入 InputItemIDs；UserPromptSubmit 只处理用户输入。
+	// 被拦下的输入不保存，但仍计入 InputItems；UserPromptSubmit 只处理用户输入。
 	// 调用方持续读取 events 到 Run 返回，nil 表示不订阅；IsCompactOnly 时 input 传 nil。
 	Run(ctx context.Context, input []*defs.Item, events chan<- TurnEvent) (TurnResult, error)
 }
@@ -54,8 +54,8 @@ type turnImpl struct {
 	resolvedAgentItems map[int]*defs.Item
 	// nextPersistedItemIndex 是下一个待保存的 Agent 输出位置。
 	nextPersistedItemIndex int
-	// inputItemIDs 按读入顺序保存首批输入和补充输入的首个 Item ID，包括被用户输入 hook 拦下的输入。
-	inputItemIDs []defs.ItemID
+	// inputItems 按读入顺序保存开场和补充输入的组首 Item，包括被用户输入 hook 拦下的输入。
+	inputItems []*defs.Item
 	// events 是 Run 开始时保存的调用方事件通道；nil 表示不订阅。
 	events chan<- TurnEvent
 	// agentStats 是 Agent 返回的本轮统计；Agent 未运行时为零值。
@@ -71,7 +71,11 @@ type turnImpl struct {
 // TurnOpt 指定本轮模型、持久化接口、输入来源、执行环境和 hook。
 // NewTurnOpt 只填对话、角色、存储和模型客户端，其余字段由 Session 补齐；TurnID、模型和上一轮信息在启动每个 Turn 时填写。
 type TurnOpt struct {
-	TurnID defs.TurnID
+	// ForkParent 是首次接管外部子会话时需补记的父会话。
+	ForkParent defs.SessionID
+	// AgentChange 是交接后第一轮的提示。
+	AgentChange *defs.AgentChange
+	TurnID      defs.TurnID
 	// ConversationID 是所属对话，读写 Item 和保存 Turn 记录时据此定位对话目录。
 	ConversationID defs.ConversationID
 	SessionID      defs.SessionID
@@ -181,7 +185,8 @@ func (t *turnImpl) rebuildAgentResumeInput(ctx context.Context, checkpoint *defs
 	var lastMessage string
 	reported := make(map[defs.ModelCallID]bool)
 	for _, item := range items {
-		if item.ModelCallID != "" && item.Kind != defs.ItemModelCallResult || item.Kind == defs.ItemAgentsInstruction || item.Kind == defs.ItemMemoryIndex {
+		if item.ModelCallID != "" && item.Kind != defs.ItemModelCallResult || item.Kind == defs.ItemAgentsInstruction ||
+			item.Kind == defs.ItemMemoryIndex || item.Kind == defs.ItemEncryptedReasoningRejected {
 			resume.ExistingItems = append(resume.ExistingItems, item)
 		}
 		if report := item.ModelCallUsage; report != nil && !reported[report.ModelCallID] {
@@ -512,7 +517,7 @@ func (t *turnImpl) runTurn(
 	t.events = events
 	persistCtx := context.WithoutCancel(ctx)
 	if !t.opt.IsCompactOnly && len(turnInput) > 0 {
-		t.inputItemIDs = []defs.ItemID{turnInput[0].ID}
+		t.inputItems = []*defs.Item{turnInput[0]}
 	}
 
 	// 2. 记录本轮模型和 Executor，恢复已有 Turn 时沿用原记录，不重复写 running。
@@ -533,6 +538,7 @@ func (t *turnImpl) runTurn(
 			model = nil
 		}
 		t.lastSavedItemOrdinal = t.record.ItemsRange.LastOrdinal
+		groupStart := 0
 		for _, row := range turnResume.Items {
 			item := row.Item
 			if item == nil {
@@ -551,7 +557,14 @@ func (t *turnImpl) runTurn(
 			}
 			t.lastSavedItemOrdinal = max(t.lastSavedItemOrdinal, uint64(row.Ordinal))
 			if item.HandedOffInputItemID != "" {
-				t.inputItemIDs = append(t.inputItemIDs, item.HandedOffInputItemID)
+				// 交接标记可能在组尾或 hook 上；被拦截的输入只留下 ID。
+				group := turnItems[groupStart:]
+				groupStart = len(turnItems)
+				input := &defs.Item{ID: item.HandedOffInputItemID}
+				if index := slices.IndexFunc(group, func(saved *defs.Item) bool { return saved.ID == item.HandedOffInputItemID }); index >= 0 {
+					input = group[index]
+				}
+				t.inputItems = append(t.inputItems, input)
 			}
 		}
 	} else {
@@ -576,7 +589,7 @@ func (t *turnImpl) runTurn(
 			if t.opt.RunningReply != nil {
 				t.opt.RunningReply <- err
 			}
-			return TurnResult{InputItemIDs: t.inputItemIDs}, errors.Join(ErrTurnUnsettled, fmt.Errorf("create running turn: %w", err))
+			return TurnResult{InputItems: t.inputItems}, errors.Join(ErrTurnUnsettled, fmt.Errorf("create running turn: %w", err))
 		}
 	}
 	if t.opt.RunningReply != nil {
@@ -615,15 +628,15 @@ func (t *turnImpl) runTurn(
 			return TurnResult{}, errors.Join(ErrTurnUnsettled, errors.New("compaction items without a checkpoint"))
 		}
 		if !t.record.IsCompactOnly && len(turnInput) == 0 {
-			if len(t.inputItemIDs) == 0 {
+			if len(t.inputItems) == 0 {
 				return TurnResult{}, errors.Join(ErrTurnUnsettled, fmt.Errorf("Turn %q has no opening input, handoff or checkpoint", t.record.ID))
 			}
 			// 首次请求前，只有开场的审核结果能结束整轮。
 			for _, item := range turnItems {
-				if run := item.HookRun; run != nil && (run.BlockedInputItemID == t.inputItemIDs[0] || run.Status == defs.HookRunStopped) {
+				if run := item.HookRun; run != nil && (run.BlockedInputItemID == t.inputItems[0].ID || run.Status == defs.HookRunStopped) {
 					return t.completeTurn(ctx, nil, "")
 				}
-				if item.HandedOffInputItemID == t.inputItemIDs[0] {
+				if item.HandedOffInputItemID == t.inputItems[0].ID {
 					break
 				}
 			}
@@ -756,7 +769,12 @@ func (t *turnImpl) appendTurnInput(ctx context.Context, turnExecutors []defs.Tur
 	// 1. 模型或 Executor 列表与上一轮不同时，依次创建变化 Item。
 	var batch []*defs.Item
 	hasRunningRecord := t.opt.Resume != nil && t.opt.Resume.Record != nil
-	if !hasRunningRecord && t.opt.PreviousModel != (defs.ModelRef{}) && t.opt.PreviousModel != t.record.Model.Ref {
+	if !hasRunningRecord && t.opt.AgentChange != nil {
+		if t.opt.ForkParent != "" {
+			batch = append(batch, &defs.Item{ID: defs.NewItemID(), Kind: defs.ItemSessionFork, SessionFork: &defs.SessionFork{SourceSessionID: t.opt.ForkParent}})
+		}
+		batch = append(batch, &defs.Item{ID: t.opt.Session.AgentHandoff.ChangeID, TurnID: t.opt.TurnID, Kind: defs.ItemAgentChange, AgentChange: t.opt.AgentChange})
+	} else if !hasRunningRecord && t.opt.PreviousModel != (defs.ModelRef{}) && t.opt.PreviousModel != t.record.Model.Ref {
 		batch = append(batch, &defs.Item{
 			ID:     defs.NewItemID(),
 			TurnID: t.opt.TurnID,
@@ -1053,8 +1071,8 @@ func (t *turnImpl) completeTurn(ctx context.Context, items []*defs.Item, finalMo
 	// 1. 已有 Item 保存错误时保留 running，返回 ErrTurnUnsettled。
 	if t.itemSaveErr != nil {
 		return TurnResult{
-			InputItemIDs: t.inputItemIDs,
-			Outputs:      items,
+			InputItems: t.inputItems,
+			Outputs:    items,
 		}, errors.Join(ErrTurnUnsettled, t.itemSaveErr)
 	}
 	if err := ctx.Err(); err != nil {
@@ -1069,13 +1087,13 @@ func (t *turnImpl) completeTurn(ctx context.Context, items []*defs.Item, finalMo
 	t.record.Usage = t.agentStats.Usage
 	if err := t.opt.Mutation.SetTurn(context.WithoutCancel(ctx), t.record); err != nil {
 		return TurnResult{
-				InputItemIDs: t.inputItemIDs,
-				Outputs:      items,
+				InputItems: t.inputItems,
+				Outputs:    items,
 			},
 			errors.Join(ErrTurnUnsettled, fmt.Errorf("complete turn: %w", err))
 	}
 	return TurnResult{
-		InputItemIDs:     t.inputItemIDs,
+		InputItems:       t.inputItems,
 		Outputs:          items,
 		FinalModelCallID: t.record.FinalModelCallID,
 		Status:           t.record.Status,
@@ -1093,7 +1111,7 @@ func (t *turnImpl) handleAgentInputRequested(ctx context.Context, request agent.
 	// 2. 借出补充输入，逐组运行 UserPromptSubmit 并保留组边界。
 	groups, err := t.opt.Inbox.TakeSteer(ctx, t.opt.TurnID, request.FinishIfEmpty)
 	var items, batch []*defs.Item
-	var handedOffInputIDs []defs.ItemID
+	var handedOffInputs []*defs.Item
 	for _, group := range groups {
 		if len(group) == 0 {
 			continue
@@ -1110,20 +1128,20 @@ func (t *turnImpl) handleAgentInputRequested(ctx context.Context, request agent.
 		}
 		batch = append(batch, hookRunItems...)
 		markInputHandoff(group, hookRunItems, promptOutcome, group[0].ID)
-		handedOffInputIDs = append(handedOffInputIDs, group[0].ID)
+		handedOffInputs = append(handedOffInputs, group[0])
 	}
 	// 3. 只有整批 Item 成功写入后才清除 Session 待办并回复 Agent。
 	if err == nil {
 		err = ctx.Err()
 	}
 	if err == nil && len(batch) > 0 {
-		t.inputItemIDs = append(t.inputItemIDs, handedOffInputIDs...)
+		t.inputItems = append(t.inputItems, handedOffInputs...)
 		saved, appendErr := t.appendItems(context.WithoutCancel(ctx), batch...)
 		if appendErr != nil {
 			err = fmt.Errorf("append steer input: %w", appendErr)
 		} else {
 			t.sendItemsSaved(saved)
-			if confirmErr := t.opt.Inbox.ConfirmInputHandoff(context.WithoutCancel(ctx), t.opt.TurnID, handedOffInputIDs); confirmErr != nil {
+			if confirmErr := t.opt.Inbox.ConfirmInputHandoff(context.WithoutCancel(ctx), t.opt.TurnID, defs.GetItemIDs(handedOffInputs)); confirmErr != nil {
 				err = errors.Join(ErrTurnUnsettled, fmt.Errorf("confirm steer input handoff: %w", confirmErr))
 				t.inputHandoffErr = err
 			}
@@ -1273,19 +1291,19 @@ func (t *turnImpl) finishTurn(
 ) (TurnResult, error) {
 	// 1. 交接或进度保存失败时本轮留在 running，不追加中断 Item。
 	if t.inputHandoffErr != nil {
-		return TurnResult{InputItemIDs: t.inputItemIDs, Outputs: items}, t.inputHandoffErr
+		return TurnResult{InputItems: t.inputItems, Outputs: items}, t.inputHandoffErr
 	}
 	if errors.Is(runErr, ErrTurnUnsettled) {
-		return TurnResult{InputItemIDs: t.inputItemIDs, Outputs: items}, runErr
+		return TurnResult{InputItems: t.inputItems, Outputs: items}, runErr
 	}
 	// 2. 已取消或收到原轮停止请求时，先追加中断 Item；只压缩时不追加。
 	stopRequested := t.opt.Resume != nil && t.opt.Resume.StopRequested
 	isInterrupted := errors.Is(context.Cause(ctx), ErrTurnInterrupted) || stopRequested && errors.Is(runErr, context.Canceled)
 	if t.itemSaveErr != nil {
-		return TurnResult{InputItemIDs: t.inputItemIDs, Outputs: items}, errors.Join(runErr, ErrTurnUnsettled, t.itemSaveErr)
+		return TurnResult{InputItems: t.inputItems, Outputs: items}, errors.Join(runErr, ErrTurnUnsettled, t.itemSaveErr)
 	}
 	if ctx.Err() != nil && !errors.Is(context.Cause(ctx), ErrTurnInterrupted) {
-		return TurnResult{InputItemIDs: t.inputItemIDs, Outputs: items}, ctx.Err()
+		return TurnResult{InputItems: t.inputItems, Outputs: items}, ctx.Err()
 	}
 	// 运行中的用户停止等工具退出后，只对已确认放行的批次补缺。
 	if isInterrupted && t.releasedToolCallID != "" {
@@ -1307,8 +1325,8 @@ func (t *turnImpl) finishTurn(
 	}
 	if t.itemSaveErr != nil {
 		return TurnResult{
-			InputItemIDs: t.inputItemIDs,
-			Outputs:      items,
+			InputItems: t.inputItems,
+			Outputs:    items,
 		}, errors.Join(runErr, ErrTurnUnsettled, t.itemSaveErr)
 	}
 	// 3. 按取消状态填写 failed 或 interrupted，并记录日志末尾、错误和用量。
@@ -1322,8 +1340,8 @@ func (t *turnImpl) finishTurn(
 	t.record.Error = runErr.Error()
 	t.record.Usage = t.agentStats.Usage
 	result := TurnResult{
-		InputItemIDs: t.inputItemIDs,
-		Outputs:      items,
+		InputItems: t.inputItems,
+		Outputs:    items,
 	}
 	// 4. 不受取消影响地保存本轮记录，失败时返回 ErrTurnUnsettled。
 	if err := t.opt.Mutation.SetTurn(context.WithoutCancel(ctx), t.record); err != nil {

@@ -1,6 +1,6 @@
 // 由 internal/protocolgen 生成，不要手改
 
-// From worldserver/types.go
+// From worldprotocol/types.go
 /**
  * ACLMatrix 以相同的节点顺序排列发送行和接收列。
  */
@@ -9,7 +9,7 @@ export interface ACLMatrix {
     cells: ACLMatrixCell[][];
 }
 
-// From worldserver/types.go
+// From worldprotocol/types.go
 export interface ACLMatrixCell {
     allowed: boolean;
     /**
@@ -18,14 +18,14 @@ export interface ACLMatrixCell {
     rule_index: number;
 }
 
-// From worldserver/types.go
+// From worldprotocol/types.go
 export interface ACLMatrixNode {
     name: string;
     owner: string;
     tags: string[];
 }
 
-// From worldserver/types.go
+// From worldprotocol/types.go
 /**
  * ACLRule 按 Priority 从小到大匹配，同优先级按提交顺序匹配。
  */
@@ -57,7 +57,7 @@ export interface ACPCommand {
     ephemeral_param_overwrite?: Record<string, Record<string, unknown> | null>;
 }
 
-// From worldserver/types.go
+// From worldprotocol/types.go
 export interface AddDomainRequest {
     card: string;
 }
@@ -74,17 +74,25 @@ export interface Address {
     id: string;
 }
 
-// From worldserver/types.go
+// From worldprotocol/types.go
 /**
  * AdminNode 将注册记录与当前在线公告合并。
  */
-export interface AdminNode extends NodeRecord {
+export interface AdminNode {
+    node_id: string;
+    node_name: string;
+    owner: string;
+    tags: string[];
+    sign_public: string;
+    box_public: string;
+    revoked_at: number;
+    created_at: number;
     domain: string;
     online: boolean;
     targets: AdvertisedTarget[];
 }
 
-// From worldserver/types.go
+// From worldprotocol/types.go
 /**
  * AdvertisedTarget 描述节点通告的一个目标。
  */
@@ -92,6 +100,16 @@ export interface AdvertisedTarget {
     name: string;
     description?: string;
     visibility: string;
+}
+
+// From defs/item.go
+/**
+ * AgentChange 标出首轮输入前的交接；非空指针表示从这一条重建模型上下文。
+ */
+export interface AgentChange {
+    previous_agent: string;
+    agent: string;
+    handoff_summary?: string;
 }
 
 // From defs/session.go
@@ -143,6 +161,20 @@ export interface AgentConfig {
      * ACP 保存外部 ACP Agent 的启动命令。
      */
     acp?: ACPCommand;
+}
+
+// From defs/session.go
+/**
+ * AgentHandoff 记录最后实际执行任务的 Agent，不保存历史正文。
+ */
+export interface AgentHandoff {
+    /**
+     * ChangeID 标识本次原生交接，重启时按它确认提示是否已写入。
+     */
+    change_id?: ItemID;
+    previous_agent: string;
+    previous_model?: ModelSelection;
+    previous_external?: ExternalSession;
 }
 
 // From runtime/types.go
@@ -227,7 +259,7 @@ export interface AgentPreset {
 /**
  * AgentRelation 是 Agent 消息发送方相对接收方的位置。
  */
-export type AgentRelation = "ancestor" | "child";
+export type AgentRelation = "ancestor" | "child" | "sibling";
 
 // From defs/message.go
 /**
@@ -295,6 +327,226 @@ export interface AppendContextItemsParams {
      * Items 可以是任何不需要模型调用、也不由运行时自己写入的种类，载荷必须有效；ID 由调用方生成，还没分配 turn_id 和 model_call_id。
      */
     items: (Item | null)[];
+}
+
+// From runtime/types.go
+/**
+ * AttachBrowserParams 指定接入的会话和可选的初次导航。
+ */
+export interface AttachBrowserParams {
+    /**
+     * ConversationID 是已打开的对话。
+     */
+    conversation_id: ConversationID;
+    /**
+     * ExecutorID 为空时使用对话默认执行器。
+     */
+    executor_id: string;
+    /**
+     * SessionName 是要连接的会话。
+     */
+    session_name: string;
+    /**
+     * OpenURL 为空时只接入已有会话。
+     */
+    open_url?: string;
+    /**
+     * Config 指定帧率和上游推送配置。
+     */
+    config?: unknown;
+    /**
+     * Quality 是新开浏览器的 JPEG 画质，0 使用 85。
+     */
+    quality?: number;
+}
+
+// From runtime/types.go
+/**
+ * BrowserAction 是浏览器支持的操作。
+ */
+export type BrowserAction = "back" | "close" | "forward" | "open" | "reload" | "tab_close" | "tab_new" | "tab_select" | "viewport";
+
+// From runtimeprotocol/types.go
+/**
+ * BrowserAttachResult 返回本连接新建的浏览器接入。
+ */
+export interface BrowserAttachResult {
+    /**
+     * AttachmentID 是本次接入的标识。
+     */
+    attachment_id: string;
+    /**
+     * StreamID 是二进制画面使用的连接内编号。
+     */
+    stream_id: number;
+}
+
+// From runtimeprotocol/types.go
+/**
+ * BrowserClosedParams 由服务端在浏览器串流结束时发给所属连接。
+ */
+export interface BrowserClosedParams {
+    /**
+     * AttachmentID 是已结束的接入标识。
+     */
+    attachment_id: string;
+    /**
+     * Reason 是可展示的结束原因。
+     */
+    reason: string;
+}
+
+// From runtimeprotocol/types.go
+/**
+ * BrowserDetachParams 指定本连接要断开的浏览器接入。
+ */
+export interface BrowserDetachParams {
+    /**
+     * AttachmentID 是要断开的接入标识。
+     */
+    attachment_id: string;
+}
+
+// From runtime/types.go
+/**
+ * BrowserElementInfo 是点选时的页面、元素定位和可见内容。
+ */
+export interface BrowserElementInfo {
+    /**
+     * URL 是移除用户名和密码后的页面地址。
+     */
+    url: string;
+    /**
+     * Title 是页面标题。
+     */
+    title: string;
+    /**
+     * Selector 是元素的 CSS 选择器。
+     */
+    selector: string;
+    /**
+     * Component 是开发构建可提供的组件名链。
+     */
+    component?: string;
+    /**
+     * Text 是最多 500 个字符的可见文字。
+     */
+    text: string;
+    /**
+     * Rect 是元素在视口中的位置。
+     */
+    rect: BrowserRect;
+    /**
+     * ViewportWidth 是页面视口宽度。
+     */
+    viewport_width: number;
+    /**
+     * ViewportHeight 是页面视口高度。
+     */
+    viewport_height: number;
+}
+
+// From defs/reference.go
+/**
+ * BrowserElementLocation 记录点选元素时所在的浏览器会话和元素定位。
+ */
+export interface BrowserElementLocation {
+    /**
+     * ExecutorID 是运行浏览器的执行器。
+     */
+    executor_id: string;
+    /**
+     * SessionName 是 agent-browser 的会话名。
+     */
+    session_name: string;
+    /**
+     * Selector 是定位元素的 CSS 选择器。
+     */
+    selector: string;
+    /**
+     * Component 是开发构建可提供的组件名链。
+     */
+    component?: string;
+}
+
+// From runtimeprotocol/types.go
+/**
+ * BrowserMessageParams 携带客户端输入或服务端转发的浏览器事件。
+ */
+export interface BrowserMessageParams {
+    /**
+     * AttachmentID 是收发消息的接入标识。
+     */
+    attachment_id: string;
+    /**
+     * Payload 是浏览器串流的 JSON 对象。
+     */
+    payload: unknown;
+}
+
+// From runtimeprotocol/types.go
+/**
+ * BrowserPickParams 指定本连接已接入的画面和点击位置。
+ */
+export interface BrowserPickParams {
+    /**
+     * AttachmentID 是当前连接中的浏览器接入标识。
+     */
+    attachment_id: string;
+    /**
+     * X 是距视口左边的 CSS 像素数。
+     */
+    x: number;
+    /**
+     * Y 是距视口顶边的 CSS 像素数。
+     */
+    y: number;
+}
+
+// From runtime/types.go
+/**
+ * BrowserRect 是网页元素在视口中的 CSS 像素矩形。
+ */
+export interface BrowserRect {
+    /**
+     * X 是矩形左边的位置。
+     */
+    x: number;
+    /**
+     * Y 是矩形顶边的位置。
+     */
+    y: number;
+    /**
+     * Width 是矩形宽度。
+     */
+    width: number;
+    /**
+     * Height 是矩形高度。
+     */
+    height: number;
+}
+
+// From runtime/types.go
+/**
+ * BrowserSessionInfo 是目标机器上一个浏览器会话的串流状态。
+ */
+export interface BrowserSessionInfo {
+    /**
+     * SessionName 是 CLI 会话名。
+     */
+    session_name: string;
+    /**
+     * Enabled 是否启用了串流？
+     */
+    enabled: boolean;
+    /**
+     * Connected 是否已有客户端连接？
+     */
+    connected: boolean;
+    /**
+     * Screencasting 是否正在传送画面？
+     */
+    screencasting: boolean;
 }
 
 // From runtimeprotocol/types.go
@@ -491,6 +743,45 @@ export interface ContextUsage {
  */
 export type ContextUsageSource = "actual" | "estimated" | "unknown";
 
+// From runtime/types.go
+/**
+ * ControlBrowserParams 指定会话、操作及对应参数。
+ */
+export interface ControlBrowserParams {
+    /**
+     * ConversationID 是已打开的对话。
+     */
+    conversation_id: ConversationID;
+    /**
+     * ExecutorID 为空时使用对话默认执行器。
+     */
+    executor_id: string;
+    /**
+     * SessionName 是要操作的会话。
+     */
+    session_name: string;
+    /**
+     * Action 是本次操作。
+     */
+    action: BrowserAction;
+    /**
+     * TabID 是切换或关闭的 Chrome 标签页标识。
+     */
+    tab_id?: string;
+    /**
+     * URL 是 open 或 tab_new 打开的页面地址。
+     */
+    url?: string;
+    /**
+     * Width 是视口宽度。
+     */
+    width?: number;
+    /**
+     * Height 是视口高度。
+     */
+    height?: number;
+}
+
 // From defs/conversation.go
 /**
  * Conversation 是一个对话的记录；每个对话有唯一的根 Session。
@@ -601,7 +892,7 @@ export interface CreateConversationParams {
     without_executors?: boolean;
 }
 
-// From worldserver/types.go
+// From worldprotocol/types.go
 /**
  * CreateJoinTokenRequest 指定入网码归属和过期时间，ExpiresAt 使用 Unix 毫秒。
  */
@@ -615,7 +906,7 @@ export interface CreateJoinTokenRequest {
     expires_at: number;
 }
 
-// From worldserver/types.go
+// From worldprotocol/types.go
 /**
  * CreateJoinTokenResponse 在创建时一次性返回入网码明文。
  */
@@ -965,7 +1256,7 @@ export interface ForwardRequest {
     note?: string;
 }
 
-// From worldserver/types.go
+// From worldprotocol/types.go
 export interface GetACLMatrixRequest {
     rules?: ACLRule[];
 }
@@ -1297,6 +1588,7 @@ export interface Item {
     model_error?: ModelError;
     context_summary?: ContextSummary;
     session_fork?: SessionFork;
+    agent_change?: AgentChange;
     model_change?: ModelChange;
     executors_change?: ExecutorsChange;
     skill_instruction?: SkillInstruction;
@@ -1332,7 +1624,7 @@ export type ItemID = string;
 /**
  * ItemKind 区分消息、模型输出和历史记录的种类。
  */
-export type ItemKind = "agents_instruction" | "client_instruction" | "context_summary" | "executors_change" | "hook_run" | "memory_index" | "message" | "model_call_result" | "model_change" | "model_error" | "reasoning" | "session_fork" | "skill_instruction" | "tool_call" | "tool_result" | "turn_interrupted";
+export type ItemKind = "agent_change" | "agents_instruction" | "client_instruction" | "context_summary" | "encrypted_reasoning_rejected" | "executors_change" | "hook_run" | "memory_index" | "message" | "model_call_result" | "model_change" | "model_error" | "reasoning" | "session_fork" | "skill_instruction" | "tool_call" | "tool_result" | "turn_interrupted";
 
 // From runtimeprotocol/types.go
 /**
@@ -1386,7 +1678,7 @@ export interface JSONRPCRequest {
     params: unknown;
 }
 
-// From worldserver/types.go
+// From worldprotocol/types.go
 /**
  * JoinTokenInfo 返回入网码状态，时间字段使用 Unix 毫秒。
  */
@@ -1454,6 +1746,40 @@ export interface ListAgentsResult {
     agents: AgentInfo[];
 }
 
+// From runtime/types.go
+/**
+ * ListBrowserSessionsParams 指定要查询的对话执行器。
+ */
+export interface ListBrowserSessionsParams {
+    /**
+     * ConversationID 是已打开的对话。
+     */
+    conversation_id: ConversationID;
+    /**
+     * ExecutorID 为空时使用对话默认执行器。
+     */
+    executor_id: string;
+}
+
+// From runtime/types.go
+/**
+ * ListBrowserSessionsResult 返回执行器、默认名称和已发现的会话。
+ */
+export interface ListBrowserSessionsResult {
+    /**
+     * ExecutorID 是查询的目标执行器。
+     */
+    executor_id: string;
+    /**
+     * DefaultSessionName 是对话进程使用的默认名称。
+     */
+    default_session_name: string;
+    /**
+     * Sessions 是本次查询得到的活跃会话。
+     */
+    sessions: BrowserSessionInfo[];
+}
+
 // From runtimeprotocol/types.go
 /**
  * ListCatalogProvidersResult 是 catalog/providers/list 的结果：模型目录里能对应上协议和 base_url 的服务。
@@ -1496,7 +1822,7 @@ export interface ListDirectoriesParams {
     base_directory?: string;
 }
 
-// From worldserver/types.go
+// From worldprotocol/types.go
 export interface ListDomainsResult {
     domain: string;
     domains: PeerDomain[];
@@ -1719,7 +2045,7 @@ export interface ListTurnsResult {
     next_cursor?: RecordCursor<TurnID>;
 }
 
-// From worldserver/types.go
+// From worldprotocol/types.go
 export interface ListUsersResult {
     users: WorldUser[];
 }
@@ -1888,6 +2214,7 @@ export interface ModelDefinition {
     // this is likely an enum in an external package "github.com/VaalaCat/llmkit/ir.ReasoningContext"
     reasoning_context?: string;
     capabilities: ModelCapabilities;
+    clear_reasoning_on_errors?: string[];
 }
 
 // From defs/item.go
@@ -1938,6 +2265,27 @@ export interface ModelSelection {
     reasoning_effort?: string;
 }
 
+// From runtimeprotocol/mux.go
+export const MuxFlagNoCompress = 1;
+
+// From runtimeprotocol/mux.go
+export const MuxHeaderSize = 8;
+
+// From runtimeprotocol/mux.go
+export const MuxPriorityP0 = 0;
+
+// From runtimeprotocol/mux.go
+export const MuxPriorityP1 = 2;
+
+// From runtimeprotocol/mux.go
+export const MuxPriorityP2 = 4;
+
+// From runtimeprotocol/mux.go
+export const MuxPriorityP3 = 6;
+
+// From runtimeprotocol/mux.go
+export const MuxVersion = 1;
+
 // From world/types.go
 /**
  * NodeNotification 是节点发布的状态、联系人或消息更新。
@@ -1945,22 +2293,6 @@ export interface ModelSelection {
 export interface NodeNotification {
     event: string;
     data: unknown;
-}
-
-// From worldserver/types.go
-/**
- * NodeRecord 保存已入网节点的身份、归属和吊销状态。
- */
-export interface NodeRecord {
-    node_id: string;
-    node_name: string;
-    owner: string;
-    // this is likely an enum in an external package "gorm.io/datatypes.JSONSlice[string]"
-    tags: string[];
-    sign_public: string;
-    box_public: string;
-    revoked_at: number;
-    created_at: number;
 }
 
 // From world/types.go
@@ -2038,7 +2370,7 @@ export type OrderBy = "key" | "updated_at";
  */
 export type Ordinal = number;
 
-// From worldserver/types.go
+// From worldprotocol/types.go
 /**
  * PeerDomain 保存管理员导入的域名片和添加时间。
  */
@@ -2050,7 +2382,7 @@ export interface PeerDomain {
     added_at?: number;
 }
 
-// From worldserver/types.go
+// From worldprotocol/types.go
 /**
  * PeerEntries 保存按拨号顺序公布的直连与中转地址。
  */
@@ -2135,6 +2467,7 @@ export interface ProviderConfig {
      * Models 是模型 id 到模型配置的映射；值为 nil 时全部用默认。
      */
     models: Record<string, ProviderModelConfig | null> | null;
+    clear_reasoning_on_errors?: string[];
 }
 
 // From runtimeprotocol/types.go
@@ -2196,6 +2529,7 @@ export interface ProviderModelConfig {
      */
     reasoning_context?: string;
     capabilities?: ProviderModelCapabilities;
+    clear_reasoning_on_errors?: string[];
 }
 
 // From runtimeprotocol/types.go
@@ -2321,11 +2655,18 @@ export interface ReferenceContent {
 
 // From defs/reference.go
 /**
- * ReferenceSource 记录创建时的文件位置或回复身份。
+ * ReferenceSource 记录创建时的文件、回复、网页元素或日志位置。
  */
 export interface ReferenceSource {
     kind: string;
     location?: FileLocation;
+    /**
+     * BrowserElement 只记录网页元素的位置。
+     */
+    browser_element?: BrowserElementLocation;
+    log_level?: string;
+    source_url?: string;
+    column?: number;
     uri?: string;
     start_line?: number;
     end_line?: number;
@@ -2452,7 +2793,7 @@ export interface SSHExecutorConfig {
 
 // From conversation/types.go
 /**
- * SendMessageParam 是 send_message 的模型参数，向后代或直接父方提交一次输入。
+ * SendMessageParam 是 send_message 的模型参数，向后代、直接父方或兄弟提交一次输入。
  */
 export interface SendMessageParam {
     session_id: SessionID;
@@ -2528,6 +2869,10 @@ export interface Session {
      * External 保存外部后端的恢复句柄。
      */
     external?: ExternalSession;
+    /**
+     * AgentHandoff 在新任首次接收任务前保留原来的恢复信息。
+     */
+    agent_handoff?: AgentHandoff;
     /**
      * Labels 是会话标签。
      */
@@ -2865,6 +3210,20 @@ export interface SetProviderParams {
 
 // From runtimeprotocol/types.go
 /**
+ * SetSessionAgentParams 指定要接管当前会话的 Agent。
+ */
+export interface SetSessionAgentParams {
+    conversation_id: ConversationID;
+    session_id: SessionID;
+    agent_name: string;
+    model?: ModelSelection;
+    initial_options?: ExternalOptionSelection[];
+    executor_id?: string;
+    cwd?: string;
+}
+
+// From runtimeprotocol/types.go
+/**
  * SetSessionModelParams 是 session/setModel 的参数。
  */
 export interface SetSessionModelParams {
@@ -2983,6 +3342,9 @@ export interface StopSessionResult {
     turn_id?: TurnID;
 }
 
+// From runtimeprotocol/mux.go
+export const StreamKindBrowserFrame = 1;
+
 // From runtimeprotocol/types.go
 /**
  * StreamingItem 是一个生成中的 Item 及它在本轮 Agent 输出中的位置，与通知的 item_index 对应。
@@ -3050,6 +3412,10 @@ export interface SubscribeSessionResult {
     options?: ExternalOptions;
     capabilities?: ExternalCapabilities;
     commands?: ExternalCommand[];
+    /**
+     * HistorySource 变化后客户端丢弃旧位置，重新同步历史。
+     */
+    history_source: string;
     /**
      * LastSavedOrdinal 及之前的日志用 session/items/list 补齐。
      */
@@ -3753,7 +4119,7 @@ export interface WorldTokenParams {
     id: string;
 }
 
-// From worldserver/types.go
+// From worldprotocol/types.go
 /**
  * WorldUser 汇总归属于同一个人的节点、有效入网码和规则。
  */
@@ -3863,6 +4229,7 @@ export interface MethodParams {
     "session/history": ReadSessionHistoryParams;
     "session/contextUsage": SessionParams;
     "session/details": SessionParams;
+    "session/setAgent": SetSessionAgentParams;
     "session/setModel": SetSessionModelParams;
     "model/list": ListModelsParams;
     "agent/list": EmptyParams;
@@ -3901,6 +4268,11 @@ export interface MethodParams {
     "conversation/running/unsubscribe": EmptyParams;
     "session/subscribe": SessionParams;
     "session/unsubscribe": SessionParams;
+    "browser/list": ListBrowserSessionsParams;
+    "browser/attach": AttachBrowserParams;
+    "browser/pick": BrowserPickParams;
+    "browser/detach": BrowserDetachParams;
+    "browser/control": ControlBrowserParams;
     "terminal/open": TerminalOpenParams;
     "terminal/attach": TerminalAttachParams;
     "terminal/input": TerminalInputParams;
@@ -3991,6 +4363,7 @@ export interface MethodResult {
     "session/history": ListItemsResult;
     "session/contextUsage": SessionContextUsage;
     "session/details": SessionDetails;
+    "session/setAgent": SessionResult;
     "session/setModel": SessionResult;
     "model/list": ModelList;
     "agent/list": ListAgentsResult;
@@ -4029,6 +4402,11 @@ export interface MethodResult {
     "conversation/running/unsubscribe": EmptyResult;
     "session/subscribe": SubscribeSessionResult;
     "session/unsubscribe": EmptyResult;
+    "browser/list": ListBrowserSessionsResult;
+    "browser/attach": BrowserAttachResult;
+    "browser/pick": BrowserElementInfo;
+    "browser/detach": EmptyResult;
+    "browser/control": EmptyResult;
     "terminal/open": TerminalOpenResult;
     "terminal/attach": TerminalAttachResult;
     "terminal/input": EmptyResult;
@@ -4067,6 +4445,8 @@ export interface NotificationParams {
     "clientMCP/connect": ClientMCPConnectParams;
     "clientMCP/message": ClientMCPMessageParams;
     "clientMCP/disconnect": ClientMCPDisconnectParams;
+    "browser/event": BrowserMessageParams;
+    "browser/closed": BrowserClosedParams;
     "terminal/output": TerminalOutputParams;
     "terminal/exited": TerminalExitedParams;
     "terminal/listChanged": TerminalListResult;
@@ -4079,6 +4459,7 @@ export interface NotificationParams {
 export interface ClientNotificationParams {
     "clientMCP/message": ClientMCPMessageParams;
     "clientMCP/closed": ClientMCPClosedParams;
+    "browser/send": BrowserMessageParams;
     "terminal/input": TerminalInputParams;
     "terminal/resize": TerminalResizeParams;
 }

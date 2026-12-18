@@ -13,6 +13,7 @@ import (
 
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/gin-gonic/gin"
@@ -27,9 +28,6 @@ type Relay struct {
 	connections chan relayConnection
 	stopped     chan struct{}
 }
-
-// ChannelFrameLimit 包含 32 MiB 明文、编码标记、序号和 GCM 认证标签。
-const ChannelFrameLimit = (32 << 20) + 1 + 8 + 16
 
 var relayPairTimeout = 10 * time.Second
 
@@ -63,7 +61,7 @@ func (r *Relay) RegisterRoutes(router gin.IRouter) {
 	if r.domain == nil {
 		router.GET("/world/v1/relay/instances", func(c *gin.Context) {
 			c.Header("Access-Control-Allow-Origin", "*")
-			c.JSON(http.StatusOK, RelayInstancesResult{Instances: r.instances})
+			c.JSON(http.StatusOK, worldprotocol.RelayInstancesResult{Instances: r.instances})
 		})
 	}
 	for _, path := range []string{"attach", "dial", "accept"} {
@@ -152,7 +150,7 @@ func (r *Relay) handleAttach(ctx context.Context, socket *websocket.Conn) {
 	defer socket.CloseNow()
 	socket.SetReadLimit(controlSizeLimit)
 	proofCtx, cancel := context.WithTimeout(ctx, challengeTimeout)
-	key, err := readChallengeProof(proofCtx, socket, ChallengeRelayAttach)
+	key, err := readChallengeProof(proofCtx, socket, worldprotocol.ChallengeRelayAttach)
 	cancel()
 	if err != nil {
 		socket.Close(websocket.StatusPolicyViolation, "authentication rejected")
@@ -171,25 +169,25 @@ func (r *Relay) handleAttach(ctx context.Context, socket *websocket.Conn) {
 		r.attach(ctx, key, relayAttachment{socket: socket, independent: true})
 	}
 	defer r.detach(ctx, key, socket)
-	if err := writeControl(ctx, socket, ControlTypeRelayAttached, nil); err != nil {
+	if err := writeControl(ctx, socket, worldprotocol.ControlTypeRelayAttached, nil); err != nil {
 		return
 	}
 	<-socket.CloseRead(ctx).Done()
 }
 
 // readChallengeProof 核对公钥派生的节点标识及此次连接的挑战签名。
-func readChallengeProof(ctx context.Context, socket *websocket.Conn, purpose ChallengePurpose) (ed25519.PublicKey, error) {
+func readChallengeProof(ctx context.Context, socket *websocket.Conn, purpose worldprotocol.ChallengePurpose) (ed25519.PublicKey, error) {
 	challenge := make([]byte, 32)
 	rand.Read(challenge)
-	if err := writeControl(ctx, socket, ControlTypeChallenge, ChallengeMessage{challenge}); err != nil {
+	if err := writeControl(ctx, socket, worldprotocol.ControlTypeChallenge, worldprotocol.ChallengeMessage{Challenge: challenge}); err != nil {
 		return nil, err
 	}
-	var envelope ControlEnvelope
+	var envelope worldprotocol.ControlEnvelope
 	if err := wsjson.Read(ctx, socket, &envelope); err != nil {
 		return nil, err
 	}
-	var proof ChallengeResponse
-	if envelope.Type != ControlTypeChallengeResponse || json.Unmarshal(envelope.Payload, &proof) != nil {
+	var proof worldprotocol.ChallengeResponse
+	if envelope.Type != worldprotocol.ControlTypeChallengeResponse || json.Unmarshal(envelope.Payload, &proof) != nil {
 		return nil, errors.New("invalid challenge response")
 	}
 	now := time.Now().Unix()
@@ -197,8 +195,8 @@ func readChallengeProof(ctx context.Context, socket *websocket.Conn, purpose Cha
 	if proof.Timestamp < now-skew || proof.Timestamp > now+skew {
 		return nil, errors.New("invalid challenge timestamp")
 	}
-	if len(proof.PublicKey) != ed25519.PublicKeySize || proof.NodeID != GetNodeIDFromSignPublic(proof.PublicKey) ||
-		!ed25519.Verify(proof.PublicKey, ChallengeSignBytes(purpose, challenge, proof.NodeID, proof.Timestamp), proof.Signature) {
+	if len(proof.PublicKey) != ed25519.PublicKeySize || proof.NodeID != worldprotocol.GetNodeIDFromSignPublic(proof.PublicKey) ||
+		!ed25519.Verify(proof.PublicKey, worldprotocol.ChallengeSignBytes(purpose, challenge, proof.NodeID, proof.Timestamp), proof.Signature) {
 		return nil, errors.New("invalid node identity proof")
 	}
 	return proof.PublicKey, nil
@@ -206,7 +204,7 @@ func readChallengeProof(ctx context.Context, socket *websocket.Conn, purpose Cha
 
 // handleAccept 消费一次连接号，成功交接后由拨号任务关闭两端。
 func (r *Relay) handleAccept(socket *websocket.Conn, id string) {
-	socket.SetReadLimit(ChannelFrameLimit)
+	socket.SetReadLimit(worldprotocol.ChannelFrameLimit)
 	if pair, ok := r.waiting.LoadAndDelete(id); ok && pair.ctx.Err() == nil {
 		select {
 		case pair.accept <- socket:
@@ -226,7 +224,7 @@ func (r *Relay) handleDial(parent context.Context, dial *websocket.Conn, target 
 		dial.Close(4004, "world_target_unreachable")
 		return
 	}
-	dial.SetReadLimit(ChannelFrameLimit)
+	dial.SetReadLimit(worldprotocol.ChannelFrameLimit)
 	ctx, cancel := context.WithCancel(parent)
 	var tasks sync.WaitGroup
 	defer tasks.Wait()
@@ -257,7 +255,7 @@ func (r *Relay) handleDial(parent context.Context, dial *websocket.Conn, target 
 	// 挂靠连接由 relay 持有，通知写入沿用控制帧期限。
 	if attachment.local != nil {
 		select {
-		case attachment.local <- (RelayIncoming{id}).GetAcceptURL(attachment.localBase):
+		case attachment.local <- (worldprotocol.RelayIncoming{ConnectionID: id}).GetAcceptURL(attachment.localBase):
 		case <-pairCtx.Done():
 			if ctx.Err() == nil {
 				telemetry.GetLogger(ctx).Warn("relay pairing timed out", "target", target)
@@ -265,7 +263,7 @@ func (r *Relay) handleDial(parent context.Context, dial *websocket.Conn, target 
 			}
 			return
 		}
-	} else if err := writeControl(parent, attachment.socket, ControlTypeRelayIncoming, RelayIncoming{id}); err != nil {
+	} else if err := writeControl(parent, attachment.socket, worldprotocol.ControlTypeRelayIncoming, worldprotocol.RelayIncoming{ConnectionID: id}); err != nil {
 		dial.Close(4004, "world_target_unreachable")
 		return
 	}

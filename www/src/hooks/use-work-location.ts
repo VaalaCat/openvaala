@@ -166,6 +166,16 @@ export function getDefaultExecutorID(
   )
 }
 
+// 顶栏和输入区优先使用当前会话绑定的机器，再取对话的默认执行器。
+export function getSessionExecutorID(
+  boundID: string | undefined,
+  settings: ExecutorSettings | undefined,
+  executors: ExecutorDetails[] | undefined
+) {
+  // 1. 对话配置尚未加载时只使用已知绑定。
+  return boundID || (settings && getDefaultExecutorID(settings, executors))
+}
+
 // 文件标签和右栏按来源对话读取工作位置，不跟随最新获得焦点的标签。
 export function useFileDefaultExecutor(conversationID: string) {
   const connection = useServerConnection()

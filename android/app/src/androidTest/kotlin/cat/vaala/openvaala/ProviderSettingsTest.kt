@@ -21,6 +21,21 @@ class ProviderSettingsTest {
     @get:Rule val composeRule = createAndroidComposeRule<TestHostActivity>()
 
     @Test
+    fun preservesReasoningRejectionKeywords() {
+        val defaults = ModelDefaults(32_000, 4_000, false, capabilities = ProviderModelCapabilities(listOf("text")), defaultReasoningEffort = "")
+        for (modelKeywords in listOf(null, listOf("cannot decode reasoning"))) {
+            val original = ProviderConfig(id = "demo", baseURL = "https://example.invalid", apiKey = "",
+                models = mapOf("model" to ProviderModelConfig(clearReasoningOnErrors = modelKeywords)),
+                clearReasoningOnErrors = listOf("-4003"))
+            val form = ProviderForm(original, defaults)
+            form.baseURL = "https://other.example.invalid"
+            val saved = form.buildProvider(setOf("demo"), includeModels = true)
+            assertEquals(listOf("-4003"), saved.clearReasoningOnErrors)
+            assertEquals(modelKeywords, saved.models?.get("model")?.clearReasoningOnErrors)
+        }
+    }
+
+    @Test
     fun createValidateKeepReplaceAndDelete() {
         val secret = "sample-key-45"
         val replacement = "replace-key-99"

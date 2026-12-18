@@ -22,6 +22,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtimeserver"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/world"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
 	"github.com/VaalaCat/openvaala/www"
 	"github.com/gin-gonic/gin"
@@ -297,7 +298,7 @@ func (f *worldCommandFlags) runAdminCommand(cmd *cobra.Command, args *AppArgs, a
 	// 2. 按参数提交管理操作，并保留服务端的业务错误。
 	switch cmd.Name() {
 	case "create":
-		method, body = http.MethodPost, worldserver.CreateJoinTokenRequest{Owner: f.tokenOwner, Tags: f.tags, Reusable: f.reusable, ExpiresAt: time.Now().Add(f.ttl).UnixMilli()}
+		method, body = http.MethodPost, worldprotocol.CreateJoinTokenRequest{Owner: f.tokenOwner, Tags: f.tags, Reusable: f.reusable, ExpiresAt: time.Now().Add(f.ttl).UnixMilli()}
 	case "revoke":
 		if cmd.Parent().Name() == "token" {
 			method, path = http.MethodDelete, path+"/"+url.PathEscape(argv[0])
@@ -318,7 +319,7 @@ func (f *worldCommandFlags) runAdminCommand(cmd *cobra.Command, args *AppArgs, a
 			return err
 		}
 		defer file.Close()
-		var rules []worldserver.ACLRule
+		var rules []worldprotocol.ACLRule
 		decoder := yaml.NewDecoder(file)
 		decoder.KnownFields(true)
 		if err := decoder.Decode(&rules); err != nil {
@@ -431,7 +432,7 @@ func newConfiguredWorldServer(cfg config.WorldConfig, address *net.TCPAddr, data
 // joinWorld 用本机身份签名入网请求，注册成功后写入节点配置。
 func (f *worldCommandFlags) joinWorld(cmd *cobra.Command, args *AppArgs, argv []string) error {
 	// 1. 准备节点名与私有身份。
-	serverURL, err := worldserver.ParseJoinCode(argv[0])
+	serverURL, err := worldprotocol.ParseJoinCode(argv[0])
 	if err != nil {
 		return err
 	}

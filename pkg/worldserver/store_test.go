@@ -14,13 +14,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
 func TestSQLitePersistence(t *testing.T) {
 	// 1. 初始化域数据库并验证文件权限、WAL 和四张业务表。
 	dir := filepath.Join(t.TempDir(), "worldserver")
 	path := filepath.Join(dir, "world.db")
-	initialACL := []ACLRule{{
+	initialACL := []worldprotocol.ACLRule{{
 		From:   []string{"*"},
 		To:     []string{"*"},
 		Action: "allow",
@@ -97,12 +99,12 @@ func TestSQLiteACLCapabilities(t *testing.T) {
 		capabilities []string
 	}{
 		{name: "unscoped rule"},
-		{name: "control rule", capabilities: []string{ACLCapabilityControl}},
+		{name: "control rule", capabilities: []string{worldprotocol.ACLCapabilityControl}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			// 1. 从初始规则读取管理端可编辑的完整 ACL。
 			path := filepath.Join(t.TempDir(), "worldserver", "world.db")
-			initialACL := []ACLRule{
+			initialACL := []worldprotocol.ACLRule{
 				{Priority: 10, From: []string{"node:office"}, To: []string{"node:home"}, Action: "allow", Capabilities: tt.capabilities},
 				{Priority: 20, From: []string{"*"}, To: []string{"*"}, Action: "deny"},
 			}
@@ -166,7 +168,7 @@ func TestSQLiteACLBeforeCapabilities(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeReopened()
-	want := []ACLRule{{Priority: 10, From: []string{"owner:alice"}, To: []string{"owner:bob"}, Action: "allow"}}
+	want := []worldprotocol.ACLRule{{Priority: 10, From: []string{"owner:alice"}, To: []string{"owner:bob"}, Action: "allow"}}
 	if saved, err := getACL(reopened); err != nil || !reflect.DeepEqual(saved, want) {
 		t.Fatalf("upgraded ACL = %+v, err = %v, want %+v", saved, err, want)
 	}
@@ -212,7 +214,7 @@ func TestRegisterNodeTokenTransaction(t *testing.T) {
 			if tt.expired {
 				expiration = time.Now().Add(-time.Hour).UnixMilli()
 			}
-			token, err := createJoinToken(db, CreateJoinTokenRequest{
+			token, err := createJoinToken(db, worldprotocol.CreateJoinTokenRequest{
 				Owner:     "alice",
 				Tags:      []string{"work"},
 				Reusable:  tt.reusable,
@@ -221,7 +223,7 @@ func TestRegisterNodeTokenTransaction(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if base, err := ParseJoinCode(token.Token); err != nil || base != "https://control.test/deploy" {
+			if base, err := worldprotocol.ParseJoinCode(token.Token); err != nil || base != "https://control.test/deploy" {
 				t.Fatalf("issued join code base = %q, %v", base, err)
 			}
 			if tt.revoked {
@@ -236,7 +238,7 @@ func TestRegisterNodeTokenTransaction(t *testing.T) {
 				go func() {
 					public, _, err := ed25519.GenerateKey(rand.Reader)
 					if err == nil {
-						_, err = registerNode(db, RegisterNodeRequest{
+						_, err = registerNode(db, worldprotocol.RegisterNodeRequest{
 							NodeName:   name,
 							JoinToken:  strings.Replace(token.Token, "https://control.test/deploy", "http://local.test", 1),
 							SignPublic: public,
@@ -280,7 +282,7 @@ func TestRegistrationConflictRollsBackToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeDB()
-	request := CreateJoinTokenRequest{
+	request := worldprotocol.CreateJoinTokenRequest{
 		Owner:     "alice",
 		ExpiresAt: time.Now().Add(time.Hour).UnixMilli(),
 	}
@@ -296,7 +298,7 @@ func TestRegistrationConflictRollsBackToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	node := RegisterNodeRequest{
+	node := worldprotocol.RegisterNodeRequest{
 		NodeName:   "office",
 		JoinToken:  first.Token,
 		SignPublic: public,
@@ -325,7 +327,7 @@ func TestPeerDomainPersistence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			peer := PeerDomain{Status: DomainPendingOutbound, Domain: "bob.org", PublicKey: make([]byte, 32), Entries: PeerEntries{Relays: []string{"https://x.test"}}}
+			peer := worldprotocol.PeerDomain{Status: worldprotocol.DomainPendingOutbound, Domain: "bob.org", PublicKey: make([]byte, 32), Entries: worldprotocol.PeerEntries{Relays: []string{"https://x.test"}}}
 			saved, added, _, err := importPeerDomain(db, peer)
 			if err != nil || added != "" || saved.AddedAt <= 0 {
 				t.Fatal(saved, added, err)
@@ -335,7 +337,7 @@ func TestPeerDomainPersistence(t *testing.T) {
 				t.Fatal(err)
 			}
 			repeated, created, changed, err := importPeerDomain(db, peer)
-			if err != nil || created != DomainPendingOutbound || changed || !reflect.DeepEqual(repeated, saved) {
+			if err != nil || created != worldprotocol.DomainPendingOutbound || changed || !reflect.DeepEqual(repeated, saved) {
 				t.Fatalf("duplicate import: record=%+v previous=%q changed=%t err=%v", repeated, created, changed, err)
 			}
 			if err = db.Raw("SELECT total_changes()").Scan(&after).Error; err != nil || after != before {

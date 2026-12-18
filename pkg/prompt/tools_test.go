@@ -35,7 +35,7 @@ func TestFormatSpawnAgentDescription(t *testing.T) {
 	}
 	const instructions = "将可独立执行的工作委派给一个直接子 Agent，子任务可以并行运行。" +
 		"message 应提供目标、必要材料和预期交付物；默认不继承历史，需要时明确设置 fork_turns。" +
-		"返回 session_id 和 input_item_id 表示首个任务已接收。默认在每轮结束时回报，notify_on_finish=false 关闭自动回报。" +
+		"返回 session_id 和 input_item_id 表示首个任务已接收。默认在每轮结束时回报，只有兄弟来信的轮次不回报。notify_on_finish=false 关闭自动回报。" +
 		"需要等待子任务结果时使用 wait_agent，可读取最终正文。"
 	for _, tt := range []struct {
 		name   string

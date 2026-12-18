@@ -420,7 +420,7 @@ func newBuiltinExecutor() (executor.Executor, error) {
 }
 
 // newConfiguredExecutor 按种类把 executors/ 里的配置转成 Executor；种类在加载时已校验。
-func newConfiguredExecutor(executorConfig *defs.ExecutorConfig) executor.Executor {
+func (cfg *Config) newConfiguredExecutor(executorConfig *defs.ExecutorConfig) executor.Executor {
 	// 1. 复制定义字段。
 	definition := &defs.ExecutorDefinition{
 		ID:                 executorConfig.ID,
@@ -431,6 +431,7 @@ func newConfiguredExecutor(executorConfig *defs.ExecutorConfig) executor.Executo
 	// 2. 按种类调对应的构造函数。
 	switch executorConfig.Kind {
 	case defs.ExecutorKindLocal:
+		definition.DisableLocalExec = cfg.disableLocalExec
 		return executor.NewLocalExecutor(definition)
 	case defs.ExecutorKindVirtual:
 		return executor.NewVirtualExecutor(executor.NewVirtualExecutorOpt(definition, nil))

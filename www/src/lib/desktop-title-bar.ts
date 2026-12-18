@@ -16,5 +16,5 @@ export function watchDesktopTitleBar() {
     )
   )
   const runtime = (window as unknown as { mygo?: MyGoRuntime }).mygo
-  runtime?.on("mygo:title-bar", ({ height }) => setVisible(height))
+  runtime?.on?.("mygo:title-bar", ({ height }) => setVisible(height))
 }

@@ -240,7 +240,7 @@ func (r *runtimeImpl) ImportSession(ctx context.Context, req ImportSessionReques
 		return defs.Conversation{}, errors.New("external_session_id is required")
 	}
 	b := defs.ExternalSession{AgentType: p.agentType, ExecutorID: p.ExecutorID, Cwd: p.Cwd, SessionID: req.ExternalSessionID}
-	return r.openImportedConversation(ctx, defs.Session{AgentName: p.AgentName, External: &b}, req.Title, defs.ExecutorSettings{DefaultExecutorID: p.ExecutorID, WorkspaceDirectories: map[string]string{p.ExecutorID: p.Cwd}})
+	return r.openImportedConversation(ctx, defs.Session{AgentName: p.AgentName, External: &b}, externalagent.CleanExternalSessionTitle(req.Title), defs.ExecutorSettings{DefaultExecutorID: p.ExecutorID, WorkspaceDirectories: map[string]string{p.ExecutorID: p.Cwd}})
 }
 
 // openImportedConversation 先显式保存独立根的绑定，再等待恢复。导入与转出共用这条失败清理路径。

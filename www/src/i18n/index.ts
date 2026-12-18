@@ -1,3 +1,9 @@
+import {
+  $appState,
+  isOpenVaalaAppHost,
+  setAppPreference,
+  subscribeAppState,
+} from "../lib/api/app-bridge"
 import { createInstance } from "i18next"
 import { initReactI18next } from "react-i18next"
 import zhCN from "./locales/zh-CN.json" with { type: "json" }
@@ -28,6 +34,10 @@ export function resolveLanguage(
 
 i18n.on("languageChanged", (language) => {
   if (typeof document !== "undefined") document.documentElement.lang = language
+  if (isOpenVaalaAppHost()) {
+    void setAppPreference({ language }).catch(console.error)
+    return
+  }
   try {
     window.localStorage.setItem(preferenceKey, language)
   } catch {
@@ -39,7 +49,8 @@ i18n.on("languageChanged", (language) => {
 export async function initializeI18n(): Promise<void> {
   let saved: string | null = null
   try {
-    saved = window.localStorage.getItem(preferenceKey)
+    saved =
+      $appState.get()?.language ?? window.localStorage.getItem(preferenceKey)
   } catch {
     // 无法读取偏好时，继续使用浏览器语言。
   }
@@ -56,5 +67,8 @@ export async function initializeI18n(): Promise<void> {
     fallbackLng: "zh-CN",
     returnNull: false,
     interpolation: { escapeValue: false },
+  })
+  subscribeAppState(({ language }) => {
+    if (language !== i18n.language) void i18n.changeLanguage(language)
   })
 }
