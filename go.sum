@@ -22,10 +22,10 @@ github.com/ProtonMail/go-crypto v1.4.1 h1:9RfcZHqEQUvP8RzecWEUafnZVtEvrBVL9BiF67
 github.com/ProtonMail/go-crypto v1.4.1/go.mod h1:e1OaTyu5SYVrO9gKOEhTc+5UcXtTUa+P3uLudwcgPqo=
 github.com/VaalaCat/llmkit v0.0.2-0.20261220081902-43a75081891a h1:3i0AttJkt5C1HFvQVlFBU9lvq/XAYx3LuEuJOE6IZts=
 github.com/VaalaCat/llmkit v0.0.2-0.20261220081902-43a75081891a/go.mod h1:ywJEu2NzmgisxlrKWP+13MJDL6YMKkrFI8OukuMdkII=
-github.com/VaalaCat/mygo v1.0.0-beta.14.vaala.1 h1:1AecBSivFOqLD26QgYZ+lgGJ6Iky30sI8o4j940//R0=
-github.com/VaalaCat/mygo v1.0.0-beta.14.vaala.1/go.mod h1:4ZSNAnzFxvAkmK6ELW8dY67RbZvUUd9rXqdI1VUa/+U=
-github.com/VaalaCat/mygo-kit v0.0.0-20261220090502-281f58d454a3 h1:oCBRz/7BjBG3x7nWeA/Ca/nLFq2D6JvJRF2jBVe42Cw=
-github.com/VaalaCat/mygo-kit v0.0.0-20261220090502-281f58d454a3/go.mod h1:dFayG2v8djQvC9vuFx9TT4R6hIUo6J6eO5LFvQOuGJM=
+github.com/VaalaCat/mygo v1.0.0-beta.14.vaala.2 h1:KijKVFOXqPV6PBc/m32D75dBG/vkHkqkNLrwpDQY354=
+github.com/VaalaCat/mygo v1.0.0-beta.14.vaala.2/go.mod h1:4ZSNAnzFxvAkmK6ELW8dY67RbZvUUd9rXqdI1VUa/+U=
+github.com/VaalaCat/mygo-kit v0.0.0-20261220114340-56373510befe h1:4ZPyoOP6Jsr/8ADOw3dvhEwcMX9hVfS5S98mKRwiOjQ=
+github.com/VaalaCat/mygo-kit v0.0.0-20261220114340-56373510befe/go.mod h1:cAUQ5HWBmtBy6IdHRaHqvsE+Fe1UvQYSdmRVdXeoxZA=
 github.com/alecthomas/assert/v2 v2.7.0 h1:QtqSACNS3tF7oasA8CU6A6sXZSBDqnm7RfpLl9bZqbE=
 github.com/alecthomas/assert/v2 v2.7.0/go.mod h1:Bze95FyfUr7x34QZrjL+XP+0qgp/zg8yS+TtBj1WA3k=
 github.com/alecthomas/chroma/v2 v2.14.0 h1:R3+wzpnUArGcQz7fCETQBzO5n9IMNi13iIs46aU4V9E=

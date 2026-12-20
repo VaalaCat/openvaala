@@ -151,21 +151,24 @@ func (d *Desktop) appBootstrap() AppBootstrap {
 		state.ActiveConvID = p.ActiveConversationID
 	}
 	for _, profile := range d.getServerProfiles() {
-		s := AppServer{ID: profile.ID, Name: profile.Name, URL: profile.URL, ProxyBase: d.webviewProxy.proxyBase(profile.ID), Hidden: slices.Contains(p.HiddenServers, profile.ID), IsLocal: profile.ID == localServerID}
+		s := AppServer{ID: profile.ID, Name: profile.Name, ProxyBase: d.webviewProxy.proxyBase(profile.ID), Hidden: slices.Contains(p.HiddenServers, profile.ID), IsLocal: profile.ID == localServerID}
 		if profile.NodeAddr != nil {
 			s.NodeAddr = *profile.NodeAddr
 		}
 		if s.IsLocal {
 			s.URL = "ws://127.0.0.1/api/v1/openvaala"
-		} else if target, err := world.ParseRemoteAccessURL(profile.URL); err == nil {
-			target.Token = ""
-			s.PublicKey = base64.StdEncoding.EncodeToString(target.PublicKey)
-			s.URL, _ = world.FormatRemoteAccessURL(profile.URL, target)
 		} else if u, err := url.Parse(profile.URL); err == nil {
-			u.User = nil
-			u.RawQuery = ""
-			u.Fragment = ""
-			s.URL = u.String()
+			if target, err := world.ParseRemoteAccessURL(profile.URL); err == nil {
+				target.Token = ""
+				s.PublicKey = base64.StdEncoding.EncodeToString(target.PublicKey)
+				origin := url.URL{Scheme: u.Scheme, Host: u.Host}
+				s.URL, _ = world.FormatRemoteAccessURL(origin.String(), target)
+			} else {
+				u.User = nil
+				u.RawQuery = ""
+				u.Fragment = ""
+				s.URL = u.String()
+			}
 		}
 		state.Servers = append(state.Servers, s)
 	}
