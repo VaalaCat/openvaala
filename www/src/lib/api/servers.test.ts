@@ -1,5 +1,11 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
+import {
+  cleanTestStorage,
+  setTestStorageKey,
+  useTestStorageEngine,
+} from "@nanostores/persistent"
+import { $appState, type AppServerInput } from "./app-bridge"
 import { ServerConnection } from "./server-connection"
 import { parseWorldLink } from "./world-transport"
 import {
@@ -40,6 +46,38 @@ test("pool identity uses the saved World key regardless of the dialing URL", () 
     ["https://second.example", "node-key", "world:node-key"],
   ] as const)
     assert.equal(getServerIdentityKey({ url, publicKey }), expected)
+})
+
+test("invalid profiles stay editable and never take a foreground or background connection", () => {
+  const valid = { url: "ws://example.test/api/v1/openvaala", token: "" }
+  const world =
+    "https://relay.test/web/v1/#world=" +
+    Buffer.from(
+      JSON.stringify({
+        public_key: Buffer.alloc(32).toString("base64"),
+        entries: { direct_urls: ["ws://[fe80::1%25wlan0]"] },
+      })
+    ).toString("base64url")
+  for (const url of [
+    "",
+    "ws://:30443",
+    "ws://host:70000",
+    "ws://192.168.0.999",
+    world,
+    "https://relay.test/#world=bad",
+  ]) {
+    const bad = { url, name: "Office", token: "" }
+    const entries = [bad, valid]
+    assert.equal(getServerDisplay(bad).name, "Office")
+    assert.equal(getServerDisplay({ url }).name, "—")
+    for (const active of entries) {
+      assert.deepEqual(
+        getServerConnectionPlan(entries, active, []).connections,
+        [valid]
+      )
+    }
+    assert.equal(entries[0].url, url)
+  }
 })
 
 test("takeTokenFromHash reads the token written by openvaala web", () => {
@@ -139,6 +177,30 @@ test("server displays keep node identity separate from the connection host", () 
     },
   ] as const) {
     assert.deepEqual(getServerDisplay(profile, route), expected)
+  }
+})
+
+test("World imports preserve original zone addresses from both profiles", (t) => {
+  const before = $servers.get()
+  t.after(() => $servers.set(before))
+  const publicKey = Buffer.alloc(32).toString("base64")
+  const link = (direct_urls: string[]) =>
+    "https://relay.example/#world=" +
+    Buffer.from(
+      JSON.stringify({ public_key: publicKey, entries: { direct_urls } })
+    ).toString("base64url")
+  const imported = ["ws://[fe80::1%25wlan0]", "https://direct.example"]
+  for (const saved of [
+    ["ws://[fe80::1%25eth0]"],
+    ["ws://[fe80::1%eth0]", "https://old.example"],
+  ]) {
+    $servers.set([{ url: link(saved), publicKey, token: "" }])
+    const merged = upsertServer({ url: link(imported), token: "" })!
+    const payload = JSON.parse(
+      Buffer.from(merged.split("#world=")[1], "base64url").toString()
+    )
+    assert.deepEqual(payload.entries.direct_urls, [...imported, ...saved])
+    assert.equal(getServerDisplay({ url: merged }).host, "direct.example")
   }
 })
 
@@ -425,7 +487,7 @@ test("upsertServer, setActiveServerURL, and removeServer manage profiles cleanly
 
   // Editing URL updates active target in place.
   upsertServer({
-    previousURL: "ws://10.0.0.5:8790/api/v1/openvaala",
+    previous: $servers.get()[0],
     url: "wss://gpu.vaala.dev/api/v1/openvaala",
     token: "tok-2",
     name: "GPU",
@@ -434,7 +496,7 @@ test("upsertServer, setActiveServerURL, and removeServer manage profiles cleanly
   assert.equal($servers.get()[0]?.url, "wss://gpu.vaala.dev/api/v1/openvaala")
 
   // Deleting active server falls back to default page server.
-  removeServer("wss://gpu.vaala.dev/api/v1/openvaala")
+  removeServer($servers.get()[0])
   assert.equal($servers.get().length, 0)
   assert.equal($activeServerURL.get(), "")
 })
@@ -528,4 +590,96 @@ test("standalone connection tests dial the entered address and token directly", 
   assert.deepEqual(addresses, [
     "ws://new.example/api/v1/openvaala?token=new%20token",
   ])
+})
+
+test("restoring a zone-only World link keeps its identity for later imports", async (t) => {
+  useTestStorageEngine()
+  t.after(cleanTestStorage)
+  const publicKey = Buffer.alloc(32).toString("base64")
+  const link = (url: string) =>
+    "https://relay.test/#world=" +
+    Buffer.from(
+      JSON.stringify({ public_key: publicKey, entries: { direct_urls: [url] } })
+    ).toString("base64url")
+  const zone = "ws://[fe80::1%25wlan0]"
+  setTestStorageKey(
+    "openvaala.servers",
+    JSON.stringify([{ url: link(zone), name: "Saved", token: "" }])
+  )
+  const restored: typeof import("./servers") = await import(
+    "./servers.ts?restore-zone" as string
+  )
+  assert.equal(restored.$servers.get()[0].publicKey, publicKey)
+  const direct = "wss://direct.test"
+  const merged = restored.upsertServer({ url: link(direct), token: "" })!
+  assert.equal(restored.$servers.get().length, 1)
+  assert.equal(restored.$servers.get()[0].name, "Saved")
+  assert.deepEqual(parseWorldLink(merged).target.entries.direct_urls, [
+    direct,
+    zone,
+  ])
+})
+
+test("deleting one empty host profile keeps the other profile's visibility by ID", async (t) => {
+  let saved: AppServerInput[] = []
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      mygo: {
+        async call(
+          _method: string,
+          _active: string,
+          servers: AppServerInput[]
+        ) {
+          saved = servers
+        },
+      },
+    },
+  })
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "window")
+    $appState.set(undefined)
+  })
+  const hosted: typeof import("./servers") = await import(
+    "./servers.ts?visibility" as string
+  )
+  for (const hidden of [true, false]) {
+    $appState.set({
+      platform: "mobile",
+      language: "en",
+      uiMode: "webview",
+      theme: "dark",
+      linkOpenBehavior: "system",
+      activeServerId: "local",
+      servers: [
+        {
+          id: "local",
+          isLocal: true,
+          url: "ws://127.0.0.1/api/v1/openvaala",
+          proxyBase: "http://127.0.0.1:1234/_app/key/local",
+        },
+        {
+          id: "one",
+          url: "",
+          hidden,
+          proxyBase: "http://127.0.0.1:1234/_app/key/one",
+        },
+        {
+          id: "two",
+          url: "",
+          hidden: !hidden,
+          proxyBase: "http://127.0.0.1:1234/_app/key/two",
+        },
+      ],
+    })
+    hosted.removeServer(hosted.$servers.get()[1])
+    await Promise.resolve()
+    assert.deepEqual(
+      saved.map(({ id, hidden }) => [id, hidden]),
+      [
+        ["local", false],
+        ["two", !hidden],
+      ]
+    )
+  }
 })

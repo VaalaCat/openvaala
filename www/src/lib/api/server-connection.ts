@@ -29,6 +29,7 @@ import {
 import {
   WorldTransport,
   connectionBudget,
+  getWorldDialEntries,
   parseWorldLink,
   type WorldConnectionRoute,
   type WorldTarget,
@@ -188,10 +189,20 @@ export class ServerConnection {
     entry: ConnectionEntry,
     deps: ServerConnectionDeps = defaultDeps
   ) {
-    this.entry =
-      entry.url.includes("#world=") && !entry.worldTarget
-        ? { ...entry, worldTarget: parseWorldLink(entry.url).target }
-        : entry
+    this.entry = entry
+    if (entry.url.includes("#world=") && !entry.worldTarget) {
+      try {
+        const { target } = parseWorldLink(entry.url)
+        if (!getWorldDialEntries(target))
+          throw new Error("no usable World entries")
+        this.entry = { ...entry, worldTarget: target }
+      } catch {
+        this.$status.set({
+          state: "reconnecting",
+          reason: "Invalid World link",
+        })
+      }
+    }
     this.proxyBase = getAppProxyBase(entry.url)
     this.deps = deps
   }
@@ -205,6 +216,8 @@ export class ServerConnection {
   // 建立连接并保持到返回的函数被调用；断线按退避重连
   run(): () => void {
     // 1. 登记这一次运行并开始连接。
+    if (this.entry.url.includes("#world=") && !this.entry.worldTarget)
+      return () => {}
     if (this.isRunning) this.stop(this.runID)
     const runID = ++this.runID
     this.isRunning = true

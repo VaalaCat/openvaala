@@ -182,7 +182,7 @@ func TestWorkspacePreferences(t *testing.T) {
 	}
 }
 
-// TestRemoteServerPreferences 检查损坏的单条远端服务器记录被跳过、其余合法偏好照常加载，且失效的 ActiveServer 退回默认。
+// TestRemoteServerPreferences 检查无效 ID 被跳过、坏地址保留，且失效的 ActiveServer 退回默认。
 func TestRemoteServerPreferences(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "preferences.json")
 	content := `{
@@ -205,7 +205,10 @@ func TestRemoteServerPreferences(t *testing.T) {
 	if d.preferences.ActiveServer != "" {
 		t.Fatalf("ActiveServer = %q, want empty fallback", d.preferences.ActiveServer)
 	}
-	if len(d.preferences.RemoteServers) != 1 || d.preferences.RemoteServers[0].ID != "dev" || d.preferences.RemoteServers[0].URL != "ws://10.0.0.5:8790/api/v1/openvaala" || d.preferences.RemoteServers[0].Token != "tok1" {
+	if !slices.Equal(d.preferences.RemoteServers, []remoteServer{
+		{ID: "bad-scheme", URL: "ftp://10.0.0.3:21"},
+		{ID: "dev", Name: "Dev Box", URL: "ws://10.0.0.5:8790/api/v1/openvaala", Token: "tok1"},
+	}) {
 		t.Fatalf("RemoteServers = %+v", d.preferences.RemoteServers)
 	}
 }

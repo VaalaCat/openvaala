@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -53,6 +54,8 @@ func TestAppBootstrapServerURLs(t *testing.T) {
 		t.Fatal(err)
 	}
 	publicKey := base64.StdEncoding.EncodeToString(target.PublicKey)
+	_, fragment, _ := strings.Cut(worldURL, "#")
+	withToken := "#" + fragment + "&token=" + token
 
 	// 2. 保存档案并检查 GetBootstrap 使用的同一份状态。
 	for _, tc := range []struct {
@@ -62,11 +65,21 @@ func TestAppBootstrapServerURLs(t *testing.T) {
 		{"direct", directURL + "?token=" + token, localServerID, directURL, ""},
 		{"selected_world", worldURL + "&token=" + token, "remote", worldURL, publicKey},
 		{"world_with_encoded_token_name", worldURL + "&%74oken=" + token, "remote", worldURL, publicKey},
+		{"world_ws", "ws://world.example" + withToken, "remote", strings.Replace(worldURL, "https:", "http:", 1), publicKey},
+		{"world_wss", "wss://world.example/path" + withToken, "remote", worldURL, publicKey},
+		{"world_host_port", "world.example:30443" + withToken, "remote", strings.Replace(worldURL, "world.example", "world.example:30443", 1), publicKey},
+		{"world_userinfo", "https://user:" + token + "@world.example/web/v1/?token=" + token + "#" + fragment + "&%74oken=" + token, "remote", worldURL, publicKey},
+		{"world_invalid_origin", "not a page" + withToken, "remote", strings.Replace(worldURL, "world.example", "direct.example", 1), publicKey},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := testDesktop()
 			d.preferences.UIMode = UIModeWebView
 			d.webviewProxy = newWebviewProxy()
+			defer d.webviewProxy.Close()
+			origin, err := d.webviewProxy.EnsureRunning(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := d.saveAppServers(tc.active, []AppServerInput{{ID: "remote", URL: tc.input}}); err != nil {
 				t.Fatal(err)
 			}
@@ -74,6 +87,9 @@ func TestAppBootstrapServerURLs(t *testing.T) {
 				t.Fatal("未保存档案令牌")
 			}
 			state := d.appBootstrap()
+			if local := state.Servers[0]; !local.IsLocal || local.URL != "ws://127.0.0.1/api/v1/openvaala" || !strings.HasPrefix(local.ProxyBase, origin+"/_app/") {
+				t.Fatal("本机未启动时也应提供有效地址和回环代理")
+			}
 			if state.ActiveServerID != tc.active || state.UIMode != UIModeWebView {
 				t.Fatalf("activeServerID = %q, uiMode = %q", state.ActiveServerID, state.UIMode)
 			}
@@ -91,6 +107,45 @@ func TestAppBootstrapServerURLs(t *testing.T) {
 			server := state.Servers[index]
 			if server.URL != tc.wantURL || server.PublicKey != tc.wantKey {
 				t.Fatalf("URL = %q, publicKey = %q; want %q and %q", server.URL, server.PublicKey, tc.wantURL, tc.wantKey)
+			}
+		})
+	}
+}
+
+// TestAppBridgeInvalidProfiles 检查坏档案的保存、修正和删除。
+func TestAppBridgeInvalidProfiles(t *testing.T) {
+	for _, raw := range []string{"", "ftp://host/#token=private", "ws://[bad", "https://host/#world=broken"} {
+		t.Run(raw, func(t *testing.T) {
+			// 1. 宿主只公布可公开的字段，坏地址不传凭据。
+			d := testDesktop()
+			d.webviewProxy = newWebviewProxy()
+			d.preferencesPath = filepath.Join(t.TempDir(), "preferences.json")
+			bad := remoteServer{ID: "bad", Name: "Bad", URL: raw, Token: "private"}
+			d.preferences.RemoteServers = []remoteServer{bad}
+			server := d.appBootstrap().Servers[1]
+			if server.URL != "" {
+				t.Fatal("坏地址不应传给网页")
+			}
+			// 2. 保存其它档案并重新加载，原档案仍在。
+			good := AppServerInput{ID: "good", URL: "ws://good.test"}
+			unchanged := AppServerInput{ID: server.ID, Name: server.Name, URL: server.URL}
+			if err := d.saveAppServers("good", []AppServerInput{unchanged, good}); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.loadPreferences(); err != nil || len(d.preferences.RemoteServers) != 2 || d.preferences.RemoteServers[0] != bad {
+				t.Fatal("坏档案或原密钥丢失", err)
+			}
+			// 3. 修改地址需要重新验证，删除时不补回。
+			unchanged.URL = "ftp://wrong"
+			if err := d.saveAppServers("good", []AppServerInput{unchanged, good}); err == nil {
+				t.Fatal("错误的新地址被接受")
+			}
+			unchanged.URL, unchanged.Token = "ws://fixed.test", "new"
+			if err := d.saveAppServers("good", []AppServerInput{unchanged, good}); err != nil || d.preferences.RemoteServers[0].Token != "new" {
+				t.Fatal("未保存修复后的档案", err)
+			}
+			if err := d.saveAppServers("good", []AppServerInput{good}); err != nil || len(d.preferences.RemoteServers) != 1 || d.preferences.RemoteServers[0].ID != "good" {
+				t.Fatal("未删除目标档案", err)
 			}
 		})
 	}

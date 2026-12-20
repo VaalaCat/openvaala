@@ -924,12 +924,29 @@ func parseRemoteServerInput(rawURL, fallbackToken string) (remoteServerInput, er
 	if trimmed == "" {
 		return remoteServerInput{}, errors.New("server address is required")
 	}
-	if strings.Contains(trimmed, "#world=") {
+	if page, _, ok := strings.Cut(trimmed, "#world="); ok {
 		target, err := world.ParseRemoteAccessURL(trimmed)
 		if err != nil {
 			return remoteServerInput{}, err
 		}
-		return remoteServerInput{URL: strings.SplitN(trimmed, "&token=", 2)[0], Token: cmp.Or(target.Token, strings.TrimSpace(fallbackToken)), ExtractedToken: target.Token != "", DefaultName: target.Name, WorldTarget: &target}, nil
+		// 2. World 档案只保留页面来源和公开目标；无效页面从拨号入口选取。
+		if !strings.Contains(page, "://") {
+			page = "https://" + strings.TrimPrefix(page, "//")
+		}
+		var origin string
+		if u, err := url.Parse(page); err == nil && u.Hostname() != "" {
+			switch u.Scheme {
+			case "http", "https", "ws", "wss":
+				origin = (&url.URL{Scheme: strings.Replace(u.Scheme, "ws", "http", 1), Host: u.Host}).String()
+			}
+		}
+		token := target.Token
+		target.Token = ""
+		link, err := world.FormatRemoteAccessURL(origin, target)
+		if err != nil {
+			return remoteServerInput{}, err
+		}
+		return remoteServerInput{URL: link, Token: cmp.Or(token, strings.TrimSpace(fallbackToken)), ExtractedToken: token != "", DefaultName: target.Name, WorldTarget: &target}, nil
 	}
 	candidate := trimmed
 	if !strings.Contains(candidate, "://") {
@@ -939,7 +956,7 @@ func parseRemoteServerInput(rawURL, fallbackToken string) (remoteServerInput, er
 	if err != nil {
 		return remoteServerInput{}, fmt.Errorf("invalid server address: %w", err)
 	}
-	// 2. 按协议规范 scheme 和路径，并从 fragment 或 query 里拆出 token。
+	// 3. 按协议规范 scheme 和路径，并从 fragment 或 query 里拆出 token。
 	token := ""
 	if parsed.Fragment != "" {
 		if fragQuery, fragErr := url.ParseQuery(parsed.Fragment); fragErr == nil {
@@ -967,7 +984,7 @@ func parseRemoteServerInput(rawURL, fallbackToken string) (remoteServerInput, er
 	if parsed.Host == "" {
 		return remoteServerInput{}, errors.New("server host is required")
 	}
-	// 3. 清除查询参数和 fragment，只保存干净连接地址。
+	// 4. 清除查询参数和 fragment，只保存干净连接地址。
 	parsed.RawQuery, parsed.Fragment, parsed.RawFragment = "", "", ""
 	if token != "" {
 		return remoteServerInput{URL: parsed.String(), Token: token, DefaultName: parsed.Hostname(), ExtractedToken: true}, nil
@@ -994,7 +1011,10 @@ func getServerDisplay(server remoteServer) (name, address string) {
 	if server.NodeAddr != nil {
 		address = *server.NodeAddr
 	}
-	endpoint, _ := url.Parse(raw)
+	endpoint, err := url.Parse(raw)
+	if err != nil || endpoint.Hostname() == "" {
+		return cmp.Or(name, server.ID), address
+	}
 	name, address = cmp.Or(name, endpoint.Hostname()), cmp.Or(address, endpoint.Host)
 	if name == address {
 		address = ""

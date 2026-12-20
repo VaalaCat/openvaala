@@ -1004,6 +1004,7 @@
     "uiMode": {
       "title": "界面模式",
       "native": "原生",
+      "switchToNative": "切回原生模式",
       "webview": "WebView"
     },
     "links": {

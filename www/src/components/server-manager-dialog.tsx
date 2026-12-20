@@ -46,7 +46,7 @@ const $noConnection = atom<
 >(undefined)
 
 interface FormState {
-  editingURL?: string
+  editing?: ServerEntry
   name: string
   url: string
   token: string
@@ -105,7 +105,7 @@ export function ServerManagerDialog({
   const parsed = parseServerInput(form.url, form.token)
   const worldTarget = parsed.ok ? parsed.worldTarget : undefined
   const urlError = form.url.trim() && !parsed.ok ? parsed.error : undefined
-  const [deleteConfirmURL, setDeleteConfirmURL] = useState<string | null>(null)
+  const [deleteConfirmServer, setDeleteConfirmServer] = useState<ServerEntry>()
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState<ServerTestResult | null>(null)
 
@@ -113,7 +113,7 @@ export function ServerManagerDialog({
     if (!nextOpen) {
       setMode(initialMode)
       setForm(emptyForm)
-      setDeleteConfirmURL(null)
+      setDeleteConfirmServer(undefined)
       setTesting(false)
       setTestResult(null)
     }
@@ -121,13 +121,13 @@ export function ServerManagerDialog({
   }
 
   function openForm(entry?: ServerEntry) {
-    setDeleteConfirmURL(null)
+    setDeleteConfirmServer(undefined)
     setTesting(false)
     setTestResult(null)
     if (entry) {
       const address = parseServerInput(entry.url)
       setForm({
-        editingURL: entry.url,
+        editing: entry,
         name: entry.name || (address.ok && address.worldTarget?.name) || "",
         url: entry.url,
         token: entry.token,
@@ -166,10 +166,10 @@ export function ServerManagerDialog({
   function handleSave(switchNow: boolean) {
     if (!parsed.ok) return
     const url = upsertServer({
-      previousURL: form.editingURL,
+      previous: form.editing,
       url: parsed.url,
       token: parsed.token,
-      name: form.name || (form.editingURL ? "" : undefined),
+      name: form.name || (form.editing ? "" : undefined),
     })
     if (!url) return
     if (switchNow) {
@@ -192,24 +192,20 @@ export function ServerManagerDialog({
     onSwitch?.()
   }
 
-  function handleDelete(url: string, isActive: boolean) {
+  function handleDelete(server: ServerEntry, isActive: boolean) {
     if (isActive) {
-      setDeleteConfirmURL(url)
+      setDeleteConfirmServer(server)
       return
     }
-    removeServer(url)
+    removeServer(server)
   }
 
   const title =
     mode === "list"
       ? t("connection.servers.manageTitle")
-      : form.editingURL
+      : form.editing
         ? t("connection.servers.editTitle")
         : t("connection.servers.addTitle")
-
-  const deleteConfirmServer = deleteConfirmURL
-    ? entries.find((s) => s.url === deleteConfirmURL)
-    : undefined
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
@@ -225,12 +221,12 @@ export function ServerManagerDialog({
                 const isActive = activeURL === server.url
                 return (
                   <div
-                    key={server.url}
+                    key={server.serverID ?? server.url}
                     className="flex items-center gap-1 px-2 py-1"
                   >
                     <Button
                       variant="ghost"
-                      className="h-auto min-w-0 flex-1 justify-start py-2 text-ui selection-value"
+                      className="selection-value h-auto min-w-0 flex-1 justify-start py-2 text-ui"
                       aria-description={t("connection.servers.connect")}
                       onClick={() => handleSwitch(server.url)}
                     >
@@ -270,7 +266,7 @@ export function ServerManagerDialog({
                           size="sm"
                           variant="ghost"
                           className="text-ui color-destructive"
-                          onClick={() => handleDelete(server.url, isActive)}
+                          onClick={() => handleDelete(server, isActive)}
                         >
                           {t("connection.servers.delete")}
                         </Button>
@@ -295,7 +291,7 @@ export function ServerManagerDialog({
                       className="text-ui"
                       size="sm"
                       variant="outline"
-                      onClick={() => setDeleteConfirmURL(null)}
+                      onClick={() => setDeleteConfirmServer(undefined)}
                     >
                       {t("common.actions.cancel")}
                     </Button>
@@ -304,8 +300,8 @@ export function ServerManagerDialog({
                       size="sm"
                       variant="destructive"
                       onClick={() => {
-                        removeServer(deleteConfirmServer.url)
-                        setDeleteConfirmURL(null)
+                        removeServer(deleteConfirmServer)
+                        setDeleteConfirmServer(undefined)
                         handleOpenChange(false)
                       }}
                     >

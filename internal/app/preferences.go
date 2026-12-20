@@ -213,7 +213,7 @@ func (d *Desktop) loadPreferences() error {
 	if !slices.ContainsFunc(kit.PalettePresets(), func(preset kit.PalettePreset) bool { return preset.ID == p.Palette }) {
 		p.Palette = defaultPalette
 	}
-	// 3. 跳过损坏或重名的远端服务器条目。
+	// 3. 跳过无效或重复的档案 ID，保留无法解析的地址供用户修正。
 	if len(p.RemoteServers) > 0 {
 		validServers := make([]remoteServer, 0, len(p.RemoteServers))
 		seenIDs := make(map[string]bool, len(p.RemoteServers))
@@ -223,12 +223,10 @@ func (d *Desktop) loadPreferences() error {
 			if server.ID == "" || server.ID == localServerID || seenIDs[server.ID] {
 				continue
 			}
-			input, parseErr := parseRemoteServerInput(server.URL, server.Token)
-			if parseErr != nil {
-				continue
+			if input, err := parseRemoteServerInput(server.URL, server.Token); err == nil {
+				server.URL, server.Token = input.URL, input.Token
 			}
 			seenIDs[server.ID] = true
-			server.URL, server.Token = input.URL, input.Token
 			validServers = append(validServers, server)
 		}
 		p.RemoteServers = validServers

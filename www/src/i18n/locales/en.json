@@ -1026,6 +1026,7 @@
     "uiMode": {
       "title": "Interface mode",
       "native": "Native",
+      "switchToNative": "Switch to native mode",
       "webview": "WebView"
     },
     "links": {

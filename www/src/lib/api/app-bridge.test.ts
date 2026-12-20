@@ -36,6 +36,25 @@ test("standalone pages keep original HTTP addresses and have no host IPC", async
   await bridge.setAppPreference({ uiMode: "native" })
 })
 
+test("the host can switch to native before bootstrap is ready", async (t) => {
+  const bridge = await import("./app-bridge.ts?native-recovery" as string)
+  const call = t.mock.fn(async () => {})
+  Object.defineProperty(globalThis, "window", {
+    value: { mygo: { call } },
+    configurable: true,
+  })
+  t.after(() => Reflect.deleteProperty(globalThis, "window"))
+
+  assert.equal(bridge.$appState.get(), undefined)
+  await bridge.setAppPreference({ uiMode: "webview" })
+  await bridge.setAppPreference({ language: "en" })
+  await bridge.setAppPreference({ uiMode: "native" })
+  assert.deepEqual(
+    call.mock.calls.map(({ arguments: args }) => args),
+    [["openvaalaApp.SetPreference", { uiMode: "native" }]]
+  )
+})
+
 test("MyGo bootstrap, profile changes and runtime requests share the host state", async (t) => {
   // 1. 在第一次读取网页档案之前注入 MyGo。
   const calls: unknown[][] = []
@@ -126,7 +145,7 @@ test("MyGo bootstrap, profile changes and runtime requests share the host state"
   assert.match(newID, /^[a-f0-9-]{36}$/)
   assert.ok(JSON.stringify(calls.at(-1)).includes("new-token"))
   servers.upsertServer({
-    previousURL: added,
+    previous: servers.$servers.get().find((s) => s.serverID === newID),
     url: added,
     token: "",
     name: "renamed",
@@ -137,7 +156,9 @@ test("MyGo bootstrap, profile changes and runtime requests share the host state"
     newID
   )
   assert.ok(!JSON.stringify(calls.at(-1)).includes("new-token"))
-  servers.removeServer(added)
+  servers.removeServer(
+    servers.$servers.get().find((s) => s.serverID === newID)!
+  )
   await Promise.resolve()
   assert.ok(!JSON.stringify(calls.at(-1)).includes(newID))
   // 4. World 管理请求保留指定的管理 Token，不使用 Runtime 凭据。
@@ -272,6 +293,73 @@ test("MyGo bootstrap, profile changes and runtime requests share the host state"
     ])
   }
   assert.equal(sockets.length, 1)
+
+  // 7. 后台异常档案不占用连接，编辑和删除时其余档案仍随列表提交给宿主。
+  for (const badURL of ["", "ws://:30443", "https://relay.test/#world=bad"]) {
+    const bad = { ...remote, id: "bad", url: badURL, hidden: false }
+    emit({ ...bootstrap, servers: [local, bad, remote] })
+    const entries = servers.$servers.get()
+    assert.equal(entries[1].url, badURL)
+    assert.deepEqual(
+      servers.getServerConnectionPlan(entries, entries[0], []).connections,
+      [entries[0], entries[2]]
+    )
+    servers.setSidebarServerVisible(remote.url, true)
+    await Promise.resolve()
+    const saved: unknown = calls.at(-1)?.[2]
+    assert.ok(Array.isArray(saved))
+    assert.equal(saved.find((s) => s.id === "bad")?.url, badURL)
+    const fixed = servers.upsertServer({
+      previous: entries[1],
+      url: "ws://fixed.test",
+      token: "",
+    })!
+    assert.equal(
+      servers.$servers.get().find((s) => s.url === fixed)?.serverID,
+      "bad"
+    )
+    servers.removeServer(servers.$servers.get().find((s) => s.url === fixed)!)
+    await Promise.resolve()
+    assert.deepEqual(
+      servers.$servers.get().map((s) => s.serverID),
+      ["local", "remote"]
+    )
+  }
+  emit({
+    ...bootstrap,
+    servers: [local, { ...remote, proxyBase: "/_app/key/remote" }],
+  })
+  assert.equal(bridge.getAppProxyBase(remote.url), undefined)
+  for (const action of ["delete", "edit"]) {
+    const broken = ["one", "two"].map((id) => ({
+      ...remote,
+      id,
+      url: "",
+      name: id,
+    }))
+    emit({ ...bootstrap, servers: [local, ...broken] })
+    const selected = servers.$servers.get()[2]
+    if (action === "delete") servers.removeServer(selected)
+    else
+      servers.upsertServer({
+        previous: selected,
+        url: "ws://repair.test",
+        token: "",
+      })
+    await Promise.resolve()
+    const saved: unknown = calls.at(-1)?.[2]
+    assert.ok(Array.isArray(saved))
+    assert.deepEqual(
+      saved.map((s) => [s.id, s.url]),
+      [
+        ["local", local.url],
+        ["one", ""],
+        ...(action === "edit"
+          ? [["two", "ws://repair.test/api/v1/openvaala"]]
+          : []),
+      ]
+    )
+  }
 })
 
 test("host marker waits for late IPC and retries the first rejected bootstrap", async (t) => {

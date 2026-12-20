@@ -140,10 +140,17 @@ export async function testAppServer(
 export async function setAppPreference(
   patch: AppPreferencePatch
 ): Promise<void> {
-  // 1. 不回写宿主刚推送的值。
+  // 1. 尚未握手时只允许宿主切回原生界面。
   const state = $appState.get()
+  if (!state) {
+    if (patch.uiMode === "native" && isOpenVaalaAppHost())
+      await getRuntime()?.call("openvaalaApp.SetPreference", {
+        uiMode: "native",
+      })
+    return
+  }
+  // 2. 不回写宿主刚推送的值。
   if (
-    state &&
     Object.entries(patch).some(
       ([key, value]) => state[key as keyof AppPreferencePatch] !== value
     )
@@ -171,7 +178,15 @@ export function getAppProxyBase(serverURLOrID: string): string | undefined {
   const match = servers.find(
     (s) => s.id === serverURLOrID || s.url === serverURLOrID
   )
-  if (match) return match.proxyBase
+  if (match) {
+    const proxy = parseURL(match.proxyBase)
+    return proxy?.protocol === "http:" &&
+      proxy.hostname === "127.0.0.1" &&
+      !proxy.username &&
+      !proxy.password
+      ? match.proxyBase
+      : undefined
+  }
   if (serverURLOrID.includes("#world=")) return
   // 2. 普通 HTTP 接口按同一服务器的协议、主机和端口匹配。
   const origin = parseURL(serverURLOrID.replace(/^ws/, "http"))?.origin
@@ -191,7 +206,8 @@ export function getAppRequestURL(url: URL, serverURLOrID = url.href): URL {
   const base = getAppProxyBase(serverURLOrID)
   if (!base) return url
   // 2. 路径拼接在代理目录之后，WebSocket 跟随回环协议。
-  const result = new URL(base)
+  const result = parseURL(base)
+  if (!result) throw new Error("Invalid app proxy address")
   result.pathname = result.pathname.replace(/\/$/, "") + url.pathname
   result.search = url.search
   if (url.protocol === "ws:" || url.protocol === "wss:")

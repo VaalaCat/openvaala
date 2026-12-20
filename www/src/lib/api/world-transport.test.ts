@@ -9,6 +9,8 @@ import vectors from "../../../../pkg/world/testdata/channel-v3.json" with { type
 import {
   connectionBudget,
   formatWorldConnectionRoute,
+  getWorldDialEntries,
+  parseWorldLink,
   selectRelayInstances,
   WorldTransport,
   createWorldHello,
@@ -18,6 +20,30 @@ import { i18n as webI18n, initializeI18n } from "../../i18n"
 import { createInstance } from "i18next"
 import en from "../../i18n/locales/en.json"
 import zhCN from "../../i18n/locales/zh-CN.json"
+
+test("World keeps usable candidates without rewriting the saved link", () => {
+  const relay = "https://relay.example:30443"
+  for (const invalid of [
+    "ws://[fe80::1%wlan0]",
+    "ws://[fe80::1%25eth0]",
+    "https://host:70000",
+  ]) {
+    const target = {
+      public_key: Buffer.alloc(32).toString("base64"),
+      entries: { direct_urls: [invalid], relays: [invalid, relay] },
+    }
+    const link =
+      "https://page.example/web/v1/#world=" +
+      Buffer.from(JSON.stringify(target)).toString("base64url")
+    const parsed = parseWorldLink(link)
+    assert.equal(parsed.url, link)
+    assert.deepEqual(parsed.target.entries, target.entries)
+    assert.deepEqual(getWorldDialEntries(parsed.target), {
+      direct: [],
+      relays: [relay],
+    })
+  }
+})
 
 for (const { name, instances, key, selected } of relayVectors) {
   test("relay HRW: " + name, async () => {

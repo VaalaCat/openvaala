@@ -157,16 +157,12 @@ func (d *Desktop) appBootstrap() AppBootstrap {
 		}
 		if s.IsLocal {
 			s.URL = "ws://127.0.0.1/api/v1/openvaala"
-		} else if u, err := url.Parse(profile.URL); err == nil {
-			if target, err := world.ParseRemoteAccessURL(profile.URL); err == nil {
-				target.Token = ""
-				s.PublicKey = base64.StdEncoding.EncodeToString(target.PublicKey)
-				origin := url.URL{Scheme: u.Scheme, Host: u.Host}
-				s.URL, _ = world.FormatRemoteAccessURL(origin.String(), target)
-			} else {
+		} else if input, err := parseRemoteServerInput(profile.URL, ""); err == nil {
+			s.URL = input.URL
+			if input.WorldTarget != nil {
+				s.PublicKey = base64.StdEncoding.EncodeToString(input.WorldTarget.PublicKey)
+			} else if u, err := url.Parse(input.URL); err == nil && u.User != nil {
 				u.User = nil
-				u.RawQuery = ""
-				u.Fragment = ""
 				s.URL = u.String()
 			}
 		}
@@ -218,7 +214,15 @@ func (d *Desktop) saveAppServers(active string, servers []AppServerInput) error 
 		if s.IsLocal {
 			return errors.New("invalid local profile")
 		}
-		input, err := parseAppServer(s, existing[s.ID])
+		// 网页以空地址回传无法公开的旧档案，按原 ID 保留宿主记录。
+		old, found := existing[s.ID]
+		if found && s.URL == "" && s.Token == "" && s.Name == old.Name {
+			if _, err := parseRemoteServerInput(old.URL, ""); err != nil {
+				profiles = append(profiles, old)
+				continue
+			}
+		}
+		input, err := parseAppServer(s, old)
 		if err != nil {
 			return err
 		}

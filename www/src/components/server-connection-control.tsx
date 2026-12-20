@@ -193,7 +193,7 @@ export function ServerConnectionControl({
                   : (statusLabel ?? t("connection.state.disconnected"))
                 return (
                   <DropdownMenuRadioItem
-                    key={server.url}
+                    key={server.serverID ?? server.url}
                     value={server.url}
                     onClick={
                       server.url === activeURL

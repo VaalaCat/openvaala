@@ -1,4 +1,5 @@
 import { atom, onSet } from "nanostores"
+import { parseURL } from "../utils"
 import {
   $appState,
   isOpenVaalaAppHost,
@@ -9,6 +10,7 @@ import {
 import {
   parseWorldLink,
   connectionBudget,
+  getWorldDialEntries,
   getWorldRouteHost,
   type WorldConnectionRoute,
   type WorldTarget,
@@ -67,7 +69,7 @@ export type ServerTestResult =
 
 const runtimeServerWSPath = "/api/v1/openvaala"
 
-// 存储里的值损坏时当作没有记录，跳过单条坏记录不丢其余合法条目
+// 跳过无法读取的记录，保留地址无效的档案供用户修正。
 function parseServers(value: string): ServerEntry[] {
   try {
     const servers: unknown = JSON.parse(value)
@@ -82,16 +84,23 @@ function parseServers(value: string): ServerEntry[] {
           return []
         const raw = server as ServerEntry
         const parsed = parseServerInput(raw.url, raw.token)
-        if (!parsed.ok) return []
         const entry: ServerEntry = {
-          url: parsed.url,
-          token: parsed.token,
-          ...(parsed.worldTarget
+          url: parsed.ok ? parsed.url : raw.url,
+          token: parsed.ok ? parsed.token : raw.token,
+          ...(parsed.ok && parsed.worldTarget
             ? { publicKey: parsed.worldTarget.public_key }
             : {}),
           ...(typeof raw.nodeAddr === "string"
             ? { nodeAddr: raw.nodeAddr }
             : {}),
+        }
+        // 浏览器不能拨号的 World 链接仍可按节点公钥合并新入口。
+        if (!parsed.ok && raw.url.includes("#world=")) {
+          try {
+            entry.publicKey = parseWorldLink(raw.url).target.public_key
+          } catch {
+            // 损坏的链接留给用户编辑，不信任另存的公钥。
+          }
         }
         if (typeof raw.name === "string" && raw.name.trim())
           entry.name = raw.name.trim()
@@ -148,7 +157,7 @@ if (isOpenVaalaAppHost()) {
     )
     $hiddenSidebarServers.set(
       state.servers
-        .filter((server) => server.hidden)
+        .filter((server) => server.hidden && server.url)
         .map((server) => server.url)
     )
     applying = false
@@ -160,6 +169,7 @@ if (isOpenVaalaAppHost()) {
     queueMicrotask(() => {
       queued = false
       const hidden = $hiddenSidebarServers.get()
+      const app = $appState.get()
       const servers = $servers
         .get()
         .map(({ serverID, name, url, token, publicKey, nodeAddr }) => ({
@@ -169,11 +179,20 @@ if (isOpenVaalaAppHost()) {
           token: token || undefined,
           publicKey,
           nodeAddr,
-          hidden: hidden.includes(url),
+          hidden: url
+            ? hidden.includes(url)
+            : !!app?.servers.find((server) => server.id === serverID)?.hidden,
           isLocal: serverID === "local",
         }))
+      const activeURL = $activeServerURL.get()
       const active =
-        servers.find((server) => server.url === $activeServerURL.get()) ??
+        servers.find(
+          (server) =>
+            server.id === app?.activeServerId && server.url === activeURL
+        ) ??
+        (activeURL
+          ? servers.find((server) => server.url === activeURL)
+          : undefined) ??
         servers.find((server) => server.isLocal) ??
         servers[0]
       void saveAppServers(active?.id ?? "", servers).catch((error) =>
@@ -220,7 +239,7 @@ export function getServerConnectionPlan(
     ...entries.filter(
       (entry) => entry.url !== active?.url && !hidden.includes(entry.url)
     ),
-  ]
+  ].filter((entry) => parseServerInput(entry.url).ok)
   return {
     connections: candidates.slice(0, serverConnectionLimit),
     overflow: candidates.slice(serverConnectionLimit),
@@ -255,6 +274,7 @@ export function parseServerInput(
   try {
     if (trimmed.includes("#world=")) {
       const { target, url, token } = parseWorldLink(trimmed)
+      if (!getWorldDialEntries(target)) return { ok: false, error: "invalid" }
       return {
         ok: true,
         url,
@@ -286,6 +306,7 @@ export function parseServerInput(
     return { ok: false, error: "unsupportedScheme" }
   }
   if (!parsed.host) return { ok: false, error: "missingHost" }
+  if (parsed.username || parsed.password) return { ok: false, error: "invalid" }
   // 3. 清除 query 和 hash，返回干净的 WebSocket URL。
   parsed.search = ""
   parsed.hash = ""
@@ -303,22 +324,23 @@ export function getServerDisplay(
   route?: WorldConnectionRoute
 ) {
   const isWorld = server.url.includes("#world=")
-  let endpointURL = server.url
+  let endpoint: URL | null
   let name = server.name
   let nodeAddr = server.nodeAddr || undefined
   if (isWorld) {
-    const { target } = parseWorldLink(server.url)
-    endpointURL = target.entries.direct_urls?.[0] ?? target.entries.relays![0]
-    name ||= target.name
-    if (!nodeAddr && target.node && target.domain)
+    const parsed = parseServerInput(server.url)
+    const target = parsed.ok ? parsed.worldTarget : undefined
+    const entries = target && getWorldDialEntries(target)
+    endpoint = entries ? parseURL(entries.direct[0] ?? entries.relays[0]) : null
+    name ||= target?.name
+    if (!nodeAddr && target?.node && target.domain)
       nodeAddr = target.node + "@" + target.domain
-  }
-  const endpoint = new URL(endpointURL)
+  } else endpoint = parseURL(server.url)
   const host = route
     ? getWorldRouteHost(route.kind === "direct" ? route.url : route.instance)
-    : endpoint.host
+    : (endpoint?.host ?? "")
   return {
-    name: name || nodeAddr?.split("@", 1)[0] || endpoint.hostname,
+    name: name || nodeAddr?.split("@", 1)[0] || endpoint?.hostname || "—",
     nodeAddr,
     host,
     isWorld,
@@ -339,7 +361,7 @@ export function saveServerToken(url: string, token: string): void {
 
 // 新增或更新一条远端服务器档案；改了 URL 时同步更新当前活跃目标
 export function upsertServer(input: {
-  previousURL?: string
+  previous?: ServerEntry
   url: string
   token: string
   name?: string
@@ -348,27 +370,37 @@ export function upsertServer(input: {
   const parsed = parseServerInput(input.url, input.token)
   if (!parsed.ok) return
   const key = parsed.worldTarget?.public_key
-  const existing =
-    servers.find((server) => server.url === input.previousURL) ??
-    servers.find((server) =>
-      key ? server.publicKey === key : server.url === parsed.url
-    )
+  const previous = input.previous
+  const existing = previous
+    ? servers.find((server) =>
+        previous.serverID
+          ? server.serverID === previous.serverID
+          : server.url === previous.url
+      )
+    : servers.find((server) =>
+        key ? server.publicKey === key : server.url === parsed.url
+      )
   const matchURL = existing?.url ?? parsed.url
   const sameServer = key ? key === existing?.publicKey : matchURL === parsed.url
   let url = parsed.url
   if (parsed.worldTarget && existing && sameServer && matchURL !== url) {
     const target = parsed.worldTarget
-    const savedEntries = parseWorldLink(existing.url).target.entries
+    let savedEntries: WorldTarget["entries"] | undefined
+    try {
+      savedEntries = parseWorldLink(existing.url).target.entries
+    } catch {
+      // 原档案的链接已损坏，使用用户新提供的目标。
+    }
     const direct = [
       ...new Set([
         ...(target.entries.direct_urls ?? []),
-        ...(savedEntries.direct_urls ?? []),
+        ...(savedEntries?.direct_urls ?? []),
       ]),
     ]
     const relays = [
       ...new Set([
         ...(target.entries.relays ?? []),
-        ...(savedEntries.relays ?? []),
+        ...(savedEntries?.relays ?? []),
       ]),
     ]
     target.entries = {
@@ -397,23 +429,24 @@ export function upsertServer(input: {
         ? { serverID: existing.serverID }
         : {}),
   }
-  const filtered = servers.filter(
-    (server) =>
-      server.url !== matchURL &&
-      server.url !== url &&
-      (!key || server.publicKey !== key)
+  $servers.set(
+    existing
+      ? servers.map((server) => (server === existing ? nextEntry : server))
+      : [...servers, nextEntry]
   )
-  const existingIndex = servers.findIndex((server) => server.url === matchURL)
-  if (existingIndex >= 0) {
-    const updated = [...filtered]
-    updated.splice(Math.min(existingIndex, updated.length), 0, nextEntry)
-    $servers.set(updated)
-  } else {
-    $servers.set([...filtered, nextEntry])
-  }
   if (matchURL !== url) {
-    if ($activeServerURL.get() === matchURL) $activeServerURL.set(url)
-    if ($hiddenSidebarServers.get().includes(matchURL)) {
+    if (
+      $activeServerURL.get() === matchURL &&
+      (matchURL || existing?.serverID === $appState.get()?.activeServerId)
+    )
+      $activeServerURL.set(url)
+    if (
+      matchURL
+        ? $hiddenSidebarServers.get().includes(matchURL)
+        : $appState
+            .get()
+            ?.servers.find((server) => server.id === existing?.serverID)?.hidden
+    ) {
       setSidebarServerVisible(matchURL, true)
       setSidebarServerVisible(url, false)
     }
@@ -422,10 +455,18 @@ export function upsertServer(input: {
 }
 
 // 删除一条远端服务器档案；如果它正是当前活跃服务器，自动退回默认页服务器
-export function removeServer(url: string): void {
-  $servers.set($servers.get().filter((server) => server.url !== url))
-  if ($activeServerURL.get() === url) $activeServerURL.set("")
-  setSidebarServerVisible(url, true)
+export function removeServer(entry: ServerEntry): void {
+  const remaining = $servers
+    .get()
+    .filter((server) =>
+      entry.serverID
+        ? server.serverID !== entry.serverID
+        : server.url !== entry.url
+    )
+  $servers.set(remaining)
+  if (remaining.some((server) => server.url === entry.url)) return
+  if ($activeServerURL.get() === entry.url) $activeServerURL.set("")
+  setSidebarServerVisible(entry.url, true)
 }
 
 // 切换当前活跃服务器；传空串或等于 pageURL 时表示回到页面默认服务器
@@ -478,7 +519,11 @@ export function syncWorldServerTarget(
   } catch {
     return
   }
-  if (parsed.target.public_key !== worldTarget.public_key) return
+  if (
+    parsed.target.public_key !== worldTarget.public_key ||
+    !getWorldDialEntries(parsed.target)
+  )
+    return
 
   const fragment = parsed.url.slice(parsed.url.indexOf("#world="))
   const nextURL = window.location.origin + "/web/v1/" + fragment

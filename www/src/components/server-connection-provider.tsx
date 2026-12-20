@@ -270,34 +270,33 @@ function ServerConnections({ children }: { children: ReactNode }) {
       : undefined
   const unknownServer =
     !!routeServerID && !routeEntry && !routeLinkEntry && !worldLink
+  const activeURL =
+    worldLink ??
+    routeEntry?.url ??
+    routeLinkEntry?.url ??
+    (app ? activeServerURL : activeServerURL || pageURL)
+  const isRemote = activeURL !== pageURL
+  const activeEntry = servers.find((server) => server.url === activeURL)
+  const parsed = useMemo(() => parseServerInput(activeURL), [activeURL])
+  const invalidAddress =
+    !parsed.ok || (!!app && !!activeEntry && !getAppProxyBase(activeURL))
   const showServerList =
+    invalidAddress ||
     unknownServer ||
     (!hasPageRuntime &&
       !worldLink &&
       (showHome || !activeServerURL) &&
       !routeEntry &&
       !routeLinkEntry)
-
-  const activeURL =
-    worldLink ||
-    routeEntry?.url ||
-    routeLinkEntry?.url ||
-    activeServerURL ||
-    pageURL
-  const isRemote = activeURL !== pageURL
-  const activeEntry = servers.find((server) => server.url === activeURL)
-  const parsed = useMemo(
-    () =>
-      activeURL.includes("#world=") ? parseServerInput(activeURL) : undefined,
-    [activeURL]
-  )
-  const target = parsed?.ok ? parsed.worldTarget : undefined
+  const target = parsed.ok ? parsed.worldTarget : undefined
   const needsSecurePage = !app && !!target && !globalThis.crypto?.subtle
   const token = worldLink ? undefined : activeEntry?.token
   const serverLabel =
-    isRemote && parsed?.ok !== false
+    isRemote && parsed.ok
       ? activeEntry?.name ||
-        (target ? getWorldTargetName(target) : new URL(activeURL).host)
+        (target
+          ? getWorldTargetName(target)
+          : getServerDisplay({ url: activeURL }).host)
       : undefined
 
   const { connections: desired, overflow } = showServerList
@@ -362,8 +361,6 @@ function ServerConnections({ children }: { children: ReactNode }) {
     (hasPageRuntime && takeTokenFromHash(window.location.hash))
   )
     return <StandalonePage title={t("connection.connecting.title")} />
-  if (parsed?.ok === false)
-    return <StandalonePage title={t("worldSettings.invalidLink")} />
   if (needsSecurePage)
     return <StandalonePage title={t("worldSettings.securePage")} />
   function submitToken(value: string) {
@@ -425,11 +422,22 @@ function ServerConnections({ children }: { children: ReactNode }) {
   )
   if (showServerList)
     return (
-      <StandalonePage title={t("connection.servers.myServers")}>
+      <StandalonePage
+        title={t("connection.servers.myServers")}
+        description={
+          invalidAddress
+            ? t(
+                activeURL.includes("#world=")
+                  ? "worldSettings.invalidLink"
+                  : "connection.servers.errors.invalid"
+              )
+            : undefined
+        }
+      >
         <div className="flex flex-col gap-4">
           {entries.map((server) => (
             <Button
-              key={server.url}
+              key={server.serverID ?? server.url}
               variant="outline"
               className="selection-value h-auto min-w-0 justify-start py-2 text-ui"
               onClick={() => {
@@ -451,7 +459,9 @@ function ServerConnections({ children }: { children: ReactNode }) {
             className="self-start text-ui"
             onClick={() => setManagerOpen(true)}
           >
-            {t("connection.servers.connectByAddress")}
+            {invalidAddress
+              ? t("connection.servers.manageAction")
+              : t("connection.servers.connectByAddress")}
           </Button>
           {role === "control" && (
             <NavigationButton className="text-link" to="/world/admin">
@@ -463,7 +473,7 @@ function ServerConnections({ children }: { children: ReactNode }) {
           open={managerOpen}
           onOpenChange={setManagerOpen}
           onSwitch={() => setShowHome(false)}
-          initialMode="form"
+          initialMode={invalidAddress ? "list" : "form"}
           entries={entries}
           pageURL={pageURL}
         />

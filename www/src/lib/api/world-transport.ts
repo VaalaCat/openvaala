@@ -1,4 +1,5 @@
 import { getAppRequestURL } from "./app-bridge"
+import { parseURL } from "../utils"
 import type { TFunction } from "i18next"
 import { i18n } from "../../i18n"
 import type { WebSocketLike } from "./server-connection"
@@ -49,19 +50,17 @@ function decode64(value: string): Bytes {
   return Uint8Array.from(atob(value), (c) => c.charCodeAt(0))
 }
 
-function baseURL(raw: string, websocket: boolean) {
-  if (!/^(?:https?|wss?):\/\/[^/]+/i.test(raw) || /[\\\s]/.test(raw))
-    throw new Error("invalid World URL")
-  const url = new URL(raw)
+// 解析浏览器可拨号的 World 入口。
+function baseURL(raw: string) {
+  // 1. 入口只接受不带凭据、查询和片段的 HTTP 或 WebSocket 地址。
   if (
-    !(websocket ? /^(https?|wss?):$/ : /^https?:$/).test(url.protocol) ||
-    !url.hostname ||
-    url.username ||
-    url.password ||
-    /[?#]/.test(raw)
+    typeof raw !== "string" ||
+    !/^(?:https?|wss?):\/\/[^/]+/i.test(raw) ||
+    /[\\\s?#]/.test(raw)
   )
-    throw new Error("invalid World URL")
-  return url
+    return
+  const url = parseURL(raw)
+  if (url?.hostname && !url.username && !url.password) return url
 }
 
 function isWorldDomain(domain: string) {
@@ -153,18 +152,23 @@ export function parseWorldLink(raw: string) {
     throw new Error("invalid World target")
   const direct = target.entries.direct_urls ?? [],
     relays = target.entries.relays ?? []
-  if (
-    !Array.isArray(direct) ||
-    !Array.isArray(relays) ||
-    direct.length + relays.length === 0
-  )
+  if (!Array.isArray(direct) || !Array.isArray(relays))
     throw new Error("missing World entries")
-  for (const url of [...direct, ...relays]) baseURL(url, true)
+  if (![...direct, ...relays].every((value) => typeof value === "string"))
+    throw new Error("invalid World entries")
   return {
     target,
     url: raw.slice(0, marker) + "#world=" + payload,
     token: fields.get("token") ?? "",
   }
+}
+
+// 取得浏览器可用的拨号入口，档案中的原始候选不变。
+export function getWorldDialEntries(target: WorldTarget) {
+  // 1. 从直连和中继分别选出浏览器支持的地址。
+  const direct = (target.entries.direct_urls ?? []).filter(baseURL)
+  const relays = (target.entries.relays ?? []).filter(baseURL)
+  if (direct.length || relays.length) return { direct, relays }
 }
 
 const relayInstanceCount = 2
@@ -224,7 +228,8 @@ async function fetchRelayInstances(
   signal: AbortSignal
 ): Promise<string[] | undefined> {
   try {
-    const url = baseURL(base, true)
+    const url = baseURL(base)
+    if (!url) return
     url.protocol = url.protocol.replace("ws", "http")
     url.pathname =
       url.pathname.replace(/\/+$/, "") + "/world/v1/relay/instances"
@@ -244,7 +249,7 @@ async function fetchRelayInstances(
       !instances.every((url) => typeof url === "string")
     )
       return undefined
-    return instances
+    return instances.filter(baseURL)
   } catch {
     return undefined
   }
@@ -476,10 +481,13 @@ export class WorldTransport implements WebSocketLike {
   private async connect(target: WorldTarget, token: string) {
     // 1. 直连地址先入队，发现出的 relay 实例加入同一队列。
     const key = decode64(target.public_key)
-    const routes: WorldConnectionRoute[] = (
-      target.entries.direct_urls ?? []
-    ).map((url) => ({ kind: "direct", url }))
-    const entries = target.entries.relays ?? []
+    const candidates = getWorldDialEntries(target)
+    if (!candidates) throw new Error("no usable World entries")
+    const routes: WorldConnectionRoute[] = candidates.direct.map((url) => ({
+      kind: "direct",
+      url,
+    }))
+    const entries = candidates.relays
     const { signal } = this.routeRace
     const failures: string[] = []
     let discovering = entries.length
@@ -626,7 +634,8 @@ export class WorldTransport implements WebSocketLike {
   ) {
     // 1. 根据候选构造拨号地址并打开 WebSocket。
     const direct = route.kind === "direct"
-    const url = baseURL(direct ? route.url : route.instance, true)
+    const url = baseURL(direct ? route.url : route.instance)
+    if (!url) throw new Error("invalid World URL")
     url.protocol = url.protocol.replace("http", "ws")
     const suffix = direct ? "/world/v1/direct" : "/world/v1/relay/dial"
     const prefix = url.pathname.replace(/\/+$/, "")
