@@ -341,7 +341,7 @@ func TestSession(t *testing.T) {
 			run: func(t *testing.T, h *sessionHarness) {
 				h.start(t, nil, true)
 				a := h.submit(t, session.SessionInputModeNormal, "A")
-				h.model.replies <- modelReply{status: http.StatusBadRequest}
+				h.model.replies <- modelReply{status: http.StatusNotFound}
 				failed := h.nextTurnFinished(t)
 				requireFinished(t, failed, []defs.ItemID{a.ID}, defs.TurnStatusFailed)
 				if failed.Err == nil {
@@ -655,7 +655,7 @@ func TestSessionTurnEvents(t *testing.T) {
 		},
 		{
 			name:       "failed_turn",
-			reply:      modelReply{status: http.StatusBadRequest},
+			reply:      modelReply{status: http.StatusNotFound},
 			wantStatus: defs.TurnStatusFailed,
 		},
 	}
@@ -911,7 +911,7 @@ func TestSessionTelemetry(t *testing.T) {
 			name: "failed_turn_logs_error",
 			run: func(t *testing.T, h *sessionHarness, _ context.Context, p *telemetrytest.Pipeline) {
 				h.submit(t, session.SessionInputModeNormal, "你好")
-				h.model.replies <- modelReply{status: http.StatusBadRequest}
+				h.model.replies <- modelReply{status: http.StatusNotFound}
 				if finished := h.nextTurnFinished(t); finished.Status != defs.TurnStatusFailed {
 					t.Fatalf("status = %q, want failed", finished.Status)
 				}
@@ -2043,7 +2043,7 @@ func TestSessionContextUsageAcrossFailedTurn(t *testing.T) {
 			first := h.nextTurnFinished(t)
 			// 2. 第二轮在第一次完整响应前失败，落盘的报告就是第一轮的报告。
 			h.submit(t, session.SessionInputModeNormal, "second")
-			h.model.replies <- modelReply{status: http.StatusBadRequest}
+			h.model.replies <- modelReply{status: http.StatusNotFound}
 			second := h.nextTurnFinished(t)
 			if second.Status != defs.TurnStatusFailed {
 				t.Fatalf("second = %+v, want failed", second)

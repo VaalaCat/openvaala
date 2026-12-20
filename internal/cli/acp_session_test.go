@@ -480,7 +480,7 @@ func TestACPTurnStreaming(t *testing.T) {
 			request := model.next(t)
 			switch scenario {
 			case "model_failure":
-				request.reply <- acpModelReply{status: 400}
+				request.reply <- acpModelReply{status: http.StatusNotFound}
 				if result := wire.response(t, responseID); result.Error == nil || result.Error.Code != -32603 {
 					t.Fatalf("model failure = %+v", result)
 				}

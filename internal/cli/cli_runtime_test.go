@@ -336,7 +336,7 @@ func TestServeRuntimeAssembly(t *testing.T) {
 			name: "model_failure_fails_turn",
 			setup: func(t *testing.T, home, workspace, configDirectory, modelURL string) modelReply {
 				return func(w http.ResponseWriter, _ map[string]any) {
-					http.Error(w, "injected model error", http.StatusBadRequest)
+					http.Error(w, "injected model error", http.StatusNotFound)
 				}
 			},
 			check: func(t *testing.T, finished []*runtimeclient.TurnFinished, requests []string) {

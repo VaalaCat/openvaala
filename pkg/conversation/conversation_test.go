@@ -366,7 +366,7 @@ func TestConversationRun(t *testing.T) {
 				root, child := receiveRootAndTask(t, h.model, "review")
 				root.reply <- modelResponse{text: "delegated"}
 				h.waitTurnFinished(t, id)
-				child.reply <- modelResponse{status: http.StatusBadRequest}
+				child.reply <- modelResponse{status: http.StatusNotFound}
 				notified := receiveSessionRequest(t, h.model, h.c.GetRootSessionID())
 				if !strings.Contains(requestText(t, notified), `<status>failed</status>`) {
 					t.Fatalf("failed notification missing: %s", requestJSON(notified))

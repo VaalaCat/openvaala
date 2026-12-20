@@ -3,6 +3,7 @@ package conversation
 import (
 	"context"
 	"errors"
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
@@ -443,7 +444,7 @@ func TestConversationFinalModelCallID(t *testing.T) {
 		},
 		{
 			name:     "model_failure",
-			response: modelResponse{status: 400},
+			response: modelResponse{status: http.StatusNotFound},
 			status:   defs.TurnStatusFailed,
 		},
 	} {
