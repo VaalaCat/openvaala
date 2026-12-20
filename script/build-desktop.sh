@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# usage 输出双模式桌面构建的参数和产物说明。
+# usage 输出 OpenVaala App 桌面打包的参数和产物说明。
 usage() {
   # 1. 输出帮助正文。
   cat <<'EOF'
 用法: script/build-desktop.sh [选项]
 
-从当前工作区构建包含原生界面、WebView 和完整 CLI 的 MyGo 桌面程序。
+从当前工作区为 macOS 和 Linux 打包 OpenVaala App，包含原生界面、WebView 和完整 CLI。
 默认构建 macOS Universal、Linux amd64 和 arm64；不会上传或发布。
 
   --platform LIST   逗号分隔的目标（默认: darwin/universal,linux/amd64,linux/arm64）
@@ -24,7 +24,7 @@ usage() {
   script/build-desktop.sh --platform darwin/universal --skip-notarize
 
 直接运行 openvaala 或 openvaala app 默认打开原生界面；openvaala app --webview 打开 WebView。
-Linux 的 WebView 需要 WebKitGTK，原生界面只需要 GTK3。
+Linux 的原生界面需要 GTK 4.14 或更高版本；WebView 还需要 WebKitGTK 6.0。
 正式构建禁用 native inspector；不包含 e2e automation。
 macOS 的签名、公证和 DMG 需要对应系统工具及凭据。
 在 Linux 构建 macOS 时仍生成 .app；DMG、签名和实机验证分别说明。

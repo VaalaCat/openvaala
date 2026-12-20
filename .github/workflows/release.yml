@@ -205,8 +205,79 @@ jobs:
           overwrite: true
           if-no-files-found: error
 
+  build-android:
+    needs: prepare
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-source
+          path: ${{ runner.temp }}/release-source
+      - name: Check out release commit with WebUI
+        run: |
+          git fetch "$RUNNER_TEMP/release-source/release.bundle" "refs/tags/$VERSION:refs/tags/$VERSION"
+          git checkout --detach "$VERSION"
+          test -s www/out/web/index.html
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools platforms;android-36 cmake;3.22.1
+      - name: Build Android APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          MYGO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          MYGO_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          # 1. 有签名配置时使用临时 keystore；完全未配置时由 MyGo 使用 debug 密钥。
+          if [[ -n "$ANDROID_KEYSTORE_BASE64$ANDROID_KEY_ALIAS$MYGO_ANDROID_KEYSTORE_PASSWORD$MYGO_ANDROID_KEY_PASSWORD" ]]; then
+            if [[ -z "$ANDROID_KEYSTORE_BASE64" || -z "$ANDROID_KEY_ALIAS" || -z "$MYGO_ANDROID_KEYSTORE_PASSWORD" ]]; then
+              echo 'Android signing requires ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS and ANDROID_KEYSTORE_PASSWORD.' >&2
+              exit 1
+            fi
+            keystore=$(mktemp "$RUNNER_TEMP/openvaala.XXXXXXXX.keystore")
+            trap 'rm -f -- "$keystore"' EXIT
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+            ANDROID_KEYSTORE_FILE="$keystore" python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path("mygo.json")
+          config = json.loads(path.read_text())
+          config["android"]["keystore"] = os.environ["ANDROID_KEYSTORE_FILE"]
+          config["android"]["keyAlias"] = os.environ["ANDROID_KEY_ALIAS"]
+          path.write_text(json.dumps(config, indent=2) + "\n")
+          PY
+          fi
+          unset ANDROID_KEYSTORE_BASE64 ANDROID_KEY_ALIAS
+
+          # 2. 使用正式 tag 的版本号构建，只收集 APK。
+          export MYGO_INSPECTOR=0
+          export MYGO_LDFLAGS="-X github.com/VaalaCat/openvaala/pkg/defs.buildVersion=$VERSION"
+          CGO_ENABLED=0 go run github.com/VaalaCat/mygo/cmd/mygo build -platform android -version "$VERSION" -o dist/android-build
+          mkdir -p dist/release
+          cp "dist/android-build/android/openvaala-${VERSION#v}.apk" "dist/release/openvaala-${VERSION#v}-android.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-android
+          path: dist/release/*.apk
+          overwrite: true
+          if-no-files-found: error
+
   publish:
-    needs: [prepare, build-cli, build-desktop]
+    needs: [prepare, build-cli, build-desktop, build-android]
     runs-on: ubuntu-latest
     permissions:
       contents: write

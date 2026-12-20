@@ -75,7 +75,7 @@ func TestDesktopCommand(t *testing.T) {
 		{
 			name:       "explicit app help without configuration",
 			arguments:  []string{"--config-file", filepath.Join(t.TempDir(), "missing.yaml"), "app", "--help"},
-			wantOutput: []string{"Open the native desktop interface (or use --webview)", "openvaala app", "--webview", "--url"},
+			wantOutput: []string{"Open the native interface (or use --webview)", "openvaala app", "--webview", "--url"},
 		},
 		{
 			name:       "webview app help",

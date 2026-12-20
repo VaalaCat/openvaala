@@ -1,8 +1,8 @@
-# 桌面端
+# OpenVaala App {#桌面端}
 
-这一页介绍 macOS 和 Linux 上的 OpenVaala 桌面端：两种界面、它和 Runtime 服务的关系，以及各平台的注意事项。
+OpenVaala App 支持 macOS、Linux、Android 和 iOS。本页介绍桌面版的两种界面和手机上的连接方式，安装包和本地构建方式见[安装](../getting-started/install.md)。
 
-桌面端是一个程序，里面有两种界面，外加完整的命令行工具：
+在 macOS 和 Linux 上，App 包含完整的命令行工具和两种界面：
 
 - **原生界面**（默认）：OpenVaala 自己绘制的界面，多了一些功能，比如内置终端。
 - **WebView**：在原生窗口里显示 [Web 界面](web.md)，用 `--webview` 启动。
@@ -11,7 +11,7 @@
 
 ## 打开
 
-从应用菜单里启动 **OpenVaala**，或者在终端里运行：
+在桌面系统上，从应用菜单里启动 **OpenVaala**，或者在终端里运行：
 
 ```bash
 openvaala                  # 原生界面（与 openvaala app 相同）
@@ -31,7 +31,7 @@ openvaala-app app --webview     # WebView 窗口
 
 ## 和 Runtime 服务的关系
 
-两种界面默认使用本机的 Runtime 服务，没在运行就启动它，所以它们和终端界面、浏览器里的 Web 界面、编辑器、Codex 共享所有对话：
+桌面版的两种界面默认使用本机的 Runtime 服务，没在运行就启动它，所以它们和终端界面、浏览器里的 Web 界面、编辑器、Codex 共享所有对话：
 
 <!-- scene: shared-progress | 每个客户端实时显示同一个对话 -->
 ```text
@@ -50,11 +50,11 @@ openvaala-app app --webview     # WebView 窗口
 
 关掉窗口不会停下你已经发出的任何任务：正在运行的 Turn 会继续，可能继续消耗模型 Provider 的额度。原生界面终端面板里打开的终端也会继续运行，下次启动后回到终端面板。
 
-在目标机器的「设置 → World → 远程访问」打开开关，保存并重启。用另一台设备扫码，或运行 `openvaala app --url '<远程访问链接>'`。即使加了 `--webview`，World 链接也会用原生界面打开。桌面端保存链接里的连接和 Token，下次可在服务器列表中选择它。
+在目标机器的「设置 → World → 远程访问」打开开关，保存并重启。用另一台设备扫码，或在桌面系统上运行 `openvaala app --url '<远程访问链接>'`。即使加了 `--webview`，World 链接也会用原生界面打开。App 会把连接和 Token 保存在服务器列表中。
 
 ## 原生界面和 WebView
 
-两种界面都有对话、子 Agent、上下文、Turn、RPC 和调试面板，排队消息，以及模型服务设置。原生界面另外还有：
+桌面版的两种界面都有对话、子 Agent、上下文、Turn、RPC 和调试面板，排队消息，以及模型服务设置。原生界面另外还有：
 
 - 终端面板，
 - 命令面板（Ctrl+K，macOS 上是 Cmd+K），
@@ -79,7 +79,12 @@ openvaala-app app --webview     # WebView 窗口
 ### Linux
 
 - 支持 amd64 和 arm64。
-- 原生界面需要 GTK 3。WebView 界面还需要 WebKitGTK 4.1（Debian 和 Ubuntu 上是 `libwebkit2gtk-4.1-0`）。如果没装 WebKitGTK，去掉 `--webview` 就能打开默认的原生界面。
+- 原生界面需要 GTK 4.14 或更高版本：Debian 和 Ubuntu 上是 `libgtk-4-1`，Fedora 和 Arch Linux 上是 `gtk4`。
+- WebView 界面还需要 WebKitGTK 6.0：Debian 和 Ubuntu 上是 `libwebkitgtk-6.0-4`，Fedora 上是 `webkitgtk6.0`，Arch Linux 上是 `webkitgtk-6.0`，openSUSE 上是 `libwebkitgtk-6_0-4`。如果没装 WebKitGTK，去掉 `--webview` 就能打开原生界面。
+
+### Android 和 iOS
+
+移动版 App 打开原生界面，连接其他机器上的 Runtime 服务。本地构建方式见[移动版 App](../getting-started/install.md#移动版-app)。
 
 不支持 Windows。
 

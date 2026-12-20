@@ -9,8 +9,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/VaalaCat/openvaala/internal/cli"
 	"github.com/VaalaCat/openvaala/internal/app"
+	"github.com/VaalaCat/openvaala/internal/cli"
 	"github.com/spf13/cobra"
 )
 
@@ -41,13 +41,13 @@ func newDesktopCommand() *cobra.Command {
 		Stdout: os.Stdout,
 		Stderr: os.Stderr,
 	})
-	command.Short = "OpenVaala native desktop, terminal UI and runtime server"
+	command.Short = "OpenVaala App, terminal UI and runtime server"
 	command.RunE = flags.runAppCommand
 	command.Flags().BoolVar(&flags.WebView, "webview", false, "use the WebView instead of the native interface")
 	// 2. 注册 app 命令及其界面选项，其他命令继续使用原处理函数。
 	appCommand := &cobra.Command{
 		Use:   "app",
-		Short: "Open the native desktop interface (or use --webview)",
+		Short: "Open the native interface (or use --webview)",
 		Args:  cobra.NoArgs,
 		RunE:  flags.runAppCommand,
 	}
@@ -62,7 +62,7 @@ func (f *desktopCommandFlags) runAppCommand(command *cobra.Command, _ []string) 
 	// 1. 读取当前程序、原配置参数以及 --url / client.url 指定的远端目标。
 	executable, err := os.Executable()
 	if err != nil {
-		return fmt.Errorf("locate desktop executable: %w", err)
+		return fmt.Errorf("locate app executable: %w", err)
 	}
 	configFlags, err := cli.GetConfigFlags(command.Flags())
 	if err != nil {

@@ -18,7 +18,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 )
 
-// remoteServer 是原生桌面本地保存的一台远端 Runtime Server 档案。
+// remoteServer 是 App 本地保存的一台远端 Runtime Server 档案。
 type remoteServer struct {
 	ID       string  `json:"id"`
 	Name     string  `json:"name,omitempty"`
@@ -251,7 +251,7 @@ func (d *Desktop) savePreferences() error {
 		return nil
 	}
 	if d.preferencesBroken {
-		return fmt.Errorf("desktop preferences file could not be loaded; original file preserved")
+		return fmt.Errorf("app preferences file could not be loaded; original file preserved")
 	}
 	// 每次保存从实际工作区读取，未进入过的布局沿用磁盘值。
 	for key, workspace := range d.openedConversations {

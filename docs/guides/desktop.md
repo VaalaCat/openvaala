@@ -1,8 +1,8 @@
-# Desktop
+# OpenVaala App {#desktop}
 
-This page covers the OpenVaala desktop app for macOS and Linux: its two interfaces, how it relates to the runtime server, and platform notes.
+OpenVaala App runs on macOS, Linux, Android and iOS. This guide covers the desktop interfaces and how to connect from mobile. See [Install](../getting-started/install.md) for packages and local builds.
 
-The desktop app is a single program with two interfaces and the complete command-line tool inside:
+On macOS and Linux, the app includes the complete command-line tool and two interfaces:
 
 - **Native** (default) — an interface drawn by OpenVaala itself, with a few extras such as a built-in terminal.
 - **WebView** — the [web UI](web.md) in a native window, available with `--webview`.
@@ -11,7 +11,7 @@ The desktop app is a single program with two interfaces and the complete command
 
 ## Open it
 
-Launch **OpenVaala** from your applications menu, or from a terminal:
+On a desktop, launch **OpenVaala** from your applications menu, or from a terminal:
 
 ```bash
 openvaala                  # native interface (same as openvaala app)
@@ -31,7 +31,7 @@ If no model provider is configured yet, add one in **Settings → Model provider
 
 ## How it relates to the runtime server
 
-By default, both interfaces use the local runtime server, starting it if needed, so they share all conversations with the terminal UI, the web UI in your browser, your editor and Codex:
+By default, both desktop interfaces use the local runtime server, starting it if needed, so they share all conversations with the terminal UI, the web UI in your browser, your editor and Codex:
 
 <!-- scene: shared-progress | Every client streams the same conversation -->
 ```text
@@ -50,11 +50,11 @@ A runtime server started by the desktop app keeps running after you close the wi
 
 Closing a window does not stop anything you have sent: running turns continue and may keep using your model provider's quota. Terminals opened in the native interface's terminal panel keep running too, and come back in the terminal panel the next time you start the app.
 
-On the target machine, enable **Settings → World → Remote access**, then save and restart. Scan the QR code on another device or run `openvaala app --url '<remote access link>'`. World links always open in the native interface, even with `--webview`. The desktop app saves the connection and token for future use from the server list.
+On the target machine, enable **Settings → World → Remote access**, then save and restart. Scan the QR code on another device or run `openvaala app --url '<remote access link>'` on a desktop. World links always open in the native interface, even with `--webview`. The app saves the connection and token in the server list.
 
 ## Native and WebView
 
-Both interfaces offer conversations, subagents, the context, turns, RPC and debug panels, queued input, and provider settings. The native interface adds:
+On desktop, both interfaces offer conversations, subagents, the context, turns, RPC and debug panels, queued input, and provider settings. The native interface adds:
 
 - a terminal panel,
 - a command palette (Ctrl+K, or Cmd+K on macOS),
@@ -79,7 +79,12 @@ Both interfaces can switch between English and Chinese and between light and dar
 ### Linux
 
 - amd64 and arm64.
-- The native interface needs GTK 3. The WebView interface also needs WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Debian and Ubuntu). If WebKitGTK is missing, omit `--webview` to open the default native interface.
+- The native interface needs GTK 4.14 or later: `libgtk-4-1` on Debian and Ubuntu, or `gtk4` on Fedora and Arch Linux.
+- The WebView interface also needs WebKitGTK 6.0: `libwebkitgtk-6.0-4` on Debian and Ubuntu, `webkitgtk6.0` on Fedora, `webkitgtk-6.0` on Arch Linux, or `libwebkitgtk-6_0-4` on openSUSE. If it is missing, omit `--webview` to open the native interface.
+
+### Android and iOS
+
+The mobile app opens the native interface and connects to a runtime server running on another machine. See [Mobile App](../getting-started/install.md#mobile-app) for local builds.
 
 Windows is not supported.
 

@@ -26,10 +26,11 @@ OpenVaala 把 Agent 主循环、工具执行和界面分开：Agent 主循环集
 OpenVaala 支持 Linux 和 macOS（amd64 和 arm64）。
 
 - **GitHub Releases**：从 [Releases](https://github.com/VaalaCat/openvaala/releases) 下载你平台的 `openvaala` 二进制（内置 Web 界面），或者 macOS、Linux 的桌面端安装包。
-- **go install**：安装最新发布版的命令行工具，内置 Web 界面：
+- **go install**：安装最新发布版的命令行工具或 OpenVaala App 的桌面可执行文件（不是安装包）：
 
   ```bash
   go install github.com/VaalaCat/openvaala/cmd/openvaala@latest
+  go install github.com/VaalaCat/openvaala/cmd/openvaala-app@latest
   ```
 
 - **从源码构建**：`script/build.sh` 构建带 Web 界面的 CLI（需要 Go 1.27.3+、Node.js 24+、pnpm）；`script/build-desktop.sh` 构建桌面端。

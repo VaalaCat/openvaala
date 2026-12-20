@@ -171,14 +171,14 @@ export default defineConfigWithTheme<ThemeConfig>({
     root: {
       label: "English",
       lang: "en-US",
-      description: "OpenVaala is a small, understandable agent framework written in Go, with a terminal app, web UI, desktop app and editor integrations.",
+      description: "OpenVaala is a small, understandable agent framework written in Go, with a terminal UI, web UI, an app for desktop and mobile, and editor integrations.",
       themeConfig: { sidebar: getSidebarGroups("") },
     },
     zh: {
       label: "简体中文",
       lang: "zh-CN",
       link: "/zh/",
-      description: "OpenVaala 是用 Go 构建的小型、可理解的 Agent Framework，提供终端、Web、桌面端和编辑器接入。",
+      description: "OpenVaala 是用 Go 构建的小型、可理解的 Agent Framework，提供终端界面、Web 界面、桌面和移动 App，以及编辑器接入。",
       themeConfig: { sidebar: getSidebarGroups("zh") },
     },
   },
