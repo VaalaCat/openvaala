@@ -26,6 +26,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/storage/sqlite"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
 	"github.com/VaalaCat/openvaala/www"
 	"github.com/gin-gonic/gin"
@@ -87,15 +88,11 @@ func runServeCommand(ctx context.Context, args *AppArgs) error {
 	if args.Config.Server.Listen != listen {
 		argv = append(argv, "--listen", args.Config.Server.Listen)
 	}
-	err = restartServe(args.Executable, argv, os.Environ())
+	err = restartServeProcess(args.Executable, argv, os.Environ())
 	if err != nil {
 		slog.Error("restart serve", "error", err)
 	}
 	return err
-}
-
-func restartServe(executable string, argv, env []string) error {
-	return syscall.Exec(executable, argv, env)
 }
 
 // archiveWorldServer 在关闭数据库后、释放数据目录锁前备份旧域。
@@ -172,7 +169,7 @@ func runServeOnce(ctx context.Context, args *AppArgs) (restart *runtimeserver.Se
 	var node world.WorldNode
 	if nodeCfg.Enabled {
 		directory := filepath.Join(dataDirectory, "world")
-		identity, identityErr := world.LoadOrCreateIdentity(filepath.Join(directory, "identity.json"))
+		identity, identityErr := worldpeer.LoadOrCreateIdentity(filepath.Join(directory, "identity.json"))
 		if identityErr != nil {
 			return nil, identityErr
 		}
@@ -184,7 +181,7 @@ func runServeOnce(ctx context.Context, args *AppArgs) (restart *runtimeserver.Se
 		nodeOpt := world.NewWorldNodeOpt(database.Record(), identity, nodeCfg.Name, nodeCfg.Domain, nodeCfg.ServerURL)
 		nodeOpt.DirectURLs, nodeOpt.DefaultTarget, nodeOpt.AdvertiseTargets = nodeCfg.DirectURLs, nodeCfg.DefaultTarget, nodeCfg.AdvertiseTargets
 		nodeOpt.RemoteAccessName = remote.Name
-		nodeOpt.WebURL = world.SelectRemoteAccessPage(args.Config.World.WebURL, publicRelays, args.Config.World.Node.DirectURLs)
+		nodeOpt.WebURL = worldpeer.SelectRemoteAccessPage(args.Config.World.WebURL, publicRelays, args.Config.World.Node.DirectURLs)
 		nodeOpt.Relays = publicRelays
 		nodeOpt.Telemetry = tel
 		node, err = world.NewWorldNode(nodeOpt)
@@ -208,7 +205,7 @@ func runServeOnce(ctx context.Context, args *AppArgs) (restart *runtimeserver.Se
 		serverOpt.RegisteredNode = world.Address{Node: nodeCfg.Name, Domain: nodeCfg.Domain}
 	}
 	serverOpt.RemoteAccessRelays = publicRelays
-	serverOpt.RemoteAccessWebURL = world.SelectRemoteAccessPage(args.Config.World.WebURL, publicRelays, nil)
+	serverOpt.RemoteAccessWebURL = worldpeer.SelectRemoteAccessPage(args.Config.World.WebURL, publicRelays, nil)
 	serverOpt.WorldRunning = runtimeprotocol.WorldRunning{RemoteAccessEnabled: remote.Enabled, NodeEnabled: node != nil, ServerEnabled: worldServer != nil}
 	serverOpt.WorldNode, serverOpt.WorldServer = node, worldServer
 	serverOpt.WorldIdentityPath = filepath.Join(dataDirectory, "world", "identity.json")
@@ -300,7 +297,10 @@ func runServeHTTP(ctx context.Context, listener net.Listener, engine *gin.Engine
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancelShutdown()
 	err := httpServer.Shutdown(shutdownCtx)
-	if err != nil {
+	if errors.Is(err, context.DeadlineExceeded) {
+		telemetry.GetLogger(ctx).Warn("HTTP shutdown deadline reached; closing remaining connections")
+		err = httpServer.Close()
+	} else if err != nil {
 		err = errors.Join(err, httpServer.Close())
 	}
 	if httpErr := <-httpDone; !errors.Is(httpErr, http.ErrServerClosed) {
@@ -349,6 +349,13 @@ func writeRuntimeServerFile(cfg *config.Config, listener net.Listener) (RuntimeS
 	if token == "" {
 		if token, err = newRandomHex(32); err != nil {
 			return RuntimeServerConnection{}, err
+		}
+	}
+	for _, executor := range cfg.GetExecutors() {
+		if executor.Envd != nil {
+			if err := config.ValidateEnvdToken(token, executor.Envd.Token); err != nil {
+				return RuntimeServerConnection{}, err
+			}
 		}
 	}
 	serverID := existing.ServerID

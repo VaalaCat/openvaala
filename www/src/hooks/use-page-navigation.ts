@@ -9,7 +9,12 @@ export function usePageNavigation(
   parent?: PageNavigation["parent"],
   parents?: PageNavigation["parents"],
   onTitleClick?: PageNavigation["onTitleClick"],
-  subtitle?: string
+  subtitle?: string,
+  titleSuffix?: string,
+  {
+    titleStatus,
+    compactTopBar,
+  }: Pick<PageNavigation, "titleStatus" | "compactTopBar"> = {}
 ): void {
   const { key } = useLocation()
   const setNavigation = useOutletContext<
@@ -24,6 +29,9 @@ export function usePageNavigation(
     setNavigation?.({
       locationKey: key,
       title,
+      titleSuffix,
+      titleStatus,
+      compactTopBar,
       subtitle,
       parents: parentsKey ? JSON.parse(parentsKey) : undefined,
       parent: parentLabel
@@ -39,6 +47,9 @@ export function usePageNavigation(
   }, [
     key,
     title,
+    titleSuffix,
+    titleStatus,
+    compactTopBar,
     subtitle,
     parentLabel,
     parentPath,

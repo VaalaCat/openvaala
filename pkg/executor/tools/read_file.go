@@ -133,7 +133,7 @@ func (t *readFileToolImpl) Execute(ctx context.Context, call *defs.Item, _ chan<
 	if err != nil {
 		return newInvalidArgumentsResult(callID, err)
 	}
-	path, err := resolveReadPath(t.opt.Workspace.GetRootDirectory(), arguments.Path)
+	path, err := resolveReadPath(t.opt.Workspace, arguments.Path)
 	if err != nil {
 		return newInvalidArgumentsResult(callID, err)
 	}

@@ -12,6 +12,8 @@ import {
   fromProviderConfig,
   fromProviderModelConfig,
   getProviderIDIssue,
+  getProviderDefaultModelUpdate,
+  getProviderAgentModelReference,
   getProviderModelIssues,
   getProviderModelReasoning,
   groupProviderModels,
@@ -450,5 +452,43 @@ test("saving a provider preserves both reasoning rejection keyword lists", () =>
     const saved = toProviderConfig(draft)
     assert.deepEqual(saved.clear_reasoning_on_errors, ["-4003"])
     assert.deepEqual(saved.models?.model?.clear_reasoning_on_errors, keywords)
+  }
+})
+
+test("provider failure identifies an Agent's model reference", () => {
+  for (const [message, expected] of [
+    [
+      '/tmp/config/agents/reviewer.yaml: model "demo" is not configured in provider "work"',
+      { agent: "reviewer", model: "work/demo" },
+    ],
+    [
+      'C:\\config\\agents\\reviewer.yml: compact_model: model "summary" is not configured in provider "work"',
+      { agent: "reviewer", model: "work/summary" },
+    ],
+    ['default model "work/demo" is not configured', undefined],
+  ] as const) {
+    assert.deepEqual(
+      getProviderAgentModelReference(new Error(message)),
+      expected
+    )
+  }
+})
+
+test("only explicit default changes or renaming the latest default affect provider writes", () => {
+  const before = fromProviderConfig(config({ "vendor/first": {}, second: {} }))
+  const renamed = changeProviderModelAlias(before, "vendor/first", "renamed")
+  const removed = { ...before, models: ["second"] }
+  for (const [draft, selection, latest, expected] of [
+    [before, "", "fake/vendor/first", {}],
+    [renamed, "", "fake/second", {}],
+    [renamed, "", "fake/vendor/first", { defaultModel: "fake/renamed" }],
+    [renamed, "second", "other/model", { defaultModel: "fake/second" }],
+    [removed, "", "fake/vendor/first", { removed: true }],
+    [removed, "", "other/model", {}],
+  ] as const) {
+    assert.deepEqual(
+      getProviderDefaultModelUpdate(draft, selection, latest),
+      expected
+    )
   }
 })

@@ -1,13 +1,30 @@
 package executor_test
 
 import (
+	"context"
 	"encoding/json"
 	"slices"
 	"testing"
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/executor"
+	"github.com/VaalaCat/openvaala/pkg/workspace"
 )
+
+type windowsAttachmentWorkspace struct{ workspace.Workspace }
+
+func (windowsAttachmentWorkspace) GetPathStyle() defs.PathStyle { return defs.PathStyleWindows }
+func (windowsAttachmentWorkspace) GetHomeDirectory(context.Context) (string, error) {
+	return `C:\Users\test`, nil
+}
+
+func TestConversationAttachmentDirectoryUsesWorkspacePathStyle(t *testing.T) {
+	// SSH 方式从工作区取主目录；路径格式由工作区声明，不由 serve 系统决定。
+	got, err := executor.GetConversationAttachmentDirectory(t.Context(), windowsAttachmentWorkspace{}, &defs.ExecutorDefinition{Kind: defs.ExecutorKindSSH}, t.TempDir(), "conversation")
+	if err != nil || got != `C:\Users\test\.cache\openvaala\attachments\conversation` {
+		t.Fatalf("attachment directory = %q, %v", got, err)
+	}
+}
 
 // TestGetExecutionOutputText 验证执行进度里的 JSON 字符串取出文本，其他内容原样返回。
 func TestGetExecutionOutputText(t *testing.T) {

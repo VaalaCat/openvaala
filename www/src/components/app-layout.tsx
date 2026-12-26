@@ -1,3 +1,4 @@
+import { getSettingsEditorRoot } from "@/lib/paths"
 import { OverflowTooltip } from "@/components/base/overflow-tooltip"
 import {
   Fragment,
@@ -15,7 +16,13 @@ import { useTranslation } from "react-i18next"
 import { useQuery } from "@tanstack/react-query"
 import { useStore } from "@nanostores/react"
 import { AnimatePresence, LayoutGroup, motion } from "motion/react"
-import { MailIcon, PlusIcon, SettingsIcon, UsersIcon } from "lucide-react"
+import {
+  ChevronLeftIcon,
+  MailIcon,
+  PlusIcon,
+  SettingsIcon,
+  UsersIcon,
+} from "lucide-react"
 import {
   Breadcrumb,
   BreadcrumbItem,
@@ -86,6 +93,7 @@ export function AppLayout() {
   const connection = useServerConnection()
   const location = useLocation()
   const conversationRoute = useMatch("/s/:serverID/c/:conversationID/*")
+  const settingsRoute = useMatch("/s/:serverID/settings/*")
   const isSidebarOpen = useStore($isSidebarOpen)
   const viewportRef = useRef<HTMLDivElement>(null)
   const [navigation, setNavigation] = useState<PageNavigation | null>(null)
@@ -94,11 +102,14 @@ export function AppLayout() {
   const worldStatusState = useWorldConnection(connection)
   const page = navigation?.locationKey === location.key ? navigation : undefined
   const title = page?.title ?? t("common.loading")
+  const titleSuffix = page?.titleSuffix ?? ""
   const parent = page?.parent
   const parents = page?.parents ?? (parent ? [parent] : [])
+  const settingsParent = settingsRoute ? parents.at(-1) : undefined
+  const compactBreadcrumb = !!settingsParent?.to
   useEffect(() => {
-    document.title = title + " OpenVaala"
-  }, [title])
+    document.title = title + titleSuffix + " OpenVaala"
+  }, [title, titleSuffix])
   useLayoutEffect(() => {
     // 1. 独立窗口支持键盘覆盖时，由 CSS 预留键盘空间。
     const keyboard = (
@@ -149,176 +160,225 @@ export function AppLayout() {
         open={isSidebarOpen}
         onOpenChange={(open) => $isSidebarOpen.set(open)}
       >
-        {/* 桌面壳（macOS）里标题栏底线由这一层横贯全宽画，不随侧栏动画；顶栏和侧栏顶行都不画底线 */}
+        {/* 桌面窗口的标题栏底线横贯全宽，不随侧栏动画。 */}
         <div
           aria-hidden
           className="pointer-events-none absolute inset-x-0 top-[calc(var(--mygo-titlebar-height,0px)-1px)] z-20 hidden h-px bg-border in-data-[desktop-title-bar]:block"
         />
         <AppSidebar
+          viewedServerID={conversationRoute?.params.serverID}
           conversationID={conversationRoute?.params.conversationID}
           worldStatus={worldStatusState.status}
         />
         {/* 页面区填满可见区域，只有下面的内容区滚动。 */}
         <SidebarInset className="h-full min-h-0 min-w-0 [--header-bleed:0px] [--sidebar-occupied:0px] md:peer-data-[state=collapsed]:[--header-bleed:var(--sidebar-width-icon)] md:peer-data-[state=collapsed]:[--sidebar-occupied:var(--sidebar-width-icon)] md:peer-data-[state=expanded]:[--sidebar-occupied:var(--sidebar-width)]">
-          {/* 桌面壳（macOS）里顶栏兼作窗口标题栏：整条可拖动，左侧避开红绿灯；其余环境没有 --mygo-titlebar-* 变量，样式不变。
-              侧栏收起时顶栏向左延伸到窗口左缘，图标栏从顶栏下方开始，红绿灯不跨两种底色。 */}
+          {/* 桌面窗口的顶栏可拖动，左右给系统窗口按钮留白；侧栏收起时，顶栏延伸到窗口左缘。 */}
           <header
             data-subtitle={page?.subtitle ? "" : undefined}
-            className="relative z-10 flex h-10 shrink-0 items-center gap-2 border-b bg-background pr-4 pl-[max(1rem,calc(var(--mygo-titlebar-inset-left,0px)-var(--sidebar-occupied)+var(--header-bleed)+0.5rem))] in-data-[desktop-title-bar]:-ml-(--header-bleed) in-data-[desktop-title-bar]:border-b-0 in-data-[desktop-title-bar]:transition-[margin,padding] in-data-[desktop-title-bar]:duration-200 in-data-[desktop-title-bar]:ease-linear in-data-[desktop-title-bar]:[--app-region:drag] max-md:data-subtitle:min-h-12"
+            className="relative z-10 flex h-10 shrink-0 items-center gap-2 border-b bg-background px-4 in-data-[desktop-title-bar]:-ml-(--header-bleed) in-data-[desktop-title-bar]:h-(--mygo-titlebar-height) in-data-[desktop-title-bar]:border-b-0 in-data-[desktop-title-bar]:pr-[calc(1rem+var(--mygo-titlebar-inset-right,0px))] in-data-[desktop-title-bar]:pl-[max(1rem,calc(var(--mygo-titlebar-inset-left,0px)-var(--sidebar-occupied)+var(--header-bleed)+0.5rem))] in-data-[desktop-title-bar]:transition-[margin,padding] in-data-[desktop-title-bar]:duration-200 in-data-[desktop-title-bar]:ease-linear in-data-[desktop-title-bar]:[--app-region:drag] max-md:data-subtitle:not-in-data-[desktop-title-bar]:min-h-12"
           >
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <SidebarTrigger
-                    aria-label={t("common.actions.toggleSidebar")}
-                    {...sidebarIconButtonProps}
-                    className={`${sidebarIconButtonProps.className} shrink-0`}
-                  />
-                }
-              />
-              <TooltipContent className="text-caption">
-                {t("common.actions.toggleSidebar")}
-              </TooltipContent>
-            </Tooltip>
-            <MobileServerConnectionControl />
-            <motion.div
-              layout="position"
-              transition={{
-                duration: 0.2,
-                ease: "easeInOut",
-              }}
-              className="min-w-0 flex-1"
+            <div
+              className={cn(
+                "flex min-w-0 flex-1 items-center gap-2",
+                page?.compactTopBar && "max-w-[var(--settings-content-width)]"
+              )}
             >
-              <Breadcrumb
-                aria-label={t("common.breadcrumb")}
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <SidebarTrigger
+                      aria-label={t("common.actions.toggleSidebar")}
+                      {...sidebarIconButtonProps}
+                      className={`${sidebarIconButtonProps.className} shrink-0`}
+                    />
+                  }
+                />
+                <TooltipContent className="text-caption">
+                  {t("common.actions.toggleSidebar")}
+                </TooltipContent>
+              </Tooltip>
+              <MobileServerConnectionControl />
+              <motion.div
+                layout={page?.compactTopBar ? false : "position"}
+                transition={{
+                  duration: 0.2,
+                  ease: "easeInOut",
+                }}
                 className="min-w-0 flex-1"
               >
-                <BreadcrumbList className="min-w-0 flex-nowrap text-ui">
-                  {parents.map((ancestor, index) => (
-                    <Fragment key={`${ancestor.label}:${index}`}>
-                      {/* 窄屏只留最近的父级 */}
-                      <BreadcrumbItem
-                        className={cn(
-                          index === 0 && ancestor.icon !== "mail"
-                            ? "shrink-0"
-                            : "min-w-0",
-                          index < parents.length - 1 && "hidden md:inline-flex"
-                        )}
-                      >
-                        {ancestor.icon === "mail" && ancestor.to ? (
-                          <Tooltip>
-                            <TooltipTrigger
+                <Breadcrumb
+                  aria-label={t("common.breadcrumb")}
+                  className="min-w-0 flex-1"
+                >
+                  <BreadcrumbList className="min-w-0 flex-nowrap text-ui">
+                    {settingsParent?.to && (
+                      <BreadcrumbItem className="shrink-0 md:hidden">
+                        <BreadcrumbLink
+                          className="inline-flex size-6 items-center justify-center color-muted hover:bg-muted focus-visible:ring-1 focus-visible:ring-ring"
+                          aria-label={settingsParent.label}
+                          render={<NavigationButton to={settingsParent.to} />}
+                        >
+                          <ChevronLeftIcon
+                            className="size-icon-standard"
+                            aria-hidden
+                          />
+                        </BreadcrumbLink>
+                      </BreadcrumbItem>
+                    )}
+                    {parents.map((ancestor, index) => (
+                      <Fragment key={`${ancestor.label}:${index}`}>
+                        {/* 设置子页在窄屏用返回箭头，其余页面仍保留最近的父级。 */}
+                        <BreadcrumbItem
+                          className={cn(
+                            index === 0 && ancestor.icon !== "mail"
+                              ? "shrink-0"
+                              : "min-w-0",
+                            (compactBreadcrumb || index < parents.length - 1) &&
+                              "hidden md:inline-flex"
+                          )}
+                        >
+                          {ancestor.icon === "mail" && ancestor.to ? (
+                            <Tooltip>
+                              <TooltipTrigger
+                                render={
+                                  <BreadcrumbLink
+                                    className="inline-flex max-w-48 min-w-0 text-link items-center gap-1 color-muted"
+                                    render={
+                                      <NavigationButton to={ancestor.to} />
+                                    }
+                                  />
+                                }
+                              >
+                                <MailIcon
+                                  className="size-3.5 shrink-0"
+                                  aria-hidden
+                                />
+                                <span className="min-w-0 truncate">
+                                  {ancestor.label}
+                                </span>
+                              </TooltipTrigger>
+                              <TooltipContent className="text-caption wrap-anywhere">
+                                {ancestor.tooltip ?? ancestor.label}
+                              </TooltipContent>
+                            </Tooltip>
+                          ) : ancestor.to ? (
+                            <OverflowTooltip
+                              data-slot="breadcrumb-link"
                               render={
                                 <BreadcrumbLink
-                                  className="inline-flex max-w-48 min-w-0 text-link items-center gap-1 color-muted"
+                                  className="max-w-48 min-w-0 text-link truncate color-muted"
                                   render={<NavigationButton to={ancestor.to} />}
                                 />
                               }
                             >
-                              <MailIcon
-                                className="size-3.5 shrink-0"
-                                aria-hidden
-                              />
-                              <span className="min-w-0 truncate">
-                                {ancestor.label}
-                              </span>
-                            </TooltipTrigger>
-                            <TooltipContent className="text-caption wrap-anywhere">
-                              {ancestor.tooltip ?? ancestor.label}
-                            </TooltipContent>
-                          </Tooltip>
-                        ) : ancestor.to ? (
-                          <OverflowTooltip
-                            data-slot="breadcrumb-link"
-                            render={
-                              <BreadcrumbLink
-                                className="max-w-48 text-link truncate color-muted"
-                                render={<NavigationButton to={ancestor.to} />}
-                              />
-                            }
-                          >
-                            {ancestor.label}
-                          </OverflowTooltip>
-                        ) : (
-                          <span className="inline-flex min-w-0 items-center gap-1 color-muted">
-                            {ancestor.icon === "mail" && (
-                              <MailIcon
-                                className="size-3.5 shrink-0"
-                                aria-hidden
-                              />
-                            )}
-                            <span className="truncate">{ancestor.label}</span>
+                              {ancestor.label}
+                            </OverflowTooltip>
+                          ) : (
+                            <span className="inline-flex min-w-0 items-center gap-1 color-muted">
+                              {ancestor.icon === "mail" && (
+                                <MailIcon
+                                  className="size-3.5 shrink-0"
+                                  aria-hidden
+                                />
+                              )}
+                              <span className="truncate">{ancestor.label}</span>
+                            </span>
+                          )}
+                        </BreadcrumbItem>
+                        <BreadcrumbSeparator
+                          className={cn(
+                            "shrink-0 color-muted",
+                            (compactBreadcrumb || index < parents.length - 1) &&
+                              "hidden md:block"
+                          )}
+                        />
+                      </Fragment>
+                    ))}
+                    <BreadcrumbItem
+                      className={cn(
+                        "min-w-0",
+                        page?.titleStatus && "gap-2",
+                        page?.subtitle &&
+                          "flex-col items-start gap-0 md:flex-row md:items-center md:gap-2"
+                      )}
+                    >
+                      {page?.onTitleClick ? (
+                        // 能改名的标题是按钮，点开改名弹窗
+                        <OverflowTooltip
+                          render={
+                            <button
+                              type="button"
+                              aria-current="page"
+                              aria-haspopup="dialog"
+                              aria-description={t("common.actions.rename")}
+                              className="max-w-full min-w-0 truncate text-foreground outline-none hover:bg-muted focus-visible:ring-1 focus-visible:ring-ring"
+                              onClick={page.onTitleClick}
+                            />
+                          }
+                        >
+                          {title}
+                        </OverflowTooltip>
+                      ) : (
+                        <OverflowTooltip
+                          data-slot="breadcrumb-page"
+                          render={
+                            <BreadcrumbPage
+                              className="max-w-full truncate"
+                              aria-label={title + titleSuffix}
+                            />
+                          }
+                        >
+                          {title}
+                          {titleSuffix && (
+                            <span className="color-muted">{titleSuffix}</span>
+                          )}
+                        </OverflowTooltip>
+                      )}
+                      {page?.titleStatus &&
+                        (compactBreadcrumb ? (
+                          <span className="max-md:shrink-0 max-md:whitespace-nowrap">
+                            {page.titleStatus}
                           </span>
-                        )}
-                      </BreadcrumbItem>
-                      <BreadcrumbSeparator
-                        className={cn(
-                          "shrink-0 color-muted",
-                          index < parents.length - 1 && "hidden md:block"
-                        )}
-                      />
-                    </Fragment>
-                  ))}
-                  <BreadcrumbItem
-                    className={cn(
-                      "min-w-0",
-                      page?.subtitle && "flex-col items-start gap-0 md:flex-row md:items-center md:gap-2"
-                    )}
-                  >
-                    {page?.onTitleClick ? (
-                      // 能改名的标题是按钮，点开改名弹窗
-                      <OverflowTooltip
-                        render={
-                          <button
-                            type="button"
-                            aria-current="page"
-                            aria-haspopup="dialog"
-                            aria-description={t("common.actions.rename")}
-                            className="max-w-full min-w-0 truncate text-foreground outline-none hover:bg-muted focus-visible:ring-1 focus-visible:ring-ring"
-                            onClick={page.onTitleClick}
-                          />
-                        }
-                      >
-                        {title}
-                      </OverflowTooltip>
-                    ) : (
-                      <OverflowTooltip
-                        data-slot="breadcrumb-page"
-                        render={
-                          <BreadcrumbPage className="max-w-full truncate" />
-                        }
-                      >
-                        {title}
-                      </OverflowTooltip>
-                    )}
-                    {page?.subtitle && (
-                      <OverflowTooltip
-                        render={
-                          <span className="max-w-full truncate text-caption color-muted md:max-w-56" />
-                        }
-                      >
-                        {page.subtitle}
-                      </OverflowTooltip>
-                    )}
-                  </BreadcrumbItem>
-                </BreadcrumbList>
-              </Breadcrumb>
-            </motion.div>
-            <motion.div
-              layout="position"
-              transition={{
-                duration: 0.2,
-                ease: "easeInOut",
-              }}
-              ref={setPageActionsTarget}
-              className="flex min-w-0 items-center gap-2 empty:hidden"
-            />
+                        ) : (
+                          page.titleStatus
+                        ))}
+                      {page?.subtitle && (
+                        <OverflowTooltip
+                          render={
+                            <span className="max-w-full truncate text-caption color-muted md:max-w-56" />
+                          }
+                        >
+                          {page.subtitle}
+                        </OverflowTooltip>
+                      )}
+                    </BreadcrumbItem>
+                  </BreadcrumbList>
+                </Breadcrumb>
+              </motion.div>
+              <motion.div
+                layout={page?.compactTopBar ? false : "position"}
+                transition={{
+                  duration: 0.2,
+                  ease: "easeInOut",
+                }}
+                ref={setPageActionsTarget}
+                className={cn(
+                  "flex min-w-0 items-center gap-2 empty:hidden",
+                  (page?.compactTopBar || compactBreadcrumb) && "shrink-0"
+                )}
+              />
+            </div>
           </header>
           {/* relative 让页面里 sr-only 这类绝对定位的文字随页面区滚动，不撑出整页滚动 */}
           <div className="relative flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto">
             {/* 对话之间复用公共布局；其他页面首次加载时立即占位，不留旧页面操作。 */}
             <Suspense
-              key={conversationRoute ? "conversation" : location.pathname}
+              key={
+                conversationRoute
+                  ? "conversation"
+                  : (getSettingsEditorRoot(location.pathname) ??
+                    location.pathname)
+              }
               fallback={<Skeleton className="m-4 h-64" />}
             >
               <PageActionsTargetContext.Provider value={pageActionsTarget}>
@@ -355,9 +415,11 @@ function MobileServerConnectionControl() {
 // 左栏显示 serve 连接状态、新对话入口、未归档对话和设置入口；
 // 正在看对话时，新对话入口带上这个对话的工作位置作为新对话页的预填。
 function AppSidebar({
+  viewedServerID,
   conversationID,
   worldStatus,
 }: {
+  viewedServerID?: string
   conversationID?: ConversationID
   worldStatus?: WorldStatus
 }) {
@@ -410,7 +472,7 @@ function AppSidebar({
       collapsible="icon"
       className="transition-[left,right,width,top] group-data-[collapsible=icon]:top-[var(--mygo-titlebar-height,0px)] group-data-[collapsible=icon]:h-[calc(100svh-var(--mygo-titlebar-height,0px))]"
     >
-      {/* 桌面壳（macOS）里侧栏顶行是标题栏的一段：顶栏样式、可拖动，红绿灯后放品牌；
+      {/* 桌面窗口的侧栏顶行是标题栏的一段：顶栏样式、可拖动，左侧窗口按钮后放品牌；
           展开时右竖线由侧栏容器画并贯穿到顶，收起时整行高度归 0；其余环境高度为 0 */}
       <div
         aria-hidden
@@ -462,7 +524,8 @@ function AppSidebar({
           <SidebarMenu>
             <SidebarMenuItem>
               <SidebarMenuButton
-                className="text-ui"
+                className="sidebar-primary-navigation text-ui"
+                aria-label={t("conversationList.newConversation")}
                 render={
                   <NavigationButton
                     to={{
@@ -482,7 +545,7 @@ function AppSidebar({
             {worldStatus?.enabled && (
               <SidebarMenuItem>
                 <SidebarMenuButton
-                  className="overflow-visible text-ui"
+                  className="sidebar-primary-navigation overflow-visible text-ui"
                   isActive={pathname === contactsPath}
                   render={
                     <NavigationButton
@@ -502,7 +565,8 @@ function AppSidebar({
                   onClick={() => setOpenMobile(false)}
                 >
                   <WorldIconWithStatus
-                    icon={<UsersIcon className="size-4" />}
+                    icon={<UsersIcon className="size-icon-primary" />}
+                    className="size-icon-primary"
                     online={contactsConnected}
                     label={contactsStatusLabel}
                     ringClassName="ring-sidebar"
@@ -517,6 +581,8 @@ function AppSidebar({
         </SidebarGroup>
         <ConversationList
           worldStatus={worldStatus}
+          viewedServerID={viewedServerID}
+          viewedConversationID={conversationID}
           viewedConversation={viewedConversation.data?.conversation}
         />
       </SidebarContent>
@@ -524,7 +590,8 @@ function AppSidebar({
         <SidebarMenu>
           <SidebarMenuItem>
             <SidebarMenuButton
-              className="text-ui"
+              className="sidebar-primary-navigation text-ui"
+              aria-label={t("settings.title")}
               render={
                 <NavigationButton
                   to={{

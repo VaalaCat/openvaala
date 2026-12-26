@@ -10,6 +10,7 @@ import {
 } from "flexlayout-react"
 import { ConfigurationChangeDialog } from "@/components/base/configuration-change-dialog"
 import { BrowserEntry, BrowserPanel } from "./browser-panel"
+import { RemoteDesktopEntry, RemoteDesktopPanel } from "./remote-desktop-panel"
 import { FileTab } from "./file-tab"
 import { DiffTab } from "./diff-tab"
 import { SessionMenu } from "@/components/conversation/session-menu"
@@ -43,6 +44,10 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { useIsTerminalRunning } from "@/hooks/use-terminal-running"
+import {
+  useFileDefaultExecutor,
+  useWorkspaceActionExecutors,
+} from "@/hooks/use-work-location"
 import type { ConversationSync } from "@/lib/api/conversation-sync"
 import type { ItemDebugTarget } from "@/lib/item-renderers"
 import type { TabWorkspace } from "@/lib/workspace/tab-workspace"
@@ -82,6 +87,11 @@ export function WorkspaceLayout({
   const [overflowMenu, setOverflowMenu] = useState<IPopupMenuProps>()
   const pending = useStore(workspace.$pendingClose)
   const selectedTabID = useStore(workspace.$selectedTabID)
+  const defaultExecutorID = useFileDefaultExecutor(workspace.conversationID)
+  const browserTitles = useStore(workspace.$browserTitles)
+  const tabName = (tabID: string) =>
+    workspace.getTabTitle(tabID) +
+    workspace.getTabExecutorSuffix(tabID, defaultExecutorID)
   const { t } = useTranslation()
   const labels: Record<string, string> = {
     "flexlayout.ui.close.tab": t("workspace.closeTab"),
@@ -129,11 +139,13 @@ export function WorkspaceLayout({
               workspace={workspace}
               tabID={tabID}
               closable={node.isEnableClose()}
+              browserTitle={browserTitles[tabID] || undefined}
+              suffix={workspace.getTabExecutorSuffix(tabID, defaultExecutorID)}
             />
           )
           // name 是标签按钮的无障碍名称和溢出菜单里的名字，运行时有、类型里没有
           const named = values as ITabRenderValues & { name: string }
-          named.name = workspace.getTabTitle(tabID)
+          named.name = tabName(tabID)
         }}
         // 菜单留在工作区的 React 树里；菜单项只显示标题，选中后交回原分栏。
         onShowOverflowMenu={(tabSet, event, hidden, select) => {
@@ -143,7 +155,7 @@ export function WorkspaceLayout({
             title: t("workspace.hiddenTabs"),
             items: hidden.map((item) => ({
               key: item.node.getId(),
-              label: workspace.getTabTitle(item.node.getId()),
+              label: tabName(item.node.getId()),
               onSelect: () => select(item),
             })),
             onClose: () => setOverflowMenu(undefined),
@@ -192,10 +204,14 @@ function WorkspaceTabLabel({
   workspace,
   tabID,
   closable,
+  browserTitle,
+  suffix,
 }: {
   workspace: TabWorkspace
   tabID: string
   closable: boolean
+  browserTitle?: string
+  suffix: string
 }) {
   const tab = useStore(workspace.$tabs)[tabID]
   const sync = workspace.getConversationSync(tabID)
@@ -207,16 +223,20 @@ function WorkspaceTabLabel({
     sessionID
   ]?.session
   const label = (
-    <span className="flex h-full min-w-0 items-center gap-1">
+    <span className="flex h-full min-w-0 items-center gap-icon-label">
       <WorkspaceTabIcon
         workspace={workspace}
         tabID={tabID}
         className="size-4 shrink-0"
         data-tab-closable={closable}
       />
-      <span className="max-w-48 min-w-0 truncate">
-        <WorkspaceTabTitle workspace={workspace} tabID={tabID} />
-      </span>
+      <WorkspaceTabTitle
+        workspace={workspace}
+        tabID={tabID}
+        suffix={suffix}
+        browserTitle={browserTitle}
+        className="max-w-48"
+      />
     </span>
   )
   return sync && session ? (
@@ -240,6 +260,9 @@ function AreaMenu({
   const maximizeAction = workspace.getAreaMaximizeAction(tabSetID)
   const selectedTabID = workspace.getAreaSelectedTabID(tabSetID)
   const isTerminalRunning = useIsTerminalRunning(workspace, selectedTabID)
+  const { executors, retry } = useWorkspaceActionExecutors(
+    workspace.conversationID
+  )
   return (
     <DropdownMenu
       onOpenChange={(open) => {
@@ -271,16 +294,28 @@ function AreaMenu({
         }}
       >
         <DropdownMenuGroup>
-          <DropdownMenuItem
-            onClick={() => {
-              terminalAction.current = "open"
-              void workspace.openTerminal(tabSetID)
-            }}
-          >
-            <TerminalIcon />
-            {t("workspace.newTerminal")}
-          </DropdownMenuItem>
-          <BrowserEntry workspace={workspace} tabSetID={tabSetID} />
+          {(!executors || executors.terminal) && (
+            <DropdownMenuItem
+              disabled={!executors?.terminal && !retry}
+              onClick={() => {
+                if (retry) return retry()
+                terminalAction.current = "open"
+                void workspace.openTerminal(tabSetID)
+              }}
+            >
+              <TerminalIcon />
+              {t("workspace.terminal.screen")}
+            </DropdownMenuItem>
+          )}
+          {(!executors || executors.browser) && (
+            <BrowserEntry
+              workspace={workspace}
+              tabSetID={tabSetID}
+              executorID={executors?.browser}
+              retry={retry}
+            />
+          )}
+          <RemoteDesktopEntry workspace={workspace} tabSetID={tabSetID} />
           {isTerminalRunning && (
             <DropdownMenuItem
               onClick={() => {
@@ -298,6 +333,7 @@ function AreaMenu({
           {splitDirections.map(({ direction, Icon, labelKey }) => (
             <DropdownMenuItem
               key={direction}
+              disabled={!executors?.terminal}
               onClick={() => {
                 terminalAction.current = "open"
                 void workspace.split(tabSetID, direction)
@@ -375,6 +411,14 @@ function WorkspaceTabContent({
           tabID={tabID}
           tab={tab}
           session={workspace.getBrowserSession(tabID)!}
+        />
+      )
+    case "desktop":
+      return (
+        <RemoteDesktopPanel
+          workspace={workspace}
+          executorID={tab.executorID}
+          session={workspace.getRemoteDesktopSession(tabID)!}
         />
       )
     case "terminal":

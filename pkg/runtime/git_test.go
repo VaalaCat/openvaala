@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	goruntime "runtime"
 	"testing"
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
@@ -57,6 +58,7 @@ func TestSessionGit(t *testing.T) {
 		t.Fatalf("non-repository: %+v", got)
 	}
 	git("init", "-b", "main")
+	git("config", "core.autocrlf", "false")
 	write("sub/a", "new")
 	git("add", "sub/a")
 	if got := status(); !got.IsRepository || got.Branch != "main" || !reflect.DeepEqual(got.Files, []runtime.GitFileChange{{Kind: "added", Path: "a"}}) {
@@ -76,7 +78,11 @@ func TestSessionGit(t *testing.T) {
 	write("sub/restored", "restored\n")
 	write("sub/m", "disk\n")
 	git("rm", "--cached", "sub/uncached")
-	write("sub/-untracked\nname", "untracked")
+	untracked := "-untracked\nname"
+	if goruntime.GOOS == "windows" {
+		untracked = "-untracked name"
+	}
+	write("sub/"+untracked, "untracked")
 	write("outside", "outside")
 	if err := os.Rename(filepath.Join(sub, "moved"), filepath.Join(sub, "moved on disk")); err != nil {
 		t.Fatal(err)
@@ -89,7 +95,7 @@ func TestSessionGit(t *testing.T) {
 		return data
 	}
 	before := index()
-	want := []runtime.GitFileChange{{Path: "-untracked\nname", Kind: "untracked"}, {Path: "d", Kind: "deleted"}, {Path: "m", Kind: "modified"}, {Path: "moved", Kind: "deleted"}, {Path: "moved on disk", Kind: "untracked"}, {Path: "new", Kind: "added"}, {Path: "r new", OldPath: "r", Kind: "renamed"}}
+	want := []runtime.GitFileChange{{Path: untracked, Kind: "untracked"}, {Path: "d", Kind: "deleted"}, {Path: "m", Kind: "modified"}, {Path: "moved", Kind: "deleted"}, {Path: "moved on disk", Kind: "untracked"}, {Path: "new", Kind: "added"}, {Path: "r new", OldPath: "r", Kind: "renamed"}}
 	if got := status(); !reflect.DeepEqual(got.Files, want) {
 		t.Fatalf("status=%+v want=%+v", got.Files, want)
 	}

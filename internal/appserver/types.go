@@ -1423,8 +1423,16 @@ type itemsPageQuery struct {
 type itemsPage struct {
 	// items 按读取方向排列。
 	items []*defs.Item
+	// oldestOrdinal 是页内最早 Item 的流水号。
+	oldestOrdinal storage.Ordinal
 	// nextCursor 是接着读的游标（最后读到的那条原始 Item 的 Ordinal），0 表示这个方向读完了。
 	nextCursor storage.Ordinal
+}
+
+// turnModelCall 标识一轮中的一次模型调用。
+type turnModelCall struct {
+	turnID      defs.TurnID
+	modelCallID defs.ModelCallID
 }
 
 // subAgentSession 是对话里的一个子 Agent Session 和它在 Agent 树里的位置；父 Thread 和层数填进子 Thread 来源的 thread_spawn。
@@ -1454,6 +1462,8 @@ type historyReadEnd struct {
 type threadItemDisplay struct {
 	// itemID 是对应 Codex Item 的 id，增量通知用它。
 	itemID defs.ItemID
+	// followsModelReply 记录推理首次出现时同一调用是否已有助手回复。
+	followsModelReply bool
 	// isStarted item/started 是否已经发出？
 	isStarted bool
 	// isCompleted item/completed 是否已经发出？
@@ -1475,8 +1485,7 @@ type threadItemDisplay struct {
 	streamingItem *defs.Item
 }
 
-// openReply 是本轮已经 item/started、还没 item/completed 的回复或推理（connectionThread.openReplies）：回复要等知道这一轮在它之后
-// 还有没有输出才能定 phase。
+// openReply 是本轮还没 item/completed 的回复或推理（connectionThread.openReplies）：回复等待 phase，回复后的空推理等待可见增量或终态。
 type openReply struct {
 	display *threadItemDisplay
 	// item 是记下时的内容；生成中的以显示记录的 streamingItem 为准，它之后还按增量累加。

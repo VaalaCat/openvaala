@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -39,21 +38,20 @@ func (e *gitExitError) Error() string {
 
 // git 在借到的工作目录运行 Git，返回原始输出，取消请求时停止并等待进程。
 func (f sessionFile) git(ctx context.Context, limit int, args ...string) (string, error) {
-	words := []string{"LC_ALL=C", "GIT_OPTIONAL_LOCKS=0", "git", "--literal-pathspecs", "-c", "core.fsmonitor=false"}
-	for _, arg := range args {
-		words = append(words, workspace.QuoteShellWord(arg))
-	}
+	// 1. 直接启动 Git，并为本次命令设置环境和输出上限。
 	out, diagnostic := gitOutput{limit: limit}, gitOutput{limit: 4096}
-	proc, err := f.work.StartProcess(ctx, &workspace.ProcessRequest{Directory: f.cwd, Command: strings.Join(words, " "), Stdout: &out, Stderr: &diagnostic})
+	proc, err := f.work.StartProcess(ctx, &workspace.ProcessRequest{
+		Directory: f.cwd,
+		Program:   "git",
+		Args:      append([]string{"--literal-pathspecs", "-c", "core.fsmonitor=false"}, args...),
+		Env:       []string{"LC_ALL=C", "GIT_OPTIONAL_LOCKS=0"},
+		Stdout:    &out,
+		Stderr:    &diagnostic,
+	})
 	if err != nil {
 		return "", err
 	}
-	terminated := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() { defer close(terminated); _ = proc.Terminate() })
-	code, err := proc.Wait()
-	if !stop() {
-		<-terminated
-	}
+	code, err := waitRequestProcess(ctx, proc)
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
@@ -69,9 +67,24 @@ func (f sessionFile) git(ctx context.Context, limit int, args ...string) (string
 	return out.buffer.String(), nil
 }
 
+// waitRequestProcess 等待 RPC 启动的一次性进程；请求取消时不等待离线机器确认停止。
+func waitRequestProcess(ctx context.Context, process workspace.Process) (int, error) {
+	// 1. 取消时终止本机或 SSH 进程；envd 将停止留在队列并释放本地流。
+	stopped := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(stopped)
+		_ = workspace.CloseProcess(process)
+	})
+	code, err := process.Wait()
+	if !stop() {
+		<-stopped
+	}
+	return code, err
+}
+
 // readHeadFile 先读取 HEAD blob 的类型和大小，再取正文；不把目录当文件返回。
 func (f sessionFile) readHeadFile(ctx context.Context, path string) (*ReadFileResult, error) {
-	object := "HEAD:./" + filepath.ToSlash(filepath.Clean(path))
+	object := "HEAD:./" + pathForGit(f.work, path)
 	kind, err := f.git(ctx, 32, "cat-file", "-t", object)
 	if err != nil {
 		return nil, err
@@ -165,7 +178,7 @@ func (r *runtimeImpl) GetGitStatus(ctx context.Context, p *GitStatusParams) (*Gi
 		kind := fields[4][0]
 		switch kind {
 		case 'R', 'D':
-			meta, statErr := file.work.GetMetadata(ctx, filepath.Join(file.cwd, name), false)
+			meta, statErr := file.work.GetMetadata(ctx, workspace.GetWorkspaceAbsolutePath(file.work, file.cwd, name), false)
 			exists := statErr == nil && !meta.IsDirectory
 			if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
 				return nil, statErr

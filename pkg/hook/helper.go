@@ -237,9 +237,9 @@ func getFileHash(ctx context.Context, fileWorkspace workspace.Workspace, filePat
 }
 
 // getScriptTargetPath 生成脚本在目标机器上的缓存路径。
-func getScriptTargetPath(homeDirectory, scriptHash, scriptPath string) string {
-	// 1. 用 / 拼接主目录、缓存目录、哈希前 16 位和本机文件名。
-	return path.Join(homeDirectory, scriptCacheDirectory, scriptHash[:scriptHashDirectoryLength], filepath.Base(scriptPath))
+func getScriptTargetPath(target workspace.Workspace, homeDirectory, scriptHash, scriptPath string) string {
+	// 1. 按目标的路径格式拼接缓存目录、哈希前缀和文件名。
+	return workspace.GetWorkspaceAbsolutePath(target, homeDirectory, path.Join(scriptCacheDirectory, scriptHash[:scriptHashDirectoryLength], filepath.Base(scriptPath)))
 }
 
 // quoteScriptCommand 生成带 shell 转义的脚本命令行。
@@ -268,7 +268,7 @@ func getPluginHash(ctx context.Context, source workspace.Workspace, directory st
 		if file.IsDirectory {
 			continue
 		}
-		reader, err := source.OpenFileReader(ctx, filepath.Join(directory, file.RelativePath))
+		reader, err := source.OpenFileReader(ctx, workspace.JoinPath(source.GetPathStyle(), directory, file.RelativePath))
 		if err != nil {
 			return "", err
 		}

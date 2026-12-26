@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +19,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/externalagent"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
+	"github.com/VaalaCat/openvaala/pkg/workspace"
 
 	sdk "github.com/coder/acp-go-sdk"
 )
@@ -535,7 +536,7 @@ func (s *acpAgentSession) flushChunk(status defs.ReasoningStatus) {
 	s.chunk = nil
 	// 1. 还原用户输入里的正文、协作来信和系统提示。
 	if c.role == "user" {
-		parts := restoreUserBlocks(c.userBlocks)
+		parts, resourceTexts := collectReplayUserBlocks(c.userBlocks)
 		if len(parts) == 0 {
 			return
 		}
@@ -544,11 +545,7 @@ func (s *acpAgentSession) flushChunk(status defs.ReasoningStatus) {
 		if len(parts) == 0 {
 			return
 		}
-		items := restoreReplayInputs(parts)
-		if len(items) == 0 {
-			c.item.Message.Content = parts
-			items = []*defs.Item{c.item}
-		}
+		items := restoreReplayInputs(parts, resourceTexts)
 		if change != nil && s.events != nil {
 			items = append([]*defs.Item{{Kind: defs.ItemAgentChange, AgentChange: change}}, items...)
 		}
@@ -771,14 +768,18 @@ func (s *acpAgentSession) promptBlocks(ctx context.Context, items []*defs.Item) 
 func (s *acpAgentSession) saveImage(ctx context.Context, alt, mime string, raw []byte) (defs.FileRef, error) {
 	ws := s.openReq.Workspace
 	directory := s.openReq.AttachmentDirectory
-	if !filepath.IsAbs(directory) {
+	style := ws.GetPathStyle()
+	if !workspace.IsAbsolutePath(style, directory) {
 		return defs.FileRef{}, errors.New("ACP image fallback requires an absolute conversation attachment directory")
 	}
-	name := filepath.Base(alt)
-	if name == "." || name == ".." || name == string(filepath.Separator) || strings.ContainsAny(name, "\\\x00") {
+	if style == defs.PathStyleWindows {
+		alt = strings.ReplaceAll(alt, `\`, "/")
+	}
+	name := path.Base(alt)
+	if name == "." || name == ".." || name == "/" || strings.ContainsAny(name, "\\\x00") || (style == defs.PathStyleWindows && !workspace.IsLocalWindowsPath(name)) {
 		name = "image"
 	}
-	path := filepath.Join(directory, string(defs.NewItemID()), name)
+	path := workspace.JoinPath(style, directory, string(defs.NewItemID()), name)
 	writer, err := ws.CreateFileWriter(ctx, path, 0600)
 	if err != nil {
 		return defs.FileRef{}, err

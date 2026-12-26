@@ -19,6 +19,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 )
 
 // appServerConnection 是一条 Codex 连接：读任务逐条读入消息交给主循环，主循环串行处理请求，写任务按入队顺序写出；
@@ -126,7 +127,7 @@ func (c *appServerConnection) Run(ctx context.Context) (err error) {
 	select {
 	case serverID := <-serverConnected:
 		c.isLocalServer = serverID != "" && serverID == c.runtimeServer.LocalServerID
-		telemetry.GetLogger(ctx).Info("connected to runtime server", "openvaala.runtime_server.url", runtimeclient.RedactURL(c.runtimeServer.URL),
+		telemetry.GetLogger(ctx).Info("connected to runtime server", "openvaala.runtime_server.url", worldpeer.RedactURL(c.runtimeServer.URL),
 			"openvaala.runtime_server.source", c.runtimeServer.Source)
 	case <-connectionCtx.Done():
 		err = context.Cause(connectionCtx)

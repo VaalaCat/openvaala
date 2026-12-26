@@ -2,6 +2,8 @@ import { useQuery } from "@tanstack/react-query"
 import { useServerConnection } from "@/components/server-connection-provider"
 import { agentCatalogOptions } from "@/lib/query/agent-settings"
 import { BrandIcon } from "@/components/base/brand-icon"
+import { OverflowTooltip } from "@/components/base/overflow-tooltip"
+import { cn } from "@/lib/utils"
 import type { ComponentProps } from "react"
 import {
   BotIcon,
@@ -12,6 +14,7 @@ import {
   GitBranchIcon,
   GlobeIcon,
   MessageSquareIcon,
+  ScreenShareIcon,
   TerminalIcon,
 } from "lucide-react"
 import { useStore } from "@nanostores/react"
@@ -27,6 +30,7 @@ const tabIcons = {
   "side-conversation": GitBranchIcon,
   terminal: TerminalIcon,
   browser: GlobeIcon,
+  desktop: ScreenShareIcon,
 } as const satisfies Record<TabWorkspaceTab["kind"], unknown>
 
 // 标签页的图标：按标签种类选取；标签页换了种类时跟着更新
@@ -74,20 +78,37 @@ export function WorkspaceTabIcon({
 export function WorkspaceTabTitle({
   workspace,
   tabID,
+  suffix,
+  browserTitle,
+  className,
 }: {
   workspace: TabWorkspace
   tabID: string
+  suffix: string
+  browserTitle?: string
+  className?: string
 }) {
   // 1. 标签页内容、对话标题、子 Agent 的 Session 信息或终端标题变化时重新取标题；语言切换由 useTranslation 触发。
   useTranslation()
   const tab = useStore(workspace.$tabs)[tabID]
   const rootSync = workspace.getRootSync()
   useStore(rootSync.$title)
+  // 首次同步完成后，没有标题的对话从加载中换成未命名
+  useStore(rootSync.$syncState)
   useStore(rootSync.$sessions, {
     keys: [tab?.kind === "sub-agent" ? tab.sessionID : ""],
   })
   useStore(workspace.$terminalTitles)
-  return workspace.getTabTitle(tabID)
+  const title = browserTitle ?? workspace.getTabTitle(tabID)
+  return (
+    <OverflowTooltip
+      className={cn("min-w-0 truncate", className)}
+      content={title + suffix}
+    >
+      {title}
+      {suffix && <span className="color-muted">{suffix}</span>}
+    </OverflowTooltip>
+  )
 }
 
 // 文件标签沿用原关闭按钮；未保存时同一位置显示实心圆，悬停或键盘聚焦时显示关闭图标。

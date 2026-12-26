@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"slices"
@@ -16,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/VaalaCat/openvaala/internal/envdlink"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/httpclient"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
@@ -61,8 +64,8 @@ type connectionImpl struct {
 	state ConnectionState
 	// isConnecting 是否有一次连接尝试正在进行？同一时间最多一次。
 	isConnecting bool
-	// clientSession 是已连上的 SDK 会话；没连上时为 nil。
-	clientSession *mcp.ClientSession
+	// session 是已连上的连接会话；没连上时为 nil。
+	session *connectionSession
 	// tools 是已连上的 server 提供的工具，已按 ToolNames 过滤并改名；没连上时为 nil。
 	tools []ConnectionTool
 	// connectionError 是最近一次连接失败或断开的原因；连上后清空。
@@ -131,7 +134,9 @@ func (c *connectionImpl) Run(ctx context.Context) error {
 	if !c.isRunStarted.CompareAndSwap(false, true) {
 		return errors.New("MCP connection can only run once")
 	}
-	c.startConnectionAttempt(ctx)
+	if c.opt.Definition.Required || !workspace.IsEnvdWorkspaceOffline(c.opt.Workspace) {
+		c.startConnectionAttempt(ctx)
+	}
 	// 2. 处理事件直到取消，等待所有连接会话结束后返回 ctx.Err()。
 	c.runEventLoop(ctx)
 	c.tasks.Wait()
@@ -163,7 +168,7 @@ func (c *connectionImpl) runEventLoop(ctx context.Context) {
 		case <-ctx.Done():
 			// 2. 回复等待者，保存失败终态，再关闭事件循环结束通道。
 			c.replyToolsWaiters(errConnectionNotRunning)
-			c.state, c.isConnecting, c.clientSession, c.tools = ConnectionStateFailed, false, nil, nil
+			c.state, c.isConnecting, c.session, c.tools = ConnectionStateFailed, false, nil, nil
 			c.connectionError = errConnectionNotRunning.Error()
 			close(c.eventLoopStopped)
 			return
@@ -173,6 +178,18 @@ func (c *connectionImpl) runEventLoop(ctx context.Context) {
 
 // handleToolsRequested 返回已缓存的工具，或登记等待连接结果的请求。
 func (c *connectionImpl) handleToolsRequested(ctx context.Context, request toolsRequested) {
+	// 1. 离线时必需的 MCP 返回错误；可选的 MCP 使用缓存列表。
+	if workspace.IsEnvdWorkspaceOffline(c.opt.Workspace) {
+		if c.opt.Definition.Required {
+			request.reply <- toolsResult{err: workspace.ErrEnvdOffline}
+			return
+		}
+		if c.tools == nil {
+			c.getLogger(ctx).Warn("skip MCP server while executor is offline")
+		}
+		request.reply <- toolsResult{tools: newModelToolDefinitions(c.opt.Definition.ID, c.tools)}
+		return
+	}
 	// 1. 清除断开后立即重连的标记；已连上时立即回复工具定义。
 	c.isDropReconnectUsed = false
 	if c.state == ConnectionStateConnected {
@@ -184,6 +201,7 @@ func (c *connectionImpl) handleToolsRequested(ctx context.Context, request tools
 		c.startConnectionAttempt(ctx)
 	}
 	c.toolsWaiters = append(c.toolsWaiters, request.reply)
+	close(request.waiting)
 }
 
 // handleToolCallRequested 回复工具调用要用的会话和工具原名。
@@ -206,8 +224,8 @@ func (c *connectionImpl) handleToolCallRequested(request toolCallRequested) {
 		return
 	}
 	request.reply <- toolCallTarget{
-		clientSession: c.clientSession,
-		toolName:      c.tools[index].OriginalName,
+		session:  c.session,
+		toolName: c.tools[index].OriginalName,
 	}
 }
 
@@ -222,7 +240,7 @@ func (c *connectionImpl) handleConnectionAttemptFinished(ctx context.Context, fi
 		c.replyToolsWaiters(finished.err)
 		return
 	}
-	c.state, c.clientSession, c.tools, c.connectionError = ConnectionStateConnected, finished.clientSession, finished.tools, ""
+	c.state, c.session, c.tools, c.connectionError = ConnectionStateConnected, finished.session, finished.tools, ""
 	logger.Info("mcp server connected", "tools", len(finished.tools))
 	c.replyToolsWaiters(nil)
 }
@@ -239,8 +257,11 @@ func (c *connectionImpl) handleToolListReloadFinished(ctx context.Context, finis
 
 // handleConnectionSessionDisconnected 记录连接断开并安排重连。
 func (c *connectionImpl) handleConnectionSessionDisconnected(ctx context.Context, disconnected connectionSessionDisconnected) {
-	// 1. 清空会话和工具，保存断开原因并记录 Warn。
-	c.state, c.clientSession, c.tools, c.connectionError = ConnectionStateFailed, nil, nil, disconnected.err.Error()
+	// 1. 清空会话，保留 envd 最近一次的工具列表。
+	c.state, c.session, c.connectionError = ConnectionStateFailed, nil, disconnected.err.Error()
+	if !workspace.IsEnvdWorkspaceOffline(c.opt.Workspace) {
+		c.tools = nil
+	}
 	c.getLogger(ctx).Warn("mcp server disconnected", "error", disconnected.err)
 	// 2. 上次 GetTools 之后还没立即重连过时发起一次；已经重连过就等下一次 GetTools。
 	if c.isDropReconnectUsed {
@@ -274,8 +295,12 @@ func (c *connectionImpl) replyToolsWaiters(err error) {
 // GetTools 向事件循环请求模型工具列表。
 func (c *connectionImpl) GetTools(ctx context.Context) ([]*defs.ToolDefinition, error) {
 	// 1. 发送工具请求，再等待回复或调用取消；Run 未开始时等待它开始。
+	if !workspace.IsWorkspaceCommandAllowed(c.opt.Workspace) {
+		return nil, nil
+	}
 	reply := make(chan toolsResult, 1)
-	if err := c.sendConnectionEvent(ctx, toolsRequested{reply: reply}); err != nil {
+	waiting := make(chan struct{})
+	if err := c.sendConnectionEvent(ctx, toolsRequested{reply: reply, waiting: waiting}); err != nil {
 		return nil, err
 	}
 	select {
@@ -283,6 +308,16 @@ func (c *connectionImpl) GetTools(ctx context.Context) ([]*defs.ToolDefinition, 
 		return result.tools, result.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-waiting:
+	}
+	// 2. 等待尚未取得的工具目录；机器掉线时结束本次读取。
+	ctx, cancel := workspace.WithEnvdOnline(ctx, c.opt.Workspace)
+	defer cancel()
+	select {
+	case result := <-reply:
+		return result.tools, result.err
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
 	}
 }
 
@@ -290,6 +325,15 @@ func (c *connectionImpl) GetTools(ctx context.Context) ([]*defs.ToolDefinition, 
 func (c *connectionImpl) CallTool(ctx context.Context, call *defs.Item) *defs.ToolResult {
 	// 1. 请求已连接会话和工具原名，处理取消、未连接及工具不存在。
 	callID := call.ToolCall.CallID
+	if !workspace.IsWorkspaceCommandAllowed(c.opt.Workspace) {
+		return newToolErrorResult(callID, "mcp_server_unavailable", fs.ErrPermission)
+	}
+	connection := workspace.GetEnvdWorkspaceConnection(c.opt.Workspace)
+	if connection != nil {
+		if _, err := waitEnvdMCPResult(ctx, connection, nil); err != nil {
+			return newToolErrorResult(callID, "canceled", err)
+		}
+	}
 	reply := make(chan toolCallTarget, 1)
 	if err := c.sendConnectionEvent(ctx, toolCallRequested{
 		toolName: call.ToolCall.Name,
@@ -307,25 +351,85 @@ func (c *connectionImpl) CallTool(ctx context.Context, call *defs.Item) *defs.To
 
 	// 2. 设置工具超时并发送调用，按结果区分取消、超时、协议错误和断开。
 	toolTimeout := c.opt.Definition.ToolTimeout
-	callCtx, cancel := context.WithTimeout(ctx, toolTimeout)
-	defer cancel()
 	params := &mcp.CallToolParams{Name: target.toolName}
 	if call.ToolCall.Arguments != "" {
 		params.Arguments = json.RawMessage(call.ToolCall.Arguments)
 	}
-	result, err := target.clientSession.CallTool(callCtx, params)
+	var result *mcp.CallToolResult
+	var err error
+	if connection == nil {
+		localCtx, cancel := context.WithTimeout(ctx, toolTimeout)
+		defer cancel()
+		result, err = target.session.clientSession.CallTool(localCtx, params)
+	} else {
+		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), toolTimeout)
+		completed := make(chan mcpCallResult, 1)
+		select {
+		case target.session.envdCalls <- envdToolCall{callCtx, cancel, params, completed}:
+			result, err = waitEnvdMCPResult(ctx, connection, completed)
+			if ctx.Err() != nil {
+				cancel()
+			}
+		case <-target.session.ended:
+			cancel()
+			err = errConnectionNotRunning
+		case <-callCtx.Done():
+			err = callCtx.Err()
+			cancel()
+		case <-ctx.Done():
+			cancel()
+			err = ctx.Err()
+		}
+	}
 	var wireError *jsonrpc.Error
+	var offline *envdlink.OfflineError
+	var ended *envdlink.MachineEndedError
 	switch {
 	case err == nil:
 		return newToolResult(callID, result)
 	case ctx.Err() != nil:
 		return newToolErrorResult(callID, "canceled", fmt.Errorf("MCP tool call canceled: %w", ctx.Err()))
-	case callCtx.Err() != nil:
+	case errors.As(err, &offline):
+		return newToolErrorResult(callID, "mcp_server_unavailable", offline)
+	case errors.As(err, &ended):
+		return newToolErrorResult(callID, "mcp_server_unavailable", &envdlink.ClosedError{IsSent: true, Cause: ended})
+	case errors.Is(err, context.DeadlineExceeded):
 		return newToolErrorResult(callID, "timeout", fmt.Errorf("MCP tool call timed out after %s", toolTimeout))
 	case errors.As(err, &wireError):
 		return newToolErrorResult(callID, "mcp_request_failed", wireError)
 	default:
 		return newToolErrorResult(callID, "mcp_server_unavailable", fmt.Errorf("MCP server %q disconnected during the call: %w", c.opt.Definition.ID, err))
+	}
+}
+
+// waitEnvdMCPResult 等待 MCP 结果或离线到期；尚未交 SDK 时只等待上线。
+func waitEnvdMCPResult(ctx context.Context, connection envdlink.EnvdConnection, completed <-chan mcpCallResult) (*mcp.CallToolResult, error) {
+	// 1. 每次断线单独计时；已交 SDK 的调用不撤销，迟到的结果仍交回该调用。
+	wait := connection.GetOfflineWait()
+	var offlineSince time.Time
+	for {
+		status, changed := connection.GetStatus()
+		var deadline <-chan time.Time
+		if status == defs.EnvdOnline {
+			if completed == nil {
+				return nil, nil
+			}
+			offlineSince = time.Time{}
+		} else {
+			if offlineSince.IsZero() {
+				offlineSince = time.Now()
+			}
+			deadline = time.After(wait - time.Since(offlineSince))
+		}
+		select {
+		case result := <-completed:
+			return result.result, result.err
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		case <-changed:
+		case <-deadline:
+			return nil, &envdlink.OfflineError{ExecutorID: connection.GetExecutorID(), Waited: wait, IsSent: completed != nil}
+		}
 	}
 }
 
@@ -402,6 +506,9 @@ type connectionSession struct {
 	connectionEvents chan<- connectionEvent
 	// toolListChanged 是 server 发来 tools/list_changed 的信号，容量 1，连续的通知合并成一次重读。
 	toolListChanged chan struct{}
+	// envdCalls 由 Run 接收；ended 关闭后不再接受 SDK 调用。
+	envdCalls chan envdToolCall
+	ended     chan struct{}
 
 	// 以下只由 Run 的 goroutine 读写。
 	clientSession *mcp.ClientSession
@@ -420,6 +527,8 @@ func newConnectionSession(opt *ConnectionOpt, connectionEvents chan<- connection
 		opt:              opt,
 		connectionEvents: connectionEvents,
 		toolListChanged:  make(chan struct{}, 1),
+		envdCalls:        make(chan envdToolCall),
+		ended:            make(chan struct{}),
 	}
 }
 
@@ -439,35 +548,58 @@ func (s *connectionSession) Run(ctx context.Context) {
 		// 先报告失败，再释放进程和连接。
 		s.sendConnectionEvent(ctx, connectionAttemptFinished{err: s.getFailureError(err)})
 		s.close()
+		close(s.ended)
 		return
 	}
 	s.sendConnectionEvent(ctx, connectionAttemptFinished{
-		clientSession: s.clientSession,
-		tools:         tools,
+		session: s,
+		tools:   tools,
 	})
 
-	// 2. 等待会话断开，收到列表变化时重读；取消时关闭资源并等待会话退出。
-	clientSessionClosed := make(chan error, 1)
-	go func() { clientSessionClosed <- s.clientSession.Wait() }()
+	// 2. 运行 SDK 调用和目录更新；退出时封口、取消调用、关闭传输，再等待 SDK 退出。
+	callsCtx, cancelCalls := context.WithCancelCause(ctx)
+	var tasks sync.WaitGroup
+	clientSessionClosed := make(chan struct{})
+	var sessionErr error
+	go func() { sessionErr = s.clientSession.Wait(); close(clientSessionClosed) }()
+	defer func() {
+		close(s.ended)
+		cancelCalls(nil)
+		s.close()
+		tasks.Wait()
+		<-clientSessionClosed
+	}()
 	for {
 		select {
+		case call := <-s.envdCalls:
+			tasks.Go(func() {
+				defer call.cancel()
+				callCtx, cancelCall := context.WithCancelCause(call.ctx)
+				defer cancelCall(nil)
+				stop := context.AfterFunc(callsCtx, func() { cancelCall(context.Cause(callsCtx)) })
+				defer stop()
+				result, err := s.clientSession.CallTool(callCtx, call.params)
+				if errors.Is(err, context.Canceled) && callCtx.Err() != nil {
+					err = context.Cause(callCtx)
+				}
+				call.completed <- mcpCallResult{result, err}
+			})
 		case <-s.toolListChanged:
 			tools, err := s.reloadTools(ctx)
 			s.sendConnectionEvent(ctx, toolListReloadFinished{
 				tools: tools,
 				err:   err,
 			})
-		case err := <-clientSessionClosed:
+		case <-clientSessionClosed:
 			reason := errors.New("MCP server closed the connection")
-			if err != nil {
-				reason = fmt.Errorf("MCP server disconnected: %w", err)
+			if sessionErr != nil {
+				reason = fmt.Errorf("MCP server disconnected: %w", sessionErr)
 			}
-			s.sendConnectionEvent(ctx, connectionSessionDisconnected{err: s.getFailureError(reason)})
-			s.close()
+			reason = s.getFailureError(reason)
+			cancelCalls(reason)
+			s.sendConnectionEvent(ctx, connectionSessionDisconnected{err: reason})
 			return
 		case <-ctx.Done():
-			s.close()
-			<-clientSessionClosed
 			return
 		}
 	}
@@ -644,13 +776,21 @@ func startServerProcess(ctx context.Context, opt *ConnectionOpt) (*serverProcess
 	logger := telemetry.GetLogger(ctx).With("mcp_server_id", opt.Definition.ID)
 	stderr := &processStderr{logger: logger}
 	// 2. 在工作区根目录启动 server，stderr 交给日志和尾部缓存。
-	process, err := opt.Workspace.StartProcess(ctx, &workspace.ProcessRequest{
-		Command:   getProcessCommand(opt.Definition),
+	request := &workspace.ProcessRequest{
 		Directory: opt.Workspace.GetRootDirectory(),
 		Stdin:     stdinReader,
 		Stdout:    stdoutWriter,
 		Stderr:    stderr,
-	})
+	}
+	if shell, ok := opt.Workspace.(workspace.ShellProcessWorkspace); ok && shell.UsesShellProcessCommand() {
+		request.Command = getProcessCommand(opt.Definition)
+	} else {
+		request.Program, request.Args = opt.Definition.Command, opt.Definition.Args
+		for _, key := range slices.Sorted(maps.Keys(opt.Definition.Env)) {
+			request.Env = append(request.Env, key+"="+opt.Definition.Env[key])
+		}
+	}
+	process, err := opt.Workspace.StartProcess(ctx, request)
 	if err != nil {
 		_ = stdinReader.Close()
 		_ = stdinWriter.Close()
@@ -683,24 +823,23 @@ func startServerProcess(ctx context.Context, opt *ConnectionOpt) (*serverProcess
 
 // close 停止 stdio server 并等待进程收尾。
 func (p *serverProcess) close() {
-	// 1. 关闭 stdin，最多等待 processExitTimeout。
+	// 1. 关闭 stdin；envd 停止请求留在队列，本地管道立即释放。
 	_ = p.stdinWriter.Close()
-	timer := time.NewTimer(processExitTimeout)
-	defer timer.Stop()
-	select {
-	case <-p.exited:
-		return
-	case <-timer.C:
-	}
-	// 2. 超时后终止进程，终止失败时关闭进程句柄并记录错误。
-	if err := p.process.Terminate(); err != nil {
-		p.logger.Warn("terminate process failed", "error", err)
-		if err := p.process.Close(); err != nil {
-			p.logger.Warn("close process failed", "error", err)
+	// 2. 本机进程最多等待 processExitTimeout 主动结束。
+	if !workspace.IsEnvdProcess(p.process) {
+		timer := time.NewTimer(processExitTimeout)
+		defer timer.Stop()
+		select {
+		case <-p.exited:
+			return
+		case <-timer.C:
 		}
 	}
-	// 3. 关闭 stdout 读端，等待输出复制和进程 Wait 结束。
+	// 3. 关闭输出管道，停止进程，再等待本地收尾。
 	_ = p.stdoutReader.CloseWithError(errors.New("MCP server process terminated"))
+	if err := workspace.CloseProcess(p.process); err != nil {
+		p.logger.Warn("close process failed", "error", err)
+	}
 	<-p.exited
 }
 

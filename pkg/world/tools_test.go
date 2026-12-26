@@ -13,6 +13,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/coder/websocket"
 )
@@ -235,7 +236,7 @@ func TestWorldToolWaitDeadline(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
-			acceptedChannel, err := AcceptSecureChannel(ctx, &directFrameTransport{socket}, b.opt.Identity)
+			acceptedChannel, err := worldpeer.AcceptSecureChannel(ctx, &worldpeer.WebSocketFrames{Conn: socket}, b.opt.Identity)
 			ch := acceptedChannel.Channel
 			if err != nil {
 				t.Fatal(err)

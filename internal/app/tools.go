@@ -17,73 +17,117 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/executor/tools"
 )
 
-// toolCallRow 根据调用和结果切换工具卡，参数与进度在卡片内更新。
+// toolCallRow 按工具身份挂载标题，参数、状态和详情跟随最新记录。
 func (d *Desktop) toolCallRow(tab *sessionTab, read func() toolCallRow) {
-	// 1. 独立工具与过程组成员共用同一套更新条件。
-	ui.DynamicOn(read, func(row toolCallRow) {
-		if row.view.Item != nil {
-			d.toolView(tab, row.view.Item.ToolCall, row.result, row.view)
+	// 1. 同一调用的参数、结果和运行状态不替换卡片。
+	ui.DynamicOn(func() [2]string {
+		row := read()
+		if row.view.Item == nil || row.view.Item.ToolCall == nil {
+			return [2]string{}
+		}
+		call := row.view.Item.ToolCall
+		return [2]string{call.CallID, normalizeToolName(call.Name)}
+	}, func(identity [2]string) {
+		if identity != ([2]string{}) {
+			d.toolCard(tab, identity[1], "tool-"+identity[0], read)
 		}
 	})
 }
 
-// toolView 把工具调用画成一行 ActivityCard，展开后按内置工具类别显示参数、输出与来源链接。
+// toolView 绘制没有独立行订阅的工具调用。
 func (d *Desktop) toolView(tab *sessionTab, call *defs.ToolCall, result *defs.ToolResult, view viewItem) {
-	// 1. 折叠态只计算摘要、失败状态和文件入口。
-	name := normalizeToolName(call.Name)
-	key := "tool-" + call.CallID
+	// 1. 直接绘制和列表绘制共用工具卡。
+	if view.Item.ToolCall != call {
+		item := *view.Item
+		item.ToolCall = call
+		view.Item = &item
+	}
+	d.toolCard(tab, normalizeToolName(call.Name), "tool-"+call.CallID, func() toolCallRow {
+		return toolCallRow{view: view, result: result, running: d.isProcessTurnRunning(tab, view.Item.TurnID)}
+	})
+}
+
+// toolCard 把工具调用画成稳定的 ActivityCard，结果更新只刷新状态与详情。
+func (d *Desktop) toolCard(tab *sessionTab, name, key string, read func() toolCallRow) {
+	// 1. 标题和摘要直接订阅调用，详情只在展开后读取。
 	t := kit.GetTheme()
 	root := ui.Column().Key(key).Style(style.MinWidth(0))
-	filePaths, requestedExecutor := getToolFilePaths(name, call.Arguments, result)
-	status := getToolStatus(name, call.Status, result, d.isProcessTurnRunning(tab, view.Item.TurnID))
-	opt := kit.ActivityCardOpt{Icon: getToolIcon(name), Status: status, Shimmer: status == kit.ActivityRunning}
 	readArguments := func() string {
+		view := read().view
 		if view.toolArgumentsChanged != nil {
 			view.toolArgumentsChanged.Get()
 		}
-		return call.Arguments
+		return view.Item.ToolCall.Arguments
 	}
-	if view.Streaming && view.toolArgumentsChanged != nil {
-		opt.Action = func() (string, []kit.ActivityPart) {
-			view.toolArgumentsChanged.Get()
-			return d.getNamedToolAction(tab, name, call.Arguments, false)
+	opt := kit.ActivityCardOpt{Icon: getToolIcon(name), DynamicStatus: func() kit.ActivityStatus {
+		row := read()
+		if row.view.Item == nil || row.view.Item.ToolCall == nil {
+			return ""
 		}
-	} else {
-		opt.Title, opt.Parts = d.getNamedToolAction(tab, name, call.Arguments, false)
+		return getToolStatus(name, row.view.Item.ToolCall.Status, row.result, row.running)
+	}}
+	opt.Action = func() (string, []kit.ActivityPart) {
+		row := read()
+		if row.view.Item == nil || row.view.Item.ToolCall == nil {
+			return "", nil
+		}
+		readArguments()
+		return d.getToolAction(tab, row.view.Item.ToolCall, false)
 	}
-	// 路径与展开按钮并列；会话或执行位置的事实晚到时，用本帧已有记录重新定位，不探测磁盘。
-	var paths []defs.FileLocation
-	for _, file := range filePaths {
-		loc := defs.FileLocation{}
-		if file.openable {
-			loc = tab.getToolFileLocation(view.Item.TurnID, name, requestedExecutor, result, file.path)
-		}
-		paths = append(paths, loc)
-	}
-	drawPath := func(i int, short bool) {
-		f, loc := filePaths[i], paths[i]
-		label := f.path
-		if short {
-			label = shortToolPath(label)
-		}
-		if loc.Path == "" {
-			t.TextRole(ui.Text(label).Style(style.SingleLine(true), style.Shrink(1), style.MinWidth(0)), kit.TextCode).Style(style.TextColor(t.Colors.TextSecondary))
-			return
-		}
-		link := kit.LinkWithSuffix(label, tab.workspace.executorSuffix(loc.ExecutorID), kit.TextCode).Style(style.AlignSelf(style.Start)).Style(style.Shrink(1)).Style(style.MinWidth(0)).Style(style.Cursor(style.CursorPointer)).Label(f.path)
-		link.OnClick(func() {
-			pane, _ := tab.workspace.getSessionPane(tab.sessionID)
-			d.openWorkspaceFile(tab.workspace, pane, loc, nil)
-		})
-	}
-	if slices.ContainsFunc(paths, func(loc defs.FileLocation) bool { return loc.Path != "" }) {
-		opt.Extra = func() {
-			for i := range paths {
-				if i > 0 {
-					ui.Text(", ").Style(style.TextColor(t.Colors.TextSecondary))
-				}
-				drawPath(i, true)
+	// 2. 路径与展开按钮并列，详情与标题共用同一批文件位置。
+	getPaths := func(row toolCallRow) ([]defs.FileLocation, func(int, bool)) {
+		filePaths, requestedExecutor := getToolFilePaths(name, row.view.Item.ToolCall.Arguments, row.result)
+		paths := make([]defs.FileLocation, len(filePaths))
+		for i, file := range filePaths {
+			if file.openable {
+				paths[i] = tab.getToolFileLocation(row.view.Item.TurnID, name, requestedExecutor, row.result, file.path)
 			}
+		}
+		return paths, func(i int, short bool) {
+			f, loc := filePaths[i], paths[i]
+			label := f.path
+			if short {
+				label = shortToolPath(label)
+			}
+			if loc.Path == "" {
+				t.TextRole(ui.Text(label).Style(style.SingleLine(true), style.Shrink(1), style.MinWidth(0)), kit.TextCode).Style(style.TextColor(t.Colors.TextSecondary))
+				return
+			}
+			link := kit.LinkWithSuffix(label, tab.workspace.executorSuffix(loc.ExecutorID), kit.TextCode).Style(style.AlignSelf(style.Start), style.Shrink(1), style.MinWidth(0), style.Cursor(style.CursorPointer)).Label(f.path)
+			link.OnClick(func() {
+				pane, _ := tab.workspace.getSessionPane(tab.sessionID)
+				d.openWorkspaceFile(tab.workspace, pane, loc, nil)
+			})
+		}
+	}
+	switch name {
+	case "read_file", "edit_file", "write_file", "apply_patch":
+		opt.Extra = func() {
+			ui.Dynamic(func() {
+				row := read()
+				if row.view.Item == nil || row.view.Item.ToolCall == nil {
+					return
+				}
+				readArguments()
+				paths, drawPath := getPaths(row)
+				if len(paths) == 0 {
+					_, parts := d.getToolAction(tab, row.view.Item.ToolCall, false)
+					for _, part := range parts {
+						role := kit.TextUI
+						if part.Code {
+							role = kit.TextCode
+						}
+						t.TextRole(ui.Text(part.Text).Style(style.SingleLine(true), style.Shrink(1), style.MinWidth(0), style.Ellipsis("…")), role).Style(style.TextColor(t.Colors.TextSecondary))
+					}
+					return
+				}
+				for i := range paths {
+					if i > 0 {
+						ui.Text(", ").Style(style.TextColor(t.Colors.TextSecondary))
+					}
+					drawPath(i, true)
+				}
+			})
 		}
 	}
 	// 仅在有值时绘制事实行。
@@ -93,8 +137,11 @@ func (d *Desktop) toolView(tab *sessionTab, call *defs.ToolCall, result *defs.To
 		}
 	}
 	root.Children(func() {
-		detail := func(embedded bool) {
-			// 2. 展开后解析完整参数与结果。
+		detail := func(row toolCallRow, embedded bool) {
+			// 3. 展开后解析完整参数与结果。
+			view, result := row.view, row.result
+			call := view.Item.ToolCall
+			paths, drawPath := getPaths(row)
 			var args, content map[string]any
 			var resultContent json.RawMessage
 			var historyJSON json.RawMessage
@@ -133,6 +180,23 @@ func (d *Desktop) toolView(tab *sessionTab, call *defs.ToolCall, result *defs.To
 			}
 			// 3. 显示专用详情，无法识别的结果保留在通用阅读器里。
 			resultDisplayed := false
+			isDisconnected := false
+			switch name {
+			case "bash", "read_command_output", "write_stdin", "stop_command":
+				isDisconnected = stringField(content, "status") == "disconnected"
+			case "list_commands":
+				commands, _ := content["commands"].([]any)
+				isDisconnected = slices.ContainsFunc(commands, func(entry any) bool {
+					command, _ := entry.(map[string]any)
+					return stringField(command, "status") == "disconnected"
+				})
+			}
+			if isDisconnected {
+				d.warningView(d.t("tool.command.disconnected"))
+			}
+			if result != nil && result.Notice != "" {
+				t.TextRole(ui.Text(result.Notice).Selectable(), kit.TextCaption).Style(style.TextColor(t.Colors.TextSecondary))
+			}
 			switch name {
 			case "bash", "read_command_output", "write_stdin", "stop_command":
 				if !embedded && name == "bash" {
@@ -142,6 +206,9 @@ func (d *Desktop) toolView(tab *sessionTab, call *defs.ToolCall, result *defs.To
 					d.outputView(d.t("input"), d.t("copy.output"), stringField(args, "chars"), embedded)
 				}
 				facts := getFacts(content, "command_id", "status", "exit_code", "stop_reason", "written_bytes", "next_cursor")
+				if isDisconnected {
+					facts = getFacts(content, "command_id", "written_bytes", "next_cursor")
+				}
 				showFacts(append(getFacts(args, "cwd"), facts...))
 				failure := stringField(content, "error")
 				if failure != "" {
@@ -173,7 +240,10 @@ func (d *Desktop) toolView(tab *sessionTab, call *defs.ToolCall, result *defs.To
 						ui.Column().Key(stringField(command, "command_id")).Style(style.Gap(t.Space(1))).Children(func() {
 							ui.Row().Style(style.Gap(t.Space(2)), style.Align(style.Baseline)).Children(func() {
 								t.TextRole(ui.Text(stringField(command, "command_id")), kit.TextCode).Style(style.TextColor(t.Colors.TextSecondary))
-								t.TextRole(ui.Text(stringField(command, "status")), kit.TextUI).Style(style.TextColor(t.Colors.TextSecondary))
+								status := stringField(command, "status")
+								if status != "disconnected" {
+									t.TextRole(ui.Text(status), kit.TextUI).Style(style.TextColor(t.Colors.TextSecondary))
+								}
 							})
 							t.TextRole(ui.Text(stringField(command, "command")).Style(style.MinWidth(0)).Selectable(), kit.TextCode)
 							showFacts(getFacts(command, "cwd", "exit_code", "stop_reason", "interactive"))
@@ -181,15 +251,27 @@ func (d *Desktop) toolView(tab *sessionTab, call *defs.ToolCall, result *defs.To
 					}
 				}
 			case "read_file":
-				if len(paths) > 0 {
-					drawPath(0, false)
+				fileContent, hasContent := content["content"].(string)
+				drawTitle := func() {
+					if len(paths) > 0 {
+						drawPath(0, false)
+					} else {
+						path := ui.Text(stringField(args, "path")).Style(style.MinWidth(0)).Selectable()
+						if embedded && hasContent {
+							path.Style(style.SingleLine(true), style.Shrink(1), style.Ellipsis("…"))
+						}
+						t.TextRole(path, kit.TextCode)
+					}
+				}
+				if embedded && hasContent {
+					kit.ANSIOutput(fileContent, kit.ANSIOutputOpt{TitleView: drawTitle, CopyLabel: d.t("copy.output"), Plain: true, Embedded: true, MaxHeight: 320})
 				} else {
-					t.TextRole(ui.Text(stringField(args, "path")).Style(style.MinWidth(0)).Selectable(), kit.TextCode)
+					drawTitle()
+					if hasContent {
+						d.outputView(d.t("file.content"), d.t("copy.output"), fileContent, embedded)
+					}
 				}
-				if text, ok := content["content"].(string); ok {
-					resultDisplayed = true
-					d.outputView(d.t("file.content"), d.t("copy.output"), text, embedded)
-				}
+				resultDisplayed = hasContent
 				facts := getFacts(content, "offset", "next_offset", "size", "eof")
 				showFacts(facts)
 				resultDisplayed = resultDisplayed || len(facts) > 0 || stringField(content, "mime_type") != ""
@@ -242,13 +324,44 @@ func (d *Desktop) toolView(tab *sessionTab, call *defs.ToolCall, result *defs.To
 					ui.Text(reason)
 					resultDisplayed = true
 				}
-				if from, ok := content["from"].([]any); ok {
-					for _, id := range from {
-						if value, ok := id.(string); ok && value != "" {
-							d.sessionLink(tab, defs.SessionID(value)).Style(style.AlignSelf(style.Start))
-							resultDisplayed = true
+				markdown := d.messageMarkdownOptions(tab, view.Item.ID, false)
+				markdown.Embedded = embedded
+				if messages, _ := content["messages"].([]any); len(messages) > 0 {
+					for _, message := range messages {
+						fields, _ := message.(map[string]any)
+						if len(fields) == 0 {
+							continue
+						}
+						d.sessionLink(tab, defs.SessionID(stringField(fields, "from"))).Style(style.AlignSelf(style.Start))
+						showFacts(getFacts(fields, "task_name", "status"))
+						kit.Markdown(stringField(fields, "text"), markdown)
+						resultDisplayed = true
+					}
+				} else {
+					if from, ok := content["from"].([]any); ok {
+						for _, id := range from {
+							if value, ok := id.(string); ok && value != "" {
+								d.sessionLink(tab, defs.SessionID(value)).Style(style.AlignSelf(style.Start))
+								resultDisplayed = true
+							}
 						}
 					}
+					if text := stringField(content, "text"); text != "" {
+						kit.Markdown(text, markdown)
+						resultDisplayed = true
+					}
+				}
+				if hint := stringField(content, "hint"); hint != "" {
+					kit.InlineHint(hint, false)
+					resultDisplayed = true
+				}
+				if detached := stringField(content, "detached_session_id"); detached != "" {
+					d.sessionLink(tab, defs.SessionID(detached)).Style(style.AlignSelf(style.Start))
+					resultDisplayed = true
+				}
+				if facts := getFacts(content, "detached_conversation_id"); len(facts) != 0 {
+					showFacts(facts)
+					resultDisplayed = true
 				}
 			case "interrupt_agent":
 				d.sessionLink(tab, defs.SessionID(stringField(args, "session_id"))).Style(style.AlignSelf(style.Start))
@@ -276,7 +389,8 @@ func (d *Desktop) toolView(tab *sessionTab, call *defs.ToolCall, result *defs.To
 				}
 			}
 			if result != nil {
-				if !resultDisplayed {
+				isEmptyErrorResult := result.Error != nil && bytes.Equal(bytes.TrimSpace(resultContent), []byte("null"))
+				if !resultDisplayed && len(resultContent) != 0 && !isEmptyErrorResult {
 					d.jsonView("result", d.t("result"), resultContent, kit.JSONOpt{Embedded: embedded})
 				}
 				if result.Error != nil {
@@ -288,33 +402,40 @@ func (d *Desktop) toolView(tab *sessionTab, call *defs.ToolCall, result *defs.To
 				d.messageImageStrip(tab, func() []*defs.ImageContent { return result.Images })
 			}
 		}
-		// 4. 原始 JSON 逐段追加，专用内容只在参数完整时切换一次。
-		streaming := view.Streaming && call.Status == ""
+		// 4. 原始 JSON 逐段追加，专用内容只在参数完整时切换。
+		streaming := func() bool {
+			row := read()
+			return row.view.Item != nil && row.view.Item.ToolCall != nil && row.view.Streaming && row.view.Item.ToolCall.Status == ""
+		}
 		argumentsLabel := d.t("full.arguments")
 		arguments := func(embedded bool) {
 			title := argumentsLabel
 			if embedded {
 				title = ""
 			}
-			d.jsonView("full-arguments", title, readArguments, kit.JSONOpt{Streaming: streaming, Embedded: embedded})
+			ui.DynamicOn(streaming, func(generating bool) {
+				d.jsonView("full-arguments", title, readArguments, kit.JSONOpt{Streaming: generating, Embedded: embedded})
+			})
 		}
-		complete := func(render func()) {
-			if !streaming {
-				render()
-				return
-			}
-			ui.Show(func() bool { return json.Valid([]byte(readArguments())) }, render)
+		complete := func(render func(toolCallRow)) {
+			ui.Show(func() bool { return !streaming() || json.Valid([]byte(readArguments())) }, func() {
+				ui.DynamicOn(read, func(row toolCallRow) {
+					if row.view.Item != nil && row.view.Item.ToolCall != nil {
+						render(row)
+					}
+				})
+			})
 		}
 		tool := &kit.ActivityTool{
-			Output:         func() { complete(func() { detail(true) }) },
+			Output:         func() { complete(func(row toolCallRow) { detail(row, true) }) },
 			ArgumentsLabel: argumentsLabel,
 			Arguments:      func() { arguments(true) },
 		}
 		if name == "bash" || name == "write_stdin" {
 			tool.Command = func() {
-				complete(func() {
+				complete(func(row toolCallRow) {
 					var args map[string]any
-					_ = json.Unmarshal([]byte(call.Arguments), &args)
+					_ = json.Unmarshal([]byte(row.view.Item.ToolCall.Arguments), &args)
 					if name == "bash" {
 						d.outputView(d.t("run.command"), d.t("copy.command"), stringField(args, "command"), true)
 					} else {
@@ -324,8 +445,8 @@ func (d *Desktop) toolView(tab *sessionTab, call *defs.ToolCall, result *defs.To
 			}
 		}
 		opt.Tool = tool
-		d.activityItem(tab, key, view, opt, nil, func() {
-			complete(func() { detail(false) })
+		d.activityItem(tab, key, ui.Untrack(read).view, opt, func() {
+			complete(func(row toolCallRow) { detail(row, false) })
 			arguments(false)
 		})
 	})
@@ -609,15 +730,10 @@ func getToolIcon(name string) *ui.SVG {
 	return cmp.Or(toolIcons[name], kit.IconWrench)
 }
 
-// getToolAction 从过程组保留的原始调用生成摘要。
+// getToolAction 从原始调用生成动作标题和单行参数预览。
 func (d *Desktop) getToolAction(tab *sessionTab, call *defs.ToolCall, generating bool) (string, []kit.ActivityPart) {
-	// 1. 归一化调用名，再选择工具动作和摘要。
-	return d.getNamedToolAction(tab, normalizeToolName(call.Name), call.Arguments, generating)
-}
-
-// getNamedToolAction 按已归一的工具名显示动作和一行主参数。
-func (d *Desktop) getNamedToolAction(tab *sessionTab, name, arguments string, generating bool) (string, []kit.ActivityPart) {
 	// 1. 读取内置动作文案，未登记工具显示原名。
+	name, arguments := normalizeToolName(call.Name), call.Arguments
 	if name == "" {
 		return d.t("process.preparingTool"), nil
 	}
@@ -634,9 +750,9 @@ func (d *Desktop) getNamedToolAction(tab *sessionTab, name, arguments string, ge
 	if generating && name == "send_message" {
 		return fmt.Sprintf(d.t("process.preparing"), title), nil
 	}
-	// 2. 只预览完整参数，路径最多显示末三级，未知工具只接受其显式摘要。
+	// 2. 先取专用主参数，再取显式摘要，最后从未登记工具取首个字符串参数。
 	var args map[string]any
-	_ = json.Unmarshal([]byte(arguments), &args)
+	complete := json.Unmarshal([]byte(arguments), &args) == nil
 	field := func(key string) string {
 		v, _, _ := strings.Cut(stringField(args, key), "\n")
 		return strings.TrimSpace(v)
@@ -696,12 +812,16 @@ func (d *Desktop) getNamedToolAction(tab *sessionTab, name, arguments string, ge
 		add(false, cmp.Or(field("task_name"), field("message")))
 	case "send_message":
 		if id := field("session_id"); id != "" {
-			recipient := getSingleLine(d.getSessionName(defs.SessionID(id)))
+			tab.workspace.sessionInfosChanged.Get()
+			recipient := getSingleLine(d.getSessionName(tab.workspace, defs.SessionID(id)))
 			title = d.t("process.sendTo")
 			add(recipient == id, recipient)
 		}
 		add(false, field("message"))
-	case "send_world_message", "inspect_world_peer":
+	case "send_world_message":
+		add(true, field("to"))
+		add(false, field("message"))
+	case "inspect_world_peer":
 		add(true, field("to"))
 	case "get_world_message":
 		add(true, cmp.Or(field("message_id"), field("thread_id")))
@@ -746,6 +866,10 @@ func (d *Desktop) getNamedToolAction(tab *sessionTab, name, arguments string, ge
 	if len(parts) == 0 {
 		summary := field("toolSummary")
 		add((strings.HasPrefix(summary, "https://") || strings.HasPrefix(summary, "http://")) && !strings.ContainsAny(summary, " \t"), summary)
+		if _, registered := toolIcons[name]; complete && !registered && summary == "" {
+			text, _, _ := strings.Cut(getFirstStringArgument(arguments), "\n")
+			add(false, strings.TrimSpace(text))
+		}
 	}
 	if generating {
 		title = fmt.Sprintf(d.t("process.preparing"), title)
@@ -753,34 +877,12 @@ func (d *Desktop) getNamedToolAction(tab *sessionTab, name, arguments string, ge
 	return title, parts
 }
 
-// getToolPreview 返回工具调用的单行参数摘要；没有专用摘要的工具（MCP 工具、未知工具）取第一个字符串参数。
-func getToolPreview(name string, arguments string) string {
-	var args map[string]any
-	_ = json.Unmarshal([]byte(arguments), &args)
-	var preview string
-	switch normalizeToolName(name) {
-	case "bash":
-		preview = stringField(args, "command")
-	case "read_file", "edit_file", "write_file":
-		preview = stringField(args, "path")
-	case "apply_patch":
-		preview = patchSummary(stringField(args, "patch"))
-	case "spawn_agent":
-		preview = stringField(args, "task_name")
-	case "send_message":
-		preview = stringField(args, "message")
-	default:
-		preview = getFirstStringArgument(arguments)
-	}
-	return strings.ReplaceAll(preview, "\n", " ")
-}
-
 // warningView 绘制一行带警告图标的提示，用于输出被截断、补丁部分应用这类不影响阅读的告警。
 func (d *Desktop) warningView(message string) {
 	// 1. 图标与文字同色，垂直居中。
 	t := kit.GetTheme()
 	ui.Row().Style(style.Gap(t.Space(2)), style.Align(style.Center)).Children(func() {
-		ui.Icon(kit.IconTriangleAlert).Style(style.Width(kit.IconSizeDefault), style.Height(kit.IconSizeDefault), style.NoShrink(true), style.TextColor(t.Colors.Warning))
+		ui.Icon(kit.IconTriangleAlert).Style(style.Width(kit.IconSizeSmall), style.Height(kit.IconSizeSmall), style.NoShrink(true), style.TextColor(t.Colors.Warning))
 		kit.FieldMessage(kit.MessageWarning, message)
 	})
 }
@@ -858,7 +960,7 @@ func (tab *sessionTab) getToolFileLocation(turnID defs.TurnID, toolName, request
 // getWorkspaceFileLocation 核对来源 Session、Executor 和当轮根目录，返回 file/read 接受的相对路径。
 func (tab *sessionTab) getWorkspaceFileLocation(session defs.Session, turn defs.Turn, id, name string) (defs.FileLocation, string) {
 	var none defs.FileLocation
-	if tab.workspace.record.ID == "" || tab.sessionID == "" || id == "" || strings.ContainsRune(name, 0) || strings.HasSuffix(name, "/") || strings.HasPrefix(name, "//") || strings.Contains(name, "\\") || len(name) > 1 && name[1] == ':' {
+	if tab.workspace.record.ID == "" || tab.sessionID == "" || id == "" || strings.ContainsRune(name, 0) {
 		return none, ""
 	}
 	if session.ID == "" {
@@ -867,7 +969,7 @@ func (tab *sessionTab) getWorkspaceFileLocation(session defs.Session, turn defs.
 	settings := tab.workspace.record.ExecutorSettings
 	var cwd string
 	if ext := session.External; ext != nil {
-		if id != ext.ExecutorID || !path.IsAbs(name) {
+		if id != ext.ExecutorID || !isTargetAbsPath(name) {
 			return none, ""
 		}
 		cwd = ext.Cwd
@@ -891,20 +993,38 @@ func (tab *sessionTab) getWorkspaceFileLocation(session defs.Session, turn defs.
 				}
 			}
 		}
-		if cwd != readDir {
+		if hasTargetDrive(cwd) || strings.HasPrefix(cwd, `\\`) {
+			readDir = strings.ReplaceAll(readDir, `\`, "/")
+			if !strings.EqualFold(strings.TrimRight(strings.ReplaceAll(cwd, `\`, "/"), "/"), strings.TrimRight(readDir, "/")) {
+				return none, ""
+			}
+		} else if cwd != readDir {
 			return none, ""
 		}
 	}
-	if !settings.IsExecutorAvailable(id) || !path.IsAbs(cwd) || strings.HasPrefix(cwd, "//") || path.Base(name) == "." || path.Base(name) == ".." {
+	// 2. 将 Windows 文件名转为读取接口使用的斜杠路径，再按目录边界去掉工作根。
+	if !settings.IsExecutorAvailable(id) || !isTargetAbsPath(cwd) || strings.HasPrefix(cwd, "//") {
+		return none, ""
+	}
+	windows := hasTargetDrive(cwd) || strings.HasPrefix(cwd, `\\`)
+	if windows {
+		name = strings.ReplaceAll(name, `\`, "/")
+	} else if strings.Contains(name, `\`) || strings.HasPrefix(name, "//") || hasTargetDrive(name) {
+		return none, ""
+	}
+	if strings.HasSuffix(name, "/") || path.Base(name) == "." || path.Base(name) == ".." || hasTargetDrive(name) && !isTargetAbsPath(name) {
 		return none, ""
 	}
 	clean := path.Clean(name)
-	if path.IsAbs(clean) {
-		var ok bool
-		clean, ok = strings.CutPrefix(clean, strings.TrimSuffix(cwd, "/")+"/")
-		if !ok {
+	if isTargetAbsPath(name) {
+		root := strings.TrimRight(strings.ReplaceAll(cwd, `\`, "/"), "/") + "/"
+		if strings.HasPrefix(name, "//") && windows {
+			clean = "/" + clean
+		}
+		if len(clean) < len(root) || windows && !strings.EqualFold(clean[:len(root)], root) || !windows && !strings.HasPrefix(clean, root) {
 			return none, ""
 		}
+		clean = clean[len(root):]
 	}
 	if !validFilePath(clean) {
 		return none, ""

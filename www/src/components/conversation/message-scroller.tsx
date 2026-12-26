@@ -1,8 +1,6 @@
 import { useDefaultExecutorID } from "@/lib/item-renderers"
 import type { ReplyTarget } from "@/lib/workspace/types"
 import { revealReplyExcerpt } from "./reveal-reply-excerpt"
-import type { SummaryPart } from "@/lib/summary-text"
-import { SummaryParts } from "@/components/base/summary-parts"
 import { CircleAlert, ListTree } from "lucide"
 import { AnimatePresence, LayoutGroup, motion } from "motion/react"
 import {
@@ -14,7 +12,7 @@ import {
   useState,
   type ReactNode,
 } from "react"
-import { BracesIcon } from "lucide-react"
+import { BotIcon, BrainIcon, BracesIcon, WrenchIcon } from "lucide-react"
 import type { WritableAtom } from "nanostores"
 import { useStore } from "@nanostores/react"
 import { useQuery } from "@tanstack/react-query"
@@ -352,7 +350,7 @@ function ConversationFileImage({
     return render(`data:${result.image.mime};base64,${result.image.data}`)
   if (result)
     return (
-      <span className="text-caption color-muted">
+      <span data-image-unavailable="" className="text-caption color-muted">
         {result.too_large ? t("files.large") : t("imagePreview.notImage")}
       </span>
     )
@@ -455,6 +453,11 @@ const TurnTimeline = memo(function TurnTimeline({
     [t, onInspect, turnID]
   )
   // 3. 相邻分组只保留一个标题，未合并的记录在原位置显示。
+  const tailProcess = isRunning
+    ? rows.findLast(
+        (row) => row.kind === "group" || hasItemPresentation(row.view)
+      )
+    : undefined
   const content = rows.map((row) => {
     if (row.kind === "item")
       return (
@@ -513,7 +516,7 @@ const TurnTimeline = memo(function TurnTimeline({
             onOpenChange={(open) => chooseOpen("group:" + key, open)}
             rows={groupRows}
             isTurnRunning={isRunning}
-            isTailGroup={row === rows.at(-1)}
+            isTailGroup={row === tailProcess}
             isModelErrors={row.groupKind === "model_errors"}
           />
           {!groupOpen && <ImagePreviewStrip images={images} />}
@@ -665,8 +668,7 @@ function SummaryButton({
   const { t } = useTranslation()
   // 1. 当前动作与整组状态从成员和所在位置计算。
   const facts = getProcessFacts(rows, isTurnRunning, isTailGroup)
-  const state = isModelErrors ? "failed" : facts.state
-  const isRunning = state === "running"
+  const isRunning = isTailGroup && !isModelErrors
   const action = isRunning ? facts.action : undefined
   const call = action?.view.item.tool_call
   const recipientID = call
@@ -687,35 +689,45 @@ function SummaryButton({
       : undefined,
     agentName: sessions[sessionID]?.session.agent_name,
   })
-  const rotatingAction = (text: SummaryPart[], index: number) => (
-    <RotatingText
-      key={index}
-      text={text}
-      transitionKey={action ? `${action.view.key}:${action.phase}` : ""}
-      className="process-action"
-      exitDelayMs={800}
-    />
-  )
   const label = isModelErrors
     ? t("conversation.modelError.title")
     : rows.some(({ view }) => view.item.kind === "encrypted_reasoning_rejected")
       ? t("conversation.notice.encryptedReasoningRejected")
       : t("conversation.notice.toolResult")
-  const countsText = isModelErrors
-    ? [label]
-    : [
-        facts.toolCount > 0
-          ? t("conversation.process.tools", { count: facts.toolCount })
-          : "",
-        facts.reasoningCount > 0
-          ? t("conversation.process.reasoning", { count: facts.reasoningCount })
-          : "",
-        facts.agentMessageCount > 0
-          ? t("conversation.process.agentMessages", {
-              count: facts.agentMessageCount,
-            })
-          : "",
-      ].filter(Boolean)
+  // 2. 计数按固定类别排列，空计数和模型错误沿用原文案。
+  const counts = isModelErrors
+    ? []
+    : (
+        [
+          {
+            kind: "tool",
+            count: facts.toolCount,
+            labelKey: "conversation.process.tools",
+            Icon: WrenchIcon,
+          },
+          {
+            kind: "reasoning",
+            count: facts.reasoningCount,
+            labelKey: "conversation.process.reasoning",
+            Icon: BrainIcon,
+          },
+          {
+            kind: "agent-message",
+            count: facts.agentMessageCount,
+            labelKey: "conversation.process.messages",
+            Icon: BotIcon,
+          },
+        ] as const
+      )
+        .filter(({ count }) => count > 0)
+        .map(({ labelKey, ...entry }) => ({
+          ...entry,
+          text: t(labelKey, { count: entry.count }),
+        }))
+  const countSeparator = t("conversation.process.countSeparator")
+  const countsLabel = counts.length
+    ? counts.map(({ text }) => text).join(countSeparator)
+    : label
 
   const exception = facts.hasFailures
     ? "failed"
@@ -725,30 +737,90 @@ function SummaryButton({
   return (
     <ItemHeader
       icon={isModelErrors ? CircleAlert : ListTree}
+      className="process-summary-header"
       titleTooltip={false}
       title={
         <LayoutGroup>
-          <span className="flex min-w-0 items-center gap-2">
+          <span className="flex min-w-0 items-center gap-icon-label">
             <span
               data-process-counts=""
-              className={cn("shrink-0 tabular-nums", isRunning && "shimmer")}
-            >
-              <RotatingText
-                text={countsText.length ? countsText : [label]}
-                transitionKey={countsText.join(" ")}
-              />
-            </span>
-            <motion.span
-              layout="position"
-              className="min-w-0 empty:hidden"
-              transition={{ duration: 0.16 }}
-            >
-              {actionText.length > 1 ? (
-                <SummaryParts parts={actionText.map(rotatingAction)} />
-              ) : (
-                rotatingAction(actionText[0], 0)
+              className={cn(
+                "relative grid h-lh max-w-full min-w-0 grid-cols-[minmax(0,1fr)] overflow-hidden tabular-nums",
+                isRunning && "shrink-0 shimmer"
               )}
-            </motion.span>
+            >
+              <span data-process-count-label="" className="sr-only select-none">
+                {countsLabel}
+              </span>
+              {/* 3. 原位翻至历史文字；历史初次挂载直接显示文字。 */}
+              <ProcessCountFaces running={isRunning} label={countsLabel}>
+                {/* 类别变化时滚动整行，计数变化只滚动变化的数字。 */}
+                <AnimatePresence initial={false}>
+                  <motion.span
+                    key={
+                      counts.length
+                        ? counts.map(({ kind }) => kind).join(" ")
+                        : label
+                    }
+                    data-process-count-row=""
+                    aria-hidden="true"
+                    className="col-start-1 row-start-1 flex h-full min-w-0 items-center"
+                    initial={{ y: "100%", opacity: 0 }}
+                    animate={{ y: 0, opacity: 1 }}
+                    exit={{ y: "-100%", opacity: 0 }}
+                    transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                  >
+                    {counts.length ? (
+                      counts.map(({ kind, count, text, Icon }, index) => {
+                        const digits = String(count)
+                        const digitOffset = text.indexOf(digits)
+                        return (
+                          <span
+                            key={kind}
+                            data-process-count={kind}
+                            className="inline-flex h-full shrink-0 items-center"
+                          >
+                            <Icon />
+                            <span data-process-count-times>×</span>
+                            <span data-process-count-text>
+                              {text.slice(0, digitOffset)}
+                            </span>
+                            <RotatingText
+                              text={digits}
+                              transitionKey={kind}
+                              matchByPlaceValue
+                            />
+                            <span data-process-count-text>
+                              {text.slice(digitOffset + digits.length)}
+                              {index < counts.length - 1 && countSeparator}
+                            </span>
+                          </span>
+                        )
+                      })
+                    ) : (
+                      <span className="min-w-0 truncate">{label}</span>
+                    )}
+                  </motion.span>
+                </AnimatePresence>
+              </ProcessCountFaces>
+            </span>
+            <span className="min-w-0 overflow-hidden not-has-[[data-rotating-text]]:hidden">
+              <motion.span
+                layout="position"
+                className="block h-lh"
+                transition={{ duration: 0.16 }}
+              >
+                <RotatingText
+                  text={actionText.flat()}
+                  transitionKey={
+                    action ? `${action.view.key}:${action.phase}` : ""
+                  }
+                  className="process-action"
+                  exitDelayMs={800}
+                  mode="replace"
+                />
+              </motion.span>
+            </span>
           </span>
         </LayoutGroup>
       }
@@ -768,6 +840,89 @@ function SummaryButton({
       open={open}
       onOpenChange={onOpenChange}
     />
+  )
+}
+
+// 历史面直接显示；只有同一组由实时转历史时才暂留实时面。
+function ProcessCountFaces({
+  running,
+  label,
+  children,
+}: {
+  running: boolean
+  label: string
+  children: ReactNode
+}) {
+  const [phase, setPhase] = useState({ running, exiting: false })
+  if (phase.running !== running) {
+    setPhase({ running, exiting: !running })
+  }
+  const liveRef = useRef<HTMLSpanElement>(null)
+  const historyRef = useRef<HTMLSpanElement>(null)
+  useLayoutEffect(() => {
+    const live = liveRef.current
+    const history = historyRef.current
+    if (!phase.exiting || !live || !history) return
+    let cancelled = false
+    const finish = () => {
+      if (!cancelled) setPhase({ running: false, exiting: false })
+    }
+    if (
+      getComputedStyle(live).getPropertyValue("--process-wide").trim() === "1"
+    ) {
+      live.hidden = true
+      queueMicrotask(finish)
+      return () => {
+        cancelled = true
+        live.hidden = false
+      }
+    }
+    live.dataset.flipping = ""
+    const timing = {
+      duration: 250,
+      easing: "cubic-bezier(.22,1,.36,1)",
+      fill: "both",
+    } as const
+    const flat = { transform: "translateY(0) rotateX(0)", opacity: 1 }
+    const outgoing = live.animate(
+      [flat, { transform: "translateY(-50%) rotateX(-90deg)", opacity: 0 }],
+      timing
+    )
+    const incoming = history.animate(
+      [{ transform: "translateY(50%) rotateX(90deg)", opacity: 0 }, flat],
+      timing
+    )
+    outgoing.onfinish = finish
+    return () => {
+      cancelled = true
+      outgoing.cancel()
+      incoming.cancel()
+      delete live.dataset.flipping
+    }
+  }, [phase.exiting])
+  return (
+    <>
+      {(running || phase.exiting) && (
+        <span
+          ref={liveRef}
+          data-process-face="live"
+          aria-hidden="true"
+          className="col-start-1 row-start-1 grid min-w-0 grid-cols-[minmax(0,1fr)]"
+        >
+          {children}
+        </span>
+      )}
+      {!running && (
+        <span
+          ref={historyRef}
+          data-process-face="history"
+          aria-hidden="true"
+          className="col-start-1 row-start-1 min-w-0 truncate"
+        >
+          {label}
+        </span>
+      )}
+    </>
   )
 }
 

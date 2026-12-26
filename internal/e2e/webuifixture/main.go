@@ -23,19 +23,20 @@ import (
 	"time"
 
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
+	"github.com/VaalaCat/openvaala/internal/vnctest"
 	"github.com/VaalaCat/openvaala/pkg/defs"
-	"github.com/VaalaCat/openvaala/pkg/session"
 )
 
 const (
+	desktopWidth  = 640
+	desktopHeight = 400
+
 	// serveStartTimeout 是等 serve 健康检查通过的最长时间。
 	serveStartTimeout = 30 * time.Second
 	// healthzTimeout 是单次健康检查请求的超时。
 	healthzTimeout = time.Second
 	// serveStopTimeout 是 SIGTERM 之后等 serve 退出的最长时间，超时后 SIGKILL。
 	serveStopTimeout = 10 * time.Second
-	// seedTimeout 是预置数据等所有 Turn 结束的最长时间。
-	seedTimeout = 2 * time.Minute
 )
 
 // fixtureState 是写进状态文件的连接信息，由 www/e2e/fixture.ts 读取。
@@ -44,8 +45,6 @@ type fixtureState struct {
 	URL string `json:"url"`
 	// Token 是 serve 的访问令牌。
 	Token string `json:"token"`
-	// LANURL 是 serve 的非回环地址（非安全上下文）；没有非回环 IPv4 时为空。
-	LANURL string `json:"lanURL"`
 	// Control 是控制接口和假模型所在的地址；假模型的 base_url 是 Control + "/v1"。
 	Control string `json:"control"`
 	// WorkspaceDirectory 和 SandboxDirectory 是两个本地 Executor 的默认根目录。
@@ -65,6 +64,8 @@ type webUIFixture struct {
 	serveLog *os.File
 	// servePort 是 serve 监听的端口，重启后不变。
 	servePort int
+	// desktop 是 local Executor 连接的假 VNC server。
+	desktop *vnctest.Server
 
 	// serveLock 串行化 serve 的启动、重启和停止。
 	serveLock sync.Mutex
@@ -107,9 +108,10 @@ func run(binary string, out string) error {
 	}
 	defer func() { _ = os.RemoveAll(root) }()
 	fixture := &webUIFixture{
-		binary: binary,
-		home:   filepath.Join(root, "home"),
-		token:  rand.Text(),
+		binary:  binary,
+		home:    filepath.Join(root, "home"),
+		token:   rand.Text(),
+		desktop: vnctest.NewServer(nil, vnctest.ServerOpt{Width: desktopWidth, Height: desktopHeight, EnableResize: true}),
 	}
 	fixture.config = filepath.Join(fixture.home, ".config", "openvaala", "config.yaml")
 	// 3. 在回环地址起假模型和控制接口。
@@ -127,8 +129,8 @@ func run(binary string, out string) error {
 	mux.HandleFunc("POST /replies/reset", model.handleResetReplies)
 	mux.HandleFunc("POST /models", model.handleSetModels)
 	mux.HandleFunc("POST /restart", fixture.handleRestart)
-	mux.HandleFunc("POST /seed", fixture.handleSeed)
 	mux.HandleFunc("POST /input", fixture.handleInput)
+	mux.HandleFunc("GET /vnc/events", fixture.handleDesktopEvents)
 	server := &http.Server{Handler: mux}
 	go func() { _ = server.Serve(listener) }()
 	defer func() { _ = server.Close() }()
@@ -155,9 +157,6 @@ func run(binary string, out string) error {
 		WorkspaceDirectory: filepath.Join(root, "workspace"),
 		SandboxDirectory:   filepath.Join(root, "sandbox"),
 	}
-	if ip := getLANAddress(); ip != "" {
-		state.LANURL = "http://" + net.JoinHostPort(ip, strconv.Itoa(fixture.servePort))
-	}
 	payload, err := json.Marshal(state)
 	if err != nil {
 		return err
@@ -172,6 +171,21 @@ func run(binary string, out string) error {
 	return nil
 }
 
+// handleDesktopEvents 取走假 VNC server 已收到的消息。
+func (f *webUIFixture) handleDesktopEvents(w http.ResponseWriter, _ *http.Request) {
+	// 1. 读空事件通道。
+	events := []vnctest.Event{}
+	for {
+		select {
+		case event := <-f.desktop.Events():
+			events = append(events, event)
+		default:
+			writeJSON(w, map[string]any{"events": events})
+			return
+		}
+	}
+}
+
 // writeConfig 在临时 HOME 写 config.yaml（默认模型固定为 local/default，新增的模型服务不会顶替它）、
 // 指向假模型的 models/local.yaml 和空的 models.dev 缓存（不联网）。
 func (f *webUIFixture) writeConfig(root, modelBaseURL string) error {
@@ -183,24 +197,14 @@ func (f *webUIFixture) writeConfig(root, modelBaseURL string) error {
 			return err
 		}
 	}
-	if err := os.Symlink(filepath.Join(workspace, "projects", "project-one"), filepath.Join(workspace, "project-link")); err != nil {
-		return err
-	}
 	configDirectory := filepath.Dir(f.config)
 	files := map[string]string{
-		f.config: fmt.Sprintf("models:\n  default_model: local/default\nserver:\n  listen: %q\n  token: %q\n  workspace_directory: %q\n",
-			"0.0.0.0:"+strconv.Itoa(f.servePort), f.token, workspace),
+		f.config: fmt.Sprintf("models:\n  default_model: local/default\nserver:\n  listen: %q\n  token: %q\n  workspace_directory: %q\n  desktop:\n    vnc_address: %q\n",
+			"127.0.0.1:"+strconv.Itoa(f.servePort), f.token, workspace, f.desktop.Address()),
 		filepath.Join(configDirectory, "models", "local.yaml"): fmt.Sprintf(
 			"id: local\nprotocol: openai_chat\nbase_url: %s\nmodels:\n  default:\n    context_window: 32000\n", modelBaseURL),
-		filepath.Join(f.home, ".cache", "openvaala", "models-dev.json"):       "{}",
-		filepath.Join(workspace, "readme.txt"):                                "workspace fixture",
-		filepath.Join(configDirectory, "skills", "display-check", "SKILL.md"): "---\nname: display-check\ndescription: 检查消息中的技能展开选择\n---\n# 技能展示检查\n\n保持已展开的技能正文。\n",
-		filepath.Join(configDirectory, "hooks", "display-boundary.yaml"):      "hooks:\n  SessionStart:\n    - hooks:\n        - type: command\n          command: if test -f .display-hook-boundary; then printf '真实 Hook 分组检查'; fi\n",
-		filepath.Join(configDirectory, "executors", "sandbox.yaml"):           fmt.Sprintf("id: sandbox\nkind: local\ndescription: 第二个本地执行器，用于核对工作目录和各自保存的目录；它与 local 使用不同的默认根目录。\nworkspace_directory: %q\n", sandbox),
-	}
-	for index := range 8 {
-		id := fmt.Sprintf("laboratory-%02d-with-a-long-executor-name", index+1)
-		files[filepath.Join(configDirectory, "executors", id+".yaml")] = fmt.Sprintf("id: %s\nkind: local\ndescription: 用于核对多执行器长表单的本地工作区。这段说明包含足够长的自然语言，应该自然换行并最多展示两行，工作目录另起一行，不能替代说明。\nworkspace_directory: %q\n", id, workspace)
+		filepath.Join(f.home, ".cache", "openvaala", "models-dev.json"): "{}",
+		filepath.Join(workspace, "readme.txt"):                          "workspace fixture",
 	}
 	// 2. 建父目录并写入。
 	for path, content := range files {
@@ -283,80 +287,9 @@ func (f *webUIFixture) handleRestart(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, map[string]any{})
 }
 
-// seedRequest 是 POST /seed 的请求：Conversations 个各一轮的对话，再加一个 LongConversationTurns 轮的长对话。
-type seedRequest struct {
-	Conversations         int    `json:"conversations"`
-	LongConversationTurns int    `json:"longConversationTurns"`
-	Directory             string `json:"directory"`
-}
-
-// handleSeed 经 runtimeclient 建对话并提交输入，等所有 Turn 结束后返回长对话的 ID：
-// 每条输入由假模型回复，一轮是一条用户消息加一条回复；长对话最后建，在列表最前面。
-func (f *webUIFixture) handleSeed(w http.ResponseWriter, r *http.Request) {
-	// 1. 解码请求，连上 serve。
-	var request seedRequest
-	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), seedTimeout)
-	defer cancel()
-	client, err := runtimeclient.NewClient(runtimeclient.NewClientOpt(
-		"ws://127.0.0.1:"+strconv.Itoa(f.servePort)+"/api/v1/openvaala", f.token))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	runDone := make(chan struct{})
-	go func() {
-		defer close(runDone)
-		_ = client.Run(ctx)
-	}()
-	go func() {
-		for range client.Events() {
-		}
-	}()
-	defer func() {
-		cancel()
-		<-runDone
-	}()
-	// 2. 建短对话和长对话；同一对话里排队的普通输入各开一轮。
-	turnsByConversation := map[defs.ConversationID]int{}
-	for index := range request.Conversations {
-		id, err := createConversation(ctx, client, request.Directory, []string{fmt.Sprintf("预置对话 %03d", index+1)})
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		turnsByConversation[id] = 1
-	}
-	longInputs := make([]string, request.LongConversationTurns)
-	for index := range longInputs {
-		longInputs[index] = fmt.Sprintf("长对话第 %d 轮", index+1)
-	}
-	longConversationID, err := createConversation(ctx, client, request.Directory, longInputs)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	turnsByConversation[longConversationID] = len(longInputs)
-	// 3. 等每个对话的消息数达到轮数的两倍。
-	for id, turns := range turnsByConversation {
-		if err := waitMessageCount(ctx, client, id, 2*turns); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-	}
-	writeJSON(w, map[string]any{"longConversationID": longConversationID})
-}
-
-// inputRequest 由测试控制面提交完整 Content，或原子取回仍待处理的输入。
+// inputRequest 指定要读取消息的对话。
 type inputRequest struct {
-	Operation      string                   `json:"operation"`
-	ConversationID defs.ConversationID      `json:"conversationID"`
-	ItemID         defs.ItemID              `json:"itemID"`
-	Content        []*defs.Content          `json:"content"`
-	Mode           session.SessionInputMode `json:"mode"`
+	ConversationID defs.ConversationID `json:"conversationID"`
 }
 
 // handleInput 经真实客户端提交、取回输入或读取消息内容。
@@ -382,91 +315,24 @@ func (f *webUIFixture) handleInput(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	defer func() { cancel(); <-runDone; <-eventsDone }()
-	// 2. 直接调用输入或查询公开方法。
-	switch request.Operation {
-	case "executorSettings":
-		conversation, err := client.GetConversation(ctx, request.ConversationID)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		writeJSON(w, conversation.ExecutorSettings)
-	case "submit":
-		itemID, err := client.SubmitInput(ctx, &runtimeclient.SubmitInputRequest{ConversationID: request.ConversationID, Mode: request.Mode, Content: request.Content})
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		writeJSON(w, map[string]any{"itemID": itemID})
-	case "retrieve":
-		content, err := client.WithdrawInput(ctx, request.ConversationID, request.ItemID, true)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		writeJSON(w, map[string]any{"content": content})
-	case "messages":
-		conversation, err := client.GetConversation(ctx, request.ConversationID)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		items, err := client.ListItems(ctx, &runtimeclient.ListItemsRequest{ConversationID: request.ConversationID, SessionID: conversation.RootSessionID, Limit: 1000})
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		messages := []*defs.Message{}
-		for _, logged := range items.Items {
-			if logged.Item.Message != nil {
-				messages = append(messages, logged.Item.Message)
-			}
-		}
-		writeJSON(w, map[string]any{"messages": messages})
-	default:
-		http.Error(w, "unknown input operation", http.StatusBadRequest)
-	}
-}
-
-// createConversation 用 default Agent 建一个对话，按顺序提交 inputs。
-func createConversation(ctx context.Context, client runtimeclient.Client, directory string, inputs []string) (defs.ConversationID, error) {
-	// 1. 建对话，逐条以普通方式提交。
-	request := &runtimeclient.CreateConversationRequest{AgentName: "default"}
-	if directory != "" {
-		request.ExecutorSettings.WorkspaceDirectories = map[string]string{"local": directory}
-	}
-	conversation, err := client.CreateConversation(ctx, request)
+	// 2. 查询根会话已保存的消息。
+	conversation, err := client.GetConversation(ctx, request.ConversationID)
 	if err != nil {
-		return "", err
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
-	for _, input := range inputs {
-		if _, err := client.SubmitInput(ctx, &runtimeclient.SubmitInputRequest{
-			ConversationID: conversation.ID,
-			Content:        []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: input}}},
-		}); err != nil {
-			return "", err
-		}
+	items, err := client.ListItems(ctx, &runtimeclient.ListItemsRequest{ConversationID: request.ConversationID, SessionID: conversation.RootSessionID, Limit: 1000})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
-	return conversation.ID, nil
-}
-
-// waitMessageCount 轮询对话记录，直到消息数达到 want 或 ctx 结束。
-func waitMessageCount(ctx context.Context, client runtimeclient.Client, id defs.ConversationID, want int) error {
-	// 1. 每 100ms 读一次对话记录。
-	for {
-		conversation, err := client.GetConversation(ctx, id)
-		if err != nil {
-			return err
-		}
-		if conversation.MessageCount >= want {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("conversation %s has %d messages, want %d: %w", id, conversation.MessageCount, want, ctx.Err())
-		case <-time.After(100 * time.Millisecond):
+	messages := []*defs.Message{}
+	for _, logged := range items.Items {
+		if logged.Item.Message != nil {
+			messages = append(messages, logged.Item.Message)
 		}
 	}
+	writeJSON(w, map[string]any{"messages": messages})
 }
 
 // readServeLog 返回 serve 日志的内容，用于启动失败的错误信息。
@@ -494,34 +360,10 @@ func getServeEnvironment(home string) []string {
 // getFreePort 返回系统分配的一个空闲 TCP 端口。
 func getFreePort() (int, error) {
 	// 1. 监听 0 端口，记下端口后关闭。
-	listener, err := net.Listen("tcp", "0.0.0.0:0")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = listener.Close() }()
 	return listener.Addr().(*net.TCPAddr).Port, nil
-}
-
-// getLANAddress 返回第一个已启用网卡上的非回环 IPv4 地址，没有时为空。
-func getLANAddress() string {
-	// 1. 依次查已启用、非回环网卡的地址。
-	interfaces, err := net.Interfaces()
-	if err != nil {
-		return ""
-	}
-	for _, each := range interfaces {
-		if each.Flags&net.FlagUp == 0 || each.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		addresses, err := each.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, address := range addresses {
-			if network, ok := address.(*net.IPNet); ok && network.IP.To4() != nil && !network.IP.IsLoopback() {
-				return network.IP.String()
-			}
-		}
-	}
-	return ""
 }

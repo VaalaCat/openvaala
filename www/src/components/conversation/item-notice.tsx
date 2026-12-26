@@ -149,9 +149,8 @@ export function ItemHeader({
                 ? ChevronRight
                 : icon
         }
-        size={16}
         aria-hidden
-        className="item-header-icon size-4 shrink-0"
+        className="item-header-icon"
       />
       {titleTooltip ? (
         <OverflowTooltip
@@ -177,7 +176,7 @@ export function ItemHeader({
       data-item-header
       data-open={expanded || undefined}
       data-interacting={interacting || undefined}
-      className={cn("flex h-8 min-w-0 items-center gap-2 text-ui", className)}
+      className={cn("flex h-8 min-w-0 items-center text-ui", className)}
     >
       {onOpenChange && (
         <span id={actionID} className="sr-only">
@@ -189,13 +188,13 @@ export function ItemHeader({
       {onOpenChange ? (
         <Button
           variant="ghost"
-          className="item-header-trigger h-8 min-w-0 shrink justify-start gap-2 border-0 px-0 text-ui color-subtle hover:bg-transparent"
+          className="item-header-trigger h-8 min-w-0 shrink justify-start border-0 px-0 text-ui color-subtle hover:bg-transparent"
           {...triggerProps}
         >
           {heading}
         </Button>
       ) : (
-        <span className="item-header-trigger flex min-w-0 items-center gap-2 color-subtle">
+        <span className="item-header-trigger flex min-w-0 items-center color-subtle">
           {heading}
         </span>
       )}

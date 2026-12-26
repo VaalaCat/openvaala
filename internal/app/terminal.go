@@ -14,14 +14,19 @@ import (
 	s "github.com/VaalaCat/mygo/style"
 	"github.com/VaalaCat/mygo/ui"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
+	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 )
 
 const (
 	// terminalReplayQuietPeriod 是回放的最后一批输出到达后继续丢弃终端输入的时长。
 	terminalReplayQuietPeriod = 100 * time.Millisecond
+	terminalInitialInputQuiet = 300 * time.Millisecond
+	terminalInitialInputLimit = 3 * time.Second
 	// terminalRedrawInterval 是重画终端时两次改尺寸之间的间隔。
 	terminalRedrawInterval = 100 * time.Millisecond
+	// terminalTitleQuietPeriod 是标签标题最后一次变化到发布的间隔。
+	terminalTitleQuietPeriod = 100 * time.Millisecond
 	// terminalToolbarTitleWidth 是终端标题在面包屑中的最大宽度。
 	terminalToolbarTitleWidth = 128
 )
@@ -67,6 +72,7 @@ func (d *Desktop) terminalTabView(tab *terminalTab) {
 	ui.DynamicOn(func() *kit.TerminalState { d.terminalChanged.Get(); return tab.state }, func(state *kit.TerminalState) {
 		ctrl := ui.NewSignal(false)
 		tab.screen = kit.Terminal(state, kit.TerminalOpt{
+			OnUserInput: tab.clearInitialInput,
 			OnInput: func(data []byte) {
 				// 终端自动应答可能来自后台，只在主线程消费下一次字母修饰。
 				d.window.Update(func() {
@@ -82,28 +88,74 @@ func (d *Desktop) terminalTabView(tab *terminalTab) {
 			},
 			OnResize: func(rows, cols int) { d.handleTerminalResize(tab, rows, cols) },
 		}).Key(tab)
-		// 平台行为：系统软键盘缺少终端控制键，聚焦时提供辅助键。
+		// 2. 触控终端聚焦时显示软键盘辅助条。
 		if d.isTouchPlatform() {
+			terminalFocused := ui.NewSignal(false)
+			tab.screen.FocusBind(terminalFocused, true)
 			ui.Show(tab.screen.FocusWithin, func() {
-				var keys []kit.AccessoryKey
-				for _, key := range []struct{ label, seq string }{{"Esc", "\x1b"}, {"Tab", "\t"}, {"Ctrl", ""}, {"↑", "\x1b[A"}, {"↓", "\x1b[B"}, {"←", "\x1b[D"}, {"→", "\x1b[C"}} {
-					action := kit.AccessoryKey{Label: key.label, OnClick: func() {
-						tab.screen.Focus()
-						if key.seq == "" {
-							ctrl.Set(!ctrl.Peek())
-							return
-						}
-						d.handleTerminalInput(tab, []byte(key.seq))
-					}}
-					if key.seq == "" {
-						action.Selected = ctrl.Get
-					}
-					keys = append(keys, action)
+				sendKey := func(seq string) func() {
+					return func() { tab.clearInitialInput(); d.handleTerminalInput(tab, []byte(seq)) }
 				}
-				kit.KeyboardAccessoryBar(keys)
+				kit.KeyboardAccessoryBar(kit.KeyboardAccessoryBarOpt{
+					MoreLabel: d.t("terminal.more.keys"),
+					CanSwipe: func() bool {
+						d.terminalChanged.Get()
+						d.connectionChanged.Get()
+						tab.workspace.tabListChanged.Get()
+						server := tab.workspace.server
+						return tab.screen.FocusWithin() && d.getSelectedTerminal() == tab &&
+							!d.closed && tab.phase == terminalRunning && !tab.isReplaying &&
+							server.client != nil && server.connectionState == runtimeclient.ConnectionConnected
+					},
+					Keys: []kit.AccessoryKey{
+						{Label: d.t("terminal.hide.keyboard"), Icon: kit.IconChevronDown, OnClick: func() {
+							ctrl.Set(false)
+							terminalFocused.Set(false)
+						}},
+						{Label: d.t("terminal.paste"), Icon: kit.IconClipboard, OnClick: func() {
+							ctrl.Set(false)
+							state.Paste()
+						}},
+						{Label: "Esc", OnClick: sendKey("\x1b")},
+						{Label: "Tab", OnClick: sendKey("\t")},
+						{Label: d.t("terminal.arrow.keys"), OnSwipe: state.SendKey},
+						{Label: "Ctrl", Selected: ctrl.Get, OnClick: func() { ctrl.Set(!ctrl.Peek()) }},
+						{Label: "Enter", OnClick: sendKey("\r")},
+					},
+					MoreKeys: []kit.AccessoryKey{
+						{Label: "Home", OnClick: func() { state.SendKey(ui.KeyHome) }},
+						{Label: "End", OnClick: func() { state.SendKey(ui.KeyEnd) }},
+						{Label: "Ctrl+C", OnClick: sendKey("\x03")},
+						{Label: "Ctrl+D", OnClick: sendKey("\x04")},
+						{Label: "Ctrl+Z", OnClick: sendKey("\x1a")},
+						{Label: "←", AccessLabel: d.t("terminal.key.left"), OnClick: func() { state.SendKey(ui.KeyLeft) }},
+						{Label: "↑", AccessLabel: d.t("terminal.key.up"), OnClick: func() { state.SendKey(ui.KeyUp) }},
+						{Label: "↓", AccessLabel: d.t("terminal.key.down"), OnClick: func() { state.SendKey(ui.KeyDown) }},
+						{Label: "→", AccessLabel: d.t("terminal.key.right"), OnClick: func() { state.SendKey(ui.KeyRight) }},
+						{Label: "PgUp", OnClick: func() { state.SendKey(ui.KeyPageUp) }},
+						{Label: "PgDn", OnClick: func() { state.SendKey(ui.KeyPageDown) }},
+						{Label: "Del", OnClick: func() { state.SendKey(ui.KeyDelete) }},
+						{Label: "Ctrl+R", OnClick: sendKey("\x12")},
+						{Label: "Ctrl+L", OnClick: sendKey("\x0c")},
+						{Label: "Ctrl+U", OnClick: sendKey("\x15")},
+						{Label: "Ctrl+W", OnClick: sendKey("\x17")},
+						{Label: ";", OnClick: sendKey(";")},
+						{Label: "|", OnClick: sendKey("|")},
+						{Label: "<", OnClick: sendKey("<")},
+						{Label: ">", OnClick: sendKey(">")},
+						{Label: "&", OnClick: sendKey("&")},
+						{Label: "%", OnClick: sendKey("%")},
+						{Label: ":", OnClick: sendKey(":")},
+						{Label: "*", OnClick: sendKey("*")},
+						{Label: "/", OnClick: sendKey("/")},
+						{Label: "-", OnClick: sendKey("-")},
+						{Label: "~", OnClick: sendKey("~")},
+						{Label: "$", OnClick: sendKey("$")},
+					},
+				})
 			})
 		}
-		// 2. 分屏和关闭组合键先于终端按键处理，普通 Ctrl+W 仍交给 shell。
+		// 3. 分屏和关闭组合键先于终端按键处理，普通 Ctrl+W 仍交给 shell。
 		tab.screen.OnShortcut(ui.Cmd, ui.KeyBackslash, func() {
 			if !d.isDialogOpen() {
 				d.runCommand(commandSplitRight)
@@ -117,7 +169,7 @@ func (d *Desktop) terminalTabView(tab *terminalTab) {
 			}
 			tab.screen.OnShortcut(ui.Ctrl|ui.Shift, ui.KeyW, closeTab).OnShortcut(ui.Ctrl, ui.KeyF4, closeTab)
 		}
-		// 3. 激活标签或执行聚焦命令后，将输入焦点交给屏幕。
+		// 4. 激活标签或执行聚焦命令后，将输入焦点交给屏幕。
 		ui.Effect(func() {
 			tab.workspace.tabListChanged.Get()
 			d.terminalChanged.Get()
@@ -177,7 +229,7 @@ func (d *Desktop) getTerminalTab(server *serverConnection, terminalID string) *t
 
 // getTerminalTitle 优先用终端设置的标题，其次显示 Executor 与目录。
 func (d *Desktop) getTerminalTitle(tab *terminalTab) string {
-	title := tab.state.Title()
+	title := tab.displayedTitle
 	if title == "" && tab.directory != "" {
 		title = filepath.Base(tab.directory)
 	}
@@ -195,7 +247,11 @@ func (d *Desktop) openTerminal(conversation *desktopConversation, pane *desktopP
 	if conversation.record.ID == "" {
 		return
 	}
-	executor, directory := getWorkLocation(conversation.record)
+	executor := conversation.getActionExecutor(defs.ExecutorCapabilityTerminal)
+	if executor == "" {
+		return
+	}
+	directory := conversation.record.ExecutorSettings.WorkspaceDirectories[executor]
 	tab := newTerminalTab(conversation, executor, directory)
 	tab.focusRequested = true
 	pane.tabs = append(pane.tabs, tab)
@@ -214,6 +270,7 @@ func (d *Desktop) restartTerminal(tab *terminalTab) {
 	tab.state.Close()
 	defer d.terminalChanged.Notify()
 	tab.state = kit.NewTerminalState(24, 80)
+	tab.displayedTitle = ""
 	tab.terminalID = ""
 	d.queueLayoutSave()
 	tab.receivedCursor = 0
@@ -246,6 +303,8 @@ func (d *Desktop) startTerminal(tab *terminalTab) {
 
 // handleTerminalOpened 应用 terminal/open 的结果；标签在等待期间已被关闭或已重新启动时，结束刚打开的终端。
 func (d *Desktop) handleTerminalOpened(server *serverConnection, client runtimeclient.Client, tab *terminalTab, result *runtimeprotocol.TerminalOpenResult, err error) {
+	initialInput := tab.initialInput
+	tab.initialInput = ""
 	// 1. 标签已不在等待这次请求的结果：失败不再提示，成功则关掉服务端多出来的终端；无论哪种结果，打开完成后都重新同步运行中的终端。
 	if d.closed {
 		return
@@ -285,6 +344,36 @@ func (d *Desktop) handleTerminalOpened(server *serverConnection, client runtimec
 	if err := client.ResizeTerminal(tab.terminalID, uint16(rows), uint16(cols)); err != nil {
 		d.showFailure(err)
 	}
+	// 4. 仅本次打开等待 shell 输出，之后只预填一次。
+	if initialInput != "" && !tab.isReplaying {
+		tab.initialInput = initialInput
+		tab.initialInputDeadline = time.Now().Add(terminalInitialInputLimit)
+		tab.initialInputDue = tab.initialInputDeadline
+		var timer *time.Timer
+		timer = time.AfterFunc(terminalInitialInputLimit, func() {
+			d.window.Update(func() {
+				if tab.initialInputTimer != timer || time.Now().Before(tab.initialInputDue) {
+					return
+				}
+				input := tab.initialInput
+				tab.clearInitialInput()
+				if server.client == client && server.connectionState == runtimeclient.ConnectionConnected {
+					d.handleTerminalInput(tab, []byte(input))
+				}
+			})
+		})
+		tab.initialInputTimer = timer
+	}
+}
+
+// clearInitialInput 丢弃未发出的预填命令。
+func (tab *terminalTab) clearInitialInput() {
+	// 1. 停止本次打开的定时器，忽略已经排到窗口的回调。
+	if tab.initialInputTimer != nil {
+		tab.initialInputTimer.Stop()
+		tab.initialInputTimer = nil
+	}
+	tab.initialInput = ""
 }
 
 // handleTerminalInput 把键盘、粘贴或自动应答的字节写给运行中的终端；回放期间和其他阶段的标签忽略输入。
@@ -326,13 +415,53 @@ func (d *Desktop) handleTerminalOutput(server *serverConnection, event *runtimec
 	// 2. 写入输出并记下下一次续读的位置。
 	tab.state.Write(event.Data)
 	tab.receivedCursor = event.NextCursor
-	if event.Truncated || title != tab.state.Title() {
+	if tab.initialInputTimer != nil && len(event.Data) != 0 {
+		tab.initialInputDue = time.Now().Add(terminalInitialInputQuiet)
+		if tab.initialInputDue.After(tab.initialInputDeadline) {
+			tab.initialInputDue = tab.initialInputDeadline
+		}
+		tab.initialInputTimer.Reset(time.Until(tab.initialInputDue))
+	}
+	if title != tab.state.Title() {
+		wasScheduled := !tab.titlePublishAt.IsZero()
+		tab.titlePublishAt = time.Now().Add(terminalTitleQuietPeriod)
+		if !wasScheduled {
+			d.scheduleTerminalTitle(tab, terminalTitleQuietPeriod)
+		}
+	}
+	if event.Truncated {
 		d.terminalChanged.Notify()
 	}
 	// 3. 已有输出发完后，等 100ms 再恢复发送输入。
 	if !event.HasMore && tab.isReplaying {
 		d.scheduleTerminalReplayFinish(tab)
 	}
+}
+
+// scheduleTerminalTitle 在标题停止变化后发布终端最新标题。
+func (d *Desktop) scheduleTerminalTitle(tab *terminalTab, delay time.Duration) {
+	// 1. 等待标题到期，在窗口线程读取最新的发布时间和标题。
+	d.tasks.Go(func() {
+		select {
+		case <-time.After(delay):
+		case <-d.ctx.Done():
+			return
+		}
+		d.window.Update(func() {
+			if d.closed || tab.titlePublishAt.IsZero() {
+				return
+			}
+			if remaining := time.Until(tab.titlePublishAt); remaining > 0 {
+				d.scheduleTerminalTitle(tab, remaining)
+				return
+			}
+			tab.titlePublishAt = time.Time{}
+			if title := tab.state.Title(); title != tab.displayedTitle {
+				tab.displayedTitle = title
+				d.terminalChanged.Notify()
+			}
+		})
+	})
 }
 
 // scheduleTerminalReplayFinish 回放的最后一批输出已写入屏幕：等待 100ms 后交回主线程结束回放。
@@ -423,6 +552,7 @@ func (d *Desktop) handleTerminalsDisconnected(server *serverConnection) {
 	defer d.terminalChanged.Notify()
 	server.terminalsKnown = false
 	for tab := range d.serverTerminalTabs(server) {
+		tab.clearInitialInput()
 		if tab.phase == terminalRunning || tab.phase == terminalReconnecting {
 			tab.phase, tab.attachPending, tab.isReplaying = terminalReconnecting, false, false
 			tab.attachRequest++
@@ -523,6 +653,7 @@ func (d *Desktop) syncRunningTerminals(conversation *desktopConversation) {
 func (d *Desktop) setTerminalExited(tab *terminalTab, message string, failed bool) {
 	defer d.terminalChanged.Notify()
 	tab.phase = terminalExited
+	tab.clearInitialInput()
 	style := "\x1b[2m"
 	if failed {
 		style = "\x1b[31m"
@@ -548,6 +679,8 @@ func (d *Desktop) closeTerminal(pane *desktopPane, index int, tab *terminalTab) 
 		}
 	}
 	tab.phase = terminalExited
+	tab.clearInitialInput()
+	tab.titlePublishAt = time.Time{}
 	tab.state.Close()
 }
 
@@ -569,6 +702,7 @@ func (d *Desktop) requestTerminalClose(server *serverConnection, client runtimec
 func (d *Desktop) closeTerminalStates() {
 	for _, conversation := range d.openedConversations {
 		for tab := range conversation.terminalTabs {
+			tab.clearInitialInput()
 			tab.state.Close()
 		}
 	}

@@ -53,6 +53,8 @@ var (
 
 // ConversationDefinitions 保存本对话可用的 Agent、模型、Executor、MCP、hook 和共享 Skill 定义。
 type ConversationDefinitions struct {
+	// Revision 是 Runtime 发布这份定义的次序。
+	Revision uint64
 	// Agents 是本对话可使用的全部 Agent 定义；每个 Session 按持久化的 AgentName 选择其中一项。
 	Agents []*agent.AgentDefinition
 	// Models 是模型目录；各 Agent 的默认模型和摘要模型必须在其中。
@@ -202,6 +204,8 @@ type conversationConfig struct {
 	workspaces []workspace.Workspace
 	// skills 是项目目录、definitions.Skills、主目录三段去重、排序后的全量 Skill，包含标记为禁用的项。
 	skills []*skill.Skill
+	// skillsSkippedOffline 表示装配时略过了断线的默认执行器。
+	skillsSkippedOffline bool
 	// sessionsCtx 是这套配置下全部 Session 共用的 ctx，派生自 Run 的 ctx。
 	sessionsCtx context.Context
 	// stopSessions 取消 sessionsCtx；换配置时以 errConversationReconfiguring 为原因调用。
@@ -454,6 +458,12 @@ type ExecutorDetails struct {
 	Kind               defs.ExecutorKind `json:"kind"`
 	Description        string            `json:"description,omitempty"`
 	WorkspaceDirectory string            `json:"workspace_directory,omitempty"`
+	// PathStyle 是执行器所用的路径写法，即使没有工作区根目录也会返回。
+	PathStyle defs.PathStyle `json:"path_style"`
+	// Status 是 envd 的连接状态；其他执行器不填。
+	Status defs.EnvdStatus `json:"status,omitempty"`
+	// Capabilities 是这个 Executor 允许的操作。
+	Capabilities []defs.ExecutorCapability `json:"capabilities"`
 }
 
 // MCPServerInfo 是对话里一个执行环境上的一个 MCP 连接。

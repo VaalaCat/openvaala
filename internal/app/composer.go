@@ -27,8 +27,6 @@ import (
 	"strings"
 )
 
-const composerTextInset = 1 // 输入文字相对输入控件左缘的网格单位数。
-
 // getDraft 取得主输入区的草稿，首次编辑时创建。
 func (c *sessionComposer) getDraft() *conversationDraft {
 	// 1. 从其他标签添加材料也使用同一份草稿。
@@ -39,7 +37,7 @@ func (c *sessionComposer) getDraft() *conversationDraft {
 }
 
 // composerView 编辑完整 Content 草稿，保留材料、图片及异步提交归属。
-func (d *Desktop) composerView(tab *sessionTab) {
+func (d *Desktop) composerView(tab *sessionTab, availableHeight func() float32) {
 	// 1. 草稿按服务器和对话只保存一份，文本是本次构建的临时编辑值。
 	key := draftKey{cmp.Or(d.serverID, d.profileID), tab.workspace.record.ID}
 	draft := tab.composer.getDraft()
@@ -59,15 +57,15 @@ func (d *Desktop) composerView(tab *sessionTab) {
 			text := draftText(draft.Content)
 			d.attachmentsView(tab, draft)
 			input := d.composerInput(tab, key, draft, &text)
-			completionAnchor := kit.ComposerInput(composer, content, input)
+			completionAnchor := kit.ComposerInput(composer, content, input, availableHeight)
 			d.slashCompletionView(tab, completionAnchor, input, draft)
 			ui.Dynamic(func() {
 				draft.draftChanged.Get()
 				if draft.Error != "" {
-					ui.Row().Style(s.Gap(t.Space(2)), s.Align(s.Center), s.Padding(0, t.Space(1))).Children(func() {
-						kit.FieldMessage(kit.MessageError, draft.Error)
+					ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(t.Space(2)), s.Padding(0, t.Space(1))).Children(func() {
+						kit.FieldMessage(kit.MessageError, draft.Error).Style(s.Width(s.Fill), s.MinWidth(0))
 						if draft.NeedsProvider {
-							kit.PrimaryButton(d.t("onboarding.add")).OnClick(func() {
+							kit.PrimaryButton(d.t("onboarding.add")).Style(s.AlignSelf(s.Start), s.MaxWidth(s.Fill)).OnClick(func() {
 								d.openProviderOnboarding()
 							})
 						}
@@ -81,8 +79,8 @@ func (d *Desktop) composerView(tab *sessionTab) {
 
 // attachmentsView 在输入框上方显示附件和可折叠的上下文材料。
 func (d *Desktop) attachmentsView(tab *sessionTab, draft *conversationDraft) {
-	// 1. 引用与附件共用正文左缘，随输入宽度换行。上边距与正文的 16pt 左内缩相同。
-	parts := func() []*defs.Content {
+	// 1. 草稿预览只显示图片、引用、文件及显式附带的材料。
+	parts := ui.NewMemoFunc(func() []*defs.Content {
 		draft.draftChanged.Get()
 		var out []*defs.Content
 		for _, p := range draft.Content {
@@ -91,40 +89,45 @@ func (d *Desktop) attachmentsView(tab *sessionTab, draft *conversationDraft) {
 			}
 		}
 		return out
-	}
-	ui.Show(func() bool { return len(parts()) > 0 }, func() {
-		t := kit.GetTheme()
-		ui.Row().Key("composer-chips").Style(s.Wrap(true), s.MinWidth(0), s.Gap(t.Space(2)), s.Padding(t.Space(2), t.Space(composerTextInset), 0)).Children(func() {
-			ui.For(parts, func(p *defs.Content) *defs.Content { return p }, func(p *defs.Content) {
-				if p.Reference != nil {
-					d.referenceChip(tab, p, draft)
-					return
-				}
-				state := draft.Files[p]
-				if state == nil {
-					d.attachmentCard(tab, p, draft, nil)
-					return
-				}
-				// 文件读取完成后可能改为图片，只更新对应的附件。
-				ui.Dynamic(func() { state.changed.Get(); d.attachmentCard(tab, p, draft, draft.Files[p]) })
-			})
-		})
-	})
-	// 2. 只在材料增删时挂载或卸载折叠区。
-	ui.For(func() []*defs.Content {
+	}, slices.Equal[[]*defs.Content])
+	materials := ui.NewMemoFunc(func() []*defs.Content {
 		draft.draftChanged.Get()
-		var materials []*defs.Content
+		var out []*defs.Content
 		for _, part := range draft.Content {
 			if part != nil && part.Text != nil && part.Text.IsContext {
-				materials = append(materials, part)
+				out = append(out, part)
 			}
 		}
-		return materials
-	}, func(part *defs.Content) *defs.Content { return part }, func(part *defs.Content) {
-		key := fmt.Sprintf("material-%p", part)
-		open := ui.NewSignal(tab.itemExpanded[key])
-		kit.Disclosure(d.t("context.material"), open, func() { d.outputView(d.t("context.material"), d.t("copy.output"), part.Text.Text, false) })
-		ui.Watch(open.Get, func(v, _ bool) { tab.itemExpanded[key] = v })
+		return out
+	}, slices.Equal[[]*defs.Content])
+	ui.Show(func() bool { return len(parts.Get())+len(materials.Get()) > 0 }, func() {
+		kit.ComposerPreviews(func() {
+			ui.Show(func() bool { return len(parts.Get()) > 0 }, func() {
+				t := kit.GetTheme()
+				ui.Row().Key("composer-chips").Style(s.Wrap(true), s.MinWidth(0), s.Gap(t.Space(2))).Children(func() {
+					ui.For(parts.Get, func(p *defs.Content) *defs.Content { return p }, func(p *defs.Content) {
+						if p.Reference != nil {
+							d.referenceChip(tab, p, draft)
+							return
+						}
+						state := draft.Files[p]
+						if state == nil {
+							d.attachmentCard(tab, p, draft, nil)
+							return
+						}
+						// 文件读取完成后可能改为图片，只更新对应的附件。
+						ui.Dynamic(func() { state.changed.Get(); d.attachmentCard(tab, p, draft, draft.Files[p]) })
+					})
+				})
+			})
+			// 2. 只在材料增删时挂载或卸载折叠区。
+			ui.For(materials.Get, func(part *defs.Content) *defs.Content { return part }, func(part *defs.Content) {
+				key := fmt.Sprintf("material-%p", part)
+				open := ui.NewSignal(tab.itemExpanded[key])
+				kit.Disclosure(d.t("context.material"), open, func() { d.outputView(d.t("context.material"), d.t("copy.output"), part.Text.Text, false) })
+				ui.Watch(open.Get, func(v, _ bool) { tab.itemExpanded[key] = v })
+			})
+		})
 	})
 }
 
@@ -151,7 +154,7 @@ func (c *sessionComposer) focusOnActivation() {
 func (d *Desktop) composerInput(tab *sessionTab, key draftKey, draft *conversationDraft, text *string) *ui.TextAreaElement {
 	// 1. 输入框绑定草稿内容与当前会话的占位提示。
 	value := ui.NewSignal(*text)
-	input := kit.TextAreaWith(value, kit.InputOpt{Borderless: true, Placeholder: d.t("message.skill")})
+	input := kit.TextAreaWith(value, kit.InputOpt{Role: kit.InputRoleEmbedded, Placeholder: d.t("message.skill")})
 	input.Key("composer-text").Label(d.t("message")).Ref(&tab.composer.composerHandle)
 	if tab.composer.focusOnMount {
 		tab.composer.focusOnMount = false
@@ -317,23 +320,22 @@ func (d *Desktop) composerToolbar(tab *sessionTab, composer ui.Element, key draf
 	if d.isTouchPlatform() {
 		kit.BottomSheet(sheet, d.t("model"), func() { d.modelOptionsContent(tab, sheet) })
 	}
-	if tab.workspace.record.ID == "" && tab == tab.workspace.getRootSessionTab() {
-		d.newConversationWorkLocation(composer)
-	}
 	kit.ComposerToolbar(func() {
 		add := kit.IconButtonTip(kit.IconPlus, d.t("add.files"))
 		add.OnClick(func() {
 			d.chooseFiles(key, draft)
 		})
 	}, func() {
-		ui.DynamicOn(func() bool { w := composer.Size().Get().Width; return w > 0 && w < composerFoldWidth }, func(narrow bool) {
-			label := ui.NewMemo(func() string {
-				d.sidebarChanged.Get()
-				tab.optionsChanged.Get()
-				name, _, _ := d.getWorkLocationDisplay()
-				return name
-			})
-			ui.DynamicOn(func() sessionControlKey { return d.getSessionControlKey(tab, label.Get()) }, func(_ sessionControlKey) { d.sessionControls(tab, composer, narrow, sheet) })
+		// 1. 模型控件按结构更新，目录按钮和它的弹层常驻。
+		size := composer.Size()
+		narrow := ui.NewMemo(func() bool { w := size.Get().Width; return w > 0 && w < composerFoldWidth })
+		ui.Row().Style(s.Shrink(1), s.MinWidth(0), s.Gap(kit.GetTheme().Metrics.ComposerGap), s.Align(s.Center)).Children(func() {
+			ui.DynamicOn(func() sessionControlKey {
+				key := d.getSessionControlKey(tab)
+				key.narrow = narrow.Get()
+				return key
+			}, func(key sessionControlKey) { d.sessionControls(tab, key.narrow, sheet) })
+			d.workLocationButton(tab, narrow.Get)
 		})
 	}, func() {
 		// 2. 只有运行轮次的开始和结束改变排队入口，输入过程只更新禁用态。
@@ -405,6 +407,10 @@ func (d *Desktop) composerToolbar(tab *sessionTab, composer ui.Element, key draf
 
 // isDraftTargetReady 草稿能否发往新对话或已订阅的会话？外部历史恢复期间输入照常入队。
 func (d *Desktop) isDraftTargetReady(tab *sessionTab, key draftKey) bool {
+	// 1. 只向仍显示输入框的工作台发消息。
+	if tab.workspace != d.workspace || d.getVisibleConversationOpening() != nil {
+		return false
+	}
 	return (d.opening == nil || d.opening.tab.workspace.server != d.serverConnection) && key.ConversationID == tab.workspace.record.ID && (key.ConversationID == "" || tab.readingReady || tab.historyRestoring)
 }
 
@@ -685,6 +691,7 @@ func (d *Desktop) pendingInputRow(tab *sessionTab, input session.PendingInput, s
 		items = append(items, kit.MenuItem{Title: d.t("withdraw"), Secondary: true, OnSelect: func() {
 			d.confirm = confirmation{Kind: "withdraw", Conversation: tab.workspace.record, ItemID: input.ItemID, Name: input.Preview}
 			d.confirmOpen = true
+			d.dialogsChanged.Notify()
 		}})
 		menu := kit.IconButtonWith(kit.IconEllipsis, d.t("pending.actions"), kit.IconButtonOpt{Size: kit.IconButtonRow, Tooltip: d.t("pending.actions")})
 		d.handleMenuClosed(tab, kit.MenuButton(menu, items))
@@ -695,17 +702,12 @@ func (d *Desktop) pendingInputRow(tab *sessionTab, input session.PendingInput, s
 // resendTurn 把该 Turn 的用户输入原样重新提交到当前对话。
 func (d *Desktop) resendTurn(tab *sessionTab, turnID defs.TurnID) {
 	// 1. 取该 Turn 的用户消息内容；找不到时没有可重发的输入。
-	var content []*defs.Content
-	for _, view := range tab.items {
-		if view.Item.TurnID == turnID && isUserMessage(view.Item) {
-			content = slices.Clone(view.Item.Message.Content)
-			break
-		}
-	}
+	content := getLoadedTurnInput(tab.items, turnID, tab.turns[turnID].ItemsRange.FirstOrdinal, tab.itemCursor != 0)
 	if len(content) == 0 || d.client == nil {
 		return
 	}
 	// 2. 失败只提示，不改动草稿。
+	content = slices.Clone(content)
 	conversationID, client := tab.workspace.record.ID, d.client
 	d.tasks.Go(func() {
 		_, err := client.SubmitInput(d.ctx, &runtimeclient.SubmitInputRequest{ConversationID: conversationID, Mode: session.SessionInputModeSteer, Content: content})
@@ -724,7 +726,7 @@ func (d *Desktop) exportConversation(tab *sessionTab, conv defs.Conversation) {
 	// 手测（macOS 真机）：对话菜单或命令面板选「导出为 Markdown」，应弹出系统保存对话框，默认文件名是对话标题加 .md；
 	// 选位置确认后出现「已导出」通知并带路径，文件内容是整段对话；在对话框里点取消不应出现任何提示。
 	title := conversationTitle(conv)
-	markdown := buildMarkdownExport(title, d.t("you"), d.t("assistant"), tab.items)
+	markdown := d.buildMarkdownExport(tab, title, d.t("you"), d.t("assistant"))
 	win := d.window
 	parent, _ := win.(*mygo.Window)
 	defaultName := strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(title) + ".md"

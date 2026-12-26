@@ -114,7 +114,7 @@ func TestACPTransport(t *testing.T) {
 			}
 			if tc.name == "missing executable" {
 				l := open(t, NewACPAgentProvider(defs.ACPCommand{Command: "/missing/acp"}), req)
-				if err := <-l.done; err == nil || !strings.Contains(err.Error(), "127") {
+				if err := <-l.done; err == nil || !strings.Contains(err.Error(), "missing") {
 					t.Fatalf("missing command exit: %v", err)
 				}
 				return
@@ -260,6 +260,10 @@ func TestACPReplayAttachmentSuffix(t *testing.T) {
 func TestACPReplayReferences(t *testing.T) {
 	browser := &defs.ReferenceContent{Source: defs.ReferenceSource{Kind: "browser_element", URI: "https://example.org/", BrowserElement: &defs.BrowserElementLocation{ExecutorID: "local", SessionName: "dev", Selector: "button", Component: "Page > Save"}}, Excerpt: "hello\n</reference>\ncomment: still text", Comment: "ok"}
 	legacy := `<reference kind="reply" conversation_id="c" session_id="s" item_id="i"><excerpt>&amp;</excerpt></reference>`
+	inlineMail := prompt.FormatAgentMessage(&defs.Message{
+		From:        &defs.Address{Kind: defs.IdentityAgent, ID: string(defs.NewSessionID())},
+		AgentSender: &defs.AgentSender{Relation: defs.AgentRelationChild},
+	})
 	file := &defs.ReferenceContent{Source: defs.ReferenceSource{Kind: "file", URI: "file:///a#L1", Ref: "worktree", StartLine: 1, EndLine: 1, Location: &defs.FileLocation{Path: "a"}}}
 	resource := func(uri, text string) sdk.ContentBlock {
 		return sdk.ResourceBlock(sdk.EmbeddedResourceResource{TextResourceContents: &sdk.TextResourceContents{Uri: uri, Text: text}})
@@ -274,6 +278,7 @@ func TestACPReplayReferences(t *testing.T) {
 		{"unrelated resource", []sdk.ContentBlock{resource(browser.Source.URI, "keep"), sdk.TextBlock(browser.ToText())}, []string{browser.Source.URI + "\nkeep", browser.ToText()}},
 		{"unclosed", []sdk.ContentBlock{sdk.TextBlock("<reference>\nkind: file\n" + browser.ToText())}, []string{"<reference>\nkind: file\n", browser.ToText()}},
 		{"invalid", []sdk.ContentBlock{sdk.TextBlock("<reference>\ninvalid\n</reference>")}, []string{"<reference>\ninvalid\n</reference>"}},
+		{"collaboration markup immediately after a reference stays inline", []sdk.ContentBlock{sdk.TextBlock(legacy + inlineMail)}, []string{"&", inlineMail}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// 1. 以一条真实 ACP 回放消息的分片顺序送入通知。
@@ -323,10 +328,25 @@ func TestACPReplayMessage(t *testing.T) {
 		Content:     []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: body}}},
 	}
 	agentMessage := prompt.FormatAgentMessage(mail)
+	unclosedMessage := strings.TrimSuffix(agentMessage, "\n</openvaala-agent-message>")
+	const reference = `<reference kind="reply" conversation_id="c" session_id="s" item_id="i"><excerpt>example</excerpt></reference>`
+	const bodyWithReference = "An example:\n\n" + reference
+	mail.Content[0].Text.Text = bodyWithReference
+	messageWithReference := prompt.FormatAgentMessage(mail)
 	siblingSender := defs.AgentSender{TaskName: "review", Relation: defs.AgentRelationSibling}
 	mail.AgentSender = &siblingSender
+	mail.Content[0].Text.Text = body
 	siblingMessage := prompt.FormatAgentMessage(mail)
-	userExample := "For example:\n\n" + agentMessage
+	userExample := "For example: " + agentMessage
+	fencedExample := "For example:\n\n```xml\n\n" + agentMessage + "\n\n```"
+	tildeExample := "~~~~xml\n~~~\n\n" + agentMessage + "\n\n~~~~"
+	const nestedAgentBody = "Agent example:\n\n<openvaala-agent-message>\nexample\n</openvaala-agent-message>\n\nAgent example ends."
+	const nestedNotificationBody = "Notification example:\n\n<openvaala-subagent-notification>\nexample\n</openvaala-subagent-notification>\n\nNotification example ends."
+	mail.AgentSender = &childSender
+	mail.Content[0].Text.Text = nestedAgentBody
+	nestedAgentMessage := prompt.FormatAgentMessage(mail)
+	nestedCompleted := prompt.FormatSubagentNotification(senderID, notification, []string{nestedNotificationBody})
+	invalidMessage := strings.Replace(agentMessage, string(senderID), "invalid-session-id", 1)
 	type replayMessage struct {
 		body         string
 		sender       *defs.AgentSender
@@ -334,6 +354,8 @@ func TestACPReplayMessage(t *testing.T) {
 	}
 	completed := prompt.FormatSubagentNotification(senderID, notification, []string{body})
 	secondNotification := defs.SubagentNotification{SourceTurnID: defs.NewTurnID(), Status: defs.TurnStatusCompleted}
+	secondCompleted := prompt.FormatSubagentNotification(senderID, secondNotification, []string{"another result"})
+	sessionInfo := prompt.FormatSessionInfo(defs.Session{ID: defs.NewSessionID()})
 	for _, test := range []struct {
 		name   string
 		chunks []string
@@ -342,14 +364,32 @@ func TestACPReplayMessage(t *testing.T) {
 		{"completion", []string{completed[:3], completed[3:]}, []replayMessage{{body, &notificationSender, &notification}}},
 		{"sibling message", []string{siblingMessage}, []replayMessage{{body, &siblingSender, nil}}},
 		{"agent message", []string{agentMessage[:3], agentMessage[3:]}, []replayMessage{{body, &childSender, nil}}},
-		{"claude batch of agent messages", []string{agentMessage, "\n\n" + completed, "\n\n" + prompt.FormatSubagentNotification(senderID, secondNotification, []string{"another result"})},
+		{"claude batch of agent messages", []string{agentMessage, "\n\n" + completed, "\n\n" + secondCompleted},
 			[]replayMessage{{body, &childSender, nil}, {body, &notificationSender, &notification}, {"another result", &notificationSender, &secondNotification}}},
-		{"user with session info", []string{body, "\n\n" + prompt.FormatSessionInfo(defs.Session{ID: defs.NewSessionID()})}, []replayMessage{{body: body}}},
+		{"user question with completions and agent message", []string{"现在什么进展\n\n" + completed + "\n\n" + secondCompleted + "\n\n" + agentMessage},
+			[]replayMessage{{body: "现在什么进展"}, {body, &notificationSender, &notification}, {"another result", &notificationSender, &secondNotification}, {body, &childSender, nil}}},
+		{"user with session info", []string{body, "\n\n" + sessionInfo}, []replayMessage{{body: body}}},
+		{"mixed input with a session info suffix", []string{body + "\n\n" + completed + "\n\n" + sessionInfo},
+			[]replayMessage{{body: body}, {body, &notificationSender, &notification}}},
+		{"session info in user text is not an input", []string{sessionInfo + "\n\n" + body + "\n\n" + completed},
+			[]replayMessage{{body: sessionInfo + "\n\n" + body}, {body, &notificationSender, &notification}}},
 		{"user quotes agent markup", []string{userExample}, []replayMessage{{body: userExample}}},
-		{"plain text after a completion", []string{completed, "\n\nafter"}, []replayMessage{{body: completed + "\n\nafter"}}},
+		{"user quotes agent markup in a fenced code block", []string{fencedExample, "\n\n" + completed},
+			[]replayMessage{{body: fencedExample}, {body, &notificationSender, &notification}}},
+		{"user quotes agent markup in a tilde fence", []string{tildeExample}, []replayMessage{{body: tildeExample}}},
+		{"plain text before and after a completion", []string{"before\n\n" + completed, "\n\nafter"},
+			[]replayMessage{{body: "before"}, {body, &notificationSender, &notification}, {body: "after"}}},
+		{"escaped closing tags in collaboration bodies", []string{"before\n\n" + nestedAgentMessage + "\n\n" + nestedCompleted},
+			[]replayMessage{{body: "before"}, {nestedAgentBody, &childSender, nil}, {nestedNotificationBody, &notificationSender, &notification}}},
+		{"invalid collaboration block remains user text", []string{"before\n\n" + invalidMessage + "\n\n" + completed},
+			[]replayMessage{{body: "before\n\n" + invalidMessage}, {body, &notificationSender, &notification}}},
+		{"agent body preserves a literal reference", []string{"before\n\n" + messageWithReference},
+			[]replayMessage{{body: "before"}, {bodyWithReference, &childSender, nil}}},
+		{"unclosed collaboration block cannot borrow the next closing tag", []string{unclosedMessage, "\n\n" + siblingMessage},
+			[]replayMessage{{body: unclosedMessage}, {body, &siblingSender, nil}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			events := make(chan externalagent.ExternalSessionEvent, len(test.chunks))
+			events := make(chan externalagent.ExternalSessionEvent, len(test.chunks)+len(test.want))
 			session := &acpAgentSession{ctx: t.Context(), events: events, replaying: true}
 			// 1. 从同一条回放输入的 ACP 通知重组消息。
 			messageID := "replay-input"
@@ -373,8 +413,8 @@ func TestACPReplayMessage(t *testing.T) {
 				}
 				ids[event.Item.ID] = true
 				message := event.Item.Message
-				if len(message.Content) != 1 || message.Content[0].Text.Text != want.body {
-					t.Fatalf("body = %+v", message.Content)
+				if len(message.Content) != 1 || message.Content[0].Text == nil || message.Content[0].Text.Text != want.body {
+					t.Fatalf("unexpected replay message at index %d: %+v", index, message)
 				}
 				if want.sender == nil {
 					if message.From.Kind != defs.IdentityUser || message.AgentSender != nil || message.SubagentNotification != nil {
@@ -392,8 +432,8 @@ func TestACPReplayMessage(t *testing.T) {
 	}
 }
 
-// TestACPReplayMixedPromptWithImage 检查同批交付的用户图片和 Agent 来信的回放归属。
-func TestACPReplayMixedPromptWithImage(t *testing.T) {
+// TestACPReplayMixedPromptContent 检查同批交付的用户内容和 Agent 来信的回放归属。
+func TestACPReplayMixedPromptContent(t *testing.T) {
 	const question, notice, image = "What is in this screenshot?", "Review is ready", "data:image/png;base64,iVBORw0KGgo="
 	user := &defs.Message{From: &defs.Address{Kind: defs.IdentityUser}, Content: []*defs.Content{
 		{Kind: defs.ContentText, Text: &defs.TextContent{Text: question}},
@@ -402,46 +442,95 @@ func TestACPReplayMixedPromptWithImage(t *testing.T) {
 	mail := &defs.Message{From: &defs.Address{Kind: defs.IdentityAgent, ID: string(defs.NewSessionID())},
 		AgentSender: &defs.AgentSender{Relation: defs.AgentRelationChild, TaskName: "review"},
 		Content:     []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: notice}}}}
+	userWithFile := &defs.Message{From: user.From, Content: []*defs.Content{
+		user.Content[0], {Kind: defs.ContentFile, File: &defs.FileRef{Name: "sample.txt", Path: "/sample.txt", Size: 12}},
+	}}
+	const resourceURI = "file:///sample.txt#L1"
+	resourceBody := "Example:\n\n" + prompt.FormatAgentMessage(mail)
+	userWithResource := &defs.Message{From: user.From, Content: []*defs.Content{
+		user.Content[0], {Kind: defs.ContentText, Text: &defs.TextContent{Text: resourceURI + "\n" + resourceBody}},
+	}}
+	fileReference := &defs.ReferenceContent{Source: defs.ReferenceSource{
+		Kind: "file", URI: resourceURI, Ref: "worktree", StartLine: 1, EndLine: 1, Location: &defs.FileLocation{Path: "sample.txt"},
+	}}
+	userWithReference := &defs.Message{From: user.From, Content: []*defs.Content{
+		{Kind: defs.ContentReference, Reference: &defs.ReferenceContent{Source: fileReference.Source, Excerpt: "file excerpt"}}, user.Content[1],
+	}}
+	userWithFenceInReference := &defs.Message{From: user.From, Content: []*defs.Content{
+		{Kind: defs.ContentReference, Reference: &defs.ReferenceContent{Source: fileReference.Source, Excerpt: "Code excerpt:\n```go\npackage sample"}},
+	}}
+	userWithInlineReference := &defs.Message{From: user.From, Content: []*defs.Content{
+		user.Content[0], {Kind: defs.ContentReference, Reference: &defs.ReferenceContent{Source: defs.ReferenceSource{
+			Kind: "reply", ConversationID: defs.NewConversationID(), SessionID: defs.NewSessionID(), ItemID: defs.NewItemID(),
+		}, Excerpt: "```go\npackage sample"}},
+	}}
+	userWithConsecutiveReferences := &defs.Message{From: user.From, Content: []*defs.Content{
+		user.Content[0], userWithReference.Content[0], userWithInlineReference.Content[1],
+	}}
+	quotedCompletion := prompt.FormatSubagentNotification(defs.NewSessionID(), defs.SubagentNotification{
+		SourceTurnID: defs.NewTurnID(), Status: defs.TurnStatusCompleted,
+	}, []string{"example result"})
+	mailWithQuotedCompletion := &defs.Message{From: mail.From, AgentSender: mail.AgentSender, Content: []*defs.Content{
+		{Kind: defs.ContentText, Text: &defs.TextContent{Text: "Example notification:\n\n" + quotedCompletion + "\n\nEnd of example."}},
+	}}
 	for _, tt := range []struct {
 		name     string
 		messages []*defs.Message
-		text     string
+		blocks   []sdk.ContentBlock
 	}{
-		{"user before mail", []*defs.Message{user, mail}, question + "\n\n" + prompt.FormatAgentMessage(mail)},
-		{"mail before user", []*defs.Message{mail, user}, prompt.FormatAgentMessage(mail) + "\n\n" + question},
+		{"user before mail", []*defs.Message{user, mail}, nil},
+		{"mail before user", []*defs.Message{mail, user}, nil},
+		{"image between question and mail", []*defs.Message{user, mail}, []sdk.ContentBlock{
+			sdk.TextBlock(question), sdk.ImageBlock("iVBORw0KGgo=", "image/png"), sdk.TextBlock("\n\n" + prompt.FormatAgentMessage(mail)),
+		}},
+		{"user file before mail", []*defs.Message{userWithFile, mail}, nil},
+		{"resource contents are not collaboration markup", []*defs.Message{userWithResource, mail}, []sdk.ContentBlock{
+			sdk.TextBlock(question), sdk.ResourceBlock(sdk.EmbeddedResourceResource{TextResourceContents: &sdk.TextResourceContents{Uri: resourceURI, Text: resourceBody}}),
+			sdk.TextBlock("\n\n" + prompt.FormatAgentMessage(mail)),
+		}},
+		{"user file reference claims its resource after mail and image", []*defs.Message{userWithReference, mail}, []sdk.ContentBlock{
+			sdk.TextBlock(fileReference.ToText() + "\n\n" + prompt.FormatAgentMessage(mail)), sdk.ImageBlock("iVBORw0KGgo=", "image/png"),
+			sdk.ResourceBlock(sdk.EmbeddedResourceResource{TextResourceContents: &sdk.TextResourceContents{Uri: resourceURI, Text: "file excerpt"}}),
+		}},
+		{"mail quotes a complete notification", []*defs.Message{user, mailWithQuotedCompletion}, nil},
+		{"open code fence in user reference does not hide mail", []*defs.Message{userWithFenceInReference, mail}, nil},
+		{"open code fence in reference joined to user text does not hide mail", []*defs.Message{userWithInlineReference, mail}, nil},
+		{"open code fence in second consecutive reference does not hide mail", []*defs.Message{userWithConsecutiveReferences, mail}, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			// 1. 编码同批输入，再把外部 Agent 回放的分片作为一条消息读回。
-			var input []*defs.Item
-			for _, message := range tt.messages {
-				input = append(input, &defs.Item{Kind: defs.ItemMessage, Message: message})
-			}
-			packed, err := externalagent.PrepareExternalPrompt(input, "", nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			events := make(chan externalagent.ExternalSessionEvent, 2)
+			events := make(chan externalagent.ExternalSessionEvent, len(tt.messages)+max(2, len(tt.blocks)))
 			s := &acpAgentSession{ctx: t.Context(), replaying: true, events: events, connection: &acpConnection{
 				capabilities: sdk.AgentCapabilities{PromptCapabilities: sdk.PromptCapabilities{Image: true}},
 			}}
-			blocks, err := s.promptBlocks(t.Context(), packed)
-			if err != nil {
-				t.Fatal(err)
+			blocks := tt.blocks
+			if blocks == nil {
+				var input []*defs.Item
+				for _, message := range tt.messages {
+					input = append(input, &defs.Item{Kind: defs.ItemMessage, Message: message})
+				}
+				packed, err := externalagent.PrepareExternalPrompt(input, "", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				blocks, err = s.promptBlocks(t.Context(), packed)
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			for _, block := range blocks {
 				s.handleChunk("user", "mixed", block)
 			}
 			s.flushChunk(defs.ReasoningCompleted)
-			// 2. 普通正文与图片留在同一条用户消息，没有独立 Agent 来信。
-			if len(events) != 1 {
-				t.Fatalf("got %d replay events, want 1 user message", len(events))
+			// 2. 按正文顺序还原两条消息，附件和资源留在用户消息中。
+			if len(events) != len(tt.messages) {
+				t.Fatalf("got %d replay events, want %d", len(events), len(tt.messages))
 			}
-			message := (<-events).(*externalagent.ExternalAgentStreamEvent).Event.Item.Message
-			if message == nil || message.From.Kind != defs.IdentityUser || message.AgentSender != nil || len(message.Content) != 2 {
-				t.Fatalf("mixed prompt did not replay as a user message: %+v", message)
-			}
-			if message.Content[0].Text == nil || message.Content[0].Text.Text != tt.text || message.Content[1].Image == nil || message.Content[1].Image.DataURL != image {
-				t.Fatalf("mixed prompt lost its text or user image: %+v", message)
+			for i, want := range tt.messages {
+				got := (<-events).(*externalagent.ExternalAgentStreamEvent).Event.Item.Message
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("message %d = %+v, want %+v", i, got, want)
+				}
 			}
 		})
 	}
@@ -499,11 +588,23 @@ func TestACPToolCallNotifications(t *testing.T) {
 		name                string
 		start, update, done string
 		startedName         string
+		startedArguments    string
 		toolName, arguments string
 		result              string
 		images              []defs.ImageContent
 		failed              bool
 	}{
+		{
+			name:             "Antigravity OpenVaala input is unwrapped on start and update",
+			start:            `{"title":"MCP Tool send_message","kind":"other","rawInput":{"ServerName":"openvaala","ToolName":"send_message","Arguments":{"session_id":"target"}}}`,
+			update:           `{"status":"in_progress","rawInput":{"ServerName":"openvaala","ToolName":"send_message","Arguments":{"session_id":"target","message":"done","mode":"steer"}}}`,
+			done:             `{"status":"completed","rawOutput":{"status":"accepted"}}`,
+			startedName:      "send_message",
+			startedArguments: `{"session_id":"target"}`,
+			toolName:         "send_message",
+			arguments:        `{"message":"done","mode":"steer","session_id":"target"}`,
+			result:           `{"status":"accepted"}`,
+		},
 		{
 			name:        "OpenVaala send by Claude title",
 			start:       `{"title":"openvaala: send_message","kind":"other","rawInput":{"session_id":"target","message":"done","mode":"steer"}}`,
@@ -704,6 +805,9 @@ func TestACPToolCallNotifications(t *testing.T) {
 			result := (<-events).(*externalagent.ExternalAgentStreamEvent).Event
 			if started.Type != agent.AgentEventItemStarted || started.Item.ToolCall.Name != tt.startedName {
 				t.Fatalf("started tool: %s %+v", started.Type, started.Item.ToolCall)
+			}
+			if tt.startedArguments != "" && started.Item.ToolCall.Arguments != tt.startedArguments {
+				t.Fatalf("started tool arguments = %s, want %s", started.Item.ToolCall.Arguments, tt.startedArguments)
 			}
 			call := completed.Item.ToolCall
 			if completed.Type != agent.AgentEventItemCompleted || completed.Item.ID != started.Item.ID ||

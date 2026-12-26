@@ -319,7 +319,7 @@ data: [DONE]
 			name:         "persists_model_error_and_fails_turn",
 			protocol:     llmkit.ProtocolOpenAIResponses,
 			response:     `{"error":{"code":"invalid_request_error","message":"model capacity exhausted"}}`,
-			statusCode:   http.StatusBadRequest,
+			statusCode:   http.StatusNotFound,
 			wantStatus:   defs.TurnStatusFailed,
 			wantLogKinds: []defs.ItemKind{defs.ItemMessage, defs.ItemModelError},
 			wantErr:      "model capacity exhausted",

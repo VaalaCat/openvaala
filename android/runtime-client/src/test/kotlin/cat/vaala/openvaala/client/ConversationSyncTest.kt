@@ -135,7 +135,7 @@ class ConversationSyncTest {
                     h.handshake()
                     val content = h.nextRequest("session/subscribe")
                     assertEquals("worker", content.params?.get("session_id")?.jsonPrimitive?.content)
-                    h.wire.reply(content, SubscribeSessionResult.serializer(), snapshot(tail = 1uL))
+                    h.wire.reply(content, SubscribeSessionResult.serializer(), snapshot(tail = 1uL, historySource = "native:worker"))
                     val history = h.nextRequest("session/items/list")
                     h.wire.reply(history, ListItemsResult.serializer(), ListItemsResult(items = listOf(logged(1uL))))
                     nextScreen(screenCh) { it.state == ConversationSyncState.Synced }
@@ -464,7 +464,7 @@ class ConversationSyncTest {
 
                 val sub = h.nextRequest("session/subscribe")
                 assertEquals("child", sub.params?.get("session_id")?.jsonPrimitive?.content)
-                h.wire.reply(sub, SubscribeSessionResult.serializer(), snapshot(tail = 1uL))
+                h.wire.reply(sub, SubscribeSessionResult.serializer(), snapshot(tail = 1uL, historySource = "native:child"))
 
                 val newPage = h.nextRequest("session/items/list")
                 h.wire.reply(newPage, ListItemsResult.serializer(), ListItemsResult(items = listOf(logged(1uL, id = "child-item"))))
@@ -496,8 +496,9 @@ class ConversationSyncTest {
                 val tasks = h.start(this)
                 try {
                     val external = sessionInfo(external = true)
+                    val historySource = "external:default::"
                     h.initial(
-                        snapshot = snapshot(tail = 2uL),
+                        snapshot = snapshot(tail = 2uL, historySource = historySource),
                         page = ListItemsResult(items = listOf(logged(2uL, id = "old"))),
                         info = external,
                     )
@@ -505,14 +506,14 @@ class ConversationSyncTest {
 
                     h.reconnect()
                     if (restoring) {
-                        h.subscriptions(snapshot = snapshot(tail = 0uL, restoring = true), info = external)
+                        h.subscriptions(snapshot = snapshot(tail = 0uL, restoring = true, historySource = historySource), info = external)
                         val waiting = nextScreen(screenCh) { it.isRestoring }
                         assertTrue(waiting.items.isEmpty())
                         h.send(ServerNotification.SubscriptionClosed(closed("external history ready")))
                         val resub = h.nextRequest("session/subscribe")
-                        h.wire.reply(resub, SubscribeSessionResult.serializer(), snapshot(tail = 2uL))
+                        h.wire.reply(resub, SubscribeSessionResult.serializer(), snapshot(tail = 2uL, historySource = historySource))
                     } else {
-                        h.subscriptions(snapshot = snapshot(tail = 2uL), info = external)
+                        h.subscriptions(snapshot = snapshot(tail = 2uL, historySource = historySource), info = external)
                     }
                     val page = h.nextRequest("session/items/list")
                     assertEquals("desc", page.params?.get("order")?.jsonPrimitive?.content)
@@ -851,8 +852,10 @@ private fun snapshot(
     tail: Ordinal,
     pendingItemId: ItemID? = null,
     restoring: Boolean = false,
+    historySource: String = "native:root",
 ): SubscribeSessionResult = SubscribeSessionResult(
     restoring = restoring,
+    historySource = historySource,
     lastSavedOrdinal = tail,
     streamingItems = emptyList(),
     pendingInputs = pending(pendingItemId).pendingInputs,

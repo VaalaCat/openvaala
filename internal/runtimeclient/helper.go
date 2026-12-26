@@ -2,10 +2,8 @@ package runtimeclient
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math/rand/v2"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -62,31 +60,6 @@ func getReconnectDelay(attempt int) time.Duration {
 		delay = time.Duration(1<<(attempt-1)) * time.Second
 	}
 	return delay/2 + rand.N(delay/2)
-}
-
-// redactDialError 隐藏拨号错误中的 URL 认证信息。
-func redactDialError(err error) error {
-	// 1. 非 URL 错误原样返回。
-	var urlErr *url.Error
-	if !errors.As(err, &urlErr) {
-		return err
-	}
-	// 2. 复制 URL 错误并替换其中的地址，保留错误链。
-	redacted := *urlErr
-	redacted.URL = RedactURL(urlErr.URL)
-	return &redacted
-}
-
-// RedactURL 返回隐去认证信息（用户信息、?token= 等查询参数）后的地址。
-func RedactURL(rawURL string) string {
-	// 1. 解析地址，解析失败时返回隐藏占位文本。
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return "<unparsable url>"
-	}
-	// 2. 清除认证信息、查询参数和片段，返回地址。
-	parsed.User, parsed.RawQuery, parsed.Fragment, parsed.ForceQuery = nil, "", "", false
-	return parsed.String()
 }
 
 // itemEventTypes 是内容订阅的 item 通知名对应的 Agent 事件类型；工具进度由 deliverContentNotification 单独交付为 ToolProgress。

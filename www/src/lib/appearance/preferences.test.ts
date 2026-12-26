@@ -1,6 +1,10 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { defaultAppearance, parseAppearance } from "./preferences"
+import {
+  defaultAppearance,
+  getTerminalAppearance,
+  parseAppearance,
+} from "./preferences"
 import { useTestStorageEngine, setTestStorageKey } from "@nanostores/persistent"
 import { $browserStream } from "./preferences"
 
@@ -83,5 +87,46 @@ for (const [stored, quality, max_fps] of [
     useTestStorageEngine()
     setTestStorageKey("openvaala.browserStream", stored)
     assert.deepEqual($browserStream.get(), { quality, max_fps })
+  })
+}
+
+for (const { name, saved, isMobile, expected } of [
+  {
+    name: "desktop defaults",
+    saved: "{}",
+    isMobile: false,
+    expected: [13, 1.1, 8, 8],
+  },
+  {
+    name: "mobile defaults",
+    saved: "{}",
+    isMobile: true,
+    expected: [10, 1, 4, 8],
+  },
+  {
+    name: "explicit desktop-sized preferences on mobile",
+    saved: '{"terminal":{"fontSize":13,"lineHeight":1.1,"padding":8}}',
+    isMobile: true,
+    expected: [13, 1.1, 8, 8],
+  },
+  {
+    name: "minimum font size and zero padding",
+    saved: '{"terminal":{"fontSize":4,"padding":0}}',
+    isMobile: true,
+    expected: [4, 1, 0, 0],
+  },
+  {
+    name: "sizes above the maximum revert to viewport default",
+    saved: '{"terminal":{"fontSize":25}}',
+    isMobile: true,
+    expected: [10, 1, 4, 8],
+  },
+]) {
+  test(`terminal appearance: ${name}`, () => {
+    const { fontSize, lineHeight, paddingX, paddingY } = getTerminalAppearance(
+      parseAppearance(saved).terminal,
+      isMobile
+    )
+    assert.deepEqual([fontSize, lineHeight, paddingX, paddingY], expected)
   })
 }

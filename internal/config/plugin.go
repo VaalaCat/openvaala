@@ -569,7 +569,7 @@ func fetchPluginSource(ctx context.Context, installDirectory string, record *Plu
 // copyPluginDirectory 把来源插件目录拷到 targetDirectory，并写入安装记录。
 func copyPluginDirectory(ctx context.Context, repositoryDirectory, targetDirectory string, record *PluginInstallRecord) error {
 	// 1. 创建本机工作区，解析出仓库和来源插件目录的真实路径。
-	local, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt("/"))
+	local, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(repositoryDirectory))
 	if err != nil {
 		return err
 	}

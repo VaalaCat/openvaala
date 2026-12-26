@@ -19,7 +19,7 @@ import { computed } from "nanostores"
 import { useLocation, useMatch, useNavigate } from "react-router"
 import { useStore } from "@nanostores/react"
 import { useQueryClient } from "@tanstack/react-query"
-import { ServerIcon } from "lucide-react"
+import { ScanLineIcon, ServerIcon } from "lucide-react"
 import { useTranslation } from "react-i18next"
 import { NavigationButton } from "@/components/base/navigation-button"
 import { TokenEntryPage } from "@/app/token-entry"
@@ -27,8 +27,10 @@ import { StandalonePage } from "@/components/base/standalone-page"
 import { LatticeLoader } from "@/components/base/lattice-loader"
 import { ServerListLabel } from "@/components/server-list-label"
 import { ServerManagerDialog } from "@/components/server-manager-dialog"
+import { ServerQRScanner } from "@/components/server-qr-scanner"
 import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogTrigger } from "@/components/ui/dialog"
 import { getWorldTargetName } from "@/lib/api/world-transport"
 import { ServerConnection } from "@/lib/api/server-connection"
 import { RunningConversationsSync } from "@/lib/api/running-conversations-sync"
@@ -47,10 +49,12 @@ import {
   setActiveServerURL,
   takeTokenFromHash,
   upsertServer,
+  parseRemoteServerLink,
   parseServerInput,
   type ServerEntry,
 } from "@/lib/api/servers"
 import { getConversationListSearch, getServerPath } from "@/lib/paths"
+import { parseServerQRCode } from "@/lib/server-qr-scanner"
 import { invalidateConversations } from "@/lib/query/conversation"
 import { invalidateAfterReconnect } from "@/lib/query/invalidation"
 import type { ConversationWorkspaces } from "@/lib/workspace/conversation-workspaces"
@@ -625,13 +629,10 @@ function RemoteLinkInput({
   const selectServer = useSelectServer()
   const [value, setValue] = useState("")
   const [invalid, setInvalid] = useState(false)
+  const [scannerOpen, setScannerOpen] = useState(false)
   function connect() {
-    const p = parseServerInput(value)
-    if (
-      !p.ok ||
-      !p.worldTarget ||
-      (publicKey && publicKey !== p.worldTarget.public_key)
-    ) {
+    const p = parseRemoteServerLink(value, publicKey)
+    if (!p) {
       setInvalid(true)
       return
     }
@@ -655,17 +656,43 @@ function RemoteLinkInput({
       <label className="text-ui" htmlFor="paste-world-link">
         {t("connection.servers.pasteLink")}
       </label>
-      <Input
-        id="paste-world-link"
-        className="text-ui"
-        value={value}
-        onChange={(e) => {
-          setValue(e.target.value)
-          setInvalid(false)
-        }}
-        autoComplete="off"
-        type="password"
-      />
+      <div className="flex items-center gap-2">
+        <Input
+          id="paste-world-link"
+          className="text-ui"
+          value={value}
+          onChange={(e) => {
+            setValue(e.target.value)
+            setInvalid(false)
+          }}
+          autoComplete="off"
+          type="password"
+        />
+        <Dialog open={scannerOpen} onOpenChange={setScannerOpen}>
+          <DialogTrigger
+            render={
+              <Button type="button" variant="outline" className="text-ui" />
+            }
+          >
+            <ScanLineIcon data-icon="inline-start" />
+            {t("connection.servers.scan")}
+          </DialogTrigger>
+          <DialogContent className="max-h-[90dvh] overflow-y-auto">
+            {scannerOpen && (
+              <ServerQRScanner
+                onScan={(link) => {
+                  if (!parseServerQRCode(link)?.worldTarget) return false
+                  setValue(link.trim())
+                  setInvalid(false)
+                  setScannerOpen(false)
+                  return true
+                }}
+                onManualEntry={() => setScannerOpen(false)}
+              />
+            )}
+          </DialogContent>
+        </Dialog>
+      </div>
       {invalid && (
         <p role="alert" className="text-caption color-destructive">
           {t("worldSettings.invalidLink")}

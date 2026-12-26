@@ -4,6 +4,7 @@ import type {
   ProviderConfig,
   ProviderModelConfig,
 } from "./api/protocol.gen"
+import { sameDraftJSON } from "./draft-baseline"
 import { parseNumberUnit, type NumberUnitError } from "./number-unit"
 
 // ProviderModelDraft 保存容量和推理强度输入原文，未设置的可选字段沿用默认。
@@ -253,7 +254,11 @@ export function toProviderConfig(draft: ProviderDraft): ProviderConfig {
 export function isSameProviderDraft(a: ProviderDraft, b: ProviderDraft) {
   // 1. 只比较仍在列表的模型，保留非法输入和空白的差异。
   const comparable = (draft: ProviderDraft) => ({
-    ...draft,
+    id: draft.id,
+    protocol: draft.protocol,
+    baseURL: draft.baseURL,
+    apiKey: draft.apiKey,
+    headers: draft.headers,
     models: [...draft.models].sort(),
     modelAliases: draft.models
       .slice()
@@ -262,12 +267,31 @@ export function isSameProviderDraft(a: ProviderDraft, b: ProviderDraft) {
     modelConfigs: draft.models
       .slice()
       .sort()
-      .map((id) => [id, draft.modelConfigs[id]]),
+      .map((id) => {
+        const model = draft.modelConfigs[id]
+        return [
+          id,
+          {
+            display_name: model.display_name || undefined,
+            description: model.description || undefined,
+            upstream_model: model.upstream_model || undefined,
+            protocol: model.protocol || undefined,
+            context_window: model.context_window,
+            max_output_tokens: model.max_output_tokens,
+            thinking: model.thinking,
+            reasoning_efforts: model.reasoning_efforts,
+            default_reasoning_effort:
+              model.default_reasoning_effort || undefined,
+            merge_message_roles: model.merge_message_roles,
+            input: model.capabilities?.input,
+          },
+        ]
+      }),
     endpoints: Object.entries(draft.endpoints)
       .filter(([, value]) => value !== "")
       .sort(([a], [b]) => a.localeCompare(b)),
   })
-  return JSON.stringify(comparable(a)) === JSON.stringify(comparable(b))
+  return sameDraftJSON(comparable(a), comparable(b))
 }
 
 // 修改本地别名，未显式配置上游名时保留修改前实际请求的模型名。
@@ -407,4 +431,33 @@ export function getProviderIDIssue(
   )
     return "invalid"
   return existingIDs.includes(providerID) ? "duplicate" : undefined
+}
+
+// 从配置校验错误中读出引用缺失模型的 Agent 和模型名。
+export function getProviderAgentModelReference(error: unknown) {
+  if (!(error instanceof Error)) return undefined
+  const reference =
+    /(?:^|[\\/])([^\\/\r\n]+)\.ya?ml: (?:compact_model: )?model "([^"]+)" is not configured in provider "([^"]+)"$/.exec(
+      error.message
+    )
+  if (!reference) return undefined
+  const [, agent, alias, provider] = reference
+  return { agent, model: `${provider}/${alias}` }
+}
+
+// 只提交明确选择的默认模型，或让默认模型跟随其原有行的新别名。
+export function getProviderDefaultModelUpdate(
+  draft: ProviderDraft,
+  selectedID: string,
+  latestDefault: string
+) {
+  const providerID = draft.id.trim()
+  const explicit = selectedID && draft.modelAliases[selectedID]?.trim()
+  if (explicit) return { defaultModel: `${providerID}/${explicit}` }
+  const prefix = `${providerID}/`
+  if (!latestDefault.startsWith(prefix)) return {}
+  const defaultID = latestDefault.slice(prefix.length)
+  if (!draft.models.includes(defaultID)) return { removed: true }
+  const alias = draft.modelAliases[defaultID].trim()
+  return alias !== defaultID ? { defaultModel: `${providerID}/${alias}` } : {}
 }

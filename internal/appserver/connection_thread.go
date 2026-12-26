@@ -106,7 +106,7 @@ type connectionThread struct {
 	// reportedTokenUsage 是最近一次发出的用量，还没发过时为 nil。
 	reportedTokenUsage *codexThreadTokenUsage
 
-	// 以下四项是本轮的显示记录，每轮开始时清空。
+	// 以下是本轮的显示记录，每轮开始时清空。
 
 	// streamingItems 是本轮输出中各位置（ItemIndex）的显示记录。
 	streamingItems map[int]*threadItemDisplay
@@ -114,7 +114,9 @@ type connectionThread struct {
 	displayedItems map[defs.ItemID]*threadItemDisplay
 	// toolCallsByCallID 是本轮的 ToolCall，ToolResult 和工具进度据此找到调用。
 	toolCallsByCallID map[string]*defs.Item
-	// openReplies 是本轮已经 item/started、还没 item/completed 的回复和推理，按开始先后。
+	// modelCallsWithReply 记录已经出现助手回复的 Turn 和模型调用。
+	modelCallsWithReply map[turnModelCall]struct{}
+	// openReplies 是本轮待完成的回复和推理，按首次出现的顺序。
 	openReplies []openReply
 
 	// lastDisplayedOrdinal 是已经显示过的已保存 Item 的最大流水号，重新同步时只显示这之后的。
@@ -193,6 +195,7 @@ func (t *connectionThread) Run(ctx context.Context) (err error) {
 	t.streamingItems = make(map[int]*threadItemDisplay)
 	t.displayedItems = make(map[defs.ItemID]*threadItemDisplay)
 	t.toolCallsByCallID = make(map[string]*defs.Item)
+	t.modelCallsWithReply = make(map[turnModelCall]struct{})
 	t.clientUserMessageIDs = make(map[defs.ItemID]string)
 	clientOpt := runtimeclient.NewClientOpt(t.runtimeServer.URL, t.runtimeServer.Token)
 	clientOpt.Telemetry = t.telemetry
@@ -693,7 +696,9 @@ func (t *connectionThread) handleThreadResumeRequested(ctx context.Context, requ
 	for _, index := range slices.Sorted(maps.Keys(t.streamingItems)) {
 		display := t.streamingItems[index]
 		if display.isStarted && !display.isSaved && isStreamingReply(display.streamingItem) {
-			t.displayItem(ctx, display.streamingItem, &threadItemDisplay{messagePhase: display.messagePhase}, display.isCompleted)
+			t.displayItem(ctx, display.streamingItem, &threadItemDisplay{
+				itemID: display.itemID, messagePhase: display.messagePhase, followsModelReply: display.followsModelReply,
+			}, display.isCompleted)
 		}
 	}
 	// 4. 重新发送已报告的当前用量。
@@ -893,12 +898,12 @@ func (t *connectionThread) handleSessionSynced(ctx context.Context, event *runti
 		t.followStartActiveTurnID = t.activeTurnID
 		t.displaySavedRunningToolCalls(ctx)
 	}
-	// 5. 按位置登记生成中 Item，补发尚未显示的开始和累计内容。
+	// 5. 按位置登记未保存 Item，补发开始和累计内容，已结束的推理按完成处理。
 	for _, streaming := range event.StreamingItems {
 		display := t.ensureStreamingDisplay(streaming.ItemIndex)
 		display.streamingItem = streaming.Item.Clone()
 		t.displayedItems[streaming.Item.ID] = display
-		t.displayItem(ctx, streaming.Item, display, false)
+		t.displayItem(ctx, streaming.Item, display, isReasoningFinished(streaming.Item))
 	}
 }
 
@@ -910,9 +915,12 @@ func (t *connectionThread) displaySavedRunningToolCalls(ctx context.Context) {
 		telemetry.GetLogger(ctx).Warn("codex thread running tool calls not shown", "thread_id", t.threadID, "error", err)
 		return
 	}
-	// 2. 按结果配对，只保留 Ready 且没有结果的调用。
+	// 2. 登记已保存的助手回复，按结果配对工具调用。
 	resultsByCall := getToolResultsByCall(items)
 	for _, item := range items {
+		if isModelReply(item) {
+			t.modelCallsWithReply[turnModelCall{item.TurnID, item.ModelCallID}] = struct{}{}
+		}
 		if item.Kind != defs.ItemToolCall || item.ToolCall.Status != defs.ToolCallReady || resultsByCall[item] != nil {
 			continue
 		}
@@ -993,6 +1001,7 @@ func (t *connectionThread) switchActiveTurn(ctx context.Context, turnID defs.Tur
 	clear(t.streamingItems)
 	clear(t.displayedItems)
 	clear(t.toolCallsByCallID)
+	clear(t.modelCallsWithReply)
 	t.openReplies = nil
 	t.notify(ctx, "turn/started", codexTurnNotification{
 		ThreadID: t.threadID,
@@ -1004,7 +1013,7 @@ func (t *connectionThread) switchActiveTurn(ctx context.Context, turnID defs.Tur
 func (t *connectionThread) handleItemChanged(ctx context.Context, event *runtimeclient.ItemChanged) {
 	// 1. 需要时先切换到更新 Turn。
 	t.switchToNewerTurn(ctx, event.TurnID)
-	// 2. 开始、完成和中断保存 Item 的完整内容并补发显示；增量仅追加到已开始且未完成的记录，无 Item 的中断不显示。
+	// 2. 开始、完成和中断保存完整内容；增量按显示进度追加，暂缓开始的推理检查累计文字。
 	switch event.Type {
 	case agent.AgentEventItemStarted, agent.AgentEventItemCompleted, agent.AgentEventItemInterrupted:
 		if event.Item == nil {
@@ -1017,10 +1026,14 @@ func (t *connectionThread) handleItemChanged(ctx context.Context, event *runtime
 	case agent.AgentEventItemDelta:
 		// 已经完成的回复（工具调用开始前提前完成的）不再发增量。
 		display := t.streamingItems[event.ItemIndex]
-		if display == nil || !display.isStarted || display.isCompleted || event.Delta == nil {
+		if display == nil || display.isCompleted || event.Delta == nil || (!display.isStarted && !display.followsModelReply) {
 			return
 		}
 		agent.ApplyItemDelta(display.streamingItem, event.Delta)
+		if !display.isStarted {
+			t.displayItem(ctx, display.streamingItem, display, false)
+			return
+		}
 		t.sendItemDeltas(ctx, event.TurnID, display, event.Delta.Text, strings.Join(event.Delta.ReasoningSummary, ""), strings.Join(event.Delta.ReasoningContent, ""))
 	}
 }

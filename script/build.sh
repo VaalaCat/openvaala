@@ -9,7 +9,7 @@ usage() {
 
 默认构建当前工作区（包含未提交修改），目标为本机系统和架构；
 先用 pnpm 构建 www 页面，再打包进二进制。
-  --matrix          默认矩阵: linux,darwin × amd64,arm64
+  --matrix          默认矩阵: linux,darwin,windows × amd64,arm64
   --os LIST         系统，逗号分隔；覆盖默认系统列表
   --arch LIST       架构，逗号分隔；覆盖默认架构列表
   --branch REF      构建本地已有的分支、远端引用、tag 或 commit
@@ -29,8 +29,7 @@ usage() {
   script/build.sh --skip-frontend
 
 使用 CGO_ENABLED=0 交叉编译；Go 支持的目标不代表项目依赖也支持。
-当前项目包含 Unix 专用调用，Windows 暂不在默认矩阵中。
-输出文件为 openvaala-<系统>-<架构>（Windows 添加 .exe）。
+输出文件为 openvaala-<系统>-<架构> 和 openvaala-envd-<系统>-<架构>（Windows 添加 .exe）。
 EOF
 }
 
@@ -78,7 +77,7 @@ if ! "$skip_frontend"; then
   command -v pnpm >/dev/null || fail '找不到 pnpm 命令（只构建 Go 时使用 --skip-frontend）'
 fi
 if "$matrix"; then
-  os_list=${os_list:-linux,darwin}
+  os_list=${os_list:-linux,darwin,windows}
   arch_list=${arch_list:-amd64,arm64}
 else
   os_list=${os_list:-$(go env GOHOSTOS)}
@@ -151,14 +150,16 @@ if [[ -n "$source_ref" ]]; then
 fi
 for target_os in "${target_systems[@]}"; do
   for target_arch in "${target_architectures[@]}"; do
-    binary="$output_dir/openvaala-$target_os-$target_arch"
-    if [[ "$target_os" == windows ]]; then
-      binary+=.exe
-    fi
-    printf '构建 %s/%s → %s\n' "$target_os" "$target_arch" "$binary"
-    CGO_ENABLED=0 GOOS="$target_os" GOARCH="$target_arch" GOWORK="$build_workspace" \
-      go build -mod=readonly -trimpath -ldflags "-X github.com/VaalaCat/openvaala/pkg/defs.buildVersion=$version" \
-        -o "$binary" ./cmd/openvaala
+    for command_name in openvaala openvaala-envd; do
+      binary="$output_dir/$command_name-$target_os-$target_arch"
+      if [[ "$target_os" == windows ]]; then
+        binary+=.exe
+      fi
+      printf '构建 %s/%s → %s\n' "$target_os" "$target_arch" "$binary"
+      CGO_ENABLED=0 GOOS="$target_os" GOARCH="$target_arch" GOWORK="$build_workspace" \
+        go build -mod=readonly -trimpath -ldflags "-X github.com/VaalaCat/openvaala/pkg/defs.buildVersion=$version" \
+          -o "$binary" "./cmd/$command_name"
+    done
   done
 done
 printf '构建完成: %s\n' "$output_dir"

@@ -185,10 +185,12 @@ export function ListCommandsTool(props: ToolRendererProps) {
                 {getFirstLine(command.command ?? "")}
               </OverflowTooltip>
               <span className="flex shrink-0 items-center gap-2 text-ui">
-                <KnownValueLabel
-                  labelKeys={commandStatusKeys}
-                  value={command.status}
-                />
+                {command.status !== "disconnected" && (
+                  <KnownValueLabel
+                    labelKeys={commandStatusKeys}
+                    value={command.status}
+                  />
+                )}
                 {command.exit_code !== null && (
                   <span className="text-table">
                     {t("conversation.tool.command.exitCode", {
@@ -259,7 +261,7 @@ function CommandStatus({
               components={{ value: <span className="text-code" /> }}
             />
           ) : (
-            result.status !== "exited" && (
+            result.status !== "exited" && result.status !== "disconnected" && (
               <KnownValueLabel
                 labelKeys={commandStatusKeys}
                 value={result.status}

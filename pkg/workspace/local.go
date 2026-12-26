@@ -1,11 +1,11 @@
 package workspace
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"net"
@@ -14,18 +14,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
+	"strings"
 	"sync"
-	"syscall"
 	"time"
 
-	"github.com/creack/pty"
+	"github.com/VaalaCat/openvaala/pkg/defs"
 )
 
-// localOutputDrainTimeout 是 Bash 退出后等待输出读完的时限，超时后关闭输出读端。
-const localOutputDrainTimeout = time.Second
-
-// localWorkspaceImpl 是本机目录上的工作区：读取直接访问本机文件系统，写入经 os.Root 限制在根目录内，命令由真实 bash 执行。
+// localWorkspaceImpl 是本机目录上的工作区：读取直接访问本机文件系统，写入经 os.Root 限制在根目录内，命令在本机执行。
 type localWorkspaceImpl struct {
 	opt *LocalWorkspaceOpt
 }
@@ -38,6 +34,9 @@ type LocalWorkspaceOpt struct {
 	Environment []string
 	// DisableLocalExec 是否拒绝本机子进程和交互终端？
 	DisableLocalExec bool
+	Shell            string
+	// AllowedDirectory 非空时是限制文件访问的配置目录。
+	AllowedDirectory string
 }
 
 // NewLocalWorkspaceOpt 保存本机工作区根目录。
@@ -64,6 +63,14 @@ func NewLocalWorkspace(opt *LocalWorkspaceOpt) (Workspace, error) {
 	return &localWorkspaceImpl{opt: &cfg}, nil
 }
 
+// GetPathStyle 返回本机文件系统的路径写法。
+func (*localWorkspaceImpl) GetPathStyle() defs.PathStyle {
+	if os.PathSeparator == '\\' {
+		return defs.PathStyleWindows
+	}
+	return defs.PathStylePOSIX
+}
+
 // GetRootDirectory 返回本机工作区根目录。
 func (w *localWorkspaceImpl) GetRootDirectory() string {
 	// 1. 读取配置中的根目录。
@@ -81,11 +88,11 @@ func (w *localWorkspaceImpl) GetHomeDirectory(ctx context.Context) (string, erro
 
 // ReadFile 按偏移读取本机普通文件的一页内容。
 func (w *localWorkspaceImpl) ReadFile(ctx context.Context, path string, offset int64, limit int) (*FileContent, error) {
-	// 1. 检查取消，以非阻塞方式打开文件并检查普通文件类型。
+	// 1. 检查取消，打开文件并检查普通文件类型。
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	file, err := w.openRead(path, os.O_RDONLY|localNonblock)
 	if err != nil {
 		return nil, err
 	}
@@ -121,7 +128,7 @@ func (w *localWorkspaceImpl) OpenFileReader(ctx context.Context, path string) (i
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	file, err := os.Open(getAbsolutePath(w.opt.RootDirectory, path))
+	file, err := w.openRead(path, os.O_RDONLY)
 	if err != nil {
 		return nil, err
 	}
@@ -133,6 +140,25 @@ func (w *localWorkspaceImpl) CreateFileWriter(ctx context.Context, path string, 
 	// 1. 检查取消，展开路径并创建父目录，再创建或覆盖目标文件。
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if w.opt.AllowedDirectory != "" {
+		root, target, err := w.openRoot(path)
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		if err = root.MkdirAll(filepath.Dir(target), 0755); err != nil {
+			return nil, err
+		}
+		file, err := root.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode.Perm())
+		if err != nil {
+			return nil, err
+		}
+		if err = file.Chmod(mode.Perm()); err != nil {
+			file.Close()
+			return nil, err
+		}
+		return file, nil
 	}
 	target := getAbsolutePath(w.opt.RootDirectory, path)
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
@@ -161,7 +187,7 @@ func (w *localWorkspaceImpl) AppendFile(ctx context.Context, path string, offset
 		return 0, false, err
 	}
 	defer root.Close()
-	flags := os.O_WRONLY | syscall.O_NONBLOCK
+	flags := os.O_WRONLY | localNonblock
 	if offset == 0 {
 		if err := root.MkdirAll(filepath.Dir(relative), 0o755); err != nil {
 			return 0, false, err
@@ -191,7 +217,7 @@ func (w *localWorkspaceImpl) RenameFile(ctx context.Context, path, destination s
 		return err
 	}
 	defer root.Close()
-	to, err := getRelativePath(w.opt.RootDirectory, destination)
+	to, err := w.relativePath(destination)
 	if err != nil {
 		return err
 	}
@@ -203,6 +229,22 @@ func (w *localWorkspaceImpl) GetMetadata(ctx context.Context, path string, follo
 	// 1. 检查取消，选择 Stat 或 Lstat 并转换元数据。
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if w.opt.AllowedDirectory != "" {
+		root, name, err := w.openRoot(path)
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		stat := root.Lstat
+		if followSymlinks {
+			stat = root.Stat
+		}
+		info, err := stat(name)
+		if err != nil {
+			return nil, err
+		}
+		return newFileMetadata(info), nil
 	}
 	stat := os.Lstat
 	if followSymlinks {
@@ -220,6 +262,18 @@ func (w *localWorkspaceImpl) ReadDirectory(ctx context.Context, path string) ([]
 	// 1. 检查取消，读取目录并转换条目。
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if w.opt.AllowedDirectory != "" {
+		root, name, err := w.openRoot(path)
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(name))
+		if err != nil {
+			return nil, err
+		}
+		return newDirectoryEntries(entries), nil
 	}
 	entries, err := os.ReadDir(path)
 	if err != nil {
@@ -259,71 +313,6 @@ func (w *localWorkspaceImpl) Remove(ctx context.Context, path string) error {
 	return syncDirectory(root, filepath.Dir(relative))
 }
 
-// StartProcess 启动独立进程组中的本机 bash 命令，接入输入输出。
-func (w *localWorkspaceImpl) StartProcess(ctx context.Context, request *ProcessRequest) (Process, error) {
-	// 1. 检查取消、TTY 输入和工作目录。
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if w.opt.DisableLocalExec {
-		return nil, errors.New("local process execution is disabled on this device")
-	}
-	if request.TTY && request.Stdin != nil {
-		return nil, ErrTTYStdinUnsupported
-	}
-	if info, err := os.Stat(request.Directory); err != nil || !info.IsDir() {
-		return nil, fmt.Errorf("process directory %s is not a directory", request.Directory)
-	}
-	// 2. 创建 bash 命令，设置工作目录及环境，TTY 时启动 24×80 的终端。
-	command := exec.Command("bash", "-c", request.Command)
-	command.Dir = request.Directory
-	command.Env = w.opt.Environment // nil 时 exec 继承当前进程的环境
-	process := &localProcessImpl{command: command}
-	if request.TTY {
-		// TTY 在新会话启动 bash，输入接 PTY，输出从 PTY master 复制；环境里声明 256 色和真彩色，重复变量以后者为准。
-		if command.Env == nil {
-			command.Env = os.Environ()
-		}
-		command.Env = append(slices.Clone(command.Env), "TERM=xterm-256color", "COLORTERM=truecolor")
-		terminal, err := pty.StartWithSize(command, getTerminalSize(request.Rows, request.Cols))
-		if err != nil {
-			return nil, err
-		}
-		if process.terminal, err = newPollableTerminal(terminal); err != nil {
-			_ = process.Terminate()
-			_ = command.Wait()
-			return nil, err
-		}
-		process.copyOutput(process.terminal, request.Stdout)
-		return process, nil
-	}
-	// 3. 非 TTY 设置独立进程组，用管道分别复制 stdout 和 stderr。
-	command.Stdin = request.Stdin
-	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	stdout, stdoutWriter, err := os.Pipe()
-	if err != nil {
-		return nil, err
-	}
-	stderr, stderrWriter, err := os.Pipe()
-	if err != nil {
-		closeFiles(stdout, stdoutWriter)
-		return nil, err
-	}
-	command.Stdout = stdoutWriter
-	command.Stderr = stderrWriter
-	err = command.Start()
-	closeFiles(stdoutWriter, stderrWriter)
-	if err != nil {
-		closeFiles(stdout, stderr)
-		return nil, err
-	}
-	process.stdoutReader = stdout
-	process.stderrReader = stderr
-	process.copyOutput(stdout, request.Stdout)
-	process.copyOutput(stderr, request.Stderr)
-	return process, nil
-}
-
 // Dial 从本机建立网络连接。
 func (w *localWorkspaceImpl) Dial(ctx context.Context, network, address string) (net.Conn, error) {
 	// 1. 使用 ctx 拨号指定网络和地址。
@@ -339,11 +328,11 @@ func (w *localWorkspaceImpl) GetHTTPProxy(request *http.Request) (*url.URL, erro
 // openRoot 打开工作区根目录并解析目标相对路径。
 func (w *localWorkspaceImpl) openRoot(path string) (*os.Root, string, error) {
 	// 1. 检查相对路径，越界时返回错误，否则打开 os.Root。
-	relative, err := getRelativePath(w.opt.RootDirectory, path)
+	relative, err := w.relativePath(path)
 	if err != nil {
 		return nil, "", err
 	}
-	root, err := os.OpenRoot(w.opt.RootDirectory)
+	root, err := os.OpenRoot(cmp.Or(w.opt.AllowedDirectory, w.opt.RootDirectory))
 	if err != nil {
 		return nil, "", err
 	}
@@ -382,110 +371,117 @@ func writeFileAtomically(root *os.Root, relative string, content []byte, mode fs
 	return syncDirectory(root, directory)
 }
 
-// syncDirectory 同步并关闭目录句柄。
-func syncDirectory(root *os.Root, directory string) error {
-	// 1. 按目录打开目标，调用 Sync 并合并关闭错误。
-	handle, err := root.OpenFile(directory, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_DIRECTORY, 0)
-	if err != nil {
-		return err
-	}
-	return errors.Join(handle.Sync(), handle.Close())
-}
-
-// localProcessImpl 保存本机 Bash 进程、输出读端和复制任务。
-type localProcessImpl struct {
-	command *exec.Cmd
-	// terminal 是 TTY 命令的 PTY master，非 TTY 时为 nil：WriteTerminalInput 写它，输出复制任务读它并在复制结束后关闭。
-	// Linux 上它由运行时轮询，关闭会打断程序没读走的写入。
-	terminal *os.File
-	// 非 TTY 命令的输出读端由复制任务在退出时关闭，Wait 也可在排空超时时关闭。
-	stdoutReader *os.File
-	stderrReader *os.File
-	outputCopies sync.WaitGroup
-}
-
-// Wait 等待本机命令结束并返回退出结果。
-func (p *localProcessImpl) Wait() (int, error) {
-	// 1. 等待命令退出，结束进程组里还在运行的进程（失败不影响退出码），再等待输出复制结束。
-	err := p.command.Wait()
-	_ = p.Terminate()
-	p.waitOutputCopies()
-	// 2. 返回 bash 退出码；未取得进程退出状态时返回错误。
-	var exitError *exec.ExitError
-	if err != nil && !errors.As(err, &exitError) {
-		return -1, err
-	}
-	return p.command.ProcessState.ExitCode(), nil
-}
-
-// waitOutputCopies 限时排空本机命令的输出，超时后关闭输出读端。
-func (p *localProcessImpl) waitOutputCopies() {
-	// 1. 等待复制任务读完已有输出。
-	copied := make(chan struct{})
-	go func() {
-		p.outputCopies.Wait()
-		close(copied)
-	}()
-	select {
-	case <-copied:
-		return
-	case <-time.After(localOutputDrainTimeout):
-	}
-	// 2. 超时后关闭 PTY master 或管道读端，非 TTY 命令等复制任务退出。
-	if p.terminal != nil {
-		_ = p.terminal.Close()
-		return
-	}
-	closeFiles(p.stdoutReader, p.stderrReader)
-	<-copied
-}
-
-// Terminate 结束本机命令的整个进程组。
-func (p *localProcessImpl) Terminate() error {
-	// 1. 按负 PID 发送 SIGKILL，进程组已不存在的 ESRCH 错误按成功处理。
-	err := syscall.Kill(-p.command.Process.Pid, syscall.SIGKILL)
-	if errors.Is(err, syscall.ESRCH) {
-		return nil
-	}
-	return err
-}
-
-// Close 结束本机命令的进程组。
-func (p *localProcessImpl) Close() error {
-	// 1. 调用 Terminate。
-	return p.Terminate()
-}
-
-// ResizeTerminal 修改本机 TTY 命令的终端行列数。
-func (p *localProcessImpl) ResizeTerminal(rows, cols uint16) error {
-	// 1. 非 TTY 返回错误；否则在 PTY master 上设置新尺寸，内核向前台进程组发送 SIGWINCH；master 已关闭时返回错误。
-	if p.terminal == nil {
-		return ErrTTYInputUnsupported
-	}
-	return setTerminalSize(p.terminal, getTerminalSize(rows, cols))
-}
-
-// WriteTerminalInput 写入本机命令的 TTY 终端。
-func (p *localProcessImpl) WriteTerminalInput(data []byte) (int, error) {
-	// 1. 非 TTY 返回错误；否则写入 PTY master，写满缓冲时等待读取，Linux 终端关闭后写入返回错误。
-	if p.terminal == nil {
-		return 0, ErrTTYInputUnsupported
-	}
-	return p.terminal.Write(data)
-}
-
-// copyOutput 后台复制本机命令的输出。
-func (p *localProcessImpl) copyOutput(reader *os.File, writer io.Writer) {
-	// 1. 选择输出 writer，启动复制任务并登记等待，复制结束后关闭读取端。
-	writer = getOutputWriter(writer)
-	p.outputCopies.Go(func() {
-		defer reader.Close()
-		_, _ = io.Copy(writer, reader)
-	})
-}
-
 // Close 不持有需要释放的资源，总是返回 nil。
 func (w *localWorkspaceImpl) Close() error {
 	// 1. 返回 nil。
 	return nil
+}
+
+// lookUpLocalProgram 按进程工作目录和有效 PATH 解析可执行文件。
+func lookUpLocalProgram(program, directory string, environment []string) (string, error) {
+	// 1. 显式路径相对命令的工作目录解析。
+	if filepath.Base(program) != program || filepath.VolumeName(program) != "" {
+		return exec.LookPath(getAbsolutePath(directory, program))
+	}
+	// 2. 查找进程环境里最后设置的 PATH；未设置时沿用宿主 PATH。
+	for i := len(environment) - 1; i >= 0; i-- {
+		key, value, _ := strings.Cut(environment[i], "=")
+		if key != "PATH" && !(os.PathSeparator == '\\' && strings.EqualFold(key, "PATH")) {
+			continue
+		}
+		for _, entry := range filepath.SplitList(value) {
+			if !filepath.IsAbs(entry) {
+				continue
+			}
+			if found, err := exec.LookPath(filepath.Join(entry, program)); err == nil {
+				return found, nil
+			} else if errors.Is(err, fs.ErrPermission) {
+				return "", err
+			}
+		}
+		return "", &exec.Error{Name: program, Err: exec.ErrNotFound}
+	}
+	return exec.LookPath(program)
+}
+
+// relativePath 解析根内路径。受限请求只接受不含父目录段的相对路径。
+func (w *localWorkspaceImpl) relativePath(name string) (string, error) {
+	if w.opt.AllowedDirectory == "" {
+		return getRelativePath(w.opt.RootDirectory, name)
+	}
+	root := cmp.Or(w.opt.AllowedDirectory, w.opt.RootDirectory)
+	if filepath.IsAbs(name) {
+		return getRelativePath(root, name)
+	}
+	if !filepath.IsLocal(name) {
+		return "", ErrOutsideWorkspace
+	}
+	for _, part := range strings.Split(filepath.ToSlash(name), "/") {
+		if part == ".." {
+			return "", ErrOutsideWorkspace
+		}
+	}
+	return getRelativePath(root, filepath.Join(w.opt.RootDirectory, name))
+}
+
+// openRead 打开本机文件，受限时仅从 os.Root 打开。
+func (w *localWorkspaceImpl) openRead(name string, flags int) (*os.File, error) {
+	if w.opt.AllowedDirectory == "" {
+		return os.OpenFile(getAbsolutePath(w.opt.RootDirectory, name), flags, 0)
+	}
+	root, path, err := w.openRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.OpenFile(path, flags, 0)
+}
+
+// localOutput 只在子进程退出后读管道时计空闲时间。
+type localOutput struct {
+	file      *os.File
+	mu        sync.Mutex
+	isReading bool
+	hasExited bool
+	timer     *time.Timer
+}
+
+func (o *localOutput) armReadTimeout() {
+	var timer *time.Timer
+	timer = time.AfterFunc(time.Second, func() {
+		o.mu.Lock()
+		expired := o.timer == timer
+		o.mu.Unlock()
+		if expired {
+			_ = o.file.Close()
+		}
+	})
+	o.timer = timer
+}
+
+func (o *localOutput) Read(data []byte) (int, error) {
+	o.mu.Lock()
+	o.isReading = true
+	if o.hasExited {
+		o.armReadTimeout()
+	}
+	o.mu.Unlock()
+	n, err := o.file.Read(data)
+	o.mu.Lock()
+	o.isReading = false
+	if o.timer != nil {
+		o.timer.Stop()
+		o.timer = nil
+	}
+	o.mu.Unlock()
+	return n, err
+}
+
+func (o *localOutput) finishProcess() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.hasExited = true
+	if o.isReading {
+		o.armReadTimeout()
+	}
 }

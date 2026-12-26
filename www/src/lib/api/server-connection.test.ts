@@ -2,6 +2,11 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { RpcError } from "../rpc-error"
 import { formatRpcLogJsonl } from "../rpc-log"
+import {
+  decodeMuxFrame,
+  encodeDesktopStream,
+  MaxDesktopStreamPayload,
+} from "./mux"
 import { ProtocolVersion } from "./protocol.gen"
 import {
   ServerConnection,
@@ -21,6 +26,7 @@ class FakeWebSocket implements WebSocketLike {
   onclose: WebSocketLike["onclose"] = null
   bufferedAmount = 0
   readonly sent: string[] = []
+  readonly binary: Uint8Array<ArrayBuffer>[] = []
   isClosed = false
   readonly url: string
   readonly worldTarget?: WorldTarget
@@ -28,8 +34,9 @@ class FakeWebSocket implements WebSocketLike {
     this.url = url
     this.worldTarget = worldTarget
   }
-  send(data: string) {
-    this.sent.push(data)
+  send(data: string | Uint8Array<ArrayBuffer>) {
+    if (typeof data === "string") this.sent.push(data)
+    else this.binary.push(data)
   }
   close() {
     this.drop()
@@ -295,6 +302,73 @@ for (const transport of ["direct", "world"] as const) {
     }
   })
 }
+
+test("desktop bytes survive relay messages and reconnect", async () => {
+  const harness = createHarness()
+  const { connection } = harness
+  const { socket, stop } = await start(harness)
+  try {
+    const received: unknown[] = []
+    const bytes = Uint8Array.of(0xff, 0, 1)
+    const stream_id = 7
+    const frame = encodeDesktopStream(stream_id, bytes)
+    const error = {
+      code: "envd_missing",
+      message: "install envd",
+      install_command: "install example",
+    }
+    const close = { method: "desktop/closed", params: { stream_id, error } }
+    connection.listenServer((event) => received.push(event))
+    connection.listenDesktopBytes((id, data) => received.push([id, data]))
+    const attach = (ws: FakeWebSocket) => {
+      const attached = connection.call(
+        "desktop/attach",
+        { executor_id: "local", protocol_version: 1 },
+        (result) => received.push(result)
+      )
+      ws.receive({
+        id: ws.getSentFrame(ws.sent.length - 1).id,
+        result: { stream_id },
+      })
+      return attached
+    }
+    const attached = attach(socket)
+    const incoming = socket.onmessage!
+    incoming(new MessageEvent("message", { data: frame.buffer }))
+    // 接入 Promise 未恢复前，首段字节和关闭通知均已登记和分发。
+    socket.receive(close)
+    incoming(new MessageEvent("message", { data: frame.buffer }))
+    assert.deepEqual(received, [{ stream_id }, [stream_id, bytes], close])
+    assert.deepEqual(await attached, { stream_id })
+    connection.sendDesktop(stream_id, bytes)
+    assert.equal(socket.binary.length, 0)
+
+    socket.drop()
+    await settle()
+    harness.fireReconnectTimer()
+    const next = await connect(harness)
+    await attach(next)
+    incoming(new MessageEvent("message", { data: JSON.stringify(close) }))
+    incoming(new MessageEvent("message", { data: frame.buffer }))
+    next.onmessage!(
+      new MessageEvent("message", {
+        data: Uint8Array.of(0, ...frame).subarray(1),
+      })
+    )
+    assert.deepEqual(received.slice(3), [{ stream_id }, [stream_id, bytes]])
+    const large = new Uint8Array(MaxDesktopStreamPayload + 2).fill(255)
+    connection.sendDesktop(stream_id, large)
+    assert.deepEqual(
+      next.binary.map((data) => decodeMuxFrame(data)?.payload),
+      [
+        large.subarray(0, MaxDesktopStreamPayload),
+        large.subarray(MaxDesktopStreamPayload),
+      ]
+    )
+  } finally {
+    stop()
+  }
+})
 
 test("publishes an authenticated World route only while the RPC connection is initialized", async (t) => {
   let finishDiscovery!: (response: Response) => void
@@ -1014,6 +1088,39 @@ test("含凭据的响应只在 RPC 日志保留元数据", async (t) => {
         formatRpcLogJsonl(frames).includes("plaintext-invite"),
         false
       )
+    })
+  }
+})
+
+test("RPC log omits VNC passwords without changing the wire payload", async (t) => {
+  const password = "desktop-private"
+  const desktop = { vnc_address: "127.0.0.1:5900", vnc_password: password }
+  const executor = { id: "desktop", kind: "ssh", desktop } as const
+  for (const { method, params, result } of [
+    { method: "executor/set", params: { executor }, result: {} },
+    { method: "executor/setLocalDesktop", params: { desktop }, result: {} },
+    {
+      method: "executor/config/list",
+      params: {},
+      result: { executors: [executor], local_desktop: desktop },
+    },
+  ] as const) {
+    await t.test(method, async () => {
+      const harness = createHarness()
+      const { socket } = await start(harness)
+      const settings = harness.connection.call(method, params)
+      const request = socket.getSentFrame(socket.sent.length - 1)
+      assert.deepEqual(request.params, params)
+      socket.receive({ id: request.id, result })
+      assert.deepEqual(await settings, result)
+      const frames = harness.connection.$rpcLog.get()
+      const sensitiveFrame = frames.at(
+        method === "executor/config/list" ? -1 : -2
+      )
+      assert.equal(sensitiveFrame?.method, method)
+      assert.equal(sensitiveFrame.payload, undefined)
+      assert.equal(JSON.stringify(frames).includes(password), false)
+      assert.equal(formatRpcLogJsonl(frames).includes(password), false)
     })
   }
 })

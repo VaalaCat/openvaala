@@ -143,8 +143,10 @@ function NewConversationDraft({
     forkSource?.conversation ?? forkRecord.data?.conversation
   const isReady = !forkFrom || !!sourceConversation
   const sourceSettings = sourceConversation?.executor_settings
-  const executorList = (executors.data?.executors ?? []).filter((executor) =>
-    isExecutorAvailable(sourceSettings, executor.id)
+  const executorList = (executors.data?.executors ?? []).filter(
+    (executor) =>
+      executor.status !== "never_connected" &&
+      isExecutorAvailable(sourceSettings, executor.id)
   )
   const prefilledModel = forkFrom
     ? (routeState?.forkModel ?? getForkSourceModel(forkSource?.root_session))
@@ -411,9 +413,7 @@ function NewConversationDraft({
       <SelectTrigger
         id={serverFieldID}
         aria-label={t("conversationList.newServer")}
-        className={
-          isMobile ? "w-full min-w-0" : "max-w-1/3 min-w-0"
-        }
+        className={isMobile ? "w-full min-w-0" : "max-w-1/3 min-w-0"}
       >
         <SelectValue className="min-w-0">
           <ServerIcon aria-hidden />

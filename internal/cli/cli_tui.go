@@ -11,6 +11,7 @@ import (
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/internal/tui"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )
@@ -79,7 +80,7 @@ func runTUIClient(ctx context.Context, args *AppArgs, tel *telemetry.Telemetry, 
 	if connection.IsFromOtherExecutable {
 		opt.StartupNotice = runtimeServerExecutableChangedNotice
 	}
-	opt.ServerURL = runtimeclient.RedactURL(connection.URL)
+	opt.ServerURL = worldpeer.RedactURL(connection.URL)
 	opt.ServerSource = string(connection.Source)
 	// 状态面板按 t 时显示带 token 的连接地址。
 	opt.ConnectURL = getConnectURL(connection.URL, connection.Token)

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 
 	"github.com/VaalaCat/openvaala/pkg/agent"
@@ -16,9 +15,10 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/externalagent"
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
+	"github.com/VaalaCat/openvaala/pkg/workspace"
 )
 
-// getExternalAgentProbe 定位定义、Executor 与缓存键，不打开工作区或连接后端。
+// getExternalAgentProbe 定位定义、Executor 与缓存键，不启动外部代理。
 func (d *runtimeDefinitions) getExternalAgentProbe(ctx context.Context, location ExternalAgentLocation, cid defs.ConversationID) (externalAgentProbe, error) {
 	var p externalAgentProbe
 	index := slices.IndexFunc(d.conversationDefinitions.Agents, func(a *agent.AgentDefinition) bool { return a.Name == location.AgentName })
@@ -47,8 +47,11 @@ func (d *runtimeDefinitions) getExternalAgentProbe(ctx context.Context, location
 		location.ExecutorID = def.ID
 		if location.Cwd == "" {
 			location.Cwd = def.WorkspaceDirectory
-		} else if !filepath.IsAbs(location.Cwd) {
-			location.Cwd = filepath.Join(def.WorkspaceDirectory, location.Cwd)
+		} else {
+			style := def.GetPathStyle()
+			if !workspace.IsAbsolutePath(style, location.Cwd) {
+				location.Cwd = workspace.JoinPath(style, def.WorkspaceDirectory, location.Cwd)
+			}
 		}
 		p = externalAgentProbe{ExternalAgentLocation: location, provider: provider, agentType: definition.Type, executor: e}
 		return p, nil

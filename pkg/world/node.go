@@ -21,6 +21,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -29,7 +30,7 @@ import (
 
 // WorldRPCServer 接受节点已完成握手的 RPC 通道。
 type WorldRPCServer interface {
-	ServeWorldRPC(ctx context.Context, conn SecureChannel) error
+	ServeWorldRPC(ctx context.Context, conn worldpeer.SecureChannel) error
 }
 
 // WorldNode 把本机对话接入联邦通讯录和端到端消息通道。
@@ -57,7 +58,7 @@ type WorldNode interface {
 }
 
 type worldNodeImpl struct {
-	peerDialer        PeerDialer
+	peerDialer        worldpeer.PeerDialer
 	opt               WorldNodeOpt
 	address           Address
 	events            chan nodeEvent
@@ -90,7 +91,7 @@ type worldNodeImpl struct {
 // WorldNodeOpt 保存本机身份、通告目标、控制面地址与独立记录库。
 type WorldNodeOpt struct {
 	Records                 storage.RecordStorage
-	Identity                NodeIdentity
+	Identity                worldpeer.NodeIdentity
 	NodeName                string
 	Domain                  string
 	ServerURL               string
@@ -107,7 +108,7 @@ type WorldNodeOpt struct {
 }
 
 // NewWorldNodeOpt 设置节点的必需依赖。
-func NewWorldNodeOpt(records storage.RecordStorage, identity NodeIdentity, nodeName, domain, serverURL string) *WorldNodeOpt {
+func NewWorldNodeOpt(records storage.RecordStorage, identity worldpeer.NodeIdentity, nodeName, domain, serverURL string) *WorldNodeOpt {
 	// 1. 保存地址和持久身份。
 	return &WorldNodeOpt{
 		Records:   records,
@@ -124,20 +125,20 @@ func NewWorldNode(opt *WorldNodeOpt) (WorldNode, error) {
 	if opt == nil || opt.Records == nil {
 		return nil, errors.New("world node requires record storage")
 	}
-	if _, err := opt.Identity.validateKeys(); err != nil {
+	if _, err := opt.Identity.ValidateKeys(); err != nil {
 		return nil, err
 	}
 	address := Address{Node: opt.NodeName, Domain: opt.Domain}
-	if !nodeOrTargetPattern.MatchString(address.Node) || !worldprotocol.IsValidDomain(address.Domain) {
+	if !worldpeer.IsValidNodeOrTargetName(address.Node) || !worldprotocol.IsValidDomain(address.Domain) {
 		return nil, ErrInvalidWorldAddress
 	}
 
 	config := *opt
-	config.WebURL = SelectRemoteAccessPage(opt.WebURL, opt.Relays, opt.DirectURLs)
+	config.WebURL = worldpeer.SelectRemoteAccessPage(opt.WebURL, opt.Relays, opt.DirectURLs)
 	config.Relays = nil
 	homeIsPublicEntry := false
 	for i, base := range append([]string{opt.ServerURL}, opt.Relays...) {
-		endpoint, err := GetWorldSocketURL(base, "")
+		endpoint, err := worldpeer.GetWorldSocketURL(base, "")
 		if err != nil {
 			return nil, err
 		}
@@ -320,7 +321,7 @@ func (n *worldNodeImpl) handleNodeEvent(ctx context.Context, event nodeEvent) er
 		n.tasks.Go(func() {
 			handshake, cancel := context.WithTimeout(ctx, n.opt.inboundHandshakeTimeout)
 			defer cancel()
-			accepted, err := AcceptSecureChannel(handshake, e.transport, n.opt.Identity)
+			accepted, err := worldpeer.AcceptSecureChannel(handshake, e.transport, n.opt.Identity)
 			if err == nil {
 				n.handleAcceptedPeer(ctx, handshake, accepted)
 			}
@@ -329,7 +330,7 @@ func (n *worldNodeImpl) handleNodeEvent(ctx context.Context, event nodeEvent) er
 		n.tasks.Go(func() {
 			handshake, cancel := context.WithTimeout(ctx, n.opt.inboundHandshakeTimeout)
 			defer cancel()
-			accepted, err := AcceptRelayChannel(handshake, e.AcceptURL, n.opt.Identity)
+			accepted, err := worldpeer.AcceptRelayChannel(handshake, e.AcceptURL, n.opt.Identity)
 			if err == nil {
 				n.handleAcceptedPeer(ctx, handshake, accepted)
 			}
@@ -519,12 +520,12 @@ func RegisterDirectRoutes(router gin.IRouter, node WorldNode, domain interface{ 
 		return
 	}
 	router.GET("/world/v1/direct", func(c *gin.Context) {
-		purpose := ChannelPurpose(c.Query("purpose"))
-		if purpose == ChannelPurposeDomain && domain != nil {
+		purpose := worldpeer.ChannelPurpose(c.Query("purpose"))
+		if purpose == worldpeer.ChannelPurposeDomain && domain != nil {
 			domain.ServeDomainDirect(c)
 			return
 		}
-		if node == nil || (purpose != ChannelPurposeWorld && purpose != ChannelPurposeRPC) {
+		if node == nil || (purpose != worldpeer.ChannelPurposeWorld && purpose != worldpeer.ChannelPurposeRPC) {
 			c.Status(http.StatusNotFound)
 			return
 		}
@@ -543,7 +544,7 @@ func (n *worldNodeImpl) ServeNodeDirect(c *gin.Context) {
 		return
 	}
 	socket.SetReadLimit(worldprotocol.ChannelFrameLimit)
-	transport := &directFrameTransport{socket}
+	transport := &worldpeer.WebSocketFrames{Conn: socket}
 	if !n.post(c.Request.Context(), directAccepted{transport}) {
 		transport.Close()
 	}
@@ -573,7 +574,7 @@ func (n *worldNodeImpl) dialPeer(ctx context.Context, to Address) *peerChannel {
 	link := n.newChannel(ctx, to, peer.SignPublic)
 	n.tasks.Go(func() {
 		key, entries := peer.SignPublic, peer.Entries
-		var channel SecureChannel
+		var channel worldpeer.SecureChannel
 		var err error
 		if to.Domain != n.address.Domain {
 			var member worldprotocol.DomainMember
@@ -581,7 +582,7 @@ func (n *worldNodeImpl) dialPeer(ctx context.Context, to Address) *peerChannel {
 			key, entries = member.PublicKey, member.Entries
 		}
 		if err == nil {
-			channel, _, err = n.peerDialer.DialPeer(link.ctx, RemoteAccessTarget{Name: to.NodeAddress(), PublicKey: key, Entries: entries}, &n.opt.Identity, ChannelPurposeWorld)
+			channel, _, err = n.peerDialer.DialPeer(link.ctx, worldpeer.RemoteAccessTarget{Name: to.NodeAddress(), PublicKey: key, Entries: entries}, &n.opt.Identity, worldpeer.ChannelPurposeWorld)
 		}
 		if !n.post(link.ctx, channelNegotiated{link: link, secure: channel, peerKey: key, err: err}) && channel != nil {
 			channel.Close()
@@ -646,7 +647,7 @@ func (n *worldNodeImpl) queueMessage(ctx context.Context, msg wireMessage, link 
 }
 
 func (n *worldNodeImpl) writeNext(link *peerChannel) {
-	// 1. 每次只在同一个 SecureChannel 上启动一次写操作。
+	// 1. 每次只在同一个 worldpeer.SecureChannel 上启动一次写操作。
 	if link.secure == nil || link.writing || len(link.outbound) == 0 {
 		return
 	}
@@ -848,8 +849,8 @@ func (n *worldNodeImpl) receiveMessage(ctx context.Context, link *peerChannel, m
 		return n.dropChannel(ctx, link, nil)
 	}
 	if msg.MessageID == "" || msg.To.NodeAddress() != n.address.NodeAddress() ||
-		msg.From.NodeAddress() != link.peer.NodeAddress() || !nodeOrTargetPattern.MatchString(msg.From.Node) || !worldprotocol.IsValidDomain(msg.From.Domain) ||
-		(msg.From.Target != "" && !nodeOrTargetPattern.MatchString(msg.From.Target)) {
+		msg.From.NodeAddress() != link.peer.NodeAddress() || !worldpeer.IsValidNodeOrTargetName(msg.From.Node) || !worldprotocol.IsValidDomain(msg.From.Domain) ||
+		(msg.From.Target != "" && !worldpeer.IsValidNodeOrTargetName(msg.From.Target)) {
 		return n.dropChannel(ctx, link, nil)
 	}
 	if len(msg.Body) > maxWorldMessageBodyBytes {
@@ -1420,13 +1421,13 @@ func (n *worldNodeImpl) handleClient(ctx context.Context, req clientRequested) c
 			Connected: n.control != nil, RelayAttachments: n.getRelayStatus(), PendingOutboxCount: len(pending),
 		}
 		if n.rpc != nil {
-			target := RemoteAccessTarget{Token: req.token, Name: n.opt.RemoteAccessName, Node: n.address.Node, Domain: n.address.Domain, PublicKey: n.opt.Identity.SignPublic, Entries: worldprotocol.PeerEntries{DirectURLs: n.opt.DirectURLs, Relays: n.opt.Relays}}
-			link, err := FormatRemoteAccessURL(n.opt.WebURL, target)
+			target := worldpeer.RemoteAccessTarget{Token: req.token, Name: n.opt.RemoteAccessName, Node: n.address.Node, Domain: n.address.Domain, PublicKey: n.opt.Identity.SignPublic, Entries: worldprotocol.PeerEntries{DirectURLs: n.opt.DirectURLs, Relays: n.opt.Relays}}
+			link, err := worldpeer.FormatRemoteAccessURL(n.opt.WebURL, target)
 			if err != nil {
 				return clientResult{err: err}
 			}
 			status.RemoteAccessURL = link
-			status.RemoteAccessLocalOnly = IsLocalPageURL(link)
+			status.RemoteAccessLocalOnly = worldpeer.IsLocalPageURL(link)
 			status.RemoteAccessRelays = status.RelayAttachments
 			if !n.homeIsPublicEntry {
 				status.RemoteAccessRelays = status.RemoteAccessRelays[1:]
@@ -1645,27 +1646,10 @@ func writeControl(ctx context.Context, socket *websocket.Conn, kind string, valu
 	})
 }
 
-func (t *directFrameTransport) ReadFrame(ctx context.Context) ([]byte, error) {
-	// 1. 只接收二进制帧。
-	kind, data, err := t.socket.Read(ctx)
-	if err == nil && kind != websocket.MessageBinary {
-		return nil, errors.New("expected binary world frame")
-	}
-	return data, err
-}
-func (t *directFrameTransport) WriteFrame(ctx context.Context, frame []byte) error {
-	// 1. 写入完整二进制帧。
-	return t.socket.Write(ctx, websocket.MessageBinary, frame)
-}
-func (t *directFrameTransport) Close() error {
-	// 1. 立即唤醒阻塞的收发。
-	return t.socket.CloseNow()
-}
-
 // ValidateAdvertisedTargets 校验通告项以及裸节点地址对应的默认目标。
 func ValidateAdvertisedTargets(defaultTarget string, targets []worldprotocol.AdvertisedTarget) error {
 	for _, target := range targets {
-		if !nodeOrTargetPattern.MatchString(target.Name) || (target.Visibility != "domain" && target.Visibility != "public") {
+		if !worldpeer.IsValidNodeOrTargetName(target.Name) || (target.Visibility != "domain" && target.Visibility != "public") {
 			return fmt.Errorf("invalid exposed world target %q", target.Name)
 		}
 	}

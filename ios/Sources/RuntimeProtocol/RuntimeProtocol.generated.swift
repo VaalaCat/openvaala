@@ -93,16 +93,23 @@ public enum RuntimeMethods {
     public static let conversationSubscribe = RPCMethod<ConversationParams, SubscribeConversationResult>(name: "conversation/subscribe")
     public static let conversationUnsubscribe = RPCMethod<ConversationParams, EmptyResult>(name: "conversation/unsubscribe")
     public static let conversationWithdrawInput = RPCMethod<WithdrawInputParams, WithdrawInputResult>(name: "conversation/withdrawInput")
+    public static let desktopAttach = RPCMethod<AttachDesktopParams, DesktopAttachResult>(name: "desktop/attach")
+    public static let desktopDetach = RPCMethod<DesktopDetachParams, EmptyResult>(name: "desktop/detach")
+    public static let desktopJoin = RPCMethod<JoinDesktopParams, EmptyResult>(name: "desktop/join")
     public static let executorConfigList = RPCMethod<EmptyParams, ListExecutorConfigsResult>(name: "executor/config/list")
     public static let executorDelete = RPCMethod<DeleteExecutorParams, SetDefinitionsResult>(name: "executor/delete")
     public static let executorExec = RPCMethod<ExecutorExecRequest, ExecutorExecResult>(name: "executor/exec")
+    public static let executorGetConnectCommands = RPCMethod<GetExecutorConnectCommandsParams, GetExecutorConnectCommandsResult>(name: "executor/getConnectCommands")
     public static let executorList = RPCMethod<ListExecutorsParams, ListExecutorsResult>(name: "executor/list")
     public static let executorListDirectories = RPCMethod<ListDirectoriesParams, WorkspaceDirectories>(name: "executor/listDirectories")
     public static let executorResolveDirectory = RPCMethod<ResolveDirectoryParams, ResolveDirectoryResult>(name: "executor/resolveDirectory")
     public static let executorSet = RPCMethod<SetExecutorParams, SetDefinitionsResult>(name: "executor/set")
+    public static let executorSetLocalDesktop = RPCMethod<SetLocalDesktopParams, SetDefinitionsResult>(name: "executor/setLocalDesktop")
     public static let executorSshConfigHosts = RPCMethod<EmptyParams, ListSSHConfigHostsResult>(name: "executor/sshConfigHosts")
+    public static let executorSubscribe = RPCMethod<ExecutorStatusParams, ExecutorStatusUpdatedParams>(name: "executor/subscribe")
     public static let executorTest = RPCMethod<TestSSHExecutorParams, TestSSHExecutorResult>(name: "executor/test")
     public static let executorTool = RPCMethod<CallExecutorToolParams, ToolResult>(name: "executor/tool")
+    public static let executorUnsubscribe = RPCMethod<ExecutorStatusParams, EmptyResult>(name: "executor/unsubscribe")
     public static let fileList = RPCMethod<ListFilesParams, ListFilesResult>(name: "file/list")
     public static let fileRead = RPCMethod<ReadFileParams, ReadFileResult>(name: "file/read")
     public static let fileWrite = RPCMethod<WriteFileParams, WriteFileResult>(name: "file/write")
@@ -131,6 +138,7 @@ public enum RuntimeMethods {
     public static let sessionList = RPCMethod<ListSessionsParams, ListSessionsResult>(name: "session/list")
     public static let sessionReload = RPCMethod<SessionParams, EmptyResult>(name: "session/reload")
     public static let sessionSend = RPCMethod<SendSessionParams, SendSessionResult>(name: "session/send")
+    public static let sessionSetAgent = RPCMethod<SetSessionAgentParams, SessionResult>(name: "session/setAgent")
     public static let sessionSetModel = RPCMethod<SetSessionModelParams, SessionResult>(name: "session/setModel")
     public static let sessionSetOption = RPCMethod<SetSessionOptionParams, EmptyResult>(name: "session/setOption")
     public static let sessionSpawn = RPCMethod<SpawnSessionParams, SpawnAgentResult>(name: "session/spawn")
@@ -190,6 +198,8 @@ public enum ServerNotification: Codable, Sendable {
     case conversationRunningChanged(RunningConversations)
     case conversationRunningClosed(RunningConversationsClosedParams)
     case conversationTitleUpdated(ConversationTitleUpdatedParams)
+    case desktopClosed(DesktopClosedParams)
+    case executorStatusUpdated(ExecutorStatusUpdatedParams)
     case hookCompleted(HookRunParams)
     case hookStarted(HookRunParams)
     case itemCompleted(ItemEventParams)
@@ -231,6 +241,8 @@ public enum ServerNotification: Codable, Sendable {
         case "conversation/runningChanged": self = .conversationRunningChanged(try fields.decode(RunningConversations.self, forKey: .params))
         case "conversation/runningClosed": self = .conversationRunningClosed(try fields.decode(RunningConversationsClosedParams.self, forKey: .params))
         case "conversation/titleUpdated": self = .conversationTitleUpdated(try fields.decode(ConversationTitleUpdatedParams.self, forKey: .params))
+        case "desktop/closed": self = .desktopClosed(try fields.decode(DesktopClosedParams.self, forKey: .params))
+        case "executor/statusUpdated": self = .executorStatusUpdated(try fields.decode(ExecutorStatusUpdatedParams.self, forKey: .params))
         case "hook/completed": self = .hookCompleted(try fields.decode(HookRunParams.self, forKey: .params))
         case "hook/started": self = .hookStarted(try fields.decode(HookRunParams.self, forKey: .params))
         case "item/completed": self = .itemCompleted(try fields.decode(ItemEventParams.self, forKey: .params))
@@ -285,6 +297,12 @@ public enum ServerNotification: Codable, Sendable {
             try fields.encode(params, forKey: .params)
         case .conversationTitleUpdated(let params):
             try fields.encode("conversation/titleUpdated", forKey: .method)
+            try fields.encode(params, forKey: .params)
+        case .desktopClosed(let params):
+            try fields.encode("desktop/closed", forKey: .method)
+            try fields.encode(params, forKey: .params)
+        case .executorStatusUpdated(let params):
+            try fields.encode("executor/statusUpdated", forKey: .method)
             try fields.encode(params, forKey: .params)
         case .hookCompleted(let params):
             try fields.encode("hook/completed", forKey: .method)
@@ -690,6 +708,73 @@ public struct WorldSettings: Codable, Sendable {
     }
 }
 
+public struct DesktopError: Codable, Sendable {
+    public var code: DesktopErrorCode
+    public var message: String
+    public var installCommand: String?
+
+    public init(code: DesktopErrorCode, message: String, installCommand: String? = nil) {
+        self.code = code
+        self.message = message
+        self.installCommand = installCommand
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case code = "code"
+        case message = "message"
+        case installCommand = "install_command"
+    }
+}
+
+public enum DesktopErrorCode: RawRepresentable, Codable, Sendable, Equatable {
+    case connectFailed
+    case connectionLost
+    case envdMissing
+    case environmentMissing
+    case notSupported
+    case passwordRejected
+    case permissionRequired
+    case versionMismatch
+    case unknownValue(String)
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "connect_failed": self = .connectFailed
+        case "connection_lost": self = .connectionLost
+        case "envd_missing": self = .envdMissing
+        case "environment_missing": self = .environmentMissing
+        case "not_supported": self = .notSupported
+        case "password_rejected": self = .passwordRejected
+        case "permission_required": self = .permissionRequired
+        case "version_mismatch": self = .versionMismatch
+        default: self = .unknownValue(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .connectFailed: "connect_failed"
+        case .connectionLost: "connection_lost"
+        case .envdMissing: "envd_missing"
+        case .environmentMissing: "environment_missing"
+        case .notSupported: "not_supported"
+        case .passwordRejected: "password_rejected"
+        case .permissionRequired: "permission_required"
+        case .versionMismatch: "version_mismatch"
+        case .unknownValue(let value): value
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        try value.encode(rawValue)
+    }
+}
+
 public struct AgentItemDelta: Codable, Sendable {
     public var text: String?
     public var reasoningSummary: [String]?
@@ -763,6 +848,7 @@ public struct AgentToolProgress: Codable, Sendable {
 }
 
 public enum ContextCategory: RawRepresentable, Codable, Sendable, Equatable {
+    case agentChange
     case agentMessage
     case assistantText
     case executorsChange
@@ -779,6 +865,7 @@ public enum ContextCategory: RawRepresentable, Codable, Sendable, Equatable {
 
     public init(rawValue: String) {
         switch rawValue {
+        case "agent_change": self = .agentChange
         case "agent_message": self = .agentMessage
         case "assistant_text": self = .assistantText
         case "executors_change": self = .executorsChange
@@ -797,6 +884,7 @@ public enum ContextCategory: RawRepresentable, Codable, Sendable, Equatable {
 
     public var rawValue: String {
         switch self {
+        case .agentChange: "agent_change"
         case .agentMessage: "agent_message"
         case .assistantText: "assistant_text"
         case .executorsChange: "executors_change"
@@ -849,12 +937,18 @@ public struct ExecutorDetails: Codable, Sendable {
     public var kind: ExecutorKind
     public var description: String?
     public var workspaceDirectory: String?
+    public var pathStyle: PathStyle
+    public var status: EnvdStatus?
+    public var capabilities: [ExecutorCapability]?
 
-    public init(id: String, kind: ExecutorKind, description: String? = nil, workspaceDirectory: String? = nil) {
+    public init(id: String, kind: ExecutorKind, description: String? = nil, workspaceDirectory: String? = nil, pathStyle: PathStyle, status: EnvdStatus? = nil, capabilities: [ExecutorCapability]? = nil) {
         self.id = id
         self.kind = kind
         self.description = description
         self.workspaceDirectory = workspaceDirectory
+        self.pathStyle = pathStyle
+        self.status = status
+        self.capabilities = capabilities
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -862,6 +956,31 @@ public struct ExecutorDetails: Codable, Sendable {
         case kind = "kind"
         case description = "description"
         case workspaceDirectory = "workspace_directory"
+        case pathStyle = "path_style"
+        case status = "status"
+        case capabilities = "capabilities"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try fields.decode(String.self, forKey: .id)
+        self.kind = try fields.decode(ExecutorKind.self, forKey: .kind)
+        self.description = try fields.decodeIfPresent(String.self, forKey: .description)
+        self.workspaceDirectory = try fields.decodeIfPresent(String.self, forKey: .workspaceDirectory)
+        self.pathStyle = try fields.decode(PathStyle.self, forKey: .pathStyle)
+        self.status = try fields.decodeIfPresent(EnvdStatus.self, forKey: .status)
+        self.capabilities = try fields.decodeIfPresent([ExecutorCapability].self, forKey: .capabilities)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(self.id, forKey: .id)
+        try fields.encode(self.kind, forKey: .kind)
+        try fields.encodeIfPresent(self.description, forKey: .description)
+        try fields.encodeIfPresent(self.workspaceDirectory, forKey: .workspaceDirectory)
+        try fields.encode(self.pathStyle, forKey: .pathStyle)
+        try fields.encodeIfPresent(self.status, forKey: .status)
+        try fields.encode(self.capabilities, forKey: .capabilities)
     }
 }
 
@@ -1227,11 +1346,30 @@ public struct Address: Codable, Sendable {
     }
 }
 
+public struct AgentChange: Codable, Sendable {
+    public var previousAgent: String
+    public var agent: String
+    public var handoffSummary: String?
+
+    public init(previousAgent: String, agent: String, handoffSummary: String? = nil) {
+        self.previousAgent = previousAgent
+        self.agent = agent
+        self.handoffSummary = handoffSummary
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case previousAgent = "previous_agent"
+        case agent = "agent"
+        case handoffSummary = "handoff_summary"
+    }
+}
+
 public struct AgentConfig: Codable, Sendable {
     public var name: String
     public var type: AgentType?
     public var description: String?
     public var instructions: String?
+    public var rootInstructions: String?
     public var model: AgentModelConfig?
     public var compactModel: AgentModelConfig?
     public var tools: [String]?
@@ -1240,11 +1378,12 @@ public struct AgentConfig: Codable, Sendable {
     public var maxSteps: Int?
     public var acp: ACPCommand?
 
-    public init(name: String, type: AgentType? = nil, description: String? = nil, instructions: String? = nil, model: AgentModelConfig? = nil, compactModel: AgentModelConfig? = nil, tools: [String]? = nil, skills: [String]? = nil, mcpServers: OptionalStringList? = nil, maxSteps: Int? = nil, acp: ACPCommand? = nil) {
+    public init(name: String, type: AgentType? = nil, description: String? = nil, instructions: String? = nil, rootInstructions: String? = nil, model: AgentModelConfig? = nil, compactModel: AgentModelConfig? = nil, tools: [String]? = nil, skills: [String]? = nil, mcpServers: OptionalStringList? = nil, maxSteps: Int? = nil, acp: ACPCommand? = nil) {
         self.name = name
         self.type = type
         self.description = description
         self.instructions = instructions
+        self.rootInstructions = rootInstructions
         self.model = model
         self.compactModel = compactModel
         self.tools = tools
@@ -1259,6 +1398,7 @@ public struct AgentConfig: Codable, Sendable {
         case type = "type"
         case description = "description"
         case instructions = "instructions"
+        case rootInstructions = "root_instructions"
         case model = "model"
         case compactModel = "compact_model"
         case tools = "tools"
@@ -1266,6 +1406,27 @@ public struct AgentConfig: Codable, Sendable {
         case mcpServers = "mcp_servers"
         case maxSteps = "max_steps"
         case acp = "acp"
+    }
+}
+
+public struct AgentHandoff: Codable, Sendable {
+    public var changeID: ItemID?
+    public var previousAgent: String
+    public var previousModel: ModelSelection?
+    public var previousExternal: ExternalSession?
+
+    public init(changeID: ItemID? = nil, previousAgent: String, previousModel: ModelSelection? = nil, previousExternal: ExternalSession? = nil) {
+        self.changeID = changeID
+        self.previousAgent = previousAgent
+        self.previousModel = previousModel
+        self.previousExternal = previousExternal
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case changeID = "change_id"
+        case previousAgent = "previous_agent"
+        case previousModel = "previous_model"
+        case previousExternal = "previous_external"
     }
 }
 
@@ -1625,19 +1786,210 @@ public enum ConversationSource: RawRepresentable, Codable, Sendable, Equatable {
     }
 }
 
+public struct DesktopConfig: Codable, Sendable {
+    public var vncAddress: String
+    public var vncPassword: String?
+
+    public init(vncAddress: String, vncPassword: String? = nil) {
+        self.vncAddress = vncAddress
+        self.vncPassword = vncPassword
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case vncAddress = "vnc_address"
+        case vncPassword = "vnc_password"
+    }
+}
+
+public enum EnvdEnvironment: RawRepresentable, Codable, Sendable, Equatable {
+    case docker
+    case go
+    case linux
+    case mac
+    case openvaala
+    case windows
+    case unknownValue(String)
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "docker": self = .docker
+        case "go": self = .go
+        case "linux": self = .linux
+        case "mac": self = .mac
+        case "openvaala": self = .openvaala
+        case "windows": self = .windows
+        default: self = .unknownValue(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .docker: "docker"
+        case .go: "go"
+        case .linux: "linux"
+        case .mac: "mac"
+        case .openvaala: "openvaala"
+        case .windows: "windows"
+        case .unknownValue(let value): value
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        try value.encode(rawValue)
+    }
+}
+
+public struct EnvdExecutorConfig: Codable, Sendable {
+    public var shell: String?
+    public var offlineKeep: String?
+    public var offlineWait: String?
+    public var machine: EnvdMachineInfo?
+
+    public init(shell: String? = nil, offlineKeep: String? = nil, offlineWait: String? = nil, machine: EnvdMachineInfo? = nil) {
+        self.shell = shell
+        self.offlineKeep = offlineKeep
+        self.offlineWait = offlineWait
+        self.machine = machine
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case shell = "shell"
+        case offlineKeep = "offline_keep"
+        case offlineWait = "offline_wait"
+        case machine = "machine"
+    }
+}
+
+public struct EnvdMachineInfo: Codable, Sendable {
+    public var pathStyle: PathStyle
+    public var homeDirectory: String
+    public var shells: [String]?
+
+    public init(pathStyle: PathStyle, homeDirectory: String, shells: [String]? = nil) {
+        self.pathStyle = pathStyle
+        self.homeDirectory = homeDirectory
+        self.shells = shells
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case pathStyle = "path_style"
+        case homeDirectory = "home_directory"
+        case shells = "shells"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        self.pathStyle = try fields.decode(PathStyle.self, forKey: .pathStyle)
+        self.homeDirectory = try fields.decode(String.self, forKey: .homeDirectory)
+        self.shells = try fields.decodeIfPresent([String].self, forKey: .shells)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(self.pathStyle, forKey: .pathStyle)
+        try fields.encode(self.homeDirectory, forKey: .homeDirectory)
+        try fields.encode(self.shells, forKey: .shells)
+    }
+}
+
+public enum EnvdStatus: RawRepresentable, Codable, Sendable, Equatable {
+    case neverConnected
+    case offline
+    case online
+    case unknownValue(String)
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "never_connected": self = .neverConnected
+        case "offline": self = .offline
+        case "online": self = .online
+        default: self = .unknownValue(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .neverConnected: "never_connected"
+        case .offline: "offline"
+        case .online: "online"
+        case .unknownValue(let value): value
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        try value.encode(rawValue)
+    }
+}
+
+public enum ExecutorCapability: RawRepresentable, Codable, Sendable, Equatable {
+    case browser
+    case command
+    case desktop
+    case file
+    case terminal
+    case unknownValue(String)
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "browser": self = .browser
+        case "command": self = .command
+        case "desktop": self = .desktop
+        case "file": self = .file
+        case "terminal": self = .terminal
+        default: self = .unknownValue(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .browser: "browser"
+        case .command: "command"
+        case .desktop: "desktop"
+        case .file: "file"
+        case .terminal: "terminal"
+        case .unknownValue(let value): value
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        try value.encode(rawValue)
+    }
+}
+
 public struct ExecutorConfig: Codable, Sendable {
     public var id: String
     public var kind: ExecutorKind
     public var description: String?
     public var workspaceDirectory: String?
     public var ssh: SSHExecutorConfig?
+    public var desktop: DesktopConfig?
+    public var capabilities: [ExecutorCapability]?
+    public var envd: EnvdExecutorConfig?
 
-    public init(id: String, kind: ExecutorKind, description: String? = nil, workspaceDirectory: String? = nil, ssh: SSHExecutorConfig? = nil) {
+    public init(id: String, kind: ExecutorKind, description: String? = nil, workspaceDirectory: String? = nil, ssh: SSHExecutorConfig? = nil, desktop: DesktopConfig? = nil, capabilities: [ExecutorCapability]? = nil, envd: EnvdExecutorConfig? = nil) {
         self.id = id
         self.kind = kind
         self.description = description
         self.workspaceDirectory = workspaceDirectory
         self.ssh = ssh
+        self.desktop = desktop
+        self.capabilities = capabilities
+        self.envd = envd
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1646,11 +1998,36 @@ public struct ExecutorConfig: Codable, Sendable {
         case description = "description"
         case workspaceDirectory = "workspace_directory"
         case ssh = "ssh"
+        case desktop = "desktop"
+        case capabilities = "capabilities"
+        case envd = "envd"
+    }
+}
+
+public struct ExecutorConnectOption: Codable, Sendable {
+    public var environment: EnvdEnvironment
+    public var installCommand: String?
+    public var connectCommand: String
+    public var autoStartConnectCommand: String?
+
+    public init(environment: EnvdEnvironment, installCommand: String? = nil, connectCommand: String, autoStartConnectCommand: String? = nil) {
+        self.environment = environment
+        self.installCommand = installCommand
+        self.connectCommand = connectCommand
+        self.autoStartConnectCommand = autoStartConnectCommand
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case environment = "environment"
+        case installCommand = "install_command"
+        case connectCommand = "connect_command"
+        case autoStartConnectCommand = "auto_start_connect_command"
     }
 }
 
 public enum ExecutorKind: RawRepresentable, Codable, Sendable, Equatable {
     case client
+    case envd
     case local
     case memory
     case ssh
@@ -1660,6 +2037,7 @@ public enum ExecutorKind: RawRepresentable, Codable, Sendable, Equatable {
     public init(rawValue: String) {
         switch rawValue {
         case "client": self = .client
+        case "envd": self = .envd
         case "local": self = .local
         case "memory": self = .memory
         case "ssh": self = .ssh
@@ -1671,6 +2049,7 @@ public enum ExecutorKind: RawRepresentable, Codable, Sendable, Equatable {
     public var rawValue: String {
         switch self {
         case .client: "client"
+        case .envd: "envd"
         case .local: "local"
         case .memory: "memory"
         case .ssh: "ssh"
@@ -2163,6 +2542,7 @@ public struct ImageContent: Codable, Sendable {
 public typealias InputID = String
 
 public enum Item: Codable, Sendable {
+    case agentChange(Metadata, AgentChange?)
     case agentsInstruction(Metadata, AgentsInstruction?)
     case clientInstruction(Metadata, ClientInstruction?)
     case contextSummary(Metadata, ContextSummary?)
@@ -2184,6 +2564,7 @@ public enum Item: Codable, Sendable {
 
     public var kind: ItemKind {
         switch self {
+        case .agentChange: .agentChange
         case .agentsInstruction: .agentsInstruction
         case .clientInstruction: .clientInstruction
         case .contextSummary: .contextSummary
@@ -2207,6 +2588,7 @@ public enum Item: Codable, Sendable {
 
     public var metadata: Metadata? {
         switch self {
+        case .agentChange(let metadata, _): metadata
         case .agentsInstruction(let metadata, _): metadata
         case .clientInstruction(let metadata, _): metadata
         case .contextSummary(let metadata, _): metadata
@@ -2260,6 +2642,7 @@ public enum Item: Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case kind = "kind"
+        case agentChange = "agent_change"
         case agentsInstruction = "agents_instruction"
         case clientInstruction = "client_instruction"
         case contextSummary = "context_summary"
@@ -2279,6 +2662,7 @@ public enum Item: Codable, Sendable {
     public init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         switch try fields.decode(ItemKind.self, forKey: .kind) {
+        case .agentChange: self = .agentChange(try Metadata(from: decoder), try fields.decodeIfPresent(AgentChange.self, forKey: .agentChange))
         case .agentsInstruction: self = .agentsInstruction(try Metadata(from: decoder), try fields.decodeIfPresent(AgentsInstruction.self, forKey: .agentsInstruction))
         case .clientInstruction: self = .clientInstruction(try Metadata(from: decoder), try fields.decodeIfPresent(ClientInstruction.self, forKey: .clientInstruction))
         case .contextSummary: self = .contextSummary(try Metadata(from: decoder), try fields.decodeIfPresent(ContextSummary.self, forKey: .contextSummary))
@@ -2306,6 +2690,9 @@ public enum Item: Codable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var fields = encoder.container(keyedBy: CodingKeys.self)
         switch self {
+        case .agentChange(let metadata, let payload):
+            try metadata.encode(to: encoder)
+            try fields.encodeIfPresent(payload, forKey: .agentChange)
         case .agentsInstruction(let metadata, let payload):
             try metadata.encode(to: encoder)
             try fields.encodeIfPresent(payload, forKey: .agentsInstruction)
@@ -2363,6 +2750,7 @@ public enum Item: Codable, Sendable {
 public typealias ItemID = String
 
 public enum ItemKind: RawRepresentable, Codable, Sendable, Equatable {
+    case agentChange
     case agentsInstruction
     case clientInstruction
     case contextSummary
@@ -2384,6 +2772,7 @@ public enum ItemKind: RawRepresentable, Codable, Sendable, Equatable {
 
     public init(rawValue: String) {
         switch rawValue {
+        case "agent_change": self = .agentChange
         case "agents_instruction": self = .agentsInstruction
         case "client_instruction": self = .clientInstruction
         case "context_summary": self = .contextSummary
@@ -2407,6 +2796,7 @@ public enum ItemKind: RawRepresentable, Codable, Sendable, Equatable {
 
     public var rawValue: String {
         switch self {
+        case .agentChange: "agent_change"
         case .agentsInstruction: "agents_instruction"
         case .clientInstruction: "client_instruction"
         case .contextSummary: "context_summary"
@@ -2797,6 +3187,37 @@ public struct ModelSelection: Codable, Sendable {
 
 public typealias OptionalStringList = [String]
 
+public enum PathStyle: RawRepresentable, Codable, Sendable, Equatable {
+    case posix
+    case windows
+    case unknownValue(String)
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "posix": self = .posix
+        case "windows": self = .windows
+        default: self = .unknownValue(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .posix: "posix"
+        case .windows: "windows"
+        case .unknownValue(let value): value
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        try value.encode(rawValue)
+    }
+}
+
 public struct ProviderConfig: Codable, Sendable {
     public var id: String
     public var `protocol`: String?
@@ -3105,6 +3526,7 @@ public struct Session: Codable, Sendable {
     public var parentCallID: String?
     public var model: ModelSelection?
     public var external: ExternalSession?
+    public var agentHandoff: AgentHandoff?
     public var labels: [String: String]?
     public var background: Bool?
     public var detachedConversationID: ConversationID?
@@ -3112,7 +3534,7 @@ public struct Session: Codable, Sendable {
     public var detachedFromSessionID: SessionID?
     public var suppressFinishReport: Bool?
 
-    public init(id: SessionID, updatedAt: Int64? = nil, conversationID: ConversationID, agentName: String, taskName: String? = nil, parentSessionID: SessionID? = nil, parentTurnID: TurnID? = nil, parentCallID: String? = nil, model: ModelSelection? = nil, external: ExternalSession? = nil, labels: [String: String]? = nil, background: Bool? = nil, detachedConversationID: ConversationID? = nil, detachedFromConversationID: ConversationID? = nil, detachedFromSessionID: SessionID? = nil, suppressFinishReport: Bool? = nil) {
+    public init(id: SessionID, updatedAt: Int64? = nil, conversationID: ConversationID, agentName: String, taskName: String? = nil, parentSessionID: SessionID? = nil, parentTurnID: TurnID? = nil, parentCallID: String? = nil, model: ModelSelection? = nil, external: ExternalSession? = nil, agentHandoff: AgentHandoff? = nil, labels: [String: String]? = nil, background: Bool? = nil, detachedConversationID: ConversationID? = nil, detachedFromConversationID: ConversationID? = nil, detachedFromSessionID: SessionID? = nil, suppressFinishReport: Bool? = nil) {
         self.id = id
         self.updatedAt = updatedAt
         self.conversationID = conversationID
@@ -3123,6 +3545,7 @@ public struct Session: Codable, Sendable {
         self.parentCallID = parentCallID
         self.model = model
         self.external = external
+        self.agentHandoff = agentHandoff
         self.labels = labels
         self.background = background
         self.detachedConversationID = detachedConversationID
@@ -3142,6 +3565,7 @@ public struct Session: Codable, Sendable {
         case parentCallID = "parent_call_id"
         case model = "model"
         case external = "external"
+        case agentHandoff = "agent_handoff"
         case labels = "labels"
         case background = "background"
         case detachedConversationID = "detached_conversation_id"
@@ -3326,14 +3750,16 @@ public struct ToolResult: Codable, Sendable {
     public var images: [ImageContent?]?
     public var error: ToolError?
     public var truncated: Bool?
+    public var notice: String?
 
-    public init(callID: String? = nil, executor: String? = nil, content: JSONValue? = nil, images: [ImageContent?]? = nil, error: ToolError? = nil, truncated: Bool? = nil) {
+    public init(callID: String? = nil, executor: String? = nil, content: JSONValue? = nil, images: [ImageContent?]? = nil, error: ToolError? = nil, truncated: Bool? = nil, notice: String? = nil) {
         self.callID = callID
         self.executor = executor
         self.content = content
         self.images = images
         self.error = error
         self.truncated = truncated
+        self.notice = notice
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -3343,6 +3769,7 @@ public struct ToolResult: Codable, Sendable {
         case images = "images"
         case error = "error"
         case truncated = "truncated"
+        case notice = "notice"
     }
 
     public init(from decoder: Decoder) throws {
@@ -3353,6 +3780,7 @@ public struct ToolResult: Codable, Sendable {
         self.images = try fields.decodeIfPresent([ImageContent?].self, forKey: .images)
         self.error = try fields.decodeIfPresent(ToolError.self, forKey: .error)
         self.truncated = try fields.decodeIfPresent(Bool.self, forKey: .truncated)
+        self.notice = try fields.decodeIfPresent(String.self, forKey: .notice)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -3363,6 +3791,7 @@ public struct ToolResult: Codable, Sendable {
         try fields.encodeIfPresent(self.images, forKey: .images)
         try fields.encodeIfPresent(self.error, forKey: .error)
         try fields.encodeIfPresent(self.truncated, forKey: .truncated)
+        try fields.encodeIfPresent(self.notice, forKey: .notice)
     }
 }
 
@@ -3757,6 +4186,21 @@ public struct AttachBrowserParams: Codable, Sendable {
         try fields.encodeIfPresent(self.openURL, forKey: .openURL)
         try fields.encodeIfPresent(self.config, forKey: .config)
         try fields.encodeIfPresent(self.quality, forKey: .quality)
+    }
+}
+
+public struct AttachDesktopParams: Codable, Sendable {
+    public var executorID: String
+    public var protocolVersion: UInt32
+
+    public init(executorID: String, protocolVersion: UInt32) {
+        self.executorID = executorID
+        self.protocolVersion = protocolVersion
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case executorID = "executor_id"
+        case protocolVersion = "protocol_version"
     }
 }
 
@@ -4895,12 +5339,81 @@ public struct DeleteExecutorParams: Codable, Sendable {
     }
 }
 
+public struct DesktopAttachResult: Codable, Sendable {
+    public var streamID: UInt32
+    public var desktopID: String
+
+    public init(streamID: UInt32, desktopID: String) {
+        self.streamID = streamID
+        self.desktopID = desktopID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case streamID = "stream_id"
+        case desktopID = "desktop_id"
+    }
+}
+
+public struct DesktopClosedParams: Codable, Sendable {
+    public var streamID: UInt32
+    public var error: DesktopError
+
+    public init(streamID: UInt32, error: DesktopError) {
+        self.streamID = streamID
+        self.error = error
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case streamID = "stream_id"
+        case error = "error"
+    }
+}
+
+public struct DesktopDetachParams: Codable, Sendable {
+    public var streamID: UInt32
+
+    public init(streamID: UInt32) {
+        self.streamID = streamID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case streamID = "stream_id"
+    }
+}
+
 public struct EmptyParams: Codable, Sendable {
     public init() {}
 }
 
 public struct EmptyResult: Codable, Sendable {
     public init() {}
+}
+
+public struct ExecutorStatusParams: Codable, Sendable {
+    public var executorID: String
+
+    public init(executorID: String) {
+        self.executorID = executorID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case executorID = "executor_id"
+    }
+}
+
+public struct ExecutorStatusUpdatedParams: Codable, Sendable {
+    public var executorID: String
+    public var status: EnvdStatus
+
+    public init(executorID: String, status: EnvdStatus) {
+        self.executorID = executorID
+        self.status = status
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case executorID = "executor_id"
+        case status = "status"
+    }
 }
 
 public struct ForkConversationParams: Codable, Sendable {
@@ -4939,6 +5452,53 @@ public struct ForkConversationParams: Codable, Sendable {
         case executorSettings = "executor_settings"
         case environment = "environment"
         case ephemeral = "ephemeral"
+    }
+}
+
+public struct GetExecutorConnectCommandsParams: Codable, Sendable {
+    public var executorID: String
+    public var serverURL: String
+
+    public init(executorID: String, serverURL: String) {
+        self.executorID = executorID
+        self.serverURL = serverURL
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case executorID = "executor_id"
+        case serverURL = "server_url"
+    }
+}
+
+public struct GetExecutorConnectCommandsResult: Codable, Sendable {
+    public var link: String
+    public var isLoopback: Bool
+    public var options: [ExecutorConnectOption]?
+
+    public init(link: String, isLoopback: Bool, options: [ExecutorConnectOption]? = nil) {
+        self.link = link
+        self.isLoopback = isLoopback
+        self.options = options
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case link = "link"
+        case isLoopback = "is_loopback"
+        case options = "options"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        self.link = try fields.decode(String.self, forKey: .link)
+        self.isLoopback = try fields.decode(Bool.self, forKey: .isLoopback)
+        self.options = try fields.decodeIfPresent([ExecutorConnectOption].self, forKey: .options)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(self.link, forKey: .link)
+        try fields.encode(self.isLoopback, forKey: .isLoopback)
+        try fields.encode(self.options, forKey: .options)
     }
 }
 
@@ -5329,6 +5889,18 @@ public struct JSONRPCRequest: Codable, Sendable {
     }
 }
 
+public struct JoinDesktopParams: Codable, Sendable {
+    public var desktopID: String
+
+    public init(desktopID: String) {
+        self.desktopID = desktopID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case desktopID = "desktop_id"
+    }
+}
+
 public struct ListAgentPresetsResult: Codable, Sendable {
     public var presets: [AgentPreset]?
 
@@ -5475,23 +6047,28 @@ public struct ListDirectoriesParams: Codable, Sendable {
 
 public struct ListExecutorConfigsResult: Codable, Sendable {
     public var executors: [ExecutorConfig]?
+    public var localDesktop: DesktopConfig?
 
-    public init(executors: [ExecutorConfig]? = nil) {
+    public init(executors: [ExecutorConfig]? = nil, localDesktop: DesktopConfig? = nil) {
         self.executors = executors
+        self.localDesktop = localDesktop
     }
 
     private enum CodingKeys: String, CodingKey {
         case executors = "executors"
+        case localDesktop = "local_desktop"
     }
 
     public init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         self.executors = try fields.decodeIfPresent([ExecutorConfig].self, forKey: .executors)
+        self.localDesktop = try fields.decodeIfPresent(DesktopConfig.self, forKey: .localDesktop)
     }
 
     public func encode(to encoder: Encoder) throws {
         var fields = encoder.container(keyedBy: CodingKeys.self)
         try fields.encode(self.executors, forKey: .executors)
+        try fields.encodeIfPresent(self.localDesktop, forKey: .localDesktop)
     }
 }
 
@@ -6437,6 +7014,28 @@ public struct SetExecutorSettingsParams: Codable, Sendable {
     }
 }
 
+public struct SetLocalDesktopParams: Codable, Sendable {
+    public var desktop: DesktopConfig?
+
+    public init(desktop: DesktopConfig? = nil) {
+        self.desktop = desktop
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case desktop = "desktop"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        self.desktop = try fields.decodeIfPresent(DesktopConfig.self, forKey: .desktop)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(self.desktop, forKey: .desktop)
+    }
+}
+
 public struct SetProjectNameParams: Codable, Sendable {
     public var executorID: String
     public var directory: String
@@ -6467,6 +7066,36 @@ public struct SetProviderParams: Codable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case provider = "provider"
         case defaultModel = "default_model"
+    }
+}
+
+public struct SetSessionAgentParams: Codable, Sendable {
+    public var conversationID: ConversationID
+    public var sessionID: SessionID
+    public var agentName: String
+    public var model: ModelSelection?
+    public var initialOptions: [ExternalOptionSelection]?
+    public var executorID: String?
+    public var cwd: String?
+
+    public init(conversationID: ConversationID, sessionID: SessionID, agentName: String, model: ModelSelection? = nil, initialOptions: [ExternalOptionSelection]? = nil, executorID: String? = nil, cwd: String? = nil) {
+        self.conversationID = conversationID
+        self.sessionID = sessionID
+        self.agentName = agentName
+        self.model = model
+        self.initialOptions = initialOptions
+        self.executorID = executorID
+        self.cwd = cwd
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case conversationID = "conversation_id"
+        case sessionID = "session_id"
+        case agentName = "agent_name"
+        case model = "model"
+        case initialOptions = "initial_options"
+        case executorID = "executor_id"
+        case cwd = "cwd"
     }
 }
 
@@ -6764,15 +7393,17 @@ public struct SubscribeSessionResult: Codable, Sendable {
     public var options: ExternalOptions?
     public var capabilities: ExternalCapabilities?
     public var commands: [ExternalCommand]?
+    public var historySource: String
     public var lastSavedOrdinal: Ordinal
     public var streamingItems: [StreamingItem]?
     public var pendingInputs: SessionPendingInputs
 
-    public init(restoring: Bool? = nil, options: ExternalOptions? = nil, capabilities: ExternalCapabilities? = nil, commands: [ExternalCommand]? = nil, lastSavedOrdinal: Ordinal, streamingItems: [StreamingItem]? = nil, pendingInputs: SessionPendingInputs) {
+    public init(restoring: Bool? = nil, options: ExternalOptions? = nil, capabilities: ExternalCapabilities? = nil, commands: [ExternalCommand]? = nil, historySource: String, lastSavedOrdinal: Ordinal, streamingItems: [StreamingItem]? = nil, pendingInputs: SessionPendingInputs) {
         self.restoring = restoring
         self.options = options
         self.capabilities = capabilities
         self.commands = commands
+        self.historySource = historySource
         self.lastSavedOrdinal = lastSavedOrdinal
         self.streamingItems = streamingItems
         self.pendingInputs = pendingInputs
@@ -6783,6 +7414,7 @@ public struct SubscribeSessionResult: Codable, Sendable {
         case options = "options"
         case capabilities = "capabilities"
         case commands = "commands"
+        case historySource = "history_source"
         case lastSavedOrdinal = "last_saved_ordinal"
         case streamingItems = "streaming_items"
         case pendingInputs = "pending_inputs"
@@ -6794,6 +7426,7 @@ public struct SubscribeSessionResult: Codable, Sendable {
         self.options = try fields.decodeIfPresent(ExternalOptions.self, forKey: .options)
         self.capabilities = try fields.decodeIfPresent(ExternalCapabilities.self, forKey: .capabilities)
         self.commands = try fields.decodeIfPresent([ExternalCommand].self, forKey: .commands)
+        self.historySource = try fields.decode(String.self, forKey: .historySource)
         self.lastSavedOrdinal = try fields.decode(Ordinal.self, forKey: .lastSavedOrdinal)
         self.streamingItems = try fields.decodeIfPresent([StreamingItem].self, forKey: .streamingItems)
         self.pendingInputs = try fields.decode(SessionPendingInputs.self, forKey: .pendingInputs)
@@ -6805,6 +7438,7 @@ public struct SubscribeSessionResult: Codable, Sendable {
         try fields.encodeIfPresent(self.options, forKey: .options)
         try fields.encodeIfPresent(self.capabilities, forKey: .capabilities)
         try fields.encodeIfPresent(self.commands, forKey: .commands)
+        try fields.encode(self.historySource, forKey: .historySource)
         try fields.encode(self.lastSavedOrdinal, forKey: .lastSavedOrdinal)
         try fields.encode(self.streamingItems, forKey: .streamingItems)
         try fields.encode(self.pendingInputs, forKey: .pendingInputs)
@@ -8657,7 +9291,7 @@ public struct AdminNode: Codable, Sendable {
     public var nodeID: String
     public var nodeName: String
     public var owner: String
-    public var tags: JSONSliceString?
+    public var tags: [String]?
     public var signPublic: Data?
     public var boxPublic: Data?
     public var revokedAt: Int64
@@ -8666,7 +9300,7 @@ public struct AdminNode: Codable, Sendable {
     public var online: Bool
     public var targets: [AdvertisedTarget]?
 
-    public init(nodeID: String, nodeName: String, owner: String, tags: JSONSliceString? = nil, signPublic: Data? = nil, boxPublic: Data? = nil, revokedAt: Int64, createdAt: Int64, domain: String, online: Bool, targets: [AdvertisedTarget]? = nil) {
+    public init(nodeID: String, nodeName: String, owner: String, tags: [String]? = nil, signPublic: Data? = nil, boxPublic: Data? = nil, revokedAt: Int64, createdAt: Int64, domain: String, online: Bool, targets: [AdvertisedTarget]? = nil) {
         self.nodeID = nodeID
         self.nodeName = nodeName
         self.owner = owner
@@ -8699,7 +9333,7 @@ public struct AdminNode: Codable, Sendable {
         self.nodeID = try fields.decode(String.self, forKey: .nodeID)
         self.nodeName = try fields.decode(String.self, forKey: .nodeName)
         self.owner = try fields.decode(String.self, forKey: .owner)
-        self.tags = try fields.decodeIfPresent(JSONSliceString.self, forKey: .tags)
+        self.tags = try fields.decodeIfPresent([String].self, forKey: .tags)
         self.signPublic = try fields.decodeIfPresent(Data.self, forKey: .signPublic)
         self.boxPublic = try fields.decodeIfPresent(Data.self, forKey: .boxPublic)
         self.revokedAt = try fields.decode(Int64.self, forKey: .revokedAt)
@@ -9057,6 +9691,4 @@ public struct WorldUser: Codable, Sendable {
         case ruleCount = "rule_count"
     }
 }
-
-public typealias JSONSliceString = [String]
 

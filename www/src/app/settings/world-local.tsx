@@ -1,17 +1,26 @@
-import { useEffect, useId, useState, type ReactNode } from "react"
-import { useQuery } from "@tanstack/react-query"
+import { useDraftBaseline } from "@/hooks/use-draft-baseline"
+import { sameDraftJSON, StaleSettingsDraftError } from "@/lib/draft-baseline"
+import { startTransition, useEffect, useState, type ReactNode } from "react"
+import { useQuery, useQueryClient, queryOptions } from "@tanstack/react-query"
 import { useStore } from "@nanostores/react"
 import { QRCodeCanvas } from "qrcode.react"
+import { OverflowTooltip } from "@/components/base/overflow-tooltip"
 import { CopyButton } from "@/components/base/copy-button"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { PlusIcon, XIcon } from "lucide-react"
 import { useTranslation } from "react-i18next"
-import { useLocation } from "react-router"
+import { Navigate, useLocation, useNavigate } from "react-router"
 import { ConfigurationChangeDialog } from "@/components/base/configuration-change-dialog"
-import { ConfigurationLayout } from "@/components/base/configuration-layout"
-import { RowListItem } from "@/components/base/row-list"
+import {
+  SettingsAddButton,
+  SettingsRemoveButton,
+  SettingsTextButton,
+  SettingsRow,
+} from "@/components/settings/settings-row"
+import { SettingsSection } from "@/components/settings/settings-section"
 import { FormInput } from "@/components/base/form-input"
-import { SettingsDraftActions } from "@/components/settings/settings-layout"
+import {
+  SettingsDraftActions,
+  SettingsStaleDraftNotice,
+} from "@/components/settings/settings-layout"
 import { StatusDot } from "@/components/base/status-dot"
 import { LatticeLoader } from "@/components/base/lattice-loader"
 import { RequestError } from "@/components/base/request-error"
@@ -26,27 +35,8 @@ import {
   DialogFooter,
   DialogTitle,
 } from "@/components/ui/dialog"
-import {
-  Field,
-  FieldLabel,
-  FieldGroup,
-  FieldDescription,
-} from "@/components/ui/field"
-import { Input } from "@/components/ui/input"
-import { Switch } from "@/components/ui/switch"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
-import {
-  Tooltip,
-  TooltipTrigger,
-  TooltipContent,
-} from "@/components/ui/tooltip"
 import type {
+  AdvertisedTarget,
   WorldSettings,
   WorldNodeSettings,
   GetWorldResult,
@@ -58,74 +48,40 @@ import {
 import { saveServerToken, syncWorldServerTarget } from "@/lib/api/servers"
 import { agentCatalogOptions } from "@/lib/query/agent-settings"
 import { worldStatusOptions } from "@/lib/query/world"
+import { getConversationListSearch, getSettingsEditorRoot } from "@/lib/paths"
+import { shouldShowLoadError } from "@/lib/rpc-error"
 import { notifySuccess } from "@/lib/notify"
+import { cacheSavedSettings } from "@/lib/query/client"
+import type { ServerConnection } from "@/lib/api/server-connection"
 
-function Choice({
-  label,
-  hideLabel,
-  action,
-  value,
-  options,
-  onChange,
-}: {
-  action?: ReactNode
-  label: string
-  hideLabel?: boolean
-  value: string
-  options: string[]
-  onChange: (v: string) => void
-}) {
-  const { t } = useTranslation()
-  const id = useId()
-  const items = options.map((v) => ({
-    value: v,
-    label: v || t("worldSettings.auto"),
-  }))
-  return (
-    <Field className="min-w-0">
-      <FieldLabel htmlFor={id} className={hideLabel ? "sr-only" : "text-ui"}>
-        {label}
-      </FieldLabel>
-      <div className="flex min-w-0 items-center gap-2">
-        <Select
-          value={value}
-          items={items}
-          onValueChange={(v) => {
-            if (v !== null) onChange(v)
-          }}
-        >
-          <SelectTrigger id={id} className="w-full min-w-0">
-            <SelectValue className="truncate" />
-          </SelectTrigger>
-          <SelectContent alignItemWithTrigger={false} align="start">
-            {items.map((v) => (
-              <SelectItem key={v.value} value={v.value}>
-                {v.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        {action}
-      </div>
-    </Field>
-  )
+function worldSettingsOptions(connection: ServerConnection) {
+  return queryOptions({
+    queryKey: [connection.getServerID(), "worldSettings"],
+    queryFn: () => connection.call("config/getWorld", {}),
+    refetchOnWindowFocus: true,
+  })
 }
 
 export function WorldLocalSettings({
+  target,
+  newTarget,
   restarting,
   localTabActive,
   setRestarting,
+  renderPage,
 }: {
+  target?: string
+  newTarget: boolean
   restarting: boolean
   localTabActive: boolean
   setRestarting: (value: boolean) => void
+  renderPage: (editor: ReactNode, agentName?: string) => ReactNode
 }) {
   const { t } = useTranslation()
   const connection = useServerConnection()
   const connected = useStore(connection.$state) === "connected"
   const query = useQuery({
-    queryKey: [connection.getServerID(), "worldSettings"],
-    queryFn: () => connection.call("config/getWorld", {}),
+    ...worldSettingsOptions(connection),
     enabled: connected,
   })
   const { refetch } = query
@@ -133,16 +89,16 @@ export function WorldLocalSettings({
     () =>
       connection.onConnected(() => {
         void refetch().then((result) => {
-          if (result.isSuccess && restarting) {
+          if (restarting) {
             setRestarting(false)
-            notifySuccess(t("worldSettings.restarted"))
+            if (result.isSuccess) notifySuccess(t("worldSettings.restarted"))
           }
         })
       }),
     [connection, refetch, restarting, setRestarting, t]
   )
   if (restarting && !query.isError)
-    return (
+    return renderPage(
       <div
         role="status"
         className="flex min-h-60 items-center justify-center gap-2 p-4"
@@ -151,8 +107,8 @@ export function WorldLocalSettings({
         {t("worldSettings.restarting")}
       </div>
     )
-  if (query.isError)
-    return (
+  if (query.isError && !query.data)
+    return renderPage(
       <RequestError
         error={query.error}
         onRetry={() => {
@@ -162,12 +118,21 @@ export function WorldLocalSettings({
         }}
       />
     )
-  if (!query.data) return <LatticeLoader aria-label={t("common.loading")} />
+  if (!query.data)
+    return renderPage(<LatticeLoader aria-label={t("common.loading")} />)
   return (
     <WorldEditor
+      target={target}
+      newTarget={newTarget}
       localTabActive={localTabActive}
       saved={query.data}
       onRestart={() => setRestarting(true)}
+      renderPage={renderPage}
+      reloadError={
+        query.isError && shouldShowLoadError(query.error) ? (
+          <RequestError error={query.error} onRetry={() => void refetch()} />
+        ) : undefined
+      }
     />
   )
 }
@@ -208,23 +173,66 @@ function getWorldErrorSections(
   return []
 }
 
+const worldDraftRules = {
+  readDraft: (saved: WorldSettings) => saved,
+  isSameDraft: (a: WorldSettings, b: WorldSettings) => {
+    const editable = (settings: WorldSettings) => ({
+      ...settings,
+      remote_access: {
+        ...settings.remote_access,
+        name: settings.remote_access.name || undefined,
+      },
+      node: {
+        enabled: settings.node.enabled,
+        default_target: settings.node.default_target,
+        direct_urls: settings.node.direct_urls,
+        advertise_targets: settings.node.advertise_targets.map((target) => ({
+          ...target,
+          description: target.description || undefined,
+        })),
+      },
+      server: {
+        enabled: settings.server.enabled,
+        domain: settings.server.domain,
+      },
+    })
+    return sameDraftJSON(editable(a), editable(b))
+  },
+}
+
 function WorldEditor({
+  target,
+  newTarget,
   saved,
   localTabActive,
   onRestart,
+  renderPage,
+  reloadError,
 }: {
+  target?: string
+  newTarget: boolean
   saved: GetWorldResult
   localTabActive: boolean
   onRestart: () => void
+  reloadError?: ReactNode
+  renderPage: (editor: ReactNode, agentName?: string) => ReactNode
 }) {
   const { t } = useTranslation()
   const connection = useServerConnection()
+  const queryClient = useQueryClient()
   const { state: connectionState, route: connectionRoute } = useStore(
     connection.$status
   )
   const connected = connectionState === "connected"
   const agents = useQuery(agentCatalogOptions(connection))
-  const { hash } = useLocation()
+  const navigate = useNavigate()
+  const { hash, pathname, search } = useLocation()
+  const root = getSettingsEditorRoot(pathname)!
+  const listSearch = getConversationListSearch(search)
+  const worldPath = root + listSearch
+  const editingTarget = !!target || newTarget
+  const targetPath = (name: string) =>
+    `${root}/target/${encodeURIComponent(name)}${listSearch}`
   const linkedSection = localTabActive
     ? hash === "#world-relays"
       ? "relays"
@@ -232,14 +240,6 @@ function WorldEditor({
         ? "node"
         : undefined
     : undefined
-  const [expanded, setExpanded] = useState<
-    Partial<Record<LocalSection, boolean>>
-  >(linkedSection ? { [linkedSection]: true } : {})
-  const [lastLink, setLastLink] = useState(linkedSection)
-  if (lastLink !== linkedSection) {
-    setLastLink(linkedSection)
-    if (linkedSection) setExpanded({ ...expanded, [linkedSection]: true })
-  }
   useEffect(() => {
     if (linkedSection)
       document
@@ -247,14 +247,13 @@ function WorldEditor({
         ?.scrollIntoView({ block: "start" })
   }, [linkedSection])
   const names = agents.data?.agents.map((a) => a.name) ?? []
-  const base = saved.settings
-  const [editedSettings, editSettings] = useState<WorldSettings>()
-  const draft = editedSettings ?? base
-  function setDraft(next: WorldSettings) {
-    editSettings(
-      JSON.stringify(next) === JSON.stringify(base) ? undefined : next
-    )
-  }
+  const [saving, setSaving] = useState(false)
+  const edit = useDraftBaseline({
+    saved: saved.settings,
+    pending: saving,
+    rules: worldDraftRules,
+  })
+  const { baseline: base, draft, dirty, setDraft } = edit
   const node = draft.node
   const registered = !!base.node.server_url
   const { data: statusSnapshot } = useQuery({
@@ -287,8 +286,6 @@ function WorldEditor({
       )
   }
   const [inviteCode, setInviteCode] = useState("")
-  const [targetName, setTargetName] = useState("")
-  const [targetVisibility, setTargetVisibility] = useState("domain")
   const [relayURL, setRelayURL] = useState("")
   const relays = draft.relays ?? []
   const attachments = saved.running.node_enabled
@@ -303,7 +300,7 @@ function WorldEditor({
   const [resetOpen, setResetOpen] = useState(false)
   const [resetError, setResetError] = useState<unknown>()
   const selectedPage =
-    !editedSettings && remoteURL
+    !dirty && remoteURL
       ? {
           origin: new URL(remoteURL).origin,
           local: statusSnapshot?.remote_access_local_only,
@@ -365,38 +362,16 @@ function WorldEditor({
     public: t("worldSettings.mode_public"),
   }
   const [directURL, setDirectURL] = useState("")
-  const newTarget = targetName || names[0] || ""
   const [changing, setChanging] = useState(false)
   const [confirm, setConfirm] = useState<"save" | "join" | null>(null)
-  const [saving, setSaving] = useState(false)
   const [error, setError] = useState<unknown>()
-  const dirty = JSON.stringify(base) !== JSON.stringify(draft)
+  const joinStale =
+    confirm === "join" && error instanceof StaleSettingsDraftError
   const archive =
     base.server.is_database_created &&
     base.server.domain !== draft.server.domain
   const patch = (v: Partial<WorldNodeSettings>) =>
     setDraft({ ...draft, node: { ...node, ...v } })
-  function sectionProps(
-    section: LocalSection,
-    summary: string,
-    modified: boolean
-  ) {
-    return {
-      open: expanded[section] ?? false,
-      onOpenChange: (open: boolean) =>
-        setExpanded((previous) => ({ ...previous, [section]: open })),
-      summary: (
-        <>
-          {modified && (
-            <Badge variant="outline" className="text-caption">
-              {t("worldSettings.modified")}
-            </Badge>
-          )}
-          <span>{summary}</span>
-        </>
-      ),
-    }
-  }
   function status(enabled: boolean, running: boolean, unjoined = false) {
     const label =
       enabled !== running
@@ -407,41 +382,68 @@ function WorldEditor({
             ? t("worldSettings.running")
             : t("worldSettings.stopped")
     return (
-      <span className="inline-flex items-center gap-2 text-caption color-muted">
+      <span className="inline-flex items-center gap-2 text-table color-muted">
         <StatusDot
           label={label}
           tone={
             enabled !== running ? "warning" : running ? "success" : "neutral"
           }
         />
-        {enabled !== running && label}
+        {label}
       </span>
     )
   }
   async function save() {
+    if (!connected || saving || edit.stale) return
     setSaving(true)
     setError(undefined)
     try {
+      const latest = (
+        await queryClient.fetchQuery(worldSettingsOptions(connection))
+      ).settings
+      edit.checkLatest(latest)
+      const settings = {
+        ...draft,
+        node: {
+          ...draft.node,
+          name: latest.node.name,
+          domain: latest.node.domain,
+          server_url: latest.node.server_url,
+        },
+        server: {
+          ...draft.server,
+          is_database_created: latest.server.is_database_created,
+        },
+      }
       const result = await connection.call("config/setWorld", {
-        settings: draft,
+        settings,
         join: confirm === "join" ? { invite_code: inviteCode } : undefined,
       })
+      // 重连后由现有查询重读实际生效的配置和入域身份。
+      await cacheSavedSettings<GetWorldResult>(
+        queryClient,
+        worldSettingsOptions(connection).queryKey,
+        (previous) => ({ ...(previous ?? saved), settings }),
+        false
+      )
       syncWorldServerTarget(connection, result.remote_access_url)
       onRestart()
     } catch (e) {
+      setSaving(false)
+      if (e instanceof StaleSettingsDraftError) {
+        if (confirm === "join") setError(e)
+        return
+      }
       const sections = getWorldErrorSections(e, node)
       if (!sections.length && confirm === "join") {
         sections.push("node")
         if (registered) setChanging(true)
       }
       if (sections.length)
-        setExpanded((previous) => ({
-          ...previous,
-          ...Object.fromEntries(sections.map((section) => [section, true])),
-        }))
+        document
+          .getElementById("world-" + sections[0])
+          ?.scrollIntoView({ block: "start" })
       setError(e)
-      setSaving(false)
-      setConfirm(null)
     }
   }
   const joinFields = (
@@ -466,567 +468,531 @@ function WorldEditor({
       {t("worldSettings.join")}
     </Button>
   )
-  const remove = (action: () => void) => (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label={t("worldSettings.remove")}
-            onClick={action}
-          />
-        }
-      >
-        <XIcon />
-      </TooltipTrigger>
-      <TooltipContent className="text-caption">
-        {t("worldSettings.remove")}
-      </TooltipContent>
-    </Tooltip>
-  )
-  const add = (action: () => void, disabled: boolean) => (
-    <Button
-      variant="outline"
-      className="text-ui"
-      disabled={disabled}
-      onClick={action}
-    >
-      <PlusIcon data-icon="inline-start" />
-      {t("worldSettings.add")}
-    </Button>
-  )
   const revokedLabel = liveNode?.revoked
     ? t("worldSettings.revoked", { domain: node.domain })
     : undefined
-  const nodeSwitch = (
-    <Switch
-      aria-label={t("worldSettings.node")}
-      checked={node.enabled}
-      disabled={!registered}
-      onCheckedChange={(enabled) => patch({ enabled })}
-    />
+  const agentChoices = names.map((value) => ({ value, label: value }))
+  const visibilityChoices = [
+    { value: "domain", label: t("worldSettings.mode_domain") },
+    { value: "public", label: t("worldSettings.mode_public") },
+  ]
+  const advertisedTargets = node.advertise_targets
+  const targetMatches = advertisedTargets.filter((item) => item.name === target)
+  const targetDraft = targetMatches.length === 1 ? targetMatches[0] : undefined
+  const advertisedNames = new Set(advertisedTargets.map((item) => item.name))
+  const targetChoices = agentChoices.filter(
+    ({ value }) => value === target || !advertisedNames.has(value)
   )
-  return (
-    <div className="flex min-w-0 flex-col gap-4">
-      <UnsavedChangesGuard dirty={dirty} />
-      {error != null && !changing && <RequestError error={error} />}
-      {dirty && localTabActive && (
+  if (
+    targetDraft &&
+    !targetChoices.some(({ value }) => value === targetDraft.name)
+  )
+    targetChoices.unshift({ value: targetDraft.name, label: targetDraft.name })
+  if (editingTarget && (!registered || (!newTarget && !targetDraft)))
+    return <Navigate to={worldPath} replace />
+
+  function updateTarget(fields: Partial<AdvertisedTarget>) {
+    if (saving) return
+    const name = fields.name
+    if (name && name !== target && advertisedNames.has(name)) return
+    if (newTarget && !name) return
+    const nextTargets: AdvertisedTarget[] =
+      newTarget && name
+        ? [...advertisedTargets, { name, visibility: "domain" }]
+        : advertisedTargets.map((item) =>
+            item === targetDraft ? { ...item, ...fields } : item
+          )
+    const update = () =>
+      patch({
+        ...(name && node.default_target === target
+          ? { default_target: name }
+          : {}),
+        advertise_targets: nextTargets,
+      })
+    if (name && name !== target) {
+      // 草稿的目标名和路由一起切换，旧路径不会先被判定为不存在。
+      startTransition(() => {
+        update()
+        void navigate(targetPath(name), { replace: true })
+      })
+    } else update()
+  }
+  const targetEditor = (
+    <>
+      <SettingsSection id="world-targets">
+        <SettingsRow
+          title={t("settings.sections.agents")}
+          select={{
+            value: targetDraft?.name ?? null,
+            placeholder: t("worldSettings.selectAgent"),
+            choices: targetChoices,
+            onValueChange: (name) => {
+              if (name) updateTarget({ name })
+            },
+          }}
+        />
+        <SettingsRow
+          title={t("worldSettings.visibility")}
+          disabled={newTarget}
+          select={{
+            value: targetDraft?.visibility ?? "domain",
+            choices: visibilityChoices,
+            onValueChange: (visibility) => {
+              if (visibility) updateTarget({ visibility })
+            },
+          }}
+        />
+        <SettingsRow
+          title={t("worldSettings.description")}
+          disabled={newTarget}
+          input={{
+            value: targetDraft?.description ?? "",
+            onChange: (e) => updateTarget({ description: e.target.value }),
+          }}
+        />
+      </SettingsSection>
+      {targetDraft && (
+        <SettingsSection>
+          <SettingsRow
+            title={t("worldSettings.remove")}
+            action={{
+              danger: true,
+              onClick: () => {
+                patch({
+                  advertise_targets: advertisedTargets.filter(
+                    (item) => item !== targetDraft
+                  ),
+                })
+                void navigate(worldPath, { replace: true })
+              },
+            }}
+          />
+        </SettingsSection>
+      )}
+    </>
+  )
+  const worldSections = (
+    <>
+      <SettingsSection
+        id="world-node"
+        title={t("worldSettings.node")}
+        footer={
+          !registered
+            ? t("worldSettings.joinInfo")
+            : liveNode?.revoked
+              ? t("worldSettings.revokedHelp")
+              : undefined
+        }
+      >
+        {registered ? (
+          <>
+            <SettingsRow
+              title={t("worldSettings.enableNode")}
+              trailing={
+                revokedLabel ? (
+                  <span className="color-warning">{revokedLabel}</span>
+                ) : (
+                  status(base.node.enabled, saved.running.node_enabled)
+                )
+              }
+              check={{
+                checked: node.enabled,
+                onCheckedChange: (enabled) => patch({ enabled }),
+              }}
+            />
+            <SettingsRow
+              title={t("worldSettings.defaultAgent")}
+              select={{
+                value: node.default_target,
+                choices: [
+                  { value: "", label: t("worldSettings.auto") },
+                  ...agentChoices,
+                ],
+                onValueChange: (default_target) => {
+                  if (default_target !== null) patch({ default_target })
+                },
+              }}
+            />
+            <SettingsRow
+              title={nodeAddress}
+              description={identityDetails.filter(Boolean).join(" ")}
+              trailing={
+                <SettingsTextButton
+                  onClick={() => {
+                    setError(undefined)
+                    setChanging(true)
+                  }}
+                >
+                  {t(
+                    liveNode?.revoked
+                      ? "worldSettings.rejoin"
+                      : "worldSettings.change"
+                  )}
+                </SettingsTextButton>
+              }
+            />
+          </>
+        ) : (
+          <>
+            <SettingsRow
+              title={t("worldSettings.invite")}
+              input={{
+                type: "password",
+                value: inviteCode,
+                onChange: (e) => setInviteCode(e.target.value),
+              }}
+            />
+            <SettingsRow
+              title={t("worldSettings.join")}
+              disabled={!connected || saving || !inviteCode.trim()}
+              action={{ onClick: () => setConfirm("join") }}
+            />
+          </>
+        )}
+      </SettingsSection>
+      <SettingsSection
+        id="world-remoteAccess"
+        title={t("worldSettings.remoteAccess")}
+        footer={
+          remoteURL && remote.enabled ? t("worldSettings.trustHint") : undefined
+        }
+      >
+        <SettingsRow
+          title={t("worldSettings.enableRemoteAccess")}
+          trailing={status(
+            base.remote_access?.enabled ?? false,
+            saved.running.remote_access_enabled ?? false
+          )}
+          description={route}
+          check={{
+            checked: remote.enabled,
+            onCheckedChange: (enabled) =>
+              setDraft({
+                ...draft,
+                remote_access: { ...remote, enabled },
+                relays:
+                  enabled && !relays.length ? ["https://open.vaa.la"] : relays,
+              }),
+          }}
+        />
+        {remote.enabled && (
+          <>
+            <SettingsRow
+              title={t("worldSettings.machineName")}
+              input={{
+                value: remote.name ?? "",
+                placeholder: t("worldSettings.hostname"),
+                onChange: (e) =>
+                  setDraft({
+                    ...draft,
+                    remote_access: { ...remote, name: e.target.value },
+                  }),
+              }}
+            />
+            <SettingsRow
+              title={t("worldSettings.webURL")}
+              description={
+                selectedPage?.local ? t("worldSettings.localOnly") : undefined
+              }
+              trailing={
+                <>
+                  <OverflowTooltip
+                    render={<span className="min-w-0 truncate" />}
+                  >
+                    {selectedPage?.origin || t("worldSettings.auto")}
+                  </OverflowTooltip>
+                  <SettingsTextButton onClick={() => setEditPage(!editPage)}>
+                    {t("worldSettings.editPage")}
+                  </SettingsTextButton>
+                </>
+              }
+            />
+            {editPage && (
+              <SettingsRow
+                title={t("worldSettings.webURL")}
+                input={{
+                  value: draft.web_url ?? "",
+                  onChange: (e) =>
+                    setDraft({ ...draft, web_url: e.target.value }),
+                }}
+              />
+            )}
+            {remoteURL && (
+              <>
+                <SettingsRow
+                  title={t("worldSettings.remoteLink")}
+                  trailing={
+                    <>
+                      <code className="min-w-0 truncate text-code">
+                        {remoteURL}
+                      </code>
+                      <CopyButton value={remoteURL} />
+                    </>
+                  }
+                />
+                {new TextEncoder().encode(remoteURL).length <= 2953 && (
+                  <SettingsRow
+                    title={t("worldSettings.qrCode")}
+                    body={
+                      <QRCodeCanvas
+                        value={remoteURL}
+                        size={160}
+                        marginSize={4}
+                      />
+                    }
+                  />
+                )}
+                <SettingsRow
+                  title={t("worldSettings.resetToken")}
+                  action={{
+                    danger: true,
+                    onClick: () => {
+                      setResetError(undefined)
+                      setResetOpen(true)
+                    },
+                  }}
+                />
+              </>
+            )}
+          </>
+        )}
+      </SettingsSection>
+      <SettingsSection id="world-relays" title={t("worldSettings.relays")}>
+        {relayRows.map(({ url, implicit, connected }, index) => {
+          const label = connected
+            ? t("connection.state.connected")
+            : t("worldSettings.disconnected")
+          return (
+            <SettingsRow
+              key={index}
+              title={url}
+              trailing={
+                <>
+                  <StatusDot
+                    label={label}
+                    tone={connected ? "success" : "neutral"}
+                  />
+                  <span>{label}</span>
+                  {currentRelay === relayKey(url) && (
+                    <Badge variant="outline" title={currentInstance}>
+                      {t("worldSettings.currentConnection")}
+                    </Badge>
+                  )}
+                  {implicit ? (
+                    t("worldSettings.homeRelay")
+                  ) : (
+                    <SettingsRemoveButton
+                      label={t("worldSettings.remove")}
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          relays: relays.filter(
+                            (_, i) => i !== index - (home ? 1 : 0)
+                          ),
+                        })
+                      }
+                    />
+                  )}
+                </>
+              }
+            />
+          )
+        })}
+        <SettingsRow
+          title={t("worldSettings.relayURL")}
+          input={{
+            value: relayURL,
+            placeholder: "https://open.vaa.la",
+            onChange: (e) => setRelayURL(e.target.value),
+          }}
+          trailing={
+            <SettingsAddButton
+              onClick={() => {
+                setDraft({ ...draft, relays: [...relays, relayURL.trim()] })
+                setRelayURL("")
+              }}
+              disabled={
+                !relayURL.trim() ||
+                [home, ...relays].some(
+                  (url) => url && relayKey(url) === relayKey(relayURL.trim())
+                )
+              }
+            />
+          }
+        />
+      </SettingsSection>
+      <SettingsSection id="world-relayMode">
+        <SettingsRow
+          title={t("worldSettings.relayMode")}
+          select={{
+            value: relayMode,
+            choices: Object.entries(modeLabels).map(([value, label]) => ({
+              value,
+              label,
+              disabled: value === "domain" && !draft.server.enabled,
+            })),
+            onValueChange: (relay_mode) => {
+              if (relay_mode) setDraft({ ...draft, relay_mode })
+            },
+          }}
+        />
+      </SettingsSection>
+      <SettingsSection
+        id="world-server"
+        title={t("worldSettings.server")}
+        footer={
+          <>
+            {t("worldSettings.domainHelp")}
+            {base.server.is_database_created && (
+              <p>{t("worldSettings.domainHint")}</p>
+            )}
+          </>
+        }
+      >
+        <SettingsRow
+          title={t("worldSettings.enableServer")}
+          trailing={status(base.server.enabled, saved.running.server_enabled)}
+          check={{
+            checked: draft.server.enabled,
+            onCheckedChange: (enabled) =>
+              setDraft({
+                ...draft,
+                relay_mode:
+                  !enabled && draft.relay_mode === "domain"
+                    ? "off"
+                    : draft.relay_mode,
+                server: { ...draft.server, enabled },
+              }),
+          }}
+        />
+        <SettingsRow
+          title={t("worldSettings.domain")}
+          input={{
+            placeholder: "home",
+            value: draft.server.domain,
+            onChange: (e) =>
+              setDraft({
+                ...draft,
+                server: { ...draft.server, domain: e.target.value },
+              }),
+          }}
+        />
+      </SettingsSection>
+      {registered && (
+        <>
+          <SettingsSection
+            id="world-targets"
+            title={t("worldSettings.targets")}
+            footer={
+              !node.advertise_targets.length
+                ? t("worldSettings.targetsEmpty")
+                : undefined
+            }
+          >
+            {node.advertise_targets.map((item, index) => (
+              <SettingsRow
+                key={index}
+                title={item.name}
+                description={item.description}
+                trailing={
+                  visibilityChoices.find(
+                    ({ value }) => value === item.visibility
+                  )?.label ?? item.visibility
+                }
+                {...(advertisedTargets.filter(({ name }) => name === item.name)
+                  .length === 1
+                  ? { open: { to: targetPath(item.name) } }
+                  : {
+                      trailing: (
+                        <SettingsRemoveButton
+                          label={t("worldSettings.removeDuplicate")}
+                          onClick={() =>
+                            patch({
+                              advertise_targets: advertisedTargets.filter(
+                                (_, i) => i !== index
+                              ),
+                            })
+                          }
+                        />
+                      ),
+                    })}
+              />
+            ))}
+            <SettingsRow
+              title={t("worldSettings.addTarget")}
+              open={{ to: `${root}/add-target${listSearch}` }}
+            />
+          </SettingsSection>
+          <SettingsSection
+            id="world-direct"
+            title={t("worldSettings.direct")}
+            footer={t("worldSettings.directHint")}
+          >
+            {node.direct_urls.map((url, index) => (
+              <SettingsRow
+                key={index}
+                title={url}
+                trailing={
+                  <SettingsRemoveButton
+                    label={t("worldSettings.remove")}
+                    onClick={() =>
+                      patch({
+                        direct_urls: node.direct_urls.filter(
+                          (_, i) => i !== index
+                        ),
+                      })
+                    }
+                  />
+                }
+              />
+            ))}
+            <SettingsRow
+              title={t("worldSettings.direct")}
+              input={{
+                value: directURL,
+                onChange: (e) => setDirectURL(e.target.value),
+              }}
+              trailing={
+                <SettingsAddButton
+                  onClick={() => {
+                    patch({
+                      direct_urls: [...node.direct_urls, directURL.trim()],
+                    })
+                    setDirectURL("")
+                  }}
+                  disabled={!directURL.trim()}
+                />
+              }
+            />
+          </SettingsSection>
+        </>
+      )}
+    </>
+  )
+  return renderPage(
+    <div className="settings-groups">
+      <UnsavedChangesGuard
+        dirty={dirty}
+        isLeaving={(next) => getSettingsEditorRoot(next.pathname) !== root}
+      />
+      {reloadError}
+      <SettingsStaleDraftNotice stale={edit.stale} />
+      {localTabActive && (
         <SettingsDraftActions
           dirty={dirty}
           saving={saving}
-          saveDisabled={!connected}
-          status={t("worldSettings.dirty")}
-          revertLabel={t("worldSettings.discard")}
+          saveDisabled={!connected || newTarget || edit.stale}
           onRevert={() => {
-            setDraft(base)
+            edit.revert()
             setError(undefined)
           }}
           saveLabel={t("worldSettings.save")}
           onSave={() => setConfirm("save")}
         />
       )}
-      <ConfigurationLayout
-        id="world-node"
-        title={t("worldSettings.node")}
-        {...sectionProps(
-          "node",
-          revokedLabel ??
-            (registered
-              ? `${nodeAddress} ${nodeConnection}`
-              : t("worldSettings.unjoined")),
-          node.enabled !== base.node.enabled ||
-            node.default_target !== base.node.default_target ||
-            !!inviteCode
-        )}
-        actions={
-          <>
-            {revokedLabel ? (
-              <StatusDot label={revokedLabel} tone="warning" />
-            ) : (
-              status(base.node.enabled, saved.running.node_enabled, !registered)
-            )}
-            {registered ? (
-              nodeSwitch
-            ) : (
-              <Tooltip>
-                <TooltipTrigger render={<span tabIndex={0} />}>
-                  {nodeSwitch}
-                </TooltipTrigger>
-                <TooltipContent>{t("worldSettings.joinFirst")}</TooltipContent>
-              </Tooltip>
-            )}
-          </>
-        }
-      >
-        {registered ? (
-          <FieldGroup className="grid min-w-0 items-start gap-3 sm:grid-cols-2">
-            <ul className="*:px-0 sm:col-span-2">
-              <RowListItem>
-                <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center">
-                  <div className="flex min-w-0 flex-1 flex-col gap-1 wrap-anywhere">
-                    <span>{nodeAddress}</span>
-                    <span className="color-muted">
-                      {liveNode?.revoked
-                        ? t("worldSettings.revokedHelp")
-                        : identityDetails.join(" ")}
-                    </span>
-                  </div>
-                  <Button
-                    variant="outline"
-                    className="self-end text-ui sm:self-center"
-                    onClick={() => {
-                      setError(undefined)
-                      setChanging(true)
-                    }}
-                  >
-                    {t(
-                      liveNode?.revoked
-                        ? "worldSettings.rejoin"
-                        : "worldSettings.change"
-                    )}
-                  </Button>
-                </div>
-              </RowListItem>
-            </ul>
-            <Choice
-              label={t("worldSettings.defaultAgent")}
-              value={node.default_target}
-              options={["", ...names]}
-              onChange={(default_target) => patch({ default_target })}
-            />
-          </FieldGroup>
-        ) : (
-          <>
-            <FieldDescription className="text-caption">
-              {t("worldSettings.joinInfo")}
-            </FieldDescription>
-            {joinFields}
-            {joinButton}
-          </>
-        )}
-      </ConfigurationLayout>
-      <ConfigurationLayout
-        title={t("worldSettings.remoteAccess")}
-        actions={
-          <Switch
-            aria-label={t("worldSettings.remoteAccess")}
-            checked={remote.enabled}
-            onCheckedChange={(enabled) => {
-              setDraft({
-                ...draft,
-                remote_access: { ...remote, enabled },
-                relays:
-                  enabled && !relays.length ? ["https://open.vaa.la"] : relays,
-              })
-              if (enabled) setExpanded({ ...expanded, remoteAccess: true })
-            }}
-          />
-        }
-        {...sectionProps(
-          "remoteAccess",
-          route
-            ? `${route} ${t("connection.state.connected")}`
-            : remote.enabled
-              ? t("worldSettings.disconnected")
-              : t("worldSettings.notEnabled"),
-          draft.web_url !== base.web_url ||
-            JSON.stringify(remote) !== JSON.stringify(base.remote_access)
-        )}
-      >
-        {remote.enabled && (
-          <>
-            {remoteURL && (
-              <div className="flex min-w-0 flex-col gap-2">
-                <div className="flex min-w-0 items-center gap-2">
-                  <code className="min-w-0 flex-1 truncate text-code">
-                    {remoteURL}
-                  </code>
-                  <CopyButton value={remoteURL} />
-                </div>
-                {new TextEncoder().encode(remoteURL).length <= 2953 && (
-                  <QRCodeCanvas
-                    value={remoteURL}
-                    size={512}
-                    style={{
-                      width: 160,
-                      height: 160,
-                      imageRendering: "pixelated",
-                    }}
-                    marginSize={4}
-                  />
-                )}
-                <p className="text-caption color-warning">
-                  {t("worldSettings.trustHint")}
-                </p>
-              </div>
-            )}
-            <FormInput
-              id="world-remote-name"
-              label={t("worldSettings.machineName")}
-              placeholder={t("worldSettings.hostname")}
-              value={remote.name ?? ""}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  remote_access: { ...remote, name: e.target.value },
-                })
-              }
-            />
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="text-ui">{t("worldSettings.webURL")}</span>
-              <span className="min-w-0 flex-1 truncate text-code">
-                {selectedPage?.origin || t("worldSettings.auto")}
-              </span>
-              {selectedPage?.local && (
-                <Badge variant="outline">{t("worldSettings.localOnly")}</Badge>
-              )}
-              <Button variant="outline" onClick={() => setEditPage(!editPage)}>
-                {t("worldSettings.editPage")}
-              </Button>
-            </div>
-            {editPage && (
-              <Input
-                id="world-web-url"
-                aria-label={t("worldSettings.webURL")}
-                value={draft.web_url ?? ""}
-                onChange={(e) =>
-                  setDraft({ ...draft, web_url: e.target.value })
-                }
-              />
-            )}
-          </>
-        )}
-        {remoteURL && remote.enabled && (
-          <Button
-            variant="outline"
-            className="self-start color-destructive"
-            onClick={() => {
-              setResetError(undefined)
-              setResetOpen(true)
-            }}
-          >
-            {t("worldSettings.resetToken")}
-          </Button>
-        )}
-      </ConfigurationLayout>
-      <ConfigurationLayout
-        id="world-relays"
-        title={t("worldSettings.relays")}
-        {...sectionProps(
-          "relays",
-          t("worldSettings.relaySummary", {
-            total: relayRows.length,
-            connected: relayRows.filter((row) => row.connected).length,
-          }),
-          JSON.stringify(relays) !== JSON.stringify(base.relays)
-        )}
-      >
-        <Field>
-          <FieldLabel htmlFor="world-relay-url" className="text-ui">
-            {t("worldSettings.relayURL")}
-          </FieldLabel>
-          <div className="flex min-w-0 items-center gap-2">
-            <Input
-              id="world-relay-url"
-              placeholder="https://open.vaa.la"
-              className="min-w-0 flex-1 text-ui"
-              value={relayURL}
-              onChange={(e) => setRelayURL(e.target.value)}
-            />
-            {add(
-              () => {
-                setDraft({ ...draft, relays: [...relays, relayURL.trim()] })
-                setRelayURL("")
-              },
-              !relayURL.trim() ||
-                [home, ...relays].some(
-                  (url) => url && relayKey(url) === relayKey(relayURL.trim())
-                )
-            )}
-          </div>
-        </Field>
-        <ul className="divide-y border-t">
-          {relayRows.map(({ url, implicit, connected }, i) => {
-            const state = connected
-              ? t("connection.state.connected")
-              : t("worldSettings.disconnected")
-            return (
-              <li key={i} className="flex min-w-0 items-center gap-2 py-2">
-                <StatusDot
-                  label={state}
-                  tone={connected ? "success" : "neutral"}
-                />
-                <span className="min-w-0 flex-1 truncate text-code">{url}</span>
-                {currentRelay === relayKey(url) && (
-                  <Badge variant="outline" title={currentInstance}>
-                    {t("worldSettings.currentConnection")}
-                  </Badge>
-                )}
-                {implicit ? (
-                  <span className="text-caption color-muted">
-                    {t("worldSettings.homeRelay")}
-                  </span>
-                ) : (
-                  remove(() =>
-                    setDraft({
-                      ...draft,
-                      relays: relays.filter((_, j) => j !== i - (home ? 1 : 0)),
-                    })
-                  )
-                )}
-              </li>
-            )
-          })}
-        </ul>
-      </ConfigurationLayout>
-      <ConfigurationLayout
-        title={t("worldSettings.relayMode")}
-        {...sectionProps(
-          "relayMode",
-          modeLabels[relayMode] ?? relayMode,
-          draft.relay_mode !== base.relay_mode
-        )}
-      >
-        <ToggleGroup
-          variant="outline"
-          spacing={0}
-          aria-label={t("worldSettings.relayMode")}
-          value={[relayMode]}
-          onValueChange={(values) => {
-            if (values[0]) setDraft({ ...draft, relay_mode: values[0] })
-          }}
-        >
-          {(["off", "domain", "public"] as const).map((mode) => (
-            <ToggleGroupItem
-              key={mode}
-              value={mode}
-              disabled={mode === "domain" && !draft.server.enabled}
-              className="text-ui selection-value aria-pressed:bg-primary aria-pressed:text-primary-foreground"
-            >
-              {modeLabels[mode]}
-            </ToggleGroupItem>
-          ))}
-        </ToggleGroup>
-      </ConfigurationLayout>
-      <ConfigurationLayout
-        title={t("worldSettings.server")}
-        {...sectionProps(
-          "server",
-          saved.running.server_enabled
-            ? `${t("worldSettings.running")} ${base.server.domain}`
-            : t("worldSettings.notEnabled"),
-          draft.server.enabled !== base.server.enabled ||
-            draft.server.domain !== base.server.domain
-        )}
-        actions={
-          <>
-            {status(base.server.enabled, saved.running.server_enabled)}
-            <Switch
-              aria-label={t("worldSettings.server")}
-              checked={draft.server.enabled}
-              onCheckedChange={(enabled) =>
-                setDraft({
-                  ...draft,
-                  relay_mode:
-                    !enabled && draft.relay_mode === "domain"
-                      ? "off"
-                      : draft.relay_mode,
-                  server: { ...draft.server, enabled },
-                })
-              }
-            />
-          </>
-        }
-      >
-        <FieldGroup className="grid min-w-0 items-start gap-3 sm:grid-cols-2">
-          <div className="flex min-w-0 flex-col gap-1">
-            <FormInput
-              id="world-server-domain"
-              aria-describedby={
-                base.server.is_database_created
-                  ? "world-server-domain-help world-server-domain-hint"
-                  : "world-server-domain-help"
-              }
-              placeholder="home"
-              label={t("worldSettings.domain")}
-              value={draft.server.domain}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  server: { ...draft.server, domain: e.target.value },
-                })
-              }
-            />
-            <p
-              id="world-server-domain-help"
-              className="text-caption color-muted"
-            >
-              {t("worldSettings.domainHelp")}
-            </p>
-            {base.server.is_database_created && (
-              <p
-                className="text-caption color-muted"
-                id="world-server-domain-hint"
-              >
-                {t("worldSettings.domainHint")}
-              </p>
-            )}
-          </div>
-        </FieldGroup>
-      </ConfigurationLayout>
-      {registered && (
-        <>
-          <ConfigurationLayout
-            title={t("worldSettings.targets")}
-            {...sectionProps(
-              "targets",
-              node.advertise_targets.length
-                ? t("worldSettings.targetCount", {
-                    count: node.advertise_targets.length,
-                  })
-                : t("worldSettings.notSet"),
-              JSON.stringify(node.advertise_targets) !==
-                JSON.stringify(base.node.advertise_targets)
-            )}
-          >
-            <FieldGroup className="grid min-w-0 items-start gap-3 sm:grid-cols-2">
-              <Choice
-                label={t("settings.sections.agents")}
-                options={names}
-                value={newTarget}
-                onChange={setTargetName}
-              />
-              <Choice
-                label={t("worldSettings.visibility")}
-                options={["domain", "public"]}
-                value={targetVisibility}
-                onChange={setTargetVisibility}
-                action={add(
-                  () =>
-                    patch({
-                      advertise_targets: [
-                        ...node.advertise_targets,
-                        { name: newTarget, visibility: targetVisibility },
-                      ],
-                    }),
-                  !newTarget
-                )}
-              />
-            </FieldGroup>
-            {node.advertise_targets.length === 0 ? (
-              <p className="text-caption color-muted">
-                {t("worldSettings.targetsEmpty")}
-              </p>
-            ) : (
-              <ul className="divide-y border-t">
-                {node.advertise_targets.map((target, i) => {
-                  const change = (v: Partial<typeof target>) =>
-                    patch({
-                      advertise_targets: node.advertise_targets.map(
-                        (item, j) => (i === j ? { ...item, ...v } : item)
-                      ),
-                    })
-                  return (
-                    <li
-                      key={i}
-                      className="grid min-w-0 grid-cols-2 items-center gap-2 py-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,2fr)]"
-                    >
-                      <Choice
-                        hideLabel
-                        label={t("settings.sections.agents")}
-                        value={target.name}
-                        options={names}
-                        onChange={(name) => change({ name })}
-                      />
-                      <Choice
-                        hideLabel
-                        label={t("worldSettings.visibility")}
-                        value={target.visibility}
-                        options={["domain", "public"]}
-                        onChange={(visibility) => change({ visibility })}
-                      />
-                      <div className="col-span-2 flex min-w-0 items-center gap-2 sm:col-span-1">
-                        <Input
-                          aria-label={t("worldSettings.description")}
-                          placeholder={t("worldSettings.description")}
-                          className="min-w-0 flex-1 text-ui"
-                          value={target.description ?? ""}
-                          onChange={(e) =>
-                            change({ description: e.target.value })
-                          }
-                        />
-                        {remove(() =>
-                          patch({
-                            advertise_targets: node.advertise_targets.filter(
-                              (_, j) => i !== j
-                            ),
-                          })
-                        )}
-                      </div>
-                    </li>
-                  )
-                })}
-              </ul>
-            )}
-          </ConfigurationLayout>
-          <ConfigurationLayout
-            title={t("worldSettings.direct")}
-            {...sectionProps(
-              "direct",
-              node.direct_urls.length
-                ? t("worldSettings.directCount", {
-                    count: node.direct_urls.length,
-                  })
-                : t("worldSettings.directViaRelay"),
-              JSON.stringify(node.direct_urls) !==
-                JSON.stringify(base.node.direct_urls)
-            )}
-          >
-            <div className="flex min-w-0 items-center gap-2">
-              <Input
-                aria-label={t("worldSettings.direct")}
-                placeholder={t("worldSettings.direct")}
-                className="min-w-0 flex-1 text-ui"
-                value={directURL}
-                onChange={(e) => setDirectURL(e.target.value)}
-              />
-              {add(() => {
-                patch({ direct_urls: [...node.direct_urls, directURL.trim()] })
-                setDirectURL("")
-              }, !directURL.trim())}
-            </div>
-            <p className="text-caption color-muted">
-              {t("worldSettings.directHint")}
-            </p>
-            {node.direct_urls.length > 0 && (
-              <ul className="divide-y border-t">
-                {node.direct_urls.map((v, i) => (
-                  <li key={i} className="flex min-w-0 items-center gap-2 py-2">
-                    <Input
-                      aria-label={t("worldSettings.direct")}
-                      className="min-w-0 flex-1 text-ui"
-                      value={v}
-                      onChange={(e) =>
-                        patch({
-                          direct_urls: node.direct_urls.map((old, j) =>
-                            i === j ? e.target.value : old
-                          ),
-                        })
-                      }
-                    />
-                    {remove(() =>
-                      patch({
-                        direct_urls: node.direct_urls.filter((_, j) => i !== j),
-                      })
-                    )}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </ConfigurationLayout>
-        </>
-      )}
+      <fieldset className="contents" disabled={saving}>
+        {editingTarget ? targetEditor : worldSections}
+      </fieldset>
       <Dialog open={changing} onOpenChange={setChanging}>
         <DialogContent>
           <DialogHeader>
@@ -1061,17 +1027,35 @@ function WorldEditor({
         title={t("worldSettings.confirm")}
         description={t("worldSettings.warning")}
         preview={
-          archive
-            ? t("worldSettings.archive", { domain: draft.server.domain })
-            : undefined
+          <>
+            {archive &&
+              t("worldSettings.archive", { domain: draft.server.domain })}
+            {joinStale ? (
+              <p role="status" className="text-caption color-warning">
+                {t(
+                  edit.stale
+                    ? "worldSettings.joinConfigChangedWithEdits"
+                    : "worldSettings.joinConfigChanged"
+                )}
+              </p>
+            ) : (
+              error != null && <RequestError error={error} />
+            )}
+            <SettingsStaleDraftNotice stale={edit.stale && !joinStale} />
+          </>
         }
         confirmLabel={t("worldSettings.save")}
         pending={saving}
+        confirmDisabled={!connected || edit.stale}
         onOpenChange={(open) => {
-          if (!open) setConfirm(null)
+          if (!open) {
+            setConfirm(null)
+            setError(undefined)
+          }
         }}
         onConfirm={() => void save()}
       />
-    </div>
+    </div>,
+    targetDraft?.name
   )
 }

@@ -12,6 +12,13 @@ export type TerminalKey =
   | "ctrl-z"
   | "home"
   | "end"
+  | "page-up"
+  | "page-down"
+  | "delete"
+  | "ctrl-r"
+  | "ctrl-l"
+  | "ctrl-u"
+  | "ctrl-w"
 
 const cursorKeyLetters: Partial<Record<TerminalKey, string>> = {
   up: "A",
@@ -22,13 +29,20 @@ const cursorKeyLetters: Partial<Record<TerminalKey, string>> = {
   end: "F",
 }
 
-const controlKeySequences: Partial<Record<TerminalKey, string>> = {
+const fixedKeySequences: Partial<Record<TerminalKey, string>> = {
   esc: "\x1b",
   tab: "\t",
   enter: "\r",
   "ctrl-c": "\x03",
   "ctrl-d": "\x04",
   "ctrl-z": "\x1a",
+  "page-up": "\x1b[5~",
+  "page-down": "\x1b[6~",
+  delete: "\x1b[3~",
+  "ctrl-r": "\x12",
+  "ctrl-l": "\x0c",
+  "ctrl-u": "\x15",
+  "ctrl-w": "\x17",
 }
 
 // 返回 Ctrl 加上这个字符对应的控制字节；不是单个可加 Ctrl 的字符（中文、粘贴的整段文字）时返回 undefined
@@ -49,5 +63,5 @@ export function getTerminalKeySequence(
   const cursorLetter = cursorKeyLetters[key]
   if (cursorLetter)
     return "\x1b" + (isApplicationCursorMode ? "O" : "[") + cursorLetter
-  return controlKeySequences[key]!
+  return fixedKeySequences[key]!
 }

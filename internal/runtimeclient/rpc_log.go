@@ -2,6 +2,7 @@ package runtimeclient
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"time"
 )
@@ -110,14 +111,27 @@ func (c *clientImpl) appendRPCFrame(frame RPCFrame) {
 	c.rpcLogDirty = true
 }
 
-// observeRPCFrame 尽力采集一帧，队列拥塞只计数并合并唤醒，不阻塞网络读写。
+// observeRPCFrame 尽力采集一条 JSON-RPC 消息，队列拥塞只计数并合并唤醒，不阻塞网络读写。
 func (c *clientConnection) observeRPCFrame(direction RPCDirection, method string, payload []byte) {
 	// 1. 跳过浏览器高频消息以及关闭或暂停采集期间的帧。
 	if c.rpcSamples == nil || c.rpcLogPaused.Load() || method == "browser/event" || method == "browser/send" {
 		return
 	}
-	frame := RPCFrame{ConnectionID: c.rpcConnectionID, Time: time.Now(), Direction: direction, Payload: slices.Clone(payload)}
-	// 2. 投递失败只增加丢帧计数，通知循环刷新观察状态。
+	// 2. 省略含桌面密码或机器令牌的载荷，未配对的响应只保留编号。
+	switch {
+	case direction == RPCSent && (method == "executor/set" || method == "executor/setLocalDesktop"),
+		direction == RPCReceived && (method == "executor/config/list" || method == "executor/getConnectCommands" || method == ""):
+		var envelope struct {
+			ID     json.RawMessage `json:"id,omitempty"`
+			Method string          `json:"method,omitempty"`
+		}
+		_ = json.Unmarshal(payload, &envelope)
+		payload, _ = json.Marshal(envelope)
+	default:
+		payload = slices.Clone(payload)
+	}
+	frame := RPCFrame{ConnectionID: c.rpcConnectionID, Time: time.Now(), Direction: direction, Payload: payload}
+	// 3. 投递失败只增加丢帧计数，通知循环刷新观察状态。
 	select {
 	case c.rpcSamples <- frame:
 	default:

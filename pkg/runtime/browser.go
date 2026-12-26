@@ -12,9 +12,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strconv"
@@ -90,7 +92,7 @@ func (r *runtimeImpl) borrowBrowserWorkspace(ctx context.Context, id defs.Conver
 	executorID = cmp.Or(executorID, defaultID)
 	// 2. 只借用目标执行器上已经装配的工作区。
 	for _, detail := range details {
-		if detail.ID == executorID && (detail.Kind == defs.ExecutorKindLocal || detail.Kind == defs.ExecutorKindSSH) {
+		if detail.ID == executorID && slices.Contains(detail.Capabilities, defs.ExecutorCapabilityBrowser) {
 			ws, commandCtx, release, err := running.conversation.BorrowExecutorWorkspace(ctx, executorID, isStream)
 			if err != nil {
 				return nil, nil, nil, "", ErrBrowserExecutorUnavailable
@@ -143,7 +145,7 @@ func (r *runtimeImpl) ListBrowserSessions(ctx context.Context, p *ListBrowserSes
 // ControlBrowser 校验操作后在所选工作区执行一次命令。
 func (r *runtimeImpl) ControlBrowser(ctx context.Context, p *ControlBrowserParams) error {
 	// 1. 检查参数，生成固定操作命令。
-	command, err := getBrowserControlCommand(p)
+	command, err := getBrowserControlArgs(p)
 	if err != nil {
 		return err
 	}
@@ -153,84 +155,81 @@ func (r *runtimeImpl) ControlBrowser(ctx context.Context, p *ControlBrowserParam
 		return err
 	}
 	defer release()
-	_, err = runBrowserCommand(ctx, ws, command, 30*time.Second)
+	_, err = runBrowserCommand(ctx, ws, command, nil, 30*time.Second)
 	return err
 }
 
-// getBrowserControlCommand 按动作校验参数并生成 Bash 命令。
-func getBrowserControlCommand(p *ControlBrowserParams) (string, error) {
+// getBrowserControlArgs 按动作校验参数并生成 CLI 参数。
+func getBrowserControlArgs(p *ControlBrowserParams) ([]string, error) {
 	// 1. 校验会话名称、宽高和页面地址的适用范围。
 	if !browserSessionPattern.MatchString(p.SessionName) {
-		return "", ErrInvalidBrowserSession
+		return nil, ErrInvalidBrowserSession
 	}
 	if p.Width != 0 || p.Height != 0 || p.Action == BrowserActionViewport {
 		if p.Action != BrowserActionViewport || p.Width < 1 || p.Width > 8192 || p.Height < 1 || p.Height > 8192 {
-			return "", ErrInvalidBrowserViewport
+			return nil, ErrInvalidBrowserViewport
 		}
 	}
 	// 2. 只允许切换和关闭标签页时传入稳定标识。
 	if p.Action == BrowserActionTabSelect || p.Action == BrowserActionTabClose {
 		if !browserTabIDPattern.MatchString(p.TabID) {
-			return "", ErrInvalidBrowserTabID
+			return nil, ErrInvalidBrowserTabID
 		}
 	} else if p.TabID != "" {
-		return "", ErrInvalidBrowserTabID
+		return nil, ErrInvalidBrowserTabID
 	}
 	// 3. 打开页面必须提供地址，新建标签页时可留空。
 	if p.Action == BrowserActionOpen || p.URL != "" {
 		parsed, err := url.Parse(p.URL)
 		if (p.Action != BrowserActionOpen && p.Action != BrowserActionTabNew) || err != nil || parsed.Hostname() == "" || (!strings.HasPrefix(p.URL, "https://") && !strings.HasPrefix(p.URL, "http://")) || strings.IndexFunc(p.URL, unicode.IsControl) >= 0 {
-			return "", ErrInvalidBrowserURL
+			return nil, ErrInvalidBrowserURL
 		}
 	}
-	// 4. 映射允许的操作，分别引用每个动态参数。
-	command := "agent-browser --session " + workspace.QuoteShellWord(p.SessionName) + " "
+	// 4. 映射允许的操作，将动态参数逐项传给 CLI。
+	args := []string{"--session", p.SessionName}
 	switch p.Action {
 	case BrowserActionTabNew:
-		if p.URL == "" {
-			return command + "tab new", nil
+		args = append(args, "tab", "new")
+		if p.URL != "" {
+			args = append(args, p.URL)
 		}
-		return command + "tab new " + workspace.QuoteShellWord(p.URL), nil
 	case BrowserActionTabSelect:
-		return command + "tab " + workspace.QuoteShellWord(p.TabID), nil
+		args = append(args, "tab", p.TabID)
 	case BrowserActionTabClose:
-		return command + "tab close " + workspace.QuoteShellWord(p.TabID), nil
+		args = append(args, "tab", "close", p.TabID)
 	case BrowserActionOpen:
-		return command + "open " + workspace.QuoteShellWord(p.URL), nil
+		args = append(args, "open", p.URL)
 	case BrowserActionViewport:
-		return command + "set viewport " + workspace.QuoteShellWord(strconv.Itoa(p.Width)) + " " + workspace.QuoteShellWord(strconv.Itoa(p.Height)), nil
+		args = append(args, "set", "viewport", strconv.Itoa(p.Width), strconv.Itoa(p.Height))
 	case BrowserActionBack, BrowserActionForward, BrowserActionReload, BrowserActionClose:
-		return command + string(p.Action), nil
+		args = append(args, string(p.Action))
 	default:
-		return "", ErrInvalidBrowserAction
+		return nil, ErrInvalidBrowserAction
 	}
+	return args, nil
 }
 
 // runBrowserCommand 在工作区根目录启动命令，等待退出并转换错误。
-func runBrowserCommand(ctx context.Context, ws workspace.Workspace, command string, timeout time.Duration) ([]byte, error) {
+func runBrowserCommand(ctx context.Context, ws workspace.Workspace, args, environment []string, timeout time.Duration) ([]byte, error) {
 	// 1. 限时启动进程，只收集标准输出。
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var out bytes.Buffer
-	process, err := ws.StartProcess(ctx, &workspace.ProcessRequest{Directory: ws.GetRootDirectory(), Command: command, Stdout: &out, Stderr: io.Discard})
+	process, err := ws.StartProcess(ctx, &workspace.ProcessRequest{Directory: ws.GetRootDirectory(), Program: "agent-browser", Args: args, Env: environment, Stdout: &out, Stderr: io.Discard})
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return nil, ErrBrowserOperationTimedOut
 		}
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, exec.ErrNotFound) {
+			return nil, ErrBrowserUnavailable
+		}
+		if errors.Is(err, fs.ErrPermission) {
+			return nil, ErrBrowserNotExecutable
+		}
 		return nil, ErrBrowserExecutorUnavailable
 	}
 	// 2. 取消时终止进程，等待进程和终止操作全部结束。
-	terminated := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		if process.Terminate() != nil {
-			_ = process.Close()
-		}
-		close(terminated)
-	})
-	code, err := process.Wait()
-	if !stop() {
-		<-terminated
-	}
+	code, err := waitRequestProcess(ctx, process)
 	// 3. 将命令和连接错误映射到浏览器错误。
 	switch {
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
@@ -259,7 +258,7 @@ func runBrowserCommand(ctx context.Context, ws workspace.Workspace, command stri
 // getBrowserSessions 解析目标机器的活跃会话名列表。
 func getBrowserSessions(ctx context.Context, ws workspace.Workspace) ([]string, error) {
 	// 1. 查询列表并检查响应结构。
-	out, err := runBrowserCommand(ctx, ws, "agent-browser session list --json", 10*time.Second)
+	out, err := runBrowserCommand(ctx, ws, []string{"session", "list", "--json"}, nil, 10*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -279,7 +278,7 @@ func getBrowserSessions(ctx context.Context, ws workspace.Workspace) ([]string, 
 // getBrowserStatus 读取指定会话的串流状态，分开返回公开信息与拨号端口。
 func getBrowserStatus(ctx context.Context, ws workspace.Workspace, name string) (BrowserSessionInfo, int, error) {
 	// 1. 运行状态查询并检查启用标记。
-	out, err := runBrowserCommand(ctx, ws, "agent-browser --session "+workspace.QuoteShellWord(name)+" stream status --json", 10*time.Second)
+	out, err := runBrowserCommand(ctx, ws, []string{"--session", name, "stream", "status", "--json"}, nil, 10*time.Second)
 	if err != nil {
 		return BrowserSessionInfo{}, 0, err
 	}
@@ -318,26 +317,31 @@ func (r *runtimeImpl) AttachBrowser(ctx context.Context, p *AttachBrowserParams)
 	if quality < 50 || quality > 95 {
 		return nil, ErrInvalidBrowserConfig
 	}
-	var command string
+	var command []string
 	if p.OpenURL != "" {
-		command, err = getBrowserControlCommand(&ControlBrowserParams{SessionName: p.SessionName, Action: BrowserActionOpen, URL: p.OpenURL})
+		command, err = getBrowserControlArgs(&ControlBrowserParams{SessionName: p.SessionName, Action: BrowserActionOpen, URL: p.OpenURL})
 		if err != nil {
 			return nil, err
 		}
-		command = fmt.Sprintf("AGENT_BROWSER_STREAM_QUALITY=%d %s", quality, command)
 	}
 	// 2. 打开页面或确认会话仍存在，接入失败时归还工作区。
 	ws, ctx, release, _, err := r.borrowBrowserWorkspace(ctx, p.ConversationID, p.ExecutorID, true)
 	if err != nil {
 		return nil, err
 	}
+	ctx, stopOnline := workspace.WithEnvdOnline(ctx, ws)
+	releaseWorkspace := release
+	release = func() { stopOnline(); releaseWorkspace() }
 	defer func() {
 		if err != nil {
 			release()
 		}
 	}()
-	if command != "" {
-		if _, err = runBrowserCommand(ctx, ws, command, 30*time.Second); err != nil {
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	if len(command) != 0 {
+		if _, err = runBrowserCommand(ctx, ws, command, []string{"AGENT_BROWSER_STREAM_QUALITY=" + strconv.Itoa(quality)}, 30*time.Second); err != nil {
 			return nil, err
 		}
 	} else {
@@ -360,7 +364,9 @@ func (r *runtimeImpl) AttachBrowser(ctx context.Context, p *AttachBrowserParams)
 	address := "127.0.0.1:" + strconv.Itoa(port)
 	handshake, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	transport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) { return ws.Dial(handshake, "tcp", address) }}
+	transport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return workspace.DialInteractive(handshake, ws, "tcp", address, defs.ExecutorCapabilityBrowser)
+	}}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	upstream, _, err := websocket.Dial(handshake, "ws://"+address+"/", &websocket.DialOptions{HTTPClient: client})
@@ -537,8 +543,8 @@ func (a *browserAttachmentImpl) pickElement(ctx context.Context, point PickBrows
 	stop := context.AfterFunc(a.ctx, cancel)
 	defer stop()
 	script := fmt.Sprintf("(%s)(%d,%d)", browserPickScript, point.X, point.Y)
-	command := "agent-browser --session " + workspace.QuoteShellWord(a.sessionName) + " eval -b " + workspace.QuoteShellWord(base64.StdEncoding.EncodeToString([]byte(script))) + " --json"
-	out, err := runBrowserCommand(ctx, a.workspace, command, 10*time.Second)
+	args := []string{"--session", a.sessionName, "eval", "-b", base64.StdEncoding.EncodeToString([]byte(script)), "--json"}
+	out, err := runBrowserCommand(ctx, a.workspace, args, nil, 10*time.Second)
 	if err != nil {
 		return nil, err
 	}

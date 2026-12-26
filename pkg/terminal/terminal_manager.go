@@ -29,14 +29,16 @@ type TerminalManager interface {
 	IsBusy() bool
 }
 
-// terminalManagerImpl 保存一组登记的全部 Terminal，不用事件循环：查询直接读登记表，容量上限按 Best-Effort 检查，
-// 同一批并发启动的命令可能同时通过检查。
+// terminalManagerImpl 保存一组登记的全部 Terminal；查询直接读登记表，启动与停止串行登记。
 type terminalManagerImpl struct {
 	opt *TerminalManagerOpt
 	// terminals 是已登记的 Terminal（含正在启动和启动失败的），以编号为键；查询直接读。
 	terminals syncmap.SyncMap[string, *terminalImpl]
-	// stopping 在 Run 的 ctx 结束时关闭：之后不再登记新命令，各 Terminal 据此停止进程。
-	stopping chan struct{}
+	// stopContext 在 Run 结束时取消，正在启动和已启动的命令据此收尾。
+	stopContext context.Context
+	stop        context.CancelFunc
+	// startMu 保证停止后不再向任务组登记命令。
+	startMu sync.Mutex
 	// tasks 是各 Terminal 的 run，Run 返回前等待。
 	tasks sync.WaitGroup
 }
@@ -74,9 +76,9 @@ func NewTerminalManager(opt *TerminalManagerOpt) (TerminalManager, error) {
 		return nil, errors.New("terminal manager requires positive MaxTerminals and MaxOutputBytes")
 	}
 	managerOpt := *opt
+	stopContext, stop := context.WithCancel(context.Background())
 	return &terminalManagerImpl{
-		opt:      &managerOpt,
-		stopping: make(chan struct{}),
+		opt: &managerOpt, stopContext: stopContext, stop: stop,
 	}, nil
 }
 
@@ -84,7 +86,9 @@ func NewTerminalManager(opt *TerminalManagerOpt) (TerminalManager, error) {
 func (m *terminalManagerImpl) Run(ctx context.Context) error {
 	// 1. 等待 ctx 结束，关闭停止信号，不再登记新命令。
 	<-ctx.Done()
-	close(m.stopping)
+	m.startMu.Lock()
+	m.stop()
+	m.startMu.Unlock()
 	// 2. 等待全部命令任务结束后返回 nil；单条停止失败由 Terminal 记警告。
 	m.tasks.Wait()
 	return nil
@@ -93,18 +97,22 @@ func (m *terminalManagerImpl) Run(ctx context.Context) error {
 // StartTerminal 登记并启动命令，等待启动结果。
 func (m *terminalManagerImpl) StartTerminal(ctx context.Context, request *TerminalRequest) (Terminal, error) {
 	// 1. 拒绝已停止的管理器，容量已满时尝试淘汰最早结束的命令；被拒绝时关闭独占的工作区。
-	if isChannelClosed(m.stopping) {
+	m.startMu.Lock()
+	if m.stopContext.Err() != nil {
+		m.startMu.Unlock()
 		request.CloseWorkspace(ctx)
 		return nil, ErrTerminalManagerStopped
 	}
 	if err := m.evictFinishedTerminal(); err != nil {
+		m.startMu.Unlock()
 		request.CloseWorkspace(ctx)
 		return nil, err
 	}
 	// 2. 登记命令并启动任务；命令不随本次调用的 ctx 取消。
 	terminal := newTerminal(newTerminalID(), request, m.opt)
 	m.terminals.Store(terminal.id, terminal)
-	m.tasks.Go(func() { terminal.run(context.WithoutCancel(ctx), m.stopping) })
+	m.tasks.Go(func() { terminal.run(context.WithoutCancel(ctx), m.stopContext) })
+	m.startMu.Unlock()
 	// 3. 等待启动结果；ctx 先结束时返回错误，命令仍可在启动成功后从列表找回。
 	select {
 	case <-terminal.started:

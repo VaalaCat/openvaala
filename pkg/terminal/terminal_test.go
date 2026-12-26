@@ -11,14 +11,60 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
+	"github.com/VaalaCat/openvaala/internal/envdlink"
+	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/telemetry/telemetrytest"
 	"github.com/VaalaCat/openvaala/pkg/terminal"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
 )
+
+// TestTerminalManagerCancelsOfflineStartup 验证关闭管理器不等待机器的离线时限。
+func TestTerminalManagerCancelsOfflineStartup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		connections := envdlink.NewEnvdConnections()
+		connections.SetEnvdConnections([]envdlink.EnvdConnectionConfig{{ExecutorID: "machine", Token: "token", OfflineWait: 30 * time.Second}})
+		defer connections.SetEnvdConnections(nil)
+		connection, _ := connections.GetConnection("machine")
+		opt := workspace.NewEnvdWorkspaceOpt("/project", connection)
+		opt.Machine.PathStyle = defs.PathStylePOSIX
+		ws, err := workspace.NewEnvdWorkspace(opt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manager, err := terminal.NewTerminalManager(terminal.NewTerminalManagerOpt())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		closed, started := make(chan error, 1), make(chan error, 1)
+		go func() { closed <- manager.Run(ctx) }()
+		go func() {
+			_, err := manager.StartTerminal(t.Context(), &terminal.TerminalRequest{Workspace: ws, Directory: "/project", Command: "true"})
+			started <- err
+		}()
+		synctest.Wait()
+		if !manager.IsBusy() {
+			t.Fatal("command was not waiting for startup")
+		}
+		start := time.Now()
+		cancel()
+		if err := <-closed; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-started; !errors.Is(err, context.Canceled) {
+			t.Fatalf("startup error = %v", err)
+		}
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Fatalf("close took %s", elapsed)
+		}
+	})
+}
 
 // TestTerminal 验证终端运行、输出和停止。
 func TestTerminal(t *testing.T) {

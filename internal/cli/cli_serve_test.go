@@ -19,12 +19,104 @@ import (
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
+	"github.com/VaalaCat/openvaala/pkg/runtimeserver"
 	"github.com/VaalaCat/openvaala/pkg/sessiontoken"
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
+	"github.com/gin-gonic/gin"
 	"gopkg.in/yaml.v3"
 )
 
 const serveTestToken = "serve-token"
+
+// serveDrainListener 在 HTTP Serve 开始接受下一条连接时通知测试。
+type serveDrainListener struct {
+	net.Listener
+	nextAccept chan struct{}
+	accepted   bool
+}
+
+func (l *serveDrainListener) Accept() (net.Conn, error) {
+	if l.accepted && l.nextAccept != nil {
+		close(l.nextAccept)
+		l.nextAccept = nil
+	}
+	conn, err := l.Listener.Accept()
+	l.accepted = err == nil
+	return conn, err
+}
+
+// TestServeDrainTimeout 检查剩余 HTTP 连接不会阻断停止或重启。
+func TestServeDrainTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		request, restart bool
+	}{
+		{"restart with new connection", false, true},
+		{"restart with pending request", true, true},
+		{"stop with pending request", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			accepted, entered, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			defer close(release)
+			engine := gin.New()
+			engine.GET("/pending", func(c *gin.Context) { close(entered); <-release })
+			requests := make(chan runtimeserver.ServeRestartRequest, 1)
+			type result struct {
+				restart *runtimeserver.ServeRestartRequest
+				err     error
+			}
+			done := make(chan result, 1)
+			go func() {
+				restart, err := runServeHTTP(ctx, &serveDrainListener{Listener: listener, nextAccept: accepted}, engine, nil, nil, nil, nil, nil, requests, false)
+				done <- result{restart, err}
+			}()
+			conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			started := accepted
+			if tc.request {
+				if _, err := io.WriteString(conn, "GET /pending HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+					t.Fatal(err)
+				}
+				started = entered
+			}
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("HTTP server did not accept the connection")
+			}
+			if tc.restart {
+				requests <- runtimeserver.ServeRestartRequest{ArchiveWorldServer: true}
+			} else {
+				cancel()
+			}
+			select {
+			case result := <-done:
+				if result.err != nil || (result.restart != nil) != tc.restart || result.restart != nil && !result.restart.ArchiveWorldServer {
+					t.Fatalf("restart=%+v, error=%v", result.restart, result.err)
+				}
+			case <-time.After(9 * time.Second):
+				t.Fatal("HTTP shutdown did not return")
+			}
+			if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := conn.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+				t.Fatalf("connection not closed: %d bytes, %v", n, err)
+			}
+		})
+	}
+}
 
 func TestServeListenPrecedence(t *testing.T) {
 	for _, tt := range []struct {

@@ -416,6 +416,39 @@ export function getMessageSource(item: Item): "user" | "reply" | "agent" {
   return item.model_call_id ? "reply" : "agent"
 }
 
+// 标记同轮同次模型调用中，已在助手回复之后结束且只有加密内容的思考。
+export function getTrailingEncryptedReasoningIndices(
+  items: readonly { item: Item | null; isStreaming?: boolean }[]
+): ReadonlySet<number> {
+  // 1. 按原序记录已出现的回复，并标记满足全部条件的思考。
+  const repliedCallsByTurn = new Map<TurnID, Set<string>>()
+  const hiddenIndices = new Set<number>()
+  for (const [index, { item, isStreaming }] of items.entries()) {
+    if (!item?.turn_id || !item.model_call_id) continue
+    const { turn_id: turnID, model_call_id: callID, reasoning } = item
+    if (item.kind === "message" && getMessageSource(item) === "reply") {
+      let repliedCalls = repliedCallsByTurn.get(turnID)
+      if (!repliedCalls) {
+        repliedCalls = new Set()
+        repliedCallsByTurn.set(turnID, repliedCalls)
+      }
+      repliedCalls.add(callID)
+    } else if (
+      item.kind === "reasoning" &&
+      !isStreaming &&
+      (reasoning?.status === "completed" ||
+        reasoning?.status === "interrupted") &&
+      repliedCallsByTurn.get(turnID)?.has(callID) &&
+      reasoning.encrypted?.trim() &&
+      !reasoning.summary?.join("").trim() &&
+      !reasoning.content?.join("").trim()
+    ) {
+      hiddenIndices.add(index)
+    }
+  }
+  return hiddenIndices
+}
+
 // 将工具结果并入调用，在同一 Turn 内按原序组织过程与连续模型错误。
 export function getMessageRows(
   items: ViewItem[],
@@ -430,12 +463,14 @@ export function getMessageRows(
   // 1. 配对工具调用和结果，记录各轮最后一次思考、调用或回复的位置。
   const resultsByCallID = getToolResultsByCallID(items)
   const callIDs = new Set<string>()
+  const hiddenReasoning = getTrailingEncryptedReasoningIndices(items)
   const lastProcessStepByTurn = new Map<TurnID, number>()
   for (const [index, { item, turnID }] of items.entries()) {
     if (item.tool_call) callIDs.add(item.tool_call.call_id)
     if (
       aggregation.progressReplies &&
       turnID &&
+      !hiddenReasoning.has(index) &&
       (item.kind === "tool_call" ||
         item.kind === "reasoning" ||
         (item.kind === "message" && getMessageSource(item) === "reply"))
@@ -490,7 +525,7 @@ export function getMessageRows(
         items[segmentEnd].turnID === view.turnID
       )
         segmentEnd++
-      // 3. 聚合选项、成员、结果配对与分页接缝未变时，直接保留整轮。
+      // 3. 聚合选项、成员可见性、结果配对与分页接缝未变时，直接保留整轮。
       if (
         previousTurn &&
         sameAggregation &&
@@ -499,6 +534,12 @@ export function getMessageRows(
         previousTurn.items.every((member, offset) => {
           if (member !== items[index + offset]) return false
           if (pageSeams.has(member.key) !== previous!.pageSeams.has(member.key))
+            return false
+          if (
+            member.item.kind === "reasoning" &&
+            previousItems.has(member.key) ===
+              hiddenReasoning.has(index + offset)
+          )
             return false
           if (
             member.item.kind === "message" &&
@@ -538,6 +579,7 @@ export function getMessageRows(
       rows.push(turnRow)
     }
     if (turnRow?.kind === "turn" && view.turnID) turnRow.items.push(view)
+    if (hiddenReasoning.has(index)) continue
     if (view.item.kind === "model_call_result") continue
     const resultCallID = view.item.tool_result?.call_id
     if (resultCallID && callIDs.has(resultCallID)) continue

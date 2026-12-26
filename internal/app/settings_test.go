@@ -16,8 +16,8 @@ import (
 	"github.com/VaalaCat/mygo-kit"
 	s "github.com/VaalaCat/mygo/style"
 	"github.com/VaalaCat/mygo/ui"
-	"github.com/VaalaCat/openvaala/internal/config"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
+	"github.com/VaalaCat/openvaala/pkg/agent"
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
@@ -48,7 +48,7 @@ func TestSkillSettingsSwitchInset(t *testing.T) {
 
 			row, found := tester.Find(tt.info.Name)
 			track, ok := tester.Find("Enable " + tt.info.Name)
-			if !found || !ok || track.W != 36 || track.X != row.X+row.W+8 || track.X+track.W != min(row.X+688, float32(tt.width)-d.preferences.Workspace.Right.Size-16) {
+			if !found || !ok || track.W != 36 || track.X != row.X+row.W+13 || track.X+track.W != min(row.X+688, float32(tt.width)-d.preferences.Workspace.Right.Size-16)-12 {
 				t.Fatalf("技能开关未对齐分组右侧：%v %v", row, track)
 			}
 		})
@@ -196,8 +196,18 @@ func TestSkillSettingsToggle(t *testing.T) {
 				}
 				d.tasks.Wait()
 			}
+			if err := tester.Click("review"); err != nil {
+				t.Fatal(err)
+			}
+			if !tester.HasText(d.t("skill.path")) || len(writes) != 0 {
+				t.Fatal("detail click wrote to skill configuration")
+			}
+			tester.Key(0, ui.KeyBack)
 			click()
 			click()
+			if tester.HasText(d.t("skill.path")) {
+				t.Fatal("switch click opened details")
+			}
 			wantWrite := runtimeprotocol.SetSkillDisabledParams{Name: "review", Disabled: !tt.initialDisabled}
 			if !slices.Equal(writes, []runtimeprotocol.SetSkillDisabledParams{wantWrite}) {
 				t.Fatalf("setDisabled calls while saving = %+v, want one %+v", writes, wantWrite)
@@ -210,6 +220,8 @@ func TestSkillSettingsToggle(t *testing.T) {
 				if !tester.HasText(tt.writeErr.Error()) {
 					t.Fatalf("write error missing: %q", tester.Texts())
 				}
+				tester.MoveTo(ui.Point{X: 20, Y: 600})
+				tester.Advance(10 * time.Second)
 				click()
 				if !slices.Equal(writes, []runtimeprotocol.SetSkillDisabledParams{wantWrite, wantWrite}) {
 					t.Fatalf("failed write changed the switch state: %+v", writes)
@@ -418,9 +430,9 @@ func TestSettingsNavigation(t *testing.T) {
 	}{
 		{"general", "通用", "完成时发送系统通知"},
 		{"providers", "模型服务", "重载配置"},
-		{"executors", "Executor", "新增 SSH"},
-		{"hooks", "Hook", "来自 config.yaml，编辑后点重载配置"},
-		{"skills", "Skill", "来自 config.yaml，编辑后点重载配置"},
+		{"executors", "Executor", "新增"},
+		{"hooks", "Hook", "没有配置 Hook"},
+		{"skills", "Skill", "没有可用的 Skill"},
 	} {
 		t.Run(tt.page, func(t *testing.T) {
 			d := testDesktop()
@@ -533,7 +545,7 @@ func TestGeneralSettingsAppearance(t *testing.T) {
 					t.Fatalf("missing setting %q", label)
 				}
 			}
-			if err := tester.Click(d.t("restore")); err != nil {
+			if err := tester.Click(d.t("restore.appearance.defaults")); err != nil {
 				t.Fatal(err)
 			}
 			reloaded := Desktop{preferencesPath: d.preferencesPath}
@@ -589,136 +601,38 @@ func TestGeneralSettingsControls(t *testing.T) {
 
 // clickSettingSwitch 点击标题所在设置行右端的开关。
 func clickSettingSwitch(tester *ui.Tester, title string) error {
-	rect, found := tester.Find(title)
+	control, found := tester.AccessByRole(ui.RoleSwitch, title)
 	if !found {
-		return fmt.Errorf("no row %q", title)
+		return fmt.Errorf("no switch %q", title)
 	}
-	tester.ClickAt(ui.Point{X: rect.X + 688 - 18, Y: rect.Y + rect.H/2})
+	tester.ClickAt(control.Bounds.Center())
 	return nil
-}
-
-// TestExecutorSettingsSource 检查 Executor 页的来源徽标：local、openvaala、memory 是内置的，其余来自 config.yaml。
-func TestExecutorSettingsSource(t *testing.T) {
-	// 1. 每种 Executor 单独列一页，核对它的来源徽标。
-	tests := []struct {
-		name         string
-		executorID   string
-		wantSource   string
-		wantNoSource string
-	}{
-		{name: "local", executorID: defs.LocalExecutorID, wantSource: "内置", wantNoSource: "config.yaml"},
-		{name: "openvaala", executorID: config.BuiltinExecutorID, wantSource: "内置", wantNoSource: "config.yaml"},
-		{name: "memory", executorID: defs.MemoryExecutorID, wantSource: "内置", wantNoSource: "config.yaml"},
-		{name: "custom", executorID: "sandbox", wantSource: "config.yaml", wantNoSource: "内置"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			d := testDesktop()
-			d.page = "executors"
-			d.executors = []conversation.ExecutorDetails{{ID: tt.executorID}}
-			ui.TakeTurn(t)
-			tester := ui.NewTester(d.view, 1280, 820)
-			tester.SetLocale("zh-Hans")
-			tester.Frame()
-			if !slices.Contains(tester.Texts(), tt.wantSource) || slices.Contains(tester.Texts(), tt.wantNoSource) {
-				t.Fatalf("texts = %q, want source %q and no %q", tester.Texts(), tt.wantSource, tt.wantNoSource)
-			}
-		})
-	}
 }
 
 // TestSettingsItems 检查 Executor、Hook、Skill 页的详情高度过渡及独立的原始数据开关。
 func TestSettingsItems(t *testing.T) {
-	for _, tt := range []struct {
-		page    string
-		prepare func(d *Desktop)
-		view    func(d *Desktop)
-		row     string
-		detail  string
-	}{
-		{"executors", func(d *Desktop) {
-			d.executors = []conversation.ExecutorDetails{{ID: "sandbox", Description: "第二个执行器", WorkspaceDirectory: "/work/sandbox"}}
-		}, (*Desktop).executorsSettingsView, "sandbox", "/work/sandbox"},
-		{"hooks", func(d *Desktop) {
-			d.hooks = []*hook.HookInfo{{Key: "k", Event: "pre_tool_use", Matcher: "bash", Handler: "echo hi", TimeoutSeconds: 5, SourcePath: "/etc/hook.yaml"}}
-		}, (*Desktop).hooksSettingsView, "pre_tool_use", "/etc/hook.yaml"},
-		{"skills", func(d *Desktop) {
-			d.configuredSkills = []skill.SkillInfo{{Name: "review", Description: "审查代码", Path: "/skills/review/SKILL.md", Executor: "local"}}
-		}, (*Desktop).skillsSettingsView, "review", "/skills/review/SKILL.md"},
+	for _, tt := range []struct{ page, row, detail string }{
+		{"hooks", "Stop", "/etc/hook.yaml"}, {"skills", "review", "/skills/review/SKILL.md"},
 	} {
 		t.Run(tt.page, func(t *testing.T) {
-			for _, motion := range []struct {
-				name    string
-				reduced bool
-			}{{"default motion", false}, {"reduced motion", true}} {
-				t.Run(motion.name, func(t *testing.T) {
-					d := testDesktop()
-					d.preferences.Language = "en"
-					d.page = tt.page
-					tt.prepare(d)
-					ui.TakeTurn(t)
-					tester := ui.NewTester(func() {
-						d.applyAppearance()
-						ui.Column().Style(s.Width(s.Fill)).Children(func() {
-							tt.view(d)
-							ui.Box().Style(s.Height(12)).Label("After settings items")
-						})
-					}, 900, 820)
-					tester.SetPreferences(ui.Preferences{ReduceMotion: motion.reduced})
-					afterItemsY := func() float32 {
-						t.Helper()
-						bounds, ok := tester.Find("After settings items")
-						if !ok {
-							t.Fatal("设置列表下方没有空间")
-						}
-						return bounds.Y
-					}
-					click := func(label string) {
-						t.Helper()
-						if err := tester.Click(label); err != nil {
-							t.Fatal(err)
-						}
-					}
-					closedY := afterItemsY()
-					if tester.HasText(tt.detail) || tester.HasText("Raw data") {
-						t.Fatal("设置详情应默认收起")
-					}
-					click(tt.row)
-					if !motion.reduced {
-						tester.Advance(50 * time.Millisecond)
-					}
-					openingY := afterItemsY()
-					tester.Advance(time.Second)
-					fullY := afterItemsY()
-					if fullY <= closedY || motion.reduced && openingY != fullY || !motion.reduced && (openingY <= closedY || openingY >= fullY) {
-						t.Fatalf("详情展开：收起 Y=%v，中途 Y=%v，展开 Y=%v", closedY, openingY, fullY)
-					}
-					if !tester.HasText(tt.detail) || !tester.HasText("Raw data") || tester.HasText("Copy JSON") {
-						t.Fatalf("展开详情后应显示资料，原始数据仍收起：%q", tester.Texts())
-					}
-					click("Raw data")
-					tester.Advance(time.Second)
-					if !tester.HasText("Copy JSON") || !tester.HasText(tt.detail) {
-						t.Fatal("原始数据应在保持外层详情展开时显示")
-					}
-					withRawY := afterItemsY()
-					click(tt.row)
-					if !motion.reduced {
-						tester.Advance(35 * time.Millisecond)
-					}
-					if closingY := afterItemsY(); motion.reduced && closingY != closedY || !motion.reduced && (closingY <= closedY || closingY >= withRawY) {
-						t.Fatalf("详情收起：起点 Y=%v，中途 Y=%v，终点 Y=%v", withRawY, closingY, closedY)
-					}
-					tester.Advance(time.Second)
-					if afterItemsY() != closedY || tester.HasText("Raw data") || tester.HasText(tt.detail) {
-						t.Fatal("外层收起后详情不应占用高度")
-					}
-					click(tt.row)
-					tester.Advance(time.Second)
-					if !tester.HasText("Copy JSON") {
-						t.Fatal("重新展开外层后丢失原始数据的展开状态")
-					}
-				})
+			d := testDesktop()
+			d.page = tt.page
+			d.hooks = []*hook.HookInfo{{Event: "Stop", Handler: "echo hi", TimeoutSeconds: 5, SourcePath: "/etc/hook.yaml"}}
+			d.configuredSkills = []skill.SkillInfo{{Name: "review", Description: "审查代码", Path: "/skills/review/SKILL.md", Executor: "local"}}
+			ui.TakeTurn(t)
+			tester := ui.NewTester(d.view, 1280, 820)
+			if tester.HasText(tt.detail) {
+				t.Fatal("details shown before opening")
+			}
+			if err := tester.Click(tt.row); err != nil {
+				t.Fatal(err)
+			}
+			if !tester.HasText(tt.detail) {
+				t.Fatal(tester.Texts())
+			}
+			tester.Key(0, ui.KeyBack)
+			if tester.HasText(tt.detail) || !tester.HasText(tt.row) {
+				t.Fatal("back did not restore settings list")
 			}
 		})
 	}
@@ -742,18 +656,22 @@ func TestExecutorSettingsSSHForm(t *testing.T) {
 			Address:      "coder@10.0.0.5:2222",
 			IdentityFile: "~/.ssh/id_ed25519",
 		},
+		Desktop: &defs.DesktopConfig{VNCAddress: "127.0.0.1:5900", VNCPassword: "12345678"},
 	}}
 	ui.TakeTurn(t)
 	tester := ui.NewTester(d.view, 1280, 900)
 	tester.SetLocale("zh-Hans")
 	tester.Frame()
-	if !tester.HasText("SSH") || !tester.HasText("新增 SSH") {
+	if !tester.HasText("SSH") || !tester.HasText("新增") {
 		t.Fatalf("missing SSH badge or add button in %q", tester.Texts())
 	}
 
-	// 2. 点击「新增 SSH」进入表单；~/.ssh/config 为空时隐藏导入行（弱依赖），有主机时展示并可自动填入。
-	if err := tester.Click("新增 SSH"); err != nil {
-		t.Fatalf("click add ssh executor: %v", err)
+	// 2. 从新增菜单选择 SSH；只有读到主机时才显示导入行。
+	for _, label := range []string{"新增", "通过 SSH 连接"} {
+		if err := tester.Click(label); err != nil {
+			t.Fatalf("click %s: %v", label, err)
+		}
+		tester.Frame()
 	}
 	tester.Frame()
 	if tester.HasText("~/.ssh/config") {
@@ -789,11 +707,36 @@ func TestExecutorSettingsSSHForm(t *testing.T) {
 	if !tester.HasText("删除") {
 		t.Fatalf("delete button missing in edit mode: %q", tester.Texts())
 	}
+	if !tester.HasText("VNC 地址") || !tester.HasText("VNC 密码") {
+		t.Fatal("VNC fields missing in SSH form")
+	}
+	client := &executorSettingsClient{saved: make(chan defs.ExecutorConfig, 1)}
+	d.client = client
+	d.executorDraft.Description = "Updated description"
+	d.saveExecutor()
+	select {
+	case saved := <-client.saved:
+		if saved.Description != "Updated description" || saved.Desktop == nil || *saved.Desktop != *d.executorConfigs[0].Desktop {
+			t.Fatal("editing the description did not preserve the VNC configuration")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SSH save did not submit a configuration")
+	}
+}
+
+type executorSettingsClient struct {
+	runtimeclient.Client
+	saved chan defs.ExecutorConfig
+}
+
+func (c *executorSettingsClient) SetExecutor(_ context.Context, cfg defs.ExecutorConfig) (runtime.SetDefinitionsResult, error) {
+	c.saved <- cfg
+	return runtime.SetDefinitionsResult{}, nil
 }
 
 // TestKeyValueRowDeletion 删除中间行后继续输入，应修改下一行并保留其值。
 func TestKeyValueRowDeletion(t *testing.T) {
-	for _, tt := range []struct{ page, addLabel string }{{"agents", "agent.add.env"}, {"providers", "add.header"}} {
+	for _, tt := range []struct{ page, subpage, addLabel string }{{"agents", "agent.env", "agent.add.env"}, {"providers", "provider.section.headers", "add.header"}} {
 		t.Run(tt.page, func(t *testing.T) {
 			d := testDesktop()
 			d.navigate(tt.page)
@@ -806,6 +749,9 @@ func TestKeyValueRowDeletion(t *testing.T) {
 			ui.TakeTurn(t)
 			tester := ui.NewTester(d.view, 1280, 1600)
 			tester.Frame()
+			if err := tester.Click(d.t(tt.subpage)); err != nil {
+				t.Fatal(err)
+			}
 			if err := tester.Click(d.t("header.value")); err != nil {
 				t.Fatal(err)
 			}
@@ -926,82 +872,173 @@ func TestDeleteBackgroundWorkspace(t *testing.T) {
 	}
 }
 
-// TestSettingsNewDraft 验证新增表单只有改动后才可提交，撤销后回到原选择。
+// TestSettingsNewDraft 检查新增草稿的撤销和保存按钮，返回后恢复列表。
 func TestSettingsNewDraft(t *testing.T) {
-	for _, tc := range []struct{ page, add, apply, field string }{{"providers", "add.provider", "apply", "provider.id"}, {"agents", "agent.add", "agent.save", "agent.name"}, {"executors", "executor.add.ssh", "apply", "ID"}} {
-		for _, existing := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/existing=%t", tc.page, existing), func(t *testing.T) {
-				// 1. 从空列表或正在查看的已有项打开新增表单。
-				d := testDesktop()
-				d.page = tc.page
-				d.preferences.Style = "floating"
-				d.preferences.Palette = "neutral"
-				d.preferences.Workspace.Right.Open = false
-				d.catalogRequested = true
-				d.client = &settingsModelClient{}
-				if existing {
-					switch tc.page {
-					case "providers":
-						d.openProvider(defs.ProviderConfig{ID: "prior"}, "prior", "")
-					case "agents":
-						d.setAgentDraft(defs.AgentConfig{Name: "prior", Type: defs.AgentTypeNative}, "prior")
-					case "executors":
-						d.openExecutor(defs.ExecutorConfig{ID: "prior", Kind: defs.ExecutorKindSSH}, "prior")
-					}
-				}
-				ui.TakeTurn(t)
-				tt := ui.NewTester(d.view, 1280, 1640)
-				click := func(label string) {
-					t.Helper()
-					if err := tt.Click(label); err != nil {
-						t.Fatal(err)
-					}
-					tt.Frame()
-				}
-				click(d.t(tc.add))
-				// 2. 比较提交按钮禁用和可用时的实际底色。
-				theme, _ := kit.BuildTheme("floating", "neutral", false)
-				check := func(enabled bool) {
-					t.Helper()
-					r, ok := tt.Find(d.t(tc.apply))
-					if !ok {
-						t.Fatal(tt.Texts())
-					}
-					pixel := tt.Image().RGBAAt(int(r.X+4), int(r.Y+r.H/2))
-					accent := theme.Colors.Accent
-					if (pixel.R == accent.R && pixel.G == accent.G && pixel.B == accent.B) != enabled {
-						t.Fatalf("提交可用应为 %v，底色 %v，表单：%v", enabled, pixel, tt.Texts())
-					}
-				}
-				check(false)
-				field := tc.field
-				if tc.page != "executors" {
-					field = d.t(field)
-				}
-				r, ok := tt.Find(field)
-				if !ok {
-					t.Fatal(tt.Texts())
-				}
-				tt.ClickAt(ui.Point{X: 790, Y: r.Y + r.H/2})
-				tt.Type("new-name")
-				tt.Frame()
-				check(true)
-				// 3. 撤销后关闭新增表单，原来有选中项时恢复它。
-				click(d.t("revert"))
-				if existing {
-					check(false)
-					if tc.page == "executors" && !tt.HasText(d.t("executor.edit.ssh")) || tc.page != "executors" && !tt.HasText("prior") {
-						t.Fatal("未恢复已有项")
-					}
-				} else if _, found := tt.Find(d.t(tc.apply)); found {
-					t.Fatal("空列表撤销后仍有编辑表单")
-				}
-			})
-		}
+	for _, tc := range []struct{ page, field string }{{"providers", "provider.id"}, {"agents", "agent.name"}} {
+		t.Run(tc.page, func(t *testing.T) {
+			d := testDesktop()
+			d.page = tc.page
+			d.catalogRequested = true
+			d.client = &settingsModelClient{}
+			ui.TakeTurn(t)
+			uiTest := ui.NewTester(d.view, 1280, 920)
+			if err := uiTest.Click(d.t("settings.add")); err != nil {
+				t.Fatal(err)
+			}
+			if uiTest.HasText(d.t("revert")) || !uiTest.HasText(d.t("save")) {
+				t.Fatal(uiTest.Texts())
+			}
+			input, ok := uiTest.AccessByRole(ui.RoleTextField, d.t(tc.field))
+			if !ok {
+				t.Fatal(uiTest.Texts())
+			}
+			uiTest.ClickAt(input.Bounds.Center())
+			uiTest.Type("new-name")
+			uiTest.Frame()
+			if !uiTest.HasText(d.t("revert")) {
+				t.Fatal("edited form did not show undo")
+			}
+			if err := uiTest.Click(d.t("revert")); err != nil {
+				t.Fatal(err)
+			}
+			if uiTest.HasText(d.t("revert")) || uiTest.HasText("new-name") {
+				t.Fatal("revert did not clear draft changes")
+			}
+			uiTest.Key(0, ui.KeyBack)
+			if !uiTest.HasText(d.t("settings.add")) || d.confirmOpen {
+				t.Fatal("clean draft did not close")
+			}
+		})
 	}
 }
 
-// TestGeneralSettingsLinks 在通用页切换网页打开方式并检查保存结果。
+type settingsEditorTestClient struct {
+	settingsModelClient
+	agent     defs.AgentConfig
+	providers []defs.ProviderConfig
+	model     defs.ModelRef
+}
+
+func (c *settingsEditorTestClient) GetAgent(context.Context, string) (defs.AgentConfig, error) {
+	return c.agent, nil
+}
+func (c *settingsEditorTestClient) ListAgents(context.Context) ([]runtime.AgentInfo, error) {
+	return []runtime.AgentInfo{{Name: c.agent.Name, Type: c.agent.Type}}, nil
+}
+func (c *settingsEditorTestClient) ListAgentPresets(context.Context) ([]agent.AgentPreset, error) {
+	return nil, nil
+}
+func (c *settingsEditorTestClient) SetAgent(_ context.Context, v defs.AgentConfig) (runtime.SetDefinitionsResult, error) {
+	c.agent = v
+	return runtime.SetDefinitionsResult{}, nil
+}
+func (c *settingsEditorTestClient) SetProvider(_ context.Context, v defs.ProviderConfig, ref defs.ModelRef) (runtime.SetDefinitionsResult, error) {
+	c.providers = []defs.ProviderConfig{v}
+	if ref.ProviderID != "" {
+		c.model = ref
+	}
+	return runtime.SetDefinitionsResult{}, nil
+}
+func (c *settingsEditorTestClient) SetDefaultModel(_ context.Context, ref defs.ModelRef) (runtime.SetDefinitionsResult, error) {
+	c.model = ref
+	return runtime.SetDefinitionsResult{}, nil
+}
+func (c *settingsEditorTestClient) ListProviders(context.Context) ([]defs.ProviderConfig, defs.ModelRef, defs.ModelDefaults, error) {
+	return c.providers, c.model, defs.ModelDefaults{}, nil
+}
+
+// TestSettingsEditors 从列表编辑子页，返回保留草稿，提交后停在编辑页或子页。
+func TestSettingsEditors(t *testing.T) {
+	for _, tc := range []struct{ page, title, subpage, field, value string }{
+		{"providers", "models", "fast", "model.description", "Reasoning model"},
+		{"agents", "review", "agent.env", "header.value", "/other"},
+	} {
+		t.Run(tc.page, func(t *testing.T) {
+			d := testDesktop()
+			d.page = tc.page
+			win := &testUpdateWindow{updates: make(chan func(), 12)}
+			d.window = win
+			fixture := &settingsEditorTestClient{
+				providers: []defs.ProviderConfig{{ID: "models", Protocol: "openai_chat", BaseURL: "https://example.test", Models: map[string]*defs.ProviderModelConfig{"fast": {}, "slow": {}}}}, model: defs.ModelRef{ProviderID: "models", ModelID: "slow"},
+				agent: defs.AgentConfig{Name: "review", Type: defs.AgentTypeACP, MCPServers: defs.OptionalStringList{}, ACP: &defs.ACPCommand{Command: "agent", Env: map[string]string{"DIR": "/work"}}},
+			}
+			d.client = fixture
+			d.agents = []runtime.AgentInfo{{Name: fixture.agent.Name, Type: fixture.agent.Type}}
+			d.providers = fixture.providers
+			d.defaultModel = fixture.model
+			ui.TakeTurn(t)
+			tt := ui.NewTester(d.view, 1280, 980)
+			defer tt.Close()
+			flush := func() {
+				for range 4 {
+					d.tasks.Wait()
+					win.dispatch()
+				}
+				tt.Frame()
+			}
+			click := func(label string) {
+				t.Helper()
+				if err := tt.Click(label); err != nil {
+					t.Fatal(err)
+				}
+				flush()
+			}
+			if tc.page == "providers" {
+				click("models/slow")
+				click("models/fast")
+				if fixture.model.ModelID != "fast" || d.providerDraft != nil {
+					t.Fatal("global default did not take effect in the list")
+				}
+			}
+			click(tc.title)
+			subpage := tc.subpage
+			if tc.page == "agents" {
+				subpage = d.t(subpage)
+			}
+			click(subpage)
+			edit := func(value string) {
+				t.Helper()
+				input, ok := tt.AccessByRole(ui.RoleTextField, d.t(tc.field))
+				if !ok {
+					t.Fatal(tt.Texts())
+				}
+				tt.ClickAt(input.Bounds.Center())
+				tt.Key(ui.Cmd, ui.KeyA)
+				tt.Type(value)
+				tt.Frame()
+			}
+			edit(tc.value)
+			tt.Key(0, ui.KeyBack)
+			tt.Frame()
+			if d.confirmOpen || !tt.HasExactText(d.t("revert")) {
+				t.Fatal("subpage back did not retain the draft")
+			}
+			click(subpage)
+			click(d.t("save"))
+			if !tt.HasExactText(subpage) || tt.HasExactText(d.t("revert")) {
+				t.Fatal("save left the subpage or changed the baseline")
+			}
+			if tc.page == "providers" && fixture.providers[0].Models["fast"].Description != tc.value {
+				t.Fatal("provider did not save the edited description")
+			}
+			if tc.page == "agents" && (fixture.agent.ACP.Env["DIR"] != tc.value || fixture.agent.MCPServers == nil || len(fixture.agent.MCPServers) != 0) {
+				t.Fatal("agent did not save environment or lost explicit empty MCP selection")
+			}
+			edit("another")
+			tt.Key(0, ui.KeyBack)
+			tt.Frame()
+			if d.confirmOpen {
+				t.Fatal("subpage back asked to discard")
+			}
+			tt.Key(0, ui.KeyBack)
+			tt.Frame()
+			if !d.confirmOpen {
+				t.Fatal("editor back did not ask to discard")
+			}
+		})
+	}
+}
+
 func TestGeneralSettingsLinks(t *testing.T) {
 	ui.TakeTurn(t)
 	for _, language := range []string{"en", "zh-CN"} {
@@ -1035,7 +1072,7 @@ func TestFontSizePresets(t *testing.T) {
 	for _, tc := range []struct {
 		touch bool
 		sizes [5][3]int
-	}{{true, [5][3]int{{13, 11, 12}, {14, 12, 13}, {15, 13, 14}, {17, 15, 16}, {19, 17, 18}}}, {false, [5][3]int{{12, 11, 11}, {13, 12, 12}, {14, 12, 13}, {16, 14, 15}, {18, 16, 17}}}} {
+	}{{true, [5][3]int{{13, 11, 8}, {14, 12, 9}, {15, 13, 10}, {17, 15, 12}, {19, 17, 14}}}, {false, [5][3]int{{12, 11, 11}, {13, 12, 12}, {14, 12, 13}, {16, 14, 15}, {18, 16, 17}}}} {
 		t.Run(fmt.Sprint(tc.touch), func(t *testing.T) {
 			d := testDesktop()
 			d.mobilePlatform = &tc.touch
@@ -1061,36 +1098,156 @@ func TestFontSizePresets(t *testing.T) {
 					}
 				}
 			}
+			choose := func(title, option string) {
+				t.Helper()
+				control, ok := tt.AccessByRole(ui.RolePopUpButton, title)
+				if !ok {
+					t.Fatalf("missing select %s", title)
+				}
+				tt.ClickAt(control.Bounds.Center())
+				tt.Advance(time.Second)
+				click(option)
+			}
 			for i, label := range []string{"极小", "小", "标准", "大", "特大"} {
-				click(label)
+				choose("预设", label)
 				check(tc.sizes[i])
 			}
 			click("+")
 			if !tt.HasText("已自定义") {
 				t.Fatal(tt.Texts())
 			}
-			click("紧凑")
+			// 1. 按行点击加减按钮，达到下限后继续点击不降低。
+			step := func(title, button string) {
+				t.Helper()
+				label, ok := tt.Find(title)
+				if !ok {
+					t.Fatal(tt.Texts())
+				}
+				for _, node := range tt.AccessAll() {
+					box := node.UnclippedBounds
+					cy := float32(box.Y + box.H/2)
+					if node.Name == button && cy >= label.Y && cy <= label.Y+label.H {
+						tt.ClickAt(ui.Point{X: float32(box.X + box.W/2), Y: cy})
+						tt.Advance(time.Second)
+						return
+					}
+				}
+				t.Fatalf("missing %s for %s", button, title)
+			}
+			for range tc.sizes[4][2] - 3 {
+				step(d.t("terminal"), "−")
+			}
+			step(d.t("fontsize.line"), "−")
 			if d.preferences.LineSpacing != .9 {
 				t.Fatal(d.preferences.LineSpacing)
 			}
-			var last ui.Rect
-			for _, n := range tt.Access().Nodes {
-				if n.Label == "宽松" && float32(n.Bounds.Y) > last.Y {
-					last = ui.Rect{X: float32(n.Bounds.X), Y: float32(n.Bounds.Y), W: float32(n.Bounds.W), H: float32(n.Bounds.H)}
-				}
-			}
-			tt.ClickAt(last.Center())
-			tt.Advance(time.Second)
+			step(d.t("fontsize.row"), "+")
 			restored := testDesktop()
 			restored.preferencesPath = d.preferencesPath
-			if err := restored.loadPreferences(); err != nil || restored.preferences.RowDensity != 1 || restored.preferences.LineSpacing != .9 || restored.preferences.BodyFontSize != tc.sizes[4][0]+1 {
-				t.Fatal(err, restored.preferences.RowDensity, restored.preferences.LineSpacing)
+			if err := restored.loadPreferences(); err != nil || restored.preferences.RowDensity != 1 || restored.preferences.LineSpacing != .9 || restored.preferences.BodyFontSize != tc.sizes[4][0]+1 || restored.preferences.TerminalFontSize != 4 {
+				t.Fatal(err, restored.preferences.RowDensity, restored.preferences.LineSpacing, restored.preferences.TerminalFontSize)
 			}
 			click("恢复默认")
 			if d.preferences.LineSpacing != 0 || d.preferences.RowDensity != 0 || d.preferences.BodyFontSize != 0 || d.preferences.CodeFontSize != 0 || d.preferences.TerminalFontSize != 0 {
 				t.Fatal("恢复字号和密度失败")
 			}
 			check(tc.sizes[2])
+		})
+	}
+}
+
+func TestAgentSaveKeepsLaterDraft(t *testing.T) {
+	d := testDesktop()
+	d.page = "agents"
+	w := &testUpdateWindow{updates: make(chan func(), 16)}
+	d.window = w
+	cfg := defs.AgentConfig{Name: "sample", Type: defs.AgentTypeNative}
+	c := &settingsEditorTestClient{agent: cfg}
+	d.client = c
+	d.serverConnection.client = c
+	d.setAgentDraft(cfg, "sample")
+	d.agentDraft.definition.Description = "submitted"
+	d.saveAgentSettings(d.agentDraft)
+	d.tasks.Wait()
+	d.agentDraft.definition.Description = "later"
+	w.dispatch()
+	d.tasks.Wait()
+	if d.agentDraft.definition.Description != "later" || d.agentBaseline.definition.Description != "submitted" || !d.isAgentDirty() {
+		t.Fatal("save replaced later edit")
+	}
+}
+
+func TestAgentCapabilitySelection(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct{ page, one, two string }{{"tools", "bash", "grep"}, {"skills", "demo-one", "demo-two"}} {
+		t.Run(tc.page, func(t *testing.T) {
+			d := testDesktop()
+			d.page = "agents"
+			d.setAgentDraft(defs.AgentConfig{Name: "sample"}, "sample")
+			d.agentSubpage = tc.page
+			var request runtimeclient.GetSkillsRequest
+			if tc.page == "skills" {
+				w := &testUpdateWindow{updates: make(chan func(), 8)}
+				d.window = w
+				d.client = &skillSettingsTestClient{listSkills: func(r runtimeclient.GetSkillsRequest) []skill.SkillInfo {
+					request = r
+					return []skill.SkillInfo{{Name: "demo-one"}, {Name: "demo-two"}}
+				}}
+				d.loadAgentSettingsSkills()
+				d.tasks.Wait()
+				w.dispatch()
+				d.client = nil
+			}
+			tt := ui.NewTester(d.view, 1280, 1200)
+			defer tt.Close()
+			check := func(label string, on, mixed bool) {
+				t.Helper()
+				got, ok := tt.AccessByRole(ui.RoleCheckBox, label)
+				if !ok || got.Checked != on || got.Mixed != mixed {
+					t.Fatalf("check %q = checked %v mixed %v: %+v", label, on, mixed, got)
+				}
+			}
+			click := func(label string) {
+				t.Helper()
+				if err := tt.Click(label); err != nil {
+					t.Fatal(err)
+				}
+			}
+			all := d.t("settings.all")
+			check(all, true, false)
+			check(tc.one, true, false)
+			check(tc.two, true, false)
+			click(tc.one)
+			check(all, false, true)
+			check(tc.one, false, false)
+			check(tc.two, true, false)
+			click(tc.one)
+			if tc.page == "skills" {
+				check(all, false, true)
+				click(all)
+				check(all, true, false)
+			} else {
+				check(all, true, false)
+			}
+			click(all)
+			check(all, false, false)
+			check(tc.one, false, false)
+			check(tc.two, false, false)
+			if save, ok := tt.AccessByRole(ui.RoleButton, d.t("save")); !ok || !save.Disabled || !tt.HasText(d.t("agent.select.at.least.one")) {
+				t.Fatal("empty subset can be saved")
+			}
+			click(tc.two)
+			check(all, false, true)
+			click(tc.two)
+			check(all, false, false)
+			tt.Key(0, ui.KeyBack)
+			tt.Frame()
+			if !tt.HasExactText(d.t("settings.no.selection")) {
+				t.Fatal(tt.Texts())
+			}
+			if tc.page == "skills" && (request.AgentName != "default" || !request.IncludeDisabled) {
+				t.Fatalf("skill query %+v", request)
+			}
 		})
 	}
 }

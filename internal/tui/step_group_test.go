@@ -779,8 +779,8 @@ func TestStepGroupFlow(t *testing.T) {
 				tr.handleItemChanged(itemStarted(0, reasoningItem("x1", "", "")))
 				tr.handleItemChanged(reasoningDelta(0, []string{"半截"}, nil))
 				requirePrinted(t, tr.handleItemChanged(itemInterrupted(0)))
-				if len(tr.stepGroups[0].steps) != 0 {
-					t.Fatalf("steps = %d", len(tr.stepGroups[0].steps))
+				if len(tr.stepGroups) != 0 || tr.openStepGroup != nil {
+					t.Fatal("discarded reasoning left an empty group")
 				}
 				requireLive(t, tr)
 				tr.handleItemChanged(itemStarted(1, replyItem("r1", "")))

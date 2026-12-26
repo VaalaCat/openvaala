@@ -20,9 +20,6 @@ import (
 // settingsPages 是设置导航的页面顺序。
 var settingsPages = []string{"general", "providers", "agents", "executors", "hooks", "skills", "world"}
 
-// settingControlWidth 是设置行右侧下拉和输入控件的统一宽度。
-const settingControlWidth = 200
-
 // navigate 切换设置页面；未保存 Provider 或 Executor 原文需要确认放弃。
 func (d *Desktop) navigate(page string) {
 	// 1. 页面变更前检查编辑草稿。
@@ -67,14 +64,11 @@ func (d *Desktop) navigate(page string) {
 		d.closeSidebarDrawer()
 	}
 	if page != d.page {
-		if d.cancelWorldSettings != nil {
-			d.cancelWorldSettings()
-			d.cancelWorldSettings = nil
+		d.closeSettingsEditor(d.page)
+		d.settingsItemOpen = false
+		if d.page == "world" {
+			d.clearWorldSettings()
 		}
-		d.worldSaved = nil
-		d.worldRestarting = false
-		d.worldChangeOpen = false
-		d.worldSaving = false
 	}
 	d.page = page
 	d.settingsRequest++
@@ -131,11 +125,7 @@ func (d *Desktop) settingsNavView() {
 				t.TextRole(ui.Text(d.t("settings")).Style(s.SingleLine(true), s.Shrink(1)), kit.TextUI)
 			})
 		}
-		if t.Style.WorkspaceStyle == kit.WorkspaceStyleIsland {
-			header().Style(s.Height(t.SettingsHeaderHeight()), s.Shrink(0))
-		} else {
-			kit.PanelTopBar(header).Style(s.Height(t.SettingsHeaderHeight()))
-		}
+		kit.SettingsNavigationTopBar(header)
 		// 2. 每个页面一行，与对话侧栏共用整宽列表样式。
 		panelListViewport(ui.ScrollView().Key("settings-nav-list"), 0).Style(s.Gap(0)).Children(func() {
 			ui.Dynamic(func() {
@@ -158,55 +148,334 @@ func (d *Desktop) closeSidebarDrawer() {
 	d.preferences.Workspace.CloseSidebarDrawer()
 }
 
+// backFromSettings 从子页回编辑页，从编辑页回列表。
+func (d *Desktop) backFromSettings() {
+	var editor, dirty bool
+	switch d.page {
+	case "executors":
+		if d.envdCommandsOpen.Peek() {
+			d.envdCommandsOpen.Set(false)
+			d.settingsChanged.Notify()
+			return
+		}
+		editor, dirty = d.executorDraft != nil, d.isExecutorDirty()
+	case "providers":
+		if d.providerSubpage != "" {
+			d.providerSubpage, d.providerModelKey = "", ""
+			d.settingsChanged.Notify()
+			return
+		}
+		editor, dirty = d.providerDraft != nil, d.isProviderDirty()
+	case "agents":
+		if d.agentSubpage != "" {
+			d.agentSubpage = ""
+			d.settingsChanged.Notify()
+			return
+		}
+		editor, dirty = d.agentDraft != nil, d.isAgentDirty()
+	case "world":
+		if d.worldTargetName != "" {
+			d.worldTargetName, d.worldAddingTarget = "", false
+			d.settingsChanged.Notify()
+			return
+		}
+	case "hooks", "skills":
+		if d.settingsItemOpen {
+			d.settingsItemOpen = false
+			d.settingsChanged.Notify()
+			return
+		}
+	}
+	if !editor {
+		d.navigate("")
+		return
+	}
+	if dirty {
+		d.confirm = confirmation{Kind: "close-settings-editor", Page: d.page}
+		d.confirmError = nil
+		d.confirmOpen = true
+		d.dialogsChanged.Notify()
+		return
+	}
+	d.closeSettingsEditor(d.page)
+}
+
+func (d *Desktop) closeSettingsEditor(page string) {
+	switch page {
+	case "executors":
+		d.closeExecutorEditor()
+	case "providers":
+		d.providerDraft, d.providerBaseline = nil, nil
+		d.providerSubpage, d.providerModelKey = "", ""
+		d.providerEditorScroll = nil
+		d.catalogModels, d.fetchedModels = nil, nil
+		d.selectedCatalog, d.manualModel = "", ""
+	case "agents":
+		d.agentDraft = nil
+		d.agentSubpage = ""
+		d.agentEditorScroll = nil
+		d.agentError = nil
+		d.agentOpenRequest++
+	}
+	d.settingsChanged.Notify()
+}
+
+// settingsContentTitle 返回列表、编辑页或子页的标题。
+func (d *Desktop) settingsContentTitle() string {
+	switch d.page {
+	case "executors":
+		return d.executorSettingsTitle()
+	case "providers":
+		if draft := d.providerDraft; draft != nil {
+			switch d.providerSubpage {
+			case "model":
+				for _, model := range draft.Models {
+					if model.Key == d.providerModelKey {
+						return model.Alias
+					}
+				}
+			case "add":
+				return d.t("add.model")
+			case "endpoints":
+				return d.t("provider.section.endpoints")
+			case "headers":
+				return d.t("provider.section.headers")
+			}
+			return cmp.Or(draft.EditingID, d.t("add.provider"))
+		}
+	case "agents":
+		if draft := d.agentDraft; draft != nil {
+			switch d.agentSubpage {
+			case "tools":
+				return d.t("agent.tools")
+			case "skills":
+				return d.t("agent.skills")
+			case "environment":
+				return d.t("agent.env")
+			}
+			return cmp.Or(draft.editingName, d.t("agent.add"))
+		}
+	case "world":
+		if d.worldTargetName != "" {
+			if d.worldAddingTarget {
+				return d.t("world.target.add")
+			}
+			return d.worldTargetName
+		}
+	case "hooks":
+		if d.settingsItemOpen && d.settingsItem < len(d.hooks) {
+			return string(d.hooks[d.settingsItem].Event)
+		}
+	case "skills":
+		if d.settingsItemOpen && d.settingsItem < len(d.configuredSkills) {
+			return d.configuredSkills[d.settingsItem].Name
+		}
+	}
+	return d.getSettingsPageTitle(d.page)
+}
+
+func (d *Desktop) isSettingsDetail() bool {
+	return d.page == "world" && d.worldTargetName != "" || d.page == "providers" && d.providerDraft != nil || d.page == "agents" && d.agentDraft != nil || d.page == "executors" && d.executorDraft != nil || (d.page == "hooks" || d.page == "skills") && d.settingsItemOpen
+}
+
+// closeExecutorEditor 清理草稿和该编辑器发出的连接验证。
+func (d *Desktop) closeExecutorEditor() {
+	d.executorDraft, d.executorBaseline = nil, nil
+	d.executorTestRequest++
+	d.executorTesting = false
+	d.envdCommandsOpen.Set(false)
+	d.settingsChanged.Notify()
+}
+
+func (d *Desktop) executorSettingsTitle() string {
+	draft := d.executorDraft
+	switch {
+	case draft == nil:
+		return d.getSettingsPageTitle("executors")
+	case d.envdCommandsOpen.Peek():
+		return d.t("executor.envd.commands")
+	case draft.EditingID != "":
+		return draft.EditingID
+	case draft.Kind == defs.ExecutorKindEnvd:
+		return d.t("executor.envd.other")
+	default:
+		return d.t("executor.add.ssh")
+	}
+}
+
+func (d *Desktop) executorSettingsPage() ui.Element {
+	if d.executorListScroll == nil {
+		d.executorListScroll = ui.NewScrollState()
+	}
+	draft := d.executorDraft
+	commands := d.envdCommandsOpen.Peek()
+	opt := kit.SettingPageOpt{Title: d.executorSettingsTitle()}
+	if draft == nil {
+		opt.Actions = d.settingsHeaderActions
+		opt.Scroll = d.executorListScroll
+	} else {
+		opt.Back = d.backFromSettings
+		if !commands {
+			opt.Scroll = d.executorEditorScroll
+			if draft.ReadOnly == nil {
+				opt.Actions = d.settingsHeaderActions
+			}
+		}
+		if draft.Kind == defs.ExecutorKindEnvd && draft.EditingID != "" {
+			id := draft.EditingID
+			opt.Status = func() {
+				ui.DynamicOn(func() defs.EnvdStatus { d.settingsChanged.Get(); return d.getEnvdStatus(id) }, func(status defs.EnvdStatus) { d.envdStatusView(status, kit.TextCaption) })
+			}
+		}
+	}
+	// 1. 手机保留工作区导航栏，标题和返回走同一套状态。
+	if d.isTouchPlatform() {
+		opt.Title, opt.Back, opt.Status, opt.Actions = "", nil, nil, nil
+	}
+	return kit.SettingPage(opt, func() {
+		switch {
+		case draft == nil:
+			d.executorsSettingsView()
+		case commands:
+			d.envdConnectCommandsView(draft.EditingID)
+		default:
+			type editorFormKey struct {
+				draft             *executorDraft
+				idError, vncError string
+				sshImport         bool
+			}
+			ui.DynamicOn(func() editorFormKey {
+				d.settingsChanged.Get()
+				return editorFormKey{draft: d.executorDraft, idError: d.executorDraft.IDError, vncError: d.getExecutorVNCError(), sshImport: d.executorDraft.Kind == defs.ExecutorKindSSH && d.executorDraft.EditingID == "" && len(d.sshConfigHosts) > 0}
+			}, func(k editorFormKey) { d.executorFormView(k.draft, k.vncError) })
+		}
+	})
+}
+
 // settingsView 绘制当前设置页：页标题、页头操作和各页内容。
 func (d *Desktop) settingsView() {
 	// 1. 子路由切换时重建页壳，草稿输入只更新页头。
 	shown := d.page
-	ui.DynamicOn(func() string {
+	ui.Shortcut(0, ui.KeyBack, func() {
+		if !d.isDialogOpen() {
+			d.backFromSettings()
+		}
+	})
+	type pageKey struct {
+		page, id, subpage, model string
+		item                     int
+		editing                  bool
+		creating                 defs.ExecutorKind
+		commands                 bool
+	}
+	ui.DynamicOn(func() pageKey {
 		d.navigationChanged.Get()
 		d.settingsChanged.Get()
-		if d.page == "providers" && d.providerDraft != nil && d.providerDraft.EditingID == "" {
-			return "providers:new"
+		if d.page == "providers" && d.providerDraft != nil {
+			return pageKey{page: d.page, id: d.providerDraft.EditingID, subpage: d.providerSubpage, model: d.providerModelKey, editing: true}
 		}
-		return d.page
-	}, func(string) {
-		title, actions := d.getSettingsPageTitle(d.page), d.settingsHeaderActions
+		if d.page == "agents" && d.agentDraft != nil {
+			return pageKey{page: d.page, id: d.agentDraft.editingName, subpage: d.agentSubpage, editing: true}
+		}
+		if d.page == "world" && d.worldTargetName != "" {
+			return pageKey{page: d.page, id: d.worldTargetName, editing: true}
+		}
+		if d.settingsItemOpen {
+			return pageKey{page: d.page, item: d.settingsItem, editing: true}
+		}
+		if d.page == "executors" && d.executorDraft != nil {
+			return pageKey{page: d.page, id: d.executorDraft.EditingID, creating: d.executorDraft.Kind, commands: d.envdCommandsOpen.Get()}
+		}
+		return pageKey{page: d.page}
+	}, func(key pageKey) {
+		if d.page == "executors" {
+			d.executorSettingsPage()
+			return
+		}
+		opt := kit.SettingPageOpt{Title: d.settingsContentTitle(), Actions: d.settingsHeaderActions}
+		if key.page == "world" && key.editing {
+			opt.LiveTitle = func() string { d.settingsDraftChanged.Get(); return d.settingsContentTitle() }
+		}
+		if key.editing {
+			opt.Back = d.backFromSettings
+		}
+		if key.subpage == "" {
+			var scroll **ui.ScrollState
+			switch key.page {
+			case "providers":
+				scroll = &d.providerListScroll
+				if key.editing {
+					scroll = &d.providerEditorScroll
+				}
+			case "agents":
+				scroll = &d.agentListScroll
+				if key.editing {
+					scroll = &d.agentEditorScroll
+				}
+			}
+			if scroll != nil {
+				if *scroll == nil {
+					*scroll = ui.NewScrollState()
+				}
+				opt.Scroll = *scroll
+			}
+		}
 		// 组件形态选择：触控设置页复用工作区导航栏。
 		if d.isTouchPlatform() {
-			title, actions = "", nil
+			opt.Title, opt.LiveTitle, opt.Actions, opt.Back = "", nil, nil, nil
 		}
-		page := kit.SettingPage(title, actions, func() {
-			ui.Dynamic(func() {
-				d.settingsChanged.Get()
-				if d.settingsError != nil {
-					ui.Row().Style(s.Gap(kit.GetTheme().Space(2)), s.Align(s.Center)).Children(func() {
-						d.errorMessageView(d.settingsError).Style(s.Shrink(1))
-						kit.Button(d.t("retry")).OnClick(func() {
-							d.navigate(d.page)
-						})
-					})
-				}
-				if d.settingsLoading {
-					kit.InlineHint(d.t("loading"), true)
-				}
+		page := kit.SettingPage(opt, func() {
+			hasData := func() bool {
 				switch d.page {
 				case "world":
-					d.worldSettingsView()
-				case "general":
-					d.generalSettingsView()
-				case "providers":
-					d.providersView()
+					return d.worldSaved != nil
 				case "agents":
-					d.agentsSettingsView()
+					return d.agents != nil
+				case "providers":
+					return d.providers != nil
 				case "executors":
-					d.executorsSettingsView()
+					return d.executors != nil || d.executorConfigs != nil
 				case "hooks":
-					d.configNoteView()
-					d.hooksSettingsView()
+					return d.hooks != nil
 				case "skills":
-					d.configNoteView()
-					d.skillsSettingsView()
+					return d.configuredSkills != nil
 				}
+				return true
+			}
+			ui.Show(func() bool {
+				d.settingsChanged.Get()
+				d.connectionChanged.Get()
+				return !hasData() && (d.settingsLoading || d.page == "agents" && d.agentsRead != nil || d.page == "providers" && d.providerLoading || d.page == "executors" && (d.executorsRead != nil || d.executorConfigsLoading))
+			}, func() { kit.SkeletonBlock() }, func() {
+				ui.Dynamic(func() {
+					d.settingsChanged.Get()
+					d.connectionChanged.Get()
+					if d.settingsError != nil && (!hasData() || shouldShowLoadError(d.serverConnection, d.settingsError)) {
+						ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(kit.GetTheme().Space(2))).Children(func() {
+							d.errorMessageView(d.settingsError).Style(s.Width(s.Fill), s.MinWidth(0))
+							kit.Button(d.t("retry")).Style(s.AlignSelf(s.Start)).OnClick(func() {
+								if d.page == "agents" && d.agentsError != nil {
+									d.agentsRequested = false
+								}
+								d.navigate(d.page)
+							})
+						})
+					}
+					switch d.page {
+					case "world":
+						d.worldSettingsView()
+					case "general":
+						d.generalSettingsView()
+					case "providers":
+						d.providersView()
+					case "agents":
+						d.agentsSettingsView()
+					case "hooks":
+						d.hooksSettingsView()
+					case "skills":
+						d.skillsSettingsView()
+					}
+				})
 			})
 		})
 		// 2. 切换页面时渐显。
@@ -225,28 +494,29 @@ func (d *Desktop) revertSettings() {
 	if d.page == "world" {
 		d.resetWorldDraft()
 	} else if d.page == "providers" {
-		if d.providerDraft.EditingID == "" {
-			d.providerBaseline, d.providerBeforeAdd = d.providerBeforeAdd, nil
-			d.selectedCatalog = ""
-			d.catalogModels = nil
-		}
 		d.providerDraft = cloneProviderDraft(d.providerBaseline)
 		d.providerError = nil
-	} else if d.page == "agents" {
-		if d.agentDraft.editingName == "" {
-			d.agentBaseline, d.agentBeforeAdd = d.agentBeforeAdd, agentSettingsDraft{}
+		if d.providerSubpage == "model" && !slices.ContainsFunc(d.providerDraft.Models, func(m *providerModelDraft) bool { return m.Key == d.providerModelKey }) {
+			d.providerSubpage, d.providerModelKey = "", ""
 		}
-		if d.agentBaseline.editingName == "" {
-			d.agentDraft = nil
-		} else {
-			d.setAgentDraft(d.agentBaseline.definition, d.agentBaseline.editingName)
+	} else if d.page == "agents" {
+		page := d.agentSubpage
+		draft := d.agentBaseline
+		draft.env = nil
+		for _, row := range d.agentBaseline.env {
+			copy := *row
+			draft.env = append(draft.env, &copy)
+		}
+		d.agentDraft = &draft
+		if page != "environment" || d.agentDraft.kind == "acp" {
+			d.agentSubpage = page
 		}
 		d.agentError = nil
 	} else if d.page == "executors" {
-		if d.executorDraft.EditingID == "" {
-			d.executorBaseline, d.executorBeforeAdd = d.executorBeforeAdd, nil
-			d.sshImportSelected = ""
+		if d.executorDraft == nil {
+			return
 		}
+		d.sshImportSelected = ""
 		d.executorDraft = cloneExecutorDraft(d.executorBaseline)
 		d.executorTestRequest++
 		d.executorTesting = false
@@ -285,50 +555,45 @@ func (d *Desktop) settingsHeaderActions() {
 func (d *Desktop) settingsActionsView(nav *kit.NavBarOpt) {
 	// 1. 只有编辑中的草稿显示撤销和提交；World 保存时会重启服务。
 	t := kit.GetTheme()
-	revertLabel, applyLabel := d.t("revert"), d.t("apply")
-	var editing, creating, changed, saving bool
+	revertLabel, applyLabel := d.t("revert"), d.t("save")
+	var editing, changed, saving, invalid bool
 	switch d.page {
 	case "providers":
 		editing = d.providerDraft != nil
-		creating = editing && d.providerDraft.EditingID == ""
-		changed, saving = d.isProviderDirty(), d.providerSaving
+		changed, saving = d.isProviderDirty(), d.providerSaving || d.defaultModelSaving
 	case "agents":
 		editing = d.agentDraft != nil
-		creating = editing && d.agentDraft.editingName == ""
 		changed, saving = d.isAgentDirty(), d.agentSaving
-		applyLabel = d.t("agent.save")
+		invalid = editing && (d.agentDraft.toolsEmpty || d.agentDraft.skillsEmpty)
 	case "executors":
-		editing = d.executorDraft != nil
-		creating = editing && d.executorDraft.EditingID == ""
+		editing = d.executorDraft != nil && d.executorDraft.ReadOnly == nil && !d.envdCommandsOpen.Get()
 		changed, saving = d.isExecutorDirty(), d.executorSaving
 	case "world":
-		if !d.isWorldDirty() || d.worldRestarting {
-			return
-		}
-		editing, changed, saving = true, true, d.worldSaving
-		revertLabel, applyLabel = d.t("world.discard"), d.t("world.save")
-		if nav == nil {
-			kit.RowDescription(d.t("world.dirty"))
-		}
+		editing, changed, saving = true, d.isWorldDirty() && !d.worldRestarting, d.worldSaving || d.worldRestarting
+		applyLabel = d.t("world.save")
 	}
 	reload := func() { d.reloadConfiguration(); d.settingsChanged.Notify() }
 	if nav != nil {
-		if editing && changed {
-			nav.Secondary = &kit.NavAction{Label: d.t("revert"), OnClick: d.revertSettings, Disabled: func() bool { return saving }}
-			nav.Primary = &kit.NavAction{Label: d.t("apply"), OnClick: d.applySettings, Disabled: func() bool { return saving || d.client == nil || d.clientStopped }}
-		} else if d.page != "world" {
+		if editing {
+			if changed {
+				nav.Secondary = &kit.NavAction{Label: revertLabel, OnClick: d.revertSettings, Disabled: func() bool { return saving }}
+			}
+			nav.Primary = &kit.NavAction{Label: applyLabel, OnClick: d.applySettings, Disabled: func() bool { return !changed || saving || invalid || d.client == nil || d.clientStopped }}
+		} else if d.page != "world" && !d.isSettingsDetail() {
 			nav.Trailing = []kit.IconAction{{Icon: kit.IconRefresh, Label: d.t("reload.configuration"), OnClick: reload, Disabled: func() bool { return d.client == nil || d.clientStopped }}}
 		}
 		return
 	}
 	if editing {
 		ui.Row().Style(s.Gap(t.Space(1)), s.Align(s.Center)).Children(func() {
-			kit.GhostButton(revertLabel).Disabled(!creating && !changed || saving).OnClick(d.revertSettings)
-			kit.PrimaryButton(applyLabel).Disabled(!changed || saving || d.client == nil || d.clientStopped).OnClick(d.applySettings)
+			if changed {
+				kit.GhostButton(revertLabel).Disabled(saving).OnClick(d.revertSettings)
+			}
+			kit.PrimaryButton(applyLabel).Disabled(!changed || saving || invalid || d.client == nil || d.clientStopped).OnClick(d.applySettings)
 		})
 	}
 	// 2. 重载配置与草稿操作分开，World 使用自身的重启流程。
-	if d.page != "world" {
+	if d.page != "world" && !editing && !d.isSettingsDetail() {
 		kit.IconButtonWith(kit.IconRefresh, d.t("reload.configuration"), kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: d.t("reload.configuration")}).Disabled(d.client == nil || d.clientStopped).OnClick(reload)
 	}
 }
@@ -370,79 +635,77 @@ func (d *Desktop) reloadConfiguration() {
 	})
 }
 
-// configNoteView 在只读设置页顶部说明数据来自 config.yaml。
-func (d *Desktop) configNoteView() {
-	kit.FieldMessage(kit.MessageDescription, d.t("settings.config.note"))
-}
-
 // settingsTextInput 将输入直接写回草稿，通知校验和页头操作。
 func (d *Desktop) settingsTextInput(value *string, opt kit.InputOpt) *ui.TextInputElement {
 	text := ui.NewSignal(*value)
 	return kit.TextInputWith(text, opt).OnChange(func() { *value = text.Peek(); d.settingsDraftChanged.Notify() })
 }
 
-// settingSelectView 在选项改变时更新草稿和关联设置行。
-func (d *Desktop) settingSelectView(key, label string, value *string, opt kit.SelectOpt) ui.Element {
-	opt.Label, opt.Placeholder, opt.Bordered = label, label, true
+func (d *Desktop) settingChoiceRow(label string, value *string, opt kit.SelectOpt) ui.Element {
 	selected := ui.NewSignal(*value)
-	control := kit.Select(selected, opt).Key(key)
-
-	return control.OnChange(func() { *value = selected.Peek(); d.settingsChanged.Notify() })
+	return kit.FormRow(kit.FormRowOpt{Title: label, Select: selected, Choices: opt}).OnChange(func() { *value = selected.Peek(); d.settingsDraftChanged.Notify() })
 }
 
-// keyValueSection 按行编辑键值。删除后聚焦下一行的名称，末行删除后聚焦添加按钮。
+func (d *Desktop) settingMultilineRow(label, description string, value *string) ui.Element {
+	text := ui.NewSignal(*value)
+	return kit.FormRow(kit.FormRowOpt{Description: description, Multiline: text, InputLabel: label}).OnChange(func() { *value = text.Peek(); d.settingsDraftChanged.Notify() })
+}
+
+func (d *Desktop) settingAddRow(label, placeholder string, value *string, disabled func() bool, add func()) {
+	text := ui.NewSignal(*value)
+	kit.FormRow(kit.FormRowOpt{InputLabel: label, Text: text, Input: kit.InputOpt{Placeholder: cmp.Or(placeholder, label)}, Trailing: func() {
+		kit.SettingButton(d.t("settings.add.item")).Disabled(func() bool { d.settingsDraftChanged.Get(); return disabled() }).OnClick(add)
+	}}).OnChange(func() { *value = text.Peek(); d.settingsDraftChanged.Notify() })
+}
+
+func (d *Desktop) settingsCount(count int, empty string) string {
+	if count == 0 {
+		return d.t(empty)
+	}
+	return fmt.Sprintf(d.t("settings.item.count"), count)
+}
+
+func (d *Desktop) settingsSubpageRow(label, status string, open func()) {
+	kit.FormRow(kit.FormRowOpt{Title: label, Open: open, Trailing: func() { kit.SettingValue(status) }})
+}
+
+func (d *Desktop) settingsDeleteRow(disabled func() bool, remove func()) {
+	kit.SettingSection(kit.SettingSectionOpt{}, func() {
+		kit.FormRow(kit.FormRowOpt{Title: d.t("delete"), Action: remove, Danger: true, Disabled: func() bool { d.settingsDraftChanged.Get(); return disabled() }})
+	})
+}
+
+// keyValueSection 在同一卡片中编辑键值并添加或删除条目。
 func (d *Desktop) keyValueSection(title string, rows *[]*keyValueDraft, opt keyValueSectionOpt) {
-	focus := -1
 	var rowsChanged ui.Signal[struct{}]
-	kit.SettingSection(title, func() {
+	focus := -1
+	kit.SettingSection(kit.SettingSectionOpt{Title: title, Footer: opt.addHint}, func() {
 		ui.Dynamic(func() {
 			rowsChanged.Get()
-			for i, row := range *rows {
-
-				fields := func() (ui.Element, ui.Element) {
-					name := d.settingsTextInput(&row.Name, kit.InputOpt{Placeholder: d.t("header.name")}).Label(d.t("header.name"))
-					if focus == i && !d.isTouchPlatform() {
-						name.AutoFocus()
-					}
-					value := d.settingsTextInput(&row.Value, kit.InputOpt{Placeholder: d.t("header.value")}).Label(d.t("header.value"))
-
-					var remove ui.Element
-					if opt.removeIcon != nil {
-						remove = kit.IconButtonTip(opt.removeIcon, opt.removeLabel)
-					} else {
-						remove = kit.Button(opt.removeLabel)
-					}
-					remove.OnClick(func() {
-						*rows = slices.Delete(*rows, i, i+1)
-						focus = i
-						rowsChanged.Notify()
-						d.settingsDraftChanged.Notify()
-					})
-					return name, value
-				}
-				// 组件形态选择：手机用纵向输入行，桌面使用带删除操作的键值行。
-				if d.isTouchPlatform() {
-					kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindText, Control: func() { fields() }})
-				} else {
-					kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Control: func() {
-						name, value := fields()
-						name.Style(s.Width(opt.nameWidth))
-						value.Style(s.Width(opt.valueWidth))
-					}})
-				}
+			for i, item := range *rows {
+				name, value := ui.NewSignal(item.Name), ui.NewSignal(item.Value)
+				kit.FormRow(kit.FormRowOpt{
+					Text: name, Input: kit.InputOpt{Placeholder: d.t("header.name"), AutoFocus: focus == i && !d.isTouchPlatform()},
+					SecondText: value, SecondInput: kit.InputOpt{Placeholder: d.t("header.value")},
+					Trailing: func() {
+						kit.SettingIconButton(kit.IconX, opt.removeLabel).OnClick(func() {
+							*rows = slices.Delete(*rows, i, i+1)
+							focus = i
+							rowsChanged.Notify()
+							d.settingsDraftChanged.Notify()
+						})
+					},
+				}).OnChange(func() { item.Name, item.Value = name.Peek(), value.Peek(); d.settingsDraftChanged.Notify() })
 			}
-			kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: opt.addTitle, Description: opt.addHint, Control: func() {
-				add := kit.Button(opt.addLabel)
-				if focus == len(*rows) {
-					add.AutoFocus()
-				}
-				add.OnClick(func() {
-					*rows = append(*rows, &keyValueDraft{})
-					focus = -1
-					rowsChanged.Notify()
-					d.settingsDraftChanged.Notify()
-				})
+			add := kit.FormRow(kit.FormRowOpt{Title: opt.addLabel, Action: func() {
+				focus = len(*rows)
+				*rows = append(*rows, &keyValueDraft{})
+				rowsChanged.Notify()
+				d.settingsDraftChanged.Notify()
 			}})
+			if focus == len(*rows) && !d.isTouchPlatform() {
+				add.AutoFocus()
+			}
 		})
 	})
 }
@@ -450,75 +713,59 @@ func (d *Desktop) keyValueSection(title string, rows *[]*keyValueDraft, opt keyV
 // generalSettingsView 绘制通用设置，即时应用并保存偏好。
 func (d *Desktop) generalSettingsView() {
 	// 1. 分别选择明暗、样式和配色；标记默认样式和配色。
-	save := func() { d.installMenu(); d.appearanceChanged.Notify(); d.savePreferencesWithToast() }
+	save := func(change func()) { d.savePreferenceChange(func() error { change(); return nil }) }
+	selectRow := func(key, title, description string, value *string, opt kit.SelectOpt) {
+		selected := ui.NewSignal(*value)
+		kit.FormRow(kit.FormRowOpt{Title: title, Description: description, Select: selected, Choices: opt}).Key(key).OnChange(func() { save(func() { *value = selected.Peek() }) })
+	}
 	toggle := func(value *bool, label string) {
 		enabled := ui.NewSignal(*value)
-		kit.Switch(enabled, "").Label(label).OnChange(func() { *value = enabled.Peek(); save() })
+		kit.Switch(enabled, "").Label(label).OnChange(func() { save(func() { *value = enabled.Peek() }) })
 	}
-	kit.SettingSection(d.t("settings.theme"), func() {
-		kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("ui.mode"), Description: "", Control: func() {
-			mode := string(d.preferences.UIMode)
-			d.settingSelectView("ui.mode", d.t("ui.mode"), &mode, kit.SelectOpt{Options: selectOptions([]string{"native", "webview"}, []string{d.t("ui.native"), "WebView"})}).OnChange(func() {
-				if err := d.switchUIMode(UIMode(mode)); err != nil {
-					d.showFailure(err)
-					return
-				}
-				d.savePreferencesWithToast()
-			})
-		}})
-		kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("appearance"), Description: d.t("appearance.hint"), Control: func() {
-			options := selectOptions([]string{"system", "light", "dark"}, []string{d.t("system"), d.t("light"), d.t("dark")})
-			d.settingSelectView("appearance", d.t("appearance"), &d.preferences.Theme, kit.SelectOpt{Options: options}).OnChange(save)
-		}})
-		kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("style"), Description: d.t("style.hint"), Control: func() {
-			presets := kit.StylePresets()
-			options := make([]kit.SelectOption, 0, len(presets))
-			for _, preset := range presets {
-				label := cmp.Or(d.translations[d.preferences.Language]["style."+preset.ID], preset.Name)
-				if preset.ID == defaultStyle {
-					label = fmt.Sprintf(d.t("default.marker"), label)
-				}
-				options = append(options, kit.SelectOption{Value: preset.ID, Label: label})
+	kit.SettingSection(kit.SettingSectionOpt{Title: d.t("settings.theme")}, func() {
+		mode := ui.NewSignal(string(d.preferences.UIMode))
+		kit.FormRow(kit.FormRowOpt{Title: d.t("ui.mode"), Select: mode, Choices: kit.SelectOpt{Options: selectOptions([]string{"native", "webview"}, []string{d.t("ui.native"), "WebView"})}}).Key("ui.mode").OnChange(func() {
+			d.savePreferenceChange(func() error { return d.switchUIMode(UIMode(mode.Peek())) })
+		})
+		options := selectOptions([]string{"system", "light", "dark"}, []string{d.t("system"), d.t("light"), d.t("dark")})
+		selectRow("appearance", d.t("appearance"), d.t("appearance.hint"), &d.preferences.Theme, kit.SelectOpt{Options: options})
+		presets := kit.StylePresets()
+		styleOptions := make([]kit.SelectOption, 0, len(presets))
+		for _, preset := range presets {
+			label := cmp.Or(d.translations[d.preferences.Language]["style."+preset.ID], preset.Name)
+			if preset.ID == defaultStyle {
+				label = fmt.Sprintf(d.t("default.marker"), label)
 			}
-			d.settingSelectView("style", d.t("style"), &d.preferences.Style, kit.SelectOpt{Options: options}).OnChange(save)
-		}})
-		kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("palette"), Description: d.t("palette.hint"), Control: func() {
-			presets := kit.PalettePresets()
-			options := make([]kit.SelectOption, 0, len(presets))
-			for _, preset := range presets {
-				label := cmp.Or(d.translations[d.preferences.Language]["palette."+preset.ID], preset.Name)
-				if preset.ID == defaultPalette {
-					label = fmt.Sprintf(d.t("default.marker"), label)
-				}
-				options = append(options, kit.SelectOption{Value: preset.ID, Label: label})
+			styleOptions = append(styleOptions, kit.SelectOption{Value: preset.ID, Label: label})
+		}
+		selectRow("style", d.t("style"), d.t("style.hint"), &d.preferences.Style, kit.SelectOpt{Options: styleOptions})
+		palettes := kit.PalettePresets()
+		paletteOptions := make([]kit.SelectOption, 0, len(palettes))
+		for _, preset := range palettes {
+			label := cmp.Or(d.translations[d.preferences.Language]["palette."+preset.ID], preset.Name)
+			if preset.ID == defaultPalette {
+				label = fmt.Sprintf(d.t("default.marker"), label)
 			}
-			d.settingSelectView("palette", d.t("palette"), &d.preferences.Palette, kit.SelectOpt{Options: options}).OnChange(save)
-		}})
+			paletteOptions = append(paletteOptions, kit.SelectOption{Value: preset.ID, Label: label})
+		}
+		selectRow("palette", d.t("palette"), d.t("palette.hint"), &d.preferences.Palette, kit.SelectOpt{Options: paletteOptions})
 	})
 	d.fontSizeSettings(save)
 	// 2. 界面：字体和恢复默认。
 	fontNames := []string{"", kit.FontSans, "Noto Serif"}
 	fontLabels := []string{d.t("font.system"), kit.FontSans, "Noto Serif"}
-	kit.SettingSection(d.t("settings.interface"), func() {
+	kit.SettingSection(kit.SettingSectionOpt{Title: d.t("settings.interface")}, func() {
 		hint := d.t("links.hint")
 		// 平台行为：触控设备不显示 Alt 快捷键提示。
 		if d.isTouchPlatform() {
 			hint = ""
 		}
-		kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("links.behavior"), Description: hint, Control: func() {
-			options := selectOptions([]string{"ask", "workspace", "system"}, []string{d.t("links.ask"), d.t("links.workspace"), d.t("links.system")})
-			d.settingSelectView("link-open-behavior", d.t("links.behavior"), &d.preferences.LinkOpenBehavior, kit.SelectOpt{Options: options}).OnChange(d.savePreferencesWithToast)
-		}})
-		kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("body.font"), Description: d.t("body.font.hint"), Control: func() {
-			d.settingSelectView("body-font", d.t("body.font"), &d.preferences.BodyFont, kit.SelectOpt{Options: selectOptions(fontNames, fontLabels)}).OnChange(save)
-		}})
-		kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("title.font"), Description: d.t("title.font.hint"), Control: func() {
-			d.settingSelectView("title-font", d.t("title.font"), &d.preferences.TitleFont, kit.SelectOpt{Options: selectOptions(fontNames, fontLabels)}).OnChange(save)
-		}})
-		kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("restore.appearance.defaults"), Description: "", Control: func() {
-			restore := kit.Button(d.t("restore")).Label(d.t("restore.appearance.defaults"))
-
-			restore.OnClick(func() {
+		options := selectOptions([]string{"ask", "workspace", "system"}, []string{d.t("links.ask"), d.t("links.workspace"), d.t("links.system")})
+		selectRow("link-open-behavior", d.t("links.behavior"), hint, &d.preferences.LinkOpenBehavior, kit.SelectOpt{Options: options})
+		selectRow("body-font", d.t("body.font"), d.t("body.font.hint"), &d.preferences.BodyFont, kit.SelectOpt{Options: selectOptions(fontNames, fontLabels)})
+		selectRow("title-font", d.t("title.font"), d.t("title.font.hint"), &d.preferences.TitleFont, kit.SelectOpt{Options: selectOptions(fontNames, fontLabels)})
+		kit.FormRow(kit.FormRowOpt{Title: d.t("restore.appearance.defaults"), Action: func() {
+			save(func() {
 				defaults := defaultPreferences()
 				d.preferences.Theme = defaults.Theme
 				d.preferences.Style = defaults.Style
@@ -527,26 +774,22 @@ func (d *Desktop) generalSettingsView() {
 				d.preferences.TitleFont = ""
 				d.preferences.BodyFontSize, d.preferences.CodeFontSize, d.preferences.TerminalFontSize = 0, 0, 0
 				d.preferences.LineSpacing, d.preferences.RowDensity = 0, 0
-				save()
-				d.settingsChanged.Notify()
 			})
 		}})
 	})
 	// 3. 语言与通知。
-	kit.SettingSection(d.t("language"), func() {
-		kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("language"), Description: d.t("language.hint"), Control: func() {
-			d.settingSelectView("language", d.t("language"), &d.preferences.Language, kit.SelectOpt{Options: selectOptions([]string{"zh-CN", "en"}, []string{"简体中文", "English"})}).OnChange(save)
-		}})
+	kit.SettingSection(kit.SettingSectionOpt{Title: d.t("language")}, func() {
+		selectRow("language", d.t("language"), d.t("language.hint"), &d.preferences.Language, kit.SelectOpt{Options: selectOptions([]string{"zh-CN", "en"}, []string{"简体中文", "English"})})
 	})
-	kit.SettingSection(d.t("settings.notifications"), func() {
-		kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("notify.on.finish"), Description: d.t("notify.on.finish.hint"), Control: func() {
+	kit.SettingSection(kit.SettingSectionOpt{Title: d.t("settings.notifications")}, func() {
+		kit.FormRow(kit.FormRowOpt{Title: d.t("notify.on.finish"), Description: d.t("notify.on.finish.hint"), Trailing: func() {
 			toggle(&d.preferences.NotifyOnFinish, d.t("notify.on.finish"))
 		}})
 	})
 	// 4. 过程聚合：分别控制四类条目是否进组。
 	aggregation := &d.preferences.ProcessAggregation
 	ui.Column().Style(s.Gap(kit.GetTheme().Space(2))).Children(func() {
-		kit.SettingSection(d.t("settings.process.aggregation"), func() {
+		kit.SettingSection(kit.SettingSectionOpt{Title: d.t("settings.process.aggregation")}, func() {
 			for _, option := range []struct {
 				label   string
 				enabled *bool
@@ -557,7 +800,7 @@ func (d *Desktop) generalSettingsView() {
 				{"settings.process.subagent.messages", &aggregation.SubagentMessages},
 			} {
 				label := d.t(option.label)
-				kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: label, Description: "", Control: func() {
+				kit.FormRow(kit.FormRowOpt{Title: label, Description: "", Trailing: func() {
 					toggle(option.enabled, fmt.Sprintf(d.t("settings.process.toggle"), label))
 				}})
 			}
@@ -566,80 +809,30 @@ func (d *Desktop) generalSettingsView() {
 	})
 }
 
-// settingsItemView 绘制一条可展开的设置项及其行尾控件。
-func (d *Desktop) settingsItemView(key, title, description, source string, raw any, muted bool, control, details func()) {
-	if d.settingsExpanded == nil {
-		d.settingsExpanded = make(map[string]bool)
-	}
-	// 1. 展开状态按设置项记在桌面上。
-	t := kit.GetTheme()
-	expandedKey := "settings:" + key
-	expanded := ui.NewSignal(d.settingsExpanded[expandedKey])
-	ui.Column().Key(key).Style(s.Gap(0)).Children(func() {
-		item := ui.Row().Style(s.Width(s.Fill), s.Gap(t.Space(2)), s.Align(s.Center))
-		item.Children(func() {
-			row := kit.ListRow(kit.ListRowOpt{Setting: true, Leading: func() {
-				ui.Dynamic(func() {
-					icon := kit.IconChevronRight
-					if expanded.Get() {
-						icon = kit.IconChevronDown
-					}
-					ui.Icon(icon).Style(s.Width(kit.IconSizeDefault), s.Height(kit.IconSizeDefault))
-				})
-			}, Title: title, Description: getSingleLine(description), Trailing: func() {
-				if source != "" {
-					kit.Badge(source, kit.BadgeNeutral)
-				}
-			}}).Style(s.Grow(1), s.Shrink(1), s.MinWidth(0)).Label(title).Expanded(expanded.Get)
-			if control != nil {
-				row.Style(s.Overflow(s.Clip))
-			}
-			if muted {
-				row.Style(s.Opacity(.6))
-			}
-			row.OnClick(func() {
-				expanded.Set(!expanded.Peek())
-				d.settingsExpanded[expandedKey] = expanded.Peek()
-			})
-			if control != nil {
-				control()
-			}
-		})
-		// 2. 详情缩进到标题的文字起点：图标位 16 + 间距 8。
-		kit.DisclosureBody(expanded, func() {
-			ui.Column().Style(s.Gap(t.Space(2)), s.Padding(t.Space(1), 0, t.Space(3), t.Space(6)), s.Background(t.Colors.Canvas)).Children(func() {
-				details()
-				open := ui.NewSignal(d.settingsExpanded["settings-raw:"+key])
-				kit.Disclosure(d.t("raw.data"), open, func() { d.jsonView("raw:"+key, title, raw, kit.JSONOpt{}) })
-				ui.Effect(func() { d.settingsExpanded["settings-raw:"+key] = open.Get() })
-			})
-		})
-	})
-}
-
-// executorsSettingsView 已移至 executors.go。
-
-// hooksSettingsView 列出 Hook：事件、来源徽标（插件名或 config.yaml）、命令，点开看匹配条件、超时和来源文件。
+// hooksSettingsView 显示 Hook 列表或一项的配置详情。
 func (d *Desktop) hooksSettingsView() {
-	if len(d.hooks) == 0 && !d.settingsLoading {
+	if d.settingsItemOpen && d.settingsItem < len(d.hooks) {
+		info := d.hooks[d.settingsItem]
+		matcher := info.Matcher
+		if matcher == "" || matcher == "*" {
+			matcher = d.t("settings.all")
+		}
+		kit.SettingSection(kit.SettingSectionOpt{}, func() {
+			kit.FormRow(kit.FormRowOpt{Title: d.t("hook.event"), Trailing: func() { kit.SettingValue(string(info.Event)) }})
+			kit.FormRow(kit.FormRowOpt{Title: d.t("hook.matcher"), Description: matcher})
+			kit.FormRow(kit.FormRowOpt{Title: d.t("hook.handler"), Description: cmp.Or(info.Handler, d.t("settings.unset"))})
+			kit.FormRow(kit.FormRowOpt{Title: d.t("hook.timeout"), Trailing: func() { kit.SettingValue(fmt.Sprintf(d.t("hook.timeout.value"), info.TimeoutSeconds)) }})
+			kit.FormRow(kit.FormRowOpt{Title: d.t("hook.source"), Description: cmp.Or(info.SourcePath, d.t("settings.unset"))})
+		})
+		return
+	}
+	if len(d.hooks) == 0 {
 		kit.FieldMessage(kit.MessageDescription, d.t("settings.hooks.empty"))
 		return
 	}
-	kit.SettingSection(d.t("settings.hooks"), func() {
-		for index, info := range d.hooks {
-			source := cmp.Or(info.PluginName, "config.yaml")
-			d.settingsItemView(fmt.Sprintf("hook:%d:%s", index, info.Key), string(info.Event), info.Handler, source, info, false, nil, func() {
-				facts := []kit.Fact{{Label: d.t("hook.event"), Value: string(info.Event)}}
-				if info.Matcher != "" {
-					facts = append(facts, kit.Fact{Label: d.t("hook.matcher"), Value: info.Matcher})
-				}
-				facts = append(facts, kit.Fact{Label: d.t("hook.handler"), Value: info.Handler}, kit.Fact{Label: d.t("hook.timeout"), Value: fmt.Sprintf(d.t("hook.timeout.value"), info.TimeoutSeconds)})
-				if info.PluginName != "" {
-					facts = append(facts, kit.Fact{Label: d.t("hook.plugin"), Value: info.PluginName})
-				}
-				facts = append(facts, kit.Fact{Label: d.t("hook.source"), Value: info.SourcePath})
-				kit.Facts(facts...)
-			})
+	kit.SettingSection(kit.SettingSectionOpt{Footer: d.t("settings.config.note")}, func() {
+		for i, info := range d.hooks {
+			kit.FormRow(kit.FormRowOpt{Title: string(info.Event), Description: info.Handler, Open: func() { d.settingsItem, d.settingsItemOpen = i, true; d.settingsChanged.Notify() }})
 		}
 	})
 }
@@ -657,20 +850,25 @@ func (d *Desktop) getSkillsAgent() string {
 
 // skillsSettingsView 绘制 Agent 筛选和对应的 Skill 开关及详情。
 func (d *Desktop) skillsSettingsView() {
+	if d.settingsItemOpen && d.settingsItem < len(d.configuredSkills) {
+		info := d.configuredSkills[d.settingsItem]
+		kit.SettingSection(kit.SettingSectionOpt{}, func() {
+			kit.FormRow(kit.FormRowOpt{Title: d.t("skill.description"), Description: cmp.Or(info.Description, d.t("settings.unset"))})
+			kit.FormRow(kit.FormRowOpt{Title: d.t("executor"), Trailing: func() { kit.SettingValue(info.Executor) }})
+			kit.FormRow(kit.FormRowOpt{Title: d.t("skill.path"), Description: info.Path})
+		})
+		return
+	}
 	// 1. 有 Agent 列表时可以按 Agent 筛选。
 	if len(d.agents) > 0 {
 		names := make([]string, len(d.agents))
 		for index, agent := range d.agents {
 			names[index] = agent.Name
 		}
-		kit.SettingSection(d.t("agent"), func() {
-			kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("agent"), Description: d.t("skills.agent.hint"), Control: func() {
-				agent := d.getSkillsAgent()
-				d.settingSelectView("skills-agent", d.t("agent"), &agent, kit.SelectOpt{Options: selectOptions(names, names), Searchable: true, SearchPlaceholder: d.t("filter.agents")}).OnChange(func() {
-					d.skillsAgent = agent
-					d.loadHooksOrSkills("skills")
-				})
-			}})
+		kit.SettingSection(kit.SettingSectionOpt{}, func() {
+			agent := d.getSkillsAgent()
+			selected := ui.NewSignal(agent)
+			kit.FormRow(kit.FormRowOpt{Title: d.t("agent"), Description: d.t("skills.agent.hint"), Select: selected, Choices: kit.SelectOpt{Options: selectOptions(names, names), Searchable: true, SearchPlaceholder: d.t("filter.agents")}}).OnChange(func() { d.skillsAgent = selected.Peek(); d.loadHooksOrSkills("skills") })
 		})
 	}
 	// 2. 技能列表。
@@ -678,14 +876,14 @@ func (d *Desktop) skillsSettingsView() {
 		kit.FieldMessage(kit.MessageDescription, d.t("no.skills.available"))
 		return
 	}
-	kit.SettingSection(d.t("settings.skills"), func() {
-		for _, info := range d.configuredSkills {
-			d.settingsItemView("skill:"+info.Executor+"/"+info.Name, info.Name, info.Description, info.Executor, info, info.Disabled, func() {
-				d.skillSwitch(info, d.settingsLoading || d.settingsError != nil)
-			}, func() {
-				kit.Facts(kit.Fact{Label: d.t("executor"), Value: info.Executor}, kit.Fact{Label: d.t("skill.path"), Value: info.Path})
-			})
+	kit.SettingSection(kit.SettingSectionOpt{}, func() {
+		for i, info := range d.configuredSkills {
+			on := ui.NewSignal(!info.Disabled)
+			kit.FormRow(kit.FormRowOpt{Title: info.Name, Description: info.Description, Open: func() { d.settingsItem, d.settingsItemOpen = i, true; d.settingsChanged.Notify() }, Switch: on, SwitchLabel: fmt.Sprintf(d.t("skill.enable"), info.Name), Disabled: func() bool {
+				return d.settingsLoading || d.settingsError != nil || d.client == nil || d.serverConnection.skillSaving
+			}}).OnChange(func() { d.setSkillDisabled(info, !on.Peek()) })
 		}
+
 	})
 }
 
@@ -734,45 +932,39 @@ func (d *Desktop) loadHooksOrSkills(page string) {
 	})
 }
 
-// skillSwitch 显示服务端返回的 Skill 状态，点击后保存全局配置。
-func (d *Desktop) skillSwitch(info skill.SkillInfo, loading bool) {
-	// 1. 从已读取的目录取开关值，本帧点击只提交新值。
+// setSkillDisabled 保存即时开关，详情入口不写配置。
+func (d *Desktop) setSkillDisabled(info skill.SkillInfo, disabled bool) {
 	server := d.serverConnection
-	enabled := ui.NewSignal(!info.Disabled)
-	blocked := loading || server.client == nil || server.skillSaving
-	kit.Switch(enabled, "").Style(s.Shrink(0)).Label(fmt.Sprintf(d.t("skill.enable"), info.Name)).Disabled(blocked).OnChange(func() {
-		disabled := !enabled.Peek()
-		// 2. 每台服务器一次保存一个开关，回执在窗口线程处理。
-		server.skillSaving = true
-		d.settingsChanged.Notify()
-		client, ctx := server.client, cmp.Or(server.ctx, d.ctx)
-		d.tasks.Go(func() {
-			result, err := client.SetSkillDisabled(ctx, info.Name, disabled)
-			d.window.Update(func() {
-				defer d.settingsChanged.Notify()
-				server.skillSaving = false
-				if d.closed || server != d.serverConnection {
-					return
-				}
-				if err != nil {
-					d.showFailure(err)
-					return
-				}
-				// 3. 清理前台服务器的目录，重读设置页和已请求的输入补全。
-				conversationID := d.workspace.record.ID
-				completionKey := getSkillCatalogKey(conversationID, d.newAgent, d.newExecutor, d.newDirectory)
-				reloadCompletion := d.skillCatalogs[completionKey] != nil
-				clear(d.skillCatalogs)
-				if reloadCompletion {
-					d.loadSkillCatalog(completionKey)
-				}
-				if d.page == "skills" {
-					d.loadHooksOrSkills("skills")
-				}
-				if slices.Contains(result.PendingConversationIDs, conversationID) {
-					d.showToast(kit.ToastOpt{Title: d.t("skill.saved.pending"), Kind: kit.ToastInfo})
-				}
-			})
+	// 2. 每台服务器一次保存一个开关，回执在窗口线程处理。
+	server.skillSaving = true
+	d.settingsChanged.Notify()
+	client, ctx := server.client, cmp.Or(server.ctx, d.ctx)
+	d.tasks.Go(func() {
+		result, err := client.SetSkillDisabled(ctx, info.Name, disabled)
+		d.window.Update(func() {
+			defer d.settingsChanged.Notify()
+			server.skillSaving = false
+			if d.closed || server != d.serverConnection {
+				return
+			}
+			if err != nil {
+				d.showFailure(err)
+				return
+			}
+			// 3. 清理前台服务器的目录，重读设置页和已请求的输入补全。
+			conversationID := d.workspace.record.ID
+			completionKey := getSkillCatalogKey(conversationID, d.newAgent, d.newExecutor, d.newDirectory)
+			reloadCompletion := d.skillCatalogs[completionKey] != nil
+			clear(d.skillCatalogs)
+			if reloadCompletion {
+				d.loadSkillCatalog(completionKey)
+			}
+			if d.page == "skills" {
+				d.loadHooksOrSkills("skills")
+			}
+			if slices.Contains(result.PendingConversationIDs, conversationID) {
+				d.showToast(kit.ToastOpt{Title: d.t("skill.saved.pending"), Kind: kit.ToastInfo})
+			}
 		})
 	})
 }
@@ -876,16 +1068,9 @@ func (d *Desktop) submitConfirmation() {
 		d.saveWorldSettings(request.Kind == "world-join")
 		return
 	}
-	if request.Kind == "select-agent" {
-		d.agentDraft = nil
+	if request.Kind == "close-settings-editor" {
 		d.confirmOpen = false
-		d.openAgentSettings(request.Name)
-		return
-	}
-	if request.Kind == "select-provider" {
-		d.providerDraft = nil
-		d.confirmOpen = false
-		d.openProvider(request.Provider, request.ProviderID, request.CatalogID)
+		d.closeSettingsEditor(request.Page)
 		return
 	}
 	if request.Kind == "select-executor" {
@@ -1042,16 +1227,17 @@ func (d *Desktop) handleConfirmationWriteResult(server *serverConnection, reques
 		d.loadModels(tab, tab.getReadingTarget())
 	}
 	if request.Kind == "delete-provider" {
-		d.providerDraft = nil
-		d.providerBaseline = nil
+		d.closeSettingsEditor("providers")
 		d.loadProviders()
 		d.loadModels(tab, tab.getReadingTarget())
 	}
 	if request.Kind == "delete-executor" {
-		d.executorDraft = nil
-		d.executorBaseline = nil
-		d.executorTestSuccess = ""
-		d.executorTestError = nil
+		d.closeExecutorEditor()
+		d.executorConfigs = slices.DeleteFunc(d.executorConfigs, func(cfg defs.ExecutorConfig) bool { return cfg.ID == request.ExecutorID })
+		if d.getThisComputer(d.profileID).ExecutorID == request.ExecutorID {
+			d.forgetThisComputer(d.profileID)
+			d.savePreferencesWithToast()
+		}
 		clear(d.skillCatalogs)
 		d.loadExecutorConfigs()
 	}
@@ -1093,11 +1279,11 @@ func (d *Desktop) showConfirmationSuccess(request confirmation) {
 }
 
 // fontSizeSettings 五档预设只写入三项字号，微调后按实际字号重新匹配。
-func (d *Desktop) fontSizeSettings(save func()) {
+func (d *Desktop) fontSizeSettings(save func(func())) {
 	// 1. 平台行为：触控和桌面使用各自的阅读字号。
-	presets := [5][3]int{{12, 11, 11}, {13, 12, 12}, {14, 12, 13}, {16, 14, 15}, {18, 16, 17}}
+	presets := [5][3]int{{12, 11, 11}, {13, 12, 12}, {14, 12, desktopTerminalFontSize}, {16, 14, 15}, {18, 16, 17}}
 	if d.isTouchPlatform() {
-		presets = [5][3]int{{13, 11, 12}, {14, 12, 13}, {15, 13, 14}, {17, 15, 16}, {19, 17, 18}}
+		presets = [5][3]int{{13, 11, 8}, {14, 12, 9}, {15, 13, touchTerminalFontSize}, {17, 15, 12}, {19, 17, 14}}
 	}
 	p := &d.preferences
 	fields := [3]*int{&p.BodyFontSize, &p.CodeFontSize, &p.TerminalFontSize}
@@ -1108,12 +1294,13 @@ func (d *Desktop) fontSizeSettings(save func()) {
 		}
 	}
 	reset := func() {
-		p.BodyFontSize, p.CodeFontSize, p.TerminalFontSize = 0, 0, 0
-		p.LineSpacing, p.RowDensity = 0, 0
-		save()
+		save(func() {
+			p.BodyFontSize, p.CodeFontSize, p.TerminalFontSize = 0, 0, 0
+			p.LineSpacing, p.RowDensity = 0, 0
+		})
 	}
 	// 2. 标准档随平台默认值，其余档位与独立微调写入实际值。
-	kit.SettingSection(d.t("fontsize.title"), func() {
+	kit.SettingSection(kit.SettingSectionOpt{Title: d.t("fontsize.title")}, func() {
 		segments := func(title string, keys []string, index int, change func(int)) {
 			options := make([]kit.SelectOption, len(keys))
 			for i, key := range keys {
@@ -1124,7 +1311,7 @@ func (d *Desktop) fontSizeSettings(save func()) {
 				selected = keys[index]
 			}
 			value := ui.NewSignal(selected)
-			kit.FormRow(kit.FormRowOpt{Title: d.t("fontsize." + title), Kind: kit.FormKindSegmented, Value: value, Select: kit.SelectOpt{Options: options, Placeholder: d.t("fontsize.custom")}}).OnChange(func() { change(slices.Index(keys, value.Peek())); save() })
+			kit.FormRow(kit.FormRowOpt{Title: d.t("fontsize." + title), Select: value, Choices: kit.SelectOpt{Options: options, Placeholder: d.t("fontsize.custom")}}).OnChange(func() { save(func() { change(slices.Index(keys, value.Peek())) }) })
 		}
 		selected := slices.Index(presets[:], sizes)
 		segments("preset", []string{"tiny", "small", "standard", "large", "xl"}, selected, func(index int) {
@@ -1135,13 +1322,14 @@ func (d *Desktop) fontSizeSettings(save func()) {
 				*fields[i] = v
 			}
 		})
-		if selected < 0 {
-			kit.RowDescription(d.t("fontsize.custom"))
-		}
 		for i, key := range []string{"fontsize.body", "fontsize.code", "terminal"} {
-			kit.FormRow(kit.FormRowOpt{Title: d.t(key), Kind: kit.FormKindValue, Control: func() {
+			kit.FormRow(kit.FormRowOpt{Title: d.t(key), Trailing: func() {
 				sig := ui.NewSignal(sizes[i])
-				kit.Stepper(sig, 10, 24, "pt").OnChange(func() { *fields[i] = sig.Peek(); save() })
+				minSize, maxSize := 10, 24
+				if key == "terminal" {
+					minSize, maxSize = kit.TerminalFontSizeMin, kit.TerminalFontSizeMax
+				}
+				kit.Stepper(sig, minSize, maxSize, "pt").OnChange(func() { save(func() { *fields[i] = sig.Peek() }) })
 			}})
 		}
 		spacing := []float32{.9, 0, 1.15}
@@ -1150,13 +1338,21 @@ func (d *Desktop) fontSizeSettings(save func()) {
 			if key == "line" {
 				index = slices.Index(spacing, p.LineSpacing)
 			}
-			segments(key, []string{"tight", "standard", "loose"}, index, func(index int) {
-				if key == "line" {
-					p.LineSpacing = spacing[index]
-				} else {
-					p.RowDensity = index - 1
-				}
-			})
+			kit.FormRow(kit.FormRowOpt{Title: d.t("fontsize." + key), Trailing: func() {
+				sig := ui.NewSignal(max(0, min(index, 2)))
+				kit.StepperOptions(sig, []string{d.t("fontsize.tight"), d.t("fontsize.standard"), d.t("fontsize.loose")}).OnChange(func() {
+					save(func() {
+						index := sig.Peek()
+						if key == "line" {
+							p.LineSpacing = spacing[index]
+						} else {
+							p.RowDensity = index - 1
+						}
+					})
+				})
+			}})
 		}
-	}, func() { kit.GhostButton(d.t("fontsize.reset")).OnClick(reset) })
+
+		kit.FormRow(kit.FormRowOpt{Title: d.t("fontsize.reset"), Action: reset})
+	})
 }

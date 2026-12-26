@@ -17,18 +17,23 @@
   ],
   "macos": {
     "icon": "dist/desktop-assets/AppIcon.icns",
-    "minimumSystemVersion": "13.0"
+    "minimumSystemVersion": "13.0",
+    "infoPlist": {"NSCameraUsageDescription": "Scan a QR code to add an OpenVaala server."}
   },
   "ios": {
     "identifier": "cat.vaala.openvaala.mobile",
     "minimumSystemVersion": "17.0",
     "multipleWindows": true,
-    "infoPlist": {"NSAppTransportSecurity": {"NSAllowsLocalNetworking": true}}
+    "infoPlist": {
+      "NSAppTransportSecurity": {"NSAllowsLocalNetworking": true},
+      "NSCameraUsageDescription": "Scan a QR code to add an OpenVaala server."
+    }
   },
   "android": {
     "identifier": "cat.vaala.openvaala.mobile",
     "minSdk": 26,
-    "cleartextLocalhost": true
+    "cleartextLocalhost": true,
+    "permissions": ["CAMERA"]
   },
   "linux": {
     "webview": true,

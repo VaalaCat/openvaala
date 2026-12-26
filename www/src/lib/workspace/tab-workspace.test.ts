@@ -14,6 +14,7 @@ import {
   ErrorCodeConversationNotFound,
   type BrowserAttachResult,
   type ExecutorSettings,
+  type LoggedItem,
   type MethodParams,
   type SessionRuntimeInfo,
   type TerminalItem,
@@ -22,7 +23,7 @@ import type { ServerConnection } from "../api/server-connection"
 import { clearDraft, getDraft } from "../drafts"
 import { RpcError } from "../rpc-error"
 import { sideConversationInstruction } from "./side-conversation"
-import { TabWorkspace } from "./tab-workspace"
+import { getDesktopExecutorIDs, TabWorkspace } from "./tab-workspace"
 import type { SavedConversationWorkspace, TabWorkspaceTab } from "./types"
 
 const serverID = "server-1"
@@ -32,13 +33,16 @@ const serverID = "server-1"
 // 分叉、注入、提交和终端请求立即成功（failingMethods 里的方法失败；holdTerminalOpen 和 holdTerminalClose 时
 // terminal/open、terminal/close 的回复由测试决定什么时候给）
 class FakeConnection {
+  readonly entry = { url: "ws://192.168.1.2:8790/api/v1/openvaala" }
   readonly $state = atom("connected")
   readonly calls: { method: keyof MethodParams; params: unknown }[] = []
   // 对话 ID → 它的 Executor 设置；没有的对话 conversation/read 失败
   readonly conversationSettings: Record<string, ExecutorSettings> = {}
   readonly syncableConversations = new Set<string>()
+  readonly savedItems = new Map<string, LoggedItem[]>()
   readonly missingConversations = new Set<string>()
   readonly failingMethods = new Set<keyof MethodParams>()
+  readonly terminalInputs: { terminal_id: string; data: string }[] = []
   holdTerminalOpen = false
   holdTerminalClose = false
   private readonly pendingTerminalReplies: (() => void)[] = []
@@ -97,24 +101,50 @@ class FakeConnection {
       }
       case "conversation/subscribe":
         return Promise.resolve({ title: "", sessions: [] })
-      case "session/subscribe":
+      case "session/subscribe": {
+        const { session_id } = params as MethodParams["session/subscribe"]
         return Promise.resolve({
           history_source: "native:root",
-          last_saved_ordinal: 0,
+          last_saved_ordinal:
+            this.savedItems.get(session_id)?.at(-1)?.ordinal ?? 0,
           streaming_items: [],
           pending_inputs: { inputs: [] },
         })
-      case "session/items/list":
-        return Promise.resolve({ items: [] })
+      }
+      case "session/items/list": {
+        const { session_id, cursor, order } =
+          params as MethodParams["session/items/list"]
+        const items = this.savedItems.get(session_id) ?? []
+        return Promise.resolve({
+          items:
+            order === "asc"
+              ? items.filter(({ ordinal }) => ordinal > (cursor ?? 0))
+              : [...items].reverse(),
+        })
+      }
       case "conversation/read": {
         const id = (params as MethodParams["conversation/read"]).conversation_id
-        const settings = this.conversationSettings[id]
-        return settings
-          ? Promise.resolve({
-              conversation: { id, executor_settings: settings },
-            })
-          : Promise.reject(new RpcError(-32001, "not found", method))
+        return Promise.resolve({
+          conversation: {
+            id,
+            executor_settings: this.conversationSettings[id] ?? {},
+          },
+        })
       }
+      case "executor/list":
+        return Promise.resolve({
+          executors: [
+            "local",
+            "ssh-a",
+            ...Object.values(this.conversationSettings).flatMap((s) =>
+              s.default_executor_id ? [s.default_executor_id] : []
+            ),
+          ].map((id) => ({
+            id,
+            kind: id === "local" ? "local" : "ssh",
+            capabilities: ["terminal"],
+          })),
+        })
       case "terminal/open": {
         const { executor_id, directory } =
           params as MethodParams["terminal/open"]
@@ -154,9 +184,15 @@ class FakeConnection {
     )
   }
 
-  notify(): void {}
+  notify(method: string, params: { terminal_id: string; data: string }): void {
+    if (method === "terminal/input") this.terminalInputs.push(params)
+  }
 
   listenBrowserFrames(): () => void {
+    return () => {}
+  }
+
+  listenDesktopBytes(): () => void {
     return () => {}
   }
 
@@ -189,14 +225,15 @@ function settle() {
 function createWorkspace(
   saved?: SavedConversationWorkspace,
   connection = new FakeConnection(),
-  runningTerminals = atom<TerminalItem[] | undefined>(undefined)
+  runningTerminals = atom<TerminalItem[] | undefined>(undefined),
+  queryClient = new QueryClient()
 ) {
   // notices 是工作区发出的提示，按发出的顺序
   const notices: string[] = []
   const workspace = new TabWorkspace(
     "c1",
     connection as unknown as ServerConnection,
-    new QueryClient(),
+    queryClient,
     runningTerminals,
     saved,
     (message) => notices.push(message)
@@ -218,6 +255,101 @@ function createWorkspaceWithSource(syncableConversations: string[] = []) {
   const created = createWorkspace(undefined, connection)
   return { ...created, mainTabID: created.workspace.openMain() }
 }
+
+test("pause keeps tab resources and both session histories for incremental resume", async () => {
+  const connection = new FakeConnection()
+  connection.syncableConversations.add("c1")
+  for (const id of ["root-c1", "sub"]) {
+    connection.savedItems.set(id, [
+      {
+        ordinal: 1,
+        item: {
+          id: `${id}-1`,
+          turn_id: "turn",
+          kind: "message",
+          message: {
+            from: { kind: "agent", id },
+            to: null,
+            content: [{ kind: "text", text: { text: "old message" } }],
+          },
+        },
+      },
+    ])
+  }
+  const { workspace } = createWorkspace(undefined, connection)
+  const subTab = workspace.openSubAgent("sub")
+  const browserTab = workspace.openBrowser("local", "preview")
+  const terminalTab = await workspace.openTerminal()
+  const fileTab = workspace.openFile({
+    conversation_id: "c1",
+    session_id: "root-c1",
+    path: "notes.txt",
+  })
+  const resources = [
+    () => workspace.getBrowserSession(browserTab),
+    () => workspace.getTerminalSession(terminalTab),
+    () => workspace.getFileDocument(fileTab),
+  ].map((get) => ({ get, before: get() }))
+  const sessions = [
+    { id: "root-c1", sync: workspace.getRootSync() },
+    { id: "sub", sync: workspace.getConversationSync(subTab)! },
+  ]
+  await settle()
+  const histories = sessions.map(({ sync }) => sync.$items.get())
+  workspace.pause()
+  workspace.pause()
+  assert.equal(connection.getCalls("conversation/unsubscribe").length, 1)
+  assert.deepEqual(
+    connection
+      .getCalls("session/unsubscribe")
+      .map(
+        ({ params }) =>
+          (params as MethodParams["session/unsubscribe"]).session_id
+      )
+      .sort(),
+    ["root-c1", "sub"]
+  )
+  assert.equal(connection.getCalls("terminal/close").length, 0)
+  for (const { get, before } of resources) assert.equal(get(), before)
+  for (const [{ id, sync }, history] of sessions.map(
+    (session, index) => [session, histories[index]] as const
+  )) {
+    assert.ok(sync.hasInitialData())
+    assert.deepEqual(
+      history.map(({ ordinal }) => ordinal),
+      [1]
+    )
+    assert.equal(sync.$items.get(), history)
+    const [saved] = connection.savedItems.get(id)!
+    connection.savedItems.set(id, [
+      saved,
+      { ordinal: 2, item: { ...saved.item!, id: `${id}-2` } },
+    ])
+  }
+
+  const historyCalls = connection.getCalls("session/items/list").length
+  workspace.resume()
+  workspace.resume()
+  sessions.forEach(({ sync }, index) =>
+    assert.equal(sync.$items.get(), histories[index])
+  )
+  await settle()
+  const reads = connection.getCalls("session/items/list").slice(historyCalls)
+  assert.equal(reads.length, sessions.length)
+  for (const { id, sync } of sessions) {
+    const params = reads
+      .map(({ params }) => params as MethodParams["session/items/list"])
+      .find(({ session_id }) => session_id === id)
+    assert.equal(params?.order, "asc")
+    assert.equal(params?.cursor, 1)
+    assert.deepEqual(
+      sync.$items.get().map(({ ordinal }) => ordinal),
+      [1, 2]
+    )
+  }
+  assert.equal(connection.getCalls("conversation/subscribe").length, 2)
+  workspace.release()
+})
 
 function getTabSets(workspace: TabWorkspace): TabSetNode[] {
   const tabSets: TabSetNode[] = []
@@ -701,9 +833,9 @@ test("opening a tab outside the maximized area restores it first", async () => {
       selected: 0,
     },
     {
-      name: "open a sub agent beside the main tab",
+      name: "open a sub agent in the maximized area",
       act: async (w: TabWorkspace) => w.openSubAgent("s1"),
-      maximized: false,
+      maximized: true,
       selected: -1,
     },
     {
@@ -883,10 +1015,10 @@ test("save and restore keeps layout and tab order", async () => {
       // 选中的是终端标签页：最近的对话标签页取布局里第一个主对话、子 Agent 或旁支标签页。
       name: "selected terminal tab",
       arrange: async (workspace) => {
-        await workspace.openTerminal()
+        await workspace.split(getTabSets(workspace)[0].getId(), "RIGHT")
       },
       wantSelectedKind: "terminal",
-      wantFirstArea: (tabIDs) => [tabIDs.main],
+      wantFirstArea: (tabIDs) => [tabIDs.main, tabIDs.subAgent],
       wantLast: (_workspace, tabIDs) => tabIDs.main,
     },
   ]
@@ -1125,12 +1257,22 @@ test("a saved layout that does not match its tabs starts with the main tab", () 
   }
 })
 
-test("tab titles follow the tab kind", () => {
-  const { workspace } = createWorkspace()
+test("tab titles follow the tab kind", async () => {
+  const queryClient = new QueryClient()
+  const { workspace } = createWorkspace(
+    undefined,
+    undefined,
+    undefined,
+    queryClient
+  )
   const mainTabID = workspace.openMain()
   const subAgentTabID = workspace.openSubAgent("s1")
-  // 标题还没同步到时，主对话显示未命名，子 Agent 显示加载中。
-  assert.equal(workspace.getTabTitle(mainTabID), "新对话")
+  // 标题还没同步到时，主对话先显示加载中，对话列表缓存里有标题就用它；子 Agent 显示加载中。
+  assert.equal(workspace.getTabTitle(mainTabID), "正在加载…")
+  queryClient.setQueryData([serverID, "conversations", "recent"], {
+    conversations: [{ conversation: { id: "c1", title: "列表里的标题" } }],
+  })
+  assert.equal(workspace.getTabTitle(mainTabID), "列表里的标题")
   assert.equal(workspace.getTabTitle(subAgentTabID), "正在加载…")
   workspace.getConversationSync(mainTabID)?.$title.set("重构登录")
   assert.equal(workspace.getTabTitle(mainTabID), "重构登录")
@@ -1155,6 +1297,88 @@ test("tab titles follow the tab kind", () => {
     assert.equal(workspace.getTabTitle(subAgentTabID), each.want, each.name)
   }
   assert.equal(workspace.getTabTitle("closed"), "")
+  // 首次同步完成后仍没有标题的对话显示未命名。
+  const synced = createWorkspaceWithSource(["c1"])
+  await settle()
+  assert.equal(synced.workspace.getTabTitle(synced.mainTabID), "新对话")
+})
+
+test("browser labels follow the active page and survive detach without being saved", () => {
+  const { workspace } = createWorkspace()
+  const tabID = workspace.openBrowser("local", "shared")
+  const session = workspace.getBrowserSession(tabID)!
+  const active = { tabId: "t1", active: true }
+  const cases = [
+    { pages: [], title: "浏览器" },
+    {
+      pages: [{ ...active, title: "", url: "chrome://newtab/" }],
+      title: "浏览器",
+    },
+    {
+      pages: [{ ...active, title: "", url: "https://example.org/page" }],
+      title: "example.org",
+    },
+    {
+      pages: [
+        { ...active, title: "项目主页", url: "https://example.org/page" },
+      ],
+      title: "项目主页",
+    },
+    { pages: [], title: "项目主页" },
+    { pages: [{ ...active, title: "", url: "about:blank" }], title: "浏览器" },
+  ]
+  for (const { pages, title } of cases) {
+    session.$tabs.set(pages)
+    assert.equal(workspace.getTabTitle(tabID), title)
+    const titles = workspace.$browserTitles.get()
+    session.$tabs.set([...pages])
+    assert.equal(workspace.$browserTitles.get(), titles)
+    if (title === "项目主页") {
+      const restored = createWorkspace(workspace.toSaved()).workspace
+      assert.equal(restored.getTabTitle(tabID), "浏览器")
+      assert.ok(!JSON.stringify(workspace.toSaved()).includes(title))
+      restored.release()
+    }
+  }
+  workspace.release()
+})
+
+test("desktop choices and tab suffixes follow the work location", () => {
+  const { workspace } = createWorkspace()
+  const tabID = workspace.openDesktop("local")
+  const browserID = workspace.openBrowser("local", "shared")
+  const cases = [
+    { available: [], workLocation: "local", ids: [], suffix: "" },
+    { available: ["local"], workLocation: "local", ids: ["local"], suffix: "" },
+    {
+      available: ["local"],
+      workLocation: "ssh",
+      ids: ["local"],
+      suffix: "@local",
+    },
+    {
+      available: ["local", "ssh"],
+      workLocation: "ssh",
+      ids: ["ssh", "local"],
+      suffix: "@local",
+    },
+  ]
+  for (const { available, workLocation, ids, suffix } of cases) {
+    const executors = ["local", "ssh", "sandbox"].map((id) => ({
+      id,
+      capabilities: available.includes(id)
+        ? (["desktop"] as const).slice()
+        : [],
+    }))
+    assert.deepEqual(getDesktopExecutorIDs(executors, workLocation), ids)
+    assert.equal(workspace.getTabTitle(tabID), "桌面")
+    assert.equal(workspace.getTabExecutorSuffix(tabID, workLocation), suffix)
+    assert.equal(
+      workspace.getTabExecutorSuffix(browserID, workLocation),
+      suffix
+    )
+  }
+  workspace.release()
 })
 
 test("terminal opens at the conversation's default executor", async () => {
@@ -1185,9 +1409,9 @@ test("terminal opens at the conversation's default executor", async () => {
       want: { executorID: "ssh-a", directory: "" },
     },
     {
-      name: "conversation record cannot be read",
+      name: "conversation has no saved work location",
       settings: undefined,
-      want: { executorID: "", directory: "" },
+      want: { executorID: "local", directory: "" },
     },
   ]
   for (const each of cases) {
@@ -1577,111 +1801,47 @@ test("btw keeps only the first 20 characters of the question in the tab", async 
   })
 })
 
-test("side conversations and sub agents are placed beside the main tab", async () => {
-  type Ids = { main: string; others: string[] }
-  const cases: {
-    name: string
-    isNarrow?: boolean
-    // 排好主对话之外的区域，返回主对话标签页和其他标签页
-    arrange: (workspace: TabWorkspace, main: string) => Promise<Ids>
-    want: (ids: Ids, opened: string) => string[][]
-  }[] = [
+test("side conversations and sub agents open in the active area without splitting", async () => {
+  const cases = [
+    { name: "only one area", split: false, selectMain: true },
     {
-      name: "no area on the right splits to the right",
-      arrange: async (_, main) => ({ main, others: [] }),
-      want: ({ main }, opened) => [[main], [opened]],
+      name: "main tab selected with an area on the right",
+      split: true,
+      selectMain: true,
     },
     {
-      name: "area on the right takes the tab",
-      arrange: async (workspace, main) => {
-        await workspace.split(getTabSets(workspace)[0].getId(), "RIGHT")
-        return { main, others: [workspace.$selectedTabID.get()] }
-      },
-      want: ({ main, others }, opened) => [[main], [...others, opened]],
-    },
-    {
-      name: "area below the main tab does not count",
-      arrange: async (workspace, main) => {
-        await workspace.split(getTabSets(workspace)[0].getId(), "BOTTOM")
-        return { main, others: [workspace.$selectedTabID.get()] }
-      },
-      want: ({ main, others }, opened) => [[main], [opened], others],
-    },
-    {
-      name: "right column takes it in its first area",
-      arrange: async (workspace, main) => {
-        await workspace.split(getTabSets(workspace)[0].getId(), "RIGHT")
-        const upper = workspace.$selectedTabID.get()
-        await workspace.split(getTabSets(workspace)[1].getId(), "BOTTOM")
-        return { main, others: [upper, workspace.$selectedTabID.get()] }
-      },
-      want: ({ main, others }, opened) => [
-        [main],
-        [others[0], opened],
-        [others[1]],
-      ],
-    },
-    {
-      name: "main tab in a left column finds the area on the right of the column",
-      arrange: async (workspace, main) => {
-        const upperLeft = await workspace.openTerminal()
-        await workspace.split(getTabSets(workspace)[0].getId(), "RIGHT")
-        const right = workspace.$selectedTabID.get()
-        const lowerLeft = await workspace.split(
-          getTabSets(workspace)[0].getId(),
-          "BOTTOM"
-        )
-        // 把主对话拖进左列下面的区域。
-        workspace.$layout
-          .get()
-          .doAction(
-            Actions.moveNode(
-              main,
-              getTabSets(workspace)[1].getId(),
-              DockLocation.CENTER,
-              -1
-            )
-          )
-        workspace.handleLayoutChanged()
-        return { main, others: [upperLeft, lowerLeft, right] }
-      },
-      want: ({ main, others }, opened) => [
-        [others[0]],
-        [others[1], main],
-        [others[2], opened],
-      ],
-    },
-    {
-      name: "narrow screen opens in the main tab's area",
-      isNarrow: true,
-      arrange: async (_, main) => ({ main, others: [] }),
-      want: ({ main }, opened) => [[main, opened]],
+      name: "terminal selected below the main tab",
+      split: true,
+      selectMain: false,
     },
   ]
   const openers = [
     {
       kind: "side-conversation",
-      open: (workspace: TabWorkspace, isNarrow?: boolean) =>
-        workspace.openSideConversation("问题", isNarrow),
+      open: (workspace: TabWorkspace) => workspace.openSideConversation("问题"),
     },
     {
       kind: "sub-agent",
-      open: async (workspace: TabWorkspace, isNarrow?: boolean) =>
-        workspace.openSubAgent("s1", isNarrow),
+      open: (workspace: TabWorkspace) => workspace.openSubAgent("s1"),
     },
   ]
   for (const each of cases)
     for (const opener of openers) {
       const name = each.name + " / " + opener.kind
       const { workspace, mainTabID } = createWorkspaceWithSource()
-      const ids = await each.arrange(workspace, mainTabID)
-      const openedTabID = await opener.open(workspace, each.isNarrow)
+      const want = [[mainTabID]]
+      if (each.split) {
+        const terminalTabID = await workspace.split(
+          getTabSets(workspace)[0].getId(),
+          each.selectMain ? "RIGHT" : "BOTTOM"
+        )
+        want.push([terminalTabID])
+        if (each.selectMain) workspace.openMain()
+      }
+      const openedTabID = await opener.open(workspace)
+      want[each.selectMain ? 0 : 1].push(openedTabID)
       assert.equal(workspace.$tabs.get()[openedTabID].kind, opener.kind, name)
-      assert.deepEqual(
-        getTabOrder(workspace),
-        each.want(ids, openedTabID),
-        name
-      )
+      assert.deepEqual(getTabOrder(workspace), want, name)
       assert.equal(workspace.$selectedTabID.get(), openedTabID, name)
     }
 })
@@ -1785,7 +1945,7 @@ test("closing running side conversation interrupts first", async () => {
 
 test("file tabs reuse only their own location and close with their side conversation", async () => {
   const { workspace } = createWorkspaceWithSource()
-  const side = await workspace.openSideConversation("", true)
+  const side = await workspace.openSideConversation("")
   const descriptor = workspace.$tabs.get()[side]
   assert.equal(descriptor.kind, "side-conversation")
   if (descriptor.kind !== "side-conversation") return
@@ -1870,7 +2030,7 @@ test("browser tabs reuse each executor/session pair and only detach on release",
     assert.equal(workspace.openBrowser("ssh", "preview"), id)
     assert.equal(workspace.$selectedTabID.get(), id)
     assert.equal(workspace.getBrowserSession(id), session)
-    assert.equal(workspace.getTabTitle(id), "ssh preview")
+    assert.equal(workspace.getTabTitle(id), "浏览器")
     if (release === "tab") await workspace.closeTab(id)
     else workspace.release()
     assert.equal(workspace.getBrowserSession(id), undefined)
@@ -1944,4 +2104,68 @@ test("attaches browser logs to the root draft after using a side draft", () => {
   ])
   workspace.release()
   clearDraft(serverID, "c1")
+})
+
+test("desktop tabs reuse each executor and are restored", async () => {
+  for (const release of ["tab", "workspace"]) {
+    const { workspace } = createWorkspace()
+    const id = workspace.openDesktop("local")
+    const session = workspace.getRemoteDesktopSession(id)!
+    assert.notEqual(workspace.openDesktop("ssh"), id)
+    assert.equal(workspace.openDesktop("local"), id)
+    assert.equal(workspace.$selectedTabID.get(), id)
+    assert.equal(workspace.getRemoteDesktopSession(id), session)
+    assert.equal(workspace.getTabTitle(id), "桌面")
+    const saved = workspace.toSaved()
+    if (release === "tab") {
+      await workspace.closeTab(id)
+      assert.equal(workspace.getRemoteDesktopSession(id), undefined)
+    }
+    workspace.release()
+    assert.equal(workspace.getRemoteDesktopSession(id), undefined)
+    const restored = createWorkspace(saved).workspace
+    assert.ok(restored.getRemoteDesktopSession(id))
+    assert.equal(restored.openDesktop("local"), id)
+    restored.release()
+  }
+})
+
+test("desktop install fills the original executor terminal once without Enter", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  const { workspace, connection } = createWorkspaceWithSource()
+  workspace.openDesktop("ssh")
+  workspace.openMain()
+  connection.holdTerminalOpen = true
+  const tabID = workspace.openDesktopInstallTerminal("ssh", "echo 安装")
+  await settle()
+  assert.deepEqual(
+    connection.getCalls("terminal/open").map(({ params }) => params),
+    [
+      {
+        executor_id: "ssh",
+        directory: "",
+        rows: 24,
+        cols: 80,
+        conversation_id: "c1",
+      },
+    ]
+  )
+  assert.deepEqual(connection.terminalInputs, [])
+  connection.releaseReply()
+  await settle()
+  const inputs = () =>
+    connection.terminalInputs.map(({ terminal_id, data }) => [
+      terminal_id,
+      Buffer.from(data, "base64").toString(),
+    ])
+  assert.deepEqual(inputs(), [])
+  t.mock.timers.tick(3000)
+  assert.deepEqual(inputs(), [["t1", "echo 安装"]])
+  const saved = workspace.toSaved()
+  assert.ok(!JSON.stringify(saved).includes("echo 安装"))
+  connection.$state.set("disconnected")
+  connection.$state.set("connected")
+  await settle()
+  assert.deepEqual(inputs(), [["t1", "echo 安装"]])
+  assert.equal(workspace.$selectedTabID.get(), tabID)
 })

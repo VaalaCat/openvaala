@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image/color"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"github.com/VaalaCat/mygo/ui"
 	"github.com/VaalaCat/mygo/ui/editor"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
+	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/storage"
@@ -43,6 +45,7 @@ func TestPaneSplitMenu(t *testing.T) {
 			openIdleConversation(d, "")
 			label := "review"
 			if tc.single {
+				d.executors = []conversation.ExecutorDetails{{ID: "remote", Capabilities: []defs.ExecutorCapability{defs.ExecutorCapabilityTerminal}}}
 				d.workspace.record.ExecutorSettings = defs.ExecutorSettings{DefaultExecutorID: "remote", WorkspaceDirectories: map[string]string{"remote": "/work/docs"}}
 				label = "docs"
 			} else {
@@ -296,17 +299,27 @@ func TestClosePaneKeepsSiblingSplit(t *testing.T) {
 func TestPaneHeaderJunction(t *testing.T) {
 	ui.TakeTurn(t)
 	for _, scale := range []int{1, 2} {
-		for index, name := range []string{"root", "child", "terminal"} {
-			t.Run(fmt.Sprintf("%s/%dx", name, scale), func(t *testing.T) {
-				// 1. 在真实侧栏旁显示标签组；自定义栏高也必须对齐。
+		for _, tc := range []struct {
+			name  string
+			index int
+		}{{"root", 0}, {"child", 1}, {"terminal", 2}, {"loading", 0}, {"open-error", 0}} {
+			t.Run(fmt.Sprintf("%s/%dx", tc.name, scale), func(t *testing.T) {
+				// 1. 在真实侧栏旁显示标签组；自定义栏高和首屏未就绪时也必须对齐。
 				d := testDesktop()
-				openIdleConversation(d, "")
-				pane := d.workspace.layout
-				d.openSessionTab(d.workspace, pane, "review")
-				term := newTerminalTab(d.workspace, "local", "/work/docs")
-				defer term.state.Close()
-				pane.tabs = append(pane.tabs, term)
-				d.workspace.selectTab(pane, index)
+				if tc.name == "loading" || tc.name == "open-error" {
+					d.beginConversationReading(d.serverConnection, "pending", "root", defs.Conversation{ID: "pending", Title: "所选对话", RootSessionID: "root"})
+					if tc.name == "open-error" {
+						d.handleReadingFailed(d.getSelectedReadingTarget(), fmt.Errorf("open failed"))
+					}
+				} else {
+					openIdleConversation(d, "")
+					pane := d.workspace.layout
+					d.openSessionTab(d.workspace, pane, "review")
+					term := newTerminalTab(d.workspace, "local", "/work/docs")
+					t.Cleanup(term.state.Close)
+					pane.tabs = append(pane.tabs, term)
+					d.workspace.selectTab(pane, tc.index)
+				}
 				theme := kit.OneLight()
 				theme.Colors.Border = s.Hex("#787878")
 				theme.Colors.BorderVariant = theme.Colors.Border
@@ -327,7 +340,7 @@ func TestPaneHeaderJunction(t *testing.T) {
 				for _, seam := range []struct {
 					y               int
 					sidebar, center bool
-				}{{height - scale, true, index != 0}, {height + int(theme.Metrics.PaneToolbarHeight)*scale, false, true}} {
+				}{{height - scale, true, tc.index != 0}, {height + int(theme.Metrics.PaneToolbarHeight)*scale, false, true}} {
 					for y := seam.y - 1; y <= seam.y+scale; y++ {
 						for x := split - 4; x <= split+4; x++ {
 							want := (x >= split && x < split+scale) || (y >= seam.y && y < seam.y+scale && (x < split && seam.sidebar || x > split && seam.center))
@@ -346,7 +359,7 @@ func TestPaneHeaderJunction(t *testing.T) {
 // TestWorkspacePageHeader 检查普通页、提示态与设置页的第一行在侧栏交点对齐。
 func TestWorkspacePageHeader(t *testing.T) {
 	ui.TakeTurn(t)
-	for _, page := range []string{"draft", "loading", "open-error", "disconnected", "general", "hooks"} {
+	for _, page := range []string{"draft", "disconnected", "general", "hooks"} {
 		t.Run(page, func(t *testing.T) {
 			// 1. 使用与工具栏不同的顶栏高度，在实际工作台布局中切换页面。
 			d := testDesktop()
@@ -356,11 +369,6 @@ func TestWorkspacePageHeader(t *testing.T) {
 			theme.Metrics.TabBarHeight = 40
 			theme.Colors.TabBar = s.Hex("#e0dfdd")
 			switch page {
-			case "loading", "open-error":
-				d.beginConversationReading(d.serverConnection, "pending", "root", defs.Conversation{ID: "pending", Title: "所选对话", RootSessionID: "root"})
-				if page == "open-error" {
-					d.handleReadingFailed(d.getSelectedReadingTarget(), fmt.Errorf("open failed"))
-				}
 			case "disconnected":
 				d.clientStopped = true
 			case "general", "hooks":
@@ -369,7 +377,7 @@ func TestWorkspacePageHeader(t *testing.T) {
 			ws := kit.WorkspaceState{SidebarOpen: true, SidebarWidth: 260}
 			tt := ui.NewTester(func() {
 				kit.ApplyTheme(theme)
-				kit.Workspace(&ws, kit.WorkspaceOpt{Sidebar: func() { d.sidebarView() }, Center: func() {
+				kit.Workspace(&ws, kit.WorkspaceOpt{Settings: func() bool { return d.page != "" }, Sidebar: func() { d.sidebarView() }, Center: func() {
 					if d.page != "" {
 						d.settingsView()
 					} else {
@@ -382,8 +390,16 @@ func TestWorkspacePageHeader(t *testing.T) {
 			tt.Frame()
 			img := tt.Image()
 			bar := theme.Colors.TabBar
-			if img.RGBAAt(900, 4) != (color.RGBA{R: bar.R, G: bar.G, B: bar.B, A: bar.A}) {
-				t.Error("页头没有使用标签栏底色")
+			if d.page == "" {
+				if img.RGBAAt(900, 4) != (color.RGBA{R: bar.R, G: bar.G, B: bar.B, A: bar.A}) {
+					t.Error("对话页头没有使用标签栏底色")
+				}
+			} else {
+				// 在设置卡片右侧的留白取样。
+				pageFill := img.RGBAAt(2000, 900)
+				if img.RGBAAt(900, 4) != pageFill || img.RGBAAt(20, 450) != pageFill {
+					t.Error("设置页头、导航和正文未使用同一底色")
+				}
 			}
 			// 标题首个有色像素应落在 16pt 的正文起点附近，不能与左侧同名按钮混淆。
 			firstInk := 0
@@ -423,6 +439,7 @@ func TestConversationPaneHeader(t *testing.T) {
 			d := testDesktop()
 			openIdleConversation(d, "")
 			d.workspace.record.Title = "Review desktop layout"
+			d.executors = []conversation.ExecutorDetails{{ID: "local", Capabilities: []defs.ExecutorCapability{defs.ExecutorCapabilityTerminal}}}
 			theme, _ := kit.BuildTheme(style, "one", false)
 			tester := ui.NewTester(func() {
 				kit.ApplyTheme(theme)
@@ -458,7 +475,7 @@ func TestConversationPaneHeader(t *testing.T) {
 				t.Fatalf("改名时标题或新增按钮发生位移：%v %v %v %v", title, editor, newTab, find(d.t("pane.new")))
 			}
 			tester.Key(0, ui.KeyEscape)
-			for _, label := range []string{d.t("pane.new"), d.t("terminal.new"), d.workspace.record.Title} {
+			for _, label := range []string{d.t("pane.new"), d.t("terminal"), d.workspace.record.Title} {
 				if err := tester.Click(label); err != nil {
 					t.Fatal(err)
 				}
@@ -651,6 +668,7 @@ func TestSplitShortcut(t *testing.T) {
 			// 1. 先把选中项移入右组，再试一次单标签分屏。
 			d := testDesktop()
 			openIdleConversation(d, "")
+			d.executors = []conversation.ExecutorDetails{{ID: "local", Capabilities: []defs.ExecutorCapability{defs.ExecutorCapabilityTerminal}}}
 			w := d.workspace
 			pane := w.selectedPane
 			t.Cleanup(d.closeTerminalStates)
@@ -894,24 +912,125 @@ func TestTouchTabSheetCloseFrames(t *testing.T) {
 			}
 			tt.Advance(time.Second)
 
-			// 2. 用行尾关闭按钮的横坐标点指定行，后面的标签和新建入口保持原位。
+			// 2. 关闭指定行，未变化的标签保留节点，抽屉在离场过程中收拢。
 			closeButton, _ := tt.Find(d.t("close"))
 			row, _ := tt.Find(name)
 			point := ui.Point{X: closeButton.Center().X, Y: row.Center().Y}
-			watch := d.t("new.conversation")
-			if index+1 < len(files) {
-				watch = files[index+1]
+			watch := files[0]
+			if index == 0 {
+				watch = files[2]
 			}
-			before, _ := tt.Find(watch)
+			rowID := func() uint64 {
+				for _, node := range tt.AccessAll() {
+					if node.Name == watch && node.Role == ui.RoleButton {
+						return node.ID
+					}
+				}
+				return 0
+			}
+			before := rowID()
 			tt.FingerDown(point)
 			tt.FingerUp(point)
-			for frame := range 4 {
-				after, ok := tt.Find(watch)
-				if !ok || tt.HasExactText(name) || after.Y < before.Y-1 || after.Y > before.Y+1 {
-					t.Fatalf("frame=%d %s=%v want Y=%g: %v", frame, watch, after, before.Y, tt.Texts())
+			for _, elapsed := range []time.Duration{0, 48 * time.Millisecond, 200 * time.Millisecond} {
+				tt.Advance(elapsed)
+				if after := rowID(); before == 0 || before != after {
+					t.Fatalf("关闭 %s 重建了不受影响的标签 %s：%d → %d", name, watch, before, after)
 				}
-				tt.Frame()
 			}
+			if tt.HasExactText(name) || len(pane.tabs) != len(files) {
+				t.Fatalf("关闭的行未消失：%v", tt.Texts())
+			}
+		})
+	}
+}
+
+// TestPaneBrowserUsesLatestExecutor 验证已经打开的菜单按最新工作位置创建浏览器标签。
+func TestPaneBrowserUsesLatestExecutor(t *testing.T) {
+	for _, executor := range []string{"remote", "workspace"} {
+		t.Run(executor, func(t *testing.T) {
+			d := testDesktop()
+			openIdleConversation(d, "")
+			pane := d.workspace.selectedPane
+			caps := []defs.ExecutorCapability{defs.ExecutorCapabilityBrowser, defs.ExecutorCapabilityTerminal}
+			d.executors = []conversation.ExecutorDetails{{ID: "local", Capabilities: caps}, {ID: executor, Capabilities: caps}}
+			actions := d.getPaneActions(d.workspace, d.getPaneActionKey(d.workspace, pane))
+			d.workspace.record.ExecutorSettings.DefaultExecutorID = executor
+			actions[1].OnSelect()
+			browser, ok := pane.getSelectedTab().(*browserTab)
+			if !ok || browser.executorID != executor {
+				t.Fatalf("浏览器未使用最新执行器 %q：%+v", executor, browser)
+			}
+		})
+	}
+}
+
+// TestPaneActionCapabilities 检查不同窗口都只显示对话可用执行器支持的入口。
+func TestPaneActionCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		available []string
+		caps      []defs.ExecutorCapability
+		want      []string
+	}{
+		{"file-command", nil, []defs.ExecutorCapability{defs.ExecutorCapabilityFile, defs.ExecutorCapabilityCommand}, nil},
+		{"browser only", nil, []defs.ExecutorCapability{defs.ExecutorCapabilityBrowser}, []string{"browser.new"}},
+		{"browser forbidden", []string{"local"}, []defs.ExecutorCapability{defs.ExecutorCapabilityBrowser}, nil},
+		{"terminal only", nil, []defs.ExecutorCapability{defs.ExecutorCapabilityTerminal}, []string{"terminal"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, mobile := range []bool{false, true} {
+				d := testDesktop()
+				d.mobilePlatform = &mobile
+				openIdleConversation(d, "")
+				d.workspace.record.ExecutorSettings.ExecutorIDs = tc.available
+				d.executors = []conversation.ExecutorDetails{{ID: "local", Capabilities: []defs.ExecutorCapability{defs.ExecutorCapabilityFile}}, {ID: "other", Capabilities: tc.caps}}
+				pane := d.workspace.selectedPane
+				key := d.getPaneActionKey(d.workspace, pane)
+				var got []string
+				for _, action := range d.getPaneActions(d.workspace, key) {
+					got = append(got, action.Title)
+				}
+				var want []string
+				for _, title := range tc.want {
+					want = append(want, d.t(title))
+				}
+				if !slices.Equal(got, want) {
+					t.Fatalf("mobile=%v, actions = %v, want %v", mobile, got, want)
+				}
+				if slices.Contains(tc.want, "browser.new") {
+					d.getPaneActions(d.workspace, key)[0].OnSelect()
+					if tab, ok := pane.getSelectedTab().(*browserTab); !ok || tab.executorID != "other" {
+						t.Fatal("browser did not open on other")
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestPaneActionsOnExecutorListError 检查首次读取失败后可以点击入口查看错误，且不会误开标签。
+func TestPaneActionsOnExecutorListError(t *testing.T) {
+	for _, name := range []string{"terminal", "browser.new"} {
+		t.Run(name, func(t *testing.T) {
+			d := testDesktop()
+			openIdleConversation(d, "")
+			w := d.workspace
+			w.server.executorsError = errors.New("executor list unavailable")
+			pane := w.selectedPane
+			for _, action := range d.getPaneActions(w, d.getPaneActionKey(w, pane)) {
+				if action.Title != d.t(name) {
+					continue
+				}
+				if action.Disabled {
+					t.Fatal("读取失败后的入口不可点击")
+				}
+				action.OnSelect()
+				if len(d.pendingToasts) != 1 || len(pane.tabs) != 1 {
+					t.Fatal("应提示错误，不应新建标签")
+				}
+				return
+			}
+			t.Fatal("读取失败后入口消失")
 		})
 	}
 }
@@ -1088,6 +1207,32 @@ func TestPaneTouchTabFocus(t *testing.T) {
 			tt.Frame()
 			if field, ok := tt.AccessNamed(d.t("message")); !ok || field.Focused || field.Value != "更新草稿" {
 				t.Fatal("草稿刷新后焦点或内容错误", field)
+			}
+		})
+	}
+}
+
+// TestPaneMachineSuffix 检查两个面板的执行器后缀随工作位置变更。
+func TestPaneMachineSuffix(t *testing.T) {
+	for _, tc := range []struct {
+		work, browserSuffix, desktopSuffix string
+	}{
+		{"local", "", "@remote"},
+		{"remote", "@local", ""},
+		{"other", "@local", "@remote"},
+	} {
+		t.Run(tc.work, func(t *testing.T) {
+			// 1. 同一对话在两台机器打开浏览器和桌面。
+			d := testDesktop()
+			openIdleConversation(d, "")
+			w, pane := d.workspace, d.workspace.selectedPane
+			w.openBrowser(pane, "local", "shared")
+			w.openRemoteDesktop(pane, "remote")
+			// 2. 更改工作位置后重新读标签标题，不改标签的执行器。
+			w.record.ExecutorSettings.DefaultExecutorID = tc.work
+			options := d.getPaneTabs(w, pane, false)
+			if options[1].TitleSuffix != tc.browserSuffix || options[2].TitleSuffix != tc.desktopSuffix || options[2].Title != d.t("desktop.title") {
+				t.Fatalf("浏览器后缀 = %q；桌面 = %q%q", options[1].TitleSuffix, options[2].Title, options[2].TitleSuffix)
 			}
 		})
 	}

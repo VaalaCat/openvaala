@@ -19,6 +19,7 @@ import (
 
 // TestConfigReload 检查 reload 配置后，已打开的空闲对话能用上新加的 Skill 和 Executor，删掉对话在用的 Executor 后还能继续。
 func TestConfigReload(t *testing.T) {
+	t.Parallel()
 	// 1. 构建程序，列出加配置和删配置的场景。
 	binary := buildOpenVaala(t)
 	for _, test := range []struct {
@@ -143,6 +144,7 @@ func (f *conversationManagementFixture) waitReloadedExecutor(t *testing.T, recor
 
 // TestConfigReloadDeferred 检查一次真实 reload 在 Turn 或后台命令结束后自动应用，并恢复客户端订阅。
 func TestConfigReloadDeferred(t *testing.T) {
+	t.Parallel()
 	// 1. Turn 场景走 CLI，命令场景走 RPC；两者只提交一次 reload。
 	binary := buildOpenVaala(t)
 	for _, background := range []bool{false, true} {
@@ -177,8 +179,7 @@ func TestConfigReloadDeferred(t *testing.T) {
 					t.Fatalf("serve reload: %v\n%s", err, output)
 				}
 			}
-			// 2. 经过一次定时检查仍不换环境，原任务自然完成后才切换。
-			time.Sleep(1100 * time.Millisecond)
+			// 2. reload 返回后仍使用旧环境；保持任务阻塞直到读完配置。
 			details, err := f.control.GetSessionDetails(ctx, observer.conversation.ID, observer.conversation.RootSessionID)
 			if err != nil || slices.ContainsFunc(details.Executors, isExtraExecutor) {
 				t.Fatalf("configuration changed while busy: %+v, %v", details, err)

@@ -450,7 +450,7 @@ func TestConversationFinalModelCallID(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			// 2. 从公开输入入口运行整条主链，接收 Conversation 转发的结束通知。
-			store := openConversationDAO(t)
+			store := openConversationDAOAt(t, t.TempDir())
 			model := newConversationModel(t)
 			c := createTestConversation(t, store, model)
 			h := startTestConversation(t, store, model, c)

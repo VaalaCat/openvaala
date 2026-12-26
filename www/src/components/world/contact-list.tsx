@@ -26,14 +26,16 @@ export function WorldIconWithStatus({
   online,
   label,
   ringClassName = "ring-background",
+  className,
 }: {
   icon: ReactNode
   online: boolean
   label: string
   ringClassName?: string
+  className?: string
 }) {
   return (
-    <span className="relative flex size-4 shrink-0">
+    <span className={cn("relative flex size-4 shrink-0", className)}>
       {icon}
       <StatusDot
         tone={online ? "success" : "warning"}

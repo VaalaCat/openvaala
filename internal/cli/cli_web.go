@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"os/exec"
 	"runtime"
 	"slices"
 	"strings"
@@ -20,6 +19,7 @@ import (
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/skip2/go-qrcode"
 	"github.com/spf13/cobra"
 	"go.opentelemetry.io/otel"
@@ -82,7 +82,7 @@ func runWebCommand(ctx context.Context, args *AppArgs, flags webCommandFlags) er
 		return err
 	}
 	if open {
-		openBrowser(cmp.Or(result.LocalURL, result.RemoteURL, result.URL))
+		_ = openBrowserURL(cmp.Or(result.LocalURL, result.RemoteURL, result.URL))
 	}
 	return nil
 }
@@ -225,7 +225,7 @@ func GetWebUIURL(runtimeURL, token string) (string, error) {
 		return "", fmt.Errorf("parse runtime server url: %w", err)
 	}
 	if strings.HasPrefix(connectionURL.Fragment, "world=") {
-		_, err := world.ParseRemoteAccessURL(runtimeURL)
+		_, err := worldpeer.ParseRemoteAccessURL(runtimeURL)
 		return runtimeURL, err
 	}
 	if token == "" {
@@ -273,14 +273,4 @@ func getWebNetworkURLs(page url.URL, interfaces []net.Interface, getAddrs func(*
 		}
 	}
 	return addresses
-}
-
-// openBrowser 尽力用系统默认浏览器打开 pageURL：macOS 用 open，其他系统用 xdg-open；启动后不等待，所有错误都忽略。
-func openBrowser(pageURL string) {
-	// 1. 启动打开命令，标准流不设置，即 /dev/null。
-	name := "xdg-open"
-	if runtime.GOOS == "darwin" {
-		name = "open"
-	}
-	_ = exec.Command(name, pageURL).Start()
 }

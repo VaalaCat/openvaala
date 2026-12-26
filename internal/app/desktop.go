@@ -22,7 +22,6 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/VaalaCat/openvaala/pkg/world"
-	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -39,19 +38,25 @@ type desktopWindow interface {
 	Show()
 	Focus()
 	Close()
+	SetAlwaysOnTop(bool)
 }
 
 // Desktop 在窗口主线程持有阅读内容、编辑草稿和界面选择。
 type Desktop struct {
-	mobilePlatform      *bool
-	localRuntime        atomic.Pointer[localruntime.LocalRuntime]
-	uiMode              ui.Signal[UIMode]
-	embeddedWebView     *mygo.WebView
-	webviewChanged      ui.Signal[struct{}]
-	webviewProxy        *webviewProxy
-	appState            *mygo.Event[AppBootstrap]
-	suspended           bool
-	restoreConversation bool
+	mobilePlatform         *bool
+	localRuntime           atomic.Pointer[localruntime.LocalRuntime]
+	uiMode                 ui.Signal[UIMode]
+	embeddedWebView        *mygo.WebView
+	webviewChanged         ui.Signal[struct{}]
+	webviewProxy           *webviewProxy
+	webViewTitleBar        *webViewTitleBar
+	appState               *mygo.Event[AppBootstrap]
+	thisComputerRuns       map[string]*thisComputerRun
+	thisComputerConnecting string
+	thisComputerTray       *mygo.Tray
+	thisComputerHidden     bool
+	suspended              bool
+	restoreConversation    bool
 	// linkPicker 保存对话网页链接选择器的目标和指针位置。
 	linkPicker   ui.Signal[*conversationLink]
 	linkPosition ui.Point
@@ -72,15 +77,19 @@ type Desktop struct {
 	// windowHidden 表示窗口隐藏或最小化。
 	windowHidden bool
 	// browserWorkspace 是上次检查可见性时显示的对话。
-	browserWorkspace    *desktopConversation
-	settingsExpanded    map[string]bool
-	opt                 DesktopOpt
-	window              desktopWindow
-	ctx                 context.Context
-	cancel              context.CancelFunc
-	tasks               sync.WaitGroup
-	serverConnections   map[string]*serverConnection
-	retiringConnections []<-chan struct{}
+	browserWorkspace *desktopConversation
+	// remoteDesktopWorkspace 是上次检查桌面可见性时显示的对话。
+	remoteDesktopWorkspace *desktopConversation
+	opt                    DesktopOpt
+	window                 desktopWindow
+	windowPinSupported     bool
+	windowPinChanged       ui.Signal[struct{}]
+	windowPinMenuItem      *mygo.MenuItem
+	ctx                    context.Context
+	cancel                 context.CancelFunc
+	tasks                  sync.WaitGroup
+	serverConnections      map[string]*serverConnection
+	retiringConnections    []<-chan struct{}
 	// 右侧引用选中档案在连接池里的同一个连接。
 	*serverConnection
 	foregroundCtx                 context.Context
@@ -94,7 +103,6 @@ type Desktop struct {
 	sidebarSearchFocus            bool
 	newLocationPinned             bool
 	localServer                   remoteServer
-	serverMenuOpen                bool
 	serverOverride                *remoteServer
 	defaultRemote                 *remoteServer
 	startTargetError              error
@@ -125,6 +133,7 @@ type Desktop struct {
 	openedConversations           map[draftKey]*desktopConversation
 	opening                       *conversationOpening
 	readingSequence               uint64
+	conversationForking           bool
 	layoutSaveQueued              bool
 	draftProbe                    *runtime.AgentOptionsRequest
 	draftOptions                  []defs.ExternalOptionSelection
@@ -143,19 +152,21 @@ type Desktop struct {
 	sshImportSelected             string
 	executorDraft                 *executorDraft
 	executorBaseline              *executorDraft
-	executorBeforeAdd             *executorDraft
+	executorListScroll            *ui.ScrollState
+	executorEditorScroll          *ui.ScrollState
 	executorSaving                bool
 	executorError                 error
 	executorTesting               bool
 	executorTestSuccess           string
 	executorTestError             error
 	executorTestRequest           uint64
+	envdCommands                  runtimeprotocol.GetExecutorConnectCommandsResult
+	envdCommandsError             error
+	envdCommandsOpen              ui.Signal[bool]
+	envdEnvironment               ui.Signal[int]
+	envdAutoStart                 ui.Signal[bool]
 	newExecutor                   string
 	newDirectory                  string
-	directoryError                error
-	directoryRequest              uint64
-	directoryListing              directoryListing
-	directoryEditing              directoryEditing
 	newWorkLocationOpen           ui.Signal[bool]
 	skillCatalogs                 map[skillCatalogKey]*skillCatalog
 	configuredSkills              []skill.SkillInfo
@@ -171,20 +182,20 @@ type Desktop struct {
 	providers                     []defs.ProviderConfig
 	defaultModel                  defs.ModelRef
 	modelDefaults                 defs.ModelDefaults
-	agentCommands                 map[string]string
 	agentPresets                  []agent.AgentPreset
 	agentPresetQuery              string
 	agentModels                   []*defs.ModelDefinition
 	agentDraft                    *agentSettingsDraft
 	agentBaseline                 agentSettingsDraft
-	agentBeforeAdd                agentSettingsDraft
 	agentSaving                   bool
 	agentError                    error
 	providerDraft                 *providerDraft
 	providerBaseline              *providerDraft
-	providerBeforeAdd             *providerDraft
 	providerLoading               bool
 	providerSaving                bool
+	defaultModelSaving            bool
+	defaultModelSelection         defs.ModelRef
+	defaultModelRevision          uint64
 	providerError                 error
 	catalogRequested              bool
 	catalogError                  error
@@ -193,7 +204,6 @@ type Desktop struct {
 	previousConversation          defs.Conversation
 	catalogProviders              []defs.CatalogProvider
 	catalogModels                 map[string]*defs.ProviderModelConfig
-	providerModelSearch           string
 	manualModel                   string
 	selectedCatalog               string
 	hooks                         []*hook.HookInfo
@@ -216,13 +226,14 @@ type Desktop struct {
 	rightDockHiddenBySettings     bool
 	sidebarShownBySettings        bool
 	sidebarDrawerOpenedBySettings bool
-	locationOpen                  bool
-	locationTab                   int
+	locationOpen                  ui.Signal[bool]
+	locationPage, newLocationPage ui.Signal[string]
 	locationDirectories           map[string]string
 	locationAvailable             map[string]bool
 	locationDefault               string
 	locationError                 error
 	locationSaving                bool
+	locationRequest               uint64
 	images                        map[imageResourceKey]*imageResource
 	imageHTTPClient               *http.Client // 下载 Markdown 里的网络图片：带 http.headers，允许跨域重定向，超时 20 秒
 	imagePreviewImages            []conversationImage
@@ -230,20 +241,36 @@ type Desktop struct {
 	imagePreviewIndex             int
 	imagePreviewOpen              bool
 	imagePreviewState             kit.ImagePreviewState
+	imagePreviewThumbnail         ui.Element
+	imagePreviewAnchors           map[imagePreviewAnchorKey]map[ui.Element]kit.ImagePreviewAnchor
 	worldStatus                   world.NodeStatus
 	cancelWorldSettings           context.CancelFunc
 	worldSaved                    *runtimeprotocol.GetWorldResult
 	worldDraft                    config.WorldSettings
 	worldInviteCode               string
-	worldNewTarget                worldprotocol.AdvertisedTarget
+	worldTargetName               string
+	worldAddingTarget             bool
 	worldNewDirectURL             string
-	worldEditPage                 bool
 	worldNewRelay                 string
 	worldQR                       ui.ImageSource
 	worldSaving                   bool
 	worldRestarting               bool
 	worldChangeOpen               bool
 	worldError                    error
+
+	settingsItemOpen                            bool
+	settingsItem                                int
+	agentSettingsSkills                         []skill.SkillInfo
+	agentSkillsLoading                          bool
+	agentSkillsError                            error
+	agentSubpage                                string
+	agentListScroll, agentEditorScroll          *ui.ScrollState
+	providerSubpage, providerModelKey           string
+	providerUpstreamQuery, providerCatalogQuery ui.Signal[string]
+	providerListScroll, providerEditorScroll    *ui.ScrollState
+	fetchedModels                               map[string]*defs.ProviderModelConfig
+	providerFetchError                          error
+	agentOpenRequest                            uint64
 }
 
 // DesktopOpt 指定本机服务启动参数、可选远端启动目标、可选偏好文件路径和图片下载带的 header。
@@ -318,7 +345,14 @@ func (d *Desktop) Run(ctx context.Context) error {
 	}
 	// 2. 就绪后建立窗口、菜单与连接任务。
 	mygo.App.WhenReady(func() {
-		windowOpt := mygo.WindowOptions{Title: "OpenVaala", Content: ui.View(d.view)}
+		if !d.isMobile() && mygo.App.WasOpenedAtLogin() {
+			if !d.hasSavedThisComputerConnection() {
+				mygo.App.Quit()
+				return
+			}
+			d.thisComputerHidden = true
+		}
+		windowOpt := mygo.WindowOptions{Title: "OpenVaala", Content: ui.View(d.view), Hidden: d.thisComputerHidden}
 		d.configurePlatformWindow(&windowOpt)
 		window := mygo.NewWindow(windowOpt)
 		d.window = window
@@ -330,6 +364,8 @@ func (d *Desktop) Run(ctx context.Context) error {
 		window.OnShow(updateVisibility)
 		window.OnMinimize(updateVisibility)
 		window.OnRestore(updateVisibility)
+		window.OnEnterFullScreen(d.publishAppState)
+		window.OnLeaveFullScreen(d.publishAppState)
 		window.OnClose(d.handleWindowClose)
 		window.OnClosed(func() { d.closed = true; d.cancel() })
 		d.registerPlatformLifecycle(window)
@@ -348,6 +384,7 @@ func (d *Desktop) Run(ctx context.Context) error {
 		})
 		d.installMenu()
 		d.updateServerConnections()
+		d.restoreThisComputerConnections()
 		window.Update(func() {
 			if err := d.switchUIMode(d.preferences.UIMode); err != nil {
 				d.showFailure(err)
@@ -396,32 +433,58 @@ func (d *Desktop) installMenu() {
 	if d.isMobile() {
 		return
 	}
+	menu := []*mygo.MenuItem{{Role: mygo.RoleAppMenu}, {Role: mygo.RoleEditMenu}}
+	viewMenu := &mygo.MenuItem{Label: d.t("view")}
+	if d.windowPinSupported {
+		d.windowPinMenuItem = &mygo.MenuItem{Label: d.t("window.pin"), Type: mygo.MenuItemCheckbox, Checked: d.preferences.WindowPinned,
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) { d.toggleWindowPin() }}
+		viewMenu.Submenu = append(viewMenu.Submenu, d.windowPinMenuItem)
+	}
 	if d.preferences.UIMode == UIModeWebView {
-		mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{{Role: mygo.RoleAppMenu}, {Role: mygo.RoleEditMenu}}))
+		if len(viewMenu.Submenu) != 0 {
+			menu = append(menu, viewMenu)
+		}
+		mygo.App.SetMenu(mygo.NewMenu(menu))
 		return
 	}
 	// 2. 快捷键用菜单加速键注册，文本输入获得焦点时同样生效。
 	item := func(label, accelerator, commandID string) *mygo.MenuItem {
 		return &mygo.MenuItem{Label: label, Accelerator: accelerator, Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-			d.runCommand(commandID)
+			if !d.isDialogOpen() {
+				d.runCommand(commandID)
+			}
 		}}
 	}
-	mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
-		{Role: mygo.RoleAppMenu},
-		{Role: mygo.RoleEditMenu},
-		{Label: d.t("go"), Submenu: []*mygo.MenuItem{
+	viewMenu.Submenu = append(viewMenu.Submenu,
+		item(d.t("toggle.sidebar"), "CmdOrCtrl+B", commandToggleSidebar),
+		item(d.t("toggle.right.dock"), "CmdOrCtrl+Alt+B", commandToggleRightDock),
+		item(d.t("terminal.focus"), "Ctrl+`", commandTerminal),
+		item(d.t("terminal.new"), "Ctrl+Shift+`", commandNewTerminal),
+	)
+	mygo.App.SetMenu(mygo.NewMenu(append(menu,
+		&mygo.MenuItem{Label: d.t("go"), Submenu: []*mygo.MenuItem{
 			item(d.t("command.palette"), "CmdOrCtrl+Shift+P", commandPalette),
 			item(d.t("new.conversation"), "CmdOrCtrl+N", commandNewConversation),
 			item(d.t("settings"), "CmdOrCtrl+,", commandSettings),
 			item(d.t("command.previous.conversation"), "", commandPreviousConversation),
 		}},
-		{Label: d.t("view"), Submenu: []*mygo.MenuItem{
-			item(d.t("toggle.sidebar"), "CmdOrCtrl+B", commandToggleSidebar),
-			item(d.t("toggle.right.dock"), "CmdOrCtrl+Alt+B", commandToggleRightDock),
-			item(d.t("terminal.focus"), "Ctrl+`", commandTerminal),
-			item(d.t("terminal.new"), "Ctrl+Shift+`", commandNewTerminal),
-		}},
-	}))
+		viewMenu,
+	)))
+}
+
+// toggleWindowPin 切换宿主窗口的置顶并同步标题栏、菜单和偏好。
+func (d *Desktop) toggleWindowPin() {
+	if !d.windowPinSupported || d.window == nil {
+		return
+	}
+	pinned := !d.preferences.WindowPinned
+	d.window.SetAlwaysOnTop(pinned)
+	d.preferences.WindowPinned = pinned
+	if d.windowPinMenuItem != nil {
+		d.windowPinMenuItem.SetChecked(pinned)
+	}
+	d.windowPinChanged.Notify()
+	d.savePreferencesWithToast()
 }
 
 // view 挂载工作台和跟随窗口、路由、连接及标签的后台操作。
@@ -434,6 +497,7 @@ func (d *Desktop) view() {
 		d.showOpeningPage(d.opening)
 	}
 	// 2. 窗口、工作区、连接或可见标签变化时同步浏览器接入和布局保存。
+	d.watchWebViewTitleBar(d.publishAppState)
 	safe := ui.Current().SafeArea()
 	ui.Effect(func() {
 		safe.Get()
@@ -444,6 +508,7 @@ func (d *Desktop) view() {
 			d.workspace.tabListChanged.Get()
 		}
 		d.syncBrowserVisibility()
+		d.syncRemoteDesktopVisibility()
 	})
 	ui.Effect(func() {
 		d.navigationChanged.Get()
@@ -489,41 +554,52 @@ func (d *Desktop) workspaceView() {
 		_, name, _ := d.getWorkLocationDisplay()
 		return name
 	})
-	opt := kit.WorkspaceOpt{Grouped: func() bool { d.navigationChanged.Get(); return d.page != "" },
+	opt := kit.WorkspaceOpt{Settings: func() bool { d.navigationChanged.Get(); return d.page != "" },
 		TabbedCenter: func() bool {
 			d.navigationChanged.Get()
-			return d.page == "" && d.workspace.record.ID != ""
+			return d.page == "" && d.getVisibleConversation().record.ID != ""
 		},
 		Navigation: func() {
-			tabsOpen, settingsOpen := ui.NewSignal(false), ui.NewSignal(false)
+			tabsOpen, settingsOpen, serversOpen := ui.NewSignal(false), ui.NewSignal(false), ui.NewSignal(false)
 			d.touchNavigationSheets(tabsOpen, settingsOpen)
-			ui.Dynamic(func() {
+			kit.BottomSheet(serversOpen, d.t("server.switch.menu"), func() { d.serverMenuContent(serversOpen, nil) })
+			type desktopNavigation struct {
+				tab                  *remoteDesktopTab
+				narrow, disconnected bool
+			}
+			ui.DynamicOn(func() desktopNavigation {
 				d.navigationChanged.Get()
-				d.workspace.getRootSessionTab().optionsChanged.Get()
 				d.workspace.tabListChanged.Get()
-				d.touchWorkspaceHeader(host.Get(), tabsOpen, settingsOpen)
-			})
-		},
-		TitleBar: func() {
-			ui.Dynamic(func() {
-				d.navigationChanged.Get()
-				d.workspace.getRootSessionTab().optionsChanged.Get()
-				d.workspace.tabListChanged.Get()
-				d.titleBarView(panels, host.Get())
-			})
-		},
-		Sidebar: d.sidebarView,
-		Center: func() {
-			ui.Show(func() bool { d.navigationChanged.Get(); return d.page != "" }, d.settingsView, func() {
-				ui.DynamicOn(func() *desktopConversation { d.navigationChanged.Get(); return d.workspace }, func(*desktopConversation) {
-					d.conversationView()
+				d.connectionChanged.Get()
+				if d.page == "" && d.getVisibleConversationOpening() == nil {
+					if tab, ok := d.workspace.selectedPane.getSelectedTab().(*remoteDesktopTab); ok {
+						return desktopNavigation{tab, d.preferences.Workspace.IsNarrow(), d.serverConnection.isDisconnected()}
+					}
+				}
+				return desktopNavigation{}
+			}, func(nav desktopNavigation) {
+				if nav.tab != nil {
+					d.touchWorkspaceHeader("", tabsOpen, settingsOpen, serversOpen)
+					return
+				}
+				ui.Dynamic(func() {
+					d.navigationChanged.Get()
+					d.workspace.tabListChanged.Get()
+					d.connectionChanged.Get()
+					d.touchWorkspaceHeader(host.Get(), tabsOpen, settingsOpen, serversOpen)
 				})
 			})
 		},
+		TitleBar: func() { d.titleBarView(panels, host.Get) },
+		Sidebar:  d.sidebarView,
+		Center: func() {
+			ui.Show(func() bool { d.navigationChanged.Get(); return d.page != "" }, d.settingsView, d.conversationView)
+		},
 		RightPanels: panels,
+		PanelsLabel: d.t("mobile.panels"),
 		StatusLeft: func() {
 			ui.DynamicOn(func() bool { d.navigationChanged.Get(); return d.page != "" }, func(bool) { d.settingsButton() })
-			ui.Dynamic(func() { d.connectionChanged.Get(); d.navigationChanged.Get(); d.serverStatusMenu() })
+			d.serverStatusMenu()
 		},
 	}
 
@@ -545,7 +621,7 @@ func (d *Desktop) workspaceView() {
 	d.workLocationDialog()
 	d.importSessionView()
 	d.serversDialogView()
-	kit.ToastHost()
+	kit.ToastHostWithNotice(d.toastAnchorRect, nil)
 	ui.Effect(func() {
 		d.toastsChanged.Get()
 		for _, toast := range d.pendingToasts {
@@ -604,6 +680,20 @@ func (d *Desktop) showToast(opt kit.ToastOpt) {
 	d.toastsChanged.Notify()
 }
 
+// toastAnchorRect 返回所选分屏的阅读区位置。
+func (d *Desktop) toastAnchorRect() ui.Rect {
+	// 1. 设置页及还未挂载阅读区时使用窗口默认位置。
+	d.navigationChanged.Get()
+	if d.page != "" {
+		return ui.Rect{}
+	}
+	d.workspace.tabListChanged.Get()
+	if pane := d.workspace.selectedPane; pane != nil && pane.noticeAnchor != nil {
+		return pane.noticeAnchor()
+	}
+	return ui.Rect{}
+}
+
 // showSuccess 排队一条成功通知；detail 可为空。
 func (d *Desktop) showSuccess(title, detail string) {
 	d.showToast(kit.ToastOpt{Title: title, Description: detail, Kind: kit.ToastSuccess})
@@ -615,7 +705,7 @@ func (d *Desktop) showFailure(err error) {
 }
 
 // titleBarView 绘制工作位置和精简外壳的工作台开关。
-func (d *Desktop) titleBarView(rightPanels []kit.Panel, host string) {
+func (d *Desktop) titleBarView(rightPanels []kit.Panel, host func() string) {
 	// 1. 精简外壳把侧栏开关放在最左侧，系统按钮占位由 Workspace 留出。
 	t := kit.GetTheme()
 	minimal := t.Style.ChromeStyle == kit.ChromeStyleMinimal
@@ -626,13 +716,27 @@ func (d *Desktop) titleBarView(rightPanels []kit.Panel, host string) {
 		kit.Tooltip(button, label)
 		button.OnClick(func() { d.runCommand(commandToggleSidebar) })
 	}
-	// 2. 选定对话后，在侧栏按钮之后显示工作位置。
-	if d.workspace.record.ID != "" && d.page == "" {
-		d.titleWorkLocation(host)
-	}
-	// 3. 用同一组面板和 Dock 开关行为，在标题栏右侧显示面板按钮。
-	if minimal && d.page == "" {
-		ui.Spacer().Style(s.MinWidth(t.Space(3)))
+	compact := kit.CompactWorkspaceChrome()
+	// 2. 工作位置随中间区的对话显示；正在打开的对话还不知道机器名，只显示通用文字。
+	ui.DynamicOn(func() bool {
+		d.navigationChanged.Get()
+		return d.page == "" && d.getVisibleConversation().record.ID != ""
+	}, func(show bool) {
+		if show {
+			ui.Show(func() bool { return !compact() }, func() {
+				ui.DynamicOn(func() string {
+					if d.getVisibleConversation() != d.workspace {
+						return ""
+					}
+					return host()
+				}, d.titleWorkLocation)
+			})
+		}
+	})
+	// 3. 窄窗把工作位置及标题栏中的 Dock 放进同一个菜单。
+	showPanels := func() bool { d.navigationChanged.Get(); return minimal && d.page == "" && len(rightPanels) != 0 }
+	ui.Spacer()
+	ui.Show(func() bool { return showPanels() && !compact() }, func() {
 		ui.Row().Style(s.Align(s.Center), s.Gap(t.Space(1)), s.NoShrink(true)).Children(func() {
 			for _, panel := range rightPanels {
 				button := kit.StatusButton(panel.Icon, panel.Title, workspace.IsPanelShown(&workspace.Right, panel.ID)).Key("title-dock-" + panel.ID)
@@ -640,6 +744,46 @@ func (d *Desktop) titleBarView(rightPanels []kit.Panel, host string) {
 				button.OnClick(func() { workspace.TogglePanel(&workspace.Right, panel.ID) })
 			}
 		})
+	})
+	type compactActions struct{ location, panels, opening bool }
+	ui.DynamicOn(func() compactActions {
+		if !compact() {
+			return compactActions{}
+		}
+		d.navigationChanged.Get()
+		return compactActions{d.getVisibleConversation().record.ID != "" && d.page == "", showPanels(), d.getVisibleConversationOpening() != nil}
+	}, func(actions compactActions) {
+		if !actions.location && !actions.panels {
+			return
+		}
+		var items []kit.MenuItem
+		if actions.location {
+			items = append(items, kit.MenuItem{Title: d.t("workspace"), Icon: kit.IconFolder, Disabled: actions.opening, OnSelect: d.openWorkLocation})
+		}
+		if actions.panels {
+			for _, panel := range rightPanels {
+				items = append(items, kit.MenuItem{Title: panel.Title, Icon: panel.Icon, OnSelect: func() { workspace.TogglePanel(&workspace.Right, panel.ID) }})
+			}
+		}
+		label := d.t("window.actions")
+		kit.MenuButton(kit.Tooltip(kit.StatusButton(kit.IconEllipsis, label, false), label), items)
+	})
+	if minimal {
+		// 4. 顶栏连接入口只变更可见性，恢复连接后关闭当前菜单。
+		open := ui.NewSignal(false)
+		disconnected := func() bool { d.connectionChanged.Get(); return d.serverConnection.isDisconnected() }
+		trigger := kit.StatusButton(kit.IconTriangleAlert, d.t("server.switch.menu"), false).Key("title-server-status").Hidden(func() bool { return !disconnected() })
+		ui.Watch(disconnected, func(disconnected, _ bool) {
+			if !disconnected {
+				open.Set(false)
+			}
+		})
+		d.serverMenuPopover(trigger, open)
+	}
+	if !d.isMobile() && d.windowPinSupported {
+		pinned := func() bool { d.windowPinChanged.Get(); return d.preferences.WindowPinned }
+		label := d.t("window.pin")
+		kit.IconButtonWith(kit.IconPin, label, kit.IconButtonOpt{Size: kit.IconButtonRow, ActiveFunc: pinned, Tooltip: label}).Checked(pinned).OnClick(d.toggleWindowPin)
 	}
 }
 
@@ -651,7 +795,7 @@ func (d *Desktop) titleWorkLocation(host string) {
 	}
 	button := kit.ToolButton(icon, label, true).Key("title-work-location").Label(d.t("workspace")).Description(label)
 	kit.Tooltip(button, d.t("workspace"))
-	button.OnClick(d.openWorkLocation)
+	button.Disabled(func() bool { d.navigationChanged.Get(); return d.getVisibleConversationOpening() != nil }).OnClick(d.openWorkLocation)
 }
 
 // settingsButton 绘制设置入口并切换设置页。
@@ -664,51 +808,85 @@ func (d *Desktop) settingsButton() {
 
 // serverStatusMenu 绘制服务器连接状态和快捷切换菜单。
 func (d *Desktop) serverStatusMenu() {
-	// 1. 圆点颜色和一句简短的状态文字表示连接状态。
+	// 1. 连接状态和服务器名称分别更新触发器的内容。
 	t := kit.GetTheme()
-	label, color := d.t("connected"), t.Colors.Success
-	if d.connectionState != runtimeclient.ConnectionConnected {
-		label, color = d.t("connecting"), t.Colors.Warning
-		if d.connectionState == runtimeclient.ConnectionReconnecting {
-			label = d.t("reconnecting")
-		}
+	open := ui.NewSignal(false)
+	type serverStatus struct {
+		label string
+		color s.Color
 	}
-	if d.connectionError != nil {
-		color = t.Colors.Danger
-		if d.connectionState != runtimeclient.ConnectionReconnecting {
-			label = d.t("connection.failed")
+	status := ui.NewMemo(func() serverStatus {
+		d.connectionChanged.Get()
+		switch {
+		case d.connectionState == runtimeclient.ConnectionReconnecting:
+			if d.connectionError != nil {
+				return serverStatus{d.t("reconnecting"), t.Colors.Danger}
+			}
+			return serverStatus{d.t("reconnecting"), t.Colors.Warning}
+		case d.connectionError != nil || d.clientStopped:
+			return serverStatus{d.t("connection.failed"), t.Colors.Danger}
+		case d.connectionState == runtimeclient.ConnectionConnected:
+			return serverStatus{d.t("connected"), t.Colors.Success}
+		default:
+			return serverStatus{d.t("connecting"), t.Colors.Warning}
 		}
+	})
+	serverLabel := func() string {
+		d.connectionChanged.Get()
+		return d.getServerProfileName(d.serverConnection)
 	}
-	// 2. 显示服务器名和状态点，点击打开快捷切换菜单。
-	serverLabel := d.getServerProfileName(d.serverConnection)
-	trigger := ui.ButtonBase().Key("server-status-menu").Style(s.Shrink(1), s.Height(t.Metrics.CompactHeight), s.Padding(0, t.Space(2)), s.Gap(t.Space(1)+2), s.Align(s.Center), s.Radius(t.Metrics.Radius)).Label(d.t("server.switch.menu") + "  " + serverLabel + "  " + label)
-	kit.StyleSelectTrigger(trigger, func() bool { d.dialogsChanged.Get(); return d.serverMenuOpen }, false)
+	trigger := ui.ButtonBase().Key("server-status-menu").Style(s.Shrink(1), s.Height(t.Metrics.CompactHeight), s.Padding(0, t.Space(2)), s.Gap(t.Space(1)+2), s.Align(s.Center), s.Radius(t.Metrics.Radius)).Label(func() string {
+		return d.t("server.switch.menu") + "  " + serverLabel() + "  " + status.Get().label
+	})
+	kit.StyleSelectTrigger(trigger, open.Get, false)
 	kit.StylePillButton(trigger)
 	trigger.Children(func() {
-		kit.StatusDot(color)
+		ui.DynamicOn(func() s.Color { return status.Get().color }, func(color s.Color) { kit.StatusDot(color) })
 		ui.Text(serverLabel).Style(s.SingleLine(true), s.Shrink(1))
 		ui.Icon(kit.IconChevronDown).Style(s.Width(kit.IconSizeSmall), s.Height(kit.IconSizeSmall))
 	})
-	// 3. 悬停时显示本次路径，连接出错时显示错误原文。
-	tip := label
-	if d.connectionError != nil {
-		tip = d.connectionError.Error()
-	} else if route := d.formatWorldConnectionRoute(d.worldRoute); route != "" {
-		tip += "\n" + route
-	}
-	d.serverMenuView(trigger)
-	ui.Show(func() bool { d.dialogsChanged.Get(); return !d.serverMenuOpen }, func() {
-		kit.Tooltip(trigger, tip)
-	})
+	// 2. 同一触发器保留菜单和悬停提示。
+	d.serverMenuPopover(trigger, open)
+	kit.TooltipWith(trigger, kit.TooltipOpt{DynamicText: func() string {
+		d.connectionChanged.Get()
+		if d.connectionError != nil {
+			return d.connectionError.Error()
+		}
+		label := status.Get().label
+		if route := d.formatWorldConnectionRoute(d.worldRoute); route != "" {
+			return label + "\n" + route
+		}
+		return label
+	}})
 }
 
 // handleWindowClose 在关闭窗口前确认未保存的工作。
 func (d *Desktop) handleWindowClose(e *mygo.CloseEvent) {
-	// 1. 首次关闭时等待确认，确认后的关闭请求直接放行。
-	if !d.allowClose && d.isUnsavedWorkPresent() {
-		e.PreventDefault()
-		d.confirmExit.Set(true)
+	if !d.allowClose && len(d.thisComputerRuns) != 0 && d.thisComputerTray != nil {
+		if window, ok := d.window.(*mygo.Window); ok {
+			e.PreventDefault()
+			d.thisComputerHidden = true
+			window.Hide()
+			return
+		}
 	}
+	// 1. 首次关闭时等待确认，确认后的关闭请求直接放行。
+	if d.requestExitConfirmation() {
+		e.PreventDefault()
+	}
+}
+
+// requestExitConfirmation 是否需要回到原生界面确认放弃未保存的工作？
+func (d *Desktop) requestExitConfirmation() bool {
+	if d.allowClose || !d.isUnsavedWorkPresent() {
+		return false
+	}
+	if d.uiMode.Peek() == UIModeWebView {
+		// 1. 恢复原生编辑现场，不跳转至网页上最后打开的对话。
+		d.setUIMode(UIModeNative)
+	}
+	d.confirmExit.Set(true)
+	return true
 }
 
 // isUnsavedWorkPresent 是否有尚未应用的设置或未发送内容？
@@ -760,5 +938,5 @@ func (d *Desktop) errorMessageView(err error) ui.Element {
 // isDialogOpen 工作区上是否有正在交互的弹窗？
 func (d *Desktop) isDialogOpen() bool {
 	// 1. 包括搜索、命令面板和退出确认。
-	return d.worldChangeOpen || d.importDialog != nil || d.confirmOpen || d.locationOpen || d.serversDialogOpen || d.confirmExit.Peek() || d.imagePreviewOpen || d.commandPaletteOpen.Peek() || d.sidebarSearchOpen
+	return d.worldChangeOpen || d.importDialog != nil || d.confirmOpen || d.locationOpen.Peek() || d.newWorkLocationOpen.Peek() || d.serversDialogOpen || d.confirmExit.Peek() || d.imagePreviewOpen || d.commandPaletteOpen.Peek() || d.sidebarSearchOpen
 }

@@ -2,6 +2,7 @@
 package mcpclient
 
 import (
+	"context"
 	"encoding/json"
 	"time"
 
@@ -96,7 +97,8 @@ type connectionEvent interface{ isConnectionEvent() }
 
 // toolsRequested 由 GetTools 查询工具时发送；事件循环立即回复缓存，或登记为连接结果等待者。
 type toolsRequested struct {
-	reply chan toolsResult
+	reply   chan toolsResult
+	waiting chan struct{}
 }
 
 // toolCallRequested 由 CallTool 在调用 server 之前触发，向事件循环要已连上的 SDK 会话和工具原名。
@@ -112,9 +114,9 @@ type infoRequested struct {
 
 // connectionAttemptFinished 由连接会话在一次连接尝试成功（已读到工具列表）或失败（含启动超时）时触发。
 type connectionAttemptFinished struct {
-	clientSession *mcp.ClientSession
-	tools         []ConnectionTool
-	err           error
+	session *connectionSession
+	tools   []ConnectionTool
+	err     error
 }
 
 // toolListReloadFinished 由已连上的连接会话在收到 tools/list_changed、重读工具列表成功或失败后触发。
@@ -146,8 +148,22 @@ type toolsResult struct {
 
 // toolCallTarget 是事件循环为一次工具调用找到的 SDK 会话和工具原名；没连上或找不到工具时 err 非 nil，errorCode 是结果的错误码。
 type toolCallTarget struct {
-	clientSession *mcp.ClientSession
-	toolName      string
-	errorCode     string
-	err           error
+	session   *connectionSession
+	toolName  string
+	errorCode string
+	err       error
+}
+
+// envdToolCall 由调用方交给连接会话；会话等待 SDK 调用退出后才结束。
+type envdToolCall struct {
+	ctx       context.Context
+	cancel    context.CancelFunc
+	params    *mcp.CallToolParams
+	completed chan mcpCallResult
+}
+
+// mcpCallResult 是一次 SDK 调用的最终结果，调用方结束等待时仍可投递。
+type mcpCallResult struct {
+	result *mcp.CallToolResult
+	err    error
 }

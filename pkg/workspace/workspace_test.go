@@ -1,7 +1,11 @@
+//go:build !windows
+
 package workspace_test
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -10,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -18,8 +23,127 @@ import (
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
+	"github.com/stretchr/testify/require"
 )
+
+// windowsTestWorkspace 用内存文件系统保存 Windows 工作区的文件和收到的目录归档。
+type windowsTestWorkspace struct {
+	workspace.Workspace
+	root    string
+	archive map[string]string
+	command string
+}
+
+func (*windowsTestWorkspace) GetPathStyle() defs.PathStyle                     { return defs.PathStyleWindows }
+func (w *windowsTestWorkspace) GetRootDirectory() string                       { return w.root }
+func (*windowsTestWorkspace) GetHomeDirectory(context.Context) (string, error) { return `C:\home`, nil }
+
+func windowsFixturePath(p string) string {
+	if !strings.HasPrefix(p, `C:\`) || strings.Contains(p, "/") {
+		panic("unexpected Windows path: " + p)
+	}
+	return strings.ReplaceAll(p[2:], `\`, "/")
+}
+
+func (w *windowsTestWorkspace) GetMetadata(ctx context.Context, p string, follow bool) (*workspace.FileMetadata, error) {
+	return w.Workspace.GetMetadata(ctx, windowsFixturePath(p), follow)
+}
+func (w *windowsTestWorkspace) ReadDirectory(ctx context.Context, p string) ([]*workspace.DirectoryEntry, error) {
+	return w.Workspace.ReadDirectory(ctx, windowsFixturePath(p))
+}
+func (w *windowsTestWorkspace) ReadFile(ctx context.Context, p string, offset int64, limit int) (*workspace.FileContent, error) {
+	return w.Workspace.ReadFile(ctx, windowsFixturePath(p), offset, limit)
+}
+func (w *windowsTestWorkspace) OpenFileReader(ctx context.Context, p string) (io.ReadCloser, error) {
+	return w.Workspace.OpenFileReader(ctx, windowsFixturePath(p))
+}
+
+type windowsTestArchiveProcess struct {
+	workspace.Process
+	input io.Reader
+	files map[string]string
+}
+
+func (p *windowsTestArchiveProcess) Wait() (int, error) {
+	reader, err := gzip.NewReader(p.input)
+	if err != nil {
+		return 1, err
+	}
+	defer reader.Close()
+	archive := tar.NewReader(reader)
+	for {
+		entry, err := archive.Next()
+		if errors.Is(err, io.EOF) {
+			return 0, nil
+		}
+		if err != nil {
+			return 1, err
+		}
+		data, err := io.ReadAll(archive)
+		if err != nil {
+			return 1, err
+		}
+		p.files[entry.Name] = string(data)
+	}
+}
+
+func (w *windowsTestWorkspace) StartProcess(_ context.Context, req *workspace.ProcessRequest) (workspace.Process, error) {
+	windowsFixturePath(req.Directory)
+	w.command = req.Command
+	return &windowsTestArchiveProcess{input: req.Stdin, files: w.archive}, nil
+}
+
+func TestWindowsWorkspacePathsOnPOSIX(t *testing.T) {
+	ctx := t.Context()
+	local := t.TempDir()
+	t.Chdir(local)
+	virtual, err := workspace.NewVirtualWorkspace(workspace.NewVirtualWorkspaceOpt("/", map[string]*workspace.VirtualFile{
+		"/repo/.git":                 {Content: []byte("gitdir: elsewhere")},
+		"/repo/AGENTS.md":            {Content: []byte("repo")},
+		"/repo/project/AGENTS.md":    {Content: []byte("project")},
+		"/repo/project/sub/note.txt": {Content: []byte("hello")},
+		"/home/.agents/AGENTS.md":    {Content: []byte("home")},
+	}))
+	require.NoError(t, err)
+	defer virtual.Close()
+	source := &windowsTestWorkspace{Workspace: virtual, root: `C:\repo\project`}
+	target := &windowsTestWorkspace{Workspace: virtual, root: `C:\dest`, archive: make(map[string]string)}
+	for _, tc := range []struct {
+		name  string
+		check func(*testing.T)
+	}{
+		{"list", func(t *testing.T) {
+			files, err := workspace.ListDirectoryFiles(ctx, source, source.root, nil)
+			require.NoError(t, err)
+			var names []string
+			for _, file := range files {
+				names = append(names, file.RelativePath)
+			}
+			require.Equal(t, []string{"AGENTS.md", "sub", "sub/note.txt"}, names)
+		}},
+		{"copy", func(t *testing.T) {
+			require.NoError(t, workspace.CopyDirectory(ctx, source, source.root, target, `C:\dest\copy`, nil))
+			require.Contains(t, target.command, `C:\dest\copy`)
+			require.Equal(t, map[string]string{"AGENTS.md": "project", "sub/": "", "sub/note.txt": "hello"}, target.archive)
+		}},
+		{"instructions", func(t *testing.T) {
+			got, err := workspace.GetWorkspaceAgentsInstructions(ctx, source)
+			require.NoError(t, err)
+			var paths []string
+			for _, instruction := range got {
+				paths = append(paths, instruction.Path)
+			}
+			require.Equal(t, []string{`C:\home\.agents\AGENTS.md`, `C:\repo\AGENTS.md`, `C:\repo\project\AGENTS.md`}, paths)
+		}},
+	} {
+		t.Run(tc.name, tc.check)
+	}
+	entries, err := os.ReadDir(local)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
 
 // workspaceFixture 是写入了相同初始文件的工作区：根目录下有 note.txt（abcdef）与 sub/inner.txt（inner），
 // 工作区外的 outside 目录下有 secret.txt（secret）；ssh 工作区经 sshServer 访问本机临时目录。
@@ -30,7 +154,7 @@ type workspaceFixture struct {
 	sshServer *sshTestServer
 }
 
-var workspaceKinds = []string{"local", "virtual", "ssh"}
+var workspaceKinds = []string{"local", "virtual", "ssh", "envd"}
 
 // unreadableSourceWorkspace 是打开文件总会失败的源工作区，其余能力照常，模拟打包时读不了源文件。
 type unreadableSourceWorkspace struct {
@@ -43,7 +167,7 @@ func (unreadableSourceWorkspace) OpenFileReader(context.Context, string) (io.Rea
 	return nil, errors.New("source file is unreadable")
 }
 
-// newWorkspaceFixture 创建带相同初始文件的本机、虚拟或 SSH 工作区。
+// newWorkspaceFixture 创建带相同初始文件的工作区。
 func newWorkspaceFixture(t *testing.T, kind string) *workspaceFixture {
 	// 1. 准备公共初始文件，虚拟类型直接初始化内存文件系统。
 	t.Helper()
@@ -76,6 +200,9 @@ func newWorkspaceFixture(t *testing.T, kind string) *workspaceFixture {
 		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if kind == "envd" {
+		return &workspaceFixture{workspace: newEnvdWorkspaceFixture(t, root), root: root, outside: outside}
 	}
 	if kind == "ssh" {
 		server := newSSHTestServer(t)
@@ -1018,7 +1145,7 @@ func TestLocalTerminalInput(t *testing.T) {
 // TestTerminalSize 验证本机和 SSH 的 TTY 命令按请求设置初始尺寸和终端环境变量，ResizeTerminal 后程序读到新尺寸，非 TTY 命令拒绝修改。
 func TestTerminalSize(t *testing.T) {
 	// 1. 逐项启动命令，按需在命令读到输入前修改尺寸，再放行命令并核对输出。
-	for _, kind := range []string{"local", "ssh"} {
+	for _, kind := range []string{"local", "ssh", "envd"} {
 		for _, tt := range []struct {
 			name    string
 			command string
@@ -1280,4 +1407,31 @@ func TestVirtualWorkspaceLazyFile(t *testing.T) {
 	if loads.Load() != 1 {
 		t.Fatalf("loads = %d, want 1", loads.Load())
 	}
+}
+
+// TestLocalProcessDrainsIdlePipe 验证只持有管道的后台进程不会让本机命令一直等。
+func TestLocalProcessDrainsIdlePipe(t *testing.T) {
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid is unavailable")
+	}
+	f := newWorkspaceFixture(t, "local")
+	pidFile := filepath.Join(f.root, "pipe-holder.pid")
+	t.Cleanup(func() {
+		if data, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				if process, err := os.FindProcess(pid); err == nil {
+					_ = process.Kill()
+				}
+			}
+		}
+	})
+	process, err := f.workspace.StartProcess(t.Context(), &workspace.ProcessRequest{Directory: f.root, Command: `setsid sh -c 'echo $$ > pipe-holder.pid; exec sleep 4' & while [ ! -s pipe-holder.pid ]; do sleep .01; done`})
+	require.NoError(t, err)
+	started := time.Now()
+	code, err := waitProcess(t, process)
+	elapsed := time.Since(started)
+	require.NoError(t, err)
+	require.Zero(t, code)
+	require.Greater(t, elapsed, 800*time.Millisecond)
+	require.Less(t, elapsed, 2500*time.Millisecond)
 }

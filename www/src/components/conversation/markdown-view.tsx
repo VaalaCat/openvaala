@@ -32,7 +32,7 @@ import { getSessionFileSource, getToolFileLocation } from "@/lib/tool-arguments"
 import type { ReactNode } from "react"
 import { createPortal } from "react-dom"
 import { Button } from "@/components/ui/button"
-import { Checkbox } from "@/components/ui/checkbox"
+import { Checkbox } from "@/components/base/checkbox"
 import {
   Popover,
   PopoverContent,
@@ -46,7 +46,10 @@ import {
   ContextMenuItem,
   ContextMenuSeparator,
 } from "@/components/ui/context-menu"
-import { $linkOpenBehavior } from "@/lib/conversation-display"
+import {
+  $linkOpenBehavior,
+  setLinkOpenBehavior,
+} from "@/lib/conversation-display"
 import { copyText } from "@/lib/clipboard"
 import { notifyFailure } from "@/lib/notify"
 import { isExecutorAvailable } from "@/hooks/use-work-location"
@@ -204,7 +207,7 @@ function ReplyPath({ raw, children }: { raw: string; children: ReactNode }) {
   if (!fileLink && ctx && /^https?:\/\//i.test(raw)) {
     const available = ctx.executors?.filter(
       (e) =>
-        (e.kind === "local" || e.kind === "ssh") &&
+        e.capabilities.includes("browser") &&
         isExecutorAvailable(ctx.settings, e.id)
     )
     const executor =
@@ -306,7 +309,8 @@ function ConversationLink({
   }>()
   const [remember, setRemember] = useState(false)
   const open = (target: "system" | "workspace") => {
-    if (picker && remember) $linkOpenBehavior.set(target)
+    if (picker && remember)
+      void setLinkOpenBehavior(target).catch((error) => notifyFailure(error, t))
     setPicker(undefined)
     if (target === "system") window.open(url, "_blank", "noopener,noreferrer")
     else if (executorID) workspace.openBrowserLink(executorID, url)

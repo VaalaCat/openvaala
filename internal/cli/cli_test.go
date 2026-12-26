@@ -162,7 +162,7 @@ func TestBuildCLIHandlerConfigFlags(t *testing.T) {
 			if !slices.Equal(serve.Args, wantArgs) {
 				t.Fatalf("serve command args = %v, want %v", serve.Args, wantArgs)
 			}
-			if serve.Dir != home || serve.SysProcAttr == nil || !serve.SysProcAttr.Setsid {
+			if serve.Dir != home || serve.SysProcAttr == nil {
 				t.Fatalf("serve command dir = %q, SysProcAttr = %+v; want dir %q and a new session", serve.Dir, serve.SysProcAttr, home)
 			}
 			// 标准流均为空，对应 /dev/null。

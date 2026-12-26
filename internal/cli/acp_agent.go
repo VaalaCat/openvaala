@@ -18,6 +18,8 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
+	"github.com/VaalaCat/openvaala/pkg/workspace"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	acp "github.com/coder/acp-go-sdk"
 )
 
@@ -97,7 +99,7 @@ func (a *acpAgent) Run(ctx context.Context) (err error) {
 	select {
 	case serverID := <-serverConnected:
 		a.isLocalServer = serverID != "" && serverID == a.server.LocalServerID
-		telemetry.GetLogger(ctx).Info("connected to runtime server", "openvaala.runtime_server.url", runtimeclient.RedactURL(a.server.URL),
+		telemetry.GetLogger(ctx).Info("connected to runtime server", "openvaala.runtime_server.url", worldpeer.RedactURL(a.server.URL),
 			"openvaala.runtime_server.source", a.server.Source)
 	case <-agentCtx.Done():
 		err = context.Cause(agentCtx)
@@ -245,9 +247,9 @@ func (a *acpAgent) handleRequest(ctx context.Context, request acpMessage) {
 		case "session/new", "session/load":
 			var params acp.LoadSessionRequest
 			if err = decodeACPParams(request.Params, &params); err == nil {
-				// cwd 没命中 client.path_mappings 时必须是绝对路径。
-				_, isMapped := a.config.Client.PathMappings.GetServerPath(params.Cwd)
-				if !isMapped && !filepath.IsAbs(params.Cwd) {
+				// cwd 必须有映射，或能作为本机绝对路径使用。
+				_, mapped := a.config.Client.PathMappings.GetServerPath(params.Cwd)
+				if !mapped && !filepath.IsAbs(params.Cwd) {
 					err = &acpError{
 						-32602,
 						"cwd must be an absolute directory",
@@ -314,7 +316,7 @@ func (a *acpAgent) openSession(ctx context.Context, request acpMessage, params a
 	record := defs.Conversation{ID: defs.ConversationID(params.SessionId)}
 	if request.Method == "session/load" {
 		// 加载的对话用已保存的目录；请求的 cwd 只用来判断编辑器平台，并作为本机 stdio MCP 的工作目录。
-		if config.IsWindowsPath(params.Cwd) {
+		if workspace.IsAbsolutePath(defs.PathStyleWindows, params.Cwd) {
 			a.isWindowsClient = true
 		}
 		if existing := a.sessions[record.ID]; existing != nil {
@@ -373,15 +375,15 @@ func (a *acpAgent) openSession(ctx context.Context, request acpMessage, params a
 
 // getServerPath 把编辑器的目录换成 serve 上的目录，换不了时返回 false。
 func (a *acpAgent) getServerPath(clientPath string) (string, bool) {
-	// 1. 收到盘符开头的路径时记下编辑器在 Windows 上。
-	if config.IsWindowsPath(clientPath) {
+	// 1. 收到 Windows 绝对路径时记下编辑器平台。
+	if workspace.IsAbsolutePath(defs.PathStyleWindows, clientPath) {
 		a.isWindowsClient = true
 	}
 	// 2. 命中映射时返回映射后的路径；没命中时本机 serve 直接用原目录，远端 serve 返回 false。
 	if serverPath, ok := a.config.Client.PathMappings.GetServerPath(clientPath); ok {
 		return serverPath, true
 	}
-	if !a.isLocalServer {
+	if !a.isLocalServer || !filepath.IsAbs(clientPath) {
 		return "", false
 	}
 	return clientPath, true

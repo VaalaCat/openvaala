@@ -12,6 +12,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+
+	"github.com/VaalaCat/openvaala/pkg/defs"
 )
 
 // MemoryWorkspace 是跨对话记忆的工作区：根目录下的 user 是用户级记忆，project 是某个项目的记忆。
@@ -72,6 +74,9 @@ func (w *memoryWorkspaceImpl) GetProjectName() string {
 	// 1. 直接返回创建时保存的项目名。
 	return w.projectName
 }
+
+// GetPathStyle 返回记忆工作区的 POSIX 路径写法。
+func (*memoryWorkspaceImpl) GetPathStyle() defs.PathStyle { return defs.PathStylePOSIX }
 
 // GetRootDirectory 返回记忆工作区的根目录 /。
 func (w *memoryWorkspaceImpl) GetRootDirectory() string {

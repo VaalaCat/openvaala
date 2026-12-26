@@ -852,8 +852,16 @@ export class ConversationSync {
             )
         )
     )
-    for (const { item_index, item } of streamingItems)
-      if (item) this.putStreamingItem(item_index, item, true)
+    for (const { item_index, item } of streamingItems) {
+      if (!item) continue
+      const reasoningStatus =
+        item.kind === "reasoning" ? item.reasoning?.status : undefined
+      this.putStreamingItem(
+        item_index,
+        item,
+        reasoningStatus !== "completed" && reasoningStatus !== "interrupted"
+      )
+    }
   }
 
   // 向前读一页更早的 Item，按流水号升序放到最前面，记下下一页游标

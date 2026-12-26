@@ -318,6 +318,15 @@ export function parseServerInput(
   }
 }
 
+// 解析远程访问链接，更新凭据时只接受同一台服务器的链接。
+export function parseRemoteServerLink(value: string, publicKey?: string) {
+  // 1. 校验 World 目标及现有服务器的公钥。
+  const parsed = parseServerInput(value)
+  if (!parsed.ok || !parsed.worldTarget) return
+  if (publicKey && publicKey !== parsed.worldTarget.public_key) return
+  return parsed
+}
+
 // 节点地址用于标识服务器，连接地址优先取本次拨号命中的入口。
 export function getServerDisplay(
   server: Pick<ServerEntry, "url" | "name" | "nodeAddr">,

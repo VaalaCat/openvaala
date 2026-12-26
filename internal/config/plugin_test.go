@@ -220,7 +220,7 @@ func TestSkillPluginCompatibility(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			definitions, err := cfg.GetRuntimeDefinitions(t.Context())
+			definitions, err := cfg.GetRuntimeDefinitions(t.Context(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -253,7 +253,7 @@ func TestSkillPluginCompatibility(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			definitions, err = cfg.GetRuntimeDefinitions(t.Context())
+			definitions, err = cfg.GetRuntimeDefinitions(t.Context(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -641,7 +641,7 @@ func TestInstallPlugin(t *testing.T) {
 				t.Fatal(err)
 			}
 			// 1. 核对启用插件的 skill 带插件名前缀，禁用的插件不加载。
-			definitions, err := cfg.GetRuntimeDefinitions(t.Context())
+			definitions, err := cfg.GetRuntimeDefinitions(t.Context(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}

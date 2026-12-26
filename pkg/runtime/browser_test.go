@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -41,25 +42,91 @@ func newBrowserFixture(t *testing.T, others ...executor.Executor) *browserFixtur
 	root := local.GetDefinition().WorkspaceDirectory
 	h := startTestRuntimeWithOpt(t, store, model, newExecutorRuntimeOpt(store, model, append([]executor.Executor{local}, others...)...))
 	// 2. 只从测试目录查找 CLI。
-	c, err := h.rt.CreateConversation(t.Context(), &runtime.CreateConversationRequest{AgentName: "assistant", Environment: []string{"PATH=" + root}, ExecutorSettings: defs.ExecutorSettings{DefaultExecutorID: "work"}})
+	c, err := h.rt.CreateConversation(t.Context(), &runtime.CreateConversationRequest{AgentName: "assistant", Environment: []string{"PATH=" + root, "OPENVAALA_TEST_BROWSER=1", "GORACE=atexit_sleep_ms=0"}, ExecutorSettings: defs.ExecutorSettings{DefaultExecutorID: "work"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return &browserFixture{runtimeHarness: h, id: c.ID, root: root}
 }
 
-// installCLI 在工作区安装记录实参和编码配置的测试程序。
-func (f *browserFixture) installCLI(t *testing.T, body string) {
+// browserCLIReply 保存测试 CLI 的列表、状态或普通命令响应。
+type browserCLIReply struct {
+	Output string
+	Code   int
+	Delay  time.Duration
+}
+
+// installCLI 安装测试程序并写入下次调用的响应。
+func (f *browserFixture) installCLI(t *testing.T, replies map[string]browserCLIReply) {
 	t.Helper()
-	// 1. 逐条记录命令，再执行指定响应脚本。
-	script := `#!/bin/bash
-printf '%s:%s:%s %d' "$AGENT_BROWSER_STREAM_QUALITY" "$AGENT_BROWSER_STREAM_MAX_WIDTH" "$AGENT_BROWSER_STREAM_MAX_HEIGHT" "$#" >>calls
-printf ' <%s>' "$@" >>calls
-printf '\n' >>calls
-` + body
-	if err := os.WriteFile(filepath.Join(f.root, "agent-browser"), []byte(script), 0700); err != nil {
+	// 1. 复制当前测试二进制，Windows 上为它保留 .exe 后缀。
+	name := "agent-browser"
+	if goruntime.GOOS == "windows" {
+		name += ".exe"
+	}
+	path := filepath.Join(f.root, name)
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		executable, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(executable, path); err != nil {
+			data, err := os.ReadFile(executable)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// 2. 将各类响应写到工作区，子进程按实参选择。
+	data, err := json.Marshal(replies)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(f.root, "browser-replies.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// runBrowserCLIFixture 记录子进程实参并返回当前测试准备的响应。
+func runBrowserCLIFixture(args []string) int {
+	// 1. 一次追加整条调用记录。
+	log, err := os.OpenFile("calls", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return 1
+	}
+	line := fmt.Sprintf("%s:%s:%s %d", os.Getenv("AGENT_BROWSER_STREAM_QUALITY"), os.Getenv("AGENT_BROWSER_STREAM_MAX_WIDTH"), os.Getenv("AGENT_BROWSER_STREAM_MAX_HEIGHT"), len(args))
+	for _, arg := range args {
+		line += " <" + arg + ">"
+	}
+	_, _ = log.WriteString(line + "\n")
+	_ = log.Close()
+	// 2. 按查询类型和会话名取响应；未配置的操作默认正常退出。
+	data, err := os.ReadFile("browser-replies.json")
+	var replies map[string]browserCLIReply
+	if err != nil || json.Unmarshal(data, &replies) != nil {
+		return 1
+	}
+	reply := replies["default"]
+	if len(args) > 0 && args[0] == "session" {
+		if listed, ok := replies["list"]; ok {
+			reply = listed
+		}
+	} else if len(args) >= 3 && args[2] == "stream" {
+		if status, ok := replies["status"]; ok {
+			reply = status
+		}
+		if status, ok := replies[args[1]]; ok {
+			reply = status
+		}
+	}
+	if reply.Delay > 0 {
+		time.Sleep(reply.Delay)
+	}
+	fmt.Print(reply.Output)
+	return reply.Code
 }
 
 // getCalls 返回测试程序逐行记录的调用。
@@ -84,8 +151,12 @@ func (f *browserFixture) checkReleased(t *testing.T) {
 	if c.IsExecutorCommandRunning() {
 		t.Fatal("workspace still borrowed")
 	}
-	result, err := f.rt.Exec(t.Context(), &runtime.ExecutorExecRequest{ConversationID: f.id, ExecutorID: "work", Command: "echo", Args: []string{"ok"}})
-	if err != nil || result.Stdout != "ok\n" || result.ExitCode != 0 {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := f.rt.Exec(t.Context(), &runtime.ExecutorExecRequest{ConversationID: f.id, ExecutorID: "work", Command: executable, Args: []string{"-test.run=^$"}})
+	if err != nil || result.ExitCode != 0 {
 		t.Fatalf("exec = %+v, %v", result, err)
 	}
 }
@@ -94,34 +165,37 @@ func (f *browserFixture) checkReleased(t *testing.T) {
 func TestBrowserDiscovery(t *testing.T) {
 	// 1. 在独立工作区模拟 CLI 的不同安装和响应状态。
 	for _, tt := range []struct {
-		// name 是测试场景。
-		name string
-		// script 是 CLI 响应。
-		script string
-		// want 是预期错误。
-		want error
+		name   string
+		reply  browserCLIReply
+		status browserCLIReply
+		want   error
 	}{
-		{"missing", "", runtime.ErrBrowserUnavailable},
-		{"permission", "exit 0", runtime.ErrBrowserNotExecutable},
-		{"bad_json", "echo '{'", runtime.ErrUnsupportedBrowserResponse},
-		{"schema", "echo '{}'", runtime.ErrUnsupportedBrowserResponse},
-		{"failure", "echo private >&2; exit 3", runtime.ErrBrowserCommandFailed},
-		{"timeout", "exec /bin/sleep 20", runtime.ErrBrowserOperationTimedOut},
-		{"status_bad_json", `if [[ $1 == session ]]; then echo '{"data":{"sessions":["ok"]}}'; else echo '{'; fi`, runtime.ErrUnsupportedBrowserResponse},
-		{"status_failure", `if [[ $1 == session ]]; then echo '{"data":{"sessions":["ok"]}}'; else exit 3; fi`, runtime.ErrBrowserCommandFailed},
-		{"status_timeout", `if [[ $1 == session ]]; then echo '{"data":{"sessions":["ok"]}}'; else exec /bin/sleep 20; fi`, runtime.ErrBrowserOperationTimedOut},
-		{"empty", `echo '{"data":{"sessions":[]}}'`, nil},
-		{"sessions", `if [[ $1 == session ]]; then printf '{"data":{"sessions":["%s","-skip","gone","custom"]}}' "$AGENT_BROWSER_SESSION"; elif [[ $2 == gone ]]; then echo '{"success":false,"error":"session not found"}'; exit 4; else [[ $2 != "$AGENT_BROWSER_SESSION" ]] || /bin/sleep 0.1; echo '{"data":{"enabled":true,"port":32456,"connected":true,"screencasting":true}}'; fi`, nil},
+		{name: "missing", want: runtime.ErrBrowserUnavailable},
+		{name: "permission", reply: browserCLIReply{Code: 126}, want: runtime.ErrBrowserNotExecutable},
+		{name: "bad_json", reply: browserCLIReply{Output: "{"}, want: runtime.ErrUnsupportedBrowserResponse},
+		{name: "schema", reply: browserCLIReply{Output: "{}"}, want: runtime.ErrUnsupportedBrowserResponse},
+		{name: "failure", reply: browserCLIReply{Code: 3}, want: runtime.ErrBrowserCommandFailed},
+		{name: "timeout", reply: browserCLIReply{Delay: 20 * time.Second}, want: runtime.ErrBrowserOperationTimedOut},
+		{name: "status_bad_json", status: browserCLIReply{Output: "{"}, want: runtime.ErrUnsupportedBrowserResponse},
+		{name: "status_failure", status: browserCLIReply{Code: 3}, want: runtime.ErrBrowserCommandFailed},
+		{name: "status_timeout", status: browserCLIReply{Delay: 20 * time.Second}, want: runtime.ErrBrowserOperationTimedOut},
+		{name: "empty", reply: browserCLIReply{Output: `{"data":{"sessions":[]}}`}},
+		{name: "sessions"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newBrowserFixture(t)
-			if tt.script != "" {
-				f.installCLI(t, tt.script)
-			}
-			if tt.name == "permission" {
-				if err := os.Chmod(filepath.Join(f.root, "agent-browser"), 0600); err != nil {
-					t.Fatal(err)
+			if tt.name != "missing" {
+				replies := map[string]browserCLIReply{"default": tt.reply}
+				if strings.HasPrefix(tt.name, "status_") {
+					replies["list"] = browserCLIReply{Output: `{"data":{"sessions":["ok"]}}`}
+					replies["status"] = tt.status
 				}
+				if tt.name == "sessions" {
+					replies["list"] = browserCLIReply{Output: fmt.Sprintf(`{"data":{"sessions":["%s","-skip","gone","custom"]}}`, f.id.GetBrowserSessionName())}
+					replies["status"] = browserCLIReply{Output: `{"data":{"enabled":true,"port":32456,"connected":true,"screencasting":true}}`}
+					replies["gone"] = browserCLIReply{Output: `{"success":false,"error":"session not found"}`, Code: 4}
+				}
+				f.installCLI(t, replies)
 			}
 			ctx := t.Context()
 			if strings.HasSuffix(tt.name, "timeout") {
@@ -155,7 +229,7 @@ func TestBrowserDiscovery(t *testing.T) {
 	t.Run("executor", func(t *testing.T) {
 		remote := executor.NewSSHExecutor(executor.NewSSHExecutorOpt(&defs.ExecutorDefinition{ID: "remote", Kind: defs.ExecutorKindSSH, Description: "test", WorkspaceDirectory: "/tmp"}, "test@127.0.0.1:1", ""))
 		f := newBrowserFixture(t, remote, newVirtualExecutor("scratch", "virtual", "/scratch"))
-		f.installCLI(t, "exit 1")
+		f.installCLI(t, map[string]browserCLIReply{"default": {Code: 1}})
 		for _, tt := range []struct {
 			// id 是要查找的对话。
 			id defs.ConversationID
@@ -179,7 +253,7 @@ func TestBrowserDiscovery(t *testing.T) {
 func TestBrowserControl(t *testing.T) {
 	// 1. 非法参数不得启动 CLI。
 	f := newBrowserFixture(t)
-	f.installCLI(t, "exit 0")
+	f.installCLI(t, nil)
 	for _, action := range []runtime.BrowserAction{runtime.BrowserActionTabSelect, runtime.BrowserActionTabClose} {
 		for _, tabID := range []string{"", "0", "t0", "t01", "-t1", "t1;id"} {
 			if err := f.rt.ControlBrowser(t.Context(), &runtime.ControlBrowserParams{ConversationID: f.id, SessionName: "ok", Action: action, TabID: tabID}); err != runtime.ErrInvalidBrowserTabID {
@@ -267,7 +341,10 @@ func TestBrowserAttachFailures(t *testing.T) {
 	}{{"missing", 1, runtime.ErrBrowserSessionNotFound}, {"disabled", 1, runtime.ErrBrowserStreamUnavailable}, {"zero", 0, runtime.ErrBrowserStreamUnavailable}, {"high", 65536, runtime.ErrBrowserStreamUnavailable}, {"handshake", server.Listener.Addr().(*net.TCPAddr).Port, runtime.ErrBrowserStreamUnavailable}} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newBrowserFixture(t)
-			f.installCLI(t, fmt.Sprintf(`if [[ $1 == session ]]; then echo '{"data":{"sessions":["ok"]}}'; else echo '{"data":{"enabled":%t,"port":%d}}'; fi`, tt.name != "disabled", tt.port))
+			f.installCLI(t, map[string]browserCLIReply{
+				"list":   {Output: `{"data":{"sessions":["ok"]}}`},
+				"status": {Output: fmt.Sprintf(`{"data":{"enabled":%t,"port":%d}}`, tt.name != "disabled", tt.port)},
+			})
 			name := "ok"
 			if tt.name == "missing" {
 				name = "gone"
@@ -307,7 +384,10 @@ func TestBrowserStream(t *testing.T) {
 				connections <- conn
 			}))
 			defer server.Close()
-			f.installCLI(t, fmt.Sprintf(`if [[ $1 == session ]]; then echo '{"data":{"sessions":["ok"]}}'; elif [[ $3 == stream ]]; then echo '{"data":{"enabled":true,"port":%d}}'; fi`, server.Listener.Addr().(*net.TCPAddr).Port))
+			f.installCLI(t, map[string]browserCLIReply{
+				"list":   {Output: `{"data":{"sessions":["ok"]}}`},
+				"status": {Output: fmt.Sprintf(`{"data":{"enabled":true,"port":%d}}`, server.Listener.Addr().(*net.TCPAddr).Port)},
+			})
 			p := &runtime.AttachBrowserParams{ConversationID: f.id, SessionName: "ok"}
 			config := `{"type":"config","maxFps":30,"pacing":"push"}`
 			opening := scenario == "open" || scenario == "high_quality"
@@ -396,22 +476,22 @@ func TestBrowserStream(t *testing.T) {
 					t.Fatal(err)
 				}
 				for _, tc := range []struct {
-					name    string
-					x, y    int
-					command string
-					want    error
+					name  string
+					x, y  int
+					reply browserCLIReply
+					want  error
 				}{
-					{"negative", -1, 0, "", runtime.ErrInvalidBrowserCoordinates},
-					{"outside", 0, 8193, "", runtime.ErrInvalidBrowserCoordinates},
-					{"element", 0, 8192, `echo '{"data":{"result":{"url":"https://example.org/","selector":"button","viewport_width":1024,"viewport_height":8192,"rect":{"x":1.5}}}}'`, nil},
-					{"subframe", 9, 4, `echo '{"data":{"result":{"error":"subframe"}}}'`, runtime.ErrBrowserInSubframe},
-					{"empty", 5, 6, `echo '{"data":{"result":{"error":"not_found"}}}'`, runtime.ErrBrowserElementNotFound},
-					{"malformed", 5, 6, `echo '{"data":{}}'`, runtime.ErrUnsupportedBrowserResponse},
-					{"failure", 5, 6, "echo secret >&2; exit 1", runtime.ErrBrowserCommandFailed},
-					{"timeout", 5, 6, "exec /bin/sleep 30", runtime.ErrBrowserOperationTimedOut},
+					{"negative", -1, 0, browserCLIReply{}, runtime.ErrInvalidBrowserCoordinates},
+					{"outside", 0, 8193, browserCLIReply{}, runtime.ErrInvalidBrowserCoordinates},
+					{"element", 0, 8192, browserCLIReply{Output: `{"data":{"result":{"url":"https://example.org/","selector":"button","viewport_width":1024,"viewport_height":8192,"rect":{"x":1.5}}}}`}, nil},
+					{"subframe", 9, 4, browserCLIReply{Output: `{"data":{"result":{"error":"subframe"}}}`}, runtime.ErrBrowserInSubframe},
+					{"empty", 5, 6, browserCLIReply{Output: `{"data":{"result":{"error":"not_found"}}}`}, runtime.ErrBrowserElementNotFound},
+					{"malformed", 5, 6, browserCLIReply{Output: `{"data":{}}`}, runtime.ErrUnsupportedBrowserResponse},
+					{"failure", 5, 6, browserCLIReply{Code: 1}, runtime.ErrBrowserCommandFailed},
+					{"timeout", 5, 6, browserCLIReply{Delay: 30 * time.Second}, runtime.ErrBrowserOperationTimedOut},
 				} {
 					t.Run(tc.name, func(t *testing.T) {
-						f.installCLI(t, tc.command)
+						f.installCLI(t, map[string]browserCLIReply{"default": tc.reply})
 						before := f.getCalls(t)
 						pickCtx := ctx
 						if tc.name == "timeout" {

@@ -554,25 +554,6 @@ func (logs *logStorageImpl) streamFilePath(key streamKey) (string, error) {
 	return filepath.Join(logs.opt.RootDirectory, string(key.path), string(key.streamID)+".jsonl"), nil
 }
 
-// syncDirectory 打开目录执行 fsync 后关闭。
-func syncDirectory(path string) error {
-	// 1. 打开目录。
-	directory, err := os.Open(path)
-	if err != nil {
-		return fmt.Errorf("open log directory: %w", err)
-	}
-	// 2. 同步后关闭目录，将两次操作的错误合并返回。
-	syncErr := directory.Sync()
-	closeErr := directory.Close()
-	if syncErr != nil {
-		err = errors.Join(err, fmt.Errorf("sync log directory: %w", syncErr))
-	}
-	if closeErr != nil {
-		err = errors.Join(err, fmt.Errorf("close log directory: %w", closeErr))
-	}
-	return err
-}
-
 // writeAll 将全部内容写入指定 Writer。
 func writeAll(writer io.Writer, content []byte) error {
 	// 1. 循环写入剩余字节，遇到错误或零字节写入时返回错误。

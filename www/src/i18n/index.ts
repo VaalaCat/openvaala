@@ -1,5 +1,7 @@
+import { computed } from "nanostores"
 import {
   $appState,
+  $pendingAppPreferences,
   isOpenVaalaAppHost,
   setAppPreference,
   subscribeAppState,
@@ -34,10 +36,7 @@ export function resolveLanguage(
 
 i18n.on("languageChanged", (language) => {
   if (typeof document !== "undefined") document.documentElement.lang = language
-  if (isOpenVaalaAppHost()) {
-    void setAppPreference({ language }).catch(console.error)
-    return
-  }
+  if (isOpenVaalaAppHost()) return
   try {
     window.localStorage.setItem(preferenceKey, language)
   } catch {
@@ -72,3 +71,14 @@ export async function initializeI18n(): Promise<void> {
     if (language !== i18n.language) void i18n.changeLanguage(language)
   })
 }
+
+// 独立网页立即应用；App 内等宿主确认，再由订阅应用。
+export async function setLanguage(language: string) {
+  if (isOpenVaalaAppHost()) await setAppPreference({ language })
+  else await i18n.changeLanguage(language)
+}
+
+export const $languagePreferencePending = computed(
+  $pendingAppPreferences,
+  (pending) => pending.has("language")
+)

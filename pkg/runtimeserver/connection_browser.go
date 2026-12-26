@@ -35,21 +35,26 @@ func handleBrowserControl(ctx context.Context, c *serverConnection, p *runtime.C
 }
 
 // handleBrowserAttach 建立串流，在接入标识入队后启动事件转发。
-func handleBrowserAttach(_ context.Context, c *serverConnection, p *runtime.AttachBrowserParams) (*runtimeprotocol.BrowserAttachResult, error) {
-	// 1. 从本连接派生可独立取消的接入。
-	ctx, cancel := context.WithCancel(c.connectionCtx)
-	stream, err := c.runtime.AttachBrowser(ctx, p)
-	if err != nil {
-		cancel()
-		return nil, err
-	}
-	// 2. 登记本连接的接入，响应先于任何串流事件。
-	id := uuid.NewString()
-	c.nextBrowserStreamID++
-	a := &browserAttachment{stream: stream, streamID: c.nextBrowserStreamID, cancel: cancel, done: make(chan struct{})}
-	c.browserAttachments.Store(id, a)
-	c.startAfterResponse(func() { c.forwardBrowser(ctx, id, a) })
-	return &runtimeprotocol.BrowserAttachResult{AttachmentID: id, StreamID: a.streamID}, nil
+func handleBrowserAttach(_ context.Context, c *serverConnection, p *runtime.AttachBrowserParams) (any, error) {
+	// 1. 按请求顺序分配流号，连接上游时不占用请求循环。
+	c.nextStreamID++
+	streamID := c.nextStreamID
+	return deferredResponse(func() (any, error) {
+		ctx, cancel := context.WithCancel(c.connectionCtx)
+		stream, err := c.runtime.AttachBrowser(ctx, p)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		// 2. 响应先于该接入的任何事件入队。
+		id := uuid.NewString()
+		a := &browserAttachment{stream: stream, streamID: streamID, cancel: cancel, done: make(chan struct{})}
+		c.browserAttachments.Store(id, a)
+		return responseWithForwarder{
+			result:  &runtimeprotocol.BrowserAttachResult{AttachmentID: id, StreamID: streamID},
+			forward: func() { c.forwardBrowser(ctx, id, a) },
+		}, nil
+	}), nil
 }
 
 // handleBrowserPick 查找本连接的接入，在连接任务中等待元素拾取。

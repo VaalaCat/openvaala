@@ -68,7 +68,11 @@ export function CopyButton({
             />
           }
         >
-          {result && !failed ? <CheckIcon /> : <CopyIcon />}
+          {result && !failed ? (
+            <CheckIcon className="size-icon-secondary" />
+          ) : (
+            <CopyIcon className="size-icon-secondary" />
+          )}
         </TooltipTrigger>
         <TooltipContent className="text-caption">
           {label ?? t("common.actions.copy")}

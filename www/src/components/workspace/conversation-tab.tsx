@@ -27,7 +27,6 @@ import {
   SessionControls,
 } from "@/components/conversation/session-controls"
 import { useServerConnection } from "@/components/server-connection-provider"
-import { useIsMobile } from "@/hooks/use-mobile"
 import type { ConversationSync } from "@/lib/api/conversation-sync"
 import {
   ErrorCodeSessionNotFound,
@@ -77,7 +76,6 @@ export function ConversationTab({
   const sync = workspace.getConversationSync(tabID)
   if (!sync) throw new Error("conversation tab has no sync: " + tabID)
   const sessionID = tab.kind === "sub-agent" ? tab.sessionID : undefined
-  const isMobile = useIsMobile()
   const syncState = useStore(sync.$syncState)
   const hasInitialData = sync.hasInitialData()
   const isReady = syncState === "synced"
@@ -345,7 +343,7 @@ export function ConversationTab({
                         (command) => command.name === "btw"
                       )))
                     ? async (question) => {
-                        await workspace.openSideConversation(question, isMobile)
+                        await workspace.openSideConversation(question)
                       }
                     : undefined
                 }

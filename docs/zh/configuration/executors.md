@@ -79,6 +79,11 @@ workspace_directory: ~/notes
 - `ssh`：连接设置，只用于 `kind: ssh`：
   - `address`：`[user@]host[:port]`。用户名默认是你本机的用户名，端口默认 22。
   - `identity_file`：可选，Runtime 服务所在机器上的私钥。相对路径以这个 Executor 文件所在目录为基准；会展开 `~`。文件必须存在。
+- `desktop`：可选，`local` 或 `ssh` Executor 的 VNC 设置。内置 `local` Executor 改用 `config.yaml` 里的 `server.desktop`。
+  - `vnc_address`：从 Executor 所在机器看过去的 VNC server 地址，格式为 `主机:端口`。
+  - `vnc_password`：可选，VNC 密码，以明文保存。YAML 里的纯数字密码要加引号，例如 `"12345678"`。
+
+配置示例和用法见[连接桌面面板](../guides/computer-use.md#desktop-panel)。
 
 ## SSH Executor
 
@@ -92,6 +97,8 @@ workspace_directory: ~/notes
 **认证**只用公钥。OpenVaala 依次尝试：设置了 `identity_file` 就用它，然后是 ssh-agent（`SSH_AUTH_SOCK`）里的密钥，最后（只在没设置 `identity_file` 时）是 `~/.ssh/id_ed25519`、`~/.ssh/id_ecdsa` 和 `~/.ssh/id_rsa`。带口令的私钥没法直接从文件读取，请先加进 ssh-agent。
 
 **连接**在第一次使用时建立，之后保持连接。连接断开后，下一次工具调用会重新连上；断开那一刻正在运行的命令会以失败结束。如果 SSH Executor 是对话的默认 Executor，对话一打开就会连接，因为要从它上面读取 skill 和项目说明。
+
+**桌面**不要求配 VNC。没填 `desktop.vnc_address` 时，在 SSH 目标机器上为登录账号安装 `openvaala-envd`；填了地址就只走 VNC。见[连接桌面面板](../guides/computer-use.md#desktop-panel)。
 
 > [!WARNING]
 > 不校验主机密钥。只对你信任的主机和网络使用 SSH Executor。

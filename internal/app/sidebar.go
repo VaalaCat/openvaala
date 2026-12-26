@@ -58,10 +58,11 @@ func (d *Desktop) touchSidebarHeader() {
 		trigger := kit.GhostButton("").Label(title)
 		trigger.Children(func() {
 			t.TextRole(ui.Text(title), kit.TextNavTitle)
-			ui.Icon(kit.IconChevronDown).Style(s.Width(t.Metrics.IconRow), s.Height(t.Metrics.IconRow))
+			size := t.RowIcons().Chevron
+			ui.Icon(kit.IconChevronDown).Style(s.Width(size), s.Height(size))
 		})
 		d.sidebarDisplayMenu(trigger, d.t("archive.show"))
-	}, Trailing: []kit.IconAction{{Icon: kit.IconSearch, Label: d.t("search.conversations"), OnClick: d.openSidebarSearch}, {Icon: kit.IconSquarePen, Label: d.t("new.conversation"), OnClick: d.startNewConversation}}})
+	}, Trailing: []kit.IconAction{{Icon: kit.IconSearch, Label: d.t("search.conversations"), OnClick: d.openSidebarSearch}, {Icon: kit.IconSquarePen, Size: kit.IconButtonNav, Label: d.t("new.conversation"), OnClick: d.startNewConversation}}})
 }
 
 // sidebarEmptyView 在触控侧栏提示新对话入口。
@@ -365,6 +366,18 @@ func (d *Desktop) getSidebarConversation(server *serverConnection, id defs.Conve
 	if server == d.serverConnection && d.workspace.record.ID == id {
 		return d.workspace.record
 	}
+	if entry := d.getSidebarEntry(server, id); entry.Conversation.ID == id {
+		return entry.Conversation
+	}
+	if cached := server.runningLocations[id]; cached != nil {
+		return cached.conversation
+	}
+	return defs.Conversation{}
+}
+
+// getSidebarEntry 从该服已载入的各类列表页取对话条目，没有时返回零值。
+func (d *Desktop) getSidebarEntry(server *serverConnection, id defs.ConversationID) dao.ConversationListEntry {
+	// 1. 依次查时间页、搜索页和项目页。
 	pages := []*sidebarConversationPage{server.timePage, server.searchPage}
 	for _, page := range server.projectPages {
 		pages = append(pages, page)
@@ -375,14 +388,11 @@ func (d *Desktop) getSidebarConversation(server *serverConnection, id defs.Conve
 		}
 		for _, entry := range page.entries {
 			if entry.Conversation.ID == id {
-				return entry.Conversation
+				return entry
 			}
 		}
 	}
-	if cached := server.runningLocations[id]; cached != nil {
-		return cached.conversation
-	}
-	return defs.Conversation{}
+	return dao.ConversationListEntry{}
 }
 
 // handleSidebarRunning 更新一台服务器的运行列表，补查这一轮缺失的对话位置。
@@ -470,6 +480,8 @@ func (d *Desktop) sidebarProjectsView(minute func() time.Time) {
 	ui.ForStore(func() []sidebarProject { return projects.Get().groups }, id, func(project *ui.Store[sidebarProject]) {
 		group := project.Peek()
 		rowID := id(group)
+		expanded := ui.NewSignal(projects.Peek().expanded[rowID.projectKey])
+		ui.Watch(func() bool { return projects.Get().expanded[rowID.projectKey] }, func(open, _ bool) { expanded.Set(open) })
 		groupRow := ui.Column().Key(rowID).Style(s.Width(s.Fill), s.Gap(0))
 		groupRow.Style(s.MarginTop(func() float32 {
 			keys := projects.Get().keys
@@ -492,47 +504,98 @@ func (d *Desktop) sidebarProjectsView(minute func() time.Time) {
 				})
 			}
 			type projectHeaderDisplay struct {
-				open, running, hasConversations, hasPage bool
-				name, machine, order                     string
+				hasConversations, hasPage bool
+				name, machine, order      string
 			}
 			ui.DynamicOn(func() projectHeaderDisplay {
 				list := projects.Get()
 				listed := project.Get()
-				open := list.expanded[rowID.projectKey]
 				machine, _ := d.getSidebarProjectMachine(listed)
-				return projectHeaderDisplay{open, !open && d.isSidebarProjectRunning(listed), listed.project.HasConversations, listed.project.LatestUpdatedAt != 0, d.sidebarProjectName(listed), machine, strings.Join(list.keys, "\x00")}
+				return projectHeaderDisplay{listed.project.HasConversations, listed.project.LatestUpdatedAt != 0, d.sidebarProjectName(listed), machine, strings.Join(list.keys, "\x00")}
 			}, func(display projectHeaderDisplay) {
-				d.sidebarProjectHeader(project.Peek(), rowID, display.open, projects.Peek().keys)
+				d.sidebarProjectHeader(project.Peek(), rowID, expanded.Get, projects.Peek().keys)
 			})
 
-			// 3. 分页和正在阅读的补入项使用同一组对话键。
+			// 3. 收起时保留缓存页供退场，阅读行独立于折叠区域。
 			page := func() *sidebarConversationPage {
 				d.sidebarChanged.Get()
 				d.connectionChanged.Get()
-				if !projects.Get().expanded[rowID.projectKey] || project.Get().project.LatestUpdatedAt == 0 {
+				if project.Get().project.LatestUpdatedAt == 0 {
 					return nil
 				}
 				return group.server.projectPages[location]
 			}
-			ui.ForStore(func() []dao.ConversationListEntry {
+			type projectConversations struct {
+				before, reading, after []dao.ConversationListEntry
+			}
+			readingID := ui.NewMemo(func() defs.ConversationID {
 				d.navigationChanged.Get()
+				d.sidebarChanged.Get()
+				reading := d.workspace.record
+				if group.server == d.serverConnection && isSidebarConversationVisible(reading, d.sidebarSource) && getSidebarWorkLocation(reading) == location {
+					return reading.ID
+				}
+				return ""
+			})
+			// 展开时保持对话的挂载位置；收起时才切换需要保留的阅读行。
+			pinnedReading := ui.NewSignal(readingID.Peek())
+			type collapsedReading struct {
+				collapsed bool
+				id        defs.ConversationID
+			}
+			ui.Watch(func() collapsedReading {
+				if expanded.Get() {
+					return collapsedReading{}
+				}
+				return collapsedReading{collapsed: true, id: readingID.Get()}
+			}, func(reading, _ collapsedReading) {
+				if reading.collapsed {
+					pinnedReading.Set(reading.id)
+				}
+			})
+			conversations := ui.NewMemoFunc(func() projectConversations {
 				var entries []dao.ConversationListEntry
 				if listed := page(); listed != nil {
 					entries = listed.entries
 				}
-				reading := d.workspace.record
-				if group.server != d.serverConnection || reading.ID == "" || !isSidebarConversationVisible(reading, d.sidebarSource) || getSidebarWorkLocation(reading) != location || slices.ContainsFunc(entries, func(entry dao.ConversationListEntry) bool { return entry.Conversation.ID == reading.ID }) {
-					return entries
+				reading := readingID.Get()
+				if reading != "" && !slices.ContainsFunc(entries, func(entry dao.ConversationListEntry) bool { return entry.Conversation.ID == reading }) {
+					entry := dao.ConversationListEntry{Conversation: d.workspace.record, RootSession: d.workspace.getRootSessionTab().getSessionInfo().Session}
+					entries = append(slices.Clone(entries), entry)
 				}
-				entry := dao.ConversationListEntry{Conversation: reading, RootSession: d.workspace.getRootSessionTab().getSessionInfo().Session}
-				return append(slices.Clone(entries), entry)
-			}, func(entry dao.ConversationListEntry) defs.ConversationID { return entry.Conversation.ID }, func(entry *ui.Store[dao.ConversationListEntry]) {
-				d.conversationRowView(group.server, entry.Get, minute, true, "")
+				if pinned := pinnedReading.Get(); pinned != "" {
+					if idx := slices.IndexFunc(entries, func(entry dao.ConversationListEntry) bool { return entry.Conversation.ID == pinned }); idx >= 0 {
+						return projectConversations{entries[:idx], entries[idx : idx+1], entries[idx+1:]}
+					}
+				}
+				return projectConversations{before: entries}
+			}, nil)
+			rows := func(entries func() []dao.ConversationListEntry) {
+				ui.ForStore(entries, func(entry dao.ConversationListEntry) defs.ConversationID { return entry.Conversation.ID }, func(entry *ui.Store[dao.ConversationListEntry]) {
+					d.conversationRowView(group.server, entry.Get, minute, true, "")
+				})
+			}
+			footer := func() {
+				ui.Dynamic(func() {
+					if listed := page(); listed != nil && d.isSidebarQueryable(group.server) {
+						d.sidebarPageFooter(listed, d.sidebarProjectName(project.Get()), func(reset bool) { d.loadSidebarProjectPage(project.Peek(), reset) })
+					}
+				})
+			}
+			hasReading := func() bool { return len(conversations.Get().reading) != 0 }
+			kit.DisclosureBody(expanded, func() {
+				ui.Column().Style(s.Gap(0)).Children(func() {
+					rows(func() []dao.ConversationListEntry { return conversations.Get().before })
+					ui.Show(func() bool { return !hasReading() }, footer)
+				})
 			})
-			ui.Dynamic(func() {
-				if listed := page(); listed != nil && d.isSidebarQueryable(group.server) {
-					d.sidebarPageFooter(listed, d.sidebarProjectName(project.Get()), func(reset bool) { d.loadSidebarProjectPage(project.Peek(), reset) })
-				}
+			rows(func() []dao.ConversationListEntry { return conversations.Get().reading })
+			// 即使展开时没有阅读行，后半段也随前半段保持展开进度。
+			kit.DisclosureBody(expanded, func() {
+				ui.Column().Style(s.Gap(0)).Children(func() {
+					rows(func() []dao.ConversationListEntry { return conversations.Get().after })
+					ui.Show(hasReading, footer)
+				})
 			})
 		})
 	})
@@ -561,7 +624,7 @@ func (d *Desktop) getSidebarProjectMachine(group sidebarProject) (string, *ui.SV
 }
 
 // sidebarProjectHeader 绘制项目组头、机器和父目录，以及折叠、操作和拖动控件。
-func (d *Desktop) sidebarProjectHeader(group sidebarProject, rowID sidebarProjectRowID, expanded bool, keys []string) {
+func (d *Desktop) sidebarProjectHeader(group sidebarProject, rowID sidebarProjectRowID, expanded func() bool, keys []string) {
 	// 1. 取项目名，并按 Executor 选择机器名和图标。
 
 	t := kit.GetTheme()
@@ -569,10 +632,15 @@ func (d *Desktop) sidebarProjectHeader(group sidebarProject, rowID sidebarProjec
 	name := d.sidebarProjectName(group)
 	machine, machineIcon := d.getSidebarProjectMachine(group)
 	items := d.sidebarProjectMenu(group, keys)
+	showRunning := func() bool {
+		d.sidebarChanged.Get()
+		return !expanded() && d.isSidebarProjectRunning(group)
+	}
+	runningDot := func() { sidebarStatusDot(t.Colors.Accent, d.t("running")) }
 	var header ui.Element
 	// 组件形态选择：触控用分组行，桌面保留拖放排序与路径提示。
 	if d.isTouchPlatform() {
-		opt := kit.ListRowOpt{Group: true, Title: name, Expanded: expanded}
+		opt := kit.ListRowOpt{Group: true, Title: name, LiveExpanded: expanded, Trailing: func() { ui.Show(showRunning, runningDot) }}
 		if group.server.profileID != localServerID || location.ExecutorID != "" && location.ExecutorID != defs.LocalExecutorID {
 			opt.Description = machine
 		}
@@ -580,19 +648,13 @@ func (d *Desktop) sidebarProjectHeader(group sidebarProject, rowID sidebarProjec
 			items = append([]kit.MenuItem{{Title: location.Directory, Disabled: true}, {Separator: true}}, items...)
 			opt.Buttons = []kit.IconAction{{Icon: kit.IconPlus, Label: d.t("sidebar.project.new"), OnClick: func() { d.startProjectConversation(group.server, location) }}, {Icon: kit.IconEllipsis, Label: d.t("sidebar.project.actions"), Menu: items}}
 		}
-		if !expanded && d.isSidebarProjectRunning(group) {
-			opt.Trailing = func() { sidebarStatusDot(t.Colors.Accent, d.t("running")) }
-		}
 		header = kit.PanelListRow(opt).Key("project-header")
 	} else {
-		arrow := kit.IconChevronRight
-		if expanded {
-			arrow = kit.IconChevronDown
-		}
 		titleHeight, metadataHeight := t.Space(6), t.Space(4)
-		inset := t.Space(3)
+		inset, titleInset := t.RowInset(), t.Space(1)
+		actionLayout := t.RowActionLayout(t.Metrics.ControlHeight, titleInset, t.Metrics.Radius)
 
-		header = ui.ButtonBase().Key("project-header").Style(s.Width(s.Fill), s.Height(titleHeight+metadataHeight+t.Space(1)), s.Direction(s.Vertical), s.Gap(0), s.Padding(0, inset), s.Justify(s.Start), s.Align(s.Start)).Label(name).Expanded(expanded)
+		header = ui.ButtonBase().Key("project-header").Style(s.Width(s.Fill), s.Height(titleHeight+metadataHeight+t.Space(1)), s.Direction(s.Vertical), s.Gap(0), s.PaddingStart(inset), s.Justify(s.Start), s.Align(s.Start)).Label(name).Expanded(expanded)
 		dropTarget := false
 		if location.Directory != "" {
 			// 2. 只让真实项目的组头接受组头拖拽。
@@ -604,10 +666,12 @@ func (d *Desktop) sidebarProjectHeader(group sidebarProject, rowID sidebarProjec
 				}
 			})
 		}
-		kit.StyleListSectionHeader(header, titleHeight, false)
+		kit.StyleListSectionHeader(header, t.Metrics.ControlHeight, false)
 		header.Draw(func(p *ui.Painter, r ui.Rect) {
 			if dropTarget {
-				r.H = titleHeight
+				r.H = t.Metrics.ControlHeight
+				r.X += titleInset
+				r.W -= 2 * titleInset
 				p.Fill(r, t.Colors.HoverOverlay, t.Metrics.Radius)
 			}
 		})
@@ -615,20 +679,24 @@ func (d *Desktop) sidebarProjectHeader(group sidebarProject, rowID sidebarProjec
 		// 桌面原有行分别使用组名和元信息颜色。
 		header.Children(func() {
 			// 3. 标题行显示折叠箭头、项目名和操作；元信息在下一行使用整列宽度。
-			ui.Row().Style(s.Width(s.Fill), s.Height(titleHeight), s.NoShrink(true), s.Gap(0), s.Align(s.Start)).Children(func() {
+			titleEndInset := inset
+			if location.Directory != "" {
+				titleEndInset = actionLayout.EndInset
+			}
+			ui.Row().Style(s.Width(s.Fill), s.Height(titleHeight), s.PaddingEnd(titleEndInset), s.NoShrink(true), s.Gap(0), s.Align(s.Start)).Children(func() {
 				ui.Row().Style(s.Width(kit.IconSizeLarge), s.Height(t.Metrics.ControlHeight), s.NoShrink(true), s.Margin(0, t.Space(2), 0, 0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-					ui.Icon(arrow).Style(s.Width(kit.IconSizeLarge), s.Height(kit.IconSizeLarge), s.TextColor(t.Colors.TextMetadata))
+					kit.DisclosureChevron(expanded)
 				})
 				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Height(t.Metrics.CompactHeight), s.Margin(t.Space(1), 0, 0, 0), s.Gap(t.Space(2)), s.Align(s.Center)).Children(func() {
 					t.TextRole(ui.Text(name).Style(s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1), s.MinWidth(0)), kit.TextUI).Style(s.TextColor(t.Colors.TextSupporting))
-					if !expanded && d.isSidebarProjectRunning(group) {
-						sidebarStatusDot(t.Colors.Accent, d.t("running"))
-					}
+					ui.Show(showRunning, runningDot)
 				})
 				if location.Directory != "" {
 					ui.Row().Style(s.Height(t.Metrics.ControlHeight), s.NoShrink(true), s.Gap(t.Space(1)), s.Align(s.Center)).Children(func() {
 						newButton := kit.IconButtonWith(kit.IconPlus, d.t("sidebar.project.new"), kit.IconButtonOpt{Size: kit.IconButtonRow, Tooltip: d.t("sidebar.project.new")})
 						menuButton := kit.IconButtonWith(kit.IconEllipsis, d.t("sidebar.project.actions"), kit.IconButtonOpt{Size: kit.IconButtonRow, Tooltip: d.t("sidebar.project.actions")})
+						actionLayout.StyleButton(newButton)
+						actionLayout.StyleButton(menuButton)
 						kit.MenuButton(menuButton, items)
 						kit.RevealListRowActions(header, newButton, menuButton)
 						newButton.OnClick(func() {
@@ -640,7 +708,7 @@ func (d *Desktop) sidebarProjectHeader(group sidebarProject, rowID sidebarProjec
 			// 4. 机器名最多占文字区的一半，父目录占剩余空间。
 			parent := getSidebarProjectParent(location.Directory)
 			gap := t.Space(2)
-			ui.Row().Style(s.Width(s.Fill), s.Height(metadataHeight), s.NoShrink(true), s.PaddingStart(t.Space(6)), s.Gap(gap), s.Align(s.Center)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Height(metadataHeight), s.NoShrink(true), s.Padding(0, inset, 0, t.Space(6)), s.Gap(gap), s.Align(s.Center)).Children(func() {
 				ui.Icon(machineIcon).Style(s.Width(kit.IconSizeSmall), s.Height(kit.IconSizeSmall), s.NoShrink(true), s.TextColor(t.Colors.TextMetadata))
 				metadata := ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Height(metadataHeight), s.Gap(gap), s.Align(s.Center))
 				metadata.Children(func() {
@@ -666,14 +734,15 @@ func (d *Desktop) sidebarProjectHeader(group sidebarProject, rowID sidebarProjec
 	// 5. 处理组头菜单、提示和展开切换。
 	if location.Directory != "" {
 		kit.ContextMenu(header, items)
-		header.Tooltip(location.Directory)
+		kit.TooltipWith(header, kit.TooltipOpt{Text: location.Directory, Placement: ui.Placement{Side: ui.SideRight, Align: s.Start}})
 	}
 	header.OnClick(func() {
 		if d.preferences.ProjectExpanded == nil {
 			d.preferences.ProjectExpanded = make(map[string]bool)
 		}
-		d.preferences.ProjectExpanded[key] = !expanded
-		if !expanded && group.project.LatestUpdatedAt != 0 && group.server.projectPages[location] == nil {
+		open := !expanded()
+		d.preferences.ProjectExpanded[key] = open
+		if open && group.project.LatestUpdatedAt != 0 && group.server.projectPages[location] == nil {
 			d.loadSidebarProjectPage(group, true)
 		}
 		d.savePreferencesWithToast()
@@ -779,7 +848,7 @@ func (d *Desktop) conversationRowView(server *serverConnection, entry func() dao
 			case status.kind == "unread":
 				sidebarStatusDot(t.Colors.Accent, d.t("unread"))
 			case status.kind == "world":
-				ui.Icon(kit.IconMail).Style(s.Width(kit.IconSizeDefault), s.Height(kit.IconSizeDefault), s.TextColor(t.Colors.TextSecondary)).Label(d.t("sidebar.source.world"))
+				ui.Icon(kit.IconMail).Style(s.Width(kit.IconSizeSmall), s.Height(kit.IconSizeSmall), s.TextColor(t.Colors.TextSecondary)).Label(d.t("sidebar.source.world"))
 			case status.agentIcon != nil:
 				ui.Icon(status.agentIcon).Style(s.Width(kit.IconSizeDefault), s.Height(kit.IconSizeDefault), s.TextColor(t.Colors.TextSecondary)).Label(status.agentName)
 			}
@@ -814,6 +883,11 @@ func (d *Desktop) conversationRowView(server *serverConnection, entry func() dao
 		})
 		return
 	}
+	highlightInset, highlightRadius := float32(0), t.Metrics.PanelListRadius
+	if search {
+		highlightInset, highlightRadius = t.Metrics.RowHighlightInset, t.Metrics.Radius
+	}
+	actionLayout := t.RowActionLayout(t.Metrics.ControlHeight, highlightInset, highlightRadius)
 	row := sidebarListRow(selected.Get, search, false).Label(title).
 		Description(func() string { return strings.TrimSpace(searchProject + directoryLabel.Get() + "  " + timestamp.Get()) }).
 		Style(s.When(twoLines.Get, s.Height(sidebarRowHeight), s.Align(s.Stretch)))
@@ -828,6 +902,11 @@ func (d *Desktop) conversationRowView(server *serverConnection, entry func() dao
 	var open *ui.Signal[bool]
 	showActions := func() bool { return selected.Get() || hovered.Get() || row.FocusWithin() || open != nil && open.Get() }
 	hidden := func() bool { return !showActions() }
+	if search {
+		row.Style(s.When(showActions, s.PaddingEnd(actionLayout.EndInset)))
+	} else {
+		row.Style(s.PaddingEnd(actionLayout.EndInset))
+	}
 	var titleText ui.Element
 	drawTitle := func() {
 		titleText = t.TextRole(ui.Text(title).Style(s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.Shrink(1), s.MinWidth(0)), kit.TextUI).Style(s.TextColor(titleColor))
@@ -839,10 +918,11 @@ func (d *Desktop) conversationRowView(server *serverConnection, entry func() dao
 			trailing := ui.Row().Style(s.MinWidth(t.Metrics.ControlHeight), s.MaxWidth(s.Percent(50)), s.Height(t.Metrics.ControlHeight), s.NoShrink(true), s.Justify(s.End), s.Align(s.Center))
 			trailing.Children(func() {
 				ui.Show(func() bool { return timestamp.Get() != "" }, func() {
-					stamp := t.TextRole(ui.Text(timestamp).Style(s.SingleLine(true), s.Shrink(1), s.MinWidth(0)), kit.TextCaption).Style(s.TextColor(t.Colors.TextSecondary))
+					stamp := t.TextRole(ui.Text(timestamp).Style(s.SingleLine(true), s.Shrink(1), s.MinWidth(0), s.MarginEnd(t.RowInset()-actionLayout.EndInset)), kit.TextCaption).Style(s.TextColor(t.Colors.TextSecondary))
 					stamp.Style(s.When(showActions, s.Opacity(0))).PassThrough(showActions)
 				})
 				action := kit.IconButtonWith(kit.IconEllipsis, d.t("conversation.actions"), kit.IconButtonOpt{Size: kit.IconButtonRow, Tooltip: d.t("conversation.actions")}).Style(s.Position(s.Absolute), s.Right(0), s.Top((t.Metrics.ControlHeight-t.IconButtonStyle(kit.IconButtonRow).Target)/2))
+				actionLayout.StyleButton(action)
 				action.Style(s.When(hidden, s.Opacity(0))).PassThrough(hidden)
 				open = kit.MenuButton(action, items)
 			})
@@ -853,11 +933,12 @@ func (d *Desktop) conversationRowView(server *serverConnection, entry func() dao
 		}
 		actions := ui.Row().Style(s.NoShrink(true), s.Align(s.Center)).Children(func() {
 			action := kit.IconButtonWith(kit.IconEllipsis, d.t("conversation.actions"), kit.IconButtonOpt{Size: kit.IconButtonRow, Tooltip: d.t("conversation.actions")})
+			actionLayout.StyleButton(action)
 			open = kit.MenuButton(action, items)
 		})
 		actions.Style(s.When(hidden, s.Opacity(0))).PassThrough(hidden)
 		if search {
-			actions.Style(s.When(hidden, s.Position(s.Absolute), s.Right(t.Space(3))))
+			actions.Style(s.When(hidden, s.Position(s.Absolute), s.Right(actionLayout.EndInset)))
 		}
 	}
 	if isProjectRow || search {
@@ -866,7 +947,7 @@ func (d *Desktop) conversationRowView(server *serverConnection, entry func() dao
 		row.Children(func() {
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(0)).Children(func() {
 				sidebarRowColumns(ui.Row().Style(s.Height(t.Metrics.ControlHeight), s.When(twoLines.Get, s.Height(t.Space(7)))), statusIcon, primaryLine)
-				ui.Row().Hidden(func() bool { return !twoLines.Get() }).Style(s.Padding(0, 0, 0, t.Space(6)), s.Gap(t.Space(2)), s.Align(s.Center)).Children(func() {
+				ui.Row().Hidden(func() bool { return !twoLines.Get() }).Style(s.Padding(0, t.RowInset()-actionLayout.EndInset, 0, t.Space(6)), s.Gap(t.Space(2)), s.Align(s.Center)).Children(func() {
 					t.TextRole(ui.Text(directoryLabel).Style(s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.MinWidth(0)), kit.TextCaption).Style(s.TextColor(t.Colors.TextSecondary))
 					ui.Show(func() bool { return timestamp.Get() != "" }, func() {
 						t.TextRole(ui.Text(timestamp).Style(s.SingleLine(true), s.NoShrink(true)), kit.TextCaption).Style(s.TextColor(t.Colors.TextSecondary))
@@ -878,9 +959,13 @@ func (d *Desktop) conversationRowView(server *serverConnection, entry func() dao
 	d.handleMenuClosed(nil, kit.ContextMenu(row, items))
 	d.handleMenuClosed(nil, open)
 	// 4. 提示完整目录和被截断的标题，打开被选中的对话。
-	row.Tooltip(func() string {
+	placement := ui.Placement{}
+	if !search {
+		placement = ui.Placement{Side: ui.SideRight, Align: s.Start}
+	}
+	kit.TooltipWith(row, kit.TooltipOpt{Placement: placement, DynamicText: func() string {
 		return getConversationTooltip(title.Get(), directory.Get(), titleText.Truncated().Get())
-	})
+	}})
 	if searchProject != "" && selected.Peek() {
 		row.ScrollIntoView(ui.ScrollIntoViewOptions{})
 	}
@@ -903,7 +988,7 @@ func sidebarRowColumns(row ui.Element, icon, content func()) {
 // sidebarListRow 绘制侧栏列表项；搜索弹窗沿用紧凑圆角行。
 func sidebarListRow[V bool | func() bool](selected V, search, disabled bool) ui.Element {
 	t := kit.GetTheme()
-	row := ui.ButtonBase().Style(s.Width(s.Fill), s.Height(t.Metrics.ControlHeight), s.Padding(0, t.Space(3)), s.Justify(s.Start)).Disabled(disabled)
+	row := ui.ButtonBase().Style(s.Width(s.Fill), s.Height(t.Metrics.ControlHeight), s.Padding(0, t.RowInset()), s.Justify(s.Start)).Disabled(disabled)
 	if search {
 		kit.StyleSelectableRow(row, selected)
 	} else {
@@ -925,20 +1010,27 @@ func (d *Desktop) sidebarProjectMenu(group sidebarProject, keys []string) []kit.
 	// 1. 用同一次可见排序计算上下移目标；占用项目显示禁删原因。
 	key, name := group.key(), d.sidebarProjectName(group)
 	index := slices.Index(keys, key)
-	deleteLabel := d.t("delete")
+	deleteItem := kit.MenuItem{Title: d.t("delete"), Danger: !group.project.HasConversations, Disabled: group.project.HasConversations, OnSelect: func() {
+		d.confirm = confirmation{Kind: "delete-project", Server: group.server, Location: group.location(), Name: name}
+		d.confirmOpen = true
+		d.dialogsChanged.Notify()
+	}}
 	if group.project.HasConversations {
-		deleteLabel = d.t("sidebar.project.deleteUnavailable")
+		reason := d.t("sidebar.project.deleteUnavailable")
+		if d.isTouchPlatform() {
+			deleteItem.State = func() kit.MenuItemState { return kit.MenuItemState{Disabled: true, Description: reason} }
+		} else {
+			deleteItem.Tooltip = reason
+		}
 	}
 	return []kit.MenuItem{
 		{Title: d.t("rename"), OnSelect: func() {
 			d.confirm = confirmation{Kind: "rename-project", Server: group.server, Location: group.location(), Name: name}
 			d.renameText = name
 			d.confirmOpen = true
+			d.dialogsChanged.Notify()
 		}},
-		{Title: deleteLabel, Danger: true, Disabled: group.project.HasConversations, OnSelect: func() {
-			d.confirm = confirmation{Kind: "delete-project", Server: group.server, Location: group.location(), Name: name}
-			d.confirmOpen = true
-		}},
+		deleteItem,
 		{Separator: true},
 		{Title: d.t("sidebar.order.up"), Disabled: index <= 0, OnSelect: func() { d.moveSidebarProject(keys, key, index-1) }},
 		{Title: d.t("sidebar.order.down"), Disabled: index < 0 || index >= len(keys)-1, OnSelect: func() { d.moveSidebarProject(keys, key, index+1) }},

@@ -3,6 +3,7 @@ package app
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"math/big"
 	"reflect"
 	"regexp"
@@ -11,10 +12,8 @@ import (
 	"strings"
 
 	"github.com/VaalaCat/mygo-kit"
-	s "github.com/VaalaCat/mygo/style"
 	"github.com/VaalaCat/mygo/ui"
 	"github.com/VaalaCat/openvaala/pkg/defs"
-	"github.com/VaalaCat/openvaala/pkg/runtime"
 )
 
 // loadProviders 读取完整配置及默认模型，保留有修改的编辑原文。
@@ -24,6 +23,7 @@ func (d *Desktop) loadProviders() {
 		return
 	}
 	d.providerLoading = true
+	defaultRevision := d.defaultModelRevision
 	client := d.client
 	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 	d.tasks.Go(func() {
@@ -39,21 +39,31 @@ func (d *Desktop) loadProviders() {
 				return
 			}
 			d.providers = providers
-			d.defaultModel = defaultModel
+			if defaultRevision == d.defaultModelRevision && !d.defaultModelSaving && !d.providerSaving {
+				d.defaultModel = defaultModel
+			}
 			d.modelDefaults = defaults
 			if d.providerDraft != nil {
 				for _, provider := range providers {
 					if provider.ID == d.providerDraft.ID {
 						fresh := providerToDraft(provider)
 						fresh.EditingID = provider.ID
-						if defaultModel.ProviderID == provider.ID {
-							fresh.DefaultModelKey = defaultModel.ModelID
+						if d.defaultModel.ProviderID == provider.ID {
+							fresh.DefaultModelKey = d.defaultModel.ModelID
 						}
 						if d.isProviderDirty() {
 							if !reflect.DeepEqual(fresh, d.providerBaseline) {
 								d.showToast(kit.ToastOpt{Title: d.t("configuration.changed.externally.your.draft.is.preserved"), Kind: kit.ToastInfo})
 							}
 						} else {
+							if d.providerSubpage == "model" {
+								for _, m := range d.providerDraft.Models {
+									if m.Key == d.providerModelKey {
+										d.providerModelKey = m.Alias
+										break
+									}
+								}
+							}
 							d.providerDraft = fresh
 							d.providerBaseline = cloneProviderDraft(fresh)
 						}
@@ -64,151 +74,184 @@ func (d *Desktop) loadProviders() {
 	})
 }
 
-// providersView 绘制模型服务页：服务列表、服务目录、默认模型和编辑表单。
+// providersView 显示模型服务列表或当前编辑页。
 func (d *Desktop) providersView() {
-	// 1. 新增表单置顶，目录只在新增时读取。
-	creating := d.providerDraft != nil && d.providerDraft.EditingID == ""
-	if d.providerError != nil {
+	if d.providerError != nil && (d.providerDraft != nil || d.providers == nil || shouldShowLoadError(d.serverConnection, d.providerError)) {
 		d.errorMessageView(d.providerError)
+		if d.providerDraft == nil {
+			kit.FormRow(kit.FormRowOpt{Title: d.t("retry"), Action: d.loadProviders})
+		}
 	}
-	if creating {
-		d.providerFormView()
-	} else if len(d.providers) == 0 && d.providerError == nil && !d.providerLoading && d.providerDraft == nil {
-		kit.FieldMessage(kit.MessageDescription, d.t("providers.empty"))
+	if draft := d.providerDraft; draft != nil {
+		d.providerFormView(draft)
+		return
 	}
-	// 2. 服务列表：服务名、基础地址，行尾是默认标记、模型数量和协议徽标。
-	editingID := ""
-	if d.providerDraft != nil {
-		editingID = d.providerDraft.EditingID
-	}
-	kit.SettingSection(d.t("settings.providers"), func() {
+	kit.SettingSection(kit.SettingSectionOpt{}, func() {
 		for _, provider := range d.providers {
-			row := kit.ListRow(kit.ListRowOpt{Setting: true, Title: provider.ID, Description: provider.BaseURL, Selected: provider.ID == editingID, Trailing: func() {
+			kit.FormRow(kit.FormRowOpt{Title: provider.ID, Description: provider.BaseURL, Open: func() { d.openProvider(provider, provider.ID, "") }, Trailing: func() {
 				if d.defaultModel.ProviderID == provider.ID {
-					kit.Badge(d.t("default.badge"), kit.BadgeAccent)
+					kit.SettingValue(d.t("default.badge"))
 				}
-				kit.RowDescription(fmt.Sprintf(d.t("model.count"), len(provider.Models))).Style(s.SingleLine(true), s.Shrink(0))
-				kit.Badge(getProtocolLabel(provider.Protocol), kit.BadgeNeutral)
-			}}).Style(s.Width(s.Fill)).Label(provider.ID)
-			row.OnClick(func() {
-				d.openProvider(provider, provider.ID, "")
-				d.settingsChanged.Notify()
-			})
+				kit.SettingValue(fmt.Sprintf(d.t("model.count"), len(provider.Models)))
+			}}).Key(provider.ID)
 		}
-	}, func() {
-		if !creating {
-			kit.ToolButton(kit.IconPlus, d.t("add.provider"), false).Style(s.AlignSelf(s.Start)).Disabled(d.providerSaving).OnClick(func() {
-				d.openProvider(defs.ProviderConfig{Protocol: "openai_chat"}, "", "")
-				d.settingsChanged.Notify()
-			})
-		}
+		kit.FormRow(kit.FormRowOpt{Title: d.t("settings.add"), Open: func() { d.openProvider(defs.ProviderConfig{Protocol: "openai_chat"}, "", "") }, Disabled: func() bool { return d.providerSaving }})
 	})
-	// 3. 全局默认模型。
-	defaults := []string{}
+	var options []string
 	for _, provider := range d.providers {
-		for name := range provider.Models {
-			defaults = append(defaults, provider.ID+"/"+name)
+		for alias := range provider.Models {
+			options = append(options, provider.ID+"/"+alias)
 		}
 	}
-	slices.Sort(defaults)
-	if len(defaults) > 0 {
-		kit.SettingSection(d.t("default.model"), func() {
-			kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("global.default.model"), Description: "", Control: func() {
-				defaultModel := d.defaultModel.String()
-				d.settingSelectView("global-default", d.t("global.default.model"), &defaultModel, kit.SelectOpt{Options: selectOptions(defaults, defaults), Disabled: func() bool { d.connectionChanged.Get(); return d.client == nil || d.clientStopped || d.providerSaving }}).OnChange(func() {
-					d.setDefaultModel(defaultModel)
-				})
-			}})
+	slices.Sort(options)
+	if len(options) > 0 {
+		kit.SettingSection(kit.SettingSectionOpt{}, func() {
+			ref := d.defaultModel
+			if d.defaultModelSelection != (defs.ModelRef{}) {
+				ref = d.defaultModelSelection
+			}
+			selected := ui.NewSignal(ref.String())
+			kit.FormRow(kit.FormRowOpt{Title: d.t("default.model"), Select: selected, Choices: kit.SelectOpt{Options: selectOptions(options, options), Searchable: true}, Disabled: func() bool { d.connectionChanged.Get(); return d.client == nil || d.clientStopped }}).OnChange(func() { d.setDefaultModel(selected.Peek()) })
 		})
-	}
-	if d.providerDraft != nil && !creating {
-		d.providerFormView()
 	}
 }
 
-// setDefaultModel 保存全局默认模型。
+// setDefaultModel 记录最新的选择；同一时间只提交一次默认模型修改。
 func (d *Desktop) setDefaultModel(model string) {
-	ref, _ := defs.ParseModelRef(model)
+	ref, err := defs.ParseModelRef(model)
+	if err != nil || d.client == nil || d.clientStopped {
+		return
+	}
+	d.defaultModelSelection = ref
+	d.saveDefaultModelSelection()
+	d.settingsChanged.Notify()
+}
+
+// saveDefaultModelSelection 写入尚未保存的最新选择。
+func (d *Desktop) saveDefaultModelSelection() {
+	ref := d.defaultModelSelection
+	if d.defaultModelSaving || d.providerSaving || ref == (defs.ModelRef{}) {
+		return
+	}
+	if ref == d.defaultModel {
+		d.defaultModelSelection = defs.ModelRef{}
+		return
+	}
+	d.defaultModelSaving = true
+	d.defaultModelRevision++
 	client := d.client
 	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 	d.tasks.Go(func() {
 		result, err := client.SetDefaultModel(ctx, ref)
 		d.window.Update(func() {
-			defer d.settingsChanged.Notify()
-			d.handleDefaultModelSaved(server, foreground, ref, result, err)
+			if !d.isForegroundServerRequest(server, foreground) {
+				return
+			}
+			d.defaultModelSaving = false
+			if err == nil {
+				d.defaultModel = ref
+			}
+			if d.defaultModelSelection != ref {
+				d.saveDefaultModelSelection()
+			} else {
+				d.defaultModelSelection = defs.ModelRef{}
+				if err != nil {
+					d.showFailure(err)
+				} else {
+					d.showSuccess(d.t("default.model.saved"), "")
+					if len(result.PendingConversationIDs) > 0 {
+						d.showToast(kit.ToastOpt{Title: fmt.Sprintf(d.t("pending.conversations.apply.when.idle"), len(result.PendingConversationIDs)), Description: joinConversationIDs(result.PendingConversationIDs), Kind: kit.ToastInfo})
+					}
+				}
+			}
+			d.settingsChanged.Notify()
 		})
 	})
 }
 
-// handleDefaultModelSaved 更新发起保存的前台模型和通知。
-func (d *Desktop) handleDefaultModelSaved(server *serverConnection, foreground uint64, ref defs.ModelRef, result runtime.SetDefinitionsResult, err error) {
-	// 1. 切服前的结果不再更新前台。
-	if !d.isForegroundServerRequest(server, foreground) {
-		return
-	}
-	if err != nil {
-		d.showFailure(err)
-		return
-	}
-	d.defaultModel = ref
-	d.showSuccess(d.t("default.model.saved"), "")
-	if len(result.PendingConversationIDs) > 0 {
-		d.showToast(kit.ToastOpt{Title: fmt.Sprintf(d.t("pending.conversations.apply.when.idle"), len(result.PendingConversationIDs)), Description: joinConversationIDs(result.PendingConversationIDs), Kind: kit.ToastInfo})
-	}
-}
-
-// providerFormView 绘制服务编辑表单：基本信息、自定义端点、请求头、模型；应用和撤销在页头。
-func (d *Desktop) providerFormView() {
-	// 1. 基本信息：已有服务的 ID 不可改，只读显示。
-	draft := d.providerDraft
-	title := d.t("add.provider")
-	if draft.EditingID != "" {
-		title = draft.EditingID
-	}
+// providerFormView 绘制连接、模型和高级设置，子页直接编辑同一草稿。
+func (d *Desktop) providerFormView(draft *providerDraft) {
 	protocols := []string{"openai_chat", "openai_responses", "claude"}
-	protocolLabels := make([]string, len(protocols))
-	for index, protocol := range protocols {
-		protocolLabels[index] = getProtocolLabel(protocol)
+	labels := make([]string, len(protocols))
+	for i, p := range protocols {
+		labels[i] = getProtocolLabel(p)
 	}
-	kit.SettingSection(title, func() {
+	switch d.providerSubpage {
+	case "model":
+		for _, model := range draft.Models {
+			if model.Key == d.providerModelKey {
+				d.providerModelRows(model, protocols, labels)
+				return
+			}
+		}
+	case "add":
+		d.addProviderModelsView(draft)
+		return
+	case "endpoints":
+		kit.SettingSection(kit.SettingSectionOpt{}, func() {
+			for i, p := range protocols {
+				value := draft.Endpoints[p]
+				d.settingInputRow("provider-endpoint:"+p, labels[i], "", &value, settingInputOpt{Placeholder: d.t("provider.endpoint.default")}).OnChange(func() { draft.Endpoints[p] = value })
+			}
+		})
+		return
+	case "headers":
+		d.keyValueSection("", &draft.Headers, keyValueSectionOpt{addLabel: d.t("add.header"), addHint: d.t("headers.hint"), removeLabel: d.t("remove.header")})
+		return
+	}
+	if draft.EditingID == "" {
+		kit.SettingSection(kit.SettingSectionOpt{}, d.providerPresetView)
+	}
+	kit.SettingSection(kit.SettingSectionOpt{Title: d.t("executor.section.connection")}, func() {
 		if draft.EditingID == "" {
-			d.providerPresetView()
+			d.settingInputRow("provider-id", d.t("provider.id"), "", &draft.ID, settingInputOpt{Error: draft.IDError})
 		}
-		d.settingInputRow("provider-id", d.t("provider.id"), "", &draft.ID, settingInputOpt{ReadOnly: draft.EditingID != "", Error: draft.IDError})
-		kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("protocol"), Description: "", Control: func() {
-			protocol := ui.NewSignal(draft.Protocol)
-			control := kit.Select(protocol, kit.SelectOpt{
-				Options: selectOptions(protocols, protocolLabels), Label: d.t("protocol"), Bordered: true,
-			})
-
-			control.OnChange(func() { draft.Protocol = protocol.Peek(); d.settingsDraftChanged.Notify() })
-		}})
+		d.settingChoiceRow(d.t("protocol"), &draft.Protocol, kit.SelectOpt{Options: selectOptions(protocols, labels)})
 		d.settingInputRow("provider-base-url", d.t("provider.url"), "", &draft.BaseURL, settingInputOpt{Placeholder: "https://api.example.org/v1"})
-		d.settingInputRow("provider-api-key", d.t("provider.key"), "", &draft.APIKey, settingInputOpt{Password: true, Placeholder: "sk-…"})
+		d.settingInputRow("provider-api-key", d.t("provider.key"), "", &draft.APIKey, settingInputOpt{RevealPassword: true, Placeholder: d.t("settings.unset")})
 	})
-	// 2. 自定义端点：每个协议一行。
-	kit.SettingSection(d.t("provider.section.endpoints"), func() {
-		for index, protocol := range protocols {
-			value := draft.Endpoints[protocol]
-			d.settingInputRow("provider-endpoint:"+protocol, fmt.Sprintf(d.t("endpoint.label"), protocolLabels[index]), "", &value, settingInputOpt{Placeholder: d.t("provider.endpoint.default")}).OnChange(func() {
-				draft.Endpoints[protocol] = value
-			})
+	kit.SettingSection(kit.SettingSectionOpt{Title: d.t("provider.section.models")}, func() {
+		keys, labels := []string{""}, []string{d.t("keep.global.default")}
+		for _, model := range draft.Models {
+			upstream := model.UpstreamModel
+			if upstream == model.Alias {
+				upstream = ""
+			}
+			kit.FormRow(kit.FormRowOpt{Title: model.Alias, Description: upstream, Open: func() { d.providerModelKey = model.Key; d.openProviderSubpage("model") }, Trailing: func() {
+				ui.Show(func() bool { d.settingsDraftChanged.Get(); return draft.DefaultModelKey == model.Key }, func() { kit.SettingValue(d.t("default.badge")) })
+			}}).Key(model.Key)
+			keys, labels = append(keys, model.Key), append(labels, model.Alias)
 		}
+		kit.FormRow(kit.FormRowOpt{Title: d.t("add.model"), Open: func() { d.openProviderSubpage("add") }})
+		d.settingChoiceRow(d.t("default.model"), &draft.DefaultModelKey, kit.SelectOpt{Options: selectOptions(keys, labels)})
 	})
-	// 3. 请求头：一行一条，可添加和删除。
-	d.keyValueSection(d.t("provider.section.headers"), &draft.Headers, keyValueSectionOpt{
-		nameWidth: settingControlWidth, valueWidth: settingControlWidth, addLabel: d.t("add.header"),
-		addTitle: d.t("add.header"), addHint: d.t("headers.hint"), removeLabel: d.t("remove.header"),
+	kit.SettingSection(kit.SettingSectionOpt{Title: d.t("executor.section.advanced")}, func() {
+		var endpoints int
+		for _, v := range draft.Endpoints {
+			if strings.TrimSpace(v) != "" {
+				endpoints++
+			}
+		}
+		d.settingsSubpageRow(d.t("provider.section.endpoints"), d.settingsCount(endpoints, "settings.unset"), func() { d.openProviderSubpage("endpoints") })
+		d.settingsSubpageRow(d.t("provider.section.headers"), d.settingsCount(len(draft.Headers), "settings.unset"), func() { d.openProviderSubpage("headers") })
 	})
-	// 4. 模型：手填、拉取上游、目录模型和应用时的默认模型。
-	d.providerModelsView(draft, protocols, protocolLabels)
-	if d.providerBaseline != nil && d.providerBaseline.ID != "" {
-		kit.DangerButton(d.t("delete.provider")).Style(s.AlignSelf(s.Start)).Disabled(func() bool { d.settingsDraftChanged.Get(); return d.isProviderDirty() }).OnClick(func() {
-			d.confirm = confirmation{Kind: "delete-provider", ProviderID: d.providerBaseline.ID}
+	if draft.EditingID != "" {
+		d.settingsDeleteRow(d.isProviderDirty, func() {
+			d.confirm = confirmation{Kind: "delete-provider", ProviderID: draft.EditingID}
+			d.confirmError = nil
 			d.confirmOpen = true
 			d.dialogsChanged.Notify()
 		})
 	}
+}
+
+func (d *Desktop) openProviderSubpage(page string) {
+	d.providerSubpage = page
+	if page == "add" {
+		d.providerUpstreamQuery.Set("")
+		d.providerCatalogQuery.Set("")
+	}
+	d.settingsChanged.Notify()
 }
 
 // providerPresetView 在新增表单中显示可搜索的服务预设。
@@ -218,8 +261,8 @@ func (d *Desktop) providerPresetView() {
 	}
 	label := d.t("provider.preset")
 	if d.catalogError != nil {
-		kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: label, Description: d.catalogError.Error(), Control: func() {
-			kit.Button(d.t("retry")).OnClick(func() {
+		kit.FormRow(kit.FormRowOpt{Title: label, Description: d.catalogError.Error(), Trailing: func() {
+			kit.SettingButton(d.t("retry")).OnClick(func() {
 				d.catalogError = nil
 				d.loadCatalogProviders()
 				d.settingsChanged.Notify()
@@ -233,104 +276,134 @@ func (d *Desktop) providerPresetView() {
 		options = append(options, kit.SelectOption{Value: provider.ID, Label: provider.Name, Description: provider.ID})
 	}
 	selected := ui.NewSignal(d.selectedCatalog)
-	kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: label, Description: "", Control: func() {
-		control := kit.Select(selected, kit.SelectOpt{
-			Options: options, Label: label, Placeholder: d.t("provider.preset.placeholder"),
-			Disabled: func() bool { return len(options) == 0 || d.providerSaving }, Searchable: true, Bordered: true,
-		})
-
-		control.OnChange(func() {
-			for _, provider := range d.catalogProviders {
-				if provider.ID == selected.Peek() {
-					d.openProvider(defs.ProviderConfig{ID: provider.ID, Protocol: provider.Protocol, BaseURL: provider.BaseURL}, "", provider.ID)
-					break
-				}
+	kit.FormRow(kit.FormRowOpt{Title: label, Select: selected, Choices: kit.SelectOpt{
+		Options: options, Label: label, Placeholder: d.t("provider.preset.placeholder"),
+		Disabled: func() bool { return len(options) == 0 || d.providerSaving }, Searchable: true,
+	}}).OnChange(func() {
+		for _, provider := range d.catalogProviders {
+			if provider.ID == selected.Peek() {
+				d.openProvider(defs.ProviderConfig{ID: provider.ID, Protocol: provider.Protocol, BaseURL: provider.BaseURL}, "", provider.ID)
+				break
 			}
-			d.settingsChanged.Notify()
-		})
-	}})
-}
-
-// providerModelsView 绘制表单的模型部分：添加入口、目录模型选择、默认模型，以及每个模型一个小节。
-func (d *Desktop) providerModelsView(draft *providerDraft, protocols, protocolLabels []string) {
-	kit.SettingSection(d.t("provider.section.models"), func() {
-		kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindText, Title: d.t("add.model"), Description: d.t("model.ids.separated.by.spaces"), Control: func() {
-			d.settingsTextInput(&d.manualModel, kit.InputOpt{}).Label(d.t("upstream.model.id")).Style(s.Width(settingControlWidth))
-			kit.Button(d.t("add.model")).OnClick(func() {
-				addManualModels(draft, d.manualModel)
-				d.manualModel = ""
-				d.settingsChanged.Notify()
-			})
-		}})
-		kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("fetch.upstream.models"), Description: "", Control: func() {
-			kit.Button(d.t("fetch.upstream.models")).Disabled(d.client == nil || d.clientStopped || d.modelsFetching).OnClick(func() {
-				d.fetchProviderModels()
-				d.settingsChanged.Notify()
-			})
-		}})
-		if d.selectedCatalog != "" {
-			kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("catalog.models"), Description: "", Control: func() {
-				kit.Button(d.t("catalog.models")).OnClick(func() {
-					d.loadCatalogModels(d.selectedCatalog)
-					d.settingsChanged.Notify()
-				})
-			}})
 		}
-		defaultKeys := []string{""}
-		defaultLabels := []string{d.t("keep.global.default")}
-		for _, model := range draft.Models {
-			defaultKeys = append(defaultKeys, model.Key)
-			defaultLabels = append(defaultLabels, model.Alias)
-		}
-		kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("default.model.on.apply"), Description: "", Control: func() {
-			d.settingSelectView("provider-default-model", d.t("default.model.on.apply"), &draft.DefaultModelKey, kit.SelectOpt{Options: selectOptions(defaultKeys, defaultLabels)})
-		}})
+		d.settingsChanged.Notify()
 	})
-	if len(d.catalogModels) > 0 {
-		d.catalogModelsView(draft)
+}
+
+// addProviderModelsView 汇集手填、服务拉取和目录选择。
+func (d *Desktop) addProviderModelsView(draft *providerDraft) {
+	kit.SettingSection(kit.SettingSectionOpt{Title: d.t("model.add.manual")}, func() {
+		d.settingAddRow(d.t("upstream.model.id"), d.t("model.ids.comma.placeholder"), &d.manualModel, func() bool { return strings.TrimSpace(d.manualModel) == "" }, func() { addManualModels(draft, d.manualModel); d.manualModel = ""; d.backFromSettings() })
+	})
+	errText := ""
+	if d.providerFetchError != nil {
+		errText = d.providerFetchError.Error()
 	}
-	// 每行模型使用稳定 Key，显式 false 和空列表不等同继承。
-	for _, model := range draft.Models {
-		kit.SettingSection(model.Alias, func() { d.providerModelRows(model, protocols, protocolLabels) }).Key(model.Key)
+	kit.SettingSection(kit.SettingSectionOpt{Title: d.t("model.add.upstream")}, func() {
+		kit.FormRow(kit.FormRowOpt{Title: d.t("fetch.upstream.models"), Error: errText, Action: d.fetchProviderModels, Disabled: func() bool { return d.client == nil || d.clientStopped || d.modelsFetching }})
+		d.providerModelChoices(draft, d.fetchedModels, &d.providerUpstreamQuery, d.t("search.model"))
+	})
+	if d.selectedCatalog != "" {
+		kit.SettingSection(kit.SettingSectionOpt{Title: d.t("catalog.models")}, func() {
+			if d.catalogModels == nil {
+				kit.FormRow(kit.FormRowOpt{Title: d.t("retry"), Action: func() { d.loadCatalogModels(d.selectedCatalog) }})
+			}
+			d.providerModelChoices(draft, d.catalogModels, &d.providerCatalogQuery, d.t("search.catalog"))
+		})
 	}
 }
 
-// catalogModelsView 绘制可勾选的目录模型：搜索框加有最大高度的滚动列表。
-func (d *Desktop) catalogModelsView(draft *providerDraft) {
-	t := kit.GetTheme()
-	kit.SettingSection(d.t("catalog.models"), func() {
-		query := ui.NewSignal(d.providerModelSearch)
-		kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindText, Control: func() {
-			kit.SearchField(query, kit.SearchFieldOpt{Placeholder: d.t("search.catalog")}).OnChange(func() { d.providerModelSearch = query.Peek(); d.settingsDraftChanged.Notify() })
-		}})
-		keys := []string{}
-		for name := range d.catalogModels {
-			keys = append(keys, name)
+func (d *Desktop) providerModelChoices(draft *providerDraft, models map[string]*defs.ProviderModelConfig, query *ui.Signal[string], searchPlaceholder string) {
+	if len(models) == 0 {
+		return
+	}
+	kit.FormRow(kit.FormRowOpt{Text: query, Search: true, Input: kit.InputOpt{Placeholder: searchPlaceholder}})
+	keys := make([]string, 0, len(models))
+	for key := range models {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	ui.DynamicOn(func() string { return strings.ToLower(query.Get()) }, func(filter string) {
+		// 1. 同一名字前缀为一组，余项归入「其他」。
+		groups := make(map[string][]string)
+		var groupOrder []string
+		for _, name := range keys {
+			if !strings.Contains(strings.ToLower(name), filter) {
+				continue
+			}
+			group, _, ok := strings.Cut(name, "-")
+			if !ok {
+				group = ""
+			}
+			if groups[group] == nil {
+				groupOrder = append(groupOrder, group)
+			}
+			groups[group] = append(groups[group], name)
 		}
-		slices.Sort(keys)
-		ui.ScrollView().Style(s.MaxHeight(280)).Children(func() {
-			ui.Column().Style(s.Padding(t.Space(1), t.Space(3))).Children(func() {
-				ui.DynamicOn(func() string { d.settingsDraftChanged.Get(); return d.providerModelSearch }, func(query string) {
-					for _, name := range keys {
-						if query != "" && !strings.Contains(strings.ToLower(name), strings.ToLower(query)) {
-							continue
-						}
-						chosen := slices.ContainsFunc(draft.Models, func(model *providerModelDraft) bool { return model.Key == name })
-						checked := ui.NewSignal(chosen)
-						kit.Checkbox(checked, name).OnChange(func() { d.setCatalogModelChosen(draft, name, checked.Peek()); d.settingsChanged.Notify() })
+		var other []string
+		for _, group := range groupOrder {
+			if group == "" || len(groups[group]) < 2 {
+				other = append(other, groups[group]...)
+				delete(groups, group)
+			}
+		}
+		groupOrder = slices.DeleteFunc(groupOrder, func(g string) bool { return len(groups[g]) == 0 })
+		if len(other) > 0 {
+			slices.Sort(other)
+			groups[""] = other
+			groupOrder = append(groupOrder, "")
+		}
+		// 2. 全选和单项写回同一草稿，并同步目录和拉取结果中重复的模型。
+		for _, group := range groupOrder {
+			names := groups[group]
+			signals := make(map[string]*ui.Signal[bool], len(names))
+			all := ui.NewSignal(false)
+			var selected ui.Signal[int]
+			for _, name := range names {
+				signals[name] = ui.NewSignal(false)
+			}
+			ui.Effect(func() {
+				d.settingsDraftChanged.Get()
+				n := 0
+				for _, name := range names {
+					checked := slices.ContainsFunc(draft.Models, func(m *providerModelDraft) bool { return m.Key == name })
+					signals[name].Set(checked)
+					if checked {
+						n++
 					}
-				})
+				}
+				all.Set(n == len(names))
+				selected.Set(n)
 			})
-		})
+			selectAllLabel := d.t("model.select.other.all")
+			if group != "" {
+				selectAllLabel = fmt.Sprintf(d.t("model.select.all"), group)
+			}
+			kit.FormRow(kit.FormRowOpt{Title: selectAllLabel, Check: all, CheckMixed: func() bool { n := selected.Get(); return n > 0 && n < len(names) }}).OnChange(func() {
+				for _, name := range names {
+					if signals[name].Peek() != all.Peek() {
+						d.setCatalogModelChosen(draft, name, models[name], all.Peek())
+					}
+				}
+				d.settingsDraftChanged.Notify()
+			})
+			for _, name := range names {
+				checked := signals[name]
+				kit.FormRow(kit.FormRowOpt{Title: name, Check: checked}).OnChange(func() {
+					d.setCatalogModelChosen(draft, name, models[name], checked.Peek())
+					d.settingsDraftChanged.Notify()
+				})
+			}
+		}
 	})
 }
 
 // setCatalogModelChosen 勾选时把目录模型加进草稿（优先恢复刚移除的同名模型），取消时移除并保留以便恢复。
-func (d *Desktop) setCatalogModelChosen(draft *providerDraft, name string, chosen bool) {
+func (d *Desktop) setCatalogModelChosen(draft *providerDraft, name string, config *defs.ProviderModelConfig, chosen bool) {
 	if chosen {
 		model := draft.RemovedModels[name]
 		if model == nil {
-			model = modelToDraft(name, d.catalogModels[name])
+			model = modelToDraft(name, config)
 		}
 		delete(draft.RemovedModels, name)
 		draft.Models = append(draft.Models, model)
@@ -344,98 +417,149 @@ func (d *Desktop) setCatalogModelChosen(draft *providerDraft, name string, chose
 	draft.Models = slices.DeleteFunc(draft.Models, func(model *providerModelDraft) bool { return model.Key == name })
 }
 
-// providerModelRows 绘制一个模型小节的所有设置行。
-func (d *Desktop) providerModelRows(model *providerModelDraft, protocols, protocolLabels []string) {
-	// 1. 别名改动且还没有上游 ID 时，把旧别名记作上游 ID。
-	oldAlias := model.Alias
-	var upstreamChanged ui.Signal[struct{}]
-	d.settingInputRow("model-alias", d.t("alias"), "", &model.Alias, settingInputOpt{}).OnChange(func() {
-		if model.UpstreamModel == "" && strings.TrimSpace(model.Alias) != strings.TrimSpace(oldAlias) {
-			model.UpstreamModel = strings.TrimSpace(oldAlias)
-			upstreamChanged.Notify()
+// providerModelRows 编辑一个模型；继承与显式空列表分别保存。
+func (d *Desktop) providerModelRows(model *providerModelDraft, protocols, labels []string) {
+	kit.SettingSection(kit.SettingSectionOpt{Title: d.t("executor.section.basic")}, func() {
+		oldAlias := model.Alias
+		var upstreamChanged ui.Signal[struct{}]
+		d.settingInputRow("model-alias", d.t("alias"), "", &model.Alias, settingInputOpt{Error: model.Error}).OnChange(func() {
+			if model.UpstreamModel == "" && strings.TrimSpace(model.Alias) != strings.TrimSpace(oldAlias) {
+				model.UpstreamModel = strings.TrimSpace(oldAlias)
+				upstreamChanged.Notify()
+			}
+		})
+		ui.Dynamic(func() {
+			upstreamChanged.Get()
+			d.settingInputRow("model-upstream", d.t("upstream.id"), "", &model.UpstreamModel, settingInputOpt{})
+		})
+		d.settingInputRow("model-display", d.t("display.name"), "", &model.DisplayName, settingInputOpt{})
+		d.settingInputRow("model-description", d.t("model.description"), "", &model.Description, settingInputOpt{})
+		d.settingChoiceRow(d.t("protocol"), &model.Protocol, kit.SelectOpt{Options: selectOptions(append([]string{""}, protocols...), append([]string{d.modelInheritedLabel(getProtocolLabel(d.providerDraft.Protocol))}, labels...))})
+	})
+	kit.SettingSection(kit.SettingSectionOpt{Title: d.t("model.capacity")}, func() {
+		d.settingInputRow("model-context", d.t("context.window.k.m"), "", &model.ContextWindow, settingInputOpt{Placeholder: "128k"})
+		d.settingInputRow("model-output", d.t("max.output.k.m"), "", &model.MaxOutputTokens, settingInputOpt{Placeholder: "16k"})
+	})
+	kit.SettingSection(kit.SettingSectionOpt{Title: d.t("model.reasoning")}, func() {
+		thinking := d.t("settings.off")
+		if d.modelDefaults.Thinking {
+			thinking = d.t("settings.on")
 		}
+		d.settingChoiceRow(d.t("thinking"), &model.Thinking, kit.SelectOpt{Options: selectOptions([]string{"inherit", "true", "false"}, []string{d.modelInheritedLabel(thinking), d.t("thinking.enabled"), d.t("thinking.disabled")})})
+		inherit := d.modelInheritanceRow(d.t("model.reasoning.list"), strings.Join(d.modelDefaults.ReasoningEfforts, ", "), &model.InheritReasoning)
+		ui.Show(inherit, func() {
+			d.settingInputRow("model-efforts", d.t("model.reasoning.efforts"), "", &model.ReasoningEfforts, settingInputOpt{Placeholder: "low, medium, high"})
+		})
+		ui.DynamicOn(func() string {
+			d.settingsDraftChanged.Get()
+			if model.InheritReasoning {
+				return strings.Join(d.modelDefaults.ReasoningEfforts, ",")
+			}
+			return model.ReasoningEfforts
+		}, func(raw string) {
+			values := strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' })
+			if model.DefaultReasoningEffort != "" && !slices.Contains(values, model.DefaultReasoningEffort) {
+				values = append(values, model.DefaultReasoningEffort)
+			}
+			d.settingChoiceRow(d.t("default.reasoning.effort"), &model.DefaultReasoningEffort, kit.SelectOpt{Options: selectOptions(append([]string{""}, values...), append([]string{d.modelInheritedLabel(d.modelDefaults.DefaultReasoningEffort)}, values...))})
+		})
 	})
-	ui.Dynamic(func() {
-		upstreamChanged.Get()
-		d.settingInputRow("model-upstream", d.t("upstream.id"), "", &model.UpstreamModel, settingInputOpt{})
+	for _, group := range []struct {
+		title, label string
+		inherited    *bool
+		value        *string
+		options      []string
+	}{
+		{"model.input.capabilities", "model.input.types", &model.InheritInputs, &model.Inputs, []string{"text", "image", "audio", "video", "pdf"}},
+		{"model.merge.messages", "model.merge.messages", &model.InheritMerge, &model.MergeRoles, []string{"system", "user", "assistant", "tool"}},
+	} {
+		kit.SettingSection(kit.SettingSectionOpt{Title: d.t(group.title)}, func() {
+			inheritedValue := strings.Join(d.modelDefaults.MergeMessageRoles, ", ")
+			if inheritedValue == "" {
+				inheritedValue = d.t("model.merge.none")
+			}
+			if group.title == "model.input.capabilities" {
+				inputs := d.modelDefaults.Capabilities.Input
+				if len(inputs) == 0 {
+					inputs = []string{"text"}
+				}
+				inputLabels := make([]string, 0, len(inputs))
+				for _, input := range inputs {
+					if slices.Contains(group.options, input) {
+						input = d.t("model.input." + input)
+					}
+					inputLabels = append(inputLabels, input)
+				}
+				inheritedValue = strings.Join(inputLabels, ", ")
+			}
+			label := d.t(group.label)
+			if group.title == "model.merge.messages" {
+				label = d.t("model.merge.roles")
+			}
+			inherit := d.modelInheritanceRow(label, inheritedValue, group.inherited)
+			ui.Show(inherit, func() {
+				kit.FormRow(kit.FormRowOpt{Body: func() {
+					values := strings.FieldsFunc(*group.value, func(r rune) bool { return r == ',' || r == ' ' })
+					options := append([]string(nil), group.options...)
+					for _, v := range values {
+						if !slices.Contains(options, v) {
+							options = append(options, v)
+						}
+					}
+					signal := ui.NewSignal(strings.Join(values, ", "))
+					kit.SettingTags(options, func(i int) bool { return slices.Contains(strings.Split(signal.Get(), ", "), options[i]) }, func(i int) {
+						name := options[i]
+						cur := strings.FieldsFunc(signal.Peek(), func(r rune) bool { return r == ',' || r == ' ' })
+						if slices.Contains(cur, name) {
+							cur = slices.DeleteFunc(cur, func(v string) bool { return v == name })
+						} else {
+							cur = append(cur, name)
+						}
+						signal.Set(strings.Join(cur, ", "))
+						*group.value = strings.Join(cur, ", ")
+						d.settingsDraftChanged.Notify()
+					}, true)
+				}})
+			})
+		})
+	}
+	kit.SettingSection(kit.SettingSectionOpt{}, func() {
+		kit.FormRow(kit.FormRowOpt{Title: d.t("remove.model"), Danger: true, Action: func() { d.setCatalogModelChosen(d.providerDraft, model.Key, nil, false); d.backFromSettings() }})
 	})
-	d.settingInputRow("model-display", d.t("display.name"), "", &model.DisplayName, settingInputOpt{})
-	d.settingInputRow("model-description", d.t("model.description"), "", &model.Description, settingInputOpt{})
-	kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("protocol"), Description: "", Control: func() {
-		d.settingSelectView("model-protocol", d.t("protocol"), &model.Protocol, kit.SelectOpt{Options: selectOptions(append([]string{""}, protocols...), append([]string{d.t("inherit.provider.protocol")}, protocolLabels...))})
-	}})
-	d.settingInputRow("model-context", d.t("context.window.k.m"), "", &model.ContextWindow, settingInputOpt{})
-	d.settingInputRow("model-output", d.t("max.output.k.m"), "", &model.MaxOutputTokens, settingInputOpt{})
-	kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("thinking"), Description: "", Control: func() {
-		d.settingSelectView("thinking", d.t("thinking"), &model.Thinking, kit.SelectOpt{Options: selectOptions([]string{"inherit", "true", "false"}, []string{d.t("inherit.thinking"), d.t("thinking.enabled"), d.t("thinking.disabled")})})
-	}})
-	// 2. 继承开关：开启时使用全局设置，关闭后才出现对应的输入。
-	kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("inherit.reasoning.efforts"), Description: d.t("inherit.reasoning.efforts.hint"), Control: func() {
-		enabled := ui.NewSignal(model.InheritReasoning)
-		kit.Switch(enabled, "").OnChange(func() { model.InheritReasoning = enabled.Peek(); d.settingsChanged.Notify() }).Label(d.t("inherit.reasoning.efforts"))
-	}})
-	if !model.InheritReasoning {
-		d.settingInputRow("model-efforts", d.t("reasoning.efforts.comma.separated.blank.none"), "", &model.ReasoningEfforts, settingInputOpt{})
-	}
-	d.settingInputRow("model-default-effort", d.t("default.reasoning.effort"), "", &model.DefaultReasoningEffort, settingInputOpt{})
-	kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("inherit.input.types"), Description: d.t("inherit.input.types.hint"), Control: func() {
-		enabled := ui.NewSignal(model.InheritInputs)
-		kit.Switch(enabled, "").OnChange(func() { model.InheritInputs = enabled.Peek(); d.settingsChanged.Notify() }).Label(d.t("inherit.input.types"))
-	}})
-	if !model.InheritInputs {
-		d.settingInputRow("model-inputs", d.t("input.types.text.image.audio.video.pdf"), "", &model.Inputs, settingInputOpt{})
-	}
-	kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("inherit.merged.message.roles"), Description: d.t("inherit.merged.message.roles.hint"), Control: func() {
-		enabled := ui.NewSignal(model.InheritMerge)
-		kit.Switch(enabled, "").OnChange(func() { model.InheritMerge = enabled.Peek(); d.settingsChanged.Notify() }).Label(d.t("inherit.merged.message.roles"))
-	}})
-	if !model.InheritMerge {
-		d.settingInputRow("model-merge", d.t("merged.roles.blank.none"), "", &model.MergeRoles, settingInputOpt{})
-	}
-	// 3. 模型自己的校验错误在小节末尾，最后一行是移除。
-	if model.Error != "" {
-		t := kit.GetTheme()
-		ui.Column().Style(s.Padding(t.Space(2), t.Space(3))).Children(func() { kit.FieldMessage(kit.MessageError, model.Error) })
-	}
-	kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("remove.model"), Description: "", Control: func() {
-		kit.Button(d.t("remove.model")).OnClick(func() { d.setCatalogModelChosen(d.providerDraft, model.Key, false); d.settingsChanged.Notify() })
-	}})
 }
 
-// settingInputRow 绘制标题、输入框与校验消息。
-func (d *Desktop) settingInputRow(key, title, description string, value *string, opt settingInputOpt) ui.Element {
-	var input ui.Element
-	draw := func() {
-		input = d.settingsTextInput(value, kit.InputOpt{ReadOnly: opt.ReadOnly, Invalid: opt.Error != "", Placeholder: opt.Placeholder}).Password(opt.Password).OnSubmit(opt.OnSubmit).Label(title)
-		if opt.AutoFocus {
-			input.AutoFocus()
-		}
-		if opt.Error != "" {
-			kit.FieldMessage(kit.MessageError, opt.Error)
-		}
+func (d *Desktop) modelInheritedLabel(value string) string {
+	if value == "" {
+		return d.t("settings.inherit")
 	}
-	kit.FormRow(kit.FormRowOpt{Title: title, Description: description, Kind: kit.FormKindText, Control: draw}).Key(key)
-	return input
+	return fmt.Sprintf(d.t("settings.inherit.value"), value)
+}
+
+func (d *Desktop) modelInheritanceRow(title, inheritedValue string, inherit *bool) func() bool {
+	value := "inherit"
+	if !*inherit {
+		value = "custom"
+	}
+	signal := ui.NewSignal(value)
+	kit.FormRow(kit.FormRowOpt{Title: title, Select: signal, Choices: kit.SelectOpt{Options: selectOptions([]string{"inherit", "custom"}, []string{d.modelInheritedLabel(inheritedValue), d.t("settings.custom")})}}).OnChange(func() { *inherit = signal.Peek() == "inherit"; d.settingsDraftChanged.Notify() })
+	return func() bool { return signal.Get() == "custom" }
+}
+
+func (d *Desktop) settingInputRow(key, title, description string, value *string, opt settingInputOpt) ui.Element {
+	text := ui.NewSignal(*value)
+	return kit.FormRow(kit.FormRowOpt{Title: title, Description: description, Error: opt.Error, Text: text, RevealPassword: opt.RevealPassword, Input: kit.InputOpt{
+		ReadOnly: opt.ReadOnly, Placeholder: opt.Placeholder, Password: opt.Password, AutoFocus: opt.AutoFocus, OnSubmit: opt.OnSubmit,
+	}}).Key(key).OnChange(func() { *value = text.Peek(); d.settingsDraftChanged.Notify() })
+
 }
 
 // openProvider 切换模型服务编辑目标，有未保存原文时先确认放弃。
 func (d *Desktop) openProvider(provider defs.ProviderConfig, editingID, catalogID string) {
-	// 1. 保留完整待切换目标，取消确认不改当前编辑器。
-	if d.isProviderDirty() {
-		d.confirm = confirmation{Kind: "select-provider", Provider: provider, ProviderID: editingID, CatalogID: catalogID}
-		d.confirmError = nil
-		d.confirmOpen = true
-		d.dialogsChanged.Notify()
-		return
-	}
-	// 2. 建立本次字段草稿及默认模型的稳定行身份。
-	if editingID != "" {
-		d.providerBeforeAdd = nil
-	} else if d.providerBaseline != nil && d.providerBaseline.EditingID != "" {
-		d.providerBeforeAdd = d.providerBaseline
-	} else if d.providerBaseline == nil {
-		d.providerBeforeAdd = nil
-	}
+	d.providerSubpage, d.providerModelKey = "", ""
+	d.catalogModels, d.fetchedModels = nil, nil
+	d.providerFetchError = nil
+	d.manualModel = ""
+	defer d.settingsChanged.Notify()
 	d.providerDraft = providerToDraft(provider)
 	d.providerDraft.EditingID = editingID
 	if d.defaultModel.ProviderID == editingID && editingID != "" {
@@ -453,7 +577,7 @@ func (d *Desktop) openProvider(provider defs.ProviderConfig, editingID, catalogI
 // saveProvider 校验具体字段并提交整份 Provider。
 func (d *Desktop) saveProvider() {
 	tab := d.workspace.getRootSessionTab()
-	if d.client == nil || d.clientStopped {
+	if d.client == nil || d.clientStopped || d.providerSaving || d.defaultModelSaving {
 		return
 	}
 	// 1. 无效原文留在各自字段，服务端失败留在表单。
@@ -472,7 +596,7 @@ func (d *Desktop) saveProvider() {
 		d.providerError = err
 		return
 	}
-	defaultModel, err := getProviderDefaultModel(draft, d.defaultModel)
+	defaultModel, err := getProviderDefaultModel(draft, d.providerBaseline, d.defaultModel)
 	if err != nil {
 		d.providerError = err
 		return
@@ -490,6 +614,11 @@ func (d *Desktop) saveProvider() {
 				return
 			}
 			d.providerSaving = false
+			defer d.saveDefaultModelSelection()
+			if err == nil && defaultModel != (defs.ModelRef{}) {
+				d.defaultModel = defaultModel
+				d.defaultModelRevision++
+			}
 			if d.providerDraft != draft {
 				if err != nil {
 					d.showFailure(err)
@@ -503,7 +632,6 @@ func (d *Desktop) saveProvider() {
 			submitted.EditingID = provider.ID
 			draft.EditingID = provider.ID
 			d.providerBaseline = submitted
-			d.providerBeforeAdd = nil
 			detail := ""
 			if len(result.PendingConversationIDs) > 0 {
 				detail = fmt.Sprintf("%s: %s", fmt.Sprintf(d.t("pending.conversations.apply.when.idle"), len(result.PendingConversationIDs)), joinConversationIDs(result.PendingConversationIDs))
@@ -516,20 +644,35 @@ func (d *Desktop) saveProvider() {
 }
 
 // getProviderDefaultModel 按模型稳定行选择同次保存的默认引用。
-func getProviderDefaultModel(draft *providerDraft, existing defs.ModelRef) (defs.ModelRef, error) {
+func getProviderDefaultModel(draft, baseline *providerDraft, existing defs.ModelRef) (defs.ModelRef, error) {
 	// 1. 别名改变时使用该行的新别名，删除默认行要求选择替代模型。
-	if draft.DefaultModelKey != "" {
-		for _, model := range draft.Models {
-			if model.Key == draft.DefaultModelKey {
-				return defs.ModelRef{ProviderID: strings.TrimSpace(draft.ID), ModelID: strings.TrimSpace(model.Alias)}, nil
+	key := ""
+	if draft.DefaultModelKey != "" && (baseline == nil || draft.DefaultModelKey != baseline.DefaultModelKey) {
+		key = draft.DefaultModelKey
+	} else if existing.ProviderID == draft.ID {
+		key = existing.ModelID
+		if baseline != nil {
+			for _, model := range baseline.Models {
+				if strings.TrimSpace(model.Alias) == existing.ModelID {
+					key = model.Key
+					break
+				}
 			}
 		}
-		return defs.ModelRef{}, fmt.Errorf("select a replacement default model")
 	}
-	if existing.ProviderID == draft.ID && !slices.ContainsFunc(draft.Models, func(model *providerModelDraft) bool { return strings.TrimSpace(model.Alias) == existing.ModelID }) {
-		return defs.ModelRef{}, fmt.Errorf("select a replacement default model")
+	if key == "" {
+		return defs.ModelRef{}, nil
 	}
-	return defs.ModelRef{}, nil
+	for _, model := range draft.Models {
+		if model.Key == key {
+			ref := defs.ModelRef{ProviderID: strings.TrimSpace(draft.ID), ModelID: strings.TrimSpace(model.Alias)}
+			if ref == existing {
+				return defs.ModelRef{}, nil
+			}
+			return ref, nil
+		}
+	}
+	return defs.ModelRef{}, fmt.Errorf("select a replacement default model")
 }
 
 // isProviderDirty Provider 编辑草稿是否与已保存基线不同？
@@ -563,6 +706,7 @@ func modelToDraft(alias string, model *defs.ProviderModelConfig) *providerModelD
 		model = &defs.ProviderModelConfig{}
 	}
 	draft := &providerModelDraft{Key: alias, Alias: alias, UpstreamModel: model.UpstreamModel, DisplayName: model.DisplayName, Protocol: model.Protocol, Thinking: "inherit", InheritReasoning: model.ReasoningEfforts == nil, InheritInputs: model.Capabilities.Input == nil, InheritMerge: model.MergeMessageRoles == nil, ReasoningEfforts: strings.Join(model.ReasoningEfforts, ", "), DefaultReasoningEffort: model.DefaultReasoningEffort, Inputs: strings.Join(model.Capabilities.Input, ", "), MergeRoles: strings.Join(model.MergeMessageRoles, ", ")}
+	draft.original = *model
 	draft.Description = model.Description
 	draft.HarnessToolProfile = model.HarnessToolProfile
 	draft.ClearReasoningOnErrors = slices.Clone(model.ClearReasoningOnErrors)
@@ -675,7 +819,10 @@ func draftToProvider(draft *providerDraft, defaults defs.ModelDefaults) (defs.Pr
 			draftModel.Error = "max_output_tokens: " + err.Error()
 			return provider, err
 		}
-		model := &defs.ProviderModelConfig{Protocol: draftModel.Protocol, UpstreamModel: strings.TrimSpace(draftModel.UpstreamModel), DisplayName: draftModel.DisplayName, ContextWindow: context, MaxOutputTokens: output, DefaultReasoningEffort: draftModel.DefaultReasoningEffort}
+		model := new(draftModel.original)
+		model.Protocol, model.UpstreamModel, model.DisplayName = draftModel.Protocol, strings.TrimSpace(draftModel.UpstreamModel), draftModel.DisplayName
+		model.ContextWindow, model.MaxOutputTokens, model.DefaultReasoningEffort = context, output, draftModel.DefaultReasoningEffort
+		model.Thinking, model.ReasoningEfforts, model.Capabilities.Input, model.MergeMessageRoles = nil, nil, nil, nil
 		model.Description = draftModel.Description
 		model.HarnessToolProfile = draftModel.HarnessToolProfile
 		model.ClearReasoningOnErrors = slices.Clone(draftModel.ClearReasoningOnErrors)
@@ -815,10 +962,12 @@ func (d *Desktop) fetchProviderModels() {
 		return
 	}
 	draft := d.providerDraft
-	provider := defs.ProviderConfig{ID: draft.ID, Protocol: draft.Protocol, BaseURL: draft.BaseURL, APIKey: draft.APIKey, Endpoints: draft.Endpoints, Headers: keyValueMap(draft.Headers)}
+	provider := defs.ProviderConfig{ID: draft.ID, Protocol: draft.Protocol, BaseURL: draft.BaseURL, APIKey: draft.APIKey, Endpoints: maps.Clone(draft.Endpoints), Headers: keyValueMap(draft.Headers)}
 	client := d.client
 	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 	d.modelsFetching = true
+	d.providerFetchError = nil
+	d.settingsChanged.Notify()
 	d.tasks.Go(func() {
 		models, err := client.FetchProviderModels(ctx, provider)
 		d.window.Update(func() {
@@ -831,10 +980,10 @@ func (d *Desktop) fetchProviderModels() {
 				return
 			}
 			if err != nil {
-				d.showFailure(err)
+				d.providerFetchError = err
 				return
 			}
-			d.catalogModels = models
+			d.fetchedModels = models
 		})
 	})
 }

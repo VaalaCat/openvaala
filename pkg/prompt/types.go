@@ -7,6 +7,7 @@ type ExecutorEntry struct {
 	ID                 string
 	Description        string
 	WorkspaceDirectory string
+	Shell              string
 }
 
 // ── Agent 提示输入 ──

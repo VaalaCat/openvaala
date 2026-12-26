@@ -6,8 +6,8 @@ import tseslint from "typescript-eslint"
 import { defineConfig, globalIgnores } from "eslint/config"
 
 export default defineConfig([
-  // protocol.gen.ts 由 internal/protocolgen 生成
-  globalIgnores(["out", "src/lib/api/protocol.gen.ts"]),
+  // 排除协议和桌面 SDK 生成文件。
+  globalIgnores(["out", "src/lib/api/protocol.gen.ts", "src/generated/desktop/**"]),
   {
     files: ["**/*.{ts,tsx}"],
     extends: [

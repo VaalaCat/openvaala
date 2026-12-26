@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -821,7 +820,7 @@ func (a *agentImpl) loadMemoryIndexes(ctx context.Context) {
 		if indexPath == "project/MEMORY.md" {
 			project = memoryWorkspace.GetProjectName()
 		}
-		content, err := memoryWorkspace.ReadFile(ctx, filepath.Join(memoryWorkspace.GetRootDirectory(), indexPath), 0, maxMemoryIndexBytes+1)
+		content, err := memoryWorkspace.ReadFile(ctx, workspace.JoinPath(memoryWorkspace.GetPathStyle(), memoryWorkspace.GetRootDirectory(), indexPath), 0, maxMemoryIndexBytes+1)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}

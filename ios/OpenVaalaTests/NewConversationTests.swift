@@ -9,9 +9,9 @@ import Testing
 struct NewConversationTests {
     @Test(arguments: ["selected", "recent", "empty"])
     func workLocationUsesCurrentThenRecentThenRoot(_ source: String) {
-        let executors = [ExecutorDetails(id: "memory", kind: .memory),
-                         ExecutorDetails(id: "local", kind: .local, workspaceDirectory: "/root"),
-                         ExecutorDetails(id: "remote", kind: .ssh)]
+        let executors = [ExecutorDetails(id: "memory", kind: .memory, pathStyle: .posix),
+                         ExecutorDetails(id: "local", kind: .local, workspaceDirectory: "/root", pathStyle: .posix),
+                         ExecutorDetails(id: "remote", kind: .ssh, pathStyle: .posix)]
         let recent = ConversationListEntry(conversation: Conversation(id: "recent",
             executorSettings: .init(defaultExecutorID: "remote", workspaceDirectories: ["remote": "/remote/recent"]), rootSessionID: "root"),
             rootSession: Session(id: "root", conversationID: "recent", agentName: "default"))

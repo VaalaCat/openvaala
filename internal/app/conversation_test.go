@@ -13,6 +13,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
+	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -23,6 +24,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,9 +53,9 @@ func TestConversationStageMessageInset(t *testing.T) {
 				tab.items = append(tab.items, viewItem{Item: m.Item, Ordinal: m.Ordinal})
 			}
 			height := ui.NewSignal(float32(80))
-			var composer func()
+			var composer func(func() float32)
 			if test.input {
-				composer = func() { ui.Box().Label("Test composer").Style(s.Height(height)) }
+				composer = func(func() float32) { ui.Box().Label("Test composer").Style(s.Height(height)) }
 			}
 			var suppliedInset func() float32
 			const windowHeight = 440
@@ -169,6 +171,14 @@ type returningConversationClient struct {
 	requests []runtimeclient.ListItemsRequest
 }
 
+func (c *returningConversationClient) SubmitInput(ctx context.Context, req *runtimeclient.SubmitInputRequest) (defs.ItemID, error) {
+	if req.Mode == session.SessionInputModeSteer && draftText(req.Content) != "OK" {
+		c.operations <- "steer:" + string(req.ConversationID) + ":" + draftText(req.Content)
+		return "steered", nil
+	}
+	return c.workspaceReadingClient.SubmitInput(ctx, req)
+}
+
 func (c *returningConversationClient) ListItems(_ context.Context, req *runtimeclient.ListItemsRequest) (runtimeclient.ListItemsResult, error) {
 	c.requests = append(c.requests, *req)
 	var page runtimeclient.ListItemsResult
@@ -198,6 +208,158 @@ func (c *returningConversationClient) ListConversations(context.Context, *runtim
 	return runtimeclient.ListConversationsResult{Conversations: c.entries}, nil
 }
 
+// TestEnterConversationShowsLastQuestion 进入会话时把首页中最后一次提问放在消息区顶部，补读历史时内容只随滚动移动；首页没有提问时不留屏。
+func TestEnterConversationShowsLastQuestion(t *testing.T) {
+	ui.TakeTurn(t)
+	if err := registerFonts(); err != nil {
+		t.Fatal(err)
+	}
+	const question = "这是最后一次提问"
+	for _, tc := range []struct {
+		name       string
+		tools      int // 最后一轮的工具调用次数。
+		paragraphs int // 最后一轮回复的段落数。
+		pinned     bool
+		pageStart  bool // 提问是首页第一条，补读时位置不变。
+	}{
+		{name: "short-reply", tools: 5, paragraphs: 1, pinned: true},
+		{name: "long-reply", tools: 5, paragraphs: 40, pinned: true},
+		{name: "question-at-page-start", tools: 24, paragraphs: 1, pinned: true, pageStart: true},
+		{name: "question-before-first-page", tools: 60, paragraphs: 1},
+	} {
+		for _, touch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/touch=%t", tc.name, touch), func(t *testing.T) {
+				// 1. 历史由多个轮次组成，每轮的工具调用聚合成一行。
+				var history []runtimeprotocol.LoggedItem
+				add := func(item *defs.Item) {
+					item.ID = defs.ItemID(fmt.Sprint("item-", len(history)+1))
+					history = append(history, runtimeprotocol.LoggedItem{Ordinal: storage.Ordinal(len(history) + 1), Item: item})
+				}
+				addTurn := func(turn defs.TurnID, input, reply string, tools int) {
+					add(&defs.Item{TurnID: turn, Kind: defs.ItemMessage, Message: &defs.Message{From: &defs.Address{Kind: defs.IdentityUser}, Content: replaceDraftText(nil, input)}})
+					for i := range tools {
+						call := fmt.Sprintf("%s-%d", turn, i)
+						add(&defs.Item{TurnID: turn, ModelCallID: "tools", Kind: defs.ItemToolCall, ToolCall: &defs.ToolCall{CallID: call, Name: "read_file", Arguments: `{"path":"README.md"}`, Status: defs.ToolCallReady}})
+						add(&defs.Item{TurnID: turn, Kind: defs.ItemToolResult, ToolResult: &defs.ToolResult{CallID: call}})
+					}
+					add(&defs.Item{TurnID: turn, ModelCallID: "reply", Kind: defs.ItemMessage, Message: &defs.Message{Content: replaceDraftText(nil, reply)}})
+				}
+				for i := range 30 {
+					addTurn(defs.TurnID(fmt.Sprint("turn-", i)), fmt.Sprintf("较早提问 %d", i), fmt.Sprintf("较早回复 %d", i), 3)
+				}
+				addTurn("last", question, strings.Repeat("回复正文段落。\n\n", tc.paragraphs)+"回复到此结束", tc.tools)
+
+				// 2. 进入会话。
+				d := testDesktop()
+				d.ctx = t.Context()
+				d.serverConnection.ctx = d.ctx
+				d.mobilePlatform = new(touch)
+				d.preferences.Language, d.preferences.Workspace.Right.Open = "zh-CN", false
+				conv := defs.Conversation{ID: "A", RootSessionID: "root-A"}
+				client := &returningConversationClient{workspaceReadingClient: workspaceReadingClient{operations: make(chan string, 16)}, items: map[defs.ConversationID][]runtimeprotocol.LoggedItem{conv.ID: history}}
+				win := &testUpdateWindow{Window: &mygo.Window{}, updates: make(chan func(), 64)}
+				d.client, d.window = client, win
+				width, height := float32(1280), float32(820)
+				if touch {
+					width, height = 390, 844
+				}
+				tt := ui.NewTester(d.view, width, height)
+				defer tt.Close()
+				tt.SetLocale("zh-Hans")
+				settle := func() {
+					for range 40 {
+						d.tasks.Wait()
+						win.dispatch()
+						tt.Advance(16 * time.Millisecond)
+					}
+				}
+				settle()
+				d.openConversation(conv.ID, conv.RootSessionID, conv)
+				d.tasks.Wait()
+				seq := d.serverConnection.foregroundEvents.Load()
+				d.handleServerEvent(d.serverConnection, seq, &runtimeclient.ConversationSynced{OpenRequest: seq, ConversationID: conv.ID, Conversation: conv})
+				d.handleServerEvent(d.serverConnection, seq, &runtimeclient.SessionSynced{ConversationID: conv.ID, SessionID: conv.RootSessionID, HistorySource: "native"})
+				settle()
+				tab := d.getSelectedSessionTab()
+				if len(client.requests) != 1 {
+					t.Fatalf("进入时只读一页：%v", client.requests)
+				}
+				viewport := tab.messageViewport
+				center := viewport.Center()
+				// 触屏的拖动距离要足以触发短页下拉。
+				distance := float32(40)
+				if touch {
+					distance = 160
+				}
+				scrollUp := func() {
+					if touch {
+						tt.FingerDown(center)
+						tt.FingerMove(ui.Point{X: center.X, Y: center.Y + distance})
+						tt.Advance(160 * time.Millisecond)
+						tt.FingerUp(ui.Point{X: center.X, Y: center.Y + distance})
+					} else {
+						tt.Wheel(center, 0, -distance, false, 0)
+					}
+					settle()
+				}
+
+				// 3. 首页没有提问时不留屏，短页顶对齐，下拉或滚轮读上一页。
+				if !tc.pinned {
+					end, found := tt.Find("回复到此结束")
+					if tab.pinnedTurn != "" || !found || end.Y > center.Y {
+						t.Fatalf("首页没有提问的短页应顶对齐且不留屏：pinned=%q %v（找到=%t）", tab.pinnedTurn, end, found)
+					}
+					scrollUp()
+					if len(client.requests) != 2 {
+						t.Fatalf("短页没有读取上一页：%v", client.requests)
+					}
+					return
+				}
+				position, found := tt.Find(question)
+				if !found || position.Y < viewport.Y || position.Y > viewport.Y+60 {
+					t.Fatalf("进入后提问应在视口上方：%v，视口 %v", position, viewport)
+				}
+				if atEnd := tab.messageList.AtEnd(); atEnd != (tc.paragraphs == 1) {
+					t.Fatalf("进入后的末尾状态：%t", atEnd)
+				}
+
+				// 4. 逐次向上滚到补读出更早一页后再滚两次，可见内容每次只随滚动下移。
+				for step, loaded := 0, 0; loaded < 3; step++ {
+					if step == 200 {
+						t.Fatal("向上滚动没有补读历史")
+					}
+					var label string
+					var before ui.Rect
+					for _, text := range tt.Texts() {
+						if text != question && !strings.HasPrefix(text, "较早") && text != "回复到此结束" {
+							continue
+						}
+						if rect, ok := tt.Find(text); ok && rect.Y >= viewport.Y && rect.Y+rect.H+distance < viewport.Y+viewport.H {
+							label, before = text, rect
+							break
+						}
+					}
+					scrollUp()
+					if len(client.requests) > 1 {
+						loaded++
+					}
+					if label == "" {
+						continue
+					}
+					after, ok := tt.Find(label)
+					limit := distance
+					if tc.pageStart && loaded == 1 {
+						limit = 0
+					}
+					if !ok || after.Y < before.Y-1 || after.Y > before.Y+limit+1 {
+						t.Fatalf("第 %d 次上滚（读取 %d 页）内容跳动：%q %v → %v（找到=%t）", step+1, len(client.requests), label, before, after, ok)
+					}
+				}
+			})
+		}
+	}
+}
+
 // TestConversationSwitchKeepsReadingPosition 检查真实侧栏重订阅后恢复新提问、手动阅读位置或本轮长回复末尾。
 func TestConversationSwitchKeepsReadingPosition(t *testing.T) {
 	ui.TakeTurn(t)
@@ -206,15 +368,30 @@ func TestConversationSwitchKeepsReadingPosition(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name             string
+		firstOpen        string
+		steer            bool
 		readHistory      bool
 		longReply        bool
 		shiftTail        bool
 		newerQuestion    bool
+		remoteWhileAway  bool
 		receiptWhileAway bool
 	}{
+		{name: "first-streaming-short", firstOpen: "short"},
+		{name: "first-streaming-long", firstOpen: "long"},
+		{name: "first-waiting", firstOpen: "waiting"},
+		{name: "first-completed", firstOpen: "completed"},
+		{name: "remote-question-after-open", firstOpen: "remote"},
+		{name: "remote-question-after-first-pin", firstOpen: "short", newerQuestion: true},
+		{name: "remote-question-while-reading", firstOpen: "short", newerQuestion: true, readHistory: true},
+		{name: "local-steer-at-end", steer: true},
+		{name: "local-steer-while-reading", steer: true, readHistory: true},
 		{name: "waiting"},
 		{name: "reading-history", readHistory: true},
 		{name: "reading-history-after-tail-shifts", readHistory: true, shiftTail: true},
+		{name: "first-pin-read-then-remote-while-away", firstOpen: "short", readHistory: true, remoteWhileAway: true},
+		{name: "local-pin-read-then-remote-while-away", readHistory: true, remoteWhileAway: true},
+		{name: "first-pin-at-end-then-remote-while-away", firstOpen: "short", remoteWhileAway: true},
 		{name: "long-reply", longReply: true},
 		{name: "receipt-before-leaving-with-newer-question", newerQuestion: true},
 		{name: "receipt-while-away-with-newer-question", newerQuestion: true, receiptWhileAway: true},
@@ -273,7 +450,27 @@ func TestConversationSwitchKeepsReadingPosition(t *testing.T) {
 					tt.Advance(50 * time.Millisecond)
 				}
 			}
-			open := func(conv defs.Conversation, active defs.TurnID) {
+			readBack := func() {
+				p := ui.Point{X: 190, Y: 300}
+				tt.FingerDown(p)
+				p.Y += 240
+				tt.FingerMove(p)
+				tt.Advance(160 * time.Millisecond)
+				tt.FingerUp(p)
+				settle()
+				if d.getSelectedSessionTab().messageList.AtEnd() {
+					t.Fatal("上翻后应离开列表末尾")
+				}
+			}
+			setRunningTurn := func(turnID defs.TurnID) {
+				t.Helper()
+				seq := d.serverConnection.foregroundEvents.Load()
+				d.handleServerEvent(d.serverConnection, seq, &runtimeclient.SessionStatusChanged{ConversationID: convA.ID, Info: runtime.SessionRuntimeInfo{Session: defs.Session{ID: convA.RootSessionID, ConversationID: convA.ID}, ActiveTurnID: turnID}})
+				if got := d.getSelectedSessionTab().getRunningTurnID(); got != turnID {
+					t.Fatalf("运行轮次 = %q，期望 %q", got, turnID)
+				}
+			}
+			open := func(conv defs.Conversation, active defs.TurnID, streaming ...runtimeprotocol.StreamingItem) {
 				t.Helper()
 				previous := d.workspace.record.ID
 				tap(d.t("toggle.sidebar"))
@@ -292,7 +489,7 @@ func TestConversationSwitchKeepsReadingPosition(t *testing.T) {
 				seq := d.serverConnection.foregroundEvents.Load()
 				requests := len(client.requests)
 				d.handleServerEvent(d.serverConnection, seq, &runtimeclient.ConversationSynced{OpenRequest: seq, ConversationID: conv.ID, Conversation: conv, SessionInfos: []runtime.SessionRuntimeInfo{{Session: defs.Session{ID: conv.RootSessionID, ConversationID: conv.ID}, ActiveTurnID: active}}})
-				d.handleServerEvent(d.serverConnection, seq, &runtimeclient.SessionSynced{ConversationID: conv.ID, SessionID: conv.RootSessionID, HistorySource: "native"})
+				d.handleServerEvent(d.serverConnection, seq, &runtimeclient.SessionSynced{ConversationID: conv.ID, SessionID: conv.RootSessionID, HistorySource: "native", StreamingItems: streaming})
 				d.tasks.Wait()
 				win.dispatch()
 				tt.Frame()
@@ -303,8 +500,128 @@ func TestConversationSwitchKeepsReadingPosition(t *testing.T) {
 					t.Fatalf("切换应只读取一次最近 50 条：%v", client.requests[requests:])
 				}
 			}
-			// 1. 打开长历史，通过输入区发送 OK，接收提交回执与运行轮记录。
+			returnAfterRemoteQuestion := func(oldLabel string) {
+				t.Helper()
+				before, found := tt.Find(oldLabel)
+				if !found || d.getSelectedSessionTab().messageList.AtEnd() == tc.readHistory {
+					t.Fatalf("切走前未处于预期阅读位置：%v", before)
+				}
+				open(convB, "")
+				settle()
+				next := fingerMessage(123)
+				next.Item.TurnID = "newer"
+				next.Item.Message.From = &defs.Address{Kind: defs.IdentityUser}
+				next.Item.Message.Content = replaceDraftText(nil, "另一端发来的新问题")
+				client.items[convA.ID] = append(client.items[convA.ID], next)
+				open(convA, next.Item.TurnID)
+				settle()
+				tab := d.getSelectedSessionTab()
+				old, found := tt.Find(oldLabel)
+				newer, visible := tt.Find(d.t("message") + string(next.Item.ID))
+				atEnd := tab.messageList.AtEnd()
+				t.Logf("切回：旧提问 Y=%.1f → %.1f，新提问 Y=%.1f，到底=%t", before.Y, old.Y, newer.Y, atEnd)
+				if tc.readHistory {
+					if !found || math.Abs(float64(old.Y-before.Y)) > 1 || atEnd {
+						t.Errorf("切回后未恢复回看位置：%v → %v，到底=%t", before, old, atEnd)
+					}
+				} else if !visible || !tab.messageViewport.Contains(newer.Center()) || newer.Y < tab.messageViewport.Center().Y || !atEnd {
+					t.Errorf("从末尾切走后应继续跟底：%v，到底=%t", newer, atEnd)
+				}
+			}
+			// 1. 首次打开，区分历史中已存在的提问与打开后收到的提问。
 			tt.Advance(time.Second)
+			if tc.firstOpen != "" {
+				const questionText, replyEnd = "另一端发来的提问", "当前回复末行"
+				question := fingerMessage(121)
+				question.Item.TurnID = "pending"
+				question.Item.Message.From = &defs.Address{Kind: defs.IdentityUser}
+				question.Item.Message.Content = replaceDraftText(nil, questionText)
+				active := defs.TurnID("pending")
+				var streaming []runtimeprotocol.StreamingItem
+				if tc.firstOpen != "remote" {
+					client.items[convA.ID] = append(history, question)
+				}
+				switch tc.firstOpen {
+				case "short", "long", "completed":
+					reply := fingerMessage(122)
+					reply.Item.TurnID, reply.Item.ModelCallID = "pending", "reply-call"
+					text := replyEnd
+					if tc.firstOpen == "long" {
+						text = strings.Repeat("另一端已经输出了一段很长的内容。\n\n", 25) + text
+					}
+					reply.Item.Message.Content = replaceDraftText(nil, text)
+					if tc.firstOpen == "completed" {
+						active = ""
+						question.Item.TurnID, reply.Item.TurnID = "previous", "previous"
+						client.items[convA.ID] = append(client.items[convA.ID], reply)
+					} else {
+						streaming = append(streaming, runtimeprotocol.StreamingItem{Item: reply.Item})
+					}
+				case "remote":
+					active = ""
+				}
+				open(convA, active, streaming...)
+				settle()
+				if tc.firstOpen == "remote" {
+					setRunningTurn(question.Item.TurnID)
+					seq := d.serverConnection.foregroundEvents.Load()
+					d.handleServerEvent(d.serverConnection, seq, &runtimeclient.ItemsSaved{ConversationID: convA.ID, SessionID: convA.RootSessionID, TurnID: question.Item.TurnID, Items: []runtimeprotocol.LoggedItem{question}})
+					settle()
+				}
+				tab := d.getSelectedSessionTab()
+				viewport := tab.messageViewport
+				position, found := tt.Find(d.t("message") + string(question.Item.ID))
+				capture("settled")
+				t.Logf("提问 Y=%.1f，可见=%t，视口=%+v，到底=%t", position.Y, found && viewport.Contains(position.Center()), viewport, tab.messageList.AtEnd())
+				if tab.messageList.AtEnd() == (tc.firstOpen == "long") {
+					t.Errorf("首次打开后的末尾状态：%t", tab.messageList.AtEnd())
+				}
+				switch tc.firstOpen {
+				case "short", "waiting", "long", "completed":
+					if !found || position.Y < viewport.Y || position.Y > viewport.Y+60 {
+						t.Errorf("进入后提问应在视口上方：%v", position)
+					}
+				case "remote":
+					if !found || !viewport.Contains(position.Center()) || position.Y < viewport.Y+viewport.H/2 {
+						t.Errorf("新到的提问不应留屏：%v", position)
+					}
+				}
+				if tc.newerQuestion {
+					if tc.readHistory {
+						readBack()
+						position, _ = tt.Find(d.t("message") + string(question.Item.ID))
+					}
+					next := fingerMessage(123)
+					next.Item.TurnID = "newer"
+					next.Item.Message.From = &defs.Address{Kind: defs.IdentityUser}
+					next.Item.Message.Content = replaceDraftText(nil, "另一端发来的新问题")
+					setRunningTurn(next.Item.TurnID)
+					seq := d.serverConnection.foregroundEvents.Load()
+					d.handleServerEvent(d.serverConnection, seq, &runtimeclient.ItemsSaved{ConversationID: convA.ID, SessionID: convA.RootSessionID, TurnID: next.Item.TurnID, Items: []runtimeprotocol.LoggedItem{next}})
+					settle()
+					pos, ok := tt.Find(d.t("message") + string(next.Item.ID))
+					old, oldFound := tt.Find(d.t("message") + string(question.Item.ID))
+					atEnd := tab.messageList.AtEnd()
+					t.Logf("远端新提问 Y=%.1f，旧提问 Y=%.1f → %.1f，到底=%t", pos.Y, position.Y, old.Y, atEnd)
+					if tc.readHistory {
+						if !oldFound || math.Abs(float64(old.Y-position.Y)) > 1 || atEnd {
+							t.Errorf("收到远端新提问后丢失回看位置：%v → %v，到底=%t", position, old, atEnd)
+						}
+					} else if !ok || !viewport.Contains(pos.Center()) || pos.Y < viewport.Y+viewport.H/2 || !atEnd {
+						t.Errorf("首开留屏后收到的远端新问题不应留屏：%v", pos)
+					}
+				}
+				if tc.remoteWhileAway {
+					if tc.readHistory {
+						readBack()
+					}
+					// 流式回复在切出后保存，返回时从历史读到同一条记录。
+					client.items[convA.ID] = append(client.items[convA.ID], runtimeprotocol.LoggedItem{Ordinal: 122, Item: streaming[0].Item})
+					returnAfterRemoteQuestion(d.t("message") + string(question.Item.ID))
+				}
+				return
+			}
+			// 2. 通过输入区发送 OK，接收提交回执与运行轮记录。
 			open(convA, "")
 			settle()
 			d.tasks.Wait()
@@ -333,7 +650,7 @@ func TestConversationSwitchKeepsReadingPosition(t *testing.T) {
 			m.Item.Message.Content = replaceDraftText(nil, "OK")
 			seq := d.serverConnection.foregroundEvents.Load()
 			if !tc.newerQuestion {
-				d.handleServerEvent(d.serverConnection, seq, &runtimeclient.SessionStatusChanged{Info: runtime.SessionRuntimeInfo{Session: defs.Session{ID: convA.RootSessionID, ConversationID: convA.ID}, ActiveTurnID: "pending"}})
+				setRunningTurn("pending")
 				d.handleServerEvent(d.serverConnection, seq, &runtimeclient.ItemsSaved{ConversationID: convA.ID, SessionID: convA.RootSessionID, TurnID: "pending", Items: []runtimeprotocol.LoggedItem{m}})
 			}
 			client.items[convA.ID] = append(history, m)
@@ -346,13 +663,7 @@ func TestConversationSwitchKeepsReadingPosition(t *testing.T) {
 				t.Fatalf("发送后未将 OK 置顶：%v %v", question, tt.Texts())
 			}
 			if tc.readHistory {
-				p := ui.Point{X: 190, Y: 300}
-				tt.FingerDown(p)
-				p.Y += 240
-				tt.FingerMove(p)
-				tt.Advance(160 * time.Millisecond)
-				tt.FingerUp(p)
-				settle()
+				readBack()
 				question, ok = tt.Find("OK")
 				if !ok || question.Y < 320 {
 					t.Fatalf("没有上翻到更早的内容：%v %v", question, tt.Texts())
@@ -364,7 +675,41 @@ func TestConversationSwitchKeepsReadingPosition(t *testing.T) {
 				t.Fatal(tt.Texts())
 			}
 			capture("before")
-			// 2. 切到另一对话，在收到回填后检查首帧和稳定后的位置。
+			if tc.remoteWhileAway {
+				returnAfterRemoteQuestion(questionLabel)
+				return
+			}
+			if tc.steer {
+				// 在同一运行轮内提交插话，按回执和消息事件更新列表。
+				tab := d.getSelectedSessionTab()
+				const text = "本机发来的插话"
+				tab.composer.draft.Content = replaceDraftText(nil, text)
+				d.submitDraft(tab, draftKey{ConversationID: convA.ID}, session.SessionInputModeSteer)
+				d.tasks.Wait()
+				if len(client.operations) != 1 || <-client.operations != "steer:A:"+text {
+					t.Fatal("未提交插话")
+				}
+				win.dispatch()
+				next := fingerMessage(122)
+				next.Item.ID, next.Item.TurnID = "steered", m.Item.TurnID
+				next.Item.Message.From = m.Item.Message.From
+				next.Item.Message.Content = replaceDraftText(nil, text)
+				d.handleServerEvent(d.serverConnection, seq, &runtimeclient.ItemsSaved{ConversationID: convA.ID, SessionID: convA.RootSessionID, TurnID: next.Item.TurnID, Items: []runtimeprotocol.LoggedItem{next}})
+				settle()
+				old, oldFound := tt.Find(questionLabel)
+				pos, ok := tt.Find(d.t("message") + string(next.Item.ID))
+				atEnd := tab.messageList.AtEnd()
+				t.Logf("本机插话 Y=%.1f，旧提问 Y=%.1f → %.1f，到底=%t", pos.Y, bubble.Y, old.Y, atEnd)
+				if tc.readHistory {
+					if !oldFound || math.Abs(float64(old.Y-bubble.Y)) > 1 || atEnd {
+						t.Errorf("插话后丢失回看位置：%v → %v，到底=%t", bubble, old, atEnd)
+					}
+				} else if !ok || pos.Y < tab.messageViewport.Y || pos.Y > tab.messageViewport.Y+60 || !atEnd {
+					t.Errorf("在底部插话后应为新提问留屏：%v，到底=%t", pos, atEnd)
+				}
+				return
+			}
+			// 3. 切到另一对话，在收到回填后检查首帧和稳定后的位置。
 			open(convB, "")
 			settle()
 			if lateReceipt != nil {
@@ -453,7 +798,7 @@ func TestWorkLocationPopoverShadow(t *testing.T) {
 							d.newConversationWorkLocation(composer)
 						})
 					})
-				}, 480, 280)
+				}, 780, 420)
 				field, found := tester.Find(d.t("executor"))
 				if found != show {
 					t.Fatalf("work location executor visible=%t, want %t", found, show)
@@ -462,7 +807,7 @@ func TestWorkLocationPopoverShadow(t *testing.T) {
 					continue
 				}
 				frame := tester.Image()
-				x, y := int(field.X)-8, int(field.Y+field.H/2)
+				x, y := int(field.X)-33, int(field.Y+field.H/2)
 				if near, far := frame.RGBAAt(x, y), frame.RGBAAt(x-32, y); (near != far) != preset.shadow {
 					t.Fatalf("work location shadow=%t near form: %v vs %v, field=%v", preset.shadow, near, far, field)
 				}
@@ -610,8 +955,8 @@ func TestConversationRowStatusSlot(t *testing.T) {
 	}, 320, 80)
 	tester.SetLocale("en")
 	tester.SetPreferences(ui.Preferences{ReduceMotion: true})
-	if action, ok := tester.Find(d.t("conversation.actions")); !ok || math.Abs(float64(action.X+action.W-308)) > 1 || action.W != 20 || action.H != 20 {
-		t.Fatalf("conversation action must be 20 square, ending at x=308: %+v", action)
+	if action, ok := tester.Find(d.t("conversation.actions")); !ok || action.X+action.W != 316 || action.Y != 4 || action.W != 20 || action.H != 20 {
+		t.Fatalf("conversation action must be 20 square with 4pt top and end insets: %+v", action)
 	}
 	background := tester.Image()
 	baseline := image.NewRGBA(background.Bounds())
@@ -633,7 +978,7 @@ func TestConversationRowStatusSlot(t *testing.T) {
 	}{
 		{"running beats unread and world", defs.ConversationSourceWorld, true, true, d.t("running"), 16},
 		{"unread beats world", defs.ConversationSourceWorld, false, true, d.t("unread"), 6},
-		{"read world", defs.ConversationSourceWorld, false, false, d.t("sidebar.source.world"), 14},
+		{"read world", defs.ConversationSourceWorld, false, false, d.t("sidebar.source.world"), 12},
 		{"read local", defs.ConversationSourceLocal, false, false, "", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -751,22 +1096,89 @@ func TestConversationHeaderTitle(t *testing.T) {
 	}
 }
 
+type renameConversationClient struct {
+	runtimeclient.Client
+	titles []string
+}
+
+func (c *renameConversationClient) SetConversationTitle(_ context.Context, _ defs.ConversationID, title string) error {
+	c.titles = append(c.titles, title)
+	return nil
+}
+
+// TestConversationRenameWhileResizing 验证改变窗口高度时可在原输入框里继续改名。
+func TestConversationRenameWhileResizing(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		name     string
+		from, to float32
+		finish   ui.Key
+		want     []string
+	}{
+		{"缩小后提交", 360, 240, ui.KeyEnter, []string{"New title continued"}},
+		{"拉高后取消", 240, 360, ui.KeyEscape, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := sessionFooterFixture("root")
+			d.preferences.Style = "workbench"
+			d.workspace.record.Title = "Original title"
+			client := &renameConversationClient{}
+			d.client = client
+			d.window = &testUpdateWindow{updates: make(chan func(), 16)}
+			tt := ui.NewTester(d.view, 320, tc.from)
+			defer tt.Close()
+			tt.Advance(time.Second)
+			title, ok := tt.Find("Original title")
+			if !ok {
+				t.Fatal("没有可改名的对话标题")
+			}
+			at := ui.Point{X: title.X + title.W/2, Y: title.Y + title.H/2}
+			if tc.from < tc.to {
+				tt.PressButton(at, 0, 2)
+				tt.ReleaseButton(at, 0)
+			} else {
+				tt.ClickAt(at)
+			}
+			tt.Command("selectAll")
+			tt.Type("New title")
+			tt.Resize(320, tc.to)
+			tt.Advance(time.Second)
+			tt.Type(" continued")
+			d.tasks.Wait()
+			if state := tt.TextInputState(); !state.Active || state.Text != "New title continued" || len(client.titles) != 0 {
+				t.Fatalf("调整高度打断了改名：输入 %q，提交 %q", state.Text, client.titles)
+			}
+			tt.Key(0, tc.finish)
+			d.tasks.Wait()
+			if !slices.Equal(client.titles, tc.want) {
+				t.Fatalf("改名提交 %q，期望 %q", client.titles, tc.want)
+			}
+		})
+	}
+}
+
 // assertSidebarTextRendering 将实际字形与指定字号和字重的参考字形比较。
 func assertSidebarTextRendering(t *testing.T, frame *image.RGBA, top, rowHeight, left int, text, font string, color s.Color, size, lineHeight float32, weight int) {
 	t.Helper()
 	// 1. 在原位置绘制参考字形，使用实际行背景。
 	bg := frame.RGBAAt(left-3, top+rowHeight/2)
-	want := ui.NewTester(func() {
+	ref := ui.NewTester(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.RGB(bg.R, bg.G, bg.B)), s.Padding(float32(top), 0, 0, 0)).Children(func() {
 			ui.Row().Style(s.Height(float32(rowHeight)), s.Align(s.Center), s.Padding(0, 0, 0, float32(left))).Children(func() {
 				ui.Text(text).Style(s.SingleLine(true), s.Font(font), s.FontSize(size), s.FixedLineHeight(lineHeight), s.FontWeight(s.Weight(weight)), s.TextColor(color))
 			})
 		})
-	}, float32(frame.Bounds().Dx()), float32(frame.Bounds().Dy())).Image()
-	// 2. 比较文字起点和前部字形，不把同行的后续信息算入。
+	}, float32(frame.Bounds().Dx()), float32(frame.Bounds().Dy()))
+	defer ref.Close()
+	want := ref.Image()
+	// 2. 比较整行高度的前部字形；空白处允许横贯整行的底边分隔线。
 	for y := top; y < top+rowHeight; y++ {
 		for x := left - 2; x < left+56; x++ {
-			if frame.RGBAAt(x, y) != want.RGBAAt(x, y) {
+			pixel := want.RGBAAt(x, y)
+			if pixel == bg && y == top+rowHeight-1 {
+				pixel = frame.RGBAAt(left-3, y)
+			}
+			if frame.RGBAAt(x, y) != pixel {
 				t.Fatalf("%q must start at x=%d and render at %.0f px, weight %d, pixel differs at (%d,%d)", text, left, size, weight, x, y)
 			}
 		}
@@ -800,8 +1212,77 @@ func TestSidebarLoadingHint(t *testing.T) {
 				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() { d.sidebarView() })
 			}, 320, 600)
 			tester.SetLocale("zh-Hans")
-			if tester.HasText("加载中…") != tt.want {
+			if _, visible := tester.Find(d.t("loading")); visible != tt.want {
 				t.Fatalf("loading hint = %v, texts %q", !tt.want, tester.Texts())
+			}
+		})
+	}
+}
+
+// TestSessionActionsStatus 验证外部绑定和转出通知更新已显示的子会话操作。
+func TestSessionActionsStatus(t *testing.T) {
+	ui.TakeTurn(t)
+	d := testDesktop()
+	openIdleConversation(d, "")
+	w := d.workspace
+	tab := newSessionTab(w, "child", 0)
+	w.selectedPane.tabs = append(w.selectedPane.tabs, tab)
+	child := defs.Session{ID: tab.sessionID, ParentSessionID: w.record.RootSessionID, ConversationID: w.record.ID, AgentName: "helper"}
+	w.sessionInfos = append(w.sessionInfos, runtime.SessionRuntimeInfo{Session: child})
+	tester := ui.NewTester(func() { d.applyAppearance(); d.sessionTabActions(tab) }, 600, 400)
+	defer tester.Close()
+	for _, tc := range []struct {
+		name               string
+		external, detached bool
+	}{{"native", false, false}, {"external", true, false}, {"detached", true, true}, {"native again", false, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			record := child
+			if tc.external {
+				record.External = &defs.ExternalSession{AgentType: defs.AgentTypeACP}
+			}
+			if tc.detached {
+				record.External = w.sessionInfos[1].Session.External
+				record.DetachedConversationID = "detached"
+			}
+			d.handleConversationEvent(d.serverConnection, &runtimeclient.SessionStatusChanged{ConversationID: w.record.ID, Info: runtime.SessionRuntimeInfo{Session: record}})
+			tester.Frame()
+			if _, found := tester.Find(d.t("detach.session")); found != (tc.external && !tc.detached) {
+				t.Fatalf("转出入口状态错误：%v", tester.Texts())
+			}
+		})
+	}
+}
+
+// TestChildModelSheetClosesOnDetach 验证子会话转出后关闭已打开的触控模型面板。
+func TestChildModelSheetClosesOnDetach(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, width := range []float32{320, 390} {
+		t.Run(fmt.Sprint(width), func(t *testing.T) {
+			d := testDesktop()
+			d.mobilePlatform = new(true)
+			openIdleConversation(d, "")
+			w := d.workspace
+			tab := newSessionTab(w, "child", 0)
+			tab.readingReady = true
+			w.selectedPane.tabs = append(w.selectedPane.tabs, tab)
+			record := defs.Session{ID: tab.sessionID, ParentSessionID: w.record.RootSessionID, ConversationID: w.record.ID, AgentName: "helper", External: &defs.ExternalSession{AgentType: defs.AgentTypeACP}}
+			w.sessionInfos = append(w.sessionInfos, runtime.SessionRuntimeInfo{Session: record})
+			tester := ui.NewTester(func() { d.applyAppearance(); d.sessionTabView(tab) }, width, 600)
+			defer tester.Close()
+			tester.Advance(time.Second)
+			if err := tester.Click(d.t("model")); err != nil {
+				t.Fatal(err, tester.Texts())
+			}
+			tester.Advance(time.Second)
+			search := d.t("filter.provider.model")
+			if !tester.HasText(search) {
+				t.Fatal("模型面板没有打开", tester.Texts())
+			}
+			record.DetachedConversationID = "detached"
+			d.handleConversationEvent(d.serverConnection, &runtimeclient.SessionStatusChanged{ConversationID: w.record.ID, Info: runtime.SessionRuntimeInfo{Session: record}})
+			tester.Advance(time.Second)
+			if tester.HasText(search) || tester.HasText(d.t("model")) {
+				t.Fatal("子会话转出后模型面板仍打开", tester.Texts())
 			}
 		})
 	}
@@ -863,7 +1344,10 @@ func TestBuildMarkdownExport(t *testing.T) {
 		{"tool without arguments", []viewItem{call("list_agents", `{}`)}, "# T\n\n## A\n\n- `list_agents`\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := buildMarkdownExport("T", "U", "A", tt.items); got != tt.want {
+			d := testDesktop()
+			tab := d.getSelectedSessionTab()
+			tab.items = tt.items
+			if got := d.buildMarkdownExport(tab, "T", "U", "A"); got != tt.want {
 				t.Fatalf("markdown=%q want %q", got, tt.want)
 			}
 		})
@@ -976,6 +1460,12 @@ func TestConversationComposerStaysAtBottom(t *testing.T) {
 			}
 			view := ui.NewTester(d.view, 1280, 820)
 			input, ok := view.Find("消息输入")
+			if tc.opening {
+				if ok {
+					t.Fatalf("composer shown during opening: %+v", input)
+				}
+				return
+			}
 			if !ok || input.Y < 600 {
 				t.Fatalf("composer is not near the bottom: %+v in %v", input, view.Texts())
 			}
@@ -1153,7 +1643,7 @@ func TestNewConversationEmptyState(t *testing.T) {
 		if err := tester.Click("添加模型服务"); err != nil {
 			t.Fatal(err)
 		}
-		if d.page != "providers" || !tester.HasText("从预设填充") || !tester.HasText("服务标识") {
+		if d.page != "providers" || !tester.HasText("从目录填充") || !tester.HasExactText("ID") {
 			t.Fatalf("onboarding did not open the provider form: %q", tester.Texts())
 		}
 	})
@@ -1376,6 +1866,7 @@ func TestConversationSwitchWithLatency(t *testing.T) {
 			go func() { defer close(clientDone); _ = client.Run(ctx) }()
 			defer func() { cancel(); <-clientDone; d.tasks.Wait() }()
 			d.preferences.Language = "en"
+			d.preferences.SidebarView = "time"
 			view := ui.NewTester(d.view, 1280, 820)
 			wait := func(limit time.Duration, check func() bool) bool {
 				t.Helper()
@@ -1413,19 +1904,35 @@ func TestConversationSwitchWithLatency(t *testing.T) {
 				return d.opening.tab.readingCtx
 			}
 			open("Displayed")
-			if !wait(5*time.Second, func() bool { return view.HasText("Displayed history") }) {
+			if !wait(5*time.Second, func() bool {
+				r, found := view.Find("Displayed history")
+				return found && r.H > 0
+			}) {
 				t.Fatal("initial history did not render")
 			}
+			before, _ := view.Find("Displayed history")
 			old := []context.Context{open("Abandoned1")}
 			for _, id := range []defs.ConversationID{"Abandoned2", "Abandoned3", "Abandoned4"} {
 				wait(410*time.Millisecond, func() bool { return false })
 				old = append(old, open(id))
 			}
 			wait(410*time.Millisecond, func() bool { return false })
+			server.timePage = &sidebarConversationPage{entries: []dao.ConversationListEntry{{Conversation: defs.Conversation{ID: "Final", Title: "Final", RootSessionID: "root"}}}, loaded: true}
+			d.sidebarChanged.Notify()
 			start := time.Now()
 			open("Final")
 			view.Frame()
-			loading := view.HasText(d.t("loading.history"))
+			if during, found := view.Find("Displayed history"); !found || before.Y != during.Y || view.HasText(d.t("loading.history")) {
+				t.Errorf("切换中旧正文移动或插入了加载行：%+v → %+v，%v", before, during, view.Texts())
+			}
+			if _, found := view.Find(d.t("conversation.opening")); !found {
+				t.Errorf("目标会话缺少侧栏加载反馈：%v", view.Texts())
+			}
+			if !wait(2*time.Second, func() bool {
+				return view.HasText(d.t("loading.history")) && !view.HasText("Displayed history") && view.HasText("Final")
+			}) {
+				t.Fatalf("slow open did not switch to target and skeleton: %q", view.Texts())
+			}
 			for _, reading := range old {
 				if reading.Err() == nil {
 					t.Error("switched-away reading context was not canceled")
@@ -1436,9 +1943,6 @@ func TestConversationSwitchWithLatency(t *testing.T) {
 			} else {
 				t.Logf("final history visible after %s", time.Since(start).Round(time.Millisecond))
 			}
-			if !loading {
-				t.Error("history loading was not visible after switching")
-			}
 		})
 	}
 }
@@ -1446,8 +1950,10 @@ func TestConversationSwitchWithLatency(t *testing.T) {
 // openingPageClient 用可控的真实分页响应驱动窗口的异步首屏读取。
 type openingPageClient struct {
 	runtimeclient.Client
-	history  <-chan struct{}
-	modelErr error
+	history      <-chan struct{}
+	modelErr     error
+	modelCalls   atomic.Int32
+	modelRelease <-chan struct{}
 }
 
 func (c *openingPageClient) OpenConversationSession(_ context.Context, req *runtimeclient.OpenConversationRequest) (defs.Conversation, error) {
@@ -1463,8 +1969,16 @@ func (c *openingPageClient) ListItems(ctx context.Context, req *runtimeclient.Li
 	}
 	return runtimeclient.ListItemsResult{Items: []runtimeprotocol.LoggedItem{{Ordinal: 1, Item: &defs.Item{ID: defs.ItemID(req.ConversationID + "-saved"), Kind: defs.ItemMessage, Message: &defs.Message{Content: []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: string(req.ConversationID) + " history"}}}}}}}}, nil
 }
-func (c *openingPageClient) ListModels(context.Context, *runtime.ListModelsRequest) (runtime.ModelList, error) {
-	return runtime.ModelList{}, c.modelErr
+func (c *openingPageClient) ListModels(ctx context.Context, _ *runtime.ListModelsRequest) (runtime.ModelList, error) {
+	if c.modelCalls.Add(1) == 1 && c.modelErr != nil {
+		select {
+		case <-ctx.Done():
+			return runtime.ModelList{}, ctx.Err()
+		case <-c.modelRelease:
+			return runtime.ModelList{}, c.modelErr
+		}
+	}
+	return runtime.ModelList{}, nil
 }
 
 // finishTestNavigation 让原生导航用例等待订阅、异步分页和实际的工作台提交帧。
@@ -1511,7 +2025,7 @@ func TestOpeningConversation(t *testing.T) {
 		name                               string
 		replace, modelFailure, openFailure bool
 	}{
-		{name: "history and live updates"}, {name: "only last open commits", replace: true}, {name: "model failure still shows history", modelFailure: true}, {name: "open failure retains previous page", openFailure: true},
+		{name: "history and live updates"}, {name: "only last open commits", replace: true}, {name: "model failure still shows history", modelFailure: true}, {name: "open failure switches title and retries", openFailure: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := testDesktop()
@@ -1520,7 +2034,9 @@ func TestOpeningConversation(t *testing.T) {
 			win := &testUpdateWindow{Window: &mygo.Window{}, updates: make(chan func(), 64)}
 			d.window = win
 			history := make(chan struct{})
-			client := &openingPageClient{history: history}
+			modelRelease := make(chan struct{})
+			client := &openingPageClient{history: history, modelRelease: modelRelease}
+			d.ctx = t.Context()
 			if tc.modelFailure {
 				client.modelErr = fmt.Errorf("model catalog unavailable")
 			}
@@ -1528,6 +2044,7 @@ func TestOpeningConversation(t *testing.T) {
 			d.getSelectedSessionTab().readingCtx = t.Context()
 			d.preferences.Language = "en"
 			tt := ui.NewTester(d.view, 1280, 820)
+			defer tt.Close()
 			// 1. 点新目标后原对话保留，旧输入不能发送。
 			open := func(id defs.ConversationID) readingTarget {
 				d.openConversation(id, "root", defs.Conversation{ID: id, Title: "Title " + string(id), RootSessionID: "root"})
@@ -1545,7 +2062,7 @@ func TestOpeningConversation(t *testing.T) {
 			if tc.openFailure {
 				d.handleReadingFailed(b, fmt.Errorf("offline"))
 				tt.Frame()
-				if !tt.HasText("Displayed A") || !tt.HasText("Retry") {
+				if tt.HasText("Displayed A") || !tt.HasText("Title B") || !tt.HasText("Retry") || !strings.Contains(strings.Join(tt.Texts(), "\n"), "offline") {
 					t.Fatal(tt.Texts())
 				}
 				if err := tt.Click("Retry"); err != nil {
@@ -1571,16 +2088,164 @@ func TestOpeningConversation(t *testing.T) {
 				d.handleClientEvent(d.serverConnection, &runtimeclient.ItemChanged{ConversationID: target.ConversationID, SessionID: "root", Item: &defs.Item{ID: id, Kind: defs.ItemMessage, Message: &defs.Message{Content: []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: string(id)}}}}}})
 			}
 			tt.Frame()
-			if tt.HasText("live") || !tt.HasText("Displayed A") {
+			// 首次打开仍显示原对话，重试停在目标对话上。
+			if tt.HasText("live") || tt.HasText("Displayed A") == tc.openFailure {
 				t.Fatal("partial destination became visible")
 			}
 			close(history)
+			select {
+			case update := <-win.updates:
+				update()
+			case <-time.After(time.Second):
+				t.Fatal("history did not reach window")
+			}
+			win.dispatch()
+			tt.Advance(time.Second)
+			tab := d.getSelectedSessionTab()
+			if d.opening != nil || tab.getReadingTarget() != target || len(tab.items) != 2 || tab.items[0].Ordinal != 1 || !tt.HasText("B history") || !tt.HasText("live") || tt.HasText(d.t("loading.history")) {
+				t.Fatalf("wrong first page while model listing is independent: %q", tt.Texts())
+			}
+			close(modelRelease)
 			d.tasks.Wait()
 			win.dispatch()
 			tt.Advance(time.Second)
-			if d.opening != nil || d.getSelectedSessionTab().getReadingTarget() != target || len(d.getSelectedSessionTab().items) != 2 || d.getSelectedSessionTab().items[0].Ordinal != 1 || !tt.HasText("B history") || !tt.HasText("live") || d.getSelectedSessionTab().modelsLoaded == tc.modelFailure {
-				t.Fatalf("wrong committed first page: %s", tt.Texts())
+			if tc.modelFailure {
+				if tab.modelError == nil || tt.HasText("model catalog unavailable") || len(d.pendingToasts) != 0 {
+					t.Fatalf("model failure escaped dropdown: %q", tt.Texts())
+				}
+				if err := tt.Click("Model"); err != nil {
+					t.Fatal(err)
+				}
+				tt.Advance(time.Second)
+				if !tt.HasText("model catalog unavailable") || !tt.HasText("Retry") || tt.HasText(d.t("no.matching.models")) {
+					t.Fatalf("model dropdown did not show retry: %q", tt.Texts())
+				}
+				if err := tt.Click("Retry"); err != nil {
+					t.Fatal(err)
+				}
+				d.tasks.Wait()
+				win.dispatch()
 			}
+			if !tab.modelsLoaded || tab.modelError != nil {
+				t.Fatalf("model catalog did not recover: %v", tab.modelError)
+			}
+		})
+	}
+}
+
+// TestConversationOpeningKeepsTitle 检查等待和读取失败时对话标题已经在加载完成后的位置，并且还不能改名或打开菜单。
+func TestConversationOpeningKeepsTitle(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		name, style string
+		width       float32
+		mobile      bool
+		external    bool
+	}{
+		{"standard", "workbench", 1100, false, false},
+		{"floating", "floating", 1100, false, false},
+		{"minimal", "sharp", 1100, false, false},
+		{"narrow", "workbench", 450, false, false},
+		{"phone", "workbench", 390, true, false},
+		{"external", "workbench", 1100, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. 从一个已打开的对话进入首屏被挡住的另一个对话。
+			d := testDesktop()
+			d.ctx = t.Context()
+			d.preferences.Language, d.preferences.Style = "en", tc.style
+			d.preferences.Workspace.SidebarOpen = false
+			d.mobilePlatform = &tc.mobile
+			openIdleConversation(d, "")
+			d.workspace.record.Title = "Previous conversation"
+			win := &testUpdateWindow{Window: &mygo.Window{}, updates: make(chan func(), 64)}
+			d.window = win
+			history := make(chan struct{})
+			d.client = &openingPageClient{history: history}
+			tt := ui.NewTester(d.view, tc.width, 680)
+			defer tt.Close()
+			wait := func(visible func() bool) {
+				t.Helper()
+				timeout := time.After(3 * time.Second)
+				for !visible() {
+					select {
+					case update := <-win.updates:
+						update()
+						tt.Frame()
+					case <-timeout:
+						t.Fatal(tt.Texts())
+					}
+				}
+			}
+			const title = "Destination conversation"
+			getTitle := func() ui.Rect {
+				t.Helper()
+				count := 0
+				for _, text := range tt.Texts() {
+					if text == title {
+						count++
+					}
+				}
+				bounds, found := tt.Find(title)
+				if !found || count != 1 {
+					t.Fatalf("title count %d: %q", count, tt.Texts())
+				}
+				return bounds
+			}
+			// 点标题和标签栏按钮都不应打开改名框或菜单；手机布局没有这些按钮。
+			checkActionsBlocked := func(bounds ui.Rect) {
+				t.Helper()
+				tt.ClickCount(ui.Point{X: bounds.X + bounds.W/2, Y: bounds.Y + bounds.H/2}, 2)
+				_ = tt.Click(d.t("pane.split"))
+				_ = tt.Click(d.t("conversation.actions"))
+				tt.Frame()
+				if d.titleEditingID != "" || tt.HasText(d.t("pane.split.right")) || tt.HasText(d.t("rename")) {
+					t.Fatalf("actions before first page: editing=%q %q", d.titleEditingID, tt.Texts())
+				}
+			}
+			record := defs.Conversation{ID: "destination", RootSessionID: "root", Title: title}
+			root := defs.Session{ID: record.RootSessionID, ConversationID: record.ID, AgentName: "default"}
+			if tc.external { // 左侧列表已经带着外部 Agent，标题前的品牌图标加载中就要占位。
+				root.AgentName, root.External = "codex", &defs.ExternalSession{AgentType: "acp"}
+				d.serverConnection.timePage = &sidebarConversationPage{entries: []dao.ConversationListEntry{{Conversation: record, RootSession: root}}}
+			}
+			d.openConversation(record.ID, record.RootSessionID, record)
+			tt.Frame()
+			wait(func() bool { return tt.HasText(title) && !tt.HasText("Previous conversation") })
+			loading := getTitle()
+			checkActionsBlocked(loading)
+			// 2. 读取失败后通过正文按钮重试，再交付首屏。
+			d.handleReadingFailed(d.getSelectedReadingTarget(), fmt.Errorf("fixture offline"))
+			tt.Frame()
+			failed := getTitle()
+			checkActionsBlocked(failed)
+			if err := tt.Click("Retry"); err != nil {
+				t.Fatal(err)
+			}
+			// 重试后直接是本对话的骨架，不闪回上一个对话。
+			tt.Frame()
+			if getTitle() != failed || tt.HasText("Previous conversation") || !tt.HasText(d.t("loading.history")) {
+				t.Fatal("retry left the conversation", tt.Texts())
+			}
+			target := d.getSelectedReadingTarget()
+			d.handleClientEvent(d.serverConnection, &runtimeclient.ConversationSynced{OpenRequest: target.Request, ConversationID: record.ID, Conversation: record, SessionInfos: []runtime.SessionRuntimeInfo{{Session: root}}})
+			d.handleClientEvent(d.serverConnection, &runtimeclient.SessionSynced{ConversationID: record.ID, SessionID: record.RootSessionID})
+			close(history)
+			wait(func() bool { return tt.HasText("destination history") })
+			loaded := getTitle()
+			t.Logf("title bounds: loading=%v failed=%v loaded=%v", loading, failed, loaded)
+			// 宽度里含标题前的品牌图标。
+			if loading != loaded || failed != loaded {
+				t.Fatal("conversation title moved")
+			}
+			// 3. 首屏就绪后同一个按钮能打开菜单。
+			if !tc.mobile {
+				if err := tt.Click(d.t("pane.split")); err != nil || !tt.HasText(d.t("pane.split.right")) {
+					t.Fatal("split menu after first page", err, tt.Texts())
+				}
+			}
+			d.tasks.Wait()
+			win.dispatch()
 		})
 	}
 }
@@ -1740,11 +2405,16 @@ func TestConversationLoadingPlacement(t *testing.T) {
 				d.getSelectedSessionTab().items = []viewItem{{Item: &defs.Item{ID: "visible", Kind: defs.ItemMessage, ModelCallID: "m", Message: &defs.Message{Content: []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: "Visible message"}}}}}}}
 				label = "Loading earlier messages"
 			}
+			render := func() { d.applyAppearance(); d.conversationView() }
 			switch state {
 			case "first open":
 				d.workspace = newDesktopConversation(readingTarget{server: d.serverConnection}, defs.Conversation{})
 				d.opening = &conversationOpening{tab: newDesktopConversation(readingTarget{server: d.serverConnection, ConversationID: "next"}, defs.Conversation{}).getRootSessionTab()}
 				d.getSelectedSessionTab().historyLoading = false
+				d.preferences.Workspace.SidebarOpen = false
+				d.preferences.Workspace.Right.Open = false
+				render = d.view
+				label = d.t("loading.history")
 			case "restore":
 				d.getSelectedSessionTab().historyLoading = false
 				d.getSelectedSessionTab().historyRestoring = true
@@ -1754,13 +2424,17 @@ func TestConversationLoadingPlacement(t *testing.T) {
 				d.getSelectedSessionTab().historyError = fmt.Errorf("page unavailable")
 				label = "Retry"
 			}
-			tt := ui.NewTester(func() { d.applyAppearance(); d.conversationView() }, 1000, 600)
+			tt := ui.NewTester(render, 1000, 600)
 			r, ok := tt.Find(label)
 			if !ok {
 				t.Fatal(tt.Texts())
 			}
 			if !paged {
-				if x, y := r.X+r.W/2, r.Y+r.H/2; math.Abs(float64(x-500)) > 16 || y < 230 || y > 310 {
+				maxY := float32(310)
+				if state == "first open" {
+					maxY = 350
+				}
+				if x, y := r.X+r.W/2, r.Y+r.H/2; math.Abs(float64(x-500)) > 16 || y < 230 || y > maxY {
 					t.Fatalf("loading not centered: %+v", r)
 				}
 				return
@@ -1771,7 +2445,7 @@ func TestConversationLoadingPlacement(t *testing.T) {
 				if !ok {
 					t.Fatal(tt.Texts())
 				}
-				center = (reason.X + r.X + r.W) / 2
+				center = (min(reason.X, r.X) + max(reason.X+reason.W, r.X+r.W)) / 2
 			}
 			first, ok := tt.Find("Visible message")
 			if !ok || r.Y+r.H > first.Y-8 || math.Abs(float64(center-(first.X+first.W/2))) > 1 {
@@ -1858,14 +2532,21 @@ func TestSessionAgentPicker(t *testing.T) {
 			}
 			click(d.t("model"))
 			if tc.kind == "running" {
-				if tt.HasExactText(tc.next) {
-					t.Fatal("运行中仍可切换")
+				if !tt.HasExactText("reviewer / fixture") || tt.HasExactText("writer / fixture") || tt.HasExactText("remote") {
+					t.Fatal("运行时只应显示当前 Agent 的模型", tt.Texts())
 				}
 				return
 			}
 			label := tc.next
-			if label == "remote" {
+			switch {
+			case label == "remote":
 				label = "Remote Star"
+			case label == "writer" || tc.kind == "handoff":
+				label = "writer / fixture"
+			case label == "Luna" && tc.kind == "root":
+				label = "main / fixture"
+			case label == "Luna" && tc.kind == "idle":
+				label = "reviewer / fixture"
 			}
 			tt.Type(label)
 			tt.Key(0, ui.KeyEnter)
@@ -1915,6 +2596,9 @@ func TestSessionAgentPicker(t *testing.T) {
 					t.Fatal(client.requests, client.selected)
 				}
 			}
+			if tc.next == "writer" && (len(client.requests) != 1 || client.requests[0].Model.Ref.String() != "fixture/luna" || len(client.selected) != 0) {
+				t.Fatal(client.requests, client.selected)
+			}
 			if tc.next == "remote" && (len(client.requests) != 1 || len(client.requests[0].InitialOptions) != 1 || client.requests[0].InitialOptions[0].Value != "nova") {
 				t.Fatal(client.requests)
 			}
@@ -1948,7 +2632,7 @@ func TestComposerModelEffort(t *testing.T) {
 			tab.models = runtime.ModelList{AgentDefaultModel: ref, Models: []*defs.ModelDefinition{{Ref: ref, DisplayName: "Atlas", ReasoningEfforts: tc.efforts, DefaultReasoningEffort: tc.defaultEffort}}}
 			tt := ui.NewTester(func() {
 				d.applyAppearance()
-				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Justify(s.End)).Children(func() { d.composerView(tab) })
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Justify(s.End)).Children(func() { d.composerView(tab, nil) })
 			}, 390, 844)
 			defer tt.Close()
 			tt.Advance(time.Second)
@@ -1966,9 +2650,9 @@ func TestComposerAutomaticEffort(t *testing.T) {
 		name, defaultEffort, label string
 		draft, disabled            bool
 	}{
-		{"draft", "low", "Reasoning: low", true, false},
-		{"session", "low", "Reasoning: low", false, false},
-		{"no configured default", "", "Reasoning: high", false, true},
+		{"draft", "low", "low", true, false},
+		{"session", "low", "low", false, false},
+		{"no configured default", "", "high", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// 1. 以非 Agent 默认模型的显式高档开始。
@@ -1991,11 +2675,11 @@ func TestComposerAutomaticEffort(t *testing.T) {
 			}
 			tester := ui.NewTester(func() {
 				d.applyAppearance()
-				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Justify(s.End)).Children(func() { d.composerView(tab) })
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Justify(s.End)).Children(func() { d.composerView(tab, nil) })
 			}, 900, 600)
 			defer tester.Close()
 			// 2. 打开推理档位下拉，选择自动或检查该项不可用。
-			if err := tester.Click("Reasoning: high"); err != nil {
+			if err := tester.Click(d.t("reasoning.effort")); err != nil {
 				t.Fatal(err, tester.Texts())
 			}
 			choice, found := tester.AccessByRole(ui.RoleListItem, "Automatic")
@@ -2069,7 +2753,7 @@ func TestAgentPickerPhone(t *testing.T) {
 			tab.models.Models = []*defs.ModelDefinition{{Ref: ref, DisplayName: "Atlas Long Model for Deep Research", ReasoningEfforts: []string{"low", "high"}}}
 			tt := ui.NewTester(func() {
 				d.applyAppearance()
-				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Justify(s.End)).Children(func() { d.composerView(tab) })
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Justify(s.End)).Children(func() { d.composerView(tab, nil) })
 			}, 390, 844)
 			defer tt.Close()
 			tt.Advance(time.Second)
@@ -2134,7 +2818,7 @@ func TestDesktopNarrowModelPopover(t *testing.T) {
 			d := sessionFooterFixture("root")
 			tt := ui.NewTester(func() {
 				d.applyAppearance()
-				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Justify(s.End)).Children(func() { d.composerView(d.getSelectedSessionTab()) })
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Justify(s.End)).Children(func() { d.composerView(d.getSelectedSessionTab(), nil) })
 			}, width, 700)
 			defer tt.Close()
 			tt.Advance(time.Second)
@@ -2225,6 +2909,118 @@ func TestConversationOpeningFocus(t *testing.T) {
 			field, ok := tt.AccessNamed(d.t("message"))
 			if !ok || d.workspace.record.ID != next.ID || field.Focused == tc.settings {
 				t.Fatalf("对话=%s，输入框可见=%t，聚焦=%t", d.workspace.record.ID, ok, field.Focused)
+			}
+		})
+	}
+}
+
+// forkReadingClient 记录实际分叉请求，并让多个点击落在同一个等待区间。
+type forkReadingClient struct {
+	openingPageClient
+	requests chan runtimeclient.ForkConversationRequest
+	result   <-chan struct{}
+}
+
+func (*forkReadingClient) ListProjects(context.Context, string) ([]runtimeprotocol.Project, error) {
+	return nil, nil
+}
+
+func (c *forkReadingClient) ForkConversation(ctx context.Context, req *runtimeclient.ForkConversationRequest) (defs.Conversation, error) {
+	c.requests <- *req
+	select {
+	case <-ctx.Done():
+		return defs.Conversation{}, ctx.Err()
+	case <-c.result:
+		return defs.Conversation{ID: "forked", RootSessionID: "new-root", Title: "Forked"}, nil
+	}
+}
+
+// TestForkConversationWhilePending 验证一个未返回的分叉不会被重复提交。
+func TestForkConversationWhilePending(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		clicks int
+		before defs.TurnID
+	}{
+		{"conversation menu", 3, ""}, {"turn menu", 2, "turn-2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer func() { cancel(); d.tasks.Wait() }()
+			d.ctx = ctx
+			wins := &testUpdateWindow{updates: make(chan func(), 16)}
+			d.window = wins
+			finish := make(chan struct{})
+			client := &forkReadingClient{openingPageClient: openingPageClient{Client: &sidebarReleaseClient{}}, requests: make(chan runtimeclient.ForkConversationRequest, tc.clicks), result: finish}
+			d.client = client
+			conv := defs.Conversation{ID: "source", RootSessionID: "root", Title: "Source"}
+			for range tc.clicks {
+				d.forkConversation(d.serverConnection, conv, tc.before)
+			}
+			close(finish)
+			d.tasks.Wait()
+			wins.dispatch()
+			if len(client.requests) != 1 {
+				t.Fatalf("%d fork requests for %d clicks", len(client.requests), tc.clicks)
+			}
+			if req := <-client.requests; req.ConversationID != conv.ID || req.BeforeTurnID != tc.before {
+				t.Fatalf("wrong fork request: %+v", req)
+			}
+			if got := d.getSelectedReadingTarget().ConversationID; got != "forked" || len(d.pendingToasts) != 1 || d.pendingToasts[0].Kind != kit.ToastSuccess {
+				t.Fatalf("did not open forked conversation: %v, notifications=%+v", got, d.pendingToasts)
+			}
+		})
+	}
+}
+
+// TestCrossServerOpeningCannotSendPreviousDraft 验证跨服等待和失败时旧输入不能发送，草稿仍保留。
+func TestCrossServerOpeningCannotSendPreviousDraft(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		name string
+		fail bool
+	}{{"after loading buffer", false}, {"opening fails", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			d.ctx = t.Context()
+			d.preferences.Language = "en"
+			openIdleConversation(d, "")
+			d.workspace.record.Title = "Previous server conversation"
+			tab := d.workspace.getRootSessionTab()
+			tab.composer.draft = &conversationDraft{Content: replaceDraftText(nil, "keep my previous draft")}
+			oldClient := &workspaceReadingClient{operations: make(chan string, 16)}
+			d.client = oldClient
+			win := &testUpdateWindow{updates: make(chan func(), 16)}
+			d.window = win
+			remote := &serverConnection{profileID: "remote", connectionState: runtimeclient.ConnectionConnecting}
+			view := ui.NewTester(d.view, 1280, 820)
+			defer view.Close()
+			if !view.HasText(d.t("message")) {
+				t.Fatal("composer not present before switching")
+			}
+			conv := defs.Conversation{ID: "other-conversation", RootSessionID: "other-root", Title: "Target server conversation"}
+			d.beginConversationReading(remote, conv.ID, conv.RootSessionID, conv)
+			want := d.t("loading.history")
+			if tc.fail {
+				d.handleReadingFailed(d.getSelectedReadingTarget(), fmt.Errorf("target unavailable"))
+				want = d.t("retry")
+			} else {
+				select {
+				case update := <-win.updates:
+					update()
+				case <-time.After(time.Second):
+					t.Fatal("first page loading feedback did not arrive")
+				}
+			}
+			view.Advance(time.Second)
+			if view.HasText(d.t("message")) || view.HasText("Previous server conversation") || !view.HasText(conv.Title) || !view.HasText(want) {
+				t.Fatalf("incorrect opening view: %q", view.Texts())
+			}
+			d.submitDraft(tab, draftKey{d.serverID, d.workspace.record.ID}, session.SessionInputModeNormal)
+			d.tasks.Wait()
+			if len(oldClient.operations) != 0 || draftText(tab.composer.draft.Content) != "keep my previous draft" {
+				t.Fatal("opening sent or discarded the old draft")
 			}
 		})
 	}

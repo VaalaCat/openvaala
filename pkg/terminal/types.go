@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -34,9 +35,10 @@ type TerminalRequest struct {
 type TerminalStatus string
 
 const (
-	TerminalStatusRunning TerminalStatus = "running"
-	TerminalStatusExited  TerminalStatus = "exited"
-	TerminalStatusFailed  TerminalStatus = "failed"
+	TerminalStatusRunning      TerminalStatus = "running"
+	TerminalStatusDisconnected TerminalStatus = "disconnected"
+	TerminalStatusExited       TerminalStatus = "exited"
+	TerminalStatusFailed       TerminalStatus = "failed"
 )
 
 // TerminalStopReason 是命令被停下的原因；命令自己结束时为空。
@@ -69,7 +71,9 @@ type TerminalInfo struct {
 	ExitCode   *int
 	StopReason TerminalStopReason
 	// Err 是 failed 的原因，例如 SSH 断开后无法确认远端已停止。
-	Err error
+	Err           error
+	Notice        string
+	StartupNotice string
 }
 
 // TerminalOutput 是一次读取的结果；Info 和输出出自同一时刻，状态已结束时输出也已收全。
@@ -186,6 +190,8 @@ type terminalWrite interface{ isTerminalWrite() }
 
 // terminalInputWrite 由 WriteInput 发出；写入循环把 data 写进 PTY，结果回复到容量 1 的 written。
 type terminalInputWrite struct {
+	// ctx 非 nil 时等待 PTY 确认；终端面板的流式输入使用 nil。
+	ctx     context.Context
 	data    []byte
 	written chan terminalInputWritten
 }

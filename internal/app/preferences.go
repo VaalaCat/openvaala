@@ -31,8 +31,9 @@ type remoteServer struct {
 type UIMode string
 
 const (
-	UIModeNative  UIMode = "native"
-	UIModeWebView UIMode = "webview"
+	UIModeNative   UIMode = "native"
+	UIModeWebView  UIMode = "webview"
+	desktopMinSize        = 240
 )
 
 type preferences struct {
@@ -40,6 +41,9 @@ type preferences struct {
 	ActiveConversationID     string                   `json:"active_conversation_id,omitempty"`
 	ActiveConversationServer string                   `json:"active_conversation_server,omitempty"`
 	BrowserStream            browserStreamPreferences `json:"browser_stream"`
+	DesktopDirectTouch       bool                     `json:"desktop_direct_touch,omitempty"`
+	DesktopTransferSize      string                   `json:"desktop_transfer_size,omitempty"`
+	DesktopQuality           string                   `json:"desktop_quality,omitempty"`
 	LinkOpenBehavior         string                   `json:"link_open_behavior"`
 	Language                 string                   `json:"language"`
 	Theme                    string                   `json:"theme"`
@@ -58,10 +62,12 @@ type preferences struct {
 	NotifyOnFinish bool               `json:"notify_on_finish"`
 	Width          int                `json:"width,omitempty"`
 	Height         int                `json:"height,omitempty"`
+	WindowPinned   bool               `json:"window_pinned,omitempty"`
 	Workspace      kit.WorkspaceState `json:"workspace"`
 	// ActiveServer 为空或 "local" 表示连接本机 serve，否则为 RemoteServers 中的服务器 ID。
 	ActiveServer        string                                                     `json:"active_server,omitempty"`
 	RemoteServers       []remoteServer                                             `json:"remote_servers,omitempty"`
+	ThisComputer        map[string]thisComputerLink                                `json:"this_computer,omitempty"`
 	SidebarView         string                                                     `json:"sidebar_view,omitempty"`
 	HiddenServers       []string                                                   `json:"hidden_servers,omitempty"`
 	ProjectExpanded     map[string]bool                                            `json:"project_expanded,omitempty"`
@@ -167,10 +173,13 @@ func (d *Desktop) loadPreferences() error {
 		d.preferencesBroken = true
 		return err
 	}
-	for _, size := range []*int{&p.BodyFontSize, &p.CodeFontSize, &p.TerminalFontSize} {
+	for _, size := range []*int{&p.BodyFontSize, &p.CodeFontSize} {
 		if *size != 0 {
 			*size = max(10, min(24, *size))
 		}
+	}
+	if p.TerminalFontSize != 0 {
+		p.TerminalFontSize = max(kit.TerminalFontSizeMin, min(kit.TerminalFontSizeMax, p.TerminalFontSize))
 	}
 	if p.LineSpacing != .9 && p.LineSpacing != 1.15 {
 		p.LineSpacing = 0
@@ -184,7 +193,7 @@ func (d *Desktop) loadPreferences() error {
 	if d.isMobile() {
 		p.Width, p.Height = defaults.Width, defaults.Height
 	}
-	if p.Width < 640 || p.Height < 480 || p.Width > 16384 || p.Height > 16384 || !isValidWorkspace(p.Workspace) || (p.Theme != "system" && p.Theme != "light" && p.Theme != "dark") || (p.Language != "zh-CN" && p.Language != "en") {
+	if p.Width < desktopMinSize || p.Height < desktopMinSize || p.Width > 16384 || p.Height > 16384 || !isValidWorkspace(p.Workspace) || (p.Theme != "system" && p.Theme != "light" && p.Theme != "dark") || (p.Language != "zh-CN" && p.Language != "en") {
 		d.preferencesBroken = true
 		return fmt.Errorf("invalid desktop preferences; original file preserved")
 	}
@@ -354,6 +363,8 @@ func (c *desktopConversation) getSavedLayout() savedConversationLayout {
 				desc.Kind, desc.Location, desc.Change = "diff", &tab.location, &tab.change
 			case *browserTab:
 				desc = savedDesktopTab{Kind: "browser", ExecutorID: tab.executorID, BrowserSession: tab.sessionName}
+			case *remoteDesktopTab:
+				desc = savedDesktopTab{Kind: "desktop", ExecutorID: tab.executorID}
 			case *terminalTab:
 				if tab.terminalID == "" {
 					continue
@@ -401,6 +412,8 @@ func (d *Desktop) restoreLayout(conversation *desktopConversation, saved savedCo
 				pane.tabs = append(pane.tabs, &diffTab{workspace: conversation, location: *desc.Location, change: *desc.Change})
 			case "browser":
 				pane.tabs = append(pane.tabs, &browserTab{workspace: conversation, executorID: desc.ExecutorID, sessionName: desc.BrowserSession})
+			case "desktop":
+				pane.tabs = append(pane.tabs, newRemoteDesktopTab(conversation, desc.ExecutorID))
 			case "terminal":
 				tab := newTerminalTab(conversation, desc.ExecutorID, desc.Directory)
 				tab.terminalID, tab.phase = desc.TerminalID, terminalReconnecting
@@ -461,6 +474,10 @@ func (layout savedConversationLayout) isValid() bool {
 					}
 				case "browser":
 					if tab.BrowserSession == "" || tab.ExecutorID == "" {
+						return false
+					}
+				case "desktop":
+					if tab.ExecutorID == "" {
 						return false
 					}
 				case "terminal":

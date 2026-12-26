@@ -17,6 +17,122 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
+// TestTranscriptTrailingReasoning 检查历史和生成结束时是否显示签名推理。
+func TestTranscriptTrailingReasoning(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		arrange   func(reply, reasoning *defs.Item) []*defs.Item
+		stream    bool
+		snapshot  bool
+		saveOnly  bool
+		wantCount int
+	}{
+		{name: "history trailing", wantCount: 0},
+		{name: "stream then complete", stream: true},
+		{name: "stream then save", stream: true, saveOnly: true},
+		{name: "sync completed but unsaved", snapshot: true},
+		{name: "whitespace only", arrange: func(reply, reasoning *defs.Item) []*defs.Item {
+			reasoning.Reasoning.Summary, reasoning.Reasoning.Content = []string{"  ", "\t"}, []string{"\n"}
+			return []*defs.Item{reply, reasoning}
+		}},
+		{name: "GPT reasoning first", stream: true, wantCount: 1, arrange: func(reply, reasoning *defs.Item) []*defs.Item {
+			return []*defs.Item{reasoning, reply}
+		}},
+		{name: "different call", wantCount: 1, arrange: func(reply, reasoning *defs.Item) []*defs.Item {
+			reasoning.ModelCallID = "m2"
+			return []*defs.Item{reply, reasoning}
+		}},
+		{name: "no call", wantCount: 1, arrange: func(reply, reasoning *defs.Item) []*defs.Item {
+			reasoning.ModelCallID = ""
+			return []*defs.Item{reply, reasoning}
+		}},
+		{name: "different turn", wantCount: 1, arrange: func(reply, reasoning *defs.Item) []*defs.Item {
+			reasoning.TurnID = "t2"
+			return []*defs.Item{reply, reasoning}
+		}},
+		{name: "after user", wantCount: 1, arrange: func(reply, reasoning *defs.Item) []*defs.Item {
+			reply.Message.From.Kind = defs.IdentityUser
+			return []*defs.Item{reply, reasoning}
+		}},
+		{name: "no encrypted payload", wantCount: 1, arrange: func(reply, reasoning *defs.Item) []*defs.Item {
+			reasoning.Reasoning.Encrypted = " \t"
+			return []*defs.Item{reply, reasoning}
+		}},
+		{name: "real summary", wantCount: 1, arrange: func(reply, reasoning *defs.Item) []*defs.Item {
+			reasoning.Reasoning.Summary = []string{" actual summary "}
+			return []*defs.Item{reply, reasoning}
+		}},
+		{name: "real content", wantCount: 1, arrange: func(reply, reasoning *defs.Item) []*defs.Item {
+			reasoning.Reasoning.Content = []string{" actual content "}
+			return []*defs.Item{reply, reasoning}
+		}},
+		{name: "not terminal", wantCount: 1, arrange: func(reply, reasoning *defs.Item) []*defs.Item {
+			reasoning.Reasoning.Status = ""
+			return []*defs.Item{reply, reasoning}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := newTestTranscript()
+			tr.handleTurnStarted("t1")
+			reply := replyItem("reply", "最终回答")
+			reasoning := reasoningItem("reasoning", "", defs.ReasoningCompleted)
+			reasoning.ModelCallID, reasoning.Reasoning.Encrypted = reply.ModelCallID, "signature"
+			items := []*defs.Item{reply, reasoning}
+			if tc.arrange != nil {
+				items = tc.arrange(reply, reasoning)
+			}
+			expand := newExpandView()
+			if tc.snapshot {
+				tr.handleSessionSynced(&runtimeclient.SessionSynced{StreamingItems: []runtimeprotocol.StreamingItem{
+					{ItemIndex: 0, Item: reply}, {ItemIndex: 1, Item: reasoning},
+				}}, "t1")
+				if len(tr.stepGroups) != 0 {
+					t.Fatal("synchronized terminal reasoning left a group before save")
+				}
+			}
+			if tc.stream {
+				var reasoningIndex int
+				for index, item := range items {
+					if item == reasoning {
+						reasoningIndex = index
+						started := reasoning.Clone()
+						started.Reasoning = &defs.Reasoning{}
+						tr.handleItemChanged(itemStarted(index, started))
+						if got := strings.Join(tr.getLiveLines("◐"), "\n"); !strings.Contains(got, "思考中") {
+							t.Fatalf("reasoning did not display while generating: %q", got)
+						}
+						continue
+					}
+					tr.handleItemChanged(itemStarted(index, item))
+					tr.handleItemChanged(itemCompleted(index, item))
+				}
+				expand.getContentLines(tr, "")
+				if !tc.saveOnly {
+					tr.handleItemChanged(itemCompleted(reasoningIndex, reasoning))
+					if tc.wantCount == 0 && len(tr.getLiveLines("◐")) != 0 {
+						t.Fatal("completed signature reasoning left a live step")
+					}
+				}
+			}
+			tr.handleItemsSaved(logItems(items...))
+			tr.handleTurnFinished(&runtimeclient.TurnFinished{TurnID: "t1", Status: defs.TurnStatusCompleted})
+			count := 0
+			for _, group := range tr.stepGroups {
+				count += group.getReasoningCount()
+			}
+			if count != tc.wantCount || len(tr.stepGroups) != tc.wantCount {
+				t.Fatalf("reasonings = %d in %d groups, want %d", count, len(tr.stepGroups), tc.wantCount)
+			}
+			if got := strings.Join(expand.getContentLines(tr, ""), "\n"); !strings.Contains(got, "最终回答") || (tc.wantCount == 0 && strings.Contains(got, "∴")) {
+				t.Fatalf("expanded history = %q", got)
+			}
+			if !tr.isItemSaved(reasoning.ID) || tr.lastSavedOrdinal != 2 {
+				t.Fatal("filter changed the saved log")
+			}
+		})
+	}
+}
+
 // TestTranscript 检查历史、流式回复、推理、轮次和同步后的显示。
 func TestTranscript(t *testing.T) {
 	// 1. 列出已保存内容、增量、中断、重连和 Turn 分隔线场景。

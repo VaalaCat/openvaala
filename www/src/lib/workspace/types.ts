@@ -15,6 +15,7 @@ export type TabWorkspaceTab =
   | { kind: "file"; location: FileLocation }
   | { kind: "diff"; location: FileLocation; change: GitFileChange }
   | { kind: "browser"; executorID: string; sessionName: string }
+  | { kind: "desktop"; executorID: string }
   | { kind: "main" }
   | { kind: "sub-agent"; sessionID: SessionID }
   | {

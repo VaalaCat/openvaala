@@ -20,11 +20,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/VaalaCat/llmkit"
+	"github.com/VaalaCat/openvaala/internal/testprocess"
 	"github.com/VaalaCat/openvaala/pkg/agent"
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
@@ -655,7 +655,7 @@ func TestConversationEnvironments(t *testing.T) {
 						t.Fatalf("MCP server %s is still connected after Run returned", info.ServerID)
 					}
 				}
-				if isProcessAlive(serverPID) {
+				if testprocess.IsAlive(serverPID) {
 					t.Fatalf("fake server process %d is still running after Run returned", serverPID)
 				}
 			},
@@ -935,7 +935,7 @@ func TestConversationReconfigure(t *testing.T) {
 // TestConversationDeferredConfig 检查任务、输入和上下文处理完后自动应用配置，以及待用配置的替换和释放。
 func TestConversationDeferredConfig(t *testing.T) {
 	t.Parallel()
-	const configApplyInterval = 100 * time.Millisecond
+	const configApplyInterval = 25 * time.Millisecond
 	// 1. 各场景都使用可观察关闭次数的工作区和受控模型。
 	for _, scenario := range []string{
 		"busy_turn", "queued_inputs", "pending_context", "paused_agent_message", "busy_child",
@@ -943,6 +943,7 @@ func TestConversationDeferredConfig(t *testing.T) {
 		"executor_settings_keep_pending_definitions", "stop_closes_pending", "status_timeout",
 	} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			store, model := openConversationDAO(t), newConversationModel(t)
 			recorded := newRecordingExecutor("local", defs.ExecutorKindVirtual, nil)
 			newDefinitions := func(instructions string) *ConversationDefinitions {
@@ -1483,7 +1484,7 @@ func TestConversationClientExecutorRegistration(t *testing.T) {
 				t.Fatalf("MCP servers after static takeover = %+v", servers)
 			}
 			deadline := time.Now().Add(5 * time.Second)
-			for isProcessAlive(pid) {
+			for testprocess.IsAlive(pid) {
 				if time.Now().After(deadline) {
 					t.Fatalf("evicted MCP server process %d is still running", pid)
 				}
@@ -2066,23 +2067,40 @@ func TestConversationSkillToggle(t *testing.T) {
 
 // TestConversationSystemInstructions 检查 Agent 指令、Skill、Executor 和 Session 说明拼成的完整系统消息。
 func TestConversationSystemInstructions(t *testing.T) {
-	// 1. 分别准备单个执行环境，以及带 Skill 和两个执行环境的系统消息。
+	// 1. 分别准备执行环境、Skill 和主 Agent 指令。
+	const rootInstructions = "Coordinate the team.\nReview the results."
 	for _, tt := range []struct {
-		name     string
-		catalogs bool
-	}{{
-		"single_executor",
-		false,
-	}, {
-		"skills_and_executors",
-		true,
-	}} {
+		name             string
+		catalogs         bool
+		rootInstructions string
+		spawnAgent       bool
+	}{
+		{name: "single_executor"},
+		{
+			name:     "skills_and_executors",
+			catalogs: true,
+		},
+		{
+			name:             "root_instructions_before_skills",
+			catalogs:         true,
+			rootInstructions: rootInstructions,
+		},
+		{
+			name:             "spawned_agent_does_not_receive_root_instructions",
+			rootInstructions: rootInstructions,
+			spawnAgent:       true,
+		},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			store, model := openConversationDAO(t), newConversationModel(t)
 			opt := conversationOpt(store, model)
 			opt.Definitions.Agents[0].Instructions = "Keep 100% <literal>\nnext"
+			opt.Definitions.Agents[0].RootInstructions = tt.rootInstructions
 			opt.Definitions.Executors = newTestExecutorProvider(newTestExecutors("local"))
 			want := "Keep 100% <literal>\nnext"
+			if tt.rootInstructions != "" {
+				want += "\n" + tt.rootInstructions
+			}
 			if tt.catalogs {
 				opt.Definitions.Skills = []*skill.Skill{{
 					Name:        "alpha",
@@ -2109,6 +2127,22 @@ func TestConversationSystemInstructions(t *testing.T) {
 			message := request.body["messages"].([]any)[0].(map[string]any)
 			if message["role"] != "system" || message["content"] != want {
 				t.Fatalf("system = %#v, want %q", message, want)
+			}
+			// 3. 派出同名子 Agent，核对子会话只收到通用指令。
+			if tt.spawnAgent {
+				request.reply <- modelResponse{calls: []llmkit.ToolCall{{
+					ID:        "review-call",
+					Name:      "spawn_agent",
+					Arguments: `{"agent_name":"assistant","task_name":"review","message":"Review this.","notify_on_finish":false}`,
+				}}}
+				root, spawned := receiveRootAndTask(t, model, "review")
+				root.reply <- modelResponse{text: "delegated"}
+				spawned.reply <- modelResponse{text: "reviewed"}
+				message := spawned.body["messages"].([]any)[0].(map[string]any)
+				instructions, _ := message["content"].(string)
+				if message["role"] != "system" || !strings.HasPrefix(instructions, "Keep 100% <literal>\nnext\n") || strings.Contains(instructions, tt.rootInstructions) {
+					t.Fatalf("spawned system message = %#v", message)
+				}
 			}
 		})
 	}
@@ -2392,7 +2426,7 @@ func TestConversationReopenChildTurns(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			store := openConversationDAO(t)
+			store := openConversationDAOAt(t, t.TempDir())
 			model := newConversationModel(t)
 			c := createTestConversation(t, store, model)
 			h := startTestConversation(t, store, model, c)
@@ -2677,15 +2711,22 @@ type conversationStore struct {
 // openConversationDAO 在临时目录创建对话测试存储。
 func openConversationDAO(t *testing.T) *conversationStore {
 	t.Helper()
-	// 1. 分配临时目录并打开测试存储。
-	return openConversationDAOAt(t, t.TempDir())
+	// 1. 创建内存记录库和独立的文件日志目录。
+	return openConversationDAOWithDatabase(t, t.TempDir(), storagesqlite.NewMemoryDatabaseOpt(dao.RecordNamespaces()...))
 }
 
 // openConversationDAOAt 打开指定目录下的测试记录和日志存储，登记测试结束时关闭数据库。
 func openConversationDAOAt(t *testing.T, root string) *conversationStore {
 	t.Helper()
-	// 1. 打开 SQLite 记录和文件日志，创建 DAO。
-	database, err := storagesqlite.OpenDatabase(storagesqlite.NewDatabaseOpt(filepath.Join(root, "records.db"), dao.RecordNamespaces()...))
+	// 1. 使用可关闭后重开的记录库及日志目录。
+	return openConversationDAOWithDatabase(t, root, storagesqlite.NewDatabaseOpt(filepath.Join(root, "records.db"), dao.RecordNamespaces()...))
+}
+
+// openConversationDAOWithDatabase 打开记录库和文件日志，再交给 DAO。
+func openConversationDAOWithDatabase(t *testing.T, root string, databaseOpt *storagesqlite.DatabaseOpt) *conversationStore {
+	t.Helper()
+	// 1. 打开记录库和日志，登记关闭操作。
+	database, err := storagesqlite.OpenDatabase(databaseOpt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3065,6 +3106,7 @@ func newFakeMCPServerDefinition(t *testing.T, serverID string, executorIDs ...st
 		ID:             serverID,
 		Type:           mcpclient.ServerTransportStdio,
 		Command:        buildFakeMCPServer(t),
+		Env:            map[string]string{"GORACE": strings.TrimSpace(os.Getenv("GORACE") + " atexit_sleep_ms=0")},
 		ExecutorIDs:    executorIDs,
 		StartupTimeout: 20 * time.Second,
 		ToolTimeout:    30 * time.Second,
@@ -3084,7 +3126,9 @@ type commandTransport struct {
 // Connect 启动一个新的测试 MCP server 进程并连上它。
 func (t *commandTransport) Connect(ctx context.Context) (mcp.Connection, error) {
 	// 1. 用保存的命令和参数创建进程，再建立连接。
-	return (&mcp.CommandTransport{Command: exec.Command(t.command, t.arguments...)}).Connect(ctx)
+	command := exec.Command(t.command, t.arguments...)
+	command.Env = append(command.Environ(), "GORACE="+strings.TrimSpace(os.Getenv("GORACE")+" atexit_sleep_ms=0"))
+	return (&mcp.CommandTransport{Command: command}).Connect(ctx)
 }
 
 // readFakeMCPServerPID 读取测试 MCP server 的进程号。
@@ -3100,12 +3144,6 @@ func readFakeMCPServerPID(t *testing.T, pidPath string) int {
 		t.Fatal(err)
 	}
 	return pid
-}
-
-// isProcessAlive 进程号 pid 的进程是否还在？
-func isProcessAlive(pid int) bool {
-	// 1. 发信号 0，没报错就说明进程还在。
-	return syscall.Kill(pid, 0) == nil
 }
 
 // registerClientMCPTestServer 为运行中的对话登记客户端测试 MCP server。
@@ -3932,15 +3970,19 @@ func TestConversationGetSessionDetails(t *testing.T) {
 					Kind:               localExecutor.GetDefinition().Kind,
 					Description:        "local 测试环境",
 					WorkspaceDirectory: localExecutor.GetDefinition().WorkspaceDirectory,
+					PathStyle:          defs.PathStylePOSIX,
+					Capabilities:       localExecutor.GetDefinition().Capabilities,
 				},
 				{
 					ID:                 "sandbox",
 					Kind:               defs.ExecutorKindVirtual,
 					Description:        "sandbox 测试环境",
 					WorkspaceDirectory: "/workspace/sandbox",
+					PathStyle:          defs.PathStylePOSIX,
+					Capabilities:       []defs.ExecutorCapability{defs.ExecutorCapabilityFile, defs.ExecutorCapabilityCommand},
 				},
 			}
-			if !slices.Equal(got.Executors, wantExecutors) {
+			if !reflect.DeepEqual(got.Executors, wantExecutors) {
 				t.Fatalf("executors = %+v, want %+v", got.Executors, wantExecutors)
 			}
 			if !slices.Equal(got.Skills, tt.wantSkills) {

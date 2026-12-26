@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -14,8 +16,12 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
+
+	"github.com/VaalaCat/openvaala/internal/envdlink"
 
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/defs"
@@ -28,13 +34,15 @@ import (
 
 // ConfigFiles 读写启动时加载的那份配置的文件，记着 LoadConfigOpt，重新加载时用同一个配置路径和 flag。
 // 写方法写完都重新加载整份配置：加载失败时把文件恢复成写之前的样子（新建的删掉）并返回加载错误；
-// 成功时返回新的整份定义（见 GetRuntimeDefinitions）。没有加锁，两处同时写时后写的可能覆盖先写的。
+// 成功时返回新的整份定义（见 GetRuntimeDefinitions）。Executor 文件的写入串行执行。
 type ConfigFiles struct {
 	// DataDirectory 保存运行中服务的数据目录，重载时继续使用。
 	DataDirectory string
 	// ExtraTools 在配置重载和写后重建时继续使用启动时装配的工具。
-	ExtraTools executor.ToolProvider
-	opt        LoadConfigOpt
+	ExtraTools      executor.ToolProvider
+	EnvdConnections envdlink.EnvdConnections
+	opt             LoadConfigOpt
+	executorFilesMu sync.Mutex
 }
 
 // NewConfigFiles 创建 ConfigFiles，保存一份配置加载参数。
@@ -256,6 +264,84 @@ func (f *ConfigFiles) SetDefaultModel(ctx context.Context, ref defs.ModelRef) (*
 	return f.reloadOrRestore(ctx, original)
 }
 
+// GetLocalDesktop 读取内置 local 的桌面配置。
+func (f *ConfigFiles) GetLocalDesktop(_ context.Context) (*defs.DesktopConfig, error) {
+	// 1. 读取启动时使用的配置来源。
+	cfg, _, err := LoadConfigSettings(&f.opt)
+	if err != nil {
+		return nil, err
+	}
+	return cfg.Server.Desktop, nil
+}
+
+// SetLocalDesktop 修改 server.desktop 后重载配置，重载失败则恢复原文件。
+func (f *ConfigFiles) SetLocalDesktop(ctx context.Context, desktop *defs.DesktopConfig) (*runtime.Definitions, error) {
+	// 1. 读取包含原注释和顺序的 YAML 文档。
+	path, err := GetConfigPath(f.opt.Home, f.opt.Path)
+	if err != nil {
+		return nil, err
+	}
+	original, err := readOriginalFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var document yaml.Node
+	if err := yaml.Unmarshal(original.content, &document); err != nil {
+		return nil, &Error{Path: path, Reason: "invalid YAML"}
+	}
+	noNode := document.Kind == 0
+	if noNode {
+		document = yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{{}}}
+	}
+	root := document.Content[0]
+	if root.Kind != 0 && root.Kind != yaml.MappingNode && root.Tag != "!!null" {
+		return nil, &Error{Path: path, Reason: "invalid YAML"}
+	}
+	// 2. 只替换或删除桌面配置。
+	toBlockMapping(root)
+	server := getOrAddMappingEntry(root, "server")
+	address := ""
+	if desktop != nil {
+		address = strings.TrimSpace(desktop.VNCAddress)
+	}
+	if address == "" {
+		if len(server.Content) == 0 {
+			return f.Reload(ctx)
+		}
+		deleteMappingEntry(server, "desktop")
+		if len(server.Content) == 0 {
+			deleteMappingEntry(root, "server")
+		}
+	} else {
+		if server.Kind != 0 && server.Kind != yaml.MappingNode && server.Tag != "!!null" {
+			return nil, &Error{Path: path, Reason: "invalid YAML"}
+		}
+		toBlockMapping(server)
+		desktopNode := getOrAddMappingEntry(server, "desktop")
+		toBlockMapping(desktopNode)
+		addressNode := getOrAddMappingEntry(desktopNode, "vnc_address")
+		addressNode.Kind, addressNode.Tag, addressNode.Value = yaml.ScalarNode, "!!str", address
+		if desktop.VNCPassword == "" {
+			deleteMappingEntry(desktopNode, "vnc_password")
+		} else {
+			password := getOrAddMappingEntry(desktopNode, "vnc_password")
+			password.Kind, password.Tag, password.Style, password.Value = yaml.ScalarNode, "!!str", yaml.DoubleQuotedStyle, desktop.VNCPassword
+		}
+	}
+	// 3. 原子写入并重载；空文件中的注释接在新配置之前。
+	content, err := encodeYAML(&document)
+	if err != nil {
+		return nil, err
+	}
+	if noNode && len(original.content) > 0 {
+		content = slices.Concat(bytes.TrimRight(original.content, "\n"), []byte{'\n'}, content)
+	}
+	if err := writeFileAtomic(path, content); err != nil {
+		return nil, err
+	}
+	return f.reloadOrRestore(ctx, original)
+}
+
 // isBuiltinExecutorID 检查 ID 是否为保留的内置 Executor。
 func isBuiltinExecutorID(id string) bool {
 	return id == defs.LocalExecutorID || id == BuiltinExecutorID || id == defs.MemoryExecutorID
@@ -287,7 +373,7 @@ func (f *ConfigFiles) ListExecutorConfigs(_ context.Context) (executors []defs.E
 
 // SetExecutor 原子写入 executors/<id>.yaml 并重新加载配置；失败时恢复原文件。
 func (f *ConfigFiles) SetExecutor(ctx context.Context, executorCfg defs.ExecutorConfig) (*runtime.Definitions, error) {
-	// 1. 校验 Executor ID 非法或保留，提前拒绝不碰文件。
+	// 1. 校验 Executor ID 非法或保留、desktop 段是否可用，提前拒绝不碰文件。
 	executorCfg.ID = strings.TrimSpace(executorCfg.ID)
 	if !isValidID(executorCfg.ID) {
 		return nil, errors.New("invalid executor id")
@@ -304,19 +390,50 @@ func (f *ConfigFiles) SetExecutor(ctx context.Context, executorCfg defs.Executor
 			IdentityFile: strings.TrimSpace(executorCfg.SSH.IdentityFile),
 		}
 	}
+	if executorCfg.Desktop != nil {
+		desktopConfig := *executorCfg.Desktop
+		executorCfg.Desktop = &desktopConfig
+	}
+	if err := normalizeExecutorDesktop(&executorCfg); err != nil {
+		return nil, err
+	}
 	executorCfg.Description = strings.TrimSpace(executorCfg.Description)
 	executorCfg.WorkspaceDirectory = strings.TrimSpace(executorCfg.WorkspaceDirectory)
 	// 2. 加载配置、编码 YAML、记录原文件快照后原子写入并热重载，失败自动回滚。
+	f.executorFilesMu.Lock()
+	defer f.executorFilesMu.Unlock()
 	cfg, err := LoadConfig(&f.opt)
-	if err != nil {
-		return nil, err
-	}
-	content, err := encodeYAML(&executorCfg)
 	if err != nil {
 		return nil, err
 	}
 	path := filepath.Join(cfg.Executors.Directory, executorCfg.ID+".yaml")
 	original, err := readOriginalFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if executorCfg.Kind == defs.ExecutorKindEnvd {
+		var value defs.EnvdExecutorConfig
+		if executorCfg.Envd != nil {
+			value = *executorCfg.Envd
+		}
+		value.Token, value.Machine = "", nil
+		if original.existed {
+			var saved defs.ExecutorConfig
+			if err := readYAML(path, &saved); err != nil {
+				return nil, err
+			}
+			if saved.Envd != nil {
+				value.Token, value.Machine = saved.Envd.Token, saved.Envd.Machine
+			}
+		}
+		if value.Token == "" {
+			var token [32]byte
+			rand.Read(token[:])
+			value.Token = hex.EncodeToString(token[:])
+		}
+		executorCfg.Envd = &value
+	}
+	content, err := encodeExecutorYAML(&executorCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -336,6 +453,8 @@ func (f *ConfigFiles) DeleteExecutor(ctx context.Context, executorID string) (*r
 	if isBuiltinExecutorID(executorID) {
 		return nil, fmt.Errorf("builtin executor %s cannot be modified", executorID)
 	}
+	f.executorFilesMu.Lock()
+	defer f.executorFilesMu.Unlock()
 	cfg, err := LoadConfig(&f.opt)
 	if err != nil {
 		return nil, err
@@ -767,7 +886,7 @@ func (f *ConfigFiles) Reload(ctx context.Context) (*runtime.Definitions, error) 
 	if f.DataDirectory != "" {
 		cfg.DataDirectory = f.DataDirectory
 	}
-	definitions, err := cfg.GetRuntimeDefinitions(ctx)
+	definitions, err := cfg.GetRuntimeDefinitions(ctx, f.EnvdConnections)
 	if err != nil {
 		return nil, err
 	}
@@ -1267,4 +1386,59 @@ func SaveRuntimeToken(path, configuredToken, token string) error {
 		return err
 	}
 	return writeFileAtomic(path, data)
+}
+
+// SaveEnvdMachine 保存机器上报的信息，变化时重新加载定义。
+func (f *ConfigFiles) SaveEnvdMachine(ctx context.Context, id, token string, machine defs.EnvdMachineInfo) (*runtime.Definitions, error) {
+	f.executorFilesMu.Lock()
+	defer f.executorFilesMu.Unlock()
+	cfg, err := LoadConfig(&f.opt)
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(cfg.Executors.Directory, id+".yaml")
+	original, err := readOriginalFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if !original.existed {
+		return nil, envdlink.ErrMachineRemoved
+	}
+	var definition defs.ExecutorConfig
+	if err = decodeYAML(bytes.NewReader(original.content), &definition); err != nil {
+		return nil, errors.New("invalid executor configuration")
+	}
+	if definition.Kind != defs.ExecutorKindEnvd || definition.Envd == nil || definition.Envd.Token != token {
+		return nil, envdlink.ErrMachineRemoved
+	}
+	if definition.Envd.Machine != nil && reflect.DeepEqual(*definition.Envd.Machine, machine) && definition.WorkspaceDirectory != "" {
+		return nil, nil
+	}
+	definition.Envd.Machine = &machine
+	if definition.WorkspaceDirectory == "" {
+		definition.WorkspaceDirectory = machine.HomeDirectory
+	}
+	contents, err := encodeExecutorYAML(&definition)
+	if err != nil {
+		return nil, err
+	}
+	if err = writeFileAtomic(path, contents); err != nil {
+		return nil, err
+	}
+	return f.reloadOrRestore(ctx, original)
+}
+
+// encodeExecutorYAML 区分未设置权限和显式清空权限。
+func encodeExecutorYAML(definition *defs.ExecutorConfig) ([]byte, error) {
+	// 1. 只给显式空列表补上配置项。
+	if definition.Capabilities == nil || len(definition.Capabilities) > 0 {
+		return encodeYAML(definition)
+	}
+	var root yaml.Node
+	if err := root.Encode(definition); err != nil {
+		return nil, err
+	}
+	entry := getOrAddMappingEntry(&root, "capabilities")
+	*entry = yaml.Node{Kind: yaml.SequenceNode, Style: yaml.FlowStyle}
+	return encodeYAML(&root)
 }

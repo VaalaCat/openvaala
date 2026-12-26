@@ -1,0 +1,1596 @@
+import { useEffect, useRef, useState, type ComponentProps } from "react"
+import { useStore } from "@nanostores/react"
+import { atom } from "nanostores"
+import { useQuery } from "@tanstack/react-query"
+import { useTranslation } from "react-i18next"
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  ClipboardPasteIcon,
+  CopyIcon,
+  CommandIcon,
+  EyeIcon,
+  InfoIcon,
+  KeyboardIcon,
+  MonitorIcon,
+  MoreHorizontalIcon,
+  ScanIcon,
+  RefreshCwIcon,
+  ScreenShareIcon,
+  TerminalIcon,
+} from "lucide-react"
+import { LatticeLoader } from "@/components/base/lattice-loader"
+import { useServerConnection } from "@/components/server-connection-provider"
+import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuShortcut,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import {
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyTitle,
+} from "@/components/ui/empty"
+import { Input } from "@/components/ui/input"
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip"
+import { useIsMobile } from "@/hooks/use-mobile"
+import { useFileDefaultExecutor } from "@/hooks/use-work-location"
+import { executorListOptions } from "@/lib/query/executor"
+import {
+  $desktopQuality,
+  $desktopTouchMode,
+  $desktopTransferSize,
+  type DesktopQuality,
+  type DesktopTransferSize,
+} from "@/lib/appearance/preferences"
+import { cn } from "@/lib/utils"
+import { copyText } from "@/lib/clipboard"
+import { notifyFailure, notifySuccess } from "@/lib/notify"
+import { MobileRemoteKeys } from "./mobile-remote-keys"
+import {
+  getDesktopKeyboardAction,
+  type DesktopKeyboardEvent,
+  type DesktopKeyboardState,
+  getDesktopPoint,
+  leftButton,
+  middleButton,
+  rightButton,
+  TouchGestures,
+  type DesktopInput,
+  type DesktopTouchMode,
+  type DesktopView,
+  type Point,
+  type Size,
+  type ViewZoom,
+} from "@/lib/workspace/remote-desktop-input"
+import {
+  getScaledDesktopSize,
+  type RemoteDesktopSession,
+} from "@/lib/workspace/remote-desktop-session"
+import type { DesktopEncoding } from "@/lib/workspace/remote-desktop.worker"
+import {
+  getDesktopExecutorIDs,
+  type TabWorkspace,
+} from "@/lib/workspace/tab-workspace"
+
+const keyCombinations = [
+  { label: "Ctrl+Alt+Del", keys: ["Control", "Alt", "Delete"] },
+  { label: "Alt+Tab", keys: ["Alt", "Tab"] },
+  { label: "Alt+F4", keys: ["Alt", "F4"] },
+  { label: "Super", keys: ["Meta"] },
+  { label: "Ctrl+Esc", keys: ["Control", "Escape"] },
+]
+const desktopMobileKeys = [
+  { key: "Enter", label: "Enter" },
+  { key: "Delete", label: "Del" },
+  { key: "Home", label: "Home" },
+  { key: "End", label: "End" },
+  { key: "PageUp", label: "PgUp" },
+  { key: "PageDown", label: "PgDn" },
+  { key: "ArrowLeft", label: "←" },
+  { key: "ArrowUp", label: "↑" },
+  { key: "ArrowDown", label: "↓" },
+  { key: "ArrowRight", label: "→" },
+  ...Array.from({ length: 12 }, (_, i) => ({
+    key: `F${i + 1}`,
+    label: `F${i + 1}`,
+  })),
+]
+const keyboardPlaceholder = "\u200B"
+
+// 在所在分栏或手机抽屉选择一台可用的桌面。
+export function RemoteDesktopEntry({
+  workspace,
+  tabSetID,
+  onOpened,
+}: {
+  workspace: TabWorkspace
+  tabSetID?: string
+  onOpened?: () => void
+}) {
+  const { t } = useTranslation()
+  const defaultExecutorID = useFileDefaultExecutor(workspace.conversationID)
+  const executors = useQuery(executorListOptions(useServerConnection())).data
+    ?.executors
+  const ids = getDesktopExecutorIDs(executors ?? [], defaultExecutorID)
+  if (!ids.length) return null
+  const open = (executorID: string) => {
+    workspace.openDesktop(executorID, tabSetID)
+    onOpened?.()
+  }
+  const title = t("workspace.desktop.title")
+  if (ids.length > 1) {
+    const items = (
+      <DropdownMenuGroup>
+        {ids.map((id) => (
+          <DropdownMenuItem key={id} onClick={() => open(id)}>
+            <span className="truncate">{id}</span>
+          </DropdownMenuItem>
+        ))}
+      </DropdownMenuGroup>
+    )
+    return onOpened ? (
+      <DropdownMenu modal={false}>
+        <DropdownMenuTrigger
+          render={<Button variant="outline" className="flex-1 text-ui" />}
+        >
+          <ScreenShareIcon data-icon="inline-start" />
+          {title}
+          <ChevronDownIcon data-icon="inline-end" />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent side="top">{items}</DropdownMenuContent>
+      </DropdownMenu>
+    ) : (
+      <DropdownMenuSub>
+        <DropdownMenuSubTrigger>
+          <ScreenShareIcon />
+          {title}
+        </DropdownMenuSubTrigger>
+        <DropdownMenuSubContent>{items}</DropdownMenuSubContent>
+      </DropdownMenuSub>
+    )
+  }
+  const [id] = ids
+  const suffix =
+    defaultExecutorID && id !== defaultExecutorID ? (
+      <DropdownMenuShortcut>@{id}</DropdownMenuShortcut>
+    ) : null
+  return onOpened ? (
+    <Button
+      variant="outline"
+      className="flex-1 text-ui"
+      onClick={() => open(id)}
+    >
+      <ScreenShareIcon data-icon="inline-start" />
+      {title}
+      {suffix}
+    </Button>
+  ) : (
+    <DropdownMenuItem onClick={() => open(id)}>
+      <ScreenShareIcon />
+      {title}
+      {suffix}
+    </DropdownMenuItem>
+  )
+}
+
+// 显示执行器的桌面画面和工具栏，接收键鼠和触摸，连接中和断开时显示状态。
+export function RemoteDesktopPanel({
+  workspace,
+  executorID,
+  session,
+}: {
+  workspace: TabWorkspace
+  executorID: string
+  session: RemoteDesktopSession
+}) {
+  const { t } = useTranslation()
+  const viewRef = useRef<HTMLDivElement>(null)
+  const executors = useQuery(executorListOptions(useServerConnection())).data
+  const canOpenTerminal = executors?.executors
+    .find((item) => item.id === executorID)
+    ?.capabilities?.includes("terminal")
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const previewCanvasRef = useRef<HTMLCanvasElement>(null)
+  const keyboardRef = useRef<HTMLTextAreaElement>(null)
+  const phase = useStore(session.$phase)
+  const error = useStore(session.$error)
+  const screen = useStore(session.$screen)
+  const hasPicture = useStore(session.$hasPicture)
+  const operationError = useStore(session.$operationError)
+  const readOnly = useStore(session.$readOnly)
+  const mobile = useIsMobile()
+  const [keyboardOpen, setKeyboardOpen] = useState(false)
+  const [pendingModifiers] = useState(() => atom<string[]>([]))
+  const modifiers = useStore(pendingModifiers)
+  const updateModifiers = (keys: string[]) => pendingModifiers.set(keys)
+  const sendKeys = (keys: string[], includePending = true) => {
+    const combined = [
+      ...new Set([...(includePending ? pendingModifiers.get() : []), ...keys]),
+    ]
+    updateModifiers([])
+    for (const key of combined) session.send({ kind: "key", key, down: true })
+    for (const key of combined.toReversed())
+      session.send({ kind: "key", key, down: false })
+  }
+  const sendText = (text: string) => {
+    if (!text) return
+    if (pendingModifiers.get().length && /^[\x20-\x7e]$/.test(text))
+      sendKeys([text])
+    else {
+      updateModifiers([])
+      session.send({ kind: "text", text })
+    }
+  }
+  const mobileKeyButton = ([key, label]: string[]) => {
+    const isModifier = key === "Control" || key === "Alt" || key === "Meta"
+    return (
+      <Button
+        key={key}
+        variant="ghost"
+        className="text-code aria-pressed:bg-foreground aria-pressed:text-background"
+        aria-pressed={isModifier ? modifiers.includes(key) : undefined}
+        onClick={() => {
+          if (!isModifier) sendKeys([key])
+          else
+            updateModifiers(
+              modifiers.includes(key)
+                ? modifiers.filter((id) => id !== key)
+                : [...modifiers, key]
+            )
+        }}
+      >
+        {label}
+      </Button>
+    )
+  }
+  const keyboardInput = useRef({ mobile, sendKeys, pendingModifiers })
+  useEffect(() => {
+    keyboardInput.current = { mobile, sendKeys, pendingModifiers }
+  })
+  const closeKeyboard = () => {
+    keyboardRef.current?.blur()
+    setKeyboardOpen(false)
+    updateModifiers([])
+  }
+  useEffect(() => {
+    if (readOnly || phase !== "connected" || !mobile) {
+      keyboardRef.current?.blur()
+    }
+  }, [readOnly, phase, mobile])
+  const showsScreen = phase !== "disconnected" && !!screen
+  const { viewSize, zoom, touchpadPointer } = useDesktopInput(
+    session,
+    viewRef,
+    canvasRef,
+    keyboardRef,
+    keyboardInput
+  )
+  const cursorImage = useCursorImage(session)
+  const pointer = useStore(session.$pointer)
+  const displayedPointer = (!readOnly && touchpadPointer) || pointer
+  const [isPointerInside, setPointerInside] = useState(false)
+  // 1. 隐藏的标签页和抽屉让画面区域尺寸变为零，据此接入或断开。
+  useEffect(() => {
+    session.setCanvas(canvasRef.current, previewCanvasRef.current)
+    return () => {
+      session.setVisible(false)
+      session.setCanvas(null)
+    }
+  }, [session])
+  useEffect(() => {
+    session.setVisible(viewSize.width > 0 && viewSize.height > 0)
+  }, [session, viewSize])
+  // 2. 按错误码选择标题和操作，服务端原文单独保留。
+  const executor = { executor: executorID }
+  const copy = {
+    envd_missing: {
+      title: "workspace.desktop.hostMissing",
+      install: "workspace.desktop.hostMissingInstall",
+    },
+    environment_missing: {
+      title: "workspace.desktop.environmentMissing",
+      install: "workspace.desktop.environmentMissingInstall",
+    },
+    permission_required: {
+      title: "workspace.desktop.permissionRequired",
+      hint: "workspace.desktop.permissionRequiredHint",
+    },
+    password_rejected: {
+      title: "workspace.desktop.passwordRejected",
+      hint: "workspace.desktop.passwordRejectedHint",
+    },
+    version_mismatch: {
+      title: "workspace.desktop.versionMismatch",
+      hint: "workspace.desktop.versionMismatchHint",
+    },
+    connect_failed: {
+      title: "workspace.desktop.connectFailed",
+      hint: "workspace.desktop.connectFailedHint",
+    },
+    connection_lost: { title: "workspace.desktop.connectionLost" },
+    not_supported: {
+      title: "workspace.desktop.notSupported",
+      hint: "workspace.desktop.notSupportedHint",
+    },
+  } as const
+  const code = error && "code" in error ? error.code : undefined
+  const errorCode =
+    code && code !== "worker_load_failed" && Object.hasOwn(copy, code)
+      ? code
+      : hasPicture
+        ? "connection_lost"
+        : "connect_failed"
+  const errorCopy = copy[errorCode]
+  const command =
+    error &&
+    "install" in errorCopy &&
+    "install_command" in error &&
+    error.install_command
+  const installCommand =
+    command && command.trim() && !/\p{Cc}/u.test(command) ? command : undefined
+  const workerLoadFailed = code === "worker_load_failed"
+  const operationMessage =
+    operationError &&
+    (operationError.operation === "resize"
+      ? t("workspace.desktop.resolutionRejected", executor)
+      : operationError.operation === "display"
+        ? t("workspace.desktop.displayRejected", executor)
+        : operationError.operation === "clipboard"
+          ? t("workspace.desktop.clipboardRejected")
+          : t("workspace.desktop.inputRejected", executor))
+  // 3. 仅在远端提供独立光标时叠画。
+  const fit =
+    screen &&
+    Math.min(viewSize.width / screen.width, viewSize.height / screen.height) *
+      zoom.scale
+  const remotePointer =
+    showsScreen &&
+    (readOnly || !isPointerInside) &&
+    displayedPointer &&
+    cursorImage &&
+    fit
+      ? {
+          x:
+            viewSize.width / 2 +
+            zoom.x +
+            (displayedPointer.x - screen.width / 2) * fit,
+          y:
+            viewSize.height / 2 +
+            zoom.y +
+            (displayedPointer.y - screen.height / 2) * fit,
+        }
+      : undefined
+  return (
+    <div className="flex size-full min-w-0 flex-col overflow-hidden">
+      <DesktopToolbar
+        session={session}
+        compact={viewSize.width < 420}
+        readOnly={readOnly}
+        onKeyCombination={(keys) => sendKeys(keys, false)}
+        screen={phase === "connected" ? screen : undefined}
+        onOpenKeyboard={() => {
+          keyboardRef.current?.focus({ preventScroll: true })
+          setKeyboardOpen(true)
+        }}
+      />
+      {operationMessage && phase === "connected" && (
+        <p
+          role="status"
+          className="shrink-0 border-b px-3 py-2 text-caption wrap-anywhere color-destructive"
+        >
+          {operationMessage}
+        </p>
+      )}
+      <div
+        ref={viewRef}
+        className="relative min-h-0 flex-1 overflow-hidden bg-muted/30"
+        onPointerEnter={(event) => {
+          setPointerInside(event.pointerType !== "touch")
+        }}
+        onPointerMove={(event) =>
+          setPointerInside(event.pointerType !== "touch")
+        }
+        onPointerLeave={() => setPointerInside(false)}
+      >
+        <canvas
+          ref={canvasRef}
+          role="img"
+          aria-label={t("workspace.desktop.canvas", executor)}
+          className={cn(
+            "absolute inset-0 size-full touch-none object-contain",
+            !showsScreen && "invisible"
+          )}
+          style={{
+            transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})`,
+            cursor:
+              !readOnly && cursorImage?.fits
+                ? `url(${cursorImage.url}) ${cursorImage.hotX} ${cursorImage.hotY}, default`
+                : "default",
+          }}
+        />
+        <canvas
+          ref={previewCanvasRef}
+          aria-hidden="true"
+          className={cn(
+            "pointer-events-none absolute inset-0 size-full object-contain",
+            !showsScreen && "invisible"
+          )}
+          style={{
+            transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})`,
+          }}
+        />
+        {showsScreen && <DesktopStreamInfo session={session} screen={screen} />}
+        {remotePointer && cursorImage && (
+          <img
+            src={cursorImage.url}
+            alt=""
+            data-remote-pointer
+            className="pointer-events-none absolute max-w-none"
+            style={{
+              left: remotePointer.x - cursorImage.hotX,
+              top: remotePointer.y - cursorImage.hotY,
+            }}
+          />
+        )}
+        <textarea
+          ref={keyboardRef}
+          className="pointer-events-none absolute top-0 left-0 size-px resize-none text-title opacity-0"
+          aria-label={t("workspace.desktop.keyboard")}
+          readOnly={readOnly}
+          tabIndex={-1}
+          autoComplete="off"
+          spellCheck={false}
+          autoCapitalize="off"
+          onBlur={closeKeyboard}
+        />
+        {!showsScreen && (
+          <div className="absolute inset-0 flex overflow-auto">
+            {phase === "disconnected" ? (
+              <Empty className="m-auto flex-none gap-4 p-3">
+                <EmptyHeader
+                  role="alert"
+                  className="w-full max-w-xl min-w-0 gap-1"
+                >
+                  <EmptyTitle className="text-section wrap-anywhere">
+                    {workerLoadFailed
+                      ? t("workspace.desktop.workerLoadFailed")
+                      : t(errorCopy.title, executor)}
+                  </EmptyTitle>
+                  {!workerLoadFailed &&
+                    (installCommand || "hint" in errorCopy) && (
+                      <EmptyDescription className="text-caption wrap-anywhere color-subtle">
+                        {installCommand
+                          ? canOpenTerminal
+                            ? t("workspace.desktop.installHint", executor)
+                            : t("workspace.desktop.copyInstallHint", executor)
+                          : "hint" in errorCopy && t(errorCopy.hint, executor)}
+                      </EmptyDescription>
+                    )}
+                  {error?.message && (
+                    <p className="mt-2 max-w-full text-caption wrap-anywhere whitespace-pre-wrap color-muted select-text">
+                      {error.message}
+                    </p>
+                  )}
+                </EmptyHeader>
+                {error && (
+                  <EmptyContent className="flex-row flex-wrap justify-center gap-2">
+                    {installCommand && "install" in errorCopy && (
+                      <Button
+                        className="text-ui"
+                        onClick={() => {
+                          if (canOpenTerminal) {
+                            workspace.openDesktopInstallTerminal(
+                              executorID,
+                              installCommand
+                            )
+                          } else {
+                            void copyText(installCommand).then(
+                              () => notifySuccess(t("common.copy.success")),
+                              (error) => notifyFailure(error, t)
+                            )
+                          }
+                        }}
+                      >
+                        {canOpenTerminal ? (
+                          <TerminalIcon data-icon="inline-start" />
+                        ) : (
+                          <CopyIcon data-icon="inline-start" />
+                        )}
+                        {canOpenTerminal
+                          ? t(errorCopy.install)
+                          : t("workspace.desktop.copyInstallCommand")}
+                      </Button>
+                    )}
+                    <Button
+                      variant="outline"
+                      className="text-ui"
+                      onClick={() =>
+                        workerLoadFailed
+                          ? window.location.reload()
+                          : session.reconnect()
+                      }
+                    >
+                      <RefreshCwIcon data-icon="inline-start" />
+                      {workerLoadFailed
+                        ? t("workspace.desktop.refreshPage")
+                        : errorCode === "connection_lost"
+                          ? t("workspace.desktop.reconnect")
+                          : t("common.actions.retry")}
+                    </Button>
+                  </EmptyContent>
+                )}
+              </Empty>
+            ) : (
+              <DesktopConnecting key={phase} showHint={phase === "attaching"} />
+            )}
+          </div>
+        )}
+      </div>
+      {mobile && keyboardOpen && !readOnly && phase === "connected" && (
+        <MobileRemoteKeys
+          canSend
+          isSending={() =>
+            session.$phase.get() === "connected" && !session.$readOnly.get()
+          }
+          onHide={closeKeyboard}
+          sendDirection={(direction) =>
+            sendKeys([
+              `Arrow${direction[0].toUpperCase()}${direction.slice(1)}`,
+            ])
+          }
+          beforeDirection={[
+            ["Escape", "Esc"],
+            ["Tab", "Tab"],
+            ["Control", "Ctrl"],
+          ].map(mobileKeyButton)}
+          afterDirection={[
+            ["Alt", "Alt"],
+            ["Meta", "Super"],
+          ].map(mobileKeyButton)}
+          moreKeys={
+            <>
+              <Button
+                variant="ghost"
+                aria-label={t("workspace.terminal.paste")}
+                onClick={async () => {
+                  try {
+                    sendText(await navigator.clipboard.readText())
+                  } catch (error) {
+                    notifyFailure(error, t)
+                  }
+                }}
+              >
+                <ClipboardPasteIcon />
+              </Button>
+              {desktopMobileKeys.map(({ key, label }) => (
+                <Button
+                  key={key}
+                  variant="ghost"
+                  className="text-code"
+                  onClick={() => sendKeys([key])}
+                >
+                  {label}
+                </Button>
+              ))}
+              {keyCombinations.map(({ label, keys }) => (
+                <Button
+                  key={label}
+                  variant="ghost"
+                  className="text-code"
+                  onClick={() => sendKeys(keys, false)}
+                >
+                  {label}
+                </Button>
+              ))}
+            </>
+          }
+        />
+      )}
+    </div>
+  )
+}
+
+// 等待首帧，十秒后提示检查远端屏幕共享。
+function DesktopConnecting({ showHint }: { showHint: boolean }) {
+  const { t } = useTranslation()
+  const [waiting, setWaiting] = useState(false)
+  useEffect(() => {
+    if (!showHint) return
+    const timer = setTimeout(() => setWaiting(true), 10_000)
+    return () => clearTimeout(timer)
+  }, [showHint])
+  return (
+    <Empty className="p-3">
+      <LatticeLoader
+        className="color-muted"
+        aria-label={t("workspace.desktop.connecting")}
+      />
+      <EmptyDescription className="max-w-sm text-caption" role="status">
+        {t(
+          waiting && showHint
+            ? "workspace.desktop.noPicture"
+            : "workspace.desktop.connecting"
+        )}
+      </EmptyDescription>
+    </Empty>
+  )
+}
+
+// 把会话里的光标图换成可用在样式里的地址；隐藏的空光标没有图。
+function useCursorImage(session: RemoteDesktopSession) {
+  const [image, setImage] = useState<{
+    url: string
+    hotX: number
+    hotY: number
+    fits: boolean
+  }>()
+  // 订阅时立即转换，会话随后释放旧图不影响这里。
+  useEffect(
+    () =>
+      session.$cursor.subscribe((cursor) => {
+        if (!cursor?.image) return setImage(undefined)
+        const canvas = document.createElement("canvas")
+        canvas.width = cursor.image.width
+        canvas.height = cursor.image.height
+        canvas.getContext("2d")!.drawImage(cursor.image, 0, 0)
+        setImage({
+          url: canvas.toDataURL(),
+          hotX: cursor.hotX,
+          hotY: cursor.hotY,
+          fits: canvas.width <= 128 && canvas.height <= 128,
+        })
+      }),
+    [session]
+  )
+  return image
+}
+
+// 接收画面上的鼠标、滚轮和触摸以及隐藏文本框的键盘和粘贴，返回画面区域尺寸和本地缩放。
+function useDesktopInput(
+  session: RemoteDesktopSession,
+  viewRef: React.RefObject<HTMLDivElement | null>,
+  canvasRef: React.RefObject<HTMLCanvasElement | null>,
+  keyboardRef: React.RefObject<HTMLTextAreaElement | null>,
+  keyboardInput: React.RefObject<{
+    mobile: boolean
+    sendKeys(keys: string[]): void
+    pendingModifiers: { get(): string[]; set(keys: string[]): void }
+  }>
+) {
+  const [viewSize, setViewSize] = useState<Size>({ width: 0, height: 0 })
+  const [zoom, setZoom] = useState<ViewZoom>({ scale: 1, x: 0, y: 0 })
+  const [touchpadPointer, setTouchpadPointer] = useState<Point>()
+  useEffect(() => {
+    const view = viewRef.current!
+    const canvas = canvasRef.current!
+    const keyboard = keyboardRef.current!
+    const events = new AbortController()
+    const { signal } = events
+    const pressedPointers = new Set<number>()
+    const getView = (): DesktopView | undefined => {
+      const screen = session.$screen.get()
+      if (!screen) return
+      const bounds = view.getBoundingClientRect()
+      if (bounds.width && bounds.height) return { view: bounds, screen }
+    }
+    const primaryTouch = matchMedia("(pointer: coarse)")
+    const gestures = new TouchGestures(getView, {
+      mode:
+        $desktopTouchMode.get() ||
+        (primaryTouch.matches ? "touchpad" : "direct"),
+      getPointer: session.$pointer.get,
+      supportsNativeTouch: () => session.$screen.get()?.nativeTouch,
+      isReadOnly: () =>
+        session.$readOnly.get() || session.$phase.get() !== "connected",
+      takeModifiers: () => {
+        const pending = keyboardInput.current.pendingModifiers
+        const keys = pending.get()
+        pending.set([])
+        return keys
+      },
+    })
+    const sendTouch = (inputs: DesktopInput[]) => {
+      for (const input of inputs) session.send(input, "touch")
+    }
+    let tapTimer: number | undefined
+    const syncTouch = () => {
+      setZoom(gestures.zoom)
+      setTouchpadPointer(gestures.pointer)
+      reportOutputView()
+      clearTimeout(tapTimer)
+      const deadline = gestures.tapReleaseAt
+      if (deadline !== undefined)
+        tapTimer = window.setTimeout(
+          () => sendTouch(gestures.expireTap(deadline)),
+          Math.max(0, deadline - performance.now())
+        )
+    }
+    const cancelTouch = () => {
+      sendTouch(gestures.cancel())
+      syncTouch()
+    }
+    const changeTouchMode = () => {
+      sendTouch(
+        gestures.setMode(
+          $desktopTouchMode.get() ||
+            (primaryTouch.matches ? "touchpad" : "direct")
+        )
+      )
+      syncTouch()
+    }
+    const stopTouchMode = $desktopTouchMode.listen(changeTouchMode)
+    const stopReadOnly = session.$readOnly.listen((enabled) => {
+      if (enabled) cancelTouch()
+    })
+    const stopPhase = session.$phase.listen((phase) => {
+      if (phase !== "connected") cancelTouch()
+    })
+    const stopScreen = session.$screen.listen((screen, before) => {
+      if (!before || !screen || !gestures.pointer) return
+      if (before.width === screen.width && before.height === screen.height)
+        return
+      gestures.pointer = {
+        x: (gestures.pointer.x * screen.width) / before.width,
+        y: (gestures.pointer.y * screen.height) / before.height,
+      }
+      setTouchpadPointer(gestures.pointer)
+    })
+    primaryTouch.addEventListener("change", changeTouchMode, { signal })
+    window.addEventListener("blur", cancelTouch, { signal })
+    session.setBeforeKeyboardInput(() => {
+      if (gestures.tapReleaseAt === undefined) return
+      sendTouch(gestures.releasePendingTap())
+      syncTouch()
+    })
+    let lastTouch: ReturnType<typeof point>
+    let keyboardPan = 0
+    const reportOutputView = () => {
+      const { width, height } = view.getBoundingClientRect()
+      session.setOutputView(
+        keyboardInput.current.mobile && document.activeElement === keyboard
+          ? undefined
+          : { width, height },
+        devicePixelRatio,
+        gestures.zoom.scale,
+        pressedPointers.size > 0
+      )
+    }
+    window.addEventListener("resize", reportOutputView, { signal })
+    window.addEventListener(
+      "blur",
+      () => {
+        pressedPointers.clear()
+        reportOutputView()
+      },
+      { signal }
+    )
+    const observer = new ResizeObserver(() => {
+      const { width, height } = view.getBoundingClientRect()
+      setViewSize({ width, height })
+      if (!width || !height) {
+        cancelTouch()
+        return
+      }
+      // 1. 键盘占掉画面底部时让最近触点露出，收起时恢复原平移。
+      const target = getView()
+      if (target && gestures.pointer) {
+        gestures.centerView(target)
+        keyboardPan = 0
+      } else if (keyboardInput.current.mobile) {
+        const y = gestures.zoom.y - keyboardPan
+        const screen = session.$screen.get()
+        keyboardPan = 0
+        if (document.activeElement === keyboard && lastTouch && screen) {
+          const scale =
+            Math.min(width / screen.width, height / screen.height) *
+            gestures.zoom.scale
+          const touchY =
+            height / 2 +
+            y +
+            ((lastTouch.y * screen.height) / lastTouch.frameSize.height -
+              screen.height / 2) *
+              scale
+          keyboardPan = Math.max(8, Math.min(height - 8, touchY)) - touchY
+        }
+        gestures.zoom = { ...gestures.zoom, y: y + keyboardPan }
+      } else gestures.zoom = { scale: 1, x: 0, y: 0 }
+      setZoom(gestures.zoom)
+      reportOutputView()
+    })
+    observer.observe(view)
+
+    // 2. 鼠标移动合并发送，按下和松开前先丢掉排队的移动。
+    let moveTimer: number | undefined
+    let pendingMove: Extract<DesktopInput, { kind: "mouse" }> | undefined
+    const cancelMove = () => {
+      clearTimeout(moveTimer)
+      moveTimer = pendingMove = undefined
+    }
+    const point = (event: MouseEvent, clamp = false) => {
+      const target = getView()
+      if (!target) return
+      const position = getDesktopPoint(
+        target.view,
+        target.screen,
+        gestures.zoom,
+        event.clientX,
+        event.clientY,
+        clamp
+      )
+      return (
+        position && {
+          ...position,
+          frameSize: {
+            width: target.screen.width,
+            height: target.screen.height,
+          },
+        }
+      )
+    }
+    // DOM 的按键位是左、右、中，远端是左、中、右。
+    const getButtons = ({ buttons }: MouseEvent) =>
+      (buttons & 1 ? leftButton : 0) |
+      (buttons & 4 ? middleButton : 0) |
+      (buttons & 2 ? rightButton : 0)
+    const pointer = (event: PointerEvent) => {
+      const down = event.type === "pointerdown"
+      if (down) pressedPointers.add(event.pointerId)
+      else if (event.type !== "pointermove")
+        pressedPointers.delete(event.pointerId)
+      if (event.type !== "pointermove") reportOutputView()
+      if (event.pointerType === "touch" || event.pointerType === "pen") {
+        if (down) {
+          if (document.activeElement === keyboard) event.preventDefault()
+          lastTouch = point(event)
+          canvas.setPointerCapture(event.pointerId)
+        }
+        cancelMove()
+        sendTouch(gestures.handle(event, event.timeStamp))
+        syncTouch()
+        return
+      }
+      if (event.type === "lostpointercapture") return
+      if (down) {
+        cancelTouch()
+        event.preventDefault()
+        keyboard.focus({ preventScroll: true })
+      }
+      const position = point(
+        event,
+        !down && canvas.hasPointerCapture(event.pointerId)
+      )
+      if (!position) return
+      if (down) canvas.setPointerCapture(event.pointerId)
+      const input: DesktopInput = {
+        kind: "mouse",
+        ...position,
+        buttons: getButtons(event),
+      }
+      if (event.type === "pointermove") {
+        if (
+          pendingMove &&
+          (pendingMove.frameSize.width !== input.frameSize.width ||
+            pendingMove.frameSize.height !== input.frameSize.height)
+        ) {
+          session.send(pendingMove)
+          cancelMove()
+        }
+        pendingMove = input
+        moveTimer ??= window.setTimeout(() => {
+          session.send(pendingMove!)
+          pendingMove = moveTimer = undefined
+        }, 16)
+        return
+      }
+      cancelMove()
+      session.send(input)
+    }
+    for (const kind of [
+      "pointerdown",
+      "pointerup",
+      "pointermove",
+      "pointercancel",
+      "lostpointercapture",
+    ] as const)
+      canvas.addEventListener(kind, pointer, { signal })
+    canvas.addEventListener("contextmenu", (event) => event.preventDefault(), {
+      signal,
+    })
+    // 3. 滚轮攒够一格才发，100 像素或 3 行算一格。
+    const wheelRest = { x: 0, y: 0 }
+    canvas.addEventListener(
+      "wheel",
+      (event) => {
+        const position = point(event)
+        if (!position) return
+        event.preventDefault()
+        const perTick = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 3 : 100
+        wheelRest.x += event.deltaX / perTick
+        wheelRest.y += event.deltaY / perTick
+        const wheel_x = Math.trunc(wheelRest.x)
+        const wheel_y = Math.trunc(wheelRest.y)
+        if (!wheel_x && !wheel_y) return
+        wheelRest.x -= wheel_x
+        wheelRest.y -= wheel_y
+        cancelMove()
+        session.send({
+          kind: "mouse",
+          ...position,
+          buttons: getButtons(event),
+          wheel_x,
+          wheel_y,
+        })
+      },
+      { signal, passive: false }
+    )
+
+    // 4. 键盘：可见字符和输入法结果发文字，其余发按键；松开时沿用按下时的键名。
+    const heldKeys = new Map<string, string>()
+    const isMac = /Mac|iP(hone|ad|od)/.test(navigator.platform)
+    const pasteKey = () =>
+      [...heldKeys.values()].includes("Shift") ? "V" : "v"
+    let keyboardState: DesktopKeyboardState = {}
+    const dispatch = (input: DesktopKeyboardEvent) => {
+      if (session.$readOnly.get()) return
+      const { sendKeys, pendingModifiers } = keyboardInput.current
+      const action = getDesktopKeyboardAction(
+        keyboardState,
+        input,
+        !!pendingModifiers.get().length
+      )
+      if (!action) return
+      if ("event" in input && input.kind !== "input")
+        input.event.preventDefault()
+      if (action.kind === "hold" && input.kind === "keydown") {
+        heldKeys.set(input.event.code, action.value)
+        session.send({ kind: "key", key: action.value, down: true })
+      } else if (action.kind === "tap") sendKeys([action.value])
+      else {
+        pendingModifiers.set([])
+        session.send({ kind: "text", text: action.value })
+      }
+    }
+    const key = (event: KeyboardEvent) => {
+      if (session.$readOnly.get()) return
+      event.stopPropagation()
+      if (event.type === "keyup") {
+        const name = heldKeys.get(event.code)
+        if (!name) return
+        event.preventDefault()
+        heldKeys.delete(event.code)
+        session.send({ kind: "key", key: name, down: false })
+        // macOS 按着 Command 时其他键没有松开事件。
+        if (isMac && name === "Meta") {
+          session.releaseAll()
+          heldKeys.clear()
+        }
+        return
+      }
+      if (
+        !keyboardState.composing &&
+        !event.isComposing &&
+        event.keyCode !== 229 &&
+        event.code === "KeyV" &&
+        !event.altKey &&
+        (event.ctrlKey || (isMac && event.metaKey))
+      ) {
+        // 系统自己的粘贴快捷键交给 paste 事件；macOS 上 Ctrl+V 不触发它。
+        if (!isMac || event.metaKey) return
+        event.preventDefault()
+        void session.pasteFromClipboard(pasteKey(), () =>
+          navigator.clipboard?.readText()
+        )
+        return
+      }
+      dispatch({ kind: "keydown", event })
+    }
+    keyboard.addEventListener("keydown", key, { signal })
+    keyboard.addEventListener("keyup", key, { signal })
+    keyboard.addEventListener(
+      "paste",
+      (event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        session.send({
+          kind: "paste",
+          key: pasteKey(),
+          text: event.clipboardData?.getData("text/plain"),
+        })
+      },
+      { signal }
+    )
+    const resetKeyboard = () => {
+      keyboard.value = keyboardInput.current.mobile ? keyboardPlaceholder : ""
+      keyboard.setSelectionRange(keyboard.value.length, keyboard.value.length)
+    }
+    keyboard.addEventListener(
+      "beforeinput",
+      (event) => {
+        dispatch({ kind: "beforeinput", event, text: "" })
+        if (event.defaultPrevented) resetKeyboard()
+      },
+      { signal }
+    )
+    keyboard.addEventListener(
+      "input",
+      (event) => {
+        const input = event as InputEvent
+        dispatch({
+          kind: "input",
+          event: input,
+          text: keyboard.value.replaceAll(keyboardPlaceholder, ""),
+        })
+        if (!keyboardState.composing && !input.isComposing) resetKeyboard()
+      },
+      { signal }
+    )
+    keyboard.addEventListener(
+      "compositionstart",
+      () => dispatch({ kind: "compositionstart", text: "" }),
+      { signal }
+    )
+    keyboard.addEventListener(
+      "compositionend",
+      (event) => {
+        dispatch({ kind: "compositionend", text: event.data })
+        resetKeyboard()
+      },
+      { signal }
+    )
+    keyboard.addEventListener(
+      "focus",
+      () => {
+        resetKeyboard()
+        session.setFocused(true)
+        if (keyboardInput.current.mobile) {
+          gestures.setKeyboardFocused(true)
+          setZoom(gestures.zoom)
+        }
+      },
+      {
+        signal,
+      }
+    )
+    keyboard.addEventListener(
+      "blur",
+      () => {
+        heldKeys.clear()
+        keyboardState = {}
+        cancelMove()
+        gestures.setKeyboardFocused(false)
+        cancelTouch()
+        session.setFocused(false)
+      },
+      { signal }
+    )
+    return () => {
+      observer.disconnect()
+      events.abort()
+      cancelMove()
+      clearTimeout(tapTimer)
+      sendTouch(gestures.cancel())
+      stopTouchMode()
+      stopReadOnly()
+      stopPhase()
+      stopScreen()
+      session.setBeforeKeyboardInput()
+      session.setFocused(false)
+    }
+  }, [session, viewRef, canvasRef, keyboardRef, keyboardInput])
+  return { viewSize, zoom, touchpadPointer }
+}
+
+// 带提示的工具栏图标按钮，禁用时仍可悬停。
+export function ToolbarButton({
+  label,
+  tooltip = label,
+  disabled,
+  ...props
+}: { label: string; tooltip?: string } & ComponentProps<
+  typeof TooltipTrigger
+>) {
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        delay={600}
+        aria-label={label}
+        {...props}
+        render={
+          <Button
+            type="button"
+            variant="ghost"
+            size={props["aria-pressed"] ? "default" : "icon"}
+            className={cn(
+              "color-subtle hover:text-current aria-disabled:opacity-50 aria-expanded:text-current aria-pressed:bg-accent aria-pressed:text-foreground",
+              props["aria-pressed"] ? "gap-2 text-ui" : "w-7"
+            )}
+            disabled={disabled}
+            focusableWhenDisabled
+          />
+        }
+      />
+      <TooltipContent side="top" className="text-caption">
+        {tooltip}
+      </TooltipContent>
+    </Tooltip>
+  )
+}
+
+// 只读开关、分辨率、组合键和手机的文本输入；窄面板把分辨率和组合键收进「更多」。
+const codecNames = {
+  h264: "H.264",
+  h265: "H.265",
+  av1: "AV1",
+  vp8: "VP8",
+  vp9: "VP9",
+}
+
+function DesktopStreamInfo({
+  session,
+  screen,
+}: {
+  session: RemoteDesktopSession
+  screen: Size
+}) {
+  const { t } = useTranslation()
+  const info = useStore(session.$streamInfo)
+  if (!info) return null
+  const mode = info.codec
+    ? t(
+        info.mode === "partialVideo"
+          ? "workspace.desktop.partialVideo"
+          : "workspace.desktop.video",
+        { codec: codecNames[info.codec] }
+      )
+    : info.mode === "jpeg"
+      ? "JPEG"
+      : t("workspace.desktop.lossless")
+  const kbps = (info.bytes * 8) / 1000
+  return (
+    <div className="pointer-events-none absolute top-2 right-2 bg-background/85 px-2 py-1 text-caption tabular-nums">
+      <div>{mode}</div>
+      <div>
+        {screen.width}×{screen.height}
+      </div>
+      <div>
+        {t("workspace.desktop.framesPerSecond", { count: info.frames })}
+      </div>
+      <div>
+        {kbps >= 1000
+          ? `${(kbps / 1000).toFixed(1)} Mbps`
+          : `${Math.round(kbps)} kbps`}
+      </div>
+      <div>
+        {t("workspace.desktop.totalMegabytes", {
+          count: Math.round(info.totalBytes / 1_000_000),
+        })}
+      </div>
+    </div>
+  )
+}
+
+function DesktopToolbar({
+  session,
+  compact,
+  readOnly,
+  screen,
+  onOpenKeyboard,
+  onKeyCombination,
+}: {
+  session: RemoteDesktopSession
+  compact: boolean
+  readOnly: boolean
+  screen:
+    | (Size & {
+        canResize: boolean
+        canSetOutputSize?: boolean
+        canSetPictureLatency?: boolean
+      })
+    | undefined
+  onOpenKeyboard(): void
+  onKeyCombination(keys: string[]): void
+}) {
+  const { t } = useTranslation()
+  const mobile = useIsMobile()
+  const savedTouchMode = useStore($desktopTouchMode)
+  const [touchDevice, setTouchDevice] = useState(() => ({
+    available: matchMedia("(any-pointer: coarse)").matches,
+    primary: matchMedia("(pointer: coarse)").matches,
+  }))
+  useEffect(() => {
+    const anyTouch = matchMedia("(any-pointer: coarse)")
+    const primaryTouch = matchMedia("(pointer: coarse)")
+    const update = () =>
+      setTouchDevice({
+        available: anyTouch.matches,
+        primary: primaryTouch.matches,
+      })
+    anyTouch.addEventListener("change", update)
+    primaryTouch.addEventListener("change", update)
+    return () => {
+      anyTouch.removeEventListener("change", update)
+      primaryTouch.removeEventListener("change", update)
+    }
+  }, [])
+  const [resolutionOpen, setResolutionOpen] = useState(false)
+  const disabled = !screen || readOnly
+  const resize = (size: Size) => session.send({ kind: "resize", ...size })
+  const displays = useStore(session.$displays)
+  const selectedDisplayID = useStore(session.$selectedDisplayID)
+  const display =
+    displays.length === 1
+      ? displays[0]
+      : displays.find(({ ID }) => ID === selectedDisplayID)
+  const displayModes = useStore(session.$displayModes)
+  const encoding = useStore(session.$encoding)
+  const codecs = useStore(session.$codecs)
+  const videoAvailable = useStore(session.$videoAvailable)
+  const showStreamInfo = useStore(session.$showStreamInfo)
+  const transferSize = useStore($desktopTransferSize)
+  const quality = useStore($desktopQuality)
+  const unscaledSize = useStore(session.$remotePictureSize)
+  const viewItems = (
+    <>
+      <DropdownMenuGroup>
+        <DropdownMenuCheckboxItem
+          checked={showStreamInfo}
+          onCheckedChange={(value) => session.$showStreamInfo.set(value)}
+        >
+          {t("workspace.desktop.showStreamInfo")}
+        </DropdownMenuCheckboxItem>
+      </DropdownMenuGroup>
+      {screen?.canSetPictureLatency && (
+        <>
+          <DropdownMenuSeparator />
+          <DropdownMenuGroup>
+            <DropdownMenuLabel>
+              {t("workspace.desktop.quality")}
+            </DropdownMenuLabel>
+            <DropdownMenuRadioGroup
+              value={quality}
+              onValueChange={(value) =>
+                $desktopQuality.set(value as DesktopQuality)
+              }
+            >
+              <DropdownMenuRadioItem value="balanced">
+                {t("workspace.desktop.qualityBalanced")}
+              </DropdownMenuRadioItem>
+              <DropdownMenuRadioItem value="smooth">
+                {t("workspace.desktop.qualitySmooth")}
+              </DropdownMenuRadioItem>
+              <DropdownMenuRadioItem value="clear">
+                {t("workspace.desktop.qualityClear")}
+              </DropdownMenuRadioItem>
+            </DropdownMenuRadioGroup>
+          </DropdownMenuGroup>
+        </>
+      )}
+      {codecs.length > 0 && (encoding !== "auto" || videoAvailable) && (
+        <>
+          <DropdownMenuSeparator />
+          <DropdownMenuGroup>
+            <DropdownMenuLabel>
+              {t("workspace.desktop.encoding")}
+            </DropdownMenuLabel>
+            <DropdownMenuRadioGroup
+              value={encoding}
+              onValueChange={(value) =>
+                session.setEncoding(value as DesktopEncoding)
+              }
+            >
+              <DropdownMenuRadioItem value="auto">
+                {t("workspace.desktop.encodingAuto")}
+              </DropdownMenuRadioItem>
+              {codecs.map((codec) => (
+                <DropdownMenuRadioItem key={codec} value={codec}>
+                  {codecNames[codec]}
+                </DropdownMenuRadioItem>
+              ))}
+              <DropdownMenuRadioItem value="off">
+                {t("workspace.desktop.encodingOff")}
+              </DropdownMenuRadioItem>
+            </DropdownMenuRadioGroup>
+          </DropdownMenuGroup>
+        </>
+      )}
+    </>
+  )
+  const modes =
+    displayModes && displayModes.id === display?.ID ? displayModes.modes : []
+  const modeSize = modes.find((mode) => mode.Current)?.PixelSize
+  const remoteSize = modeSize
+    ? { width: modeSize.X, height: modeSize.Y }
+    : unscaledSize
+  const hasRemoteResolution = !!(screen?.canResize || modes.length)
+  const hasBothSizes = hasRemoteResolution && screen?.canSetOutputSize
+  const displayItems = (
+    <DropdownMenuGroup>
+      {displays.map(({ ID, Name }) => (
+        <DropdownMenuItem
+          key={ID}
+          className="justify-between gap-4"
+          onClick={() => session.send({ kind: "display", id: ID })}
+        >
+          <span className="min-w-0 wrap-anywhere">{Name || ID}</span>
+          {ID === selectedDisplayID && <CheckIcon aria-hidden="true" />}
+        </DropdownMenuItem>
+      ))}
+    </DropdownMenuGroup>
+  )
+  const resolutionItems = (
+    <>
+      {hasRemoteResolution && (
+        <DropdownMenuGroup>
+          <DropdownMenuLabel>
+            {t("workspace.desktop.remoteDisplay")}
+          </DropdownMenuLabel>
+          {display &&
+            modes.map((mode) => (
+              <DropdownMenuItem
+                key={mode.ID}
+                disabled={disabled}
+                className="justify-between gap-4"
+                onClick={() =>
+                  session.send({
+                    kind: "displayMode",
+                    id: display.ID,
+                    modeID: mode.ID,
+                  })
+                }
+              >
+                {mode.PixelSize.X}×{mode.PixelSize.Y}
+                {mode.Current && <CheckIcon aria-hidden="true" />}
+              </DropdownMenuItem>
+            ))}
+          {screen?.canResize && (
+            <DropdownMenuItem
+              disabled={disabled}
+              onClick={() => setResolutionOpen(true)}
+            >
+              {t("workspace.desktop.customResolution")}
+            </DropdownMenuItem>
+          )}
+        </DropdownMenuGroup>
+      )}
+      {screen?.canSetOutputSize && (
+        <>
+          {hasBothSizes && <DropdownMenuSeparator />}
+          <DropdownMenuGroup>
+            <DropdownMenuLabel>
+              {t("workspace.desktop.transferSize")}
+            </DropdownMenuLabel>
+            <DropdownMenuRadioGroup
+              value={transferSize}
+              onValueChange={(value) =>
+                $desktopTransferSize.set(value as DesktopTransferSize)
+              }
+            >
+              <DropdownMenuRadioItem value="auto">
+                {t("workspace.desktop.transferAutomatic")}
+              </DropdownMenuRadioItem>
+              <DropdownMenuRadioItem value="original">
+                {t("workspace.desktop.transferOriginal")}
+              </DropdownMenuRadioItem>
+              {[75, 50].map((percent) => {
+                const size =
+                  remoteSize && getScaledDesktopSize(remoteSize, percent)
+                return (
+                  <DropdownMenuRadioItem key={percent} value={String(percent)}>
+                    {percent}%
+                    {size && (
+                      <span className="ms-auto shrink-0">
+                        {size.width}×{size.height}
+                      </span>
+                    )}
+                  </DropdownMenuRadioItem>
+                )
+              })}
+            </DropdownMenuRadioGroup>
+          </DropdownMenuGroup>
+        </>
+      )}
+    </>
+  )
+  const combinationItems = (
+    <DropdownMenuGroup>
+      {keyCombinations.map(({ label, keys }) => (
+        <DropdownMenuItem key={label} onClick={() => onKeyCombination(keys)}>
+          {label}
+        </DropdownMenuItem>
+      ))}
+    </DropdownMenuGroup>
+  )
+  const menus = [
+    {
+      label: t("workspace.desktop.view"),
+      fitContent: true,
+      Icon: InfoIcon,
+      items: viewItems,
+      disabled: false,
+    },
+    ...(screen && displays.length > 1
+      ? [
+          {
+            disabled,
+            label: t("workspace.desktop.display"),
+            Icon: MonitorIcon,
+            items: displayItems,
+          },
+        ]
+      : []),
+    ...(screen && (hasRemoteResolution || screen.canSetOutputSize)
+      ? [
+          {
+            disabled: disabled && !screen.canSetOutputSize,
+            label: t("workspace.desktop.resolution"),
+            fitContent: true,
+            Icon: ScanIcon,
+            items: resolutionItems,
+          },
+        ]
+      : []),
+    {
+      disabled,
+      label: t("workspace.desktop.keys"),
+      Icon: CommandIcon,
+      items: combinationItems,
+    },
+  ]
+  const contentWidth = "w-max max-w-(--available-width) whitespace-nowrap"
+  return (
+    <div className="flex h-11 shrink-0 items-center justify-end gap-1 border-b px-2">
+      <ToolbarButton
+        label={t("workspace.desktop.readOnly")}
+        tooltip={
+          readOnly
+            ? t("workspace.desktop.readOnlyOn")
+            : t("workspace.desktop.readOnlyOff")
+        }
+        aria-pressed={readOnly}
+        onClick={() => session.$readOnly.set(!readOnly)}
+      >
+        <EyeIcon strokeWidth={1.75} />
+        {readOnly && t("workspace.desktop.readOnly")}
+      </ToolbarButton>
+      {!compact &&
+        menus.map(({ label, Icon, items, disabled, fitContent }) => (
+          <DropdownMenu key={label}>
+            <DropdownMenuTrigger
+              disabled={disabled}
+              render={<ToolbarButton label={label} disabled={disabled} />}
+            >
+              <Icon strokeWidth={1.75} />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent
+              align="end"
+              className={fitContent ? contentWidth : undefined}
+            >
+              {items}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        ))}
+      {mobile && (
+        <ToolbarButton
+          label={t("workspace.desktop.keyboard")}
+          disabled={disabled}
+          onClick={onOpenKeyboard}
+        >
+          <KeyboardIcon strokeWidth={1.75} />
+        </ToolbarButton>
+      )}
+      {(compact || touchDevice.available) && (
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            render={<ToolbarButton label={t("workspace.desktop.more")} />}
+          >
+            <MoreHorizontalIcon strokeWidth={1.75} />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-48">
+            <DropdownMenuGroup>
+              {compact &&
+                menus.map(({ label, items, disabled, fitContent }) => (
+                  <DropdownMenuSub key={label}>
+                    <DropdownMenuSubTrigger disabled={disabled}>
+                      {label}
+                    </DropdownMenuSubTrigger>
+                    <DropdownMenuSubContent
+                      className={fitContent ? contentWidth : "max-w-40"}
+                    >
+                      {items}
+                    </DropdownMenuSubContent>
+                  </DropdownMenuSub>
+                ))}
+              {touchDevice.available && (
+                <DropdownMenuSub>
+                  <DropdownMenuSubTrigger>
+                    {t("workspace.desktop.touchMode")}
+                  </DropdownMenuSubTrigger>
+                  <DropdownMenuSubContent>
+                    <DropdownMenuRadioGroup
+                      value={
+                        savedTouchMode ||
+                        (touchDevice.primary ? "touchpad" : "direct")
+                      }
+                      onValueChange={(value) =>
+                        $desktopTouchMode.set(value as DesktopTouchMode)
+                      }
+                    >
+                      <DropdownMenuRadioItem value="touchpad">
+                        {t("workspace.desktop.touchpad")}
+                      </DropdownMenuRadioItem>
+                      <DropdownMenuRadioItem value="direct">
+                        {t("workspace.desktop.directTouch")}
+                      </DropdownMenuRadioItem>
+                    </DropdownMenuRadioGroup>
+                  </DropdownMenuSubContent>
+                </DropdownMenuSub>
+              )}
+            </DropdownMenuGroup>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
+      <Dialog open={resolutionOpen} onOpenChange={setResolutionOpen}>
+        <DialogContent className="text-body">
+          <DialogTitle className="text-section">
+            {t("workspace.desktop.resolution")}
+          </DialogTitle>
+          <form
+            className="flex items-end gap-2"
+            onSubmit={(event) => {
+              event.preventDefault()
+              const form = new FormData(event.currentTarget)
+              resize({
+                width: Number(form.get("width")),
+                height: Number(form.get("height")),
+              })
+              setResolutionOpen(false)
+            }}
+          >
+            {(
+              [
+                ["width", t("workspace.desktop.width")],
+                ["height", t("workspace.desktop.height")],
+              ] as const
+            ).map(([name, label]) => (
+              <label key={name} className="flex min-w-0 flex-1 flex-col gap-1">
+                <span className="text-ui">{label}</span>
+                <Input
+                  name={name}
+                  type="number"
+                  min={1}
+                  max={8192}
+                  required
+                  defaultValue={remoteSize?.[name]}
+                  className="text-ui"
+                />
+              </label>
+            ))}
+            <Button type="submit" className="text-ui">
+              {t("workspace.desktop.apply")}
+            </Button>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </div>
+  )
+}

@@ -252,6 +252,7 @@
     }
   },
   "snapshot": {
+    "history_source": "native:session-1",
     "last_saved_ordinal": 9007199254740993,
     "streaming_items": [
       {

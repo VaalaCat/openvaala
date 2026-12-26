@@ -449,40 +449,88 @@ func newSessionLogsCommand() *cobra.Command {
 	var limit int
 	var cursor uint64
 	command := sessionTargetCommand("logs", func(ctx context.Context, client runtimeclient.Client, out io.Writer, conn runtimeConnection, _ string, target runtimeprotocol.SessionParams) error {
-		var items []runtimeprotocol.LoggedItem
-		var next storage.Ordinal
-		if conn.SessionID != "" {
-			source := collaborationSource(conn)
-			source.ConversationID = target.ConversationID
-			page, err := client.ReadSessionHistory(ctx, &runtimeprotocol.ReadSessionHistoryParams{
-				CollaborationSource: source,
-				SessionHistoryParam: conversation.SessionHistoryParam{SessionID: target.SessionID, Cursor: storage.Ordinal(cursor), Limit: limit},
-			})
-			if err != nil {
-				return err
-			}
-			items, next = page.Items, page.NextCursor
-		} else {
-			page, err := client.ListItems(ctx, &runtimeclient.ListItemsRequest{
-				ConversationID: target.ConversationID, SessionID: target.SessionID, Order: storage.DirectionDesc, Cursor: storage.Ordinal(cursor), Limit: limit,
-			})
-			if err != nil {
-				return err
-			}
-			items, next = page.Items, page.NextCursor
-			slices.Reverse(items)
-		}
-		for _, row := range items {
-			printSessionItem(out, row)
-		}
-		if next != 0 {
-			fmt.Fprintf(out, "next_cursor=%d\n", next)
-		}
-		return nil
+		return printSessionLogs(ctx, client, out, conn, target, storage.Ordinal(cursor), limit)
 	})
 	command.Flags().IntVar(&limit, "limit", 0, "maximum items to display")
 	command.Flags().Uint64Var(&cursor, "cursor", 0, "next cursor from the previous page")
 	return command
+}
+
+// printSessionLogs 正序打印一页日志和下一页游标。
+func printSessionLogs(ctx context.Context, client runtimeclient.Client, out io.Writer, conn runtimeConnection, target runtimeprotocol.SessionParams, cursor storage.Ordinal, limit int) error {
+	// 1. 按访问身份读取日志，统一为正序。
+	var items []runtimeprotocol.LoggedItem
+	var next storage.Ordinal
+	modelCallsWithReply := make(map[turnModelCall]struct{})
+	if conn.SessionID != "" {
+		source := collaborationSource(conn)
+		source.ConversationID = target.ConversationID
+		page, err := client.ReadSessionHistory(ctx, &runtimeprotocol.ReadSessionHistoryParams{
+			CollaborationSource: source,
+			SessionHistoryParam: conversation.SessionHistoryParam{SessionID: target.SessionID, Cursor: cursor, Limit: limit},
+		})
+		if err != nil {
+			return err
+		}
+		items, next = page.Items, page.NextCursor
+	} else {
+		request := &runtimeclient.ListItemsRequest{
+			ConversationID: target.ConversationID, SessionID: target.SessionID, Order: storage.DirectionDesc, Cursor: cursor, Limit: limit,
+		}
+		page, err := client.ListItems(ctx, request)
+		if err != nil {
+			return err
+		}
+		items, next = page.Items, page.NextCursor
+		slices.Reverse(items)
+		// 2. 第一轮被分页截断时，补查本页还未见到回复的加密推理所属调用。
+		if next != 0 && len(items) > 0 && items[0].Item.TurnID != "" {
+			turnID := items[0].Item.TurnID
+			inPageReplies := make(map[defs.ModelCallID]struct{})
+			missingReplies := make(map[defs.ModelCallID]struct{})
+			for _, row := range items {
+				item := row.Item
+				if item.TurnID != turnID {
+					break
+				}
+				if isSessionModelReply(item) {
+					inPageReplies[item.ModelCallID] = struct{}{}
+				} else if _, seen := inPageReplies[item.ModelCallID]; !seen && isEmptyEncryptedReasoning(item) {
+					missingReplies[item.ModelCallID] = struct{}{}
+				}
+			}
+			request.Cursor = items[0].Ordinal
+			request.Limit = 0
+		readEarlier:
+			for len(missingReplies) > 0 {
+				page, err := client.ListItems(ctx, request)
+				if err != nil {
+					return err
+				}
+				for _, row := range page.Items {
+					if row.Item.TurnID != turnID {
+						break readEarlier
+					}
+					if _, missing := missingReplies[row.Item.ModelCallID]; missing && isSessionModelReply(row.Item) {
+						modelCallsWithReply[turnModelCall{turnID, row.Item.ModelCallID}] = struct{}{}
+						delete(missingReplies, row.Item.ModelCallID)
+					}
+				}
+				if page.NextCursor == 0 {
+					break
+				}
+				request.Cursor = page.NextCursor
+			}
+		}
+	}
+	// 3. 按原始流水号打印显示项和下一页游标。
+	for _, row := range items {
+		printSessionItem(out, row, modelCallsWithReply)
+	}
+	if next != 0 {
+		fmt.Fprintf(out, "next_cursor=%d\n", next)
+	}
+	return nil
 }
 
 // newSessionUpdateCommand 将显式指定的字段交给服务端保存。
@@ -603,6 +651,7 @@ func attachSession(ctx context.Context, client runtimeclient.Client, out io.Writ
 		return err
 	}
 	var cursor storage.Ordinal
+	modelCallsWithReply := make(map[turnModelCall]struct{})
 	for cursor < snapshot.LastSavedOrdinal {
 		page, err := client.ListItems(ctx, &runtimeclient.ListItemsRequest{
 			ConversationID: target.ConversationID, SessionID: target.SessionID, Cursor: cursor,
@@ -612,7 +661,7 @@ func attachSession(ctx context.Context, client runtimeclient.Client, out io.Writ
 		}
 		for _, row := range page.Items {
 			if row.Ordinal <= snapshot.LastSavedOrdinal {
-				printSessionItem(out, row)
+				printSessionItem(out, row, modelCallsWithReply)
 			}
 		}
 		if page.NextCursor == 0 {
@@ -628,7 +677,7 @@ func attachSession(ctx context.Context, client runtimeclient.Client, out io.Writ
 		if saved, ok := event.(*runtimeclient.ItemsSaved); ok && saved.SessionID == target.SessionID {
 			for _, row := range saved.Items {
 				if row.Ordinal > snapshot.LastSavedOrdinal {
-					printSessionItem(out, row)
+					printSessionItem(out, row, modelCallsWithReply)
 				}
 			}
 		}
@@ -662,7 +711,7 @@ func openSessionPage(_ context.Context, _ runtimeclient.Client, _ io.Writer, con
 	if err != nil {
 		return err
 	}
-	openBrowser(address)
+	_ = openBrowserURL(address)
 	return nil
 }
 

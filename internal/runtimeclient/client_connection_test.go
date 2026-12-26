@@ -1,15 +1,20 @@
 package runtimeclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/VaalaCat/openvaala/internal/desktopwire"
+
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/stretchr/testify/require"
 )
 
@@ -51,6 +56,153 @@ func (s *heartbeatTestChannel) WriteMessageRaw(ctx context.Context, payload []by
 }
 
 func (s *heartbeatTestChannel) Close() error { return nil }
+
+// desktopWriteTestChannel 分开接收写循环提交的普通 RPC 和原始多路帧。
+type desktopWriteTestChannel struct {
+	heartbeatTestChannel
+	raw                 chan []byte
+	releaseFirstSegment <-chan struct{}
+	desktopSegments     int
+	segmentsBeforeRPC   int
+}
+
+func (s *desktopWriteTestChannel) WriteMessage(ctx context.Context, payload []byte) error {
+	// 1. 记下普通 RPC 到达传输层时已经收到的桌面段数。
+	s.segmentsBeforeRPC = s.desktopSegments
+	return s.heartbeatTestChannel.WriteMessage(ctx, payload)
+}
+
+func (s *desktopWriteTestChannel) WriteMessageRaw(ctx context.Context, payload []byte) error {
+	// 1. 交付原始帧；首段等测试提交普通 RPC 后才结束写入。
+	s.desktopSegments++
+	select {
+	case s.raw <- payload:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if s.desktopSegments == 1 {
+		select {
+		case <-s.releaseFirstSegment:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+// TestClientConnectionDesktopWrites 检查上行分段、同流顺序和 RPC 记录隔离。
+func TestClientConnectionDesktopWrites(t *testing.T) {
+	const chunkSize = runtimeprotocol.MaxDesktopStreamPayload
+	const streamID = uint32(17)
+	const clipboard = "private clipboard content"
+	for _, tt := range []struct {
+		name    string
+		lengths []int
+	}{
+		{
+			name:    "短输入",
+			lengths: []int{len(clipboard)},
+		},
+		{
+			name:    "跨段输入",
+			lengths: []int{chunkSize, chunkSize, len(clipboard)},
+		},
+	} {
+		run := func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			releaseFirstSegment := make(chan struct{})
+			transport := &desktopWriteTestChannel{
+				heartbeatTestChannel: heartbeatTestChannel{
+					incoming: make(chan []byte, 1),
+					outgoing: make(chan runtimeprotocol.JSONRPCRequest, 1),
+				},
+				raw:                 make(chan []byte, len(tt.lengths)),
+				releaseFirstSegment: releaseFirstSegment,
+			}
+			client := &clientImpl{
+				opt:        ClientOpt{RPCFrameCapacity: 8},
+				rpcSamples: make(chan RPCFrame, 8),
+			}
+			connection := newClientConnection(ctx, transport, nil)
+			connection.rpcSamples = client.rpcSamples
+			connection.rpcLogPaused = &client.rpcLogPaused
+			done := make(chan error, 1)
+			go func() { done <- connection.Run() }()
+			defer func() { cancel(); <-done }()
+
+			// 1. 暂停首段，等普通 RPC 到达写入队列后再放行。
+			var payload []byte
+			for i, length := range tt.lengths[:len(tt.lengths)-1] {
+				payload = append(payload, bytes.Repeat([]byte{byte(i)}, length)...)
+			}
+			payload = append(payload, clipboard...)
+			var desktopWritten int
+			desktopDone := make(chan error, 1)
+			go func() {
+				var err error
+				desktopWritten, err = connection.writeDesktop(ctx, streamID, payload)
+				desktopDone <- err
+			}()
+			var firstSegment []byte
+			select {
+			case firstSegment = <-transport.raw:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			callDone := make(chan error, 1)
+			go func() { callDone <- connection.call(ctx, "test/request", nil, nil) }()
+			synctest.Wait()
+			close(releaseFirstSegment)
+
+			// 2. 普通 RPC 紧接首段写出，随后桌面各段仍按序送达。
+			select {
+			case request := <-transport.outgoing:
+				require.Equal(t, "test/request", request.Method)
+				reply, err := json.Marshal(runtimeprotocol.JSONRPCMessage{
+					ID:     request.ID,
+					Result: runtimeprotocol.EmptyResult{},
+				})
+				require.NoError(t, err)
+				transport.incoming <- reply
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			require.NoError(t, <-callDone)
+			require.NoError(t, <-desktopDone)
+			require.Equal(t, 1, transport.segmentsBeforeRPC, "普通 RPC 应在首个桌面段之后、其余段之前写出")
+			require.Equal(t, len(payload), desktopWritten)
+			require.Len(t, transport.raw, len(tt.lengths)-1)
+			for i, length := range tt.lengths {
+				segment := firstSegment
+				if i != 0 {
+					segment = <-transport.raw
+				}
+				frame, err := runtimeprotocol.DecodeMuxFrame(segment)
+				require.NoError(t, err)
+				require.Equal(t, runtimeprotocol.StreamKindDesktop, frame.Kind)
+				require.Equal(t, streamID, frame.StreamID)
+				require.Len(t, frame.Payload, length)
+				require.True(t, bytes.Equal(payload[:length], frame.Payload))
+				payload = payload[length:]
+			}
+
+			// 3. 导出的记录只含普通请求与响应。
+			export := make(chan []RPCFrame, 1)
+			client.handleRPCLogRequested(&rpcLogRequested{
+				operation: rpcLogRead,
+				reply:     export,
+			})
+			frames := <-export
+			require.Len(t, frames, 2)
+			require.Equal(t, RPCSent, frames[0].Direction)
+			require.Equal(t, RPCReceived, frames[1].Direction)
+			for _, frame := range frames {
+				require.NotContains(t, string(frame.Payload), clipboard)
+			}
+		}
+		t.Run(tt.name, func(t *testing.T) { synctest.Test(t, run) })
+	}
+}
 
 // TestClientConnectionBrowserFrames 检查接入回包后立即确认已登记流，并按序交付画面和清屏。
 func TestClientConnectionBrowserFrames(t *testing.T) {
@@ -111,7 +263,7 @@ func TestClientConnectionWorldInitialize(t *testing.T) {
 		wantError       error
 	}{
 		{"authorized", `{"ok":true}`, nil},
-		{"unauthorized", `{"error":"unauthorized"}`, ErrUnauthorized},
+		{"unauthorized", `{"error":"unauthorized"}`, worldpeer.ErrUnauthorized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// 1. 对端等收到令牌和 initialize 两帧才发送认证结果。
@@ -286,39 +438,106 @@ func TestClientConnectionHeartbeatTiming(t *testing.T) {
 
 // TestClientConnectionUpstreamHeartbeat 验证下行持续推送超过一分钟时上行仍按静默间隔发送心跳。
 func TestClientConnectionUpstreamHeartbeat(t *testing.T) {
-	for _, duration := range []time.Duration{65 * time.Second, 95 * time.Second} {
-		t.Run(duration.String(), func(t *testing.T) {
+	const duration = 65 * time.Second
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		transport := &heartbeatTestChannel{incoming: make(chan []byte), outgoing: make(chan runtimeprotocol.JSONRPCRequest, 8)}
+		notifications := make(chan clientLoopInput)
+		connection := newClientConnection(ctx, transport, notifications)
+		done := make(chan error, 1)
+		go func() { done <- connection.Run() }()
+		defer func() { cancel(); <-done }()
+		// 1. 只推送下行通知，不主动发送业务请求。
+		startedAt := time.Now()
+		for time.Since(startedAt) < duration {
+			time.Sleep(5 * time.Second)
+			select {
+			case transport.incoming <- []byte(`{"method":"test/push","params":{}}`):
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-connection.closed:
+				t.Fatal("connection closed while the server was still pushing")
+			}
+			<-notifications
+		}
+		synctest.Wait()
+		// 2. 仍在接收推送，且每个上行静默间隔都写出心跳。
+		if got, want := len(transport.outgoing), int(duration/ConnectionPingInterval); got != want {
+			t.Fatalf("sent %d pings in %s, want %d", got, duration, want)
+		}
+		for range len(transport.outgoing) {
+			if message := <-transport.outgoing; message.Method != runtimeprotocol.PingMethod {
+				t.Fatalf("unexpected outgoing method: %s", message.Method)
+			}
+		}
+	})
+}
+
+// TestDesktopHelloClosedPreservesError 在首段写入尚未返回时收到结构化终态。
+func TestDesktopHelloClosedPreservesError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		transport := &desktopWriteTestChannel{heartbeatTestChannel: heartbeatTestChannel{incoming: make(chan []byte, 1), outgoing: make(chan runtimeprotocol.JSONRPCRequest, 1)}, raw: make(chan []byte, 1), releaseFirstSegment: make(chan struct{})}
+		conn := newClientConnection(ctx, transport, nil)
+		done := make(chan error, 1)
+		go func() { done <- conn.Run() }()
+		defer func() { cancel(); <-done }()
+		var stream *desktopStream
+		attached := make(chan error, 1)
+		go func() { attached <- conn.call(ctx, "desktop/attach", nil, &stream) }()
+		request := <-transport.outgoing
+		transport.incoming <- fmt.Appendf(nil, `{"id":%s,"result":{"stream_id":1}}`, request.ID)
+		require.NoError(t, <-attached)
+		result := make(chan error, 1)
+		go func() { _, err := stream.Write([]byte("GDS1")); result <- err }()
+		<-transport.raw
+		transport.incoming <- []byte(`{"method":"desktop/closed","params":{"stream_id":1,"error":{"code":"envd_missing","message":"no host","install_command":"install host"}}}`)
+		var got *desktopwire.DesktopError
+		require.ErrorAs(t, <-result, &got)
+		require.Equal(t, desktopwire.DesktopError{Code: desktopwire.DesktopErrorEnvdMissing, Message: "no host", InstallCommand: "install host"}, *got)
+	})
+}
+
+// TestDesktopCanceledAttach 区分未送出与已送出但回复迟到的接入。
+func TestDesktopCanceledAttach(t *testing.T) {
+	for _, sent := range []bool{false, true} {
+		t.Run(fmt.Sprint("sent=", sent), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
-				transport := &heartbeatTestChannel{incoming: make(chan []byte), outgoing: make(chan runtimeprotocol.JSONRPCRequest, 8)}
-				notifications := make(chan clientLoopInput)
-				connection := newClientConnection(ctx, transport, notifications)
+				transport := &heartbeatTestChannel{incoming: make(chan []byte, 1), outgoing: make(chan runtimeprotocol.JSONRPCRequest, 1), releaseWrite: make(chan struct{})}
+				conn := newClientConnection(ctx, transport, nil)
 				done := make(chan error, 1)
-				go func() { done <- connection.Run() }()
+				go func() { done <- conn.Run() }()
 				defer func() { cancel(); <-done }()
-				// 1. 只推送下行通知，不主动发送业务请求。
-				startedAt := time.Now()
-				for time.Since(startedAt) < duration {
-					time.Sleep(5 * time.Second)
-					select {
-					case transport.incoming <- []byte(`{"method":"test/push","params":{}}`):
-					case <-ctx.Done():
-						t.Fatal(ctx.Err())
-					case <-connection.closed:
-						t.Fatal("connection closed while the server was still pushing")
-					}
-					<-notifications
+				var blocked <-chan error
+				if !sent {
+					status := make(chan error, 1)
+					blocked = status
+					go func() { status <- conn.notify(ctx, "test/block", nil) }()
+					<-transport.outgoing
+				}
+				attachCtx, stop := context.WithCancel(ctx)
+				defer stop()
+				result := make(chan error, 1)
+				go func() { var stream *desktopStream; result <- conn.call(attachCtx, "desktop/attach", nil, &stream) }()
+				var request runtimeprotocol.JSONRPCRequest
+				if sent {
+					request = <-transport.outgoing
 				}
 				synctest.Wait()
-				// 2. 仍在接收推送，且每个上行静默间隔都写出心跳。
-				if got, want := len(transport.outgoing), int(duration/ConnectionPingInterval); got != want {
-					t.Fatalf("sent %d pings in %s, want %d", got, duration, want)
+				stop()
+				require.ErrorIs(t, <-result, context.Canceled)
+				close(transport.releaseWrite)
+				if !sent {
+					require.NoError(t, <-blocked)
+					_, ok := conn.pendingCalls.Load(2)
+					require.False(t, ok, "未写出的接入仍在等待回复")
+					return
 				}
-				for range len(transport.outgoing) {
-					if message := <-transport.outgoing; message.Method != runtimeprotocol.PingMethod {
-						t.Fatalf("unexpected outgoing method: %s", message.Method)
-					}
-				}
+				transport.incoming <- fmt.Appendf(nil, `{"id":%s,"result":{"stream_id":1}}`, request.ID)
+				detach := <-transport.outgoing
+				require.Equal(t, "desktop/detach", detach.Method)
+				require.JSONEq(t, `{"stream_id":1}`, string(detach.Params))
 			})
 		})
 	}

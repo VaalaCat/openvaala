@@ -8,7 +8,12 @@ import packageInfo from "../../../package.json" with { type: "json" }
 import { RpcError, rpcConnectionLostCode } from "../rpc-error"
 import {
   decodeBrowserFrame,
+  encodeDesktopStream,
+  encodeDesktopPreviewAck,
   decodeMuxFrame,
+  MaxDesktopStreamPayload,
+  StreamKindDesktop,
+  StreamKindDesktopPreview,
   MuxVersion,
   type BrowserImage,
 } from "./mux"
@@ -18,6 +23,8 @@ import {
   PingMethod,
   ProtocolVersion,
   type BrowserAttachResult,
+  type DesktopAttachResult,
+  type DesktopDetachParams,
   type ClientNotificationParams,
   type ConversationID,
   type JSONRPCMessage,
@@ -66,7 +73,7 @@ export type GlobalServerNotification = Exclude<
 // WebSocketLike 是 ServerConnection 用到的 WebSocket 能力，浏览器的 WebSocket 满足它
 export interface WebSocketLike {
   readonly bufferedAmount: number
-  send(data: string): void
+  send(data: string | Uint8Array<ArrayBuffer>): void
   close(): void
   onopen: ((event: Event) => void | Promise<void>) | null
   onmessage: ((event: MessageEvent) => void) | null
@@ -88,7 +95,7 @@ export interface ServerConnectionDeps {
 // 等待回复的请求
 interface PendingCall {
   method: string
-  onAttached?: (result: BrowserAttachResult) => void
+  onReply?(result: unknown): void
   resolve(result: unknown): void
   reject(error: RpcError): void
 }
@@ -115,6 +122,8 @@ const defaultDeps: ServerConnectionDeps = {
     clearTimeout(handle as ReturnType<typeof setTimeout>),
 }
 const connectionAttemptTimeoutMs = 10_000
+const desktopPreviewConnections = 4
+const maxDesktopPreviewPayload = 8 << 10
 const heartbeatIdleMs = 15_000
 const heartbeatTimeoutMs = 10_000
 const heartbeatTimerLatenessMs = 2_000
@@ -172,9 +181,18 @@ export class ServerConnection {
   private failedConnectionAttempts = 0
   private nextRequestID = 1
   private readonly pendingCalls = new Map<number, PendingCall>()
-  private readonly browserStreams = new Map<number, string>()
+  // 本连接的浏览器接入和桌面流。
+  private readonly frameStreams = new Map<number, string>()
+  private readonly desktopStreams = new Set<number>()
+  private desktopPreview?: {
+    desktopID: string
+    receive(bytes: Uint8Array<ArrayBuffer>): void
+  }
   private readonly browserFrameHandlers = new Set<
     (attachmentID: string, image: BrowserImage) => void
+  >()
+  private readonly desktopByteHandlers = new Set<
+    (streamID: number, bytes: Uint8Array<ArrayBuffer>) => void
   >()
   private readonly notificationHandlers = new Map<
     ConversationID,
@@ -258,7 +276,7 @@ export class ServerConnection {
   call<M extends keyof MethodParams>(
     method: M,
     params: MethodParams[M],
-    onAttached?: (result: BrowserAttachResult) => void
+    onAttached?: (result: MethodResult[M]) => void
   ): Promise<MethodResult[M]> {
     const socket = this.socket
     if (!socket || this.$state.get() !== "connected")
@@ -266,10 +284,39 @@ export class ServerConnection {
         new RpcError(rpcConnectionLostCode, "connection lost", method)
       )
     if (method === "browser/detach")
-      this.removeBrowserStream(
+      this.removeFrameStream(
         (params as MethodParams["browser/detach"]).attachment_id
       )
-    return this.sendRequest(socket, method, params, onAttached)
+    if (
+      method === "desktop/detach" &&
+      !this.desktopStreams.delete((params as DesktopDetachParams).stream_id)
+    )
+      return Promise.resolve({} as MethodResult[M])
+    return this.sendRequest(
+      socket,
+      method,
+      params,
+      onAttached && ((result) => onAttached(result as MethodResult[M]))
+    )
+  }
+
+  // 把已登记的桌面流按线上段长发送，不记录原始输入。
+  sendDesktop(streamID: number, bytes: Uint8Array): void {
+    const socket = this.socket
+    if (!socket || !this.desktopStreams.has(streamID)) return
+    for (
+      let offset = 0;
+      offset < bytes.length;
+      offset += MaxDesktopStreamPayload
+    ) {
+      this.lastSentAt = (this.deps.now ?? Date.now)()
+      socket.send(
+        encodeDesktopStream(
+          streamID,
+          bytes.subarray(offset, offset + MaxDesktopStreamPayload)
+        )
+      )
+    }
   }
 
   // 发出一个不带编号的通知，不等回复；没连上时丢弃
@@ -322,7 +369,31 @@ export class ServerConnection {
     return () => this.browserFrameHandlers.delete(handler)
   }
 
+  // 登记桌面字节的订阅，返回退订入口。
+  listenDesktopBytes(
+    handler: (streamID: number, bytes: Uint8Array<ArrayBuffer>) => void
+  ): () => void {
+    // 1. 登记并在退订时移除此订阅。
+    this.desktopByteHandlers.add(handler)
+    return () => this.desktopByteHandlers.delete(handler)
+  }
+
   // 连上（含重连后）时调用；返回取消登记的函数
+  // 为这次桌面打开专用连接，沿用登录、World 路由、心跳和退避。
+  openDesktopPreview(
+    desktopID: string,
+    receive: (bytes: Uint8Array<ArrayBuffer>) => void
+  ): () => void {
+    const stop = Array.from({ length: desktopPreviewConnections }, () => {
+      const connection = new ServerConnection({ ...this.entry }, this.deps)
+      connection.desktopPreview = { desktopID, receive }
+      return connection.run()
+    })
+    return () => {
+      for (const close of stop) close()
+    }
+  }
+
   onConnected(handler: () => void): () => void {
     this.connectedHandlers.add(handler)
     return () => this.connectedHandlers.delete(handler)
@@ -392,6 +463,11 @@ export class ServerConnection {
         client_info: { name: "openvaala-web", version: packageInfo.version },
         protocol_version: ProtocolVersion,
       })
+      if (this.desktopPreview && this.socket === socket) {
+        await this.sendRequest(socket, "desktop/join", {
+          desktop_id: this.desktopPreview.desktopID,
+        })
+      }
     } catch (error) {
       // 2. 失败：连接已经断开的由 handleClose 处理；协议版本不一致停止重连；其他错误关闭连接后重连。
       if (this.socket !== socket) return
@@ -444,7 +520,7 @@ export class ServerConnection {
             : undefined
       if (!data) return
       if (data[0] === MuxVersion) {
-        this.handleBrowserMuxFrame(data)
+        this.handleMuxFrame(data)
         return
       }
       if (data[0] !== 0x7b) return
@@ -462,7 +538,7 @@ export class ServerConnection {
       this.recordFrame(
         "received",
         text,
-        pending &&
+        !pending ||
           [
             "world/admin/createToken",
             "server/resetToken",
@@ -493,9 +569,29 @@ export class ServerConnection {
       else {
         if (pending.method === "browser/attach") {
           const result = message.result as BrowserAttachResult
-          this.browserStreams.set(result.stream_id, result.attachment_id)
-          pending.onAttached?.(result)
+          this.frameStreams.set(result.stream_id, result.attachment_id)
+        } else if (pending.method === "desktop/attach") {
+          const streamID = (message.result as DesktopAttachResult | undefined)
+            ?.stream_id
+          if (
+            !streamID ||
+            !Number.isInteger(streamID) ||
+            streamID < 0 ||
+            streamID > 0xffffffff ||
+            this.desktopStreams.has(streamID)
+          ) {
+            pending.reject(
+              new RpcError(
+                ErrorCodeInvalidRequest,
+                "invalid desktop stream ID",
+                pending.method
+              )
+            )
+            return
+          }
+          this.desktopStreams.add(streamID)
         }
+        pending.onReply?.(message.result)
         pending.resolve(message.result)
       }
       return
@@ -508,7 +604,12 @@ export class ServerConnection {
     if (typeof conversationID !== "string") {
       const notification = message as unknown as GlobalServerNotification
       if (notification.method === "browser/closed")
-        this.removeBrowserStream(notification.params.attachment_id)
+        this.removeFrameStream(notification.params.attachment_id)
+      if (
+        notification.method === "desktop/closed" &&
+        !this.desktopStreams.delete(notification.params.stream_id)
+      )
+        return
       for (const handler of [...this.serverNotificationHandlers])
         handler(notification)
       return
@@ -520,14 +621,47 @@ export class ServerConnection {
       handler(notification)
   }
 
-  // 接收原接入的图片，确认后交给订阅方。
-  private handleBrowserMuxFrame(data: Uint8Array<ArrayBuffer>): void {
-    // 1. 找到原接入；元信息损坏时解绑并报告该接入已断开。
+  // 按画面种类交给浏览器或桌面的订阅方。
+  private handleMuxFrame(data: Uint8Array<ArrayBuffer>): void {
+    // 1. 找到原接入。
     const frame = decodeMuxFrame(data)
     if (!frame) return
-    const attachment_id = this.browserStreams.get(frame.streamID)
-    if (!attachment_id) return
-    const image = decodeBrowserFrame(frame.payload)
+    if (frame.kind === StreamKindDesktopPreview) {
+      if (
+        this.desktopPreview &&
+        this.socket &&
+        frame.streamID === 1 &&
+        frame.payload.length > 0 &&
+        frame.payload.length <= maxDesktopPreviewPayload
+      ) {
+        this.lastSentAt = (this.deps.now ?? Date.now)()
+        this.socket.send(encodeDesktopPreviewAck())
+        this.desktopPreview.receive(frame.payload)
+      }
+      return
+    }
+    if (frame.kind === StreamKindDesktop) {
+      if (
+        !this.desktopStreams.has(frame.streamID) ||
+        !frame.payload.length ||
+        frame.payload.length > MaxDesktopStreamPayload
+      )
+        return
+      for (const handler of this.desktopByteHandlers)
+        handler(frame.streamID, frame.payload)
+      return
+    }
+    const attachmentID = this.frameStreams.get(frame.streamID)
+    if (attachmentID) this.handleBrowserMuxFrame(attachmentID, frame.payload)
+  }
+
+  // 接收原接入的图片，确认后交给订阅方。
+  private handleBrowserMuxFrame(
+    attachment_id: string,
+    payload: Uint8Array<ArrayBuffer>
+  ): void {
+    // 1. 元信息损坏时解绑并报告该接入已断开。
+    const image = decodeBrowserFrame(payload)
     if (!image) {
       void this.call("browser/detach", { attachment_id }).catch(() => undefined)
       for (const handler of [...this.serverNotificationHandlers])
@@ -547,11 +681,11 @@ export class ServerConnection {
   }
 
   // 删除本连接中接入对应的图片流。
-  private removeBrowserStream(attachmentID: string): void {
+  private removeFrameStream(attachmentID: string): void {
     // 1. 找到接入并移除它的流号。
-    for (const [streamID, id] of this.browserStreams) {
+    for (const [streamID, id] of this.frameStreams) {
       if (id !== attachmentID) continue
-      this.browserStreams.delete(streamID)
+      this.frameStreams.delete(streamID)
       break
     }
   }
@@ -781,7 +915,8 @@ export class ServerConnection {
     this.clearHeartbeatTimer()
     this.heartbeatPending = false
     this.socket = undefined
-    this.browserStreams.clear()
+    this.frameStreams.clear()
+    this.desktopStreams.clear()
     socket.onopen = null
     socket.onmessage = null
     socket.onclose = null
@@ -803,14 +938,14 @@ export class ServerConnection {
     socket: WebSocketLike,
     method: M,
     params: MethodParams[M],
-    onAttached?: (result: BrowserAttachResult) => void
+    onReply?: (result: unknown) => void
   ): Promise<MethodResult[M]> {
     const id = this.nextRequestID++
     const payload = { id, method, params }
     return new Promise((resolve, reject) => {
       this.pendingCalls.set(id, {
         method,
-        onAttached,
+        onReply,
         resolve: resolve as (result: unknown) => void,
         reject,
       })
@@ -838,10 +973,19 @@ export class ServerConnection {
     method?: string,
     id?: number
   ): void {
-    // 1. 跳过浏览器串流和暂停记录期间的消息。
+    // 1. 跳过浏览器和桌面串流以及暂停记录期间的消息。
     if (method === "browser/event" || method === "browser/send") return
     if (this.$isRpcLogPaused.get()) return
-    // 2. 统计大小并保留最近的记录。
+    // 2. 含桌面密码或机器令牌的请求与响应只记录帧信息。
+    if (
+      (direction === "sent" &&
+        (method === "executor/set" || method === "executor/setLocalDesktop")) ||
+      (direction === "received" &&
+        (method === "executor/config/list" ||
+          method === "executor/getConnectCommands"))
+    )
+      payload = undefined
+    // 3. 统计大小并保留最近的记录。
     const frame: RpcFrame = {
       direction,
       method,

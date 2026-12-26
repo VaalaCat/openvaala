@@ -177,15 +177,31 @@ func (t *transcript) addToolCall(item *defs.Item, startedAt time.Time) []string 
 }
 
 // addReasoning 按 Item ID 更新推理或加入新步骤。
-func (t *transcript) addReasoning(item *defs.Item, startedAt time.Time) []string {
-	// 1. 已有推理时替换内容和状态。
-	if reasoning, found := t.reasonings[item.ID]; found {
+func (t *transcript) addReasoning(item *defs.Item, startedAt time.Time, isStreaming bool) []string {
+	// 1. 读取推理首次出现时同一调用是否已有助手回复。
+	if item.Reasoning == nil {
+		return nil
+	}
+	reasoning := t.reasonings[item.ID]
+	_, followsModelReply := t.modelCallsWithReply[turnModelCall{item.TurnID, item.ModelCallID}]
+	if reasoning != nil {
+		followsModelReply = reasoning.followsModelReply
+	}
+	// 2. 撤回回复后面没有可见文字的已结束加密推理，其余推理照常更新。
+	if followsModelReply && !isStreaming && isReasoningFinished(item) &&
+		strings.TrimSpace(item.Reasoning.Encrypted) != "" &&
+		strings.TrimSpace(strings.Join(item.Reasoning.Summary, "")) == "" &&
+		strings.TrimSpace(strings.Join(item.Reasoning.Content, "")) == "" {
+		t.removeReasoning(item.ID)
+		return nil
+	}
+	if reasoning != nil {
 		reasoning.setReasoning(item)
 		return nil
 	}
-	// 2. 读取或打开步骤组，追加推理并登记 Item ID 对应组。
+	// 3. 读取或打开步骤组，追加推理并登记 Item ID 对应组。
 	group, lines := t.loadOrOpenStepGroup(item.TurnID, startedAt)
-	reasoning := &groupReasoning{itemID: item.ID}
+	reasoning = &groupReasoning{itemID: item.ID, followsModelReply: followsModelReply}
 	reasoning.setReasoning(item)
 	group.steps = append(group.steps, &groupStep{reasoning: reasoning})
 	t.reasonings[item.ID] = reasoning
@@ -204,7 +220,7 @@ func (t *transcript) appendReasoningDelta(itemID defs.ItemID, delta *agent.Agent
 	reasoning.content = append(reasoning.content, delta.ReasoningContent...)
 }
 
-// removeReasoning 删除中断后不保存的推理步骤。
+// removeReasoning 删除推理步骤和移除后变空的步骤组。
 func (t *transcript) removeReasoning(itemID defs.ItemID) {
 	// 1. 查找推理所在组，未登记时直接返回。
 	group, found := t.reasoningGroups[itemID]
@@ -217,6 +233,19 @@ func (t *transcript) removeReasoning(itemID defs.ItemID) {
 	})
 	delete(t.reasonings, itemID)
 	delete(t.reasoningGroups, itemID)
+	// 3. 移除没有剩余步骤或提示的组，并更新展开视图的历史缓存版本。
+	if len(group.steps) != 0 || group.hasEncryptedReasoningRejection {
+		if group.isPrinted {
+			t.historyRevision++
+		}
+		return
+	}
+	if group == t.openStepGroup {
+		t.openStepGroup = nil
+	}
+	t.stepGroups = slices.DeleteFunc(t.stepGroups, func(candidate *stepGroup) bool { return candidate == group })
+	t.history = slices.DeleteFunc(t.history, func(entry historyEntry) bool { return entry.group == group })
+	t.historyRevision++
 }
 
 // setToolResult 按 CallID 关联工具结果并尝试打印所属组。

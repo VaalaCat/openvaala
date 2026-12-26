@@ -248,6 +248,8 @@ type AgentDefinition struct {
 	Description string
 	// Instructions 是这个角色的系统指令。
 	Instructions string
+	// RootInstructions 是只追加到原生根会话系统提示的指令。
+	RootInstructions string
 	// Model 是本角色新建 Session 的默认模型；Session 可以改选其他模型。
 	Model defs.ModelRef
 	// CompactModel 是生成上下文摘要使用的模型；零值表示使用本轮模型。

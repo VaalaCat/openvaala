@@ -29,6 +29,7 @@ func newDisplayTestThread(outgoing chan codexMessage) *connectionThread {
 		streamingItems:       map[int]*threadItemDisplay{},
 		displayedItems:       map[defs.ItemID]*threadItemDisplay{},
 		toolCallsByCallID:    map[string]*defs.Item{},
+		modelCallsWithReply:  map[turnModelCall]struct{}{},
 		clientUserMessageIDs: map[defs.ItemID]string{},
 	}
 }
@@ -62,6 +63,95 @@ func summarizeDisplayMessages(t *testing.T, outgoing chan codexMessage) (summari
 		summaries = append(summaries, summary)
 	}
 	return summaries, deltaText, completedText
+}
+
+// TestConnectionThreadTrailingReasoning 检查推理通知的开始、增量和完成成对发出。
+func TestConnectionThreadTrailingReasoning(t *testing.T) {
+	const turnID defs.TurnID = "turn-1"
+	for _, tc := range []struct {
+		name                   string
+		reasoningFirst         bool
+		noSignature            bool
+		summaryDelta           string
+		clearSummaryAtFinish   bool
+		snapshot               bool
+		wantStartedImmediately bool
+		wantReasoning          bool
+	}{
+		{name: "signature only"},
+		{name: "GPT reasoning first", reasoningFirst: true, wantStartedImmediately: true, wantReasoning: true},
+		{name: "empty payload without signature", noSignature: true, wantReasoning: true},
+		{name: "whitespace delta then signature", summaryDelta: " \t"},
+		{name: "visible delta", summaryDelta: "thought", wantReasoning: true},
+		{name: "visible delta then empty completion", summaryDelta: "thought", clearSummaryAtFinish: true, wantReasoning: true},
+		{name: "sync completed but unsaved", snapshot: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outgoing := make(chan codexMessage, 20)
+			thread := newDisplayTestThread(outgoing)
+			reply := newTestMessage("reply", testRootAgent, newTestText("answer"))
+			reply.TurnID, reply.ModelCallID = turnID, "model"
+			reasoning := &defs.Item{ID: "reasoning", Kind: defs.ItemReasoning, TurnID: turnID, ModelCallID: "model", Reasoning: &defs.Reasoning{}}
+			startReply := &runtimeclient.ItemChanged{TurnID: turnID, ItemIndex: 1, Type: agent.AgentEventItemStarted, Item: reply}
+			startReasoning := &runtimeclient.ItemChanged{TurnID: turnID, ItemIndex: 2, Type: agent.AgentEventItemStarted, Item: reasoning}
+			if tc.reasoningFirst {
+				startReasoning.ItemIndex, startReply.ItemIndex = 1, 2
+				thread.handleItemChanged(t.Context(), startReasoning)
+				thread.handleItemChanged(t.Context(), startReply)
+			} else {
+				thread.handleItemChanged(t.Context(), startReply)
+				if !tc.snapshot {
+					thread.handleItemChanged(t.Context(), startReasoning)
+				}
+			}
+			before, _, _ := summarizeDisplayMessages(t, outgoing)
+			if slices.Contains(before, "item/started reasoning") != tc.wantStartedImmediately {
+				t.Fatalf("initial notifications = %v", before)
+			}
+			completed := reasoning.Clone()
+			completed.Reasoning.Status = defs.ReasoningCompleted
+			if !tc.noSignature {
+				completed.Reasoning.Encrypted = "signature"
+			}
+			if tc.summaryDelta != "" {
+				thread.handleItemChanged(t.Context(), &runtimeclient.ItemChanged{TurnID: turnID, ItemIndex: 2, Type: agent.AgentEventItemDelta,
+					Delta: &agent.AgentItemDelta{ReasoningSummary: []string{tc.summaryDelta}}})
+				if !tc.clearSummaryAtFinish {
+					completed.Reasoning.Summary = []string{tc.summaryDelta}
+				}
+			}
+			if tc.snapshot {
+				thread.syncedSessionInfo.ActiveTurnID = turnID
+				thread.handleSessionSynced(t.Context(), &runtimeclient.SessionSynced{StreamingItems: []runtimeprotocol.StreamingItem{
+					{ItemIndex: startReasoning.ItemIndex, Item: completed},
+				}})
+			} else {
+				thread.handleItemChanged(t.Context(), &runtimeclient.ItemChanged{TurnID: turnID, ItemIndex: startReasoning.ItemIndex, Type: agent.AgentEventItemCompleted, Item: completed})
+			}
+			thread.handleItemsSaved(t.Context(), &runtimeclient.ItemsSaved{TurnID: turnID, Items: []runtimeprotocol.LoggedItem{
+				{Ordinal: 1, Item: reply}, {Ordinal: 2, Item: completed},
+			}})
+			thread.handleTurnFinished(t.Context(), &runtimeclient.TurnFinished{TurnID: turnID, Status: defs.TurnStatusCompleted})
+			after, _, _ := summarizeDisplayMessages(t, outgoing)
+			var reasoningNotifications []string
+			for _, method := range append(before, after...) {
+				if method == "item/started reasoning" || method == "item/completed reasoning" || method == "item/reasoning/summaryTextDelta" {
+					reasoningNotifications = append(reasoningNotifications, method)
+				}
+			}
+			var want []string
+			if tc.wantReasoning {
+				want = append(want, "item/started reasoning")
+				if tc.summaryDelta != "" {
+					want = append(want, "item/reasoning/summaryTextDelta")
+				}
+				want = append(want, "item/completed reasoning")
+			}
+			if !slices.Equal(reasoningNotifications, want) || !slices.Contains(after, "item/completed agentMessage final_answer") {
+				t.Fatalf("notifications = %v, want %v and a final answer", append(before, after...), want)
+			}
+		})
+	}
 }
 
 // TestConnectionThreadReplyPhase 检查回复完成时的 phase 和重新同步后补齐的回复文本。

@@ -5,13 +5,15 @@ import {
   createDraftBaseline,
   isDraftDirty,
   isDraftStale,
+  isSameSavedDraft,
   replaceBaseline,
   type DraftBaselineRules,
+  StaleSettingsDraftError,
 } from "@/lib/draft-baseline"
 
 // 未改的草稿跟随最新已保存快照；改过的草稿保留基线，已保存快照前进后即 stale。
 // pending 或 localDirty 为真时不采纳新快照；pending 时也不算 stale。
-// rules 须为模块级常量；isSameSaved 须自反，readDraft 须纯且廉价（每次渲染都跑）。
+// rules 须为模块级常量；readDraft 须纯且廉价（每次渲染都跑）。
 // 采纳、撤销、提交都会递增 revision，供表单用 `key` 重挂载。
 export function useDraftBaseline<Saved, Draft>({
   saved,
@@ -34,9 +36,25 @@ export function useDraftBaseline<Saved, Draft>({
     revision: state.revision,
     dirty,
     stale: isDraftStale(state, saved, dirty, pending, rules),
-    setDraft: (draft: Draft) => setState((s) => ({ ...s, draft })),
+    setDraft: (draft: Draft | ((previous: Draft) => Draft)) =>
+      setState((s) => ({
+        ...s,
+        draft:
+          typeof draft === "function"
+            ? (draft as (previous: Draft) => Draft)(s.draft)
+            : draft,
+      })),
+    checkLatest: (latest: Saved) => {
+      if (!isSameSavedDraft(state.baseline, latest, rules))
+        throw new StaleSettingsDraftError()
+    },
     revert: () => setState((s) => replaceBaseline(s, saved, rules)),
     commit: (committed: Saved) =>
-      setState((s) => replaceBaseline(s, committed, rules)),
+      setState((s) => {
+        const next = replaceBaseline(s, committed, rules)
+        return s.draft === state.draft
+          ? next
+          : { ...next, draft: s.draft, revision: s.revision }
+      }),
   }
 }

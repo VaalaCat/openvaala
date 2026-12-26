@@ -23,6 +23,8 @@ type expandView struct {
 	renderedTranscript *transcript
 	// renderedWidth 是缓存对应的显示宽度，宽度变化时清空缓存。
 	renderedWidth int
+	// renderedHistoryRevision 是缓存对应的历史版本，撤回历史单元时清空缓存。
+	renderedHistoryRevision uint64
 	// renderedEntries 按历史单元下标缓存已结束单元的渲染结果。
 	renderedEntries map[int][]string
 }
@@ -96,9 +98,9 @@ func (m *tuiModel) getExpandedLines() []string {
 
 // getContentLines 生成展开历史的内容行：标题在前，各历史单元按顺序渲染，已结束的单元缓存渲染结果。
 func (v *expandView) getContentLines(t *transcript, header string) []string {
-	// 1. 对话或显示宽度改变时清空缓存。
-	if t != v.renderedTranscript || t.renderer.width != v.renderedWidth {
-		v.renderedTranscript, v.renderedWidth = t, t.renderer.width
+	// 1. 对话、历史版本或显示宽度改变时清空缓存。
+	if t != v.renderedTranscript || t.renderer.width != v.renderedWidth || t.historyRevision != v.renderedHistoryRevision {
+		v.renderedTranscript, v.renderedWidth, v.renderedHistoryRevision = t, t.renderer.width, t.historyRevision
 		clear(v.renderedEntries)
 	}
 	// 2. 添加对话标题；历史为空时显示提示。

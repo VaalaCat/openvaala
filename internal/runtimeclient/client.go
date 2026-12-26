@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/VaalaCat/go-desktop/protocol/session"
 	"github.com/VaalaCat/openvaala/pkg/agent"
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/dao"
@@ -26,6 +27,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/google/uuid"
 )
 
@@ -167,6 +169,8 @@ type Client interface {
 	ControlBrowser(ctx context.Context, params *runtime.ControlBrowserParams) (err error)
 	// SendBrowser 通过单向通知发送浏览器输入或帧确认。
 	SendBrowser(ctx context.Context, params *runtimeprotocol.BrowserMessageParams) (err error)
+	// AttachDesktop 打开 Executor 的双向桌面流，调用方用 Close 断开。
+	AttachDesktop(ctx context.Context, executorID string, previewBytes *atomic.Uint64) (lanes session.Lanes, err error)
 	// OpenTerminal 调 terminal/open，在 Executor 上新开一个终端并返回它的 ID、实际 Executor 和起始目录，本连接自动接入。
 	// 输出和结束分别经 Events 交付 TerminalOutput 与 TerminalExited；终端属于 serve，连接断开后继续运行，
 	// 重连后用 AttachTerminal 从已收到的位置接回。virtual Executor 不支持终端，返回错误。
@@ -199,8 +203,16 @@ type Client interface {
 	SetDefaultModel(ctx context.Context, ref defs.ModelRef) (runtime.SetDefinitionsResult, error)
 	// ReloadConfig 调 config/reload，让 serve 不改文件、重新加载整份配置；返回值同 SetProvider。
 	ReloadConfig(ctx context.Context) (runtime.SetDefinitionsResult, error)
-	// ListExecutorConfigs 调 executor/config/list，返回 executors/*.yaml 里的原样配置。
-	ListExecutorConfigs(ctx context.Context) ([]defs.ExecutorConfig, error)
+	// ListExecutorConfigs 调 executor/config/list，返回执行器配置和 local 的桌面配置。
+	ListExecutorConfigs(ctx context.Context) (runtimeprotocol.ListExecutorConfigsResult, error)
+	// GetExecutorConnectCommands 读取机器连接链接和各环境的命令。
+	GetExecutorConnectCommands(ctx context.Context, executorID, serverURL string) (runtimeprotocol.GetExecutorConnectCommandsResult, error)
+	// SubscribeExecutorStatus 订阅机器的在线状态并返回当前值。
+	SubscribeExecutorStatus(ctx context.Context, executorID string) (defs.EnvdStatus, error)
+	// UnsubscribeExecutorStatus 停止接收指定机器的在线状态。
+	UnsubscribeExecutorStatus(ctx context.Context, executorID string) error
+	// SetLocalDesktop 调 executor/setLocalDesktop，保存 local 桌面并重新加载。
+	SetLocalDesktop(ctx context.Context, desktop *defs.DesktopConfig) (runtime.SetDefinitionsResult, error)
 	// SetExecutor 调 executor/set，原子写入 Executor 配置并重新加载。
 	SetExecutor(ctx context.Context, executor defs.ExecutorConfig) (runtime.SetDefinitionsResult, error)
 	// DeleteExecutor 调 executor/delete，删除 Executor 配置并重新加载。
@@ -298,7 +310,7 @@ type Client interface {
 
 // clientImpl 的连接和打开的对话只由 Run 的事件循环读写，调用方取连接、打开对话的请求和后台任务的结果都经 loopInputs 交给它。
 type clientImpl struct {
-	peerDialer world.PeerDialer
+	peerDialer worldpeer.PeerDialer
 	opt        ClientOpt
 	// rpcSamples 只接收尽力采集的调试帧，队列拥塞只增加丢帧计数；网络任务不等待消费。
 	rpcSamples  chan RPCFrame
@@ -378,7 +390,7 @@ type readingSync struct {
 // ClientOpt 保存连接地址与 token，构造后只读。
 type ClientOpt struct {
 	// WorldTarget 是从远程访问链接解析出的节点。
-	WorldTarget *world.RemoteAccessTarget
+	WorldTarget *worldpeer.RemoteAccessTarget
 	// URL 是 OpenVaala 协议的 WebSocket 地址，例如 ws://127.0.0.1:8790/api/v1/openvaala。
 	URL string
 	// Token 非空时以 Authorization: Bearer 携带；URL 自带 ?token= 时可为空。
@@ -433,7 +445,7 @@ func NewClient(opt *ClientOpt) (Client, error) {
 		stopped:     make(chan struct{}),
 	}
 	if opt.WorldTarget == nil && strings.Contains(opt.URL, "#world=") {
-		target, err := world.ParseRemoteAccessURL(opt.URL)
+		target, err := worldpeer.ParseRemoteAccessURL(opt.URL)
 		if err != nil {
 			return nil, err
 		}
@@ -770,7 +782,7 @@ func (c *clientImpl) DetachBrowser(ctx context.Context, params *runtimeprotocol.
 	if err != nil {
 		return err
 	}
-	connection.removeBrowserStream(params.AttachmentID)
+	removeAttachmentStream(&connection.browserStreams, params.AttachmentID)
 	return connection.call(ctx, "browser/detach", params, nil)
 }
 
@@ -784,6 +796,21 @@ func (c *clientImpl) ControlBrowser(ctx context.Context, params *runtime.Control
 func (c *clientImpl) SendBrowser(ctx context.Context, params *runtimeprotocol.BrowserMessageParams) error {
 	// 1. 写出通知，不等待服务端响应。
 	return c.notify(ctx, "browser/send", params)
+}
+
+// AttachDesktop 打开 Executor 的 GDS1 流，连接切换时本流结束。
+func (c *clientImpl) AttachDesktop(ctx context.Context, executorID string, previewBytes *atomic.Uint64) (session.Lanes, error) {
+	// 1. 在当前连接发送接入请求，返回读循环已登记的流。
+	connection, err := c.getConnection(ctx, !c.opt.FailRequestsWhenDisconnected)
+	if err != nil {
+		return session.Lanes{}, err
+	}
+	var stream *desktopStream
+	if err := connection.call(ctx, "desktop/attach", &runtime.AttachDesktopParams{ExecutorID: executorID, ProtocolVersion: session.Version}, &stream); err != nil {
+		return session.Lanes{}, err
+	}
+	stream.preview = c.startDesktopPreview(stream.ctx, stream.desktopID, previewBytes)
+	return session.Lanes{Control: stream, Preview: stream.preview}, nil
 }
 
 // OpenTerminal 请求 serve 为本连接新开一个终端。
@@ -905,11 +932,34 @@ func (c *clientImpl) ReloadConfig(ctx context.Context) (runtime.SetDefinitionsRe
 	return result, err
 }
 
-// ListExecutorConfigs 读取 executors/*.yaml 里的原样配置列表。
-func (c *clientImpl) ListExecutorConfigs(ctx context.Context) ([]defs.ExecutorConfig, error) {
+// ListExecutorConfigs 读取执行器配置和 local 的桌面配置。
+func (c *clientImpl) ListExecutorConfigs(ctx context.Context) (runtimeprotocol.ListExecutorConfigsResult, error) {
 	var result runtimeprotocol.ListExecutorConfigsResult
 	err := c.call(ctx, "executor/config/list", nil, &result)
-	return result.Executors, err
+	return result, err
+}
+
+func (c *clientImpl) GetExecutorConnectCommands(ctx context.Context, executorID, serverURL string) (runtimeprotocol.GetExecutorConnectCommandsResult, error) {
+	var result runtimeprotocol.GetExecutorConnectCommandsResult
+	err := c.call(ctx, "executor/getConnectCommands", runtimeprotocol.GetExecutorConnectCommandsParams{ExecutorID: executorID, ServerURL: serverURL}, &result)
+	return result, err
+}
+
+func (c *clientImpl) SubscribeExecutorStatus(ctx context.Context, executorID string) (defs.EnvdStatus, error) {
+	var result runtimeprotocol.ExecutorStatusUpdatedParams
+	err := c.call(ctx, "executor/subscribe", runtimeprotocol.ExecutorStatusParams{ExecutorID: executorID}, &result)
+	return result.Status, err
+}
+
+func (c *clientImpl) UnsubscribeExecutorStatus(ctx context.Context, executorID string) error {
+	return c.call(ctx, "executor/unsubscribe", runtimeprotocol.ExecutorStatusParams{ExecutorID: executorID}, nil)
+}
+
+// SetLocalDesktop 保存 local 桌面配置，返回重新加载结果。
+func (c *clientImpl) SetLocalDesktop(ctx context.Context, desktop *defs.DesktopConfig) (runtime.SetDefinitionsResult, error) {
+	var result runtime.SetDefinitionsResult
+	err := c.call(ctx, "executor/setLocalDesktop", runtimeprotocol.SetLocalDesktopParams{Desktop: desktop}, &result)
+	return result, err
 }
 
 // SetExecutor 保存 Executor 配置并热重载，返回重新加载结果。
@@ -1418,7 +1468,7 @@ func (c *clientImpl) startConnecting(ctx context.Context, delay time.Duration) {
 // connect 建立并初始化连接，返回连接、拨号路径和服务端身份。
 func (c *clientImpl) connect(ctx context.Context, connectionNumber uint64) (*connectionReady, error) {
 	// 1. 使用地址和 token 拨号。
-	conn, worldRoute, err := c.dialConnection(ctx, c.opt.URL, c.opt.Token, c.opt.WorldTarget)
+	conn, worldRoute, err := c.peerDialer.DialRPC(ctx, c.opt.URL, c.opt.Token, c.opt.WorldTarget)
 	if err != nil {
 		return nil, err
 	}
@@ -1500,7 +1550,7 @@ func (c *clientImpl) handleConnectionReady(ctx context.Context, input *connectio
 func (c *clientImpl) handleConnectionFailed(ctx context.Context, input *connectionFailed) error {
 	// 1. 结束本次尝试；认证失败和 initialize 被拒绝时返回错误，其他失败安排退避重连。
 	c.isConnecting = false
-	if errors.Is(input.err, ErrUnauthorized) || errors.Is(input.err, ErrInitializeRejected) {
+	if errors.Is(input.err, worldpeer.ErrUnauthorized) || errors.Is(input.err, ErrInitializeRejected) {
 		return input.err
 	}
 	c.scheduleReconnect(ctx, input.err)
@@ -2049,6 +2099,15 @@ func (c *clientImpl) handleNotificationReceived(ctx context.Context, input *noti
 	if input.connection != c.connection {
 		return
 	}
+	if input.message.Method == "executor/statusUpdated" {
+		var update ExecutorStatusChanged
+		if err := json.Unmarshal(input.message.Params, &update); err != nil {
+			telemetry.GetLogger(ctx).Warn("notification dropped", "rpc.method", input.message.Method, "error", err)
+			return
+		}
+		c.emit(ctx, &update)
+		return
+	}
 	if input.message.Method == "world/messageUpdated" {
 		var update world.NodeNotification
 		if err := json.Unmarshal(input.message.Params, &update); err != nil {
@@ -2069,7 +2128,7 @@ func (c *clientImpl) handleNotificationReceived(ctx context.Context, input *noti
 		c.emit(ctx, &BrowserEventReceived{AttachmentID: params.AttachmentID, Payload: params.Payload})
 		return
 	case "browser/closed":
-		input.connection.removeBrowserStream(params.AttachmentID)
+		removeAttachmentStream(&input.connection.browserStreams, params.AttachmentID)
 		c.emit(ctx, &BrowserClosedEvent{AttachmentID: params.AttachmentID, Reason: params.Reason})
 		return
 	case "clientMCP/connect":

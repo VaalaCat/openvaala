@@ -124,16 +124,23 @@ object RuntimeMethods {
     val conversationSubscribe = RPCMethod("conversation/subscribe", ConversationParams.serializer(), SubscribeConversationResult.serializer())
     val conversationUnsubscribe = RPCMethod("conversation/unsubscribe", ConversationParams.serializer(), EmptyResult.serializer())
     val conversationWithdrawInput = RPCMethod("conversation/withdrawInput", WithdrawInputParams.serializer(), WithdrawInputResult.serializer())
+    val desktopAttach = RPCMethod("desktop/attach", AttachDesktopParams.serializer(), DesktopAttachResult.serializer())
+    val desktopDetach = RPCMethod("desktop/detach", DesktopDetachParams.serializer(), EmptyResult.serializer())
+    val desktopJoin = RPCMethod("desktop/join", JoinDesktopParams.serializer(), EmptyResult.serializer())
     val executorConfigList = RPCMethod("executor/config/list", EmptyParams.serializer(), ListExecutorConfigsResult.serializer())
     val executorDelete = RPCMethod("executor/delete", DeleteExecutorParams.serializer(), SetDefinitionsResult.serializer())
     val executorExec = RPCMethod("executor/exec", ExecutorExecRequest.serializer(), ExecutorExecResult.serializer())
+    val executorGetConnectCommands = RPCMethod("executor/getConnectCommands", GetExecutorConnectCommandsParams.serializer(), GetExecutorConnectCommandsResult.serializer())
     val executorList = RPCMethod("executor/list", ListExecutorsParams.serializer(), ListExecutorsResult.serializer())
     val executorListDirectories = RPCMethod("executor/listDirectories", ListDirectoriesParams.serializer(), WorkspaceDirectories.serializer())
     val executorResolveDirectory = RPCMethod("executor/resolveDirectory", ResolveDirectoryParams.serializer(), ResolveDirectoryResult.serializer())
     val executorSet = RPCMethod("executor/set", SetExecutorParams.serializer(), SetDefinitionsResult.serializer())
+    val executorSetLocalDesktop = RPCMethod("executor/setLocalDesktop", SetLocalDesktopParams.serializer(), SetDefinitionsResult.serializer())
     val executorSshConfigHosts = RPCMethod("executor/sshConfigHosts", EmptyParams.serializer(), ListSSHConfigHostsResult.serializer())
+    val executorSubscribe = RPCMethod("executor/subscribe", ExecutorStatusParams.serializer(), ExecutorStatusUpdatedParams.serializer())
     val executorTest = RPCMethod("executor/test", TestSSHExecutorParams.serializer(), TestSSHExecutorResult.serializer())
     val executorTool = RPCMethod("executor/tool", CallExecutorToolParams.serializer(), ToolResult.serializer())
+    val executorUnsubscribe = RPCMethod("executor/unsubscribe", ExecutorStatusParams.serializer(), EmptyResult.serializer())
     val fileList = RPCMethod("file/list", ListFilesParams.serializer(), ListFilesResult.serializer())
     val fileRead = RPCMethod("file/read", ReadFileParams.serializer(), ReadFileResult.serializer())
     val fileWrite = RPCMethod("file/write", WriteFileParams.serializer(), WriteFileResult.serializer())
@@ -162,6 +169,7 @@ object RuntimeMethods {
     val sessionList = RPCMethod("session/list", ListSessionsParams.serializer(), ListSessionsResult.serializer())
     val sessionReload = RPCMethod("session/reload", SessionParams.serializer(), EmptyResult.serializer())
     val sessionSend = RPCMethod("session/send", SendSessionParams.serializer(), SendSessionResult.serializer())
+    val sessionSetAgent = RPCMethod("session/setAgent", SetSessionAgentParams.serializer(), SessionResult.serializer())
     val sessionSetModel = RPCMethod("session/setModel", SetSessionModelParams.serializer(), SessionResult.serializer())
     val sessionSetOption = RPCMethod("session/setOption", SetSessionOptionParams.serializer(), EmptyResult.serializer())
     val sessionSpawn = RPCMethod("session/spawn", SpawnSessionParams.serializer(), SpawnAgentResult.serializer())
@@ -246,6 +254,14 @@ sealed interface ServerNotification {
 
     data class ConversationTitleUpdated(val params: cat.vaala.openvaala.protocol.ConversationTitleUpdatedParams) : ServerNotification {
         override val method: String get() = "conversation/titleUpdated"
+    }
+
+    data class DesktopClosed(val params: cat.vaala.openvaala.protocol.DesktopClosedParams) : ServerNotification {
+        override val method: String get() = "desktop/closed"
+    }
+
+    data class ExecutorStatusUpdated(val params: cat.vaala.openvaala.protocol.ExecutorStatusUpdatedParams) : ServerNotification {
+        override val method: String get() = "executor/statusUpdated"
     }
 
     data class HookCompleted(val params: cat.vaala.openvaala.protocol.HookRunParams) : ServerNotification {
@@ -354,6 +370,8 @@ sealed interface ServerNotification {
                 "conversation/runningChanged" -> ConversationRunningChanged(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.RunningConversations.serializer(), fields["params"] ?: JsonNull))
                 "conversation/runningClosed" -> ConversationRunningClosed(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.RunningConversationsClosedParams.serializer(), fields["params"] ?: JsonNull))
                 "conversation/titleUpdated" -> ConversationTitleUpdated(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.ConversationTitleUpdatedParams.serializer(), fields["params"] ?: JsonNull))
+                "desktop/closed" -> DesktopClosed(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.DesktopClosedParams.serializer(), fields["params"] ?: JsonNull))
+                "executor/statusUpdated" -> ExecutorStatusUpdated(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.ExecutorStatusUpdatedParams.serializer(), fields["params"] ?: JsonNull))
                 "hook/completed" -> HookCompleted(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.HookRunParams.serializer(), fields["params"] ?: JsonNull))
                 "hook/started" -> HookStarted(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.HookRunParams.serializer(), fields["params"] ?: JsonNull))
                 "item/completed" -> ItemCompleted(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.ItemEventParams.serializer(), fields["params"] ?: JsonNull))
@@ -391,6 +409,8 @@ sealed interface ServerNotification {
                 is ConversationRunningChanged -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.RunningConversations.serializer(), value.params)
                 is ConversationRunningClosed -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.RunningConversationsClosedParams.serializer(), value.params)
                 is ConversationTitleUpdated -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.ConversationTitleUpdatedParams.serializer(), value.params)
+                is DesktopClosed -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.DesktopClosedParams.serializer(), value.params)
+                is ExecutorStatusUpdated -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.ExecutorStatusUpdatedParams.serializer(), value.params)
                 is HookCompleted -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.HookRunParams.serializer(), value.params)
                 is HookStarted -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.HookRunParams.serializer(), value.params)
                 is ItemCompleted -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.ItemEventParams.serializer(), value.params)
@@ -560,6 +580,28 @@ data class WorldSettings(
 )
 
 @Serializable
+data class DesktopError(
+    @SerialName("code") val code: DesktopErrorCode,
+    @SerialName("message") val message: String,
+    @SerialName("install_command") @EncodeDefault(EncodeDefault.Mode.NEVER) val installCommand: String? = null,
+)
+
+@Serializable
+@JvmInline
+value class DesktopErrorCode(val rawValue: String) {
+    companion object {
+        val ConnectFailed = DesktopErrorCode("connect_failed")
+        val ConnectionLost = DesktopErrorCode("connection_lost")
+        val EnvdMissing = DesktopErrorCode("envd_missing")
+        val EnvironmentMissing = DesktopErrorCode("environment_missing")
+        val NotSupported = DesktopErrorCode("not_supported")
+        val PasswordRejected = DesktopErrorCode("password_rejected")
+        val PermissionRequired = DesktopErrorCode("permission_required")
+        val VersionMismatch = DesktopErrorCode("version_mismatch")
+    }
+}
+
+@Serializable
 data class AgentItemDelta(
     @SerialName("text") @EncodeDefault(EncodeDefault.Mode.NEVER) val text: String? = null,
     @SerialName("summary") @EncodeDefault(EncodeDefault.Mode.NEVER) val reasoningSummary: List<String>? = null,
@@ -590,6 +632,7 @@ data class AgentToolProgress(
 @JvmInline
 value class ContextCategory(val rawValue: String) {
     companion object {
+        val AgentChange = ContextCategory("agent_change")
         val AgentMessage = ContextCategory("agent_message")
         val AssistantText = ContextCategory("assistant_text")
         val ExecutorsChange = ContextCategory("executors_change")
@@ -619,6 +662,9 @@ data class ExecutorDetails(
     @SerialName("kind") val kind: ExecutorKind,
     @SerialName("description") @EncodeDefault(EncodeDefault.Mode.NEVER) val description: String? = null,
     @SerialName("workspace_directory") @EncodeDefault(EncodeDefault.Mode.NEVER) val workspaceDirectory: String? = null,
+    @SerialName("path_style") val pathStyle: PathStyle,
+    @SerialName("status") @EncodeDefault(EncodeDefault.Mode.NEVER) val status: EnvdStatus? = null,
+    @SerialName("capabilities") val capabilities: List<ExecutorCapability>? = null,
 )
 
 @Serializable
@@ -736,11 +782,19 @@ data class Address(
 )
 
 @Serializable
+data class AgentChange(
+    @SerialName("previous_agent") val previousAgent: String,
+    @SerialName("agent") val agent: String,
+    @SerialName("handoff_summary") @EncodeDefault(EncodeDefault.Mode.NEVER) val handoffSummary: String? = null,
+)
+
+@Serializable
 data class AgentConfig(
     @SerialName("name") val name: String,
     @SerialName("type") @EncodeDefault(EncodeDefault.Mode.NEVER) val type: AgentType? = null,
     @SerialName("description") @EncodeDefault(EncodeDefault.Mode.NEVER) val description: String? = null,
     @SerialName("instructions") @EncodeDefault(EncodeDefault.Mode.NEVER) val instructions: String? = null,
+    @SerialName("root_instructions") @EncodeDefault(EncodeDefault.Mode.NEVER) val rootInstructions: String? = null,
     @SerialName("model") @EncodeDefault(EncodeDefault.Mode.NEVER) val model: AgentModelConfig? = null,
     @SerialName("compact_model") @EncodeDefault(EncodeDefault.Mode.NEVER) val compactModel: AgentModelConfig? = null,
     @SerialName("tools") @EncodeDefault(EncodeDefault.Mode.NEVER) val tools: List<String>? = null,
@@ -748,6 +802,14 @@ data class AgentConfig(
     @SerialName("mcp_servers") @EncodeDefault(EncodeDefault.Mode.NEVER) val mcpServers: OptionalStringList? = null,
     @SerialName("max_steps") @EncodeDefault(EncodeDefault.Mode.NEVER) val maxSteps: Long? = null,
     @SerialName("acp") @EncodeDefault(EncodeDefault.Mode.NEVER) val acp: ACPCommand? = null,
+)
+
+@Serializable
+data class AgentHandoff(
+    @SerialName("change_id") @EncodeDefault(EncodeDefault.Mode.NEVER) val changeID: ItemID? = null,
+    @SerialName("previous_agent") val previousAgent: String,
+    @SerialName("previous_model") @EncodeDefault(EncodeDefault.Mode.NEVER) val previousModel: ModelSelection? = null,
+    @SerialName("previous_external") @EncodeDefault(EncodeDefault.Mode.NEVER) val previousExternal: ExternalSession? = null,
 )
 
 @Serializable
@@ -917,12 +979,79 @@ value class ConversationSource(val rawValue: String) {
 }
 
 @Serializable
+data class DesktopConfig(
+    @SerialName("vnc_address") val vncAddress: String,
+    @SerialName("vnc_password") @EncodeDefault(EncodeDefault.Mode.NEVER) val vncPassword: String? = null,
+)
+
+@Serializable
+@JvmInline
+value class EnvdEnvironment(val rawValue: String) {
+    companion object {
+        val Docker = EnvdEnvironment("docker")
+        val Go = EnvdEnvironment("go")
+        val Linux = EnvdEnvironment("linux")
+        val Mac = EnvdEnvironment("mac")
+        val Openvaala = EnvdEnvironment("openvaala")
+        val Windows = EnvdEnvironment("windows")
+    }
+}
+
+@Serializable
+data class EnvdExecutorConfig(
+    @SerialName("shell") @EncodeDefault(EncodeDefault.Mode.NEVER) val shell: String? = null,
+    @SerialName("offline_keep") @EncodeDefault(EncodeDefault.Mode.NEVER) val offlineKeep: String? = null,
+    @SerialName("offline_wait") @EncodeDefault(EncodeDefault.Mode.NEVER) val offlineWait: String? = null,
+    @SerialName("machine") @EncodeDefault(EncodeDefault.Mode.NEVER) val machine: EnvdMachineInfo? = null,
+)
+
+@Serializable
+data class EnvdMachineInfo(
+    @SerialName("path_style") val pathStyle: PathStyle,
+    @SerialName("home_directory") val homeDirectory: String,
+    @SerialName("shells") val shells: List<String>? = null,
+)
+
+@Serializable
+@JvmInline
+value class EnvdStatus(val rawValue: String) {
+    companion object {
+        val NeverConnected = EnvdStatus("never_connected")
+        val Offline = EnvdStatus("offline")
+        val Online = EnvdStatus("online")
+    }
+}
+
+@Serializable
+@JvmInline
+value class ExecutorCapability(val rawValue: String) {
+    companion object {
+        val Browser = ExecutorCapability("browser")
+        val Command = ExecutorCapability("command")
+        val Desktop = ExecutorCapability("desktop")
+        val File = ExecutorCapability("file")
+        val Terminal = ExecutorCapability("terminal")
+    }
+}
+
+@Serializable
 data class ExecutorConfig(
     @SerialName("id") val id: String,
     @SerialName("kind") val kind: ExecutorKind,
     @SerialName("description") @EncodeDefault(EncodeDefault.Mode.NEVER) val description: String? = null,
     @SerialName("workspace_directory") @EncodeDefault(EncodeDefault.Mode.NEVER) val workspaceDirectory: String? = null,
     @SerialName("ssh") @EncodeDefault(EncodeDefault.Mode.NEVER) val ssh: SSHExecutorConfig? = null,
+    @SerialName("desktop") @EncodeDefault(EncodeDefault.Mode.NEVER) val desktop: DesktopConfig? = null,
+    @SerialName("capabilities") @EncodeDefault(EncodeDefault.Mode.NEVER) val capabilities: List<ExecutorCapability>? = null,
+    @SerialName("envd") @EncodeDefault(EncodeDefault.Mode.NEVER) val envd: EnvdExecutorConfig? = null,
+)
+
+@Serializable
+data class ExecutorConnectOption(
+    @SerialName("environment") val environment: EnvdEnvironment,
+    @SerialName("install_command") @EncodeDefault(EncodeDefault.Mode.NEVER) val installCommand: String? = null,
+    @SerialName("connect_command") val connectCommand: String,
+    @SerialName("auto_start_connect_command") @EncodeDefault(EncodeDefault.Mode.NEVER) val autoStartConnectCommand: String? = null,
 )
 
 @Serializable
@@ -930,6 +1059,7 @@ data class ExecutorConfig(
 value class ExecutorKind(val rawValue: String) {
     companion object {
         val Client = ExecutorKind("client")
+        val Envd = ExecutorKind("envd")
         val Local = ExecutorKind("local")
         val Memory = ExecutorKind("memory")
         val Ssh = ExecutorKind("ssh")
@@ -1100,6 +1230,10 @@ sealed interface Item {
     val kind: cat.vaala.openvaala.protocol.ItemKind
     val metadata: Metadata?
 
+    data class AgentChange(override val metadata: Metadata, val payload: cat.vaala.openvaala.protocol.AgentChange?) : Item {
+        override val kind: cat.vaala.openvaala.protocol.ItemKind get() = cat.vaala.openvaala.protocol.ItemKind.AgentChange
+    }
+
     data class AgentsInstruction(override val metadata: Metadata, val payload: cat.vaala.openvaala.protocol.AgentsInstruction?) : Item {
         override val kind: cat.vaala.openvaala.protocol.ItemKind get() = cat.vaala.openvaala.protocol.ItemKind.AgentsInstruction
     }
@@ -1192,6 +1326,7 @@ sealed interface Item {
             val fields = decoder.decodeJsonElement().jsonObject
             val rawKind = fields["kind"]?.jsonPrimitive?.content ?: throw SerializationException("Item has no kind")
             return when (rawKind) {
+                "agent_change" -> AgentChange(json.decodeFromJsonElement(Metadata.serializer(), fields), fields["agent_change"]?.let { json.decodeFromJsonElement(cat.vaala.openvaala.protocol.AgentChange.serializer().nullable, it) })
                 "agents_instruction" -> AgentsInstruction(json.decodeFromJsonElement(Metadata.serializer(), fields), fields["agents_instruction"]?.let { json.decodeFromJsonElement(cat.vaala.openvaala.protocol.AgentsInstruction.serializer().nullable, it) })
                 "client_instruction" -> ClientInstruction(json.decodeFromJsonElement(Metadata.serializer(), fields), fields["client_instruction"]?.let { json.decodeFromJsonElement(cat.vaala.openvaala.protocol.ClientInstruction.serializer().nullable, it) })
                 "context_summary" -> ContextSummary(json.decodeFromJsonElement(Metadata.serializer(), fields), fields["context_summary"]?.let { json.decodeFromJsonElement(cat.vaala.openvaala.protocol.ContextSummary.serializer().nullable, it) })
@@ -1216,6 +1351,10 @@ sealed interface Item {
         override fun serialize(encoder: Encoder, value: Item) {
             val json = (encoder as JsonEncoder).json
             val fields: Map<String, JsonElement> = when (value) {
+                is AgentChange -> buildMap {
+                    putAll(json.encodeToJsonElement(Metadata.serializer(), value.metadata).jsonObject)
+                    value.payload?.let { put("agent_change", json.encodeToJsonElement(cat.vaala.openvaala.protocol.AgentChange.serializer(), it)) }
+                }
                 is AgentsInstruction -> buildMap {
                     putAll(json.encodeToJsonElement(Metadata.serializer(), value.metadata).jsonObject)
                     value.payload?.let { put("agents_instruction", json.encodeToJsonElement(cat.vaala.openvaala.protocol.AgentsInstruction.serializer(), it)) }
@@ -1294,6 +1433,7 @@ typealias ItemID = String
 @JvmInline
 value class ItemKind(val rawValue: String) {
     companion object {
+        val AgentChange = ItemKind("agent_change")
         val AgentsInstruction = ItemKind("agents_instruction")
         val ClientInstruction = ItemKind("client_instruction")
         val ContextSummary = ItemKind("context_summary")
@@ -1415,6 +1555,15 @@ data class ModelSelection(
 typealias OptionalStringList = List<String>
 
 @Serializable
+@JvmInline
+value class PathStyle(val rawValue: String) {
+    companion object {
+        val Posix = PathStyle("posix")
+        val Windows = PathStyle("windows")
+    }
+}
+
+@Serializable
 data class ProviderConfig(
     @SerialName("id") val id: String,
     @SerialName("protocol") @EncodeDefault(EncodeDefault.Mode.NEVER) val protocol: String? = null,
@@ -1517,6 +1666,7 @@ data class Session(
     @SerialName("parent_call_id") @EncodeDefault(EncodeDefault.Mode.NEVER) val parentCallID: String? = null,
     @SerialName("model") @EncodeDefault(EncodeDefault.Mode.NEVER) val model: ModelSelection? = null,
     @SerialName("external") @EncodeDefault(EncodeDefault.Mode.NEVER) val external: ExternalSession? = null,
+    @SerialName("agent_handoff") @EncodeDefault(EncodeDefault.Mode.NEVER) val agentHandoff: AgentHandoff? = null,
     @SerialName("labels") @EncodeDefault(EncodeDefault.Mode.NEVER) val labels: Map<String, String>? = null,
     @SerialName("background") @EncodeDefault(EncodeDefault.Mode.NEVER) val background: Boolean? = null,
     @SerialName("detached_conversation_id") @EncodeDefault(EncodeDefault.Mode.NEVER) val detachedConversationID: ConversationID? = null,
@@ -1596,6 +1746,7 @@ data class ToolResult(
     @SerialName("images") @EncodeDefault(EncodeDefault.Mode.NEVER) val images: List<ImageContent?>? = null,
     @SerialName("error") @EncodeDefault(EncodeDefault.Mode.NEVER) val error: ToolError? = null,
     @SerialName("truncated") @EncodeDefault(EncodeDefault.Mode.NEVER) val truncated: Boolean? = null,
+    @SerialName("notice") @EncodeDefault(EncodeDefault.Mode.NEVER) val notice: String? = null,
 )
 
 @Serializable
@@ -1729,6 +1880,12 @@ data class AttachBrowserParams(
     @SerialName("open_url") @EncodeDefault(EncodeDefault.Mode.NEVER) val openURL: String? = null,
     @SerialName("config") @EncodeDefault(EncodeDefault.Mode.NEVER) val config: @Serializable(with = PresentJsonElementSerializer::class) JsonElement? = null,
     @SerialName("quality") @EncodeDefault(EncodeDefault.Mode.NEVER) val quality: Long? = null,
+)
+
+@Serializable
+data class AttachDesktopParams(
+    @SerialName("executor_id") val executorID: String,
+    @SerialName("protocol_version") val protocolVersion: @Serializable(with = ULongAsJsonNumberSerializer::class) ULong,
 )
 
 @Serializable
@@ -2106,10 +2263,38 @@ data class DeleteExecutorParams(
 )
 
 @Serializable
+data class DesktopAttachResult(
+    @SerialName("stream_id") val streamID: @Serializable(with = ULongAsJsonNumberSerializer::class) ULong,
+    @SerialName("desktop_id") val desktopID: String,
+)
+
+@Serializable
+data class DesktopClosedParams(
+    @SerialName("stream_id") val streamID: @Serializable(with = ULongAsJsonNumberSerializer::class) ULong,
+    @SerialName("error") val error: DesktopError,
+)
+
+@Serializable
+data class DesktopDetachParams(
+    @SerialName("stream_id") val streamID: @Serializable(with = ULongAsJsonNumberSerializer::class) ULong,
+)
+
+@Serializable
 data object EmptyParams
 
 @Serializable
 data object EmptyResult
+
+@Serializable
+data class ExecutorStatusParams(
+    @SerialName("executor_id") val executorID: String,
+)
+
+@Serializable
+data class ExecutorStatusUpdatedParams(
+    @SerialName("executor_id") val executorID: String,
+    @SerialName("status") val status: EnvdStatus,
+)
 
 @Serializable
 data class ForkConversationParams(
@@ -2123,6 +2308,19 @@ data class ForkConversationParams(
     @SerialName("executor_settings") val executorSettings: ExecutorSettings,
     @SerialName("environment") @EncodeDefault(EncodeDefault.Mode.NEVER) val environment: List<String>? = null,
     @SerialName("ephemeral") @EncodeDefault(EncodeDefault.Mode.NEVER) val ephemeral: Boolean? = null,
+)
+
+@Serializable
+data class GetExecutorConnectCommandsParams(
+    @SerialName("executor_id") val executorID: String,
+    @SerialName("server_url") val serverURL: String,
+)
+
+@Serializable
+data class GetExecutorConnectCommandsResult(
+    @SerialName("link") val link: String,
+    @SerialName("is_loopback") val isLoopback: Boolean,
+    @SerialName("options") val options: List<ExecutorConnectOption>? = null,
 )
 
 @Serializable
@@ -2246,6 +2444,11 @@ data class JSONRPCRequest(
 )
 
 @Serializable
+data class JoinDesktopParams(
+    @SerialName("desktop_id") val desktopID: String,
+)
+
+@Serializable
 data class ListAgentPresetsResult(
     @SerialName("presets") val presets: List<AgentPreset>? = null,
 )
@@ -2288,6 +2491,7 @@ data class ListDirectoriesParams(
 @Serializable
 data class ListExecutorConfigsResult(
     @SerialName("executors") val executors: List<ExecutorConfig>? = null,
+    @SerialName("local_desktop") @EncodeDefault(EncodeDefault.Mode.NEVER) val localDesktop: DesktopConfig? = null,
 )
 
 @Serializable
@@ -2594,6 +2798,11 @@ data class SetExecutorSettingsParams(
 )
 
 @Serializable
+data class SetLocalDesktopParams(
+    @SerialName("desktop") val desktop: DesktopConfig? = null,
+)
+
+@Serializable
 data class SetProjectNameParams(
     @SerialName("executor_id") val executorID: String,
     @SerialName("directory") val directory: String,
@@ -2604,6 +2813,17 @@ data class SetProjectNameParams(
 data class SetProviderParams(
     @SerialName("provider") val provider: ProviderConfig,
     @SerialName("default_model") @EncodeDefault(EncodeDefault.Mode.NEVER) val defaultModel: String? = null,
+)
+
+@Serializable
+data class SetSessionAgentParams(
+    @SerialName("conversation_id") val conversationID: ConversationID,
+    @SerialName("session_id") val sessionID: SessionID,
+    @SerialName("agent_name") val agentName: String,
+    @SerialName("model") @EncodeDefault(EncodeDefault.Mode.NEVER) val model: ModelSelection? = null,
+    @SerialName("initial_options") @EncodeDefault(EncodeDefault.Mode.NEVER) val initialOptions: List<ExternalOptionSelection>? = null,
+    @SerialName("executor_id") @EncodeDefault(EncodeDefault.Mode.NEVER) val executorID: String? = null,
+    @SerialName("cwd") @EncodeDefault(EncodeDefault.Mode.NEVER) val cwd: String? = null,
 )
 
 @Serializable
@@ -2708,6 +2928,7 @@ data class SubscribeSessionResult(
     @SerialName("options") @EncodeDefault(EncodeDefault.Mode.NEVER) val options: ExternalOptions? = null,
     @SerialName("capabilities") @EncodeDefault(EncodeDefault.Mode.NEVER) val capabilities: ExternalCapabilities? = null,
     @SerialName("commands") @EncodeDefault(EncodeDefault.Mode.NEVER) val commands: List<ExternalCommand>? = null,
+    @SerialName("history_source") val historySource: String,
     @SerialName("last_saved_ordinal") val lastSavedOrdinal: @Serializable(with = ULongAsJsonNumberSerializer::class) Ordinal,
     @SerialName("streaming_items") val streamingItems: List<StreamingItem>? = null,
     @SerialName("pending_inputs") val pendingInputs: SessionPendingInputs,
@@ -3309,7 +3530,7 @@ data class AdminNode(
     @SerialName("node_id") val nodeID: String,
     @SerialName("node_name") val nodeName: String,
     @SerialName("owner") val owner: String,
-    @SerialName("tags") val tags: JSONSliceString? = null,
+    @SerialName("tags") val tags: List<String>? = null,
     @SerialName("sign_public") val signPublic: @Serializable(with = Base64ByteArraySerializer::class) ByteArray? = null,
     @SerialName("box_public") val boxPublic: @Serializable(with = Base64ByteArraySerializer::class) ByteArray? = null,
     @SerialName("revoked_at") val revokedAt: Long,
@@ -3399,6 +3620,4 @@ data class WorldUser(
     @SerialName("token_count") val tokenCount: Long,
     @SerialName("rule_count") val ruleCount: Long,
 )
-
-typealias JSONSliceString = List<String>
 

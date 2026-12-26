@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/VaalaCat/openvaala/internal/localruntime"
-	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
@@ -40,16 +40,48 @@ func TestAppBridgeProfiles(t *testing.T) {
 	}
 }
 
+// TestAppServerChangesStopThisComputer 检查同名服务器改地址、删除或仅切换时的本机连接。
+func TestAppServerChangesStopThisComputer(t *testing.T) {
+	for _, test := range []struct {
+		name, url string
+		forget    bool
+	}{
+		{"change address", "ws://new.test/api/v1/openvaala", true},
+		{"delete", "", true},
+		{"switch only", "ws://old.test/api/v1/openvaala", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.RemoteServers = []remoteServer{{ID: "r", URL: "ws://old.test/api/v1/openvaala", Token: "test"}}
+			d.preferences.ThisComputer = map[string]thisComputerLink{"r": {ExecutorID: "test-pc", Link: "test-link", Enabled: true}}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			d.thisComputerRuns = map[string]*thisComputerRun{"r": {cancel: cancel}}
+			var input []AppServerInput
+			if test.url != "" {
+				input = []AppServerInput{{ID: "r", URL: test.url, Token: "test"}}
+			}
+			if err := d.saveAppServers(localServerID, input); err != nil {
+				t.Fatal(err)
+			}
+			_, saved := d.preferences.ThisComputer["r"]
+			if (ctx.Err() != nil) != test.forget || saved == test.forget {
+				t.Fatalf("canceled=%v saved=%v", ctx.Err() != nil, saved)
+			}
+		})
+	}
+}
+
 // TestAppBootstrapServerURLs 检查宿主页收到的地址、公钥和当前档案。
 func TestAppBootstrapServerURLs(t *testing.T) {
 	// 1. 准备分享链接和宿主页应收到的无令牌地址。
 	const token = "private-bridge-test-token"
 	const directURL = "wss://direct.example/api/v1/openvaala"
-	target := world.RemoteAccessTarget{
+	target := worldpeer.RemoteAccessTarget{
 		PublicKey: make(ed25519.PublicKey, ed25519.PublicKeySize),
 		Entries:   worldprotocol.PeerEntries{DirectURLs: []string{directURL}},
 	}
-	worldURL, err := world.FormatRemoteAccessURL("https://world.example", target)
+	worldURL, err := worldpeer.FormatRemoteAccessURL("https://world.example", target)
 	if err != nil {
 		t.Fatal(err)
 	}

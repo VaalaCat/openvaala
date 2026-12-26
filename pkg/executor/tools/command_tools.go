@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
@@ -247,8 +246,7 @@ func (t *bashToolImpl) Execute(ctx context.Context, call *defs.Item, progress ch
 	if err != nil {
 		return newInvalidArgumentsResult(callID, err)
 	}
-	rootDirectory := t.opt.Workspace.GetRootDirectory()
-	directory, err := normalizeBashDirectory(rootDirectory, arguments.CWD)
+	directory, err := normalizeBashDirectory(t.opt.Workspace, arguments.CWD)
 	if err != nil {
 		return newInvalidArgumentsResult(callID, err)
 	}
@@ -260,19 +258,24 @@ func (t *bashToolImpl) Execute(ctx context.Context, call *defs.Item, progress ch
 		EnvironmentID: t.opt.EnvironmentID,
 		Workspace:     t.opt.Workspace,
 		Command:       arguments.Command,
-		Directory:     filepath.Join(rootDirectory, directory),
+		Directory:     directory,
 		Interactive:   arguments.Interactive,
 		Timeout:       time.Duration(arguments.TimeoutSeconds) * time.Second,
 	})
 	if err != nil {
 		return newStartTerminalErrorResult(ctx, callID, err)
 	}
-	// 3. 在 wait_seconds 内转发输出；结束、到期或取消后读取当前结果。
-	waitCommandOutput(ctx, callID, command, time.Now().Add(time.Duration(arguments.WaitSeconds)*time.Second), progress)
+	// 3. 启动已确认时在 wait_seconds 内转发输出；启动等重连到期时立即返回命令编号。
+	if command.GetInfo().StartupNotice == "" {
+		waitCommandOutput(ctx, callID, command, time.Now().Add(time.Duration(arguments.WaitSeconds)*time.Second), progress)
+	}
 	// 4. 用不受取消影响的上下文从头读取第一页，不等待新输出，返回编号、状态和第一页输出。
 	output, err := command.ReadOutput(context.WithoutCancel(ctx), 0, 0)
 	if err != nil {
 		panic(err)
+	}
+	if output.Info.StartupNotice != "" {
+		output.Info.Notice = output.Info.StartupNotice
 	}
 	return encodeCommandResult(callID, output)
 }
@@ -301,7 +304,7 @@ func waitCommandOutput(ctx context.Context, callID string, command terminal.Term
 		}
 		// 3. 更新续读位置；输出已读完或等待到期时返回。
 		cursor = output.NextCursor
-		isOutputComplete := output.Info.Status != terminal.TerminalStatusRunning && !output.HasMore
+		isOutputComplete := output.Info.Status != terminal.TerminalStatusRunning && output.Info.Status != terminal.TerminalStatusDisconnected && !output.HasMore
 		if isOutputComplete || !time.Now().Before(deadline) {
 			return
 		}
@@ -373,10 +376,11 @@ func (t *writeStdinToolImpl) Execute(ctx context.Context, call *defs.Item, _ cha
 		WrittenBytes: writtenBytes,
 	}
 	if err != nil {
-		return encodeToolResult(callID, result, &defs.ToolError{
-			Code:    "command_input_failed",
-			Message: fmt.Sprintf("wrote %d bytes: %v", writtenBytes, err),
-		})
+		toolError := defs.NewToolError("command_input_failed", fmt.Errorf("wrote %d bytes: %w", writtenBytes, err))
+		if toolError.Code != "command_input_failed" {
+			return encodeToolResult(callID, nil, toolError)
+		}
+		return encodeToolResult(callID, result, toolError)
 	}
 	return encodeToolResult(callID, result, nil)
 }
@@ -400,10 +404,7 @@ func (t *stopCommandToolImpl) Execute(ctx context.Context, call *defs.Item, _ ch
 		return encodeContextError(callID, ctx.Err())
 	}
 	if err != nil {
-		return encodeToolResult(callID, nil, &defs.ToolError{
-			Code:    "command_stop_failed",
-			Message: err.Error() + "; command termination was not confirmed",
-		})
+		return encodeToolResult(callID, nil, defs.NewToolError("command_stop_failed", fmt.Errorf("%w; command termination was not confirmed", err)))
 	}
 	return encodeToolResult(callID, newStopCommandResult(info), nil)
 }
@@ -418,8 +419,15 @@ func (t *listCommandsToolImpl) Execute(_ context.Context, call *defs.Item, _ cha
 	// 2. 按环境列出命令，整理状态后编码返回。
 	commands := t.opt.TerminalManager.ListTerminals(t.opt.EnvironmentID)
 	result := &listCommandsResult{Commands: make([]commandInfo, 0, len(commands))}
+	var notice string
 	for _, command := range commands {
-		result.Commands = append(result.Commands, newCommandInfo(command.GetInfo()))
+		info := command.GetInfo()
+		result.Commands = append(result.Commands, newCommandInfo(info))
+		if info.Notice != "" {
+			notice = info.Notice
+		}
 	}
-	return encodeToolResult(callID, result, nil)
+	reply := encodeToolResult(callID, result, nil)
+	reply.Result.Notice = notice
+	return reply
 }

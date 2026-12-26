@@ -3,10 +3,13 @@ import {
   queryOptions,
   type QueryClient,
 } from "@tanstack/react-query"
+import { cacheSavedSettings } from "./client"
 import type { ServerConnection } from "../api/server-connection"
 import type {
+  DesktopConfig,
   ExecutorConfig,
   ListDirectoriesParams,
+  ListExecutorConfigsResult,
   TestSSHExecutorParams,
 } from "../api/protocol.gen"
 
@@ -19,14 +22,17 @@ const executorInvalidationSegments = [
 
 function invalidateExecutors(
   queryClient: QueryClient,
-  connection: ServerConnection
+  connection: ServerConnection,
+  configSaved = false
 ): Promise<void[]> {
   return Promise.all(
-    executorInvalidationSegments.map((segment) =>
-      queryClient.invalidateQueries({
-        queryKey: [connection.getServerID(), segment],
-      })
-    )
+    executorInvalidationSegments
+      .filter((segment) => !configSaved || segment !== "executorConfigs")
+      .map((segment) =>
+        queryClient.invalidateQueries({
+          queryKey: [connection.getServerID(), segment],
+        })
+      )
   )
 }
 
@@ -42,7 +48,24 @@ export function executorListOptions(connection: ServerConnection) {
 export function executorConfigListOptions(connection: ServerConnection) {
   return queryOptions({
     queryKey: [connection.getServerID(), "executorConfigs"],
+    refetchOnWindowFocus: true,
     queryFn: () => connection.call("executor/config/list", {}),
+  })
+}
+
+// 安装命令含机器令牌，不写入持久缓存。
+export function executorConnectCommandsOptions(
+  connection: ServerConnection,
+  id: string
+) {
+  return queryOptions({
+    queryKey: [connection.getServerID(), "executorConnectCommands", id],
+    queryFn: () =>
+      connection.call("executor/getConnectCommands", {
+        executor_id: id,
+        server_url: connection.entry.url,
+      }),
+    gcTime: 0,
   })
 }
 
@@ -56,12 +79,64 @@ export function sshConfigHostsOptions(connection: ServerConnection) {
 }
 
 // 原子写入 Executor 配置并热重载
-export function setExecutorOptions(connection: ServerConnection) {
+export function setExecutorOptions(
+  connection: ServerConnection,
+  prepare?: (
+    config: ExecutorConfig,
+    client: QueryClient
+  ) => Promise<ExecutorConfig>
+) {
   return mutationOptions({
-    mutationFn: (executor: ExecutorConfig) =>
-      connection.call("executor/set", { executor }),
-    onSuccess: (_result, _variables, _onMutateResult, context) =>
-      invalidateExecutors(context.client, connection),
+    mutationFn: async (draft: ExecutorConfig, { client }) => {
+      const executor = prepare ? await prepare(draft, client) : draft
+      const { envd } = executor
+      const result = await connection.call("executor/set", {
+        executor: envd
+          ? { ...executor, envd: { ...envd, machine: undefined } }
+          : executor,
+      })
+      await cacheSavedSettings<ListExecutorConfigsResult>(
+        client,
+        executorConfigListOptions(connection).queryKey,
+        (previous) =>
+          previous && {
+            ...previous,
+            executors: [
+              ...previous.executors.filter(({ id }) => id !== executor.id),
+              envd
+                ? {
+                    ...executor,
+                    envd: {
+                      ...envd,
+                      machine:
+                        previous.executors.find(({ id }) => id === executor.id)
+                          ?.envd?.machine ?? envd.machine,
+                    },
+                  }
+                : executor,
+            ].sort((a, b) => a.id.localeCompare(b.id)),
+          }
+      )
+      void invalidateExecutors(client, connection, true)
+      return result
+    },
+  })
+}
+
+// 保存内置 local 的桌面配置并热重载。
+export function setLocalDesktopOptions(connection: ServerConnection) {
+  return mutationOptions({
+    mutationFn: (desktop: DesktopConfig | null) =>
+      connection.call("executor/setLocalDesktop", { desktop }),
+    onSuccess: async (_result, desktop, _onMutateResult, { client }) => {
+      await cacheSavedSettings<ListExecutorConfigsResult>(
+        client,
+        executorConfigListOptions(connection).queryKey,
+        (previous) =>
+          previous && { ...previous, local_desktop: desktop ?? undefined }
+      )
+      void invalidateExecutors(client, connection, true)
+    },
   })
 }
 
@@ -112,13 +187,24 @@ export function getDirectorySearch(input: string): {
   directory: string
   keyword: string
 } {
-  // 1. 显式的当前位置、上层和主目录按完整目录读取，其余只取最后一个斜线前的路径。
+  // 1. 显式目录直接读取，其余取最后一个分隔符前的路径。
   const path = input.trim()
   if (path === "." || path === ".." || path === "~")
     return { directory: path + "/", keyword: "" }
-  const separator = path.lastIndexOf("/")
+  const separator = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"))
   return {
     directory: separator < 0 ? "." : path.slice(0, separator + 1),
     keyword: path.slice(separator + 1),
   }
+}
+
+// 将服务端返回的父目录与所选子目录拼接，保留末尾的补全分隔符。
+export function getDirectoryCompletion(
+  directory: string,
+  name: string
+): string {
+  // 1. Windows 目录用反斜杠，POSIX 目录用斜杠。
+  if (/^[a-z]:/i.test(directory) || directory.includes("\\"))
+    return directory.replaceAll("/", "\\").replace(/\\+$/, "") + `\\${name}\\`
+  return directory.replace(/\/+$/, "") + `/${name}/`
 }

@@ -1223,10 +1223,11 @@ type sshTestServer struct {
 	stallHandshake        atomic.Bool
 	stallPacket           atomic.Uint32
 	stalled               chan struct{}
+	fileHandlers          []sftp.Handlers
 }
 
 // newSSHTestServer 启动只提供 SFTP 的测试 SSH 服务，测试结束时关闭。
-func newSSHTestServer(t *testing.T) *sshTestServer {
+func newSSHTestServer(t *testing.T, fileHandlers ...sftp.Handlers) *sshTestServer {
 	t.Helper()
 	// 1. 清掉 SSH agent 环境变量，生成服务端和客户端密钥，保存客户端私钥。
 	t.Setenv("SSH_AUTH_SOCK", "")
@@ -1272,6 +1273,7 @@ func newSSHTestServer(t *testing.T) *sshTestServer {
 		address:      listener.Addr().String(),
 		identityFile: identityFile,
 		stalled:      make(chan struct{}, 1),
+		fileHandlers: fileHandlers,
 	}
 	// 3. 接收连接，记下连接数，为每个连接启动握手和 SFTP 处理。
 	var tasks sync.WaitGroup
@@ -1343,6 +1345,12 @@ func serveSSHTestConnection(connection net.Conn, config *ssh.ServerConfig, tasks
 				_ = request.Reply(true, nil)
 				tasks.Go(func() {
 					input := &directorySFTPTestChannel{Channel: channel, fixture: fixture, connectionEnded: connectionEnded}
+					if len(fixture.fileHandlers) != 0 {
+						server := sftp.NewRequestServer(input, fixture.fileHandlers[0])
+						_ = server.Serve()
+						_ = server.Close()
+						return
+					}
 					if server, err := sftp.NewServer(input); err == nil {
 						_ = server.Serve()
 					}
@@ -1396,5 +1404,73 @@ func (s *sshTestServer) waitOpenConnections(t *testing.T, want int32) {
 			t.Fatalf("open SSH connections = %d, want %d", s.openConnections.Load(), want)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestWorkspaceToolsUseTargetPaths 验证本机和 SSH 文件工具按目标路径规则执行。
+func TestWorkspaceToolsUseTargetPaths(t *testing.T) {
+	for _, kind := range []defs.ExecutorKind{defs.ExecutorKindLocal, defs.ExecutorKindSSH} {
+		t.Run(string(kind), func(t *testing.T) {
+			ctx := t.Context()
+			root := t.TempDir()
+			var work workspace.Workspace
+			var err error
+			if kind == defs.ExecutorKindLocal {
+				if os.PathSeparator != '\\' {
+					t.Skip("requires Windows paths")
+				}
+				opt := workspace.NewLocalWorkspaceOpt(root)
+				opt.DisableLocalExec = true
+				work, err = workspace.NewLocalWorkspace(opt)
+			} else {
+				server := newSSHTestServer(t, sftp.InMemHandler())
+				address := "test@" + server.address
+				setup, err := workspace.NewSSHWorkspace(workspace.NewSSHWorkspaceOpt("/", address, server.identityFile))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer setup.Close()
+				root = "/test/project"
+				if err := setup.CreateDirectory(ctx, root); err != nil {
+					t.Fatal(err)
+				}
+				work, err = workspace.NewSSHWorkspace(workspace.NewSSHWorkspaceOpt(root, address, server.identityFile))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer work.Close()
+			definition := &defs.ExecutorDefinition{ID: "work", Kind: kind}
+			env, err := newExecutionEnvironment(definition, work, 1<<20, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			absolute := workspace.GetWorkspaceAbsolutePath(work, root, "nested/a.txt")
+			for _, tc := range []struct{ name, args string }{
+				{"write_file", fmt.Sprintf(`{"path":%q,"content":"old text"}`, absolute)},
+				{"edit_file", `{"path":"nested/a.txt","edits":[{"old_text":"old text","new_text":"updated text"}]}`},
+				{"read_file", fmt.Sprintf(`{"path":%q}`, absolute)},
+				{"glob", `{"pattern":"nested/*.txt"}`},
+				{"grep", `{"pattern":"updated","glob":"nested/*.txt"}`},
+			} {
+				if kind == defs.ExecutorKindSSH && (tc.name == "glob" || tc.name == "grep") {
+					continue // 本测试 SSH 服务只提供文件系统。
+				}
+				i := slices.IndexFunc(env.GetTools(), func(tool executor.Tool) bool { return tool.GetDefinition().Name == tc.name })
+				if i < 0 {
+					t.Fatalf("missing tool %s", tc.name)
+				}
+				result := env.GetTools()[i].Execute(ctx, &defs.Item{ToolCall: &defs.ToolCall{CallID: tc.name, Name: tc.name, Arguments: tc.args}}, nil).Result
+				if result.Error != nil {
+					t.Fatalf("%s(%s) error = %+v", tc.name, tc.args, result.Error)
+				}
+			}
+			if content, err := workspace.GetFileText(ctx, work, absolute); err != nil || content != "updated text" {
+				t.Fatalf("content=%q err=%v", content, err)
+			}
+		})
 	}
 }

@@ -193,11 +193,6 @@ button:is(:hover, :focus-visible) > .file-dirty-dot + svg {
   }
 }
 
-/* 终端：fit addon 按 .xterm 自己的内边距算行列，所以 8px 内边距加在 .xterm 上，不加在容器上 */
-.terminal-viewport .xterm {
-  height: 100%;
-  padding: var(--terminal-padding, 8px);
-}
 /* xterm 自带的滚动区域是黑底，换成透明，内边距那一圈才和主题底色一致 */
 .terminal-viewport .xterm .xterm-viewport {
   background-color: transparent;
@@ -243,7 +238,7 @@ button:is(:hover, :focus-visible) > .file-dirty-dot + svg {
   height: 24px;
   width: 100%;
   justify-content: flex-start;
-  gap: 6px;
+  gap: var(--spacing-icon-label);
   border: 0;
   border-radius: 0;
   padding: 0 6px;
@@ -252,8 +247,8 @@ button:is(:hover, :focus-visible) > .file-dirty-dot + svg {
   transition: none;
 }
 .file-pane .file-row svg {
-  width: 16px;
-  height: 16px;
+  width: var(--spacing-icon-standard);
+  height: var(--spacing-icon-standard);
 }
 .file-pane .file-row:hover {
   background: var(--accent);

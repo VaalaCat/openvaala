@@ -28,6 +28,7 @@ import (
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"golang.org/x/crypto/ssh"
@@ -506,13 +507,31 @@ func replyCompacting() modelReply {
 		}
 		encoded, _ := json.Marshal(text)
 		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%s}}]}\n\n", encoded)
-		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-%d\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"printf context-test\\\"}\"}}]}}]}\n\n", call)
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-%d\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":%q}}]}}]}\n\n", call, cliShellToolArgs("printf context-test", "[Console]::Write('context-test')"))
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
 	}
 }
 
+// cliShellToolArgs 生成在本机测试 Shell 中执行的工具参数。
+func cliShellToolArgs(unixCommand, windowsCommand string) string {
+	// 1. 选择本机命令并按 JSON 引用命令正文。
+	command := unixCommand
+	if os.PathSeparator == '\\' {
+		command = windowsCommand
+	}
+	return fmt.Sprintf(`{"command":%q}`, command)
+}
+
 // TestMain 在所有测试结束后删除共享的 CLI 构建目录。
 func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == "--openvaala-test-mcp-environment" {
+		directory, err := os.Getwd()
+		if err != nil {
+			os.Exit(1)
+		}
+		fmt.Printf("%s|%s|%s", os.Getenv("MCP_TEST_ENV"), os.Getenv("KEEP"), directory)
+		os.Exit(0)
+	}
 	// 1. 执行测试，再清理测试请求过的构建产物。
 	code := m.Run()
 	if testBinaryDirectory != "" {
@@ -531,6 +550,9 @@ var buildTestBinaryOnce = sync.OnceValues(func() (string, error) {
 	}
 	testBinaryDirectory = directory
 	binary := filepath.Join(directory, "openvaala")
+	if os.PathSeparator == '\\' {
+		binary += ".exe"
+	}
 	build := exec.Command("go", "build", "-o", binary, "../../cmd/openvaala")
 	if output, err := build.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("build: %w\n%s", err, output)
@@ -684,7 +706,7 @@ func TestEnsureRuntimeServer(t *testing.T) {
 		{
 			name: "waits_for_serve_starting_elsewhere",
 			run: func(t *testing.T, args *RuntimeServerStartOpt, listen string) {
-				// 占用端口并持有数据目录锁，健康检查在 1 秒后可用，模拟另一个 serve 正在启动。
+				// 占用端口并持有数据目录锁，另一个 serve 首次健康检查未通过，下一次通过。
 				occupied, err := net.Listen("tcp", listen)
 				if err != nil {
 					t.Fatal(err)
@@ -699,9 +721,9 @@ func TestEnsureRuntimeServer(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Cleanup(func() { _ = unlock() })
-				readyAt := time.Now().Add(time.Second)
+				var checked atomic.Bool
 				other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if time.Now().Before(readyAt) {
+					if !checked.Swap(true) {
 						w.WriteHeader(http.StatusServiceUnavailable)
 					}
 				}))
@@ -1192,7 +1214,7 @@ func TestRuntimeCommandSandboxConnectionHint(t *testing.T) {
 			cfg := writeTestConfig(t, "http://127.0.0.1:1", "assistant")
 			_, err := runCLI(t, cfg, "executor", "ls")
 			var opErr *net.OpError
-			if err == nil || !strings.Contains(err.Error(), tc.wantHint) || tc.unauthorized && !errors.Is(err, runtimeclient.ErrUnauthorized) || !tc.unauthorized && !errors.As(err, &opErr) {
+			if err == nil || !strings.Contains(err.Error(), tc.wantHint) || tc.unauthorized && !errors.Is(err, worldpeer.ErrUnauthorized) || !tc.unauthorized && !errors.As(err, &opErr) {
 				t.Fatalf("connection error = %v, want original error with %q", err, tc.wantHint)
 			}
 		})

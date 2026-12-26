@@ -1,9 +1,12 @@
 package app
 
 import (
+	"context"
+	"errors"
 	kit "github.com/VaalaCat/mygo-kit"
 	s "github.com/VaalaCat/mygo/style"
 	"github.com/VaalaCat/mygo/ui"
+	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/externalagent"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"image/png"
@@ -64,6 +67,38 @@ func TestImportSessionPreview(t *testing.T) {
 			}
 			if count != 1 {
 				t.Fatalf("相同的首末预览显示了 %d 次", count)
+			}
+		})
+	}
+}
+
+type importDirectoryClient struct {
+	runtimeclient.Client
+	err error
+}
+
+func (c *importDirectoryClient) ResolveWorkspaceDirectory(context.Context, *runtimeclient.ResolveWorkspaceDirectoryRequest) (string, error) {
+	return "", c.err
+}
+
+// TestImportDirectoryFailureOnlyShowsToast 验证导入准备失败不更新工作目录表单。
+func TestImportDirectoryFailureOnlyShowsToast(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"invalid directory", errors.New("directory not found")}, {"connection lost", runtimeclient.ErrConnectionLost},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			d.ctx, d.newDirectory = t.Context(), "/work/missing"
+			win := &testUpdateWindow{updates: make(chan func(), 16)}
+			d.window, d.client = win, &importDirectoryClient{err: tc.err}
+			d.openSessionImport(&runtime.AgentInfo{Name: "external"})
+			d.tasks.Wait()
+			win.dispatch()
+			if d.importDialog != nil || len(d.pendingToasts) != 1 || d.pendingToasts[0].Description != tc.err.Error() {
+				t.Fatalf("unexpected import feedback: toast=%+v", d.pendingToasts)
 			}
 		})
 	}

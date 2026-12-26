@@ -12,6 +12,7 @@ const invalidatedQueriesByNotification: Partial<
 > = {
   "session/externalStateUpdated": ["models"],
   "conversation/titleUpdated": ["conversations"],
+  "executor/statusUpdated": ["executors", "executorConfigs"],
   // 一轮结束后上下文用量和 Turn 列表变了，对话的更新时间也变了
   "turn/finished": ["contextUsage", "turns", "conversations"],
 }

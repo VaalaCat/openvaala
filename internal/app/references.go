@@ -17,11 +17,16 @@ import (
 
 // fileReference 保存已显示的整行，不从磁盘重新读文件。
 func fileReference(loc defs.FileLocation, cwd, rev string, b *editor.Buffer, start, end int) *defs.ReferenceContent {
-	if b == nil || start < 0 || end < start || end >= b.LineCount() || !path.IsAbs(cwd) || loc.ExecutorID == "" || !validFilePath(loc.Path) {
+	if b == nil || start < 0 || end < start || end >= b.LineCount() || !isTargetAbsPath(cwd) || loc.ExecutorID == "" || !validFilePath(loc.Path) {
 		return nil
 	}
 	first, last := start+1, end+1
-	u := url.URL{Scheme: "file", Path: path.Join(cwd, loc.Path), Fragment: fmt.Sprintf("L%d:%d", first, last)}
+	// 1. 文件来源可在另一台机器上，按目标路径而非 App 宿主系统编码。
+	filePath := path.Join(cwd, loc.Path)
+	if hasTargetDrive(cwd) || strings.HasPrefix(cwd, `\\`) || strings.HasPrefix(cwd, "//") {
+		filePath = "/" + path.Join(strings.ReplaceAll(cwd, `\`, "/"), loc.Path)
+	}
+	u := url.URL{Scheme: "file", Path: filePath, Fragment: fmt.Sprintf("L%d:%d", first, last)}
 	a := b.Offset(editor.Pos{Line: start})
 	z := b.Offset(editor.Pos{Line: end, Col: len(b.Line(end))})
 	return &defs.ReferenceContent{Source: defs.ReferenceSource{Kind: "file", Location: &loc, Ref: rev, URI: u.String(), StartLine: first, EndLine: last}, Excerpt: b.Slice(a, z)}
@@ -160,7 +165,7 @@ func (d *Desktop) referenceComposer(w *desktopConversation) {
 		},
 		Content: func(_, _ ui.Element) *ui.TextAreaElement {
 			edit := w.referenceEdit
-			input := kit.TextAreaWith(&edit.comment, kit.InputOpt{Borderless: true, Placeholder: d.t("reference.comment")})
+			input := kit.TextAreaWith(&edit.comment, kit.InputOpt{Role: kit.InputRoleEmbedded, Placeholder: d.t("reference.comment")})
 			input.Label(d.t("reference.comment"))
 			kit.ComposerToolbar(func() { kit.IconButton(kit.IconX, d.t("cancel")).OnClick(cancel) }, func() {
 				if part := edit.existing; part != nil && part.Reference.Source.Kind != defs.ReferenceKindBrowserLog {
@@ -278,7 +283,7 @@ func (d *Desktop) referenceEditor(source ui.Element, label string, w *desktopCon
 		}
 		content := func() {
 			commentEditor.focus = true
-			d.referenceComment(source, &commentEditor, windowSize.Peek().Width, nil, confirm, closeEditor, nil)
+			d.referenceComment(source, &commentEditor, windowSize.Peek().Width, !sheet, nil, confirm, closeEditor, nil)
 		}
 		if sheet {
 			content()
@@ -448,7 +453,8 @@ func (d *Desktop) referenceChip(tab *sessionTab, part *defs.Content, draft *conv
 				if browser != nil {
 					t.TextRole(ui.Text(s.URI).Style(style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0)), kit.TextCaption).Style(style.TextColor(t.Colors.TextSecondary))
 				} else if s.Kind == defs.ReferenceKindBrowserLog {
-					t.TextRole(ui.Text(fitBrowserLogLocation(detail)).Style(style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0)), kit.TextCaption).Style(style.TextColor(t.Colors.TextSecondary)).Tooltip(fullLogLocation)
+					label := t.TextRole(ui.Text(fitBrowserLogLocation(detail)).Style(style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1), style.MinWidth(0)), kit.TextCaption).Style(style.TextColor(t.Colors.TextSecondary))
+					kit.Tooltip(label, fullLogLocation)
 				} else if detail != "" {
 					t.TextRole(kit.TextWithMutedSuffix(detail, tab.workspace.executorSuffix(s.Location.ExecutorID)).Style(style.SingleLine(true)).Style(style.Ellipsis("…")).Style(style.Shrink(1)).Style(style.MinWidth(0)), kit.TextCode).Style(style.TextColor(t.Colors.Text))
 				} else {
@@ -492,7 +498,7 @@ func (d *Desktop) referenceChip(tab *sessionTab, part *defs.Content, draft *conv
 				return
 			}
 			comment := ui.NewSignal(r.Comment)
-			input := kit.TextAreaWith(comment, kit.InputOpt{Borderless: true, Placeholder: d.t("reference.autosave")}).Lines(1, 4)
+			input := kit.TextAreaWith(comment, kit.InputOpt{Role: kit.InputRoleEmbedded, Placeholder: d.t("reference.autosave")}).Lines(1, 4)
 			input.Label(d.t("reference.comment"))
 			input.OnChange(func() {
 				if i := slices.Index(draft.Content, part); i >= 0 {
@@ -538,8 +544,8 @@ func (d *Desktop) openReferenceSource(tab *sessionTab, ref *defs.ReferenceConten
 		}
 		pane, _ := w.getSessionPane(tab.sessionID)
 		if dest := d.openSessionTab(w, pane, s.SessionID); dest != nil {
-			dest.replyJump, dest.replyLocated = ref, false
-			dest.itemsChanged.Notify()
+			dest.replyLocated = false
+			dest.replyJump.Set(ref)
 		}
 		return
 	}
@@ -576,21 +582,25 @@ func referenceFlash(since time.Time) style.Color {
 }
 
 // referenceComment 在来源附近编辑评论，回车确认，Esc 或点外部取消。
-func (d *Desktop) referenceComment(source ui.Element, state *referenceActionState, available float32, place func(ui.Element, float32, float32), confirm, closeEditor, capture func()) {
+func (d *Desktop) referenceComment(source ui.Element, state *referenceActionState, available float32, anchoredPopover bool, place func(ui.Element, float32, float32), confirm, closeEditor, capture func()) {
 	// 1. 文件、回复与浏览器元素共享同一个评论浮层。
 	t := kit.GetTheme()
 	entryWidth := min(float32(300), available)
-	lineHeight := t.Space(4)
 
 	inset := t.Space(1)
-	panel := ui.Row().Key(source.ID()).Role(ui.RoleGroup).Style(style.Width(entryWidth), style.Align(style.End), style.Gap(inset), style.Padding(0, t.RowInset()))
+	panel := ui.Row().Key(source.ID()).Role(ui.RoleGroup).Style(style.Width(entryWidth), style.Align(style.End), style.Gap(inset))
+	if anchoredPopover {
+		panel.Style(style.PaddingStart(t.RowInset()))
+	} else {
+		panel.Style(style.Padding(0, t.RowInset()))
+	}
 	if place != nil {
 		place(panel, entryWidth, max(panel.Bounds().H, t.Metrics.ControlHeight+2*inset))
 	}
 	panel.Children(func() {
 		comment := ui.NewSignal(state.comment)
-		input := kit.TextAreaWith(comment, kit.InputOpt{Borderless: true, Placeholder: d.t("reference.comment")}).Lines(1, 4)
-		t.TextRole(input.Element, kit.TextCaption).Label(d.t("reference.comment")).Style(style.Grow(1), style.MinWidth(0), style.MinHeight(lineHeight), style.Margin((t.Metrics.ControlHeight-lineHeight)/2, 0))
+		input := kit.TextAreaWith(comment, kit.InputOpt{Role: kit.InputRoleEmbedded, Placeholder: d.t("reference.comment")}).Lines(1, 4)
+		input.Label(d.t("reference.comment")).Style(style.Grow(1), style.MinWidth(0), style.AlignSelf(style.Center))
 		input.OnChange(func() { state.comment = comment.Peek() })
 		if state.focus {
 			state.focus = false

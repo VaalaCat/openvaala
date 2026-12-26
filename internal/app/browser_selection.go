@@ -336,12 +336,13 @@ func (d *Desktop) browserSelectionView(tab *browserTab, root ui.Element) {
 	r := tab.getBrowserImageBounds(b)
 	ui.Overlay(func() {
 		label := func(text string, x, y float32, loading bool) {
-			bar := ui.Row().Key("browser-hint").Style(s.Position(s.Absolute), s.Padding(t.Space(1), gap), s.Gap(gap), s.Align(s.Center), s.Background(t.Colors.Raised), s.Radius(t.Metrics.Radius), s.MaxWidth(r.W), s.Height(t.Space(6)), s.BorderWidth(1), s.BorderColor(t.Colors.Border)).PassThrough(true)
-			bar.Style(s.Left(func() float32 { return max(r.X, min(x, r.X+r.W-bar.Size().Get().Width)) }), s.Top(max(r.Y, min(y, r.Y+r.H-28)))).Children(func() {
+			bar := ui.Row().Key("browser-hint").Style(s.Position(s.Absolute), s.Padding(t.Space(1), gap), s.Gap(gap), s.Align(s.Center), s.Background(t.Colors.Raised), s.Radius(t.Metrics.Radius), s.MaxWidth(r.W), s.BorderWidth(t.Space(1)/4), s.BorderColor(t.Colors.Border)).PassThrough(true)
+			size := bar.Size()
+			bar.Style(s.Left(func() float32 { return max(r.X, min(x, r.X+r.W-size.Get().Width)) }), s.Top(func() float32 { return max(r.Y, min(y, r.Y+r.H-size.Get().Height)) })).Children(func() {
 				if loading {
 					kit.Spinner(kit.IconSizeDefault)
 				}
-				t.TextRole(ui.Text(text).Style(s.SingleLine(true), s.Ellipsis("…"), s.MinWidth(0), s.Shrink(1)), kit.TextCaption).Style(s.TextColor(t.Colors.Text))
+				t.TextRole(ui.Text(text).Style(s.MinWidth(0), s.Shrink(1)), kit.TextCaption).Style(s.TextColor(t.Colors.Text))
 			})
 		}
 		if p == nil {
@@ -425,7 +426,7 @@ func (d *Desktop) browserSelectionView(tab *browserTab, root ui.Element) {
 			d.addReferences(tab.workspace, []*defs.ReferenceContent{ref})
 			d.browserChanged.Notify()
 		}
-		d.referenceComment(root, &p.editor, max(0, r.W-2*gap), place, func() { confirm(false) }, func() { tab.cancelPick(); d.browserChanged.Notify() }, func() { confirm(true) })
+		d.referenceComment(root, &p.editor, max(0, r.W-2*gap), false, place, func() { confirm(false) }, func() { tab.cancelPick(); d.browserChanged.Notify() }, func() { confirm(true) })
 	})
 }
 

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -108,6 +107,7 @@ func GetPatchFileChanges(patch string) ([]PatchFileChange, error) {
 // applyPatchProblem 是补丁没有完整应用时的问题。
 type applyPatchProblem struct {
 	Code patchProblemCode `json:"code"`
+	Path string           `json:"path,omitempty"`
 }
 
 // ApplyPatchToolOpt 保存补丁工具使用的工作区。
@@ -169,9 +169,10 @@ func (t *applyPatchToolImpl) Execute(ctx context.Context, call *defs.Item, _ cha
 	// 3. 返回实际改动路径；部分成功时附带失败路径和原因。
 	var toolError *defs.ToolError
 	if err != nil {
-		toolError = &defs.ToolError{
-			Code:    string(result.Problem.Code),
-			Message: err.Error(),
+		toolError = defs.NewToolError(patchProblemCommitFailed, err)
+		result.Problem.Code = patchProblemCode(toolError.Code)
+		if toolError.Code != patchProblemCommitFailed {
+			toolError.Message += fmt.Sprintf(" Patch stopped on %q; earlier paths in the result were already applied.", result.Problem.Path)
 		}
 	}
 	return encodeToolResult(callID, result, toolError)
@@ -187,9 +188,9 @@ type patchProblemCode string
 type patchKind string
 
 const (
-	patchOutcomeApplied          patchOutcome     = "applied"
-	patchOutcomePartiallyApplied patchOutcome     = "partially_applied"
-	patchProblemCommitFailed     patchProblemCode = "commit_failed"
+	patchOutcomeApplied          patchOutcome = "applied"
+	patchOutcomePartiallyApplied patchOutcome = "partially_applied"
+	patchProblemCommitFailed                  = "commit_failed"
 )
 
 const (
@@ -239,7 +240,11 @@ func (t *applyPatchToolImpl) preparePatch(ctx context.Context, changes []*patchC
 // prepareChange 读取单个目标文件，生成待提交的内容和原文件信息。
 func (t *applyPatchToolImpl) prepareChange(ctx context.Context, change *patchChange) (*preparedChange, error) {
 	// 1. 读取目标元数据，按新增、更新或删除准备变更。
-	fullPath := filepath.Join(t.opt.Workspace.GetRootDirectory(), change.path)
+	root := t.opt.Workspace.GetRootDirectory()
+	if t.opt.Workspace.GetPathStyle() == defs.PathStyleWindows && !workspace.IsLocalWindowsPath(change.path) {
+		return nil, fmt.Errorf("%w: invalid local path %q", ErrInvalidPatch, change.path)
+	}
+	fullPath := workspace.GetWorkspaceAbsolutePath(t.opt.Workspace, root, change.path)
 	metadata, statErr := t.opt.Workspace.GetMetadata(ctx, fullPath, false)
 	switch change.kind {
 	case patchAdd:
@@ -336,8 +341,8 @@ func (t *applyPatchToolImpl) commitPatch(ctx context.Context, changes []*prepare
 				return nil, fmt.Errorf("%w: commit %q: %w", ErrPatchRejected, change.path, err)
 			}
 			result.Outcome = patchOutcomePartiallyApplied
-			result.Problem = &applyPatchProblem{Code: patchProblemCommitFailed}
-			return result, fmt.Errorf("patch stopped on %q: %v; earlier paths were already applied (see changed paths in result)", change.path, err)
+			result.Problem = &applyPatchProblem{Path: change.path}
+			return result, fmt.Errorf("patch stopped on %q: %w; earlier paths were already applied (see changed paths in result)", change.path, err)
 		}
 		switch change.kind {
 		case patchAdd:
@@ -360,7 +365,7 @@ func (t *applyPatchToolImpl) commitChange(ctx context.Context, change *preparedC
 	// 1. 新增时创建父目录并只写新文件；更新和删除先复核原文件，再写入或删除。
 	switch change.kind {
 	case patchAdd:
-		if err := t.opt.Workspace.CreateDirectory(ctx, filepath.Dir(change.fullPath)); err != nil {
+		if err := t.opt.Workspace.CreateDirectory(ctx, workspace.GetWorkspaceParentPath(t.opt.Workspace, change.fullPath)); err != nil {
 			return err
 		}
 		return t.opt.Workspace.WriteFile(ctx, change.fullPath, change.content, change.mode, true)

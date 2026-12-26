@@ -18,17 +18,18 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	goruntime "runtime"
 	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/VaalaCat/llmkit"
+	"github.com/VaalaCat/openvaala/internal/testprocess"
 	"github.com/VaalaCat/openvaala/pkg/agent"
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/dao"
@@ -47,6 +48,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/stretchr/testify/require"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/crypto/ssh"
@@ -57,6 +59,21 @@ var runtimeBuildDirectory string
 
 // TestMain 管理本包测试使用的共享编译目录。
 func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == "--openvaala-test-exec" {
+		if err := os.WriteFile("exec-started", nil, 0600); err != nil {
+			os.Exit(1)
+		}
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if _, err := os.Stat("exec-release"); err == nil {
+				fmt.Print("finished")
+				os.Exit(0)
+			}
+		}
+		os.Exit(1)
+	}
+	if os.Getenv("OPENVAALA_TEST_BROWSER") == "1" && !slices.Contains(os.Args[1:], "-test.run=^$") {
+		os.Exit(runBrowserCLIFixture(os.Args[1:]))
+	}
 	// 1. 创建临时编译目录并保存路径。
 	directory, err := os.MkdirTemp("", "openvaala-runtime-")
 	if err != nil {
@@ -75,6 +92,9 @@ func TestMain(m *testing.M) {
 var buildFakeMCPServerOnce = sync.OnceValues(func() (string, error) {
 	// 1. 取得包根目录和输出路径，测试带 -race 时也以 -race 编译假 MCP server。
 	binary := filepath.Join(runtimeBuildDirectory, "mcpserver")
+	if goruntime.GOOS == "windows" {
+		binary += ".exe"
+	}
 	arguments := []string{"build", "-o", binary}
 	if isRaceEnabled() {
 		arguments = append(arguments, "-race")
@@ -254,7 +274,7 @@ func TestRuntimeCloseConversation(t *testing.T) {
 			case "context":
 				h.appendContextItems(t, conv.ID, newClientInstructionItem("pending context"))
 			case "command":
-				result := h.runCommandToolRound(t, conv, watcher, "background", "bash", `{"command":"sleep 30","wait_seconds":0}`)
+				result := h.runCommandToolRound(t, conv, watcher, "background", "bash", runtimeSleepToolArgs(30, 0, false))
 				if result.Status != "running" {
 					t.Fatalf("command = %+v", result)
 				}
@@ -364,18 +384,31 @@ func (w *isolatedTestWorkspace) Close() error {
 // TestRuntimeHookWorkspaceIsolation 检查同名 Executor 的脚本及插件在各工作区分别拷贝。
 func TestRuntimeHookWorkspaceIsolation(t *testing.T) {
 	t.Parallel()
-	// 1. 以真实脚本输出其路径，区分插件和普通 script 的拷贝缓存。
+	// 1. 编译报告自身路径的 Hook，用同一份可执行文件检查两类缓存。
+	name := "hook path"
+	if goruntime.GOOS == "windows" {
+		name += ".exe"
+	}
+	executable := filepath.Join(t.TempDir(), name)
+	if output, err := exec.Command("go", "build", "-o", executable, "./testdata/hookpath").CombinedOutput(); err != nil {
+		t.Fatalf("build hook path fixture: %v\n%s", err, output)
+	}
+	data, err := os.ReadFile(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, plugin := range []bool{false, true} {
 		t.Run(fmt.Sprintf("plugin=%v", plugin), func(t *testing.T) {
 			store, model := openRuntimeStore(t), newRuntimeModel(t)
 			source := t.TempDir()
-			script := filepath.Join(source, "hook.sh")
-			if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s' \"$0\"\n"), 0700); err != nil {
+			script := filepath.Join(source, name)
+			if err := os.WriteFile(script, data, 0700); err != nil {
 				t.Fatal(err)
 			}
 			definition := &hook.HookDefinition{Key: "path", Event: defs.HookEventUserPromptSubmit, ScriptPath: script, Timeout: 5 * time.Second}
 			if plugin {
 				definition.Plugin = &defs.Plugin{Name: "test-plugin", Directory: source}
+				definition.Args = append(definition.Args, "plugin")
 			}
 			first := &isolatedTestExecutor{definition: defs.ExecutorDefinition{ID: "sandbox", Kind: "test", WorkspaceDirectory: t.TempDir()}}
 			second := &isolatedTestExecutor{definition: defs.ExecutorDefinition{ID: "sandbox", Kind: "test", WorkspaceDirectory: t.TempDir()}}
@@ -420,9 +453,12 @@ func TestRuntimeHookWorkspaceIsolation(t *testing.T) {
 					watcher := h.subscribeSession(t, conv.ID, conv.RootSessionID)
 					h.submit(t, conv.ID, stage, "")
 					request := model.receive(t)
-					payload, _ := json.Marshal(request.body["messages"])
-					if !strings.Contains(string(payload), filepath.Join(tt.environment.definition.WorkspaceDirectory, ".cache", "openvaala")) {
-						t.Fatalf("%s/%s hook path not in its own cache: %s", tt.id, stage, payload)
+					messages := request.body["messages"].([]any)
+					want := "hook executable: " + filepath.Join(tt.environment.definition.WorkspaceDirectory, ".cache", "openvaala") + string(filepath.Separator)
+					if !slices.ContainsFunc(messages, func(value any) bool {
+						return strings.Contains(fmt.Sprint(value.(map[string]any)["content"]), want)
+					}) {
+						t.Fatalf("%s/%s hook path not in its own cache: %v", tt.id, stage, messages)
 					}
 					request.reply <- runtimeModelResponse{chunks: []string{"done"}}
 					collectUntil(t, watcher.Events, isTurnFinished)
@@ -1692,7 +1728,7 @@ func TestRuntimeSetDefinitions(t *testing.T) {
 			run: func(t *testing.T, h *runtimeHarness) {
 				conv := h.create(t)
 				watcher := h.subscribeSession(t, conv.ID, conv.RootSessionID)
-				started := h.runCommandToolRound(t, conv, watcher, "call-bash", "bash", `{"command":"sleep 30","wait_seconds":0}`)
+				started := h.runCommandToolRound(t, conv, watcher, "call-bash", "bash", runtimeSleepToolArgs(30, 0, false))
 				if started.ToolError != nil || started.Status != "running" {
 					t.Fatalf("bash result = %+v, want a running command", started)
 				}
@@ -2002,7 +2038,7 @@ func TestRuntimeMCPServers(t *testing.T) {
 			name: "used_servers_connect_without_input",
 			run: func(t *testing.T, f *mcpRuntimeFixture) {
 				f.waitMCPServers(t, connectedFake)
-				if pid := f.waitPID(t, "fake", 0); !isProcessAlive(pid) {
+				if pid := f.waitPID(t, "fake", 0); !testprocess.IsAlive(pid) {
 					t.Fatalf("fake server process %d is not running", pid)
 				}
 				for _, name := range []string{"unused", "remote"} {
@@ -2068,7 +2104,7 @@ func TestRuntimeMCPServers(t *testing.T) {
 				waitProcessExited(t, pid)
 				newPID := f.waitPID(t, "fake", pid)
 				f.waitMCPServers(t, connectedFake)
-				if !isProcessAlive(newPID) {
+				if !testprocess.IsAlive(newPID) {
 					t.Fatalf("fake server process %d of the reconfigured conversation is not running", newPID)
 				}
 			},
@@ -2085,8 +2121,8 @@ func TestRuntimeMCPServers(t *testing.T) {
 				newPID := f.waitPID(t, "fake-2", 0)
 				waitProcessExited(t, oldPID)
 				f.waitMCPServers(t, connectedFake)
-				if newPID == oldPID || !isProcessAlive(newPID) {
-					t.Fatalf("fake server process after reload = %d (alive %v), want a new running process", newPID, isProcessAlive(newPID))
+				if newPID == oldPID || !testprocess.IsAlive(newPID) {
+					t.Fatalf("fake server process after reload = %d (alive %v), want a new running process", newPID, testprocess.IsAlive(newPID))
 				}
 			},
 		},
@@ -2107,8 +2143,8 @@ func TestRuntimeMCPServers(t *testing.T) {
 				}
 				request.reply <- runtimeModelResponse{chunks: []string{"完成"}}
 				collectUntil(t, statuses.Events, isTurnCompletedInfo)
-				if got := f.waitPID(t, "fake", 0); got != pid || !isProcessAlive(pid) {
-					t.Fatalf("fake server process = %d (alive %v), want %d kept", got, isProcessAlive(pid), pid)
+				if got := f.waitPID(t, "fake", 0); got != pid || !testprocess.IsAlive(pid) {
+					t.Fatalf("fake server process = %d (alive %v), want %d kept", got, testprocess.IsAlive(pid), pid)
 				}
 				if _, err := os.Stat(f.getPIDPath("fake-2")); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("server with the new definition was started for a busy conversation: %v", err)
@@ -2129,7 +2165,7 @@ func TestRuntimeMCPServers(t *testing.T) {
 				newPID := f.waitPID(t, "fake", oldPID)
 				waitProcessExited(t, oldPID)
 				f.waitMCPServers(t, connectedFake)
-				if !isProcessAlive(newPID) {
+				if !testprocess.IsAlive(newPID) {
 					t.Fatalf("fake server process %d of the new environments is not running", newPID)
 				}
 			},
@@ -2176,7 +2212,7 @@ func TestRuntimeMCPServers(t *testing.T) {
 					t.Fatal(err)
 				}
 				f.waitMCPServers(t, connectedFake)
-				if pid := f.waitPID(t, "fake", oldPID); !isProcessAlive(pid) {
+				if pid := f.waitPID(t, "fake", oldPID); !testprocess.IsAlive(pid) {
 					t.Fatalf("fake server process %d is not running after the cold open", pid)
 				}
 			},
@@ -2274,6 +2310,7 @@ func (f *mcpRuntimeFixture) newServerDefinition(id string, executorIDs []string,
 		Type:           mcpclient.ServerTransportStdio,
 		Command:        f.binary,
 		Args:           []string{"-pidfile", f.getPIDPath(pidName)},
+		Env:            map[string]string{"GORACE": strings.TrimSpace(os.Getenv("GORACE") + " atexit_sleep_ms=0")},
 		ExecutorIDs:    executorIDs,
 		StartupTimeout: 5 * time.Second,
 		ToolTimeout:    30 * time.Second,
@@ -2349,18 +2386,12 @@ func (f *mcpRuntimeFixture) waitMCPServers(t *testing.T, want []mcpServerState) 
 	}
 }
 
-// isProcessAlive 指定进程是否仍存在？
-func isProcessAlive(pid int) bool {
-	// 1. 向进程发送信号 0，成功时返回 true。
-	return syscall.Kill(pid, 0) == nil
-}
-
 // waitProcessExited 等待指定进程结束。
 func waitProcessExited(t *testing.T, pid int) {
 	t.Helper()
 	// 1. 在 5 秒内轮询进程，不再存在时返回，超时则结束测试。
 	deadline := time.Now().Add(5 * time.Second)
-	for isProcessAlive(pid) {
+	for testprocess.IsAlive(pid) {
 		if time.Now().After(deadline) {
 			t.Fatalf("server process %d is still running", pid)
 		}
@@ -2377,7 +2408,9 @@ type commandTransport struct {
 // Connect 启动新的假 MCP server 命令并建立连接。
 func (t *commandTransport) Connect(ctx context.Context) (mcp.Connection, error) {
 	// 1. 本次创建独立 exec.Cmd，交给 MCP 命令传输建立连接。
-	return (&mcp.CommandTransport{Command: exec.Command(t.command, t.arguments...)}).Connect(ctx)
+	command := exec.Command(t.command, t.arguments...)
+	command.Env = append(command.Environ(), "GORACE="+strings.TrimSpace(os.Getenv("GORACE")+" atexit_sleep_ms=0"))
+	return (&mcp.CommandTransport{Command: command}).Connect(ctx)
 }
 
 // clientFakeServerID 是客户端登记的假 MCP server 的 ID，模型看到的工具名是 mcp__clientfake__<原名>。
@@ -2534,7 +2567,7 @@ func TestRuntimeClientExecutors(t *testing.T) {
 				newPID := f.waitPID(t, "client-2", 0)
 				waitProcessExited(t, oldPID)
 				f.waitClientServers(t, connectedClient)
-				if !isProcessAlive(newPID) {
+				if !testprocess.IsAlive(newPID) {
 					t.Fatalf("new client server process %d is not running", newPID)
 				}
 				if toolNames, _ := f.runClientTurn(t, watcher); !hasClientFakeTools(toolNames) {
@@ -2567,7 +2600,7 @@ func TestRuntimeClientExecutors(t *testing.T) {
 					serverID:   "second",
 					state:      mcpclient.ConnectionStateConnected,
 				})
-				if !isProcessAlive(second) {
+				if !testprocess.IsAlive(second) {
 					t.Fatalf("process %d of the other client was stopped", second)
 				}
 			},
@@ -2611,7 +2644,7 @@ func TestRuntimeClientExecutors(t *testing.T) {
 				if got := f.getClientStates(t); !slices.Equal(got, []mcpServerState{connectedClient}) {
 					t.Fatalf("client MCP servers right after reload = %+v, want %+v without reconnecting", got, connectedClient)
 				}
-				if !isProcessAlive(pid) {
+				if !testprocess.IsAlive(pid) {
 					t.Fatalf("client server process %d was stopped by the reload", pid)
 				}
 				watcher := f.h.subscribeSession(t, f.conversation.ID, f.conversation.RootSessionID)
@@ -2635,7 +2668,7 @@ func TestRuntimeClientExecutors(t *testing.T) {
 				if got := f.getClientStates(t); !slices.Equal(got, []mcpServerState{connectedClient}) {
 					t.Fatalf("client MCP servers after the settings change = %+v, want %+v", got, connectedClient)
 				}
-				if !isProcessAlive(pid) {
+				if !testprocess.IsAlive(pid) {
 					t.Fatalf("client server process %d was stopped by the settings change", pid)
 				}
 				watcher := f.h.subscribeSession(t, f.conversation.ID, f.conversation.RootSessionID)
@@ -2707,7 +2740,7 @@ func TestRuntimeClientExecutors(t *testing.T) {
 					t.Fatal("SetClientExecutor() error = nil, want an error for the server without an ID")
 				}
 				f.waitClientServers(t, connectedClient)
-				if !isProcessAlive(pid) {
+				if !testprocess.IsAlive(pid) {
 					t.Fatalf("previous client server process %d was stopped by a rejected registration", pid)
 				}
 				for _, name := range []string{"client-2", "client-3"} {
@@ -2974,9 +3007,9 @@ func filterSpans(spans []sdktrace.ReadOnlySpan, key, value string) []sdktrace.Re
 
 // ── Runtime 测试夹具 ──
 
-// runtimeStore 是一份测试用的共用存储：sqlite 记录库、文件日志和用它们建的 DAO。
+// runtimeStore 是一份测试用的共用存储：SQLite 记录库、文件日志和用它们建的 DAO。
 type runtimeStore struct {
-	// root 是数据目录：包含 metadata.db、conversations/ 和 projects/。
+	// root 是数据目录：包含 conversations/ 和 projects/。
 	root     string
 	opt      *dao.DAOOpt
 	query    dao.Query
@@ -2986,9 +3019,9 @@ type runtimeStore struct {
 // openRuntimeStore 创建测试独立的记录库、对话日志和 DAO。
 func openRuntimeStore(t *testing.T) *runtimeStore {
 	t.Helper()
-	// 1. 创建数据目录和 sqlite 记录库，登记测试后的关闭操作。
+	// 1. 创建数据目录和内存 SQLite 记录库，登记测试后的关闭操作。
 	root := t.TempDir()
-	database, err := storagesqlite.OpenDatabase(storagesqlite.NewDatabaseOpt(filepath.Join(root, "metadata.db"), dao.RecordNamespaces()...))
+	database, err := storagesqlite.OpenDatabase(storagesqlite.NewMemoryDatabaseOpt(dao.RecordNamespaces()...))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3565,12 +3598,23 @@ func TestRuntimeListAgents(t *testing.T) {
 	}
 }
 
+// buildFakeACPOnce 编译本包共用的 ACP 测试程序。
+var buildFakeACPOnce = sync.OnceValues(func() (string, error) {
+	// 1. 将可执行文件保留到整个包运行结束。
+	peer := filepath.Join(runtimeBuildDirectory, "fakeacp")
+	if output, err := exec.Command("go", "build", "-o", peer, "../../internal/e2e/fakeacp").CombinedOutput(); err != nil {
+		return "", fmt.Errorf("build fakeacp: %w: %s", err, output)
+	}
+	return peer, nil
+})
+
 // externalRuntimeDefinitions 用真实 stdio 测试进程覆盖无原生模型时的创建和恢复。
 func externalRuntimeDefinitions(t *testing.T) *runtime.Definitions {
 	t.Helper()
-	peer := filepath.Join(t.TempDir(), "fakeacp")
-	if output, err := exec.Command("go", "build", "-o", peer, "../../internal/e2e/fakeacp").CombinedOutput(); err != nil {
-		t.Fatalf("build fakeacp: %v: %s", err, output)
+	// 1. 复用 ACP 程序，各用例仍启动自己的子进程。
+	peer, err := buildFakeACPOnce()
+	if err != nil {
+		t.Fatal(err)
 	}
 	return &runtime.Definitions{Executors: executor.NewConfigExecutorProvider([]executor.Executor{newLocalExecutor(t, defs.LocalExecutorID)}), Agents: []*agent.AgentDefinition{
 		{Name: "default"}, {Name: "codex-acp", Type: defs.AgentTypeACP, ACP: &defs.ACPCommand{Command: peer}},
@@ -3689,24 +3733,34 @@ func TestRuntimeListExecutors(t *testing.T) {
 				WorkspaceDirectory: "/project",
 			}, "test@127.0.0.1:1", ""))
 			h := startTestRuntimeWithOpt(t, store, model, newExecutorRuntimeOpt(store, model, local, builtin, remote))
+			localStyle := defs.PathStylePOSIX
+			if os.PathSeparator == '\\' {
+				localStyle = defs.PathStyleWindows
+			}
 			want := []conversation.ExecutorDetails{
 				{
 					ID:                 defs.LocalExecutorID,
 					Kind:               defs.ExecutorKindLocal,
 					Description:        local.GetDefinition().Description,
 					WorkspaceDirectory: local.GetDefinition().WorkspaceDirectory,
+					PathStyle:          localStyle,
+					Capabilities:       []defs.ExecutorCapability{defs.ExecutorCapabilityFile, defs.ExecutorCapabilityCommand, defs.ExecutorCapabilityTerminal, defs.ExecutorCapabilityBrowser, defs.ExecutorCapabilityDesktop},
 				},
 				{
 					ID:                 "openvaala",
 					Kind:               defs.ExecutorKindVirtual,
 					Description:        "内置",
 					WorkspaceDirectory: "/workspace",
+					PathStyle:          defs.PathStylePOSIX,
+					Capabilities:       []defs.ExecutorCapability{defs.ExecutorCapabilityFile, defs.ExecutorCapabilityCommand},
 				},
 				{
 					ID:                 "remote",
 					Kind:               defs.ExecutorKindSSH,
 					Description:        "离线",
 					WorkspaceDirectory: "/project",
+					PathStyle:          defs.PathStylePOSIX,
+					Capabilities:       []defs.ExecutorCapability{defs.ExecutorCapabilityFile, defs.ExecutorCapabilityCommand, defs.ExecutorCapabilityTerminal, defs.ExecutorCapabilityBrowser, defs.ExecutorCapabilityDesktop},
 				},
 			}
 			if tt.reload {
@@ -3719,11 +3773,46 @@ func TestRuntimeListExecutors(t *testing.T) {
 					Kind:               defs.ExecutorKindVirtual,
 					Description:        "新加的",
 					WorkspaceDirectory: "/scratch",
+					PathStyle:          defs.PathStylePOSIX,
+					Capabilities:       []defs.ExecutorCapability{defs.ExecutorCapabilityFile, defs.ExecutorCapabilityCommand},
 				}
 			}
 			got, err := h.rt.ListExecutors(t.Context())
 			if err != nil || !reflect.DeepEqual(got, want) {
 				t.Fatalf("ListExecutors() = %+v, %v; want %+v", got, err, want)
+			}
+		})
+	}
+}
+
+// TestRuntimeListExecutorsDesktop 检查 Executor 列表只告诉能否打开桌面，不带 VNC 密码。
+func TestRuntimeListExecutorsDesktop(t *testing.T) {
+	// 1. 列出配了和没配 desktop 的场景。
+	tests := []struct {
+		name    string
+		desktop *defs.DesktopConfig
+		want    bool
+	}{
+		{name: "configured", desktop: &defs.DesktopConfig{VNCAddress: "127.0.0.1:5900", VNCPassword: "vnc-secret"}, want: true},
+		{name: "not_configured", want: true},
+	}
+	// 2. 查询列表，检查桌面能力和编码后的 JSON。
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store, model := openRuntimeStore(t), newRuntimeModel(t)
+			local := newLocalExecutor(t, defs.LocalExecutorID)
+			local.GetDefinition().Desktop = tt.desktop
+			h := startTestRuntimeWithOpt(t, store, model, newExecutorRuntimeOpt(store, model, local))
+			got, err := h.rt.ListExecutors(t.Context())
+			if err != nil || len(got) != 1 || slices.Contains(got[0].Capabilities, defs.ExecutorCapabilityDesktop) != tt.want {
+				t.Fatalf("ListExecutors() = %+v, %v; want desktop available %v", got, err, tt.want)
+			}
+			encoded, err := json.Marshal(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(encoded), "vnc") {
+				t.Fatalf("executor list JSON = %s, want no VNC settings", encoded)
 			}
 		})
 	}
@@ -4035,7 +4124,7 @@ func TestRuntimeSetConversationExecutorSettings(t *testing.T) {
 			run: func(t *testing.T, h *runtimeHarness, fixture settingsFixture) {
 				conv := fixture.conversation
 				watcher := h.subscribeSession(t, conv.ID, conv.RootSessionID)
-				started := h.runCommandToolRound(t, conv, watcher, "call-bash", "bash", `{"command":"echo $$; exec sleep 30","wait_seconds":1}`)
+				started := h.runCommandToolRound(t, conv, watcher, "call-bash", "bash", runtimeSleepToolArgs(30, 3, true))
 				pid, err := strconv.Atoi(strings.TrimSpace(started.Output))
 				if started.ToolError != nil || started.Status != "running" || err != nil {
 					t.Fatalf("bash result = %+v, want a running command that printed its process ID", started)
@@ -4044,7 +4133,7 @@ func TestRuntimeSetConversationExecutorSettings(t *testing.T) {
 					t.Fatalf("SetConversationExecutorSettings() error = %v", err)
 				}
 				// 换环境时已停下 Session 并等到它的命令结束。
-				if isProcessAlive(pid) {
+				if testprocess.IsAlive(pid) {
 					t.Fatalf("command process %d is still running after reconfiguring", pid)
 				}
 				// 新环境的默认 Executor 换成了 second，命令是在 local 上启动的，按 local 查。
@@ -4227,7 +4316,7 @@ func TestRuntimeRunningConversations(t *testing.T) {
 			// 2. 后台命令仍让 IsIdle 返回 false，但完整运行集合不包含它。
 			if scenario == "background_command" {
 				watcher := h.subscribeSession(t, conv.ID, conv.RootSessionID)
-				result := h.runCommandToolRound(t, conv, watcher, "background", "bash", `{"command":"sleep 60","wait_seconds":0}`)
+				result := h.runCommandToolRound(t, conv, watcher, "background", "bash", runtimeSleepToolArgs(60, 0, false))
 				if result.Status != "running" {
 					t.Fatalf("background command = %+v", result)
 				}
@@ -4500,7 +4589,7 @@ func TestRuntimeIsIdle(t *testing.T) {
 				conv := h.create(t)
 				infos := h.subscribeConversation(t, conv.ID)
 				watcher := h.subscribeSession(t, conv.ID, conv.RootSessionID)
-				started := h.runCommandToolRound(t, conv, watcher, "call-bash", "bash", `{"command":"sleep 30","wait_seconds":0}`)
+				started := h.runCommandToolRound(t, conv, watcher, "call-bash", "bash", runtimeSleepToolArgs(30, 0, false))
 				if started.ToolError != nil || started.Status != "running" || started.CommandID == "" {
 					t.Fatalf("bash result = %+v, want a running command", started)
 				}
@@ -6004,7 +6093,7 @@ func TestRuntimeEphemeralFork(t *testing.T) {
 				h.model.receive(t).reply <- runtimeModelResponse{calls: []llmkit.ToolCall{{
 					ID:        "call-block",
 					Name:      "bash",
-					Arguments: `{"command":"sleep 30","wait_seconds":30}`,
+					Arguments: runtimeSleepToolArgs(30, 30, false),
 				}}}
 				logged := h.waitLog(t, source.ID, source.RootSessionID, 4)
 				if logged[3].Item.Kind != defs.ItemToolCall {
@@ -6720,12 +6809,18 @@ func TestRuntimeTerminals(t *testing.T) {
 				// 1. 分别为对话和通用终端启动独立的登录 shell。
 				conv := f.h.create(t)
 				for _, id := range []defs.ConversationID{conv.ID, ""} {
-					opened, err := f.h.rt.OpenTerminal(t.Context(), &runtime.OpenTerminalRequest{ConversationID: id, Environment: []string{"SHELL=/bin/bash", "HOME=" + t.TempDir(), "PATH=/usr/bin:/bin"}})
+					environment := []string{"SHELL=/bin/bash", "HOME=" + t.TempDir(), "PATH=/usr/bin:/bin"}
+					command := `printf 'browser=<%s>\n' "$AGENT_BROWSER_SESSION"` + "\n"
+					if goruntime.GOOS == "windows" {
+						environment = os.Environ()
+						command = `Write-Output ('browser=' + '<' + $env:AGENT_BROWSER_SESSION + '>')` + "\r"
+					}
+					opened, err := f.h.rt.OpenTerminal(t.Context(), &runtime.OpenTerminalRequest{ConversationID: id, Environment: environment})
 					if err != nil {
 						t.Fatal(err)
 					}
 					// 2. 读取展开后的环境变量，排除输入回显。
-					if _, err := opened.Terminal.WriteInput(t.Context(), `printf 'browser=<%s>\n' "$AGENT_BROWSER_SESSION"`+"\n"); err != nil {
+					if _, err := opened.Terminal.WriteInput(t.Context(), command); err != nil {
 						t.Fatal(err)
 					}
 					want := "browser=<" + id.GetBrowserSessionName() + ">"
@@ -6779,7 +6874,7 @@ func TestRuntimeTerminals(t *testing.T) {
 				second := f.open(t, "")
 				secondID := second.Terminal.GetInfo().ID
 				waitRunningTerminals(t, f.subscription.Events, []string{firstID, secondID})
-				if _, err := first.Terminal.WriteInput(t.Context(), "exit\n"); err != nil {
+				if _, err := first.Terminal.WriteInput(t.Context(), terminalTestInput("exit")); err != nil {
 					t.Fatal(err)
 				}
 				waitRunningTerminals(t, f.subscription.Events, []string{secondID})
@@ -6823,7 +6918,7 @@ func TestRuntimeTerminals(t *testing.T) {
 				if info := opened.Terminal.GetInfo(); info.Status != terminal.TerminalStatusRunning {
 					t.Fatalf("interactive terminal after reload = %+v", info)
 				}
-				if _, err := opened.Terminal.WriteInput(t.Context(), "echo still-running\n"); err != nil {
+				if _, err := opened.Terminal.WriteInput(t.Context(), terminalTestInput("echo still-running")); err != nil {
 					t.Fatalf("write after reload: %v", err)
 				}
 			},
@@ -6966,7 +7061,7 @@ func TestRuntimeTerminals(t *testing.T) {
 				if info := opened.Terminal.GetInfo(); info.Status == terminal.TerminalStatusRunning || info.StopReason != terminal.TerminalStoppedByManager {
 					t.Fatalf("terminal after Run = %+v, want stopped by the manager", info)
 				}
-				if isProcessAlive(shellPID) {
+				if testprocess.IsAlive(shellPID) {
 					t.Fatalf("shell process %d is still alive after Run returned", shellPID)
 				}
 			},
@@ -7029,11 +7124,39 @@ func waitRunningTerminals(t *testing.T, events <-chan []runtime.RunningTerminal,
 	return listed[len(listed)-1]
 }
 
+// runtimeSleepToolArgs 构造运行一段时间的本机命令，可在等待前报告进程号。
+func runtimeSleepToolArgs(seconds, waitSeconds int, printPID bool) string {
+	// 1. 用平台 Shell 等待，报告进程号时不派生额外的进程。
+	command := fmt.Sprintf("sleep %d", seconds)
+	if printPID {
+		command = "echo $$; exec " + command
+	}
+	if goruntime.GOOS == "windows" {
+		command = fmt.Sprintf("Start-Sleep -Seconds %d", seconds)
+		if printPID {
+			command = "Write-Output $PID; " + command
+		}
+	}
+	return fmt.Sprintf(`{"command":%q,"wait_seconds":%d}`, command, waitSeconds)
+}
+
+// terminalTestInput 添加目标终端的回车键。
+func terminalTestInput(line string) string {
+	if goruntime.GOOS == "windows" {
+		return line + "\r"
+	}
+	return line + "\n"
+}
+
 // readShellPID 让终端里的 shell 打印自己的进程号并读出来。
 func readShellPID(t *testing.T, command terminal.Terminal) int {
 	t.Helper()
 	// 1. 写入打印命令，轮询输出直到出现进程号；命令行回显里的 $$ 不匹配。
-	if _, err := command.WriteInput(t.Context(), "echo shell_pid=$$\n"); err != nil {
+	line := "echo shell_pid=$$"
+	if goruntime.GOOS == "windows" {
+		line = `Write-Output ('shell_pid=' + $PID)`
+	}
+	if _, err := command.WriteInput(t.Context(), terminalTestInput(line)); err != nil {
 		t.Fatal(err)
 	}
 	pattern := regexp.MustCompile(`shell_pid=(\d+)`)
@@ -7318,7 +7441,7 @@ func TestRuntimeSavedConversationIdleStop(t *testing.T) {
 			name:        "background_command_keeps_conversation_open",
 			idleTimeout: idleTimeout,
 			run: func(t *testing.T, f *savedIdleFixture) {
-				started := f.h.runCommandToolRound(t, f.conv, f.watcher, "call-bash", "bash", `{"command":"sleep 1","wait_seconds":0}`)
+				started := f.h.runCommandToolRound(t, f.conv, f.watcher, "call-bash", "bash", runtimeSleepToolArgs(1, 0, false))
 				if started.ToolError != nil || started.Status != "running" || started.CommandID == "" {
 					t.Fatalf("bash result = %+v, want a running command", started)
 				}
@@ -7336,11 +7459,15 @@ func TestRuntimeSavedConversationIdleStop(t *testing.T) {
 				defer cancel()
 				root := f.conv.ExecutorSettings.GetConversationDirectory()
 				started := filepath.Join(root, "exec-started")
+				executable, err := os.Executable()
+				if err != nil {
+					t.Fatal(err)
+				}
 				done := make(chan error, 1)
 				go func() {
 					result, err := f.h.rt.Exec(ctx, &runtime.ExecutorExecRequest{
-						ConversationID: f.conv.ID, ExecutorID: defs.LocalExecutorID, Command: "bash",
-						Args: []string{"-c", ": > exec-started; while [[ ! -f exec-release ]]; do sleep 0.01; done; printf finished"},
+						ConversationID: f.conv.ID, ExecutorID: defs.LocalExecutorID, Command: executable,
+						Args: []string{"--openvaala-test-exec"},
 					})
 					if err == nil && (result.ExitCode != 0 || result.Stdout != "finished") {
 						err = fmt.Errorf("unexpected command result: %+v", result)
@@ -7384,7 +7511,7 @@ func TestRuntimeSavedConversationIdleStop(t *testing.T) {
 			ephemeral:   true,
 			idleTimeout: idleTimeout,
 			run: func(t *testing.T, f *savedIdleFixture) {
-				started := f.h.runCommandToolRound(t, f.conv, f.watcher, "call-bash", "bash", `{"command":"sleep 30","wait_seconds":0}`)
+				started := f.h.runCommandToolRound(t, f.conv, f.watcher, "call-bash", "bash", runtimeSleepToolArgs(30, 0, false))
 				if started.ToolError != nil || started.Status != "running" {
 					t.Fatalf("bash result = %+v, want a running command", started)
 				}
@@ -8255,4 +8382,46 @@ func TestSetAgentDuringChildTurn(t *testing.T) {
 			}
 		})
 	}
+}
+
+type blockedDefinitionsExecutorProvider struct {
+	delegate         executor.ExecutorProvider
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func (w *blockedDefinitionsExecutorProvider) GetExecutors(ctx context.Context, cid defs.ConversationID) ([]executor.Executor, error) {
+	if cid != "" {
+		w.once.Do(func() { close(w.entered); <-w.release })
+	}
+	return w.delegate.GetExecutors(ctx, cid)
+}
+func TestRuntimeOutOfOrderDefinitions(t *testing.T) {
+	store, model := openRuntimeStore(t), newRuntimeModel(t)
+	h := startTestRuntime(t, store, model)
+	conv := h.create(t)
+	instance, err := h.rt.GetCollaborationConversation(t.Context(), conv.ID)
+	require.NoError(t, err)
+	dir := t.TempDir()
+	defsFor := func(desc string) *runtime.Definitions {
+		d := newTestRuntimeOpt(store, model).Definitions
+		d.Executors = executor.NewConfigExecutorProvider([]executor.Executor{executor.NewLocalExecutor(&defs.ExecutorDefinition{ID: "local", Kind: defs.ExecutorKindLocal, Description: desc, WorkspaceDirectory: dir})})
+		return d
+	}
+	old := defsFor("old")
+	barrier := &blockedDefinitionsExecutorProvider{delegate: old.Executors, entered: make(chan struct{}), release: make(chan struct{})}
+	old.Executors = barrier
+	published, err := h.rt.PublishDefinitions(t.Context(), old)
+	require.NoError(t, err)
+	done := make(chan struct{})
+	go func() { published.Apply(t.Context()); close(done) }()
+	<-barrier.entered
+	_, err = h.rt.SetDefinitions(t.Context(), defsFor("new"))
+	require.NoError(t, err)
+	details, _ := instance.GetExecutorDetails()
+	require.Equal(t, "new", details[0].Description)
+	close(barrier.release)
+	<-done
+	details, _ = instance.GetExecutorDetails()
+	require.Equal(t, "new", details[0].Description)
 }

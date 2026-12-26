@@ -67,6 +67,7 @@ const (
 
 // TestMCPServers 检查 MCP 调用、连接失败、配置加载和编辑器工具。
 func TestMCPServers(t *testing.T) {
+	t.Parallel()
 	// 1. 构建主程序与假 MCP 服务，列出各场景的配置和执行步骤。
 	binary := buildOpenVaala(t)
 	fakeServer := buildFakeMCPServer(t)

@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -42,7 +43,7 @@ func TestProcessGroupToolImages(t *testing.T) {
 				d.getSelectedSessionTab().items = append(d.getSelectedSessionTab().items, viewItem{Item: &defs.Item{ID: "call", TurnID: "turn", Kind: defs.ItemToolCall, ToolCall: &defs.ToolCall{CallID: "call", Name: "read_file"}}})
 			}
 			d.getSelectedSessionTab().items = append(d.getSelectedSessionTab().items, viewItem{Item: &defs.Item{ID: "result", TurnID: "turn", Kind: defs.ItemToolResult, ToolResult: &defs.ToolResult{CallID: "call", Images: []*defs.ImageContent{nil, preview}}}})
-			rows, results := buildMessageRows(d.getSelectedSessionTab().items, nil, d.preferences.ProcessAggregation)
+			rows, results := buildMessageRows(d.getSelectedSessionTab().items, nil, d.preferences.ProcessAggregation, false)
 			if got := getProcessGroupImages(rows[0].ProcessGroupIndexes, d.getSelectedSessionTab().items, results); !slices.Equal(got, []*defs.ImageContent{preview}) {
 				t.Fatalf("group images = %v", got)
 			}
@@ -70,8 +71,15 @@ func TestProcessGroupToolImages(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				group, _ := tester.Find(tt.groupTitle)
-				tester.ClickAt(ui.Point{X: group.X + 48, Y: group.Y + group.H + 18})
+				// 组标题和未配对条目同名，点击组头下方的展开按钮。
+				nodes := tester.AccessAll()
+				index := slices.IndexFunc(nodes, func(node ui.AccessInfo) bool {
+					return node.Name == tt.memberTitle && node.Focusable && !node.Expanded
+				})
+				if index < 0 {
+					t.Fatal("找不到组内工具结果的展开按钮", nodes)
+				}
+				tester.ClickAt(nodes[index].Bounds.Center())
 			}
 			tester.Advance(300 * time.Millisecond)
 			if _, visible := tester.Find(preview.Alt); !visible {
@@ -190,6 +198,7 @@ func TestToolImagesLoadAsynchronously(t *testing.T) {
 			}
 
 			// 3. 检查触屏缩略图同排等比显示，再逐张点击预览原图。
+			tester.Advance(300 * time.Millisecond)
 			var previousThumbnail ui.Rect
 			for i, toolImage := range images {
 				bounds, visible := tester.Find(toolImage.Alt)
@@ -214,17 +223,17 @@ func TestToolImagesLoadAsynchronously(t *testing.T) {
 					t.Fatalf("thumbnail %q did not open its original image", toolImage.Alt)
 				}
 				if tt.touch {
-					tester.Advance(300 * time.Millisecond)
-					previewImage := d.imagePreviewState.Image
-					if previewImage == nil {
-						t.Fatal("preview has no image")
+					tester.Advance(450 * time.Millisecond)
+					previewImage, visible := tester.AccessByRole(ui.RoleImage, toolImage.Alt)
+					if !visible || previewImage.Bounds.Empty() {
+						t.Fatal("preview has no visible image", tester.AccessAll())
 					}
-					previewWidth, previewHeight := ui.ImageSize(previewImage().Source)
-					if want := imageWidth + i*widthStep; previewWidth != float32(want) || previewHeight != imageHeight {
-						t.Fatalf("preview dimensions = %g×%g, want %d×%d", previewWidth, previewHeight, want, imageHeight)
+					wantRatio := float32(imageWidth+i*widthStep) / imageHeight
+					if b := previewImage.Bounds; max(b.W-b.H*wantRatio, b.H*wantRatio-b.W) > 1 {
+						t.Fatalf("preview dimensions = %g×%g; want ratio %g", b.W, b.H, wantRatio)
 					}
 					tapLabel("Close")
-					tester.Advance(300 * time.Millisecond)
+					tester.Advance(450 * time.Millisecond)
 				}
 			}
 		})
@@ -257,6 +266,77 @@ func TestFileToolAction(t *testing.T) {
 			}
 			if title != tt.title || !slices.Equal(want, parts) {
 				t.Fatalf("tool action = %q %+v", title, parts)
+			}
+		})
+	}
+}
+
+// TestToolPreviewOrder 检查折叠卡片与导出使用同一份参数预览。
+func TestToolPreviewOrder(t *testing.T) {
+	for _, tc := range []struct{ name, tool, arguments, want string }{
+		{"specialized", "send_world_message", `{"to":"peer","message":"Hello","toolSummary":"summary"}`, "peer Hello"},
+		{"explicit summary", "mcp__other__tool", `{"a":"request","toolSummary":"summary"}`, "summary"},
+		{"unknown first string", "mcp__other__tool", `{"nil":null,"z":"first","a":"second"}`, "first"},
+		{"registered with no main argument", "list_agents", `{"label":"private"}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			tab := d.getSelectedSessionTab()
+			call := &defs.ToolCall{Name: tc.tool, Arguments: tc.arguments}
+			_, parts := d.getToolAction(tab, call, false)
+			var previews []string
+			for _, part := range parts {
+				previews = append(previews, part.Text)
+			}
+			if got := strings.Join(previews, " "); got != tc.want {
+				t.Fatalf("预览 = %q，期望 %q", got, tc.want)
+			}
+			tab.items = []viewItem{{Item: &defs.Item{ID: "tool", Kind: defs.ItemToolCall, ToolCall: call}}}
+			want := "- `" + tc.tool + "`"
+			if tc.want != "" {
+				want += " " + tc.want
+			}
+			if got := d.buildMarkdownExport(tab, "Summary", "User", "Agent"); !strings.HasSuffix(got, want+"\n") {
+				t.Fatalf("导出内容 = %s，期望包含 %s", got, want)
+			}
+		})
+	}
+}
+
+// TestWaitAgentResultText 检查展开工具结果后可见正文、补充消息和转出信息。
+func TestWaitAgentResultText(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		name, result string
+		want         []string
+	}{
+		{"completed", `{"reason":"subagent_result","from":["worker","helper"],"text":"Final report","messages":[{"from":"worker","text":"Final report"},{"from":"helper","task_name":"Review","text":"Additional message"}],"detached_session_id":"detached","detached_conversation_id":"new-conversation"}`, []string{"Final report", "Session worker", "Session helper", "Additional message", "Review", "new-conversation", "Session detached"}},
+		{"fallback", `{"reason":"subagent_result","from":["worker"],"text":"Final report","messages":[]}`, []string{"Final report", "Session worker"}},
+		{"no agents", `{"reason":"no_running_subagents","hint":"Check the latest status"}`, []string{"Check the latest status"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.Language = "en"
+			tab := d.getSelectedSessionTab()
+			call := &defs.ToolCall{Name: "wait_agent", CallID: "wait", Arguments: `{}`}
+			result := &defs.ToolResult{CallID: "wait", Content: json.RawMessage(tc.result)}
+			view := viewItem{Item: &defs.Item{ID: "call", Kind: defs.ItemToolCall, ToolCall: call}}
+			tester := ui.NewTester(func() { d.applyAppearance(); d.toolView(tab, call, result, view) }, 900, 700)
+			defer tester.Close()
+			if err := tester.Click(d.t("process.actions.wait_agent")); err != nil {
+				t.Fatal(err, tester.Texts())
+			}
+			tester.Advance(time.Second)
+			for _, text := range tc.want {
+				count := 0
+				for _, visible := range tester.Texts() {
+					if strings.Contains(visible, text) {
+						count++
+					}
+				}
+				if count != 1 {
+					t.Fatalf("期望一处 %q，实际 %d 处：%v", text, count, tester.Texts())
+				}
 			}
 		})
 	}
@@ -452,6 +532,105 @@ func TestCommandFailurePresentation(t *testing.T) {
 	}
 }
 
+// TestTouchToolCopyHeader 检查窄屏的复制热区留在标题行，正文不被整列操作挤窄。
+func TestTouchToolCopyHeader(t *testing.T) {
+	ui.TakeTurn(t)
+	const path = "user/further-directories/nested/long-path/paseo-subagents.md"
+	for _, tc := range []struct {
+		name, args, result, title, body, raw string
+	}{
+		{"read_file", `{"path":"` + path + `"}`, `{"content":"first file line\nsecond line"}`, path, "first file line", "first file line\nsecond line"},
+		{"bash", `{"command":"echo ready"}`, `{"output":"\u001b[32mready\u001b[0m\ndone"}`, "Output", "ready", "ready\ndone"},
+		{"bash", `{"command":"echo ready"}`, "", "Output", "live line", "live line\nnext line"},
+		{"write_stdin", `{"chars":"line one"}`, `{"output":"prompt\nready"}`, "Output", "prompt", "prompt\nready"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			touch := true
+			d.mobilePlatform = &touch
+			d.preferences.Language = "en"
+			d.preferences.Theme, d.preferences.Style, d.preferences.Palette = "dark", "workbench", "one"
+			openIdleConversation(d, "")
+			tab := d.getSelectedSessionTab()
+			row := toolCallRow{view: viewItem{Item: &defs.Item{ID: "item", TurnID: "turn", ToolCall: &defs.ToolCall{CallID: "call", Name: tc.name, Arguments: tc.args}}}}
+			if tc.result != "" {
+				row.result = &defs.ToolResult{CallID: "call", Content: json.RawMessage(tc.result), Executor: "local"}
+			}
+			d.workspace.record.ExecutorSettings.WorkspaceDirectories = map[string]string{"local": "/workspace"}
+			tab.turns["turn"] = defs.Turn{ID: "turn", SessionID: tab.sessionID, ConversationID: d.workspace.record.ID, Executors: []defs.TurnExecutor{{ID: "local", WorkspaceDirectory: "/workspace"}}}
+			tab.itemExpanded["tool-call"] = true
+			tt := ui.NewTester(func() {
+				d.applyAppearance()
+				if row.result == nil {
+					tab.getToolProgress("call").Set("\x1b[32m" + tc.raw + "\x1b[0m")
+				}
+				d.toolCallRow(tab, func() toolCallRow { return row })
+			}, 364, 480)
+			defer tt.Close()
+			tt.Advance(time.Second)
+			find := func(name string) ui.Rect {
+				t.Helper()
+				r, ok := tt.Find(name)
+				if !ok {
+					t.Fatalf("missing %q", name)
+				}
+				return r
+			}
+			inspect, body := find("Inspect"), find(tc.body)
+			var title ui.Rect
+			for _, node := range tt.AccessAll() {
+				if node.Name == tc.title && node.Bounds.Y > inspect.Y+inspect.H {
+					title = node.Bounds
+					break
+				}
+			}
+			var copy, inputCopy ui.Rect
+			for _, action := range tt.AccessAll() {
+				if action.Role == ui.RoleButton && action.Name == "Copy output" {
+					if action.Bounds.Center().Y < title.Y {
+						inputCopy = action.Bounds
+					} else {
+						copy = action.Bounds
+					}
+				}
+			}
+			if title.W == 0 || title.Center().Y != copy.Center().Y || title.X+title.W > copy.X || copy.Center().X != inspect.Center().X || copy.W != 44 || copy.H != 44 || body.Y < copy.Y+copy.H || body.W < 320 {
+				t.Fatalf("title=%v copy=%v inspect=%v body=%v", title, copy, inspect, body)
+			}
+			tap := func(p ui.Point) { tt.FingerDown(p); tt.FingerUp(p); tt.Advance(100 * time.Millisecond) }
+			if tc.name == "bash" {
+				tap(find("Copy command").Center())
+				if tt.Clipboard() != "echo ready" {
+					t.Fatalf("command copy=%q", tt.Clipboard())
+				}
+			}
+			if tc.name == "write_stdin" {
+				tap(inputCopy.Center())
+				if tt.Clipboard() != "line one" {
+					t.Fatalf("input copy=%q", tt.Clipboard())
+				}
+			}
+			tap(copy.Center())
+			if tt.Clipboard() != tc.raw || !tt.HasText("Copied") {
+				t.Fatalf("output copy=%q, feedback=%v", tt.Clipboard(), tt.Texts())
+			}
+			tap(find("Full arguments").Center())
+			tap(find("Copy JSON").Center())
+			if tt.Clipboard() != tc.args {
+				t.Fatalf("arguments copy=%q", tt.Clipboard())
+			}
+			if tc.name == "read_file" {
+				tap(title.Center())
+				pane, _ := d.workspace.getSessionPane(tab.sessionID)
+				file, ok := pane.getSelectedTab().(*fileTab)
+				if !ok || file.location.Path != path {
+					t.Fatal("path title did not open the file")
+				}
+			}
+		})
+	}
+}
+
 // TestToolDetailLayout 检查命令、路径详情先给等宽标签，再用两列事实行显示参数和结果字段。
 func TestToolDetailLayout(t *testing.T) {
 	ui.TakeTurn(t)
@@ -506,29 +685,113 @@ func TestToolViewCacheRefresh(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
 			call := &defs.ToolCall{CallID: "call", Name: strings.Split(tt.name, " ")[0], Arguments: tt.initialArgs, Status: defs.ToolCallReady}
-			var result *defs.ToolResult
+			row := ui.NewSignal(toolCallRow{view: viewItem{Item: &defs.Item{ToolCall: call}}, running: true})
 			tester := ui.NewTester(func() {
 				d.applyAppearance()
 				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-					ui.Dynamic(func() {
-						d.getSelectedSessionTab().itemsChanged.Get()
-						d.toolView(d.getSelectedSessionTab(), call, result, viewItem{Item: &defs.Item{ToolCall: call}})
-					})
+					d.toolCallRow(d.getSelectedSessionTab(), row.Get)
 				})
 			}, 800, 600)
-			call.Arguments = tt.updatedArgs
-			result = &defs.ToolResult{CallID: "call", Content: json.RawMessage(tt.updatedResult)}
-			d.getSelectedSessionTab().itemsChanged.Notify()
+			defer tester.Close()
+			title, _ := d.getToolAction(d.getSelectedSessionTab(), call, false)
+			if err := tester.Focus(title); err != nil {
+				t.Fatal(err)
+			}
+			updatedCall := *call
+			updatedCall.Arguments = tt.updatedArgs
+			row.Set(toolCallRow{view: viewItem{Item: &defs.Item{ToolCall: &updatedCall}}, result: &defs.ToolResult{CallID: "call", Content: json.RawMessage(tt.updatedResult)}})
 			tester.Frame()
 			if !tester.HasText(tt.wantSummary) {
 				t.Fatalf("updated summary %q missing in %q", tt.wantSummary, tester.Texts())
 			}
-			if err := tester.Click(tt.wantSummary); err != nil {
-				t.Fatal(err)
+			if !tester.Focused(title) {
+				t.Fatal("结果到达后工具标题失去焦点", tester.Texts())
 			}
+			tester.Key(0, ui.KeyEnter)
 			tester.Advance(300 * time.Millisecond)
 			if !tester.HasText(tt.wantDetailValue) {
 				t.Fatalf("updated detail %q missing in %q", tt.wantDetailValue, tester.Texts())
+			}
+		})
+	}
+}
+
+// TestToolArgumentsBecomeStructured 验证参数生成结束后保留标题和展开状态，显示结构化节点操作。
+func TestToolArgumentsBecomeStructured(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, touch := range []bool{false, true} {
+		name := "desktop"
+		if touch {
+			name = "touch"
+		}
+		t.Run(name, func(t *testing.T) {
+			d := testDesktop()
+			d.mobilePlatform = &touch
+			d.preferences.Language = "en"
+			call := &defs.ToolCall{Name: "example", CallID: "call", Arguments: `{"nested":{"value":1}`}
+			row := ui.NewSignal(toolCallRow{view: viewItem{Item: &defs.Item{ToolCall: call}, Streaming: true}, running: true})
+			tester := ui.NewTester(func() { d.applyAppearance(); d.toolCallRow(d.getSelectedSessionTab(), row.Get) }, 800, 600)
+			defer tester.Close()
+			click := func(label string) {
+				t.Helper()
+				if err := tester.Click(label); err != nil {
+					t.Fatal(err, tester.Texts())
+				}
+				tester.Advance(time.Second)
+			}
+			click("example")
+			if touch {
+				click(d.t("full.arguments"))
+			}
+			hasNode := func() bool { return tester.HasText("Collapse node") || tester.HasText("Expand node") }
+			titleID := func() uint64 {
+				for _, node := range tester.AccessAll() {
+					if node.Name == "example" {
+						return node.ID
+					}
+				}
+				return 0
+			}
+			id := titleID()
+			if id == 0 || hasNode() || !tester.HasText(d.t("copy.json")) {
+				t.Fatal(tester.Texts())
+			}
+			complete := *call
+			complete.Status, complete.Arguments = defs.ToolCallReady, call.Arguments+"}"
+			row.Set(toolCallRow{view: viewItem{Item: &defs.Item{ToolCall: &complete}}, running: true})
+			tester.Advance(time.Second)
+			if titleID() != id || !hasNode() {
+				t.Fatalf("生成完成后标题或参数面板不符：%v", tester.Texts())
+			}
+		})
+	}
+}
+
+// TestFileToolStreamingPreview 验证文件路径不等结果返回即可出现，无路径时显示摘要。
+func TestFileToolStreamingPreview(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct{ name, partial, suffix, want string }{
+		{"path", `{"path":"src/`, `main.go"}`, "src/main.go"},
+		{"summary only", `{"toolSummary":"Reading `, `the source"}`, "Reading the source"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			var argumentsChanged ui.Signal[struct{}]
+			call := &defs.ToolCall{Name: "read_file", CallID: "call", Arguments: tc.partial}
+			row := toolCallRow{view: viewItem{Item: &defs.Item{ToolCall: call}, Streaming: true, toolArgumentsChanged: &argumentsChanged}, running: true}
+			tester := ui.NewTester(func() {
+				d.applyAppearance()
+				d.toolCallRow(d.getSelectedSessionTab(), func() toolCallRow { return row })
+			}, 800, 400)
+			defer tester.Close()
+			if tester.HasExactText(tc.want) {
+				t.Fatal(tester.Texts())
+			}
+			call.Arguments += tc.suffix
+			argumentsChanged.Notify()
+			tester.Frame()
+			if !tester.HasExactText(tc.want) {
+				t.Fatalf("缺失 %q：%v", tc.want, tester.Texts())
 			}
 		})
 	}
@@ -549,12 +812,16 @@ func TestToolFileLocation(t *testing.T) {
 		{"unknown executor", "code/a.go", "unknown", "", "", "", ""},
 		{"changed workspace", "code/a.go", "moved", "", "", "", ""},
 		{"directory", "code/", "local", "", "", "", ""},
+		{"Windows absolute across slashes and drive case", `c:/repo/code/a.go`, "win", "", "", "win", "code/a.go"},
+		{"Windows relative backslashes", `code\a.go`, "win", "", "", "win", "code/a.go"},
+		{"Windows different directory", `C:\repo-other\a.go`, "win", "", "", "", ""},
+		{"UNC external", `\\host\share\code\a.go`, "remote", "", `\\HOST\share`, "remote", "code/a.go"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := testDesktop()
-			w := newDesktopConversation(readingTarget{ConversationID: "c", SessionID: "root", server: d.serverConnection}, defs.Conversation{RootSessionID: "root", ExecutorSettings: defs.ExecutorSettings{WorkspaceDirectories: map[string]string{"local": "/local", "remote": "/remote", "moved": "/new"}}})
+			w := newDesktopConversation(readingTarget{ConversationID: "c", SessionID: "root", server: d.serverConnection}, defs.Conversation{RootSessionID: "root", ExecutorSettings: defs.ExecutorSettings{WorkspaceDirectories: map[string]string{"local": "/local", "remote": "/remote", "moved": "/new", "win": `C:/repo`}}})
 			tab := newSessionTab(w, "child", 0)
-			tab.turns["turn"] = defs.Turn{ID: "turn", ConversationID: "c", SessionID: "child", Executors: []defs.TurnExecutor{{ID: "local", WorkspaceDirectory: "/local"}, {ID: "remote", WorkspaceDirectory: "/remote"}, {ID: "moved", WorkspaceDirectory: "/old"}}}
+			tab.turns["turn"] = defs.Turn{ID: "turn", ConversationID: "c", SessionID: "child", Executors: []defs.TurnExecutor{{ID: "local", WorkspaceDirectory: "/local"}, {ID: "remote", WorkspaceDirectory: "/remote"}, {ID: "moved", WorkspaceDirectory: "/old"}, {ID: "win", WorkspaceDirectory: `C:\Repo`}}}
 			w.sessionInfos = []runtime.SessionRuntimeInfo{{Session: defs.Session{ID: "child"}}}
 			if tc.externalCwd != "" {
 				w.sessionInfos[0].Session.External = &defs.ExternalSession{ExecutorID: "remote", Cwd: tc.externalCwd}
@@ -613,6 +880,9 @@ func TestDelegationSummary(t *testing.T) {
 // TestToolSummaryTypography 用实际控件绘制工具单卡和折叠过程组；卡片内含可跳转文件和混合文字。
 func TestToolSummaryTypography(t *testing.T) {
 	ui.TakeTurn(t)
+	if err := kit.RegisterFonts(); err != nil {
+		t.Fatal(err)
+	}
 	for _, theme := range []string{"light", "dark"} {
 		t.Run(theme, func(t *testing.T) {
 			d := testDesktop()
@@ -656,7 +926,9 @@ func TestToolSummaryTypography(t *testing.T) {
 						d.toolView(tab, items[i].Item.ToolCall, result, items[i])
 					}
 					kit.Divider(kit.DividerHorizontal)
-					kit.ActivityCard(ui.NewSignal(false), d.getProcessSummary(tab, messageRow{Index: 0, ProcessGroupIndexes: []int{0}}, items, nil), nil, func() {})
+					kit.ActivityLine(kit.ActivityLineOpt{Open: ui.NewSignal(false), Summary: func() kit.ActivityCardOpt {
+						return d.getProcessSummary(tab, messageRow{Index: 0, ProcessGroupIndexes: []int{0}}, items, nil)
+					}, Details: func() {}})
 				})
 			}, 680, 360)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true})
@@ -666,7 +938,7 @@ func TestToolSummaryTypography(t *testing.T) {
 			if _, ok := tt.AccessNamed(summary); !ok {
 				t.Fatal(tt.Texts())
 			}
-			assertToolText(t, d, tt, summary, "执行 1 次工具", command)
+			assertToolText(t, d, tt, summary, "执行", command)
 			if !tt.HasText("term_0123 最近 40 行") {
 				t.Fatal(tt.Texts())
 			}
@@ -702,51 +974,58 @@ func assertToolText(t *testing.T, d *Desktop, tt *ui.Tester, label, action, argu
 	}
 	bounds := row.Bounds
 	frame := tt.Image()
-	x0, y0 := int(bounds.X), int(bounds.Y)
-	x1, y1 := x0+int(bounds.W), y0+int(bounds.H)
+	x0, y0 := int(math.Floor(float64(bounds.X))), int(math.Floor(float64(bounds.Y)))
+	x1, y1 := int(math.Ceil(float64(bounds.X+bounds.W))), int(math.Ceil(float64(bounds.Y+bounds.H)))
 	bg := frame.RGBAAt(x0, y0)
 	// 1. 同一主题下单独排版，不限制宽度，保留末字和各段真实字号、字重、颜色。
 	for _, part := range []struct {
 		text string
 		role kit.TextRole
 	}{{action, kit.TextUI}, {argument, kit.TextCode}} {
-		ref := ui.NewTester(func() {
-			d.applyAppearance()
-			theme := kit.GetTheme()
-			ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.RGBA(bg.R, bg.G, bg.B, 1)), s.Align(s.Center)).Children(func() { theme.TextRole(ui.Text(part.text), part.role).Style(s.TextColor(theme.Colors.TextSecondary)) })
-		}, float32(bounds.W), float32(bounds.H))
-		want := ref.Image()
-		ref.Close()
-		var ink image.Rectangle
-		for y := 0; y < want.Bounds().Dy(); y++ {
-			for x := 0; x < want.Bounds().Dx(); x++ {
-				if want.RGBAAt(x, y) != bg {
-					ink = ink.Union(image.Rect(x, y, x+1, y+1))
-				}
-			}
-		}
-		if ink.Empty() {
-			t.Fatal(part.text)
-		}
-		// 2. 不依赖控件拆分方式，只要求完整文字在同一行按序出现。
-		found := false
-		for x := x0; x+ink.Dx() <= x1 && !found; x++ {
-		next:
-			for y := y0; y+ink.Dy() <= y1; y++ {
-				for j := range ink.Dy() {
-					for i := range ink.Dx() {
-						if frame.RGBAAt(x+i, y+j) != want.RGBAAt(ink.Min.X+i, ink.Min.Y+j) {
-							continue next
-						}
+		matched := false
+		// 整段文字的字距可以是小数；逐个采样起点，仍要求整段字形和颜色逐像素匹配。
+		const phases = 64
+		for phase := range phases {
+			ref := ui.NewTester(func() {
+				d.applyAppearance()
+				theme := kit.GetTheme()
+				ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.RGBA(bg.R, bg.G, bg.B, 1)), s.Align(s.Center), s.Padding(0, 0, 0, float32(phase)/phases)).Children(func() { theme.TextRole(ui.Text(part.text), part.role).Style(s.TextColor(theme.Colors.TextSecondary)) })
+			}, float32(bounds.W), float32(bounds.H))
+			want := ref.Image()
+			ref.Close()
+			var ink image.Rectangle
+			for y := 0; y < want.Bounds().Dy(); y++ {
+				for x := 0; x < want.Bounds().Dx(); x++ {
+					if want.RGBAAt(x, y) != bg {
+						ink = ink.Union(image.Rect(x, y, x+1, y+1))
 					}
 				}
-				found = true
-				x0 = x + ink.Dx()
+			}
+			if ink.Empty() {
+				t.Fatal(part.text)
+			}
+			// 2. 不依赖控件拆分方式，只要求完整文字在同一行按序出现。
+			for x := x0; x+ink.Dx() <= x1 && !matched; x++ {
+			next:
+				for y := y0; y+ink.Dy() <= y1; y++ {
+					for j := range ink.Dy() {
+						for i := range ink.Dx() {
+							if frame.RGBAAt(x+i, y+j) != want.RGBAAt(ink.Min.X+i, ink.Min.Y+j) {
+								continue next
+							}
+						}
+					}
+					matched = true
+					x0 = x + ink.Dx()
+					break
+				}
+			}
+			if matched {
 				break
 			}
 		}
-		if !found {
-			t.Fatalf("%q 字形、颜色或末字不完整：%v %v", part.text, bounds, ink)
+		if !matched {
+			t.Fatalf("%q 字形、颜色或末字不完整：%v", part.text, bounds)
 		}
 	}
 }

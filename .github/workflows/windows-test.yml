@@ -1,0 +1,39 @@
+name: Windows tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  cross-build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Cross-build Windows CLI and desktop
+        env:
+          CGO_ENABLED: '0'
+          GOOS: windows
+          GOARCH: ${{ matrix.arch }}
+        run: go build ./cmd/openvaala ./cmd/openvaala-app
+
+  windows-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run Windows tests
+        run: go test -count=1 ./pkg/workspace/... ./pkg/runtime/... ./pkg/storage/... ./internal/cli/... ./internal/app/... ./internal/envd/connect
+      - name: Check conversation startup without hooks
+        run: go test -count=1 ./pkg/hook -run '^TestHooksWithoutDefinitions$'

@@ -11,12 +11,13 @@ import (
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/coder/websocket"
 )
 
 type domainChannels struct {
-	peerDialer  PeerDialer
+	peerDialer  worldpeer.PeerDialer
 	attachments syncmap.SyncMap[string, bool]
 }
 
@@ -42,12 +43,12 @@ func (d *domainChannels) ServeDirect(ctx context.Context, socket *websocket.Conn
 
 // serveDomainQuery 通过直连或 relay 接受域握手并回复成员查询。
 func serveDomainQuery(ctx context.Context, socket *websocket.Conn, local worldprotocol.DomainIdentity, directory worldprotocol.DomainDirectory) error {
-	accepted, err := AcceptSecureChannel(ctx, &directFrameTransport{socket}, domainNodeIdentity(local))
+	accepted, err := worldpeer.AcceptSecureChannel(ctx, &worldpeer.WebSocketFrames{Conn: socket}, domainNodeIdentity(local))
 	if err != nil {
 		return err
 	}
 	defer accepted.Channel.Close()
-	if accepted.Purpose != ChannelPurposeDomain {
+	if accepted.Purpose != worldpeer.ChannelPurposeDomain {
 		return errors.New("expected domain channel")
 	}
 	// 两侧都先写自己的操作。握手确认对端身份后即可发出本域待确认的邀请。
@@ -71,7 +72,7 @@ func serveDomainQuery(ctx context.Context, socket *websocket.Conn, local worldpr
 	if req.Op == "trust_request" || req.Op == "trust_response" {
 		return replyDomainTrust(ctx, accepted.Channel, directory, accepted.PeerKey, req.DomainTrustMessage)
 	}
-	if req.Op != "lookup" || !nodeOrTargetPattern.MatchString(req.Node) {
+	if req.Op != "lookup" || !worldpeer.IsValidNodeOrTargetName(req.Node) {
 		return errors.New("invalid domain lookup")
 	}
 	// 对端的信任操作本身就能解决待确认的邀请；查人操作另行回送决定。
@@ -121,12 +122,12 @@ func receiveDomainDecision(ctx context.Context, directory worldprotocol.DomainDi
 	return err
 }
 
-func writeDomainTrust(ctx context.Context, channel SecureChannel, msg worldprotocol.DomainTrustMessage) error {
+func writeDomainTrust(ctx context.Context, channel worldpeer.SecureChannel, msg worldprotocol.DomainTrustMessage) error {
 	payload, _ := json.Marshal(msg)
 	return channel.WriteMessage(ctx, payload)
 }
 
-func replyDomainTrust(ctx context.Context, channel SecureChannel, directory worldprotocol.DomainDirectory, peer ed25519.PublicKey, msg worldprotocol.DomainTrustMessage) error {
+func replyDomainTrust(ctx context.Context, channel worldpeer.SecureChannel, directory worldprotocol.DomainDirectory, peer ed25519.PublicKey, msg worldprotocol.DomainTrustMessage) error {
 	reply, err := directory.ReceiveTrust(ctx, peer, msg)
 	if err != nil {
 		return err
@@ -137,7 +138,7 @@ func replyDomainTrust(ctx context.Context, channel SecureChannel, directory worl
 // exchangeDomainQuery 在认证通道上执行一次操作。已发出的邀请或决定与对端邀请交叉时，无需再发一份。
 func (d *domainChannels) exchangeDomainQuery(ctx context.Context, local worldprotocol.DomainIdentity, peer worldprotocol.PeerDomain, directory worldprotocol.DomainDirectory, req domainQuery) ([]byte, error) {
 	identity := domainNodeIdentity(local)
-	channel, _, err := d.peerDialer.DialPeer(ctx, RemoteAccessTarget{Name: peer.Domain, PublicKey: peer.PublicKey, Entries: peer.Entries}, &identity, ChannelPurposeDomain)
+	channel, _, err := d.peerDialer.DialPeer(ctx, worldpeer.RemoteAccessTarget{Name: peer.Domain, PublicKey: peer.PublicKey, Entries: peer.Entries}, &identity, worldpeer.ChannelPurposeDomain)
 	if err != nil {
 		return nil, err
 	}
@@ -193,7 +194,7 @@ func (d *domainChannels) RunAttachments(ctx context.Context, local worldprotocol
 	identity := domainNodeIdentity(local)
 	events := make(chan RelayEvent)
 	for _, relay := range relays {
-		base, err := GetWorldSocketURL(relay, "")
+		base, err := worldpeer.GetWorldSocketURL(relay, "")
 		if err != nil {
 			continue
 		}
@@ -220,7 +221,7 @@ func (d *domainChannels) RunAttachments(ctx context.Context, local worldprotocol
 		tasks.Go(func() {
 			attempt, cancel := context.WithTimeout(ctx, inboundChannelTimeout)
 			defer cancel()
-			socket, err := dialChannelSocket(attempt, acceptURL)
+			socket, err := worldpeer.DialChannelSocket(attempt, acceptURL)
 			if err == nil {
 				_ = serveDomainQuery(attempt, socket, local, directory)
 			}

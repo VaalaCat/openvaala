@@ -118,7 +118,7 @@ export function ServerConnectionControl({
                 />
               }
             >
-              <span className="relative flex size-4">
+              <span className="relative flex size-icon-primary">
                 <span
                   className={cn(
                     "server-reconnect-icon flex",
@@ -127,7 +127,7 @@ export function ServerConnectionControl({
                 >
                   <MorphIcon
                     icon={pending ? RefreshCw : Server}
-                    size={16}
+                    className="size-icon-primary"
                     aria-hidden
                   />
                 </span>

@@ -1193,6 +1193,9 @@ func (s *acpSession) displayItem(item *defs.Item, display *acpStreamingItem) {
 			status = acp.ToolCallStatusFailed
 			text += "\n" + result.Error.Message
 		}
+		if result.Notice != "" {
+			text += "\n" + result.Notice
+		}
 		content := []acp.ToolCallContent{acp.ToolContent(acp.TextBlock(text))}
 		for _, image := range result.Images {
 			content = append(content, acp.ToolContent(getACPImageBlock(image)))

@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
-	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/www"
 	"github.com/coder/websocket"
 )
@@ -34,7 +34,7 @@ type webviewProxy struct {
 	server   *http.Server
 	cancel   context.CancelFunc
 	tasks    sync.WaitGroup
-	peers    world.PeerDialer
+	peers    worldpeer.PeerDialer
 }
 
 func newWebviewProxy() *webviewProxy {
@@ -200,14 +200,14 @@ func (p *webviewProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // serveWorld 在 Go 侧完成节点认证，页面仅收发原始 RPC 与复用帧。
 func (p *webviewProxy) serveWorld(w http.ResponseWriter, r *http.Request, profile remoteServer) {
-	target, err := world.ParseRemoteAccessURL(profile.URL)
+	target, err := worldpeer.ParseRemoteAccessURL(profile.URL)
 	if err != nil {
 		w.WriteHeader(502)
 		return
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	peer, _, err := p.peers.DialPeer(ctx, target, nil, world.ChannelPurposeRPC)
+	peer, _, err := p.peers.DialPeer(ctx, target, nil, worldpeer.ChannelPurposeRPC)
 	if err != nil {
 		w.WriteHeader(502)
 		return

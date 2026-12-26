@@ -33,8 +33,6 @@ type Hooks interface {
 // hooksImpl 保存一版配置的 hook 定义，记着各 Executor 上已经拷过的脚本和插件目录。
 type hooksImpl struct {
 	opt *HooksOpt
-	// localWorkspace 是 serve 本机根目录 / 的工作区，用来读 script hook 的脚本和插件目录。
-	localWorkspace workspace.Workspace
 	// copiedScripts 记下这个 serve 进程里每个 Executor 上已经拷过或正在拷的脚本；拷贝失败的会被删掉，下次运行重试。
 	copiedScripts syncmap.SyncMap[scriptCopyKey, *scriptCopy]
 	// copiedPlugins 记下这版配置里每个 Executor 上已经拷过或正在拷的插件目录；拷贝失败的会被删掉，下次运行重试。
@@ -52,18 +50,10 @@ func NewHooksOpt(definitions []*HookDefinition) *HooksOpt {
 	return &HooksOpt{Definitions: definitions}
 }
 
-// NewHooks 创建 Hooks，脚本和插件目录从本机 / 下读取。
+// NewHooks 保存配置中的 hook 定义。
 func NewHooks(opt *HooksOpt) Hooks {
-	// 1. 创建以本机 / 为根目录的工作区，保存 hook 配置。
-	localWorkspace, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt("/"))
-	if err != nil {
-		// 根目录 / 是绝对路径，本机工作区不会拒绝它。
-		panic(err)
-	}
-	return &hooksImpl{
-		opt:            opt,
-		localWorkspace: localWorkspace,
-	}
+	// 1. 只保存配置，拷贝时使用文件所在的本机目录。
+	return &hooksImpl{opt: opt}
 }
 
 // RunEvent 并行运行命中事件的 hook，再合并决定。
@@ -117,7 +107,8 @@ func (h *hooksImpl) runCommand(ctx context.Context, request *HookEventRequest, d
 		return ""
 	}
 	// 2. 插件 hook 先取得插件在目标机器上的目录，失败原因以 copy plugin: 开头；普通 script 先拷到目标机器，再生成命令行。
-	commandLine := definition.Command
+	processRequest := workspace.ProcessRequest{Command: definition.Command}
+	windows := request.Workspace.GetPathStyle() == defs.PathStyleWindows
 	switch {
 	case definition.Plugin != nil:
 		pluginDirectory, err := h.getPluginDirectory(ctx, request, definition.Plugin)
@@ -125,17 +116,34 @@ func (h *hooksImpl) runCommand(ctx context.Context, request *HookEventRequest, d
 			failHookRun(run, "copy plugin: "+err.Error())
 			return ""
 		}
-		commandLine = getPluginCommandLine(pluginDirectory, definition)
+		if windows {
+			processRequest.Env = []string{"OPENVAALA_PLUGIN_ROOT=" + pluginDirectory}
+			if definition.ScriptPath != "" {
+				relative, err := filepath.Rel(definition.Plugin.Directory, definition.ScriptPath)
+				if err != nil {
+					failHookRun(run, err.Error())
+					return ""
+				}
+				processRequest.Program = workspace.JoinPath(defs.PathStyleWindows, pluginDirectory, relative)
+				processRequest.Args = definition.Args
+			}
+		} else {
+			processRequest.Command = getPluginCommandLine(pluginDirectory, definition)
+		}
 	case definition.ScriptPath != "":
 		targetPath, err := h.copyScript(ctx, request, definition)
 		if err != nil {
 			failHookRun(run, err.Error())
 			return ""
 		}
-		commandLine = quoteScriptCommand(targetPath, definition.Args)
+		if windows {
+			processRequest.Program, processRequest.Args = targetPath, definition.Args
+		} else {
+			processRequest.Command = quoteScriptCommand(targetPath, definition.Args)
+		}
 	}
 	// 3. 在事件的工作区执行命令，启动、等待出错或被中断时记为 failed。
-	result, err := runProcess(ctx, request.Workspace, commandLine, definition.Timeout, input)
+	result, err := runProcess(ctx, request.Workspace, processRequest, definition.Timeout, input)
 	if err != nil {
 		failHookRun(run, err.Error())
 		return ""
@@ -162,7 +170,11 @@ func (h *hooksImpl) runCommand(ctx context.Context, request *HookEventRequest, d
 // copyScript 把脚本拷到事件所在的 Executor，返回目标路径；同一 Executor 上同名同内容的脚本只拷一次。
 func (h *hooksImpl) copyScript(ctx context.Context, request *HookEventRequest, definition *HookDefinition) (string, error) {
 	// 1. 算本机脚本权限和内容的哈希，失败时返回 read script: 开头的错误。
-	scriptHash, err := getFileHash(ctx, h.localWorkspace, definition.ScriptPath)
+	source, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(filepath.Dir(definition.ScriptPath)))
+	if err != nil {
+		return "", fmt.Errorf("read script: %w", err)
+	}
+	scriptHash, err := getFileHash(ctx, source, definition.ScriptPath)
 	if err != nil {
 		return "", fmt.Errorf("read script: %w", err)
 	}
@@ -184,7 +196,7 @@ func (h *hooksImpl) copyScript(ctx context.Context, request *HookEventRequest, d
 	}
 
 	// 3. 第一个运行负责拷贝，失败时删掉任务记录，下次运行重新拷；再关闭 done，返回路径或 copy script: 开头的错误。
-	copying.targetPath, copying.err = h.copyScriptToWorkspace(ctx, request.Workspace, definition.ScriptPath, scriptHash)
+	copying.targetPath, copying.err = copyScriptToWorkspace(ctx, source, request.Workspace, definition.ScriptPath, scriptHash)
 	if copying.err != nil {
 		h.copiedScripts.Delete(key)
 	}
@@ -193,18 +205,18 @@ func (h *hooksImpl) copyScript(ctx context.Context, request *HookEventRequest, d
 }
 
 // copyScriptToWorkspace 把本机脚本拷到目标机器的缓存目录。
-func (h *hooksImpl) copyScriptToWorkspace(ctx context.Context, target workspace.Workspace, scriptPath, scriptHash string) (string, error) {
+func copyScriptToWorkspace(ctx context.Context, source, target workspace.Workspace, scriptPath, scriptHash string) (string, error) {
 	// 1. 取得目标机器的主目录，算出按哈希命名的缓存路径。
 	homeDirectory, err := target.GetHomeDirectory(ctx)
 	if err != nil {
 		return "", fmt.Errorf("copy script: %w", err)
 	}
-	targetPath := getScriptTargetPath(homeDirectory, scriptHash, scriptPath)
+	targetPath := getScriptTargetPath(target, homeDirectory, scriptHash, scriptPath)
 	// 2. 目标文件的权限和内容哈希相同时直接用，否则复制过去。
 	if targetHash, err := getFileHash(ctx, target, targetPath); err == nil && targetHash == scriptHash {
 		return targetPath, nil
 	}
-	if err := workspace.CopyFile(ctx, h.localWorkspace, scriptPath, target, targetPath); err != nil {
+	if err := workspace.CopyFile(ctx, source, scriptPath, target, targetPath); err != nil {
 		return "", fmt.Errorf("copy script: %w", err)
 	}
 	return targetPath, nil
@@ -248,20 +260,24 @@ func (h *hooksImpl) copyPluginToWorkspace(ctx context.Context, target workspace.
 	if err != nil {
 		return "", err
 	}
-	pluginHash, err := getPluginHash(ctx, h.localWorkspace, plugin.Directory)
+	source, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(plugin.Directory))
+	if err != nil {
+		return "", err
+	}
+	pluginHash, err := getPluginHash(ctx, source, plugin.Directory)
 	if err != nil {
 		return "", err
 	}
 	// 2. 拷到缓存目录下的 <插件名>-<哈希前 16 位>，跳过 .git。
-	targetDirectory := path.Join(homeDirectory, pluginCacheDirectory, plugin.Name+"-"+pluginHash[:pluginHashLength])
-	if err := workspace.CopyDirectory(ctx, h.localWorkspace, plugin.Directory, target, targetDirectory, pluginSkippedNames); err != nil {
+	targetDirectory := workspace.GetWorkspaceAbsolutePath(target, homeDirectory, path.Join(pluginCacheDirectory, plugin.Name+"-"+pluginHash[:pluginHashLength]))
+	if err := workspace.CopyDirectory(ctx, source, plugin.Directory, target, targetDirectory, pluginSkippedNames); err != nil {
 		return "", err
 	}
 	return targetDirectory, nil
 }
 
 // runProcess 在工作区运行命令，等它退出、超时或被取消。
-func runProcess(ctx context.Context, executorWorkspace workspace.Workspace, command string, timeout time.Duration, input []byte) (*commandResult, error) {
+func runProcess(ctx context.Context, executorWorkspace workspace.Workspace, request workspace.ProcessRequest, timeout time.Duration, input []byte) (*commandResult, error) {
 	// 1. 设置超时，准备各保留 64 KiB 的 stdout、stderr 缓冲。
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -271,13 +287,9 @@ func runProcess(ctx context.Context, executorWorkspace workspace.Workspace, comm
 		stderr: &limitedBuffer{},
 	}
 	// 2. 在工作区根目录启动命令，stdin 是事件输入；启动失败时如果已取消或超时，返回中断或超时错误。
-	process, err := executorWorkspace.StartProcess(runCtx, &workspace.ProcessRequest{
-		Command:   command,
-		Directory: executorWorkspace.GetRootDirectory(),
-		Stdin:     bytes.NewReader(input),
-		Stdout:    result.stdout,
-		Stderr:    result.stderr,
-	})
+	request.Directory = executorWorkspace.GetRootDirectory()
+	request.Stdin, request.Stdout, request.Stderr = bytes.NewReader(input), result.stdout, result.stderr
+	process, err := executorWorkspace.StartProcess(runCtx, &request)
 	if err != nil {
 		if runCtx.Err() != nil {
 			return nil, getInterruptionError(ctx, timeout)
@@ -307,12 +319,8 @@ func runProcess(ctx context.Context, executorWorkspace workspace.Workspace, comm
 		return result, nil
 	// 4. 超时或取消时结束进程和它派生的进程，结束失败时记警告并关闭进程；等后台 Wait 返回后报告中断原因。
 	case <-runCtx.Done():
-		if err := process.Terminate(); err != nil {
-			logger := telemetry.GetLogger(ctx)
-			logger.Warn("terminate process failed", "error", err)
-			if err := process.Close(); err != nil {
-				logger.Warn("close process failed", "error", err)
-			}
+		if err := workspace.CloseProcess(process); err != nil {
+			telemetry.GetLogger(ctx).Warn("close hook process failed", "error", err)
 		}
 		<-exited
 		return nil, getInterruptionError(ctx, timeout)

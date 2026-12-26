@@ -35,7 +35,7 @@ struct AgentSettingsDraft {
         case .native:
             result.acp = nil
         case .acp:
-            result.instructions = nil; result.model = nil; result.compactModel = nil; result.maxSteps = nil
+            result.instructions = nil; result.rootInstructions = nil; result.model = nil; result.compactModel = nil; result.maxSteps = nil
             for (name, value) in environmentReplacements where !value.isEmpty { result.acp?.env?[name] = value }
             for (index, value) in argumentReplacements where !value.isEmpty { result.acp?.args?[index] = value }
         case .unknownValue: break

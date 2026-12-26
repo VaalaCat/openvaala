@@ -594,6 +594,7 @@ func TestExternalAgentStdioMCP(t *testing.T) {
 }
 
 func TestExternalAgentRestore(t *testing.T) {
+	t.Parallel()
 	t.Run("queue_during_restore", func(t *testing.T) {
 		gate := filepath.Join(t.TempDir(), "go")
 		f := newExternalFixture(t, "-load-gate", gate, "-history-count", "2")
@@ -655,32 +656,36 @@ func TestExternalAgentRestore(t *testing.T) {
 		}
 	})
 
-	for _, count := range []int{5000} {
-		t.Run(fmt.Sprint(count), func(t *testing.T) {
-			f := newExternalFixture(t, "-history-count", fmt.Sprint(count))
-			c := f.create(t, "default")
-			f.stopServe(t)
-			f.startServe(t)
-			wire := openExternalWire(t, f.config)
-			params := runtimeprotocol.SessionParams{ConversationID: c.ID, SessionID: c.RootSessionID}
-			var snapshot runtimeprotocol.SubscribeSessionResult
-			wire.call(t, "session/subscribe", params, &snapshot)
-			if !snapshot.Restoring || snapshot.LastSavedOrdinal != 0 {
-				t.Fatalf("during replay: %+v", snapshot)
-			}
-			p, err := f.control.ListItems(t.Context(), &runtimeclient.ListItemsRequest{ConversationID: c.ID, SessionID: c.RootSessionID, Order: storage.DirectionDesc, Limit: 20})
-			if err != nil || len(p.Items) != 20 || p.NextCursor == 0 || int(p.Items[0].Ordinal) != count {
-				t.Fatalf("latest replay page: %+v %v", p, err)
-			}
-			wire.nextNotification(t, "subscription/closed")
-			snapshot = runtimeprotocol.SubscribeSessionResult{}
-			wire.call(t, "session/subscribe", params, &snapshot)
-			if snapshot.Restoring || int(snapshot.LastSavedOrdinal) != count || snapshot.Options == nil || snapshot.Capabilities == nil || len(snapshot.Commands) == 0 {
-				t.Fatalf("after replay: %+v", snapshot)
-			}
-
-		})
-	}
+	t.Run("paged_replay", func(t *testing.T) {
+		// 1. 暂停外部回放，直到服务报告正在恢复。
+		const count = 257
+		gate := filepath.Join(t.TempDir(), "replay")
+		f := newExternalFixture(t, "-load-gate", gate, "-history-count", fmt.Sprint(count))
+		c := f.create(t, "default")
+		f.stopServe(t)
+		f.startServe(t)
+		wire := openExternalWire(t, f.config)
+		params := runtimeprotocol.SessionParams{ConversationID: c.ID, SessionID: c.RootSessionID}
+		var snapshot runtimeprotocol.SubscribeSessionResult
+		wire.call(t, "session/subscribe", params, &snapshot)
+		if !snapshot.Restoring || snapshot.LastSavedOrdinal != 0 {
+			t.Fatalf("during replay: %+v", snapshot)
+		}
+		// 2. 放行回放，再核对最新一页和恢复完成的订阅。
+		if err := os.WriteFile(gate, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		p, err := f.control.ListItems(t.Context(), &runtimeclient.ListItemsRequest{ConversationID: c.ID, SessionID: c.RootSessionID, Order: storage.DirectionDesc, Limit: 20})
+		if err != nil || len(p.Items) != 20 || p.NextCursor == 0 || int(p.Items[0].Ordinal) != count {
+			t.Fatalf("latest replay page: %+v %v", p, err)
+		}
+		wire.nextNotification(t, "subscription/closed")
+		snapshot = runtimeprotocol.SubscribeSessionResult{}
+		wire.call(t, "session/subscribe", params, &snapshot)
+		if snapshot.Restoring || int(snapshot.LastSavedOrdinal) != count || snapshot.Options == nil || snapshot.Capabilities == nil || len(snapshot.Commands) == 0 {
+			t.Fatalf("after replay: %+v", snapshot)
+		}
+	})
 }
 func TestExternalAgentRecoveryErrors(t *testing.T) {
 	t.Parallel()
@@ -857,6 +862,7 @@ func TestExternalAgentRecoveryErrors(t *testing.T) {
 
 // TestExternalAgentLocations 检查外部 Agent 在本机和 SSH 工作区的恢复与运行位置。
 func TestExternalAgentLocations(t *testing.T) {
+	t.Parallel()
 	// 1. 在本机重新加载会话历史。
 	t.Run("reloaded_history_projection", func(t *testing.T) {
 		gate := filepath.Join(t.TempDir(), "ready")

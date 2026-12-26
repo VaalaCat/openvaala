@@ -3266,9 +3266,14 @@ func (c *fakeClient) ReloadConfig(context.Context) (runtime.SetDefinitionsResult
 }
 
 // ListExecutorConfigs 记录查询并返回空列表。
-func (c *fakeClient) ListExecutorConfigs(context.Context) ([]defs.ExecutorConfig, error) {
+func (c *fakeClient) ListExecutorConfigs(context.Context) (runtimeprotocol.ListExecutorConfigsResult, error) {
 	c.record("ListExecutorConfigs")
-	return nil, nil
+	return runtimeprotocol.ListExecutorConfigsResult{}, nil
+}
+
+func (c *fakeClient) SetLocalDesktop(context.Context, *defs.DesktopConfig) (runtime.SetDefinitionsResult, error) {
+	c.record("SetLocalDesktop")
+	return runtime.SetDefinitionsResult{}, nil
 }
 
 // SetExecutor 记录写入并返回预设结果。

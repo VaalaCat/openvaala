@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/VaalaCat/openvaala/internal/envdlink"
+
 	"github.com/VaalaCat/openvaala/internal/config"
 	"github.com/VaalaCat/openvaala/internal/modelcatalog"
 	"github.com/VaalaCat/openvaala/pkg/dao"
@@ -92,14 +94,15 @@ func StartLocalRuntime(ctx context.Context, opt LocalRuntimeOpt) (*LocalRuntime,
 		if errors.Is(err, context.Canceled) {
 			err = nil
 		}
+		shutdownCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		if shutdownErr := l.server.Shutdown(shutdownCtx); shutdownErr != nil && !errors.Is(shutdownErr, net.ErrClosed) {
+			err = errors.Join(err, shutdownErr, l.server.Close())
+		}
+		// 关闭尚未交给 Serve 的监听；已由 Shutdown 关闭的监听无需再处理。
 		l.mu.Lock()
 		_ = l.listener.Close()
 		l.mu.Unlock()
-		shutdownCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
-		defer stop()
-		if shutdownErr := l.server.Shutdown(shutdownCtx); shutdownErr != nil {
-			err = errors.Join(err, shutdownErr, l.server.Close())
-		}
 		l.tasks.Wait()
 		l.err = errors.Join(err, stopRuntime())
 	}()
@@ -166,6 +169,7 @@ func StartRuntimeServer(ctx context.Context, cfg *config.Config, files *config.C
 		return nil, nil, err
 	}
 	// 2. Runtime 和协议服务共用配置、工具及令牌。
+	files.EnvdConnections = rt.GetEnvdConnections()
 	opt.Runtime, opt.Configuration, opt.ModelCatalog = rt, files, catalog
 	server, err := runtimeserver.NewRuntimeServer(opt)
 	if err != nil {
@@ -188,7 +192,8 @@ func StartRuntimeServer(ctx context.Context, cfg *config.Config, files *config.C
 // OpenRuntime 读取 Runtime 定义、打开存储并创建 Runtime，同时返回关闭存储的函数。
 func OpenRuntime(ctx context.Context, cfg *config.Config, tel *telemetry.Telemetry, serverURL string, tokenSecret *sessiontoken.Secret, extraTools executor.ToolProvider) (runtime.Runtime, func() error, error) {
 	// 1. 加载 Runtime 定义。
-	definitions, err := cfg.GetRuntimeDefinitions(ctx)
+	connections := envdlink.NewEnvdConnections()
+	definitions, err := cfg.GetRuntimeDefinitions(ctx, connections)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -204,6 +209,7 @@ func OpenRuntime(ctx context.Context, cfg *config.Config, tel *telemetry.Telemet
 	}
 	// 3. 带上遥测和图片大小上限创建 Runtime；创建失败时关闭存储并返回错误。
 	opt := runtime.NewRuntimeOpt(storageOpt.Records, storageOpt.Logs, storageOpt.ProjectLogs, definitions)
+	opt.EnvdConnections = connections
 	opt.DataDirectory = dataDirectory
 	opt.SessionTokenSecret = tokenSecret
 	opt.ServerURL = serverURL

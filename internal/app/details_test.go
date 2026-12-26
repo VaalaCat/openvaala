@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -20,7 +21,92 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/session"
+	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
 )
+
+// panelReadClient 记录各右栏请求，第一次失败，重试后成功。
+type panelReadClient struct {
+	runtimeclient.Client
+	requests syncmap.SyncMap[string, bool]
+}
+
+func (c *panelReadClient) read(query string) error {
+	if _, loaded := c.requests.LoadOrStore(query, true); !loaded {
+		return errors.New(query + " failed")
+	}
+	return nil
+}
+
+func (c *panelReadClient) GetTurns(context.Context, *runtimeclient.GetTurnsRequest) ([]defs.Turn, error) {
+	return nil, c.read("visible turns")
+}
+
+func (c *panelReadClient) ListTurns(context.Context, *runtimeclient.ListTurnsRequest) (runtimeclient.ListTurnsResult, error) {
+	return runtimeclient.ListTurnsResult{}, c.read("turn list")
+}
+
+func (c *panelReadClient) GetContextUsage(context.Context, defs.ConversationID, defs.SessionID) (runtime.SessionContextUsage, error) {
+	return runtime.SessionContextUsage{}, c.read("context usage")
+}
+
+func (c *panelReadClient) GetSessionDetails(context.Context, defs.ConversationID, defs.SessionID) (conversation.SessionDetails, error) {
+	return conversation.SessionDetails{}, c.read("session details")
+}
+
+// TestPanelReadErrorsRetryIndependently 检查重试一项读取时不会清除另一项读取的失败。
+func TestPanelReadErrorsRetryIndependently(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		panel, cleared, retained string
+	}{
+		{panelTurns, "visible turns failed", "turn list failed"},
+		{panelContext, "context usage failed", "session details failed"},
+	} {
+		t.Run(tc.panel, func(t *testing.T) {
+			d := testDesktop()
+			d.ctx, d.preferences.Language = t.Context(), "en"
+			openIdleConversation(d, "")
+			tab := d.workspace.getRootSessionTab()
+			tab.items = []viewItem{{Item: &defs.Item{ID: "item", TurnID: "turn"}}}
+			win := &testUpdateWindow{updates: make(chan func(), 16)}
+			d.window, d.client = win, &panelReadClient{}
+			if tc.panel == panelTurns {
+				d.loadVisibleTurns(tab)
+				d.loadTurns(tab, true)
+			} else {
+				d.loadContext(tab, false)
+				d.loadContext(tab, true)
+			}
+			d.tasks.Wait()
+			win.dispatch()
+			view := ui.NewTester(func() {
+				d.applyAppearance()
+				d.panelBody(tab, tc.panel, "", func() {})
+			}, 520, 640)
+			defer view.Close()
+			if !view.HasText(tc.cleared) || !view.HasText(tc.retained) {
+				t.Fatalf("independent errors not shown: %q", view.Texts())
+			}
+			retry := func() {
+				t.Helper()
+				if err := view.Click(d.t("retry")); err != nil {
+					t.Fatal(err)
+				}
+				d.tasks.Wait()
+				win.dispatch()
+				view.Frame()
+			}
+			retry()
+			if view.HasText(tc.cleared) || !view.HasText(tc.retained) {
+				t.Fatalf("retry affected the wrong query: %q", view.Texts())
+			}
+			retry()
+			if view.HasText(tc.retained) || view.HasText(d.t("retry")) {
+				t.Fatalf("second query did not recover: %q", view.Texts())
+			}
+		})
+	}
+}
 
 // TestAgentPanelListInsets 验证首行紧接标题分隔线，选中行铺满面板宽度。
 func TestAgentPanelListInsets(t *testing.T) {
@@ -325,6 +411,41 @@ func TestAgentTreeBackgroundOrder(t *testing.T) {
 	}
 }
 
+// TestAgentTreeActionInset 检查桌面行尾操作留白与触控点击槽。
+func TestAgentTreeActionInset(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		name        string
+		touch       bool
+		side, inset float32
+	}{{"desktop", false, 20, 4}, {"touch", true, 44, 12}} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			d.mobilePlatform = &tc.touch
+			d.preferences.Style = "workbench"
+			tab := d.getSelectedSessionTab()
+			tab.sessionID = "external"
+			info := runtime.SessionRuntimeInfo{Session: defs.Session{ID: "external", TaskName: "External agent"}}
+			info.Session.External = new(defs.ExternalSession)
+			tt := ui.NewTester(func() {
+				d.applyAppearance()
+				ui.Column().Style(s.Width(s.Fill)).Children(func() {
+					d.agentTreeRow(tab, func() runtime.SessionRuntimeInfo { return info }, func() bool { return true })
+				})
+			}, 390, 150)
+			defer tt.Close()
+			row, foundRow := tt.Find("Session external")
+			button, foundButton := tt.Find(d.t("session.actions"))
+			if !foundRow || !foundButton || button.W != tc.side || button.H != tc.side || row.X+row.W-button.X-button.W != tc.inset {
+				t.Fatalf("会话行 %v，操作按钮 %v；期望按钮边长 %v、右距 %v", row, button, tc.side, tc.inset)
+			}
+			if !tc.touch && button.Y-row.Y != tc.inset {
+				t.Fatalf("桌面按钮上距应与右距一致：%v / %v", row, button)
+			}
+		})
+	}
+}
+
 // TestAgentTreeStateColumn 验证名称使用剩余宽度，长名称省略时仍给状态和用量留出完整空间。
 func TestAgentTreeStateColumn(t *testing.T) {
 	ui.TakeTurn(t)
@@ -383,12 +504,12 @@ func TestAgentTreeStateColumn(t *testing.T) {
 			// 3. 有状态时才在名称右侧的 16pt 状态位绘制图标。
 			model, found := tester.Find("sonnet")
 			rootUsage, hasUsage := tester.Find("↑1.2K ↓34")
-			if !found || !hasUsage || model.X != nameBoxes[0].X || model.Y <= nameBoxes[0].Y || model.Y+model.H/2 != rootUsage.Y+rootUsage.H/2 || model.X+model.W >= rootUsage.X || rootUsage.X+rootUsage.W != 280-8 {
+			if !found || !hasUsage || model.X != nameBoxes[0].X || model.Y <= nameBoxes[0].Y || model.Y+model.H/2 != rootUsage.Y+rootUsage.H/2 || model.X+model.W >= rootUsage.X || rootUsage.X+rootUsage.W != 280-12 {
 				t.Fatalf("model and usage are not aligned beneath the name: name %v, model %v, usage %v", nameBoxes[0], model, rootUsage)
 			}
 			name := nameBoxes[1]
 			token, ok := tester.Find(tokens)
-			if !ok || token.W+1 < tokenWidth || token.X+token.W != 280-8 || token.Y < name.Y+name.H {
+			if !ok || token.W+1 < tokenWidth || token.X+token.W != 280-12 || token.Y < name.Y+name.H {
 				t.Fatalf("title %+v, tokens %+v (need %.1f), panel width 280", name, token, tokenWidth)
 			}
 			x, y := int(name.X+name.W)+4, int(name.Y+name.H/2)-8
@@ -830,6 +951,67 @@ func TestAgentPanelScrollContinuity(t *testing.T) {
 				if r, ok := tt.Find("worker-10"); !ok || r != before {
 					t.Fatal(i, before, r)
 				}
+			}
+		})
+	}
+}
+
+// sessionLookupClient 允许按不同顺序交付两个 Session 查询结果。
+type sessionLookupClient struct {
+	openingPageClient
+	first, second <-chan struct{}
+	firstError    bool
+}
+
+func (c *sessionLookupClient) GetSessionByID(ctx context.Context, id defs.SessionID) (defs.Session, error) {
+	finish := c.second
+	if id == "first" {
+		finish = c.first
+	}
+	select {
+	case <-ctx.Done():
+		return defs.Session{}, ctx.Err()
+	case <-finish:
+	}
+	if id == "first" && c.firstError {
+		return defs.Session{}, fmt.Errorf("session lookup failed")
+	}
+	return defs.Session{ID: id, ConversationID: "conversation"}, nil
+}
+
+// TestOpenUnknownSessionKeepsLatestSelection 验证旧查询成功或失败都不会修改后点选中的 Session。
+func TestOpenUnknownSessionKeepsLatestSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		firstError bool
+	}{{"late success", false}, {"late error", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			openIdleConversation(d, "")
+			d.workspace.record.ID = "conversation"
+			d.ctx = t.Context()
+			first, second := make(chan struct{}), make(chan struct{})
+			win := &testUpdateWindow{updates: make(chan func(), 16)}
+			d.window = win
+			d.client = &sessionLookupClient{first: first, second: second, firstError: tc.firstError}
+			pane := d.workspace.selectedPane
+			d.openSession(d.workspace, pane, "first")
+			d.openSession(d.workspace, pane, "second")
+			close(second)
+			select {
+			case update := <-win.updates:
+				update()
+			case <-time.After(time.Second):
+				t.Fatal("second lookup did not complete")
+			}
+			if got := d.workspace.lastSessionTab.sessionID; got != "second" {
+				t.Fatalf("selected %s after second lookup", got)
+			}
+			close(first)
+			d.tasks.Wait()
+			win.dispatch()
+			if got := d.workspace.lastSessionTab.sessionID; got != "second" || len(d.pendingToasts) != 0 {
+				t.Fatalf("late reply changed selection or surfaced an error: %s, %+v", got, d.pendingToasts)
 			}
 		})
 	}

@@ -439,6 +439,8 @@ import SwiftUI
             record("本轮已中断", details: nil, icon: "stop.circle")
         case .unknown(let kind, _):
             record("未识别的记录", details: kind, icon: "questionmark.circle")
+        case .agentChange:
+            record("未识别的记录", details: view.item.kind.rawValue, icon: "questionmark.circle")
         default: EmptyView()
         }
     }

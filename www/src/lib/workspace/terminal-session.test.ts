@@ -147,7 +147,7 @@ function emitOutput(
   connection.emit({
     method: "terminal/output",
     params: {
-      terminal_id: "t9",
+      terminal_id: output.terminal_id ?? "t9",
       data: encode(output.text),
       next_cursor: output.next_cursor ?? 0,
       truncated: output.truncated ?? false,
@@ -290,14 +290,23 @@ test("appearance updates every open terminal without restarting or losing output
         params: { terminal_id: "t1", data: encode("kept output") },
       })
     }
-    for (const terminal of [
-      { fontSize: 18, lineHeight: 1.4, letterSpacing: 1, padding: 16 },
-      defaultAppearance.terminal,
+    for (const { terminal, fontSize, lineHeight } of [
+      {
+        terminal: {
+          fontSize: 18,
+          lineHeight: 1.4,
+          letterSpacing: 1,
+          padding: 16,
+        },
+        fontSize: 18,
+        lineHeight: 1.4,
+      },
+      { terminal: defaultAppearance.terminal, fontSize: 13, lineHeight: 1.1 },
     ]) {
       $appearance.set({ ...$appearance.get(), terminal })
       for (const { session, connection } of sessions) {
-        assert.equal(session.terminal.options.fontSize, terminal.fontSize)
-        assert.equal(session.terminal.options.lineHeight, terminal.lineHeight)
+        assert.equal(session.terminal.options.fontSize, fontSize)
+        assert.equal(session.terminal.options.lineHeight, lineHeight)
         assert.equal(
           session.terminal.options.letterSpacing,
           terminal.letterSpacing
@@ -851,3 +860,82 @@ test("close ends a terminal that is still being attached", async () => {
     assert.equal(connection.listenerCount, 0, each.name)
   }
 })
+
+for (const scenario of [
+  "quiet",
+  "no output",
+  "continuous output",
+  "disconnect",
+  "close",
+] as const) {
+  test(`terminal install prefill: ${scenario}`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+    const { session, connection } = createSession()
+    if (scenario !== "close") t.after(() => session.release())
+    const open = session.start()
+    session.prefill("echo 安装")
+    await open
+    await settle()
+    const inputs = () =>
+      connection.notifications
+        .filter(({ method }) => method === "terminal/input")
+        .map(({ params }) => params)
+    const output = () =>
+      emitOutput(connection, { terminal_id: "t1", text: "prompt" })
+    assert.deepEqual(inputs(), [])
+    if (scenario === "quiet") {
+      output()
+      t.mock.timers.tick(250)
+      output()
+      t.mock.timers.tick(299)
+    } else if (scenario === "continuous output") {
+      for (let i = 0; i < 12; i++) {
+        output()
+        t.mock.timers.tick(250 - Number(i === 11))
+      }
+    } else if (scenario === "disconnect") {
+      output()
+      connection.$state.set("reconnecting")
+      connection.$state.set("connected")
+      await settle()
+      t.mock.timers.tick(2999)
+    } else if (scenario === "close") {
+      output()
+      await session.close()
+      t.mock.timers.tick(2999)
+    } else t.mock.timers.tick(2999)
+    assert.deepEqual(inputs(), [])
+    t.mock.timers.tick(1)
+    const expected =
+      scenario === "close" || scenario === "disconnect"
+        ? []
+        : [{ terminal_id: "t1", data: encode("echo 安装") }]
+    assert.deepEqual(inputs(), expected)
+    if (scenario !== "close") output()
+    t.mock.timers.tick(3000)
+    assert.deepEqual(inputs(), expected)
+  })
+}
+
+for (const userInput of [false, true]) {
+  test(`terminal prefill ignores automatic replies but cancels for user input: ${userInput}`, async (t) => {
+    const { session, connection } = createSession()
+    t.after(() => session.release())
+    const opening = session.start()
+    session.prefill("echo 安装")
+    await opening
+    const inputs = () =>
+      connection.notifications
+        .filter(({ method }) => method === "terminal/input")
+        .map(({ params }) => params)
+    // 设备状态查询：xterm 通过 onData 回答，没有用户输入事件。
+    emitOutput(connection, { terminal_id: "t1", text: "\x1b[5n" })
+    await new Promise<void>((resolve) => session.terminal.write("", resolve))
+    assert.deepEqual(inputs(), [{ terminal_id: "t1", data: encode("\x1b[0n") }])
+    if (userInput) session.sendUserText("ls")
+    await new Promise((resolve) => setTimeout(resolve, 325))
+    assert.deepEqual(inputs().slice(1), [
+      { terminal_id: "t1", data: encode(userInput ? "ls" : "echo 安装") },
+    ])
+  })
+}

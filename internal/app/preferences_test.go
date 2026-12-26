@@ -114,6 +114,34 @@ func TestAppearancePreferences(t *testing.T) {
 	}
 }
 
+// TestTerminalFontSizePreferences 检查终端字号与正文、代码的范围分别生效。
+func TestTerminalFontSizePreferences(t *testing.T) {
+	for _, tc := range []struct {
+		name, prefs          string
+		body, code, terminal int
+	}{
+		{"default", `{}`, 0, 0, 0},
+		{"custom", `{"body_font_size":8,"code_font_size":8,"terminal_font_size":8}`, 10, 10, 8},
+		{"below minimum", `{"terminal_font_size":1}`, 0, 0, 4},
+		{"above maximum", `{"terminal_font_size":30}`, 0, 0, 24},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. 加载显式设置并比较各项字号。
+			path := filepath.Join(t.TempDir(), "preferences.json")
+			if err := os.WriteFile(path, []byte(tc.prefs), 0600); err != nil {
+				t.Fatal(err)
+			}
+			d := Desktop{preferencesPath: path}
+			if err := d.loadPreferences(); err != nil {
+				t.Fatal(err)
+			}
+			if p := d.preferences; p.BodyFontSize != tc.body || p.CodeFontSize != tc.code || p.TerminalFontSize != tc.terminal {
+				t.Fatalf("字号：正文 %d，代码 %d，终端 %d", p.BodyFontSize, p.CodeFontSize, p.TerminalFontSize)
+			}
+		})
+	}
+}
+
 // TestProcessAggregationPreferences 检查旧文件和局部设置继承默认值，显式选择能保存并重载。
 func TestProcessAggregationPreferences(t *testing.T) {
 	for _, tt := range []struct {
@@ -282,6 +310,7 @@ func TestConversationLayoutPreferences(t *testing.T) {
 		right := conversation.layout.second
 		terminal := addTerminalTab(original, "pty-"+tc.server, terminalExited)
 		conversation.splitTab(terminal, right, right, tc.inner)
+		conversation.openRemoteDesktop(right, "remote-"+tc.server)
 		conversation.layout.ratio, conversation.layout.second.ratio = 38, 62
 		if !tc.terminalSelection {
 			original.openSessionTab(conversation, left, "another-"+defs.SessionID(tc.server))
@@ -316,6 +345,10 @@ func TestConversationLayoutPreferences(t *testing.T) {
 			if !ok || terminal.terminalID != "pty-"+tc.server || terminal.receivedCursor != 0 || terminal.phase != terminalReconnecting || terminal.directory != "/work/repo" || terminal.executorID != "local" {
 				t.Fatalf("终端描述恢复错误：%+v", terminal)
 			}
+			remote, ok := conversation.layout.second.first.getSelectedTab().(*remoteDesktopTab)
+			if !ok || remote.executorID != "remote-"+tc.server || remote.attached {
+				t.Fatalf("桌面标签恢复错误：%+v", remote)
+			}
 			root := conversation.getRootSessionTab()
 			if root.composer.draft != nil {
 				t.Fatal("草稿不应跨进程恢复")
@@ -324,7 +357,7 @@ func TestConversationLayoutPreferences(t *testing.T) {
 				t.Fatal("左组没有恢复原选中项")
 			}
 			tester := ui.NewTester(d.view, 1440, 900)
-			if !tester.HasText("review-"+tc.server) || !tester.HasText("repo") || !tester.HasText(d.t("terminal.close")) || tester.HasText("pending") {
+			if !tester.HasText("review-"+tc.server) || !tester.HasText("repo") || !tester.HasText(d.t("terminal.close")) || !tester.HasText(d.t("desktop.title")+"@"+remote.executorID) || tester.HasText("pending") {
 				t.Fatal(tester.Texts())
 			}
 			d.closeSessionTab(root)
@@ -418,5 +451,26 @@ func TestAppPreferences(t *testing.T) {
 				t.Fatal("移动端控件未使用触控尺寸")
 			}
 		})
+	}
+}
+
+func TestGeneralPreferencesRollBackFailedSave(t *testing.T) {
+	ui.TakeTurn(t)
+	d := testDesktop()
+	d.page = "general"
+	d.preferencesPath = filepath.Join(t.TempDir(), "prefs.json")
+	d.preferences.Theme = "light"
+	tt := ui.NewTester(d.view, 1280, 950)
+	defer tt.Close()
+	tt.SetLocale("zh-Hans")
+	d.preferencesBroken = true
+	if err := tt.Click(d.t("light")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click(d.t("dark")); err != nil {
+		t.Fatal(err)
+	}
+	if d.preferences.Theme != "light" || !tt.HasText(d.t("preferences.were.not.saved")) {
+		t.Fatalf("failed preference persisted in UI: %q %v", d.preferences.Theme, tt.Texts())
 	}
 }

@@ -1,22 +1,43 @@
 package app
 
 import (
+	"slices"
+
 	"github.com/VaalaCat/mygo-kit"
 	s "github.com/VaalaCat/mygo/style"
 	"github.com/VaalaCat/mygo/ui"
+	"github.com/VaalaCat/openvaala/pkg/defs"
 )
 
 // touchWorkspaceHeader 顶栏只保留导航、当前阅读位置与工作区入口。
-func (d *Desktop) touchWorkspaceHeader(host string, tabsOpen, settingsOpen *ui.Signal[bool]) {
+func (d *Desktop) touchWorkspaceHeader(host string, tabsOpen, settingsOpen, serversOpen *ui.Signal[bool]) {
+	// 1. 导航操作之后追加服务器入口，设置页和对话页共用该操作。
+	appendServerStatus := func(opt *kit.NavBarOpt) {
+		if d.serverConnection.isDisconnected() {
+			opt.Trailing = append(opt.Trailing, kit.IconAction{Icon: kit.IconTriangleAlert, Label: d.t("server.switch.menu"), OnClick: func() { serversOpen.Set(true) }, Active: serversOpen.Get})
+		}
+	}
 	ws := &d.preferences.Workspace
 	if d.page != "" {
-
 		ui.Dynamic(func() {
 			d.settingsChanged.Get()
 			d.settingsDraftChanged.Get()
 			d.connectionChanged.Get()
-			opt := kit.NavBarOpt{Title: d.getSettingsPageTitle(d.page), Leading: &kit.IconAction{Icon: kit.IconChevronLeft, Label: d.t("settings.back"), OnClick: func() { d.navigate("") }}, OnTitleClick: func() { settingsOpen.Set(true) }}
+			opt := kit.NavBarOpt{Title: d.settingsContentTitle(), Leading: &kit.IconAction{Icon: kit.IconChevronLeft, Label: d.t("settings.back"), OnClick: d.backFromSettings}, OnTitleClick: func() { settingsOpen.Set(true) }}
+			if d.isSettingsDetail() {
+				opt.OnTitleClick = nil
+			}
+			if d.page == "executors" {
+				opt.Title = d.executorSettingsTitle()
+				if d.executorDraft != nil {
+					opt.OnTitleClick = nil
+					if d.executorDraft.Kind == defs.ExecutorKindEnvd && d.executorDraft.EditingID != "" {
+						opt.Subtitle = d.envdStatusLabel(d.getEnvdStatus(d.executorDraft.EditingID))
+					}
+				}
+			}
 			d.settingsActionsView(&opt)
+			appendServerStatus(&opt)
 			kit.NavBar(opt)
 		})
 
@@ -26,22 +47,36 @@ func (d *Desktop) touchWorkspaceHeader(host string, tabsOpen, settingsOpen *ui.S
 	if !ws.IsNarrow() {
 		sidebarIcon = kit.IconPanelLeft
 	}
-	w := d.workspace
+	// 2. 标题跟随当前显示的阅读目标。
+	w, opening := d.workspace, d.getVisibleConversationOpening()
 	title := "OpenVaala"
-	if w.record.ID != "" {
+	if opening != nil {
+		title = conversationTitle(opening.tab.workspace.record)
+	} else if w.record.ID != "" {
 		title = conversationTitle(w.record)
 	}
-	count := 0
-	for pane := range w.layout.leaves {
-		count += len(pane.tabs)
+	countTabs := func() int {
+		w.tabListChanged.Get()
+		count := 0
+		for pane := range w.layout.leaves {
+			count += len(pane.tabs)
+		}
+		return count
 	}
 
-	opt := kit.NavBarOpt{Title: title, Subtitle: host, Leading: &kit.IconAction{Icon: sidebarIcon, Label: d.t("toggle.sidebar"), OnClick: ws.ToggleSidebar}, Trailing: []kit.IconAction{{Count: func() int { return count }, Label: d.t("mobile.tabs"), OnClick: func() { tabsOpen.Set(true) }}, {Icon: kit.IconEllipsis, Label: d.t("toggle.right.dock"), OnClick: func() { ws.ToggleDock(&ws.Right) }}}}
-	if tab, ok := w.selectedPane.getSelectedTab().(*browserTab); ok {
-		d.browserToolbarContent(w.selectedPane, tab, true, &opt)
-	} else {
-		kit.NavBar(opt)
+	opt := kit.NavBarOpt{Title: title, Subtitle: host, Leading: &kit.IconAction{Icon: sidebarIcon, Label: d.t("toggle.sidebar"), OnClick: ws.ToggleSidebar}, Trailing: []kit.IconAction{{Count: countTabs, Size: kit.IconButtonNav, Label: d.t("mobile.tabs"), OnClick: func() { tabsOpen.Set(true) }}, {Icon: kit.IconEllipsis, Label: d.t("toggle.right.dock"), OnClick: func() { ws.ToggleDock(&ws.Right) }}}}
+	appendServerStatus(&opt)
+	if opening == nil {
+		switch tab := w.selectedPane.getSelectedTab().(type) {
+		case *browserTab:
+			d.browserToolbarContent(w.selectedPane, tab, true, &opt)
+			return
+		case *remoteDesktopTab:
+			d.remoteDesktopToolbar(tab, true, &opt)
+			return
+		}
 	}
+	kit.NavBar(opt)
 }
 
 // touchNavigationSheets 面板跟随导航区域存活，页面或工作区改变时收起。
@@ -59,26 +94,71 @@ func (d *Desktop) touchNavigationSheets(tabsOpen, settingsOpen *ui.Signal[bool])
 		kit.SheetItem(kit.ListRowOpt{Title: d.t("server.manage"), Icon: kit.IconServer}).OnClick(func() { settingsOpen.Set(false); d.openServersDialog() })
 	})
 	kit.BottomSheet(tabsOpen, d.t("mobile.tabs"), func() {
-		ui.Dynamic(func() {
-			d.navigationChanged.Get()
-			w := d.workspace
+		// 1. 按标签对象更新列表，关闭回调按对象查找最新下标。
+		type tabSheetRow struct {
+			tab                               desktopTab
+			pane                              *desktopPane
+			title, suffix, description, close string
+			icon                              *ui.SVG
+			selected                          bool
+		}
+		w := d.workspace
+		ui.For(func() []tabSheetRow {
 			w.tabListChanged.Get()
+			w.sessionInfosChanged.Get()
+			w.getRootSessionTab().optionsChanged.Get()
 			d.filesChanged.Get()
 			d.terminalChanged.Get()
-
+			var rows []tabSheetRow
 			for pane := range w.layout.leaves {
-				for _, tab := range d.getPaneTabs(w, pane, false) {
-					row := kit.ListRowOpt{Title: tab.Title, TitleSuffix: tab.TitleSuffix, Description: tab.DirtyLabel, Icon: tab.Icon, Selected: pane == w.selectedPane && tab.Selected}
-					if tab.CloseLabel != "" {
-						row.Buttons = []kit.IconAction{{Icon: kit.IconX, Label: tab.CloseLabel, OnClick: tab.OnClose}}
-					}
-					kit.SheetItem(row).OnClick(func() { tabsOpen.Set(false); tab.OnClick() })
+				for i, tab := range d.getPaneTabs(w, pane, false) {
+					rows = append(rows, tabSheetRow{pane.tabs[i], pane, tab.Title, tab.TitleSuffix, tab.DirtyLabel, tab.CloseLabel, tab.Icon, pane == w.selectedPane && tab.Selected})
 				}
 			}
-			kit.SheetSeparator()
-			kit.SheetItem(kit.ListRowOpt{Icon: kit.IconPlus, Title: d.t("new.conversation")}).OnClick(func() { tabsOpen.Set(false); d.startNewConversation() })
-			for _, action := range d.getPaneActions(w, w.selectedPane) {
-				kit.SheetItem(kit.ListRowOpt{Icon: action.Icon, Title: action.Title}).OnClick(func() { tabsOpen.Set(false); action.OnSelect() })
+			return rows
+		}, func(row tabSheetRow) desktopTab { return row.tab }, func(tab tabSheetRow) {
+			row := kit.ListRowOpt{Title: tab.title, TitleSuffix: tab.suffix, Description: tab.description, Icon: tab.icon, Selected: tab.selected}
+			if tab.close != "" {
+				row.Buttons = []kit.IconAction{{Icon: kit.IconX, Label: tab.close, OnClick: func() {
+					if i := slices.Index(tab.pane.tabs, tab.tab); i >= 0 {
+						d.closePaneTab(w, tab.pane, i)
+					}
+				}}}
+			}
+			item := kit.SheetItem(row).OnClick(func() {
+				if i := slices.Index(tab.pane.tabs, tab.tab); i >= 0 {
+					tabsOpen.Set(false)
+					w.selectTab(tab.pane, i)
+				}
+			})
+			if tab.close != "" {
+				item.Style(kit.SheetRowTransition())
+			}
+		})
+		// 2. 新建操作跟随选中的分栏和工作位置。
+		kit.SheetSeparator()
+		kit.SheetItem(kit.ListRowOpt{Icon: kit.IconPlus, Title: d.t("new.conversation")}).OnClick(func() { tabsOpen.Set(false); d.startNewConversation() })
+		keys := ui.NewMemoFunc(func() paneActionKey {
+			w.tabListChanged.Get()
+			w.getRootSessionTab().optionsChanged.Get()
+			d.connectionChanged.Get()
+			return d.getPaneActionKey(w, w.selectedPane)
+		}, paneActionKey.isEqual)
+		ui.Dynamic(func() {
+			for _, action := range d.getPaneActions(w, keys.Get()) {
+				opt := kit.ListRowOpt{Icon: action.Icon, Title: action.Title}
+				if action.Value != "" {
+					opt.Trailing = func() { kit.RowDescription(action.Value) }
+				}
+				row := kit.SheetItem(opt)
+				if len(action.Children) != 0 {
+					for i, child := range action.Children {
+						action.Children[i].OnSelect = func() { tabsOpen.Set(false); child.OnSelect() }
+					}
+					kit.MenuButton(row, action.Children)
+					continue
+				}
+				row.OnClick(func() { tabsOpen.Set(false); action.OnSelect() })
 			}
 		})
 	})
@@ -112,7 +192,7 @@ func (d *Desktop) touchWelcome(tab *sessionTab) {
 				icon *ui.SVG
 			}{{"mobile.explain", kit.IconBookOpen}, {"mobile.review", kit.IconBranch}, {"mobile.tests", kit.IconWrench}} {
 				text := d.t(suggestion.key)
-				ui.ButtonBase().Label(text).Style(s.Height(t.Space(10)), s.Radius(t.Metrics.Radius), s.Padding(0, t.Space(3)), s.Gap(t.Space(3)), s.Align(s.Center), s.Justify(s.Start), s.Pressed(s.Background(t.Colors.Active))).OnClick(func() {
+				ui.ButtonBase().Label(text).Style(s.Height(t.Space(10)), s.Radius(t.Metrics.Radius), s.Padding(0, t.Space(3)), s.Gap(t.Space(2)), s.Align(s.Center), s.Justify(s.Start), s.Pressed(s.Background(t.Colors.Active))).OnClick(func() {
 					tab.composer.draft.setText(text)
 					tab.composer.composerHandle.Focus()
 					tab.composer.draft.draftChanged.Notify()

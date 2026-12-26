@@ -7,24 +7,28 @@ usage() {
   cat <<'EOF'
 用法: script/build-desktop.sh [选项]
 
-从当前工作区为 macOS 和 Linux 打包 OpenVaala App，包含原生界面、WebView 和完整 CLI。
-默认构建 macOS Universal、Linux amd64 和 arm64；不会上传或发布。
+从当前工作区为 macOS、Linux 和 Windows 打包 OpenVaala App，包含原生界面、WebView 和完整 CLI。
+默认构建 macOS Universal、Linux 和 Windows 的 amd64、arm64；不会上传或发布。
 
-  --platform LIST   逗号分隔的目标（默认: darwin/universal,linux/amd64,linux/arm64）
+  --platform LIST   逗号分隔的目标（默认: darwin/universal,linux/amd64,linux/arm64,
+                    windows/amd64,windows/arm64）
   --output DIR      产物目录（默认: dist/desktop）
   --skip-frontend   沿用已经构建的 www/out/web；缺失时返回错误
   --debug           保留开发检查功能；不可作为正式发行包
   --skip-dmg        跳过 macOS DMG；非 macOS 主机会自动跳过
   --skip-notarize   跳过 macOS 公证
+  --skip-installer  跳过 Windows 的 NSIS 安装包，只构建可执行文件及归档
   -h, --help        显示帮助
 
 例子:
   script/build-desktop.sh
   script/build-desktop.sh --platform linux/amd64 --skip-frontend
   script/build-desktop.sh --platform darwin/universal --skip-notarize
+  script/build-desktop.sh --platform windows/amd64,windows/arm64
 
 直接运行 openvaala 或 openvaala app 默认打开原生界面；openvaala app --webview 打开 WebView。
 Linux 的原生界面需要 GTK 4.14 或更高版本；WebView 还需要 WebKitGTK 6.0。
+Windows 安装包需要 NSIS（makensis）；非 Windows 主机找不到时只生成 OpenVaala.exe。
 正式构建禁用 native inspector；不包含 e2e automation。
 macOS 的签名、公证和 DMG 需要对应系统工具及凭据。
 在 Linux 构建 macOS 时仍生成 .app；DMG、签名和实机验证分别说明。
@@ -40,12 +44,13 @@ fail() {
 
 # 1. 读取目标、输出目录和构建模式。
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-platforms='darwin/universal,linux/amd64,linux/arm64'
+platforms='darwin/universal,linux/amd64,linux/arm64,windows/amd64,windows/arm64'
 output_dir="$repo_root/dist/desktop"
 skip_frontend=false
 debug=false
 skip_dmg=false
 skip_notarize=false
+skip_installer=false
 while (($#)); do
   case "$1" in
     --platform|--output)
@@ -60,6 +65,7 @@ while (($#)); do
     --debug) debug=true; shift ;;
     --skip-dmg) skip_dmg=true; shift ;;
     --skip-notarize) skip_notarize=true; shift ;;
+    --skip-installer) skip_installer=true; shift ;;
     -h|--help) usage; exit 0 ;;
     *) fail "未知参数: $1（使用 --help 查看帮助）" ;;
   esac
@@ -70,7 +76,7 @@ command -v go >/dev/null || fail '找不到 go 命令'
 IFS=, read -r -a targets <<< "$platforms"
 for target in "${targets[@]}"; do
   case "$target" in
-    darwin/universal|darwin/amd64|darwin/arm64|linux/amd64|linux/arm64) ;;
+    darwin/universal|darwin/amd64|darwin/arm64|linux/amd64|linux/arm64|windows/amd64|windows/arm64) ;;
     *) fail "不支持的桌面目标: $target" ;;
   esac
 done
@@ -104,15 +110,29 @@ if "$debug"; then
 else
   export MYGO_INSPECTOR=0
 fi
-if [[ "$(go env GOHOSTOS)" != darwin ]]; then
+if [[ ",$platforms," == *,darwin/* && "$(go env GOHOSTOS)" != darwin ]]; then
   skip_dmg=true
   skip_notarize=true
   printf '当前主机不是 macOS：生成 .app，但不生成 DMG、不签名或公证。\n'
 fi
+if [[ ",$platforms," == *,windows/* && "$(go env GOHOSTOS)" != windows ]] && ! "$skip_installer" && ! command -v makensis >/dev/null; then
+  skip_installer=true
+  printf '找不到 makensis：生成 OpenVaala.exe，但不生成 Windows 安装包。\n'
+fi
 if "$skip_dmg"; then args+=(-skip-dmg); fi
 if "$skip_notarize"; then args+=(-skip-notarize); fi
+if "$skip_installer"; then args+=(-skip-installer); fi
 CGO_ENABLED=0 go run "github.com/VaalaCat/mygo/cmd/mygo" "${args[@]}"
 
-# 6. 列出实际构建位置，不将交叉编译计为目标系统实机验收。
+# 6. 检查每个请求的 Windows 安装包，再列出实际构建位置。
+if ! "$skip_installer"; then
+  for target in "${targets[@]}"; do
+    if [[ "$target" == windows/* ]]; then
+      arch=${target#windows/}
+      installer="$output_dir/windows-$arch/openvaala-setup-$app_version-$arch.exe"
+      [[ -s "$installer" ]] || fail "缺少 Windows 安装包: $installer（请安装 NSIS 或指定 --skip-installer）"
+    fi
+  done
+fi
 printf '构建产物: %s\n' "$output_dir"
 printf '平台实机验收由使用者安排；请分别核对构建、签名与运行状态。\n'

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/VaalaCat/openvaala/internal/envdlink"
+
 	"github.com/VaalaCat/openvaala/pkg/agent"
 	"github.com/VaalaCat/openvaala/pkg/agent/agent_context"
 	"github.com/VaalaCat/openvaala/pkg/conversation"
@@ -106,6 +108,7 @@ type SetClientExecutorRequest struct {
 // Definitions 是从配置加载出的整份定义，reload 时整份换掉；构造后只读。
 type Definitions struct {
 	defaultAgentName string
+	EnvdConfigs      []envdlink.EnvdConnectionConfig
 	Agents           []*agent.AgentDefinition
 	Models           []*defs.ModelDefinition
 	// MCPServers 是全部 MCP server 定义，含插件带来的。
@@ -458,6 +461,7 @@ func (*optionsProbeRequested) isRuntimeRequest() {}
 // definitionsChangeRequested 由 SetDefinitions 触发：事件循环换上新定义，回复运行表里全部对话（含正在退出的）的列表，
 // 由 SetDefinitions 逐个更新对话。
 type definitionsChangeRequested struct {
+	envdConfigs []envdlink.EnvdConnectionConfig
 	definitions *runtimeDefinitions
 	reply       chan []*runtimeConversation
 }
@@ -536,6 +540,13 @@ type runtimeDefinitions struct {
 	modelsByRef map[defs.ModelRef]*defs.ModelDefinition
 	// agentDefaultModels 是 Agent 名到该 Agent 默认模型的索引；ListModels 用它返回默认模型，Session 没选模型时也用它找模型。
 	agentDefaultModels map[string]defs.ModelRef
+}
+
+// PublishedDefinitions 保存一次已发布定义和需要装配的对话。
+type PublishedDefinitions struct {
+	runtime       *runtimeImpl
+	definitions   *runtimeDefinitions
+	conversations []*runtimeConversation
 }
 
 // unsavedConversationStore 是一个没保存的对话的内存库和用它构造的 DAO。
@@ -737,18 +748,8 @@ type SessionContextUsage struct {
 
 // ── Runtime 终端常量 ──
 
-const (
-	// terminalShellCommand 是终端里运行的命令（经 bash -c，本机和 SSH 相同）：先保证 HOME 有值（没有时取当前用户的主目录，再退到 /tmp），
-	// 再按 $SHELL、fish、zsh、bash、sh、mksh 的顺序选第一个能找到的 shell，以登录 shell 的方式替换当前进程；都找不到时退出码为 127。
-	terminalShellCommand = `if [ -z "$HOME" ]; then HOME=$(cd ~ 2>/dev/null && pwd); fi; [ -n "$HOME" ] || HOME=/tmp; export HOME
-for shell in "$SHELL" fish zsh bash sh mksh; do
-  shell_path=$(command -v "$shell" 2>/dev/null) && [ -x "$shell_path" ] && exec "$shell_path" -l
-done
-echo "no usable shell found" >&2
-exit 127`
-	// terminalStopTimeout 是删除对话时结束一个终端的等待上限。
-	terminalStopTimeout = 5 * time.Second
-)
+// terminalStopTimeout 是删除对话时结束一个终端的等待上限。
+const terminalStopTimeout = 5 * time.Second
 
 // ── Runtime 模型目录 ──
 
@@ -1146,6 +1147,16 @@ type BrowserElementInfo struct {
 	ViewportWidth int `json:"viewport_width"`
 	// ViewportHeight 是页面视口高度。
 	ViewportHeight int `json:"viewport_height"`
+}
+
+// ── Desktop 接入 ──
+
+// AttachDesktopParams 指定要看哪个 Executor 的桌面。
+type AttachDesktopParams struct {
+	// ExecutorID 为空时用 local。
+	ExecutorID string `json:"executor_id"`
+	// ProtocolVersion 是客户端使用的 GDS1 版本。
+	ProtocolVersion uint32 `json:"protocol_version"`
 }
 
 // ── Runtime 浏览器接入事件 ──

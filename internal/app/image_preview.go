@@ -21,12 +21,45 @@ type conversationImage struct {
 	offset     int
 }
 
+type imagePreviewAnchorKey struct {
+	tab   *sessionTab
+	image conversationImage
+}
+
+// registerImagePreviewAnchor 记录已挂载的图片缩略图。
+func (d *Desktop) registerImagePreviewAnchor(tab *sessionTab, image conversationImage, element ui.Element, cover bool) {
+	// 1. 登记可作为触控动画落点的图片，卸载时移除。
+	t := kit.GetTheme()
+	if !t.Touch {
+		return
+	}
+	key := imagePreviewAnchorKey{tab, image}
+	if d.imagePreviewAnchors == nil {
+		d.imagePreviewAnchors = make(map[imagePreviewAnchorKey]map[ui.Element]kit.ImagePreviewAnchor)
+	}
+	anchors := d.imagePreviewAnchors[key]
+	if anchors == nil {
+		anchors = make(map[ui.Element]kit.ImagePreviewAnchor)
+		d.imagePreviewAnchors[key] = anchors
+	}
+	anchors[element] = kit.NewImagePreviewAnchor(element, cover, func() bool {
+		d.dialogsChanged.Get()
+		return d.imagePreviewOpen && d.imagePreviewTab == tab && image == d.imagePreviewImages[d.imagePreviewIndex]
+	})
+	ui.OnCleanup(func() {
+		delete(anchors, element)
+		if len(anchors) == 0 {
+			delete(d.imagePreviewAnchors, key)
+		}
+	})
+}
+
 // openImagePreview 保存已加载图片的顺序和缩略图的位置。
-func (d *Desktop) openImagePreview(tab *sessionTab, image conversationImage, inConversation bool) {
+func (d *Desktop) openImagePreview(tab *sessionTab, image conversationImage, inConversation bool, thumbnail ui.Element) {
 	// 1. 从当前消息读出顺序，草稿等独立入口只显示选中的图片。
 	images, index := []conversationImage{image}, 0
 	if inConversation {
-		rows, results := buildMessageRows(tab.items, tab.historyPageSeams, d.preferences.ProcessAggregation)
+		rows, results := buildMessageRows(tab.items, tab.historyPageSeams, d.preferences.ProcessAggregation, tab.itemCursor != 0)
 		loaded := getConversationImages(rows, tab.items, results)
 		if found := slices.IndexFunc(loaded, func(candidate conversationImage) bool {
 			if image.attachment != nil {
@@ -39,6 +72,7 @@ func (d *Desktop) openImagePreview(tab *sessionTab, image conversationImage, inC
 	}
 	d.imagePreviewImages, d.imagePreviewIndex, d.imagePreviewOpen = images, index, true
 	d.imagePreviewTab = tab
+	d.imagePreviewThumbnail = thumbnail
 	d.imagePreviewState = kit.ImagePreviewState{}
 	d.dialogsChanged.Notify()
 }
@@ -53,17 +87,18 @@ func (d *Desktop) imagePreviewView() {
 			d.imagePreviewOpen = false
 			d.imagePreviewImages = nil
 			d.imagePreviewTab = nil
+			d.imagePreviewThumbnail = ui.Element{}
 			d.dialogsChanged.Notify()
 		}
 	})
 
 	index := ui.NewMemo(func() int { d.dialogsChanged.Get(); return d.imagePreviewIndex })
-	resource := func() kit.ImageResource {
+	resourceAt := func(i int) kit.ImageResource {
 		// 1. 保留图片标题、缩放与原有关闭操作。
-		if len(d.imagePreviewImages) == 0 {
+		if i < 0 || i >= len(d.imagePreviewImages) {
 			return kit.ImageResource{}
 		}
-		image := d.imagePreviewImages[index.Get()]
+		image := d.imagePreviewImages[i]
 		title := strings.TrimSpace(image.alt)
 		if title == "" {
 			if address, err := url.Parse(image.source); err == nil && address.Scheme != "data" && !strings.HasSuffix(address.Path, "/") && address.Path != "" {
@@ -72,6 +107,27 @@ func (d *Desktop) imagePreviewView() {
 		}
 		return d.getImageResource(d.imagePreviewTab, image.source, title)
 	}
+	if kit.GetTheme().Touch {
+		kit.MobileImagePreview(open, kit.MobileImagePreviewOpt{
+			Page: index.Get, Count: func() int { d.dialogsChanged.Get(); return len(d.imagePreviewImages) },
+			SelectPage: func(i int) { d.imagePreviewIndex = i; d.dialogsChanged.Notify() },
+			Image:      resourceAt,
+			Anchor: func(i int) kit.ImagePreviewAnchor {
+				anchors := d.imagePreviewAnchors[imagePreviewAnchorKey{d.imagePreviewTab, d.imagePreviewImages[i]}]
+				if anchor, ok := anchors[d.imagePreviewThumbnail]; ok && !anchor.Element.Shown().Empty() {
+					return anchor
+				}
+				for _, anchor := range anchors {
+					if !anchor.Element.Shown().Empty() {
+						return anchor
+					}
+				}
+				return kit.ImagePreviewAnchor{}
+			},
+		})
+		return
+	}
+	resource := func() kit.ImageResource { return resourceAt(index.Get()) }
 	// 2. 保持弹窗与缩放状态，只在切图时替换图片内容。
 	move := func(delta int) {
 		if target := d.imagePreviewIndex + delta; target >= 0 && target < len(d.imagePreviewImages) {

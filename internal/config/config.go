@@ -12,11 +12,14 @@ import (
 	"maps"
 	"net/url"
 	"os"
+	posixpath "path"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/VaalaCat/openvaala/internal/envdlink"
 
 	"github.com/VaalaCat/llmkit"
 	"github.com/VaalaCat/openvaala/pkg/agent"
@@ -28,7 +31,8 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/prompt"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/skill"
-	"github.com/VaalaCat/openvaala/pkg/world"
+	"github.com/VaalaCat/openvaala/pkg/workspace"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/spf13/pflag"
@@ -88,6 +92,8 @@ type Config struct {
 		WorkspaceDirectory string `mapstructure:"workspace_directory" yaml:"workspace_directory"`
 		// ConversationIdleTimeout 是已保存的对话没有订阅者、也没有 Turn 或后台命令在跑后，等多久停止运行实例；0 表示不停止。
 		ConversationIdleTimeout time.Duration `mapstructure:"conversation_idle_timeout" yaml:"conversation_idle_timeout" default:"30m"`
+		// Desktop 是 local Executor 的桌面连接参数；加载后 vnc_address 没写时为 nil。
+		Desktop *defs.DesktopConfig `mapstructure:"desktop" yaml:"desktop"`
 	} `mapstructure:"server" yaml:"server"`
 	Client *struct {
 		// URL 是客户端命令（TUI、acp、app-server、codex）连接的 Runtime Server；为空时用本机 serve，没在跑就拉起。
@@ -345,6 +351,14 @@ func LoadConfigSettings(opt *LoadConfigOpt) (*Config, string, error) {
 			return nil, "", fmt.Errorf("%s: server.workspace_directory must be an absolute path", path)
 		}
 	}
+	// 7. server.desktop 的 vnc_address 为空时置为 nil，否则整理并校验地址。
+	if cfg.Server.Desktop != nil {
+		if strings.TrimSpace(cfg.Server.Desktop.VNCAddress) == "" {
+			cfg.Server.Desktop = nil
+		} else if err := normalizeDesktopConfig(cfg.Server.Desktop); err != nil {
+			return nil, "", fmt.Errorf("%s: %w", path, err)
+		}
+	}
 	return cfg, path, nil
 }
 
@@ -379,7 +393,7 @@ func (cfg *Config) Validate() error {
 		return errors.New("server.listen must not be empty")
 	}
 	if cfg.Server.PublicURL != "" {
-		if _, err := world.ParseWebOrigin(cfg.Server.PublicURL); err != nil {
+		if _, err := worldpeer.ParseWebOrigin(cfg.Server.PublicURL); err != nil {
 			return fmt.Errorf("server.public_url: %w", err)
 		}
 	}
@@ -483,7 +497,7 @@ func (cfg *Config) Validate() error {
 		}
 	}
 	if cfg.World.WebURL != "" {
-		if _, err := world.ParseWebOrigin(cfg.World.WebURL); err != nil {
+		if _, err := worldpeer.ParseWebOrigin(cfg.World.WebURL); err != nil {
 			return fmt.Errorf("invalid world.web_url %q", cfg.World.WebURL)
 		}
 	}
@@ -551,16 +565,17 @@ func (cfg *Config) GetAgentDefinitions() []*agent.AgentDefinition {
 	for _, name := range slices.Sorted(maps.Keys(cfg.agentDefinitions)) {
 		agentConfig := cfg.agentDefinitions[name]
 		definition := &agent.AgentDefinition{
-			Name:         agentConfig.Name,
-			Type:         agentConfig.Type,
-			Description:  agentConfig.Description,
-			Instructions: agentConfig.Instructions,
-			Model:        getModelRef(agentConfig.Model),
-			CompactModel: getModelRef(agentConfig.CompactModel),
-			ToolNames:    agentConfig.Tools,
-			SkillNames:   agentConfig.Skills,
-			MCPServerIDs: agentConfig.MCPServers,
-			ACP:          agentConfig.ACP,
+			Name:             agentConfig.Name,
+			Type:             agentConfig.Type,
+			Description:      agentConfig.Description,
+			Instructions:     agentConfig.Instructions,
+			RootInstructions: agentConfig.RootInstructions,
+			Model:            getModelRef(agentConfig.Model),
+			CompactModel:     getModelRef(agentConfig.CompactModel),
+			ToolNames:        agentConfig.Tools,
+			SkillNames:       agentConfig.Skills,
+			MCPServerIDs:     agentConfig.MCPServers,
+			ACP:              agentConfig.ACP,
 		}
 		if agentConfig.MaxSteps != nil {
 			definition.MaxSteps = *agentConfig.MaxSteps
@@ -703,13 +718,17 @@ func (cfg *Config) newModelDefinition(provider *defs.ProviderConfig, modelID str
 
 // GetExecutors 按 ID 顺序返回 executors/ 里 Executor 配置的副本，不含 local 和内置 Executor。
 func (cfg *Config) GetExecutors() []*defs.ExecutorConfig {
-	// 1. 按 ID 顺序复制配置，SSH 段另外复制一份。
+	// 1. 按 ID 顺序复制配置，SSH 段和 desktop 段另外复制一份。
 	executors := make([]*defs.ExecutorConfig, 0, len(cfg.executorDefinitions))
 	for _, id := range slices.Sorted(maps.Keys(cfg.executorDefinitions)) {
 		definition := *cfg.executorDefinitions[id]
 		if definition.SSH != nil {
 			sshConfig := *definition.SSH
 			definition.SSH = &sshConfig
+		}
+		if definition.Desktop != nil {
+			desktopConfig := *definition.Desktop
+			definition.Desktop = &desktopConfig
 		}
 		executors = append(executors, &definition)
 	}
@@ -767,7 +786,7 @@ func (cfg *Config) GetHooks() []*hook.HookDefinition {
 }
 
 // GetRuntimeDefinitions 组装 Runtime 使用的整份定义：Executor、共用 skill、Agent、模型、MCP server 和 hook。
-func (cfg *Config) GetRuntimeDefinitions(ctx context.Context) (*runtime.Definitions, error) {
+func (cfg *Config) GetRuntimeDefinitions(ctx context.Context, envdConnections envdlink.EnvdConnections) (*runtime.Definitions, error) {
 	// 1. 默认工作区排在首位，禁用本机进程时优先使用虚拟工作区。
 	localExecutor, err := cfg.newLocalExecutor()
 	if err != nil {
@@ -787,7 +806,36 @@ func (cfg *Config) GetRuntimeDefinitions(ctx context.Context) (*runtime.Definiti
 		}
 		executors = slices.Insert(executors, 0, cfg.newConfiguredExecutor(virtual))
 	}
+	var envdConfigs []envdlink.EnvdConnectionConfig
 	for _, executorConfig := range cfg.GetExecutors() {
+		if executorConfig.Kind == defs.ExecutorKindEnvd {
+			envd := executorConfig.Envd
+			keep, _ := time.ParseDuration(envd.OfflineKeep)
+			wait, _ := time.ParseDuration(envd.OfflineWait)
+			caps := executorConfig.Capabilities
+			if caps == nil {
+				caps = []defs.ExecutorCapability{defs.ExecutorCapabilityFile, defs.ExecutorCapabilityCommand, defs.ExecutorCapabilityTerminal, defs.ExecutorCapabilityBrowser, defs.ExecutorCapabilityDesktop}
+			}
+			if !slices.Contains(caps, defs.ExecutorCapabilityCommand) {
+				caps = slices.DeleteFunc(slices.Clone(caps), func(cap defs.ExecutorCapability) bool {
+					return cap == defs.ExecutorCapabilityTerminal || cap == defs.ExecutorCapabilityBrowser
+				})
+			}
+			shell := envd.Shell
+			if executorConfig.Desktop != nil && !slices.Contains(caps, defs.ExecutorCapabilityDesktop) {
+				caps = append(slices.Clone(caps), defs.ExecutorCapabilityDesktop)
+			}
+			definition := &defs.ExecutorDefinition{ID: executorConfig.ID, Kind: defs.ExecutorKindEnvd, Description: executorConfig.Description, WorkspaceDirectory: executorConfig.WorkspaceDirectory, Capabilities: caps, Desktop: executorConfig.Desktop, Shell: shell}
+			if envd.Machine != nil {
+				definition.EnvdPathStyle = envd.Machine.PathStyle
+				if shell == "" && len(envd.Machine.Shells) > 0 {
+					definition.Shell = envd.Machine.Shells[0]
+				}
+			}
+			envdConfigs = append(envdConfigs, envdlink.EnvdConnectionConfig{ExecutorID: executorConfig.ID, Token: envd.Token, Shell: shell, OfflineKeep: keep, OfflineWait: wait, HasMachine: envd.Machine != nil, Capabilities: caps, WorkspaceDirectory: definition.WorkspaceDirectory})
+			executors = append(executors, executor.NewEnvdExecutor(definition, envd.Machine, envdConnections))
+			continue
+		}
 		if cfg.disableLocalExec && executorConfig.ID == "virtual" {
 			continue
 		}
@@ -800,6 +848,7 @@ func (cfg *Config) GetRuntimeDefinitions(ctx context.Context) (*runtime.Definiti
 	}
 	definitions := &runtime.Definitions{
 		Agents:             cfg.GetAgentDefinitions(),
+		EnvdConfigs:        envdConfigs,
 		Models:             cfg.GetModels(),
 		MCPServers:         cfg.GetMCPServers(),
 		Hooks:              cfg.GetHooks(),
@@ -829,6 +878,7 @@ func (cfg *Config) newLocalExecutor() (executor.Executor, error) {
 		Kind:               defs.ExecutorKindLocal,
 		Description:        prompt.LocalExecutorDescription,
 		WorkspaceDirectory: workspaceDirectory,
+		Desktop:            cfg.Server.Desktop,
 	}), nil
 }
 
@@ -914,10 +964,17 @@ func (cfg *Config) loadDefinitions(home string) error {
 	if err != nil {
 		return err
 	}
+	envdTokens := make(map[string]struct{}, len(executorFiles))
 	for _, path := range executorFiles {
 		definition, err := loadExecutorDefinition(path, home)
 		if err != nil {
 			return fmt.Errorf("%s: %w", path, err)
+		}
+		if definition.Kind == defs.ExecutorKindEnvd {
+			if _, duplicate := envdTokens[definition.Envd.Token]; duplicate {
+				return fmt.Errorf("%s: envd token is already used", path)
+			}
+			envdTokens[definition.Envd.Token] = struct{}{}
 		}
 		cfg.executorDefinitions[definition.ID] = definition
 	}
@@ -1200,11 +1257,11 @@ func loadExecutorDefinition(path, home string) (*defs.ExecutorConfig, error) {
 		if definition.WorkspaceDirectory == "" {
 			definition.WorkspaceDirectory = virtualWorkspaceDirectory
 		}
-		if !filepath.IsAbs(definition.WorkspaceDirectory) {
+		if !posixpath.IsAbs(definition.WorkspaceDirectory) {
 			return nil, errors.New("virtual executor workspace_directory must be an absolute path")
 		}
 	case defs.ExecutorKindSSH:
-		if !filepath.IsAbs(definition.WorkspaceDirectory) {
+		if !posixpath.IsAbs(definition.WorkspaceDirectory) {
 			return nil, errors.New("ssh executor workspace_directory must be an absolute remote path")
 		}
 		if definition.SSH == nil || strings.TrimSpace(definition.SSH.Address) == "" {
@@ -1217,8 +1274,55 @@ func loadExecutorDefinition(path, home string) (*defs.ExecutorConfig, error) {
 				return nil, fmt.Errorf("ssh identity_file %s must be an existing file", definition.SSH.IdentityFile)
 			}
 		}
+	case defs.ExecutorKindEnvd:
+		envd := definition.Envd
+		if envd == nil || envd.Token == "" {
+			return nil, errors.New("envd executor requires a token")
+		}
+		if envd.OfflineKeep == "" {
+			envd.OfflineKeep = "30m"
+		}
+		if envd.OfflineWait == "" {
+			envd.OfflineWait = "30s"
+		}
+		for _, value := range []string{envd.OfflineKeep, envd.OfflineWait} {
+			if duration, err := time.ParseDuration(value); err != nil || duration <= 0 {
+				return nil, errors.New("envd offline_keep and offline_wait must be positive durations")
+			}
+		}
+		for _, cap := range definition.Capabilities {
+			switch cap {
+			case defs.ExecutorCapabilityFile, defs.ExecutorCapabilityCommand, defs.ExecutorCapabilityTerminal, defs.ExecutorCapabilityBrowser, defs.ExecutorCapabilityDesktop:
+			default:
+				return nil, fmt.Errorf("unknown executor capability %q", cap)
+			}
+		}
+		if strings.HasPrefix(definition.WorkspaceDirectory, "~") && envd.Machine == nil {
+			return nil, errors.New("envd workspace_directory must be an absolute remote path or empty")
+		}
+		if envd.Machine != nil {
+			style := envd.Machine.PathStyle
+			if style != defs.PathStylePOSIX && style != defs.PathStyleWindows || !workspace.IsAbsolutePath(style, envd.Machine.HomeDirectory) {
+				return nil, errors.New("invalid envd machine home directory")
+			}
+			switch dir := definition.WorkspaceDirectory; {
+			case dir == "", dir == "~":
+				definition.WorkspaceDirectory = envd.Machine.HomeDirectory
+			case strings.HasPrefix(dir, "~/") || style == defs.PathStyleWindows && strings.HasPrefix(dir, `~\`):
+				definition.WorkspaceDirectory = workspace.JoinPath(style, envd.Machine.HomeDirectory, dir[2:])
+			}
+			if !workspace.IsAbsolutePath(style, definition.WorkspaceDirectory) {
+				return nil, errors.New("envd workspace_directory must be an absolute remote path or empty")
+			}
+			definition.WorkspaceDirectory = workspace.CleanPath(style, definition.WorkspaceDirectory)
+		}
+
 	default:
-		return nil, fmt.Errorf("executor kind %q is not supported; use %q, %q or %q", definition.Kind, defs.ExecutorKindLocal, defs.ExecutorKindVirtual, defs.ExecutorKindSSH)
+		return nil, fmt.Errorf("executor kind %q is not supported; use %q, %q, %q or %q", definition.Kind, defs.ExecutorKindLocal, defs.ExecutorKindVirtual, defs.ExecutorKindSSH, defs.ExecutorKindEnvd)
+	}
+	// 3. 写了 desktop 时整理并校验。
+	if err := normalizeExecutorDesktop(definition); err != nil {
+		return nil, err
 	}
 	return definition, nil
 }
@@ -1410,13 +1514,13 @@ func (w WorldConfig) GetRemoteAccessRelays() []string {
 		return w.Relays
 	}
 	// 2. 无论节点是否入域，都排除本控制面的公开地址和同域节点的控制面地址。
-	public, _ := world.GetWorldSocketURL(w.Server.PublicURL, "")
+	public, _ := worldpeer.GetWorldSocketURL(w.Server.PublicURL, "")
 	var home string
 	if w.Node.Domain == w.Server.Domain {
-		home, _ = world.GetWorldSocketURL(w.Node.ServerURL, "")
+		home, _ = worldpeer.GetWorldSocketURL(w.Node.ServerURL, "")
 	}
 	return slices.DeleteFunc(slices.Clone(w.Relays), func(raw string) bool {
-		base, _ := world.GetWorldSocketURL(raw, "")
+		base, _ := worldpeer.GetWorldSocketURL(raw, "")
 		return base != "" && (base == public || base == home)
 	})
 }
@@ -1432,7 +1536,7 @@ func (w WorldConfig) GetRemoteAccessURL(publicKey ed25519.PublicKey, token strin
 	if name == "" {
 		name, _ = os.Hostname()
 	}
-	target := world.RemoteAccessTarget{Name: name, PublicKey: publicKey, Token: token}
+	target := worldpeer.RemoteAccessTarget{Name: name, PublicKey: publicKey, Token: token}
 	relays := publicRelays
 	var directURLs []string
 	if w.Node.Enabled {
@@ -1442,9 +1546,9 @@ func (w WorldConfig) GetRemoteAccessURL(publicKey ed25519.PublicKey, token strin
 	}
 
 	// 2. 先选择页面，再规范化公布给客户端的拨号入口，保留 relay 拨号顺序。
-	page := world.SelectRemoteAccessPage(w.WebURL, publicRelays, directURLs)
+	page := worldpeer.SelectRemoteAccessPage(w.WebURL, publicRelays, directURLs)
 	for _, raw := range relays {
-		base, err := world.GetWorldSocketURL(raw, "")
+		base, err := worldpeer.GetWorldSocketURL(raw, "")
 		if err != nil {
 			return "", err
 		}
@@ -1457,5 +1561,5 @@ func (w WorldConfig) GetRemoteAccessURL(publicKey ed25519.PublicKey, token strin
 	if err != nil {
 		return "", err
 	}
-	return world.FormatRemoteAccessURL(page, target)
+	return worldpeer.FormatRemoteAccessURL(page, target)
 }

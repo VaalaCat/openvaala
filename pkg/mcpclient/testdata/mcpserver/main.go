@@ -186,12 +186,33 @@ func addTools(server *mcp.Server) {
 			result.IsError = true
 			return result, nil
 		})
-	server.AddTool(newTool("slow", `{"type":"object","properties":{"seconds":{"type":"number"}}}`),
+	server.AddTool(newTool("slow", `{"type":"object","properties":{"seconds":{"type":"number"},"started":{"type":"string"},"release":{"type":"string"},"finished":{"type":"string"}}}`),
 		func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			var arguments struct {
-				Seconds float64 `json:"seconds"`
+				Seconds  float64 `json:"seconds"`
+				Started  string  `json:"started"`
+				Release  string  `json:"release"`
+				Finished string  `json:"finished"`
 			}
 			_ = json.Unmarshal(request.Params.Arguments, &arguments)
+			// 1. 需要断线的用例以文件握手控制工具何时返回。
+			if arguments.Release != "" {
+				if err := os.WriteFile(arguments.Started, nil, 0600); err != nil {
+					return nil, err
+				}
+				ticker := time.NewTicker(10 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					if _, err := os.Stat(arguments.Release); err == nil {
+						return newTextResult("late result"), os.WriteFile(arguments.Finished, nil, 0600)
+					}
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-ticker.C:
+					}
+				}
+			}
 			select {
 			case <-time.After(time.Duration(arguments.Seconds * float64(time.Second))):
 				return newTextResult("slept"), nil

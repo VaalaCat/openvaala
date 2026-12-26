@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
 )
@@ -63,7 +65,7 @@ func TestSessionFiles(t *testing.T) {
 			if _, err = h.rt.WriteFile(ctx, &w); !errors.Is(err, runtime.ErrFileChanged) {
 				t.Fatalf("stale write=%v", err)
 			}
-			if f, err := os.Stat(name); err != nil || f.Mode().Perm() != 0750 {
+			if f, err := os.Stat(name); err != nil || (goruntime.GOOS != "windows" && f.Mode().Perm() != 0750) {
 				t.Fatalf("mode: %v %v", f, err)
 			}
 			for _, disk := range []string{"\x00binary", ""} {
@@ -139,6 +141,43 @@ func TestSessionFiles(t *testing.T) {
 		t.Fatalf("file read opened conversation: %v %v", opened, err)
 	}
 
+}
+
+func TestSessionFileLocationUsesTargetRules(t *testing.T) {
+	store, model := openRuntimeStore(t), newRuntimeModel(t)
+	local := newLocalExecutor(t, "local")
+	remote := executor.NewSSHExecutor(executor.NewSSHExecutorOpt(&defs.ExecutorDefinition{
+		ID:                 "ssh",
+		Kind:               defs.ExecutorKindSSH,
+		WorkspaceDirectory: "/srv/project",
+	}, "test@127.0.0.1:1", filepath.Join(t.TempDir(), "missing-key")))
+	h := startTestRuntimeWithOpt(t, store, model, newExecutorRuntimeOpt(store, model, local, remote))
+	conv := h.create(t)
+	for _, tc := range []struct {
+		name, executorID, path, ref, wantError string
+	}{
+		{"local relative escape", "local", filepath.Join("..", "file"), "", "invalid session file location"},
+		{"local absolute HEAD", "local", filepath.Join(local.GetDefinition().WorkspaceDirectory, "file"), "HEAD", "invalid session file location"},
+		{"ssh relative escape", "ssh", "nested/../../file", "", "invalid session file location"},
+		{"ssh absolute HEAD", "ssh", "/srv/project/note", "HEAD", "invalid session file location"},
+		{"ssh absolute disk read", "ssh", "/srv/project/note", "", "missing-key"},
+		{"ssh literal backslashes", "ssh", `..\file`, "", "missing-key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := h.rt.ReadFile(t.Context(), &runtime.ReadFileParams{
+				Location: defs.FileLocation{
+					ConversationID: conv.ID,
+					SessionID:      conv.RootSessionID,
+					ExecutorID:     tc.executorID,
+					Path:           tc.path,
+				},
+				Ref: tc.ref,
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("error=%v, want %q", err, tc.wantError)
+			}
+		})
+	}
 }
 
 // TestListFilesExclusions 核对文件面板只过滤默认排除项，同名文件仍能通过路径读取。

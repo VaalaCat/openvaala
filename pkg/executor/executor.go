@@ -57,8 +57,11 @@ func NewConfigExecutorProvider(executors []Executor) ExecutorProvider {
 
 // GetExecutors 按传入顺序返回 Executor 列表。
 func (p *configExecutorProviderImpl) GetExecutors(ctx context.Context, conversationID defs.ConversationID) ([]Executor, error) {
-	// 1. 不区分对话，直接返回列表。
-	return p.executors, nil
+	// 1. 对话只接收已上报机器信息的 envd Executor。
+	if conversationID == "" {
+		return p.executors, nil
+	}
+	return slices.DeleteFunc(slices.Clone(p.executors), func(executor Executor) bool { e, ok := executor.(*envdExecutorImpl); return ok && e.machine == nil }), nil
 }
 
 // localExecutorImpl 是本机 Executor。
@@ -68,8 +71,10 @@ type localExecutorImpl struct {
 
 // NewLocalExecutor 创建本机 Executor。
 func NewLocalExecutor(definition *defs.ExecutorDefinition) Executor {
-	// 1. 保存定义。
-	return &localExecutorImpl{definition: definition}
+	if definition.DisableLocalExec {
+		return &localExecutorImpl{definition: executorDefinitionWithCapabilities(definition, defs.ExecutorCapabilityFile)}
+	}
+	return &localExecutorImpl{definition: executorDefinitionWithCapabilities(definition, defs.ExecutorCapabilityFile, defs.ExecutorCapabilityCommand, defs.ExecutorCapabilityTerminal, defs.ExecutorCapabilityBrowser, defs.ExecutorCapabilityDesktop)}
 }
 
 // GetDefinition 返回 Executor 的定义。
@@ -116,8 +121,9 @@ type sshExecutorImpl struct {
 
 // NewSSHExecutor 创建 SSH Executor。
 func NewSSHExecutor(opt *SSHExecutorOpt) Executor {
-	// 1. 保存配置。
-	return &sshExecutorImpl{opt: *opt}
+	config := *opt
+	config.Definition = executorDefinitionWithCapabilities(opt.Definition, defs.ExecutorCapabilityFile, defs.ExecutorCapabilityCommand, defs.ExecutorCapabilityTerminal, defs.ExecutorCapabilityBrowser, defs.ExecutorCapabilityDesktop)
+	return &sshExecutorImpl{opt: config}
 }
 
 // GetDefinition 返回 Executor 的定义。
@@ -154,8 +160,9 @@ type virtualExecutorImpl struct {
 
 // NewVirtualExecutor 创建 virtual Executor。
 func NewVirtualExecutor(opt *VirtualExecutorOpt) Executor {
-	// 1. 保存配置。
-	return &virtualExecutorImpl{opt: *opt}
+	config := *opt
+	config.Definition = executorDefinitionWithCapabilities(opt.Definition, defs.ExecutorCapabilityFile, defs.ExecutorCapabilityCommand)
+	return &virtualExecutorImpl{opt: config}
 }
 
 // GetDefinition 返回 Executor 的定义。
@@ -189,8 +196,9 @@ type memoryExecutorImpl struct {
 
 // NewMemoryExecutor 创建 memory Executor。
 func NewMemoryExecutor(opt *MemoryExecutorOpt) Executor {
-	// 1. 保存配置。
-	return &memoryExecutorImpl{opt: *opt}
+	config := *opt
+	config.Definition = executorDefinitionWithCapabilities(opt.Definition, defs.ExecutorCapabilityFile)
+	return &memoryExecutorImpl{opt: config}
 }
 
 // GetDefinition 返回 Executor 的定义。

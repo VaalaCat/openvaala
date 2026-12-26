@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"unicode/utf8"
 
@@ -30,8 +29,7 @@ type sessionFile struct {
 // borrowSessionFile 读取来源会话记录，按实际执行位置借用其对话工作区。
 func (r *runtimeImpl) borrowSessionFile(ctx context.Context, loc defs.FileLocation, allowAbsolute bool) (sessionFile, context.Context, func(), error) {
 	var file sessionFile
-	absolute := filepath.IsAbs(loc.Path)
-	if loc.ConversationID == "" || loc.SessionID == "" || (loc.Path != "" && !filepath.IsLocal(loc.Path) && !(allowAbsolute && absolute)) || strings.IndexByte(loc.Path, 0) >= 0 {
+	if loc.ConversationID == "" || loc.SessionID == "" {
 		return file, nil, nil, errors.New("invalid session file location")
 	}
 	record, err := r.GetSession(ctx, loc.ConversationID, loc.SessionID)
@@ -72,21 +70,26 @@ func (r *runtimeImpl) borrowSessionFile(ctx context.Context, loc defs.FileLocati
 	if err != nil {
 		return file, nil, nil, err
 	}
-	// 3. 只在同一 Executor 上使用外部会话的工作目录。
+	// 3. 按目标工作区校验路径，再解析工作目录和文件位置。
+	if err := workspace.CheckWorkspaceInputPath(ws, loc.Path); err != nil {
+		release()
+		return file, nil, nil, err
+	}
+	absolute := workspace.IsAbsolutePath(ws.GetPathStyle(), loc.Path)
+	if strings.IndexByte(loc.Path, 0) >= 0 || (loc.Path != "" && !isRelativeWorkspacePath(ws, loc.Path) && !(allowAbsolute && absolute)) {
+		release()
+		return file, nil, nil, errors.New("invalid session file location")
+	}
 	cwd := ws.GetRootDirectory()
 	if ext := record.External; ext != nil && cmp.Or(ext.ExecutorID, defaultID) == id && ext.Cwd != "" {
-		if filepath.IsAbs(ext.Cwd) {
-			cwd = filepath.Clean(ext.Cwd)
-		} else {
-			cwd = filepath.Join(cwd, ext.Cwd)
-		}
+		cwd = workspace.GetWorkspaceAbsolutePath(ws, cwd, ext.Cwd)
 	}
-	rel, err := filepath.Rel(ws.GetRootDirectory(), cwd)
-	file = sessionFile{work: ws, executorID: id, cwd: cwd, readOnly: absolute || err != nil || !filepath.IsLocal(rel)}
-	if absolute {
-		file.path = filepath.Clean(loc.Path)
-	} else {
-		file.path = filepath.Join(cwd, loc.Path)
+	file = sessionFile{
+		work:       ws,
+		executorID: id,
+		cwd:        cwd,
+		path:       workspace.GetWorkspaceAbsolutePath(ws, cwd, loc.Path),
+		readOnly:   absolute || !workspace.IsWorkspacePathWithin(ws, ws.GetRootDirectory(), cwd),
 	}
 	return file, ctx, release, nil
 }
@@ -111,7 +114,7 @@ func (r *runtimeImpl) ListFiles(ctx context.Context, p *ListFilesParams) (*ListF
 		}
 		isDir := e.IsDirectory
 		if !isDir && !e.IsFile {
-			meta, err := file.work.GetMetadata(ctx, filepath.Join(file.path, e.Name), true)
+			meta, err := file.work.GetMetadata(ctx, workspace.GetWorkspaceAbsolutePath(file.work, file.path, e.Name), true)
 			if err != nil || (!meta.IsDirectory && !meta.IsFile) {
 				continue
 			}
@@ -124,7 +127,7 @@ func (r *runtimeImpl) ListFiles(ctx context.Context, p *ListFilesParams) (*ListF
 
 // ReadFile 读取指定版本的文件并返回可编辑文本或显示限制。
 func (r *runtimeImpl) ReadFile(ctx context.Context, p *ReadFileParams) (*ReadFileResult, error) {
-	if (p.Ref != "" && p.Ref != "HEAD") || filepath.Clean(p.Location.Path) == "." {
+	if p.Ref != "" && p.Ref != "HEAD" {
 		return nil, errors.New("invalid file path or ref")
 	}
 	file, ctx, release, err := r.borrowSessionFile(ctx, p.Location, p.Ref == "")
@@ -132,6 +135,9 @@ func (r *runtimeImpl) ReadFile(ctx context.Context, p *ReadFileParams) (*ReadFil
 		return nil, err
 	}
 	defer release()
+	if file.path == file.cwd {
+		return nil, errors.New("invalid file path or ref")
+	}
 	if p.Ref == "HEAD" {
 		return file.readHeadFile(ctx, p.Location.Path)
 	}
@@ -165,7 +171,7 @@ func (f sessionFile) readResult(data []byte, size int64) *ReadFileResult {
 
 // WriteFile 比较保存基线，通过受工作区根目录限制的接口写入。
 func (r *runtimeImpl) WriteFile(ctx context.Context, p *WriteFileParams) (*WriteFileResult, error) {
-	if filepath.Clean(p.Location.Path) == "." || p.BaseRevision == "" || len(p.Content) > maxFileBytes || !utf8.ValidString(p.Content) || strings.IndexByte(p.Content, 0) >= 0 {
+	if p.BaseRevision == "" || len(p.Content) > maxFileBytes || !utf8.ValidString(p.Content) || strings.IndexByte(p.Content, 0) >= 0 {
 		return nil, errors.New("saving requires a file path, base revision and up to 4 MiB of UTF-8 text")
 	}
 	file, ctx, release, err := r.borrowSessionFile(ctx, p.Location, false)
@@ -173,6 +179,9 @@ func (r *runtimeImpl) WriteFile(ctx context.Context, p *WriteFileParams) (*Write
 		return nil, err
 	}
 	defer release()
+	if file.path == file.cwd {
+		return nil, errors.New("saving requires a file path")
+	}
 	if file.readOnly {
 		return nil, workspace.ErrOutsideWorkspace
 	}

@@ -9,9 +9,122 @@ import (
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
-	"github.com/VaalaCat/openvaala/pkg/world"
+	"github.com/VaalaCat/openvaala/pkg/storage"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
+
+// TestSessionLogsTrailingReasoning 检查日志过滤及一条推理正好落在页首时的输出。
+func TestSessionLogsTrailingReasoning(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		change         func(reply, reasoning *defs.Item)
+		reasoningFirst bool
+		splitPage      bool
+		want           string
+	}{
+		{name: "trailing signature", want: "1 message answer\n"},
+		{name: "split page", splitPage: true, want: "next_cursor=2\n"},
+		{name: "GPT first", reasoningFirst: true, want: "1 reasoning \n2 message answer\n"},
+		{name: "no encrypted payload", change: func(_, r *defs.Item) { r.Reasoning.Encrypted = " " }, want: "1 message answer\n2 reasoning \n"},
+		{name: "whitespace", change: func(_, r *defs.Item) { r.Reasoning.Summary, r.Reasoning.Content = []string{" ", "\t"}, []string{"\n"} }, want: "1 message answer\n"},
+		{name: "summary", change: func(_, r *defs.Item) { r.Reasoning.Summary = []string{" thought "} }, want: "1 message answer\n2 reasoning \n"},
+		{name: "content", change: func(_, r *defs.Item) { r.Reasoning.Content = []string{" thought "} }, want: "1 message answer\n2 reasoning \n"},
+		{name: "different call", change: func(_, r *defs.Item) { r.ModelCallID = "another" }, want: "1 message answer\n2 reasoning \n"},
+		{name: "no call", change: func(_, r *defs.Item) { r.ModelCallID = "" }, want: "1 message answer\n2 reasoning \n"},
+		{name: "different turn", change: func(_, r *defs.Item) { r.TurnID = "another" }, want: "1 message answer\n2 reasoning \n"},
+		{name: "user message", change: func(m, _ *defs.Item) { m.Message.From.Kind = defs.IdentityUser }, want: "1 message answer\n2 reasoning \n"},
+		{name: "in progress", change: func(_, r *defs.Item) { r.Reasoning.Status = "" }, want: "1 message answer\n2 reasoning \n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reply, reasoning := newSessionLogReplyAndReasoning()
+			if tc.change != nil {
+				tc.change(reply, reasoning)
+			}
+			items := []runtimeprotocol.LoggedItem{{Ordinal: 1, Item: reply}, {Ordinal: 2, Item: reasoning}}
+			if tc.reasoningFirst {
+				items[0].Item, items[1].Item = items[1].Item, items[0].Item
+			}
+			client := &sessionLogClient{items: items, pageSize: 2}
+			if tc.splitPage {
+				client.pageSize = 1
+			}
+			var output bytes.Buffer
+			if err := printSessionLogs(t.Context(), client, &output, runtimeConnection{}, runtimeprotocol.SessionParams{}, 0, 0); err != nil || output.String() != tc.want {
+				t.Fatalf("output = %q, want %q; err = %v", output.String(), tc.want, err)
+			}
+		})
+	}
+}
+
+// TestAttachSessionTrailingReasoning 检查翻页和实时批次都沿用之前的回复记录。
+func TestAttachSessionTrailingReasoning(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		snapshotItems int
+	}{
+		{name: "different history pages", snapshotItems: 2},
+		{name: "history to live batch", snapshotItems: 1},
+		{name: "different live batches", snapshotItems: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reply, reasoning := newSessionLogReplyAndReasoning()
+			items := []runtimeprotocol.LoggedItem{{Ordinal: 1, Item: reply}, {Ordinal: 2, Item: reasoning}}
+			events := make(chan runtimeclient.ClientEvent, 3)
+			for _, row := range items[tc.snapshotItems:] {
+				events <- &runtimeclient.ItemsSaved{SessionID: "session", Items: []runtimeprotocol.LoggedItem{row}}
+			}
+			events <- &runtimeclient.SessionSubscriptionClosed{SessionID: "session", Reason: "test finished"}
+			client := &sessionLogClient{items: items[:tc.snapshotItems], pageSize: 1, events: events}
+			var output bytes.Buffer
+			err := attachSession(t.Context(), client, &output, runtimeConnection{}, "", runtimeprotocol.SessionParams{SessionID: "session"})
+			if err == nil || err.Error() != "session subscription closed: test finished" || output.String() != "1 message answer\n" {
+				t.Fatalf("output = %q, err = %v", output.String(), err)
+			}
+		})
+	}
+}
+
+func newSessionLogReplyAndReasoning() (*defs.Item, *defs.Item) {
+	reply := &defs.Item{Kind: defs.ItemMessage, TurnID: "turn", ModelCallID: "call",
+		Message: &defs.Message{From: &defs.Address{Kind: defs.IdentityAgent}, Content: []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: "answer"}}}}}
+	reasoning := &defs.Item{Kind: defs.ItemReasoning, TurnID: "turn", ModelCallID: "call",
+		Reasoning: &defs.Reasoning{Status: defs.ReasoningCompleted, Encrypted: "signature"}}
+	return reply, reasoning
+}
+
+type sessionLogClient struct {
+	runtimeclient.Client
+	items    []runtimeprotocol.LoggedItem
+	pageSize int
+	events   <-chan runtimeclient.ClientEvent
+}
+
+func (c *sessionLogClient) Events() <-chan runtimeclient.ClientEvent { return c.events }
+
+func (c *sessionLogClient) SubscribeSession(context.Context, *runtimeprotocol.SessionParams) (runtimeprotocol.SubscribeSessionResult, error) {
+	return runtimeprotocol.SubscribeSessionResult{LastSavedOrdinal: storage.Ordinal(len(c.items))}, nil
+}
+
+func (c *sessionLogClient) ListItems(_ context.Context, request *runtimeclient.ListItemsRequest) (runtimeclient.ListItemsResult, error) {
+	var result runtimeclient.ListItemsResult
+	desc := request.Order == storage.DirectionDesc
+	for index := range c.items {
+		if desc {
+			index = len(c.items) - index - 1
+		}
+		row := c.items[index]
+		if request.Cursor != 0 && ((desc && row.Ordinal >= request.Cursor) || (!desc && row.Ordinal <= request.Cursor)) {
+			continue
+		}
+		if len(result.Items) >= c.pageSize {
+			result.NextCursor = result.Items[len(result.Items)-1].Ordinal
+			break
+		}
+		result.Items = append(result.Items, row)
+	}
+	return result, nil
+}
 
 func TestSessionMissingSourceHints(t *testing.T) {
 	for _, tc := range []struct {
@@ -102,7 +215,7 @@ func (c *submittedInputClient) GetTurns(_ context.Context, request *runtimeclien
 }
 
 func TestWorldSessionPageURL(t *testing.T) {
-	link, err := world.FormatRemoteAccessURL("https://page.test", world.RemoteAccessTarget{
+	link, err := worldpeer.FormatRemoteAccessURL("https://page.test", worldpeer.RemoteAccessTarget{
 		Node: "b", Domain: "home.test", PublicKey: make([]byte, 32), Entries: worldprotocol.PeerEntries{Relays: []string{"https://relay.test"}},
 	})
 	if err != nil {

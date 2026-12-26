@@ -134,6 +134,10 @@ export interface AgentConfig {
      */
     instructions?: string;
     /**
+     * RootInstructions 只拼进父会话为空的原生会话的系统提示；子会话不使用。
+     */
+    root_instructions?: string;
+    /**
      * Model 是 Agent 的主模型；省略时加载后取默认模型，模型目录为空时保持为 nil。
      */
     model?: AgentModelConfig;
@@ -358,6 +362,21 @@ export interface AttachBrowserParams {
      * Quality 是新开浏览器的 JPEG 画质，0 使用 85。
      */
     quality?: number;
+}
+
+// From runtime/types.go
+/**
+ * AttachDesktopParams 指定要看哪个 Executor 的桌面。
+ */
+export interface AttachDesktopParams {
+    /**
+     * ExecutorID 为空时用 local。
+     */
+    executor_id: string;
+    /**
+     * ProtocolVersion 是客户端使用的 GDS1 版本。
+     */
+    protocol_version: number;
 }
 
 // From runtime/types.go
@@ -922,6 +941,69 @@ export interface DeleteExecutorParams {
     executor_id: string;
 }
 
+// From runtimeprotocol/types.go
+/**
+ * DesktopAttachResult 返回本连接新建的双向桌面流。
+ */
+export interface DesktopAttachResult {
+    stream_id: number;
+    /**
+     * DesktopID 供新连接加入这次桌面，关闭桌面后失效。
+     */
+    desktop_id: string;
+}
+
+// From runtimeprotocol/types.go
+/**
+ * DesktopClosedParams 由服务端在桌面流自行结束时发给所属连接。
+ */
+export interface DesktopClosedParams {
+    stream_id: number;
+    error: DesktopError;
+}
+
+// From defs/executor_config.go
+/**
+ * DesktopConfig 是一台机器上 VNC server 的连接参数。
+ */
+export interface DesktopConfig {
+    /**
+     * VNCAddress 是 host:port。
+     */
+    vnc_address: string;
+    /**
+     * VNCPassword 是 VNC 密码，server 不要密码时为空。
+     */
+    vnc_password?: string;
+}
+
+// From runtimeprotocol/types.go
+/**
+ * DesktopDetachParams 指定本连接要断开的桌面流。
+ */
+export interface DesktopDetachParams {
+    stream_id: number;
+}
+
+// From desktopwire/errors.go
+/**
+ * DesktopError 是桌面打不开或中途断开的原因，面板按 Code 选择文案和按钮。
+ */
+export interface DesktopError {
+    code: DesktopErrorCode;
+    message: string;
+    /**
+     * InstallCommand 是在那台机器上补装软件的命令，不需要安装时为空。
+     */
+    install_command?: string;
+}
+
+// From desktopwire/errors.go
+/**
+ * DesktopErrorCode 标识面板接入失败的原因。
+ */
+export type DesktopErrorCode = "connect_failed" | "connection_lost" | "envd_missing" | "environment_missing" | "not_supported" | "password_rejected" | "permission_required" | "version_mismatch";
+
 // From storage/page.go
 /**
  * Direction 是 Record 与 Log 读取的方向。
@@ -942,11 +1024,53 @@ export interface EmptyParams {
 export interface EmptyResult {
 }
 
+// From defs/executor_config.go
+/**
+ * EnvdEnvironment 是待连接机器所采用的安装方式。
+ */
+export type EnvdEnvironment = "docker" | "go" | "linux" | "mac" | "openvaala" | "windows";
+
+// From defs/executor_config.go
+/**
+ * EnvdExecutorConfig 保存反向连接令牌、命令设置及机器上报的信息。
+ */
+export interface EnvdExecutorConfig {
+    shell?: string;
+    offline_keep?: string;
+    offline_wait?: string;
+    machine?: EnvdMachineInfo;
+}
+
+// From defs/executor_config.go
+/**
+ * EnvdMachineInfo 是机器上报的路径规则、主目录及可用 shell。
+ */
+export interface EnvdMachineInfo {
+    path_style: PathStyle;
+    home_directory: string;
+    /**
+     * Shells 的第一项是机器的默认 shell。
+     */
+    shells: string[];
+}
+
+// From defs/executor_config.go
+/**
+ * EnvdStatus 表示反向连接机器的在线状态。
+ */
+export type EnvdStatus = "never_connected" | "offline" | "online";
+
 // From executor/types.go
 /**
  * ExecutionStreamType 是一段执行进度的来源。
  */
 export type ExecutionStreamType = "terminal";
+
+// From defs/executor.go
+/**
+ * ExecutorCapability 是执行器允许的操作。
+ */
+export type ExecutorCapability = "browser" | "command" | "desktop" | "file" | "terminal";
 
 // From defs/executor_config.go
 /**
@@ -955,7 +1079,7 @@ export type ExecutionStreamType = "terminal";
 export interface ExecutorConfig {
     id: string;
     /**
-     * Kind 是 local（本机进程内执行）、virtual（go-bash 内存虚拟环境）或 ssh（经 SSH 访问远端机器）。
+     * Kind 是 local（本机）、virtual（go-bash 内存环境）、ssh（主动访问远端）或 envd（远端反向连接）。
      */
     kind: ExecutorKind;
     /**
@@ -963,13 +1087,33 @@ export interface ExecutorConfig {
      */
     description?: string;
     /**
-     * WorkspaceDirectory 是内置工具的根目录：local 是本机目录，virtual 是虚拟文件系统里的路径，ssh 是远端绝对路径。
+     * WorkspaceDirectory 是内置工具的根目录；ssh 和 envd 使用远端的绝对路径。
      */
     workspace_directory?: string;
     /**
      * SSH 是 kind 为 ssh 时的连接参数，其他 kind 不使用。
      */
     ssh?: SSHExecutorConfig;
+    /**
+     * Desktop 是 local、ssh 和 envd 的 VNC 连接参数。
+     */
+    desktop?: DesktopConfig;
+    /**
+     * Capabilities 是 envd 允许的操作；未配置时允许全部操作。
+     */
+    capabilities?: ExecutorCapability[];
+    envd?: EnvdExecutorConfig;
+}
+
+// From defs/executor_config.go
+/**
+ * ExecutorConnectOption 是指定环境的安装及连接命令。
+ */
+export interface ExecutorConnectOption {
+    environment: EnvdEnvironment;
+    install_command?: string;
+    connect_command: string;
+    auto_start_connect_command?: string;
 }
 
 // From conversation/types.go
@@ -984,6 +1128,18 @@ export interface ExecutorDetails {
     kind: ExecutorKind;
     description?: string;
     workspace_directory?: string;
+    /**
+     * PathStyle 是执行器所用的路径写法，即使没有工作区根目录也会返回。
+     */
+    path_style: PathStyle;
+    /**
+     * Status 是 envd 的连接状态；其他执行器不填。
+     */
+    status?: EnvdStatus;
+    /**
+     * Capabilities 是这个 Executor 允许的操作。
+     */
+    capabilities: ExecutorCapability[];
 }
 
 // From runtime/types.go
@@ -1009,7 +1165,7 @@ export interface ExecutorExecResult {
 /**
  * ExecutorKind 是 Executor 的种类；自定义 Executor 可以用自己的种类。
  */
-export type ExecutorKind = "client" | "local" | "memory" | "ssh" | "virtual";
+export type ExecutorKind = "client" | "envd" | "local" | "memory" | "ssh" | "virtual";
 
 // From defs/conversation.go
 /**
@@ -1030,6 +1186,23 @@ export interface ExecutorSettings {
      * 其他 Executor 只记 /cd 改过的，没有的用默认根目录（配置里的 workspace_directory）。
      */
     workspace_directories?: Record<string, string>;
+}
+
+// From runtimeprotocol/types.go
+/**
+ * ExecutorStatusParams 选择要订阅或退订的 envd Executor。
+ */
+export interface ExecutorStatusParams {
+    executor_id: string;
+}
+
+// From runtimeprotocol/types.go
+/**
+ * ExecutorStatusUpdatedParams 通知反向连接的状态变化。
+ */
+export interface ExecutorStatusUpdatedParams {
+    executor_id: string;
+    status: EnvdStatus;
 }
 
 // From defs/item.go
@@ -1259,6 +1432,25 @@ export interface ForwardRequest {
 // From worldprotocol/types.go
 export interface GetACLMatrixRequest {
     rules?: ACLRule[];
+}
+
+// From runtimeprotocol/types.go
+/**
+ * GetExecutorConnectCommandsParams 指定机器和没有开启远程访问时的 serve 地址。
+ */
+export interface GetExecutorConnectCommandsParams {
+    executor_id: string;
+    server_url: string;
+}
+
+// From runtimeprotocol/types.go
+/**
+ * GetExecutorConnectCommandsResult 返回机器连接链接和各环境的命令。
+ */
+export interface GetExecutorConnectCommandsResult {
+    link: string;
+    is_loopback: boolean;
+    options: ExecutorConnectOption[];
 }
 
 // From runtimeprotocol/types.go
@@ -1678,6 +1870,14 @@ export interface JSONRPCRequest {
     params: unknown;
 }
 
+// From runtimeprotocol/types.go
+/**
+ * JoinDesktopParams 指定新连接要加入的桌面。
+ */
+export interface JoinDesktopParams {
+    desktop_id: string;
+}
+
 // From worldprotocol/types.go
 /**
  * JoinTokenInfo 返回入网码状态，时间字段使用 Unix 毫秒。
@@ -1835,6 +2035,7 @@ export interface ListDomainsResult {
  */
 export interface ListExecutorConfigsResult {
     executors: ExecutorConfig[];
+    local_desktop?: DesktopConfig;
 }
 
 // From runtimeprotocol/types.go
@@ -2066,6 +2267,12 @@ export interface LoggedItem {
 export interface MCPServerInfo extends ConnectionInfo {
     executor_id: string;
 }
+
+// From runtimeprotocol/mux.go
+/**
+ * MaxDesktopStreamPayload 是一段桌面流载荷的字节上限，不含多路头。
+ */
+export const MaxDesktopStreamPayload = 262144;
 
 // From defs/item.go
 /**
@@ -2369,6 +2576,12 @@ export type OrderBy = "key" | "updated_at";
  * Ordinal 是 Stream 内从 1 开始、由 LogStorage 分配的严格顺序；0 只用于初始游标。
  */
 export type Ordinal = number;
+
+// From defs/executor.go
+/**
+ * PathStyle 是工作区所在机器的路径写法。
+ */
+export type PathStyle = "posix" | "windows";
 
 // From worldprotocol/types.go
 /**
@@ -3193,6 +3406,14 @@ export interface SetExecutorSettingsParams {
 
 // From runtimeprotocol/types.go
 /**
+ * SetLocalDesktopParams 是 executor/setLocalDesktop 的参数。
+ */
+export interface SetLocalDesktopParams {
+    desktop: DesktopConfig | null;
+}
+
+// From runtimeprotocol/types.go
+/**
  * SetProjectNameParams 指定要修改的项目和新名字。
  */
 export interface SetProjectNameParams extends ProjectParams {
@@ -3344,6 +3565,12 @@ export interface StopSessionResult {
 
 // From runtimeprotocol/mux.go
 export const StreamKindBrowserFrame = 1;
+
+// From runtimeprotocol/mux.go
+export const StreamKindDesktop = 2;
+
+// From runtimeprotocol/mux.go
+export const StreamKindDesktopPreview = 3;
 
 // From runtimeprotocol/types.go
 /**
@@ -3733,6 +3960,10 @@ export interface ToolResult {
      * Truncated 工具输出是否超长被截断了？
      */
     truncated?: boolean;
+    /**
+     * Notice 是附在结果旁边的一句说明，模型和界面都能看到。
+     */
+    notice?: string;
 }
 
 // From defs/turn.go
@@ -4237,11 +4468,15 @@ export interface MethodParams {
     "agent/set": SetAgentParams;
     "agent/delete": AgentNameParams;
     "executor/list": ListExecutorsParams;
+    "executor/subscribe": ExecutorStatusParams;
+    "executor/unsubscribe": ExecutorStatusParams;
     "executor/tool": CallExecutorToolParams;
     "executor/resolveDirectory": ResolveDirectoryParams;
     "executor/listDirectories": ListDirectoriesParams;
     "executor/config/list": EmptyParams;
+    "executor/getConnectCommands": GetExecutorConnectCommandsParams;
     "executor/set": SetExecutorParams;
+    "executor/setLocalDesktop": SetLocalDesktopParams;
     "executor/delete": DeleteExecutorParams;
     "executor/test": TestSSHExecutorParams;
     "executor/sshConfigHosts": EmptyParams;
@@ -4273,6 +4508,9 @@ export interface MethodParams {
     "browser/pick": BrowserPickParams;
     "browser/detach": BrowserDetachParams;
     "browser/control": ControlBrowserParams;
+    "desktop/attach": AttachDesktopParams;
+    "desktop/join": JoinDesktopParams;
+    "desktop/detach": DesktopDetachParams;
     "terminal/open": TerminalOpenParams;
     "terminal/attach": TerminalAttachParams;
     "terminal/input": TerminalInputParams;
@@ -4371,11 +4609,15 @@ export interface MethodResult {
     "agent/set": SetDefinitionsResult;
     "agent/delete": SetDefinitionsResult;
     "executor/list": ListExecutorsResult;
+    "executor/subscribe": ExecutorStatusUpdatedParams;
+    "executor/unsubscribe": EmptyResult;
     "executor/tool": ToolResult;
     "executor/resolveDirectory": ResolveDirectoryResult;
     "executor/listDirectories": WorkspaceDirectories;
     "executor/config/list": ListExecutorConfigsResult;
+    "executor/getConnectCommands": GetExecutorConnectCommandsResult;
     "executor/set": SetDefinitionsResult;
+    "executor/setLocalDesktop": SetDefinitionsResult;
     "executor/delete": SetDefinitionsResult;
     "executor/test": TestSSHExecutorResult;
     "executor/sshConfigHosts": ListSSHConfigHostsResult;
@@ -4407,6 +4649,9 @@ export interface MethodResult {
     "browser/pick": BrowserElementInfo;
     "browser/detach": EmptyResult;
     "browser/control": EmptyResult;
+    "desktop/attach": DesktopAttachResult;
+    "desktop/join": EmptyResult;
+    "desktop/detach": EmptyResult;
     "terminal/open": TerminalOpenResult;
     "terminal/attach": TerminalAttachResult;
     "terminal/input": EmptyResult;
@@ -4421,6 +4666,7 @@ export interface MethodResult {
  * 每种服务端通知的参数类型。
  */
 export interface NotificationParams {
+    "executor/statusUpdated": ExecutorStatusUpdatedParams;
     "world/messageUpdated": NodeNotification;
     "world/messageUpdatedClosed": WorldMessageUpdatedClosedParams;
     "conversation/runningChanged": RunningConversations;
@@ -4447,6 +4693,7 @@ export interface NotificationParams {
     "clientMCP/disconnect": ClientMCPDisconnectParams;
     "browser/event": BrowserMessageParams;
     "browser/closed": BrowserClosedParams;
+    "desktop/closed": DesktopClosedParams;
     "terminal/output": TerminalOutputParams;
     "terminal/exited": TerminalExitedParams;
     "terminal/listChanged": TerminalListResult;

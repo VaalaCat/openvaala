@@ -247,8 +247,8 @@ fun ConversationRowItemView(
         is Item.TurnInterrupted -> {
             RecordInlineRow("本轮已中断", null, R.drawable.ic_stop_circle)
         }
-        is Item.Unknown -> {
-            RecordInlineRow("未识别的记录", item.rawKind, R.drawable.ic_help_outline)
+        is Item.AgentChange, is Item.Unknown -> {
+            RecordInlineRow("未识别的记录", item.kind.rawValue, R.drawable.ic_help_outline)
         }
         else -> Unit
     }

@@ -24,6 +24,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/openvaala/internal/desktopwire"
+
+	gs "github.com/VaalaCat/go-desktop/protocol/session"
 	"github.com/VaalaCat/llmkit"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/agent"
@@ -44,10 +47,12 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/telemetry/telemetrytest"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/gin-gonic/gin"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/stretchr/testify/require"
 )
 
 // clientBuildDirectory 是本包测试共用的编译目录，TestMain 创建，全部测试结束后删除。
@@ -1120,18 +1125,26 @@ func TestClient(t *testing.T) {
 				}
 				serveDirectory := definedExecutors[0].GetDefinition().WorkspaceDirectory
 				executors, err := h.client.ListExecutors(t.Context())
+				localStyle := defs.PathStylePOSIX
+				if os.PathSeparator == '\\' {
+					localStyle = defs.PathStyleWindows
+				}
 				wantExecutors := []conversation.ExecutorDetails{
 					{
 						ID:                 "local",
 						Kind:               defs.ExecutorKindLocal,
 						Description:        "本机",
 						WorkspaceDirectory: serveDirectory,
+						PathStyle:          localStyle,
+						Capabilities:       []defs.ExecutorCapability{defs.ExecutorCapabilityFile, defs.ExecutorCapabilityCommand, defs.ExecutorCapabilityTerminal, defs.ExecutorCapabilityBrowser, defs.ExecutorCapabilityDesktop},
 					},
 					{
 						ID:                 "openvaala",
 						Kind:               defs.ExecutorKindVirtual,
 						Description:        "内置",
 						WorkspaceDirectory: "/workspace",
+						PathStyle:          defs.PathStylePOSIX,
+						Capabilities:       []defs.ExecutorCapability{defs.ExecutorCapabilityFile, defs.ExecutorCapabilityCommand},
 					},
 				}
 				if err != nil || !reflect.DeepEqual(executors, wantExecutors) {
@@ -1477,13 +1490,26 @@ func TestClient(t *testing.T) {
 			// 52 条已保存 Item 重新打开：历史按 50、2 两页补齐。
 			name: "history_paged_by_fifty",
 			run: func(t *testing.T, h *clientHarness) {
-				// 1. 完成二十六轮并重新打开，读取补齐历史。
+				// 1. 保存一轮真实对话，然后批量追加足够跨页的历史。
 				conversation := h.openNewConversation(t)
-				for turn := range 26 {
-					h.submit(t, conversation, fmt.Sprintf("第%d轮", turn+1))
-					h.model.receive(t).reply <- clientModelResponse{chunks: []string{"好"}}
-					h.collectEvents(t, isTurnFinished)
+				h.completeRounds(t, conversation, "保留第一轮")
+				if err := h.client.CloseConversation(t.Context()); err != nil {
+					t.Fatal(err)
 				}
+				if err := h.runtime.CloseConversation(t.Context(), &runtime.CloseConversationRequest{ConversationID: conversation.ID}); err != nil {
+					t.Fatal(err)
+				}
+				items := make([]*defs.Item, 50)
+				for i := range items {
+					items[i] = &defs.Item{ID: defs.NewItemID(), Kind: defs.ItemMessage, Message: &defs.Message{
+						From:    &defs.Address{Kind: defs.IdentityUser},
+						Content: []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: "历史"}}},
+					}}
+				}
+				if _, err := h.mutation.AppendItems(t.Context(), conversation.ID, conversation.RootSessionID, items...); err != nil {
+					t.Fatal(err)
+				}
+				framesBeforeOpen := len(h.proxy.getUpstreamFrames())
 				if _, err := h.client.OpenConversation(t.Context(), &runtimeclient.OpenConversationRequest{ConversationID: conversation.ID}); err != nil {
 					t.Fatal(err)
 				}
@@ -1502,7 +1528,7 @@ func TestClient(t *testing.T) {
 					t.Fatalf("history ordinals = %v, want %v", ordinals, want)
 				}
 				pages := 0
-				for _, frame := range h.proxy.getUpstreamFrames() {
+				for _, frame := range h.proxy.getUpstreamFrames()[framesBeforeOpen:] {
 					if !strings.Contains(frame, `"method":"session/items/list"`) {
 						continue
 					}
@@ -2231,8 +2257,16 @@ func TestClientConfigurationMethods(t *testing.T) {
 		{
 			name:      "list_executor_configs",
 			call:      func(t *testing.T, h *clientHarness) (any, error) { return h.client.ListExecutorConfigs(t.Context()) },
-			want:      []defs.ExecutorConfig{clientTestExecutorConfig},
+			want:      runtimeprotocol.ListExecutorConfigsResult{Executors: []defs.ExecutorConfig{clientTestExecutorConfig}, LocalDesktop: &clientTestLocalDesktop},
 			wantCalls: []clientTestCall{{method: "ListExecutorConfigs"}},
+		},
+		{
+			name: "set_local_desktop",
+			call: func(t *testing.T, h *clientHarness) (any, error) {
+				return h.client.SetLocalDesktop(t.Context(), &clientTestLocalDesktop)
+			},
+			want:      noPendingConversations,
+			wantCalls: []clientTestCall{{method: "SetLocalDesktop", argument: &clientTestLocalDesktop}},
 		},
 		{
 			name: "set_executor",
@@ -2882,55 +2916,11 @@ func TestClientUnauthorized(t *testing.T) {
 	h := startClientHarness(t, "wrong-token")
 	select {
 	case err := <-h.done:
-		if !errors.Is(err, runtimeclient.ErrUnauthorized) {
+		if !errors.Is(err, worldpeer.ErrUnauthorized) {
 			t.Fatalf("Run() = %v, want ErrUnauthorized", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not return on a rejected token")
-	}
-}
-
-// TestRedactURL 检查 URL 中认证信息的移除。
-func TestRedactURL(t *testing.T) {
-	// 1. 准备普通、userinfo、query、fragment 和无效 URL。
-	tests := []struct {
-		name string
-		url  string
-		want string
-	}{
-		{
-			name: "plain_url_unchanged",
-			url:  "ws://127.0.0.1:8080/api/v1/openvaala",
-			want: "ws://127.0.0.1:8080/api/v1/openvaala",
-		},
-		{
-			name: "userinfo_dropped",
-			url:  "ws://user:SECRET@host:8080/api",
-			want: "ws://host:8080/api",
-		},
-		{
-			name: "query_and_fragment_dropped",
-			url:  "wss://host/api?token=SECRET#frag",
-			want: "wss://host/api",
-		},
-		{
-			name: "empty_query_marker_dropped",
-			url:  "ws://host/api?",
-			want: "ws://host/api",
-		},
-		{
-			name: "unparsable_hidden",
-			url:  "ws://127.0.0.1:bad/api?token=SECRET",
-			want: "<unparsable url>",
-		},
-	}
-	// 2. 逐项清理 URL，核对不含秘密信息且保留预期地址。
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := runtimeclient.RedactURL(tt.url); got != tt.want {
-				t.Fatalf("RedactURL(%q) = %q, want %q", tt.url, got, tt.want)
-			}
-		})
 	}
 }
 
@@ -3044,7 +3034,7 @@ func startClientHarness(t *testing.T, token string, configure ...func(*runtimese
 	root := t.TempDir()
 	// local 使用临时 HOME 下的 Skill 目录。
 	t.Setenv("HOME", t.TempDir())
-	database, err := storagesqlite.OpenDatabase(storagesqlite.NewDatabaseOpt(filepath.Join(root, "records.db"), dao.RecordNamespaces()...))
+	database, err := storagesqlite.OpenDatabase(storagesqlite.NewMemoryDatabaseOpt(dao.RecordNamespaces()...))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3328,6 +3318,17 @@ func (c *clientTestConfiguration) Reload(context.Context) (*runtime.Definitions,
 func (c *clientTestConfiguration) ListExecutorConfigs(context.Context) ([]defs.ExecutorConfig, error) {
 	c.calls.record("ListExecutorConfigs", nil)
 	return []defs.ExecutorConfig{clientTestExecutorConfig}, nil
+}
+
+var clientTestLocalDesktop = defs.DesktopConfig{VNCAddress: "127.0.0.1:5900", VNCPassword: "12345678"}
+
+func (c *clientTestConfiguration) GetLocalDesktop(context.Context) (*defs.DesktopConfig, error) {
+	return &clientTestLocalDesktop, nil
+}
+
+func (c *clientTestConfiguration) SetLocalDesktop(_ context.Context, desktop *defs.DesktopConfig) (*runtime.Definitions, error) {
+	c.calls.record("SetLocalDesktop", desktop)
+	return c.definitions, nil
 }
 
 // SetExecutor 记录 Executor 写入并返回测试定义。
@@ -6186,6 +6187,155 @@ func TestClientBrowserMalformedStream(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+}
+
+// TestClientDesktop 检查按流交付、短读、结束原因以及连接隔离。
+func TestClientDesktop(t *testing.T) {
+	for _, name := range []string{"early_tail_and_closed", "overflow_isolated", "local_detach_once", "connection_replaced"} {
+		t.Run(name, func(t *testing.T) {
+			// 1. 控制每次接入后的字节和关闭通知，普通 RPC 仍走真实 Client。
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			detaches := make(chan json.RawMessage, 8)
+			var attaches atomic.Uint32
+			client, sockets := startProtocolClient(t, runtimeclient.ClientOpt{}, func(ctx context.Context, conn *websocket.Conn, request runtimeprotocol.JSONRPCRequest) bool {
+				if request.Method == "desktop/detach" {
+					detaches <- request.Params
+					return false
+				}
+				if request.Method != "desktop/attach" {
+					return false
+				}
+				var params runtime.AttachDesktopParams
+				if err := json.Unmarshal(request.Params, &params); err != nil || params.ProtocolVersion != gs.Version || params.ExecutorID != "local" {
+					t.Errorf("attach params = %s: %v", request.Params, err)
+				}
+				id := attaches.Add(1)
+				if name == "connection_replaced" {
+					id = 1
+				}
+				reply, _ := json.Marshal(runtimeprotocol.JSONRPCMessage{ID: request.ID, Result: runtimeprotocol.DesktopAttachResult{StreamID: id, DesktopID: "desktop-test"}})
+				if err := conn.Write(ctx, websocket.MessageText, reply); err != nil {
+					t.Error(err)
+					return true
+				}
+				switch name {
+				case "early_tail_and_closed":
+					for _, chunk := range []string{"ab", "cde"} {
+						if err := conn.Write(ctx, websocket.MessageBinary, runtimeprotocol.EncodeDesktopStream(1, []byte(chunk))); err != nil {
+							t.Error(err)
+							return true
+						}
+					}
+					if err := conn.Write(ctx, websocket.MessageText, []byte(`{"method":"desktop/closed","params":{"stream_id":1,"error":{"code":"envd_missing","message":"host absent","install_command":"install example"}}}`)); err != nil {
+						t.Error(err)
+					}
+				case "overflow_isolated":
+					if id == 1 {
+						for i := range 65 {
+							if err := conn.Write(ctx, websocket.MessageBinary, runtimeprotocol.EncodeDesktopStream(id, []byte{byte(i)})); err != nil {
+								t.Error(err)
+								break
+							}
+						}
+					} else if err := conn.Write(ctx, websocket.MessageBinary, runtimeprotocol.EncodeDesktopStream(id, []byte("ok"))); err != nil {
+						t.Error(err)
+					}
+				}
+				return true
+			})
+			waitProtocolEvent(t, client, isConnectionState(runtimeclient.ConnectionConnected))
+			peer := <-sockets
+			lanes, err := client.AttachDesktop(ctx, "local", nil)
+			require.NoError(t, err)
+			stream := lanes.Control
+			defer stream.Close()
+			// 2. 普通 RPC 作为收帧顺序的栅栏，让上层在首批数据之后才读。
+			_, err = client.ListModels(ctx, &runtime.ListModelsRequest{})
+			require.NoError(t, err)
+			var desktopErr *desktopwire.DesktopError
+			switch name {
+			case "early_tail_and_closed":
+				var data []byte
+				for range 5 {
+					var b [1]byte
+					n, err := stream.Read(b[:])
+					require.NoError(t, err)
+					require.Equal(t, 1, n)
+					data = append(data, b[0])
+				}
+				require.Equal(t, "abcde", string(data))
+				_, err = io.ReadFull(stream, make([]byte, 2))
+				require.ErrorAs(t, err, &desktopErr)
+				require.Equal(t, desktopwire.DesktopError{Code: desktopwire.DesktopErrorEnvdMissing, Message: "host absent", InstallCommand: "install example"}, *desktopErr)
+				require.NoError(t, stream.Close())
+			case "overflow_isolated":
+				otherLanes, err := client.AttachDesktop(ctx, "local", nil)
+				require.NoError(t, err)
+				other := otherLanes.Control
+				var p [2]byte
+				_, err = io.ReadFull(other, p[:])
+				require.NoError(t, err)
+				require.Equal(t, "ok", string(p[:]))
+				got, err := io.ReadAll(stream)
+				require.ErrorAs(t, err, &desktopErr)
+				require.Equal(t, desktopwire.DesktopErrorConnectionLost, desktopErr.Code)
+				require.Len(t, got, 64)
+				select {
+				case params := <-detaches:
+					require.JSONEq(t, `{"stream_id":1}`, string(params))
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				require.NoError(t, other.Close())
+				select {
+				case params := <-detaches:
+					require.JSONEq(t, `{"stream_id":2}`, string(params))
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			case "local_detach_once":
+				require.NoError(t, stream.Close())
+				require.NoError(t, stream.Close())
+				select {
+				case params := <-detaches:
+					require.JSONEq(t, `{"stream_id":1}`, string(params))
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			case "connection_replaced":
+				// 服务端 fixture 也会登记四条专用连接，重连前先取走它们。
+				for range 4 {
+					select {
+					case <-sockets:
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					}
+				}
+				require.NoError(t, peer.CloseNow())
+				_, err := stream.Read(make([]byte, 1))
+				require.Error(t, err)
+				waitProtocolEvent(t, client, isConnectionState(runtimeclient.ConnectionReconnecting))
+				waitProtocolEvent(t, client, isConnectionState(runtimeclient.ConnectionConnected))
+				peer = <-sockets
+				otherLanes, err := client.AttachDesktop(ctx, "local", nil)
+				require.NoError(t, err)
+				other := otherLanes.Control
+				defer other.Close()
+				_ = stream.Close()
+				require.NoError(t, peer.Write(ctx, websocket.MessageBinary, runtimeprotocol.EncodeDesktopStream(1, []byte("new"))))
+				var p [3]byte
+				_, err = io.ReadFull(other, p[:])
+				require.NoError(t, err)
+				require.Equal(t, "new", string(p[:]))
+			}
+			select {
+			case params := <-detaches:
+				t.Fatalf("unexpected detach: %s", params)
+			default:
+			}
+		})
 	}
 }
 

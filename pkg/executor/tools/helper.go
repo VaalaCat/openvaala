@@ -11,11 +11,8 @@ import (
 	"math"
 	"net/http"
 	"path"
-	"path/filepath"
 	"strings"
-	"unicode/utf8"
 
-	"github.com/bmatcuk/doublestar/v4"
 	"golang.org/x/image/draw"
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
@@ -25,74 +22,61 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/workspace"
 )
 
-// normalizePath 校验并规范相对路径。
-func normalizePath(value string, allowRoot bool) (string, error) {
-	// 1. 拒绝空值、反斜杠、NUL 和绝对路径，清理路径后拒绝越出根目录的跳转；allowRoot 为 false 时也拒绝根目录本身。
-	if value == "" || strings.Contains(value, `\`) || strings.ContainsRune(value, 0) || path.IsAbs(value) {
-		return "", errors.New("tool path must be relative to the root directory")
-	}
-	cleaned := path.Clean(value)
-	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || (!allowRoot && cleaned == ".") {
-		return "", errors.New("tool path escapes the root directory")
-	}
-	return cleaned, nil
-}
-
-// normalizeBashDirectory 把 bash 工作目录转成根目录内的相对路径。
-func normalizeBashDirectory(rootDirectory, value string) (string, error) {
-	// 1. 绝对路径先转为相对路径，再校验是否留在根目录内。
-	relative := value
-	if filepath.IsAbs(value) {
-		var err error
-		if relative, err = filepath.Rel(rootDirectory, value); err != nil {
-			return "", normalizeBashDirectoryError(rootDirectory, value, err)
-		}
-	}
-	normalized, err := normalizePath(relative, true)
+// normalizeBashDirectory 解析工作区内的命令目录。
+func normalizeBashDirectory(ws workspace.Workspace, value string) (string, error) {
+	// 1. 清理路径并检查目录在工作区内。
+	root := ws.GetRootDirectory()
+	relative, err := getToolRelativePath(ws, value)
 	if err != nil {
-		return "", normalizeBashDirectoryError(rootDirectory, value, err)
+		return "", fmt.Errorf("invalid bash cwd %q for workspace root %q: %w; omit cwd or use \".\" for the root, or a relative directory inside it", value, root, err)
 	}
-	return normalized, nil
-}
-
-// normalizeBashDirectoryError 创建包含工作目录修正提示的错误。
-func normalizeBashDirectoryError(rootDirectory, value string, cause error) error {
-	// 1. 附带原路径、根目录及原错误。
-	return fmt.Errorf("invalid bash cwd %q for workspace root %q: %w; omit cwd or use \".\" for the root, or a relative directory inside it", value, rootDirectory, cause)
+	return workspace.GetWorkspaceAbsolutePath(ws, root, relative), nil
 }
 
 // resolveReadPath 解析文件读取位置的绝对路径。
-func resolveReadPath(rootDirectory, value string) (string, error) {
-	// 1. 拒绝空路径和 NUL，清理绝对路径，相对路径按工作区根目录展开。
+func resolveReadPath(ws workspace.Workspace, value string) (string, error) {
+	// 1. 拒绝空路径和 NUL，然后按工作区解析绝对路径。
 	if value == "" || strings.ContainsRune(value, 0) {
 		return "", errors.New("read_file path must not be empty or contain NUL")
 	}
-	if filepath.IsAbs(value) {
-		return filepath.Clean(value), nil
+	if err := workspace.CheckWorkspaceInputPath(ws, value); err != nil {
+		return "", err
 	}
-	return filepath.Join(rootDirectory, value), nil
+	return workspace.GetWorkspaceAbsolutePath(ws, ws.GetRootDirectory(), value), nil
 }
 
 // normalizeWritePath 返回工作区内文件的规范相对路径。
-func normalizeWritePath(rootDirectory, value string) (string, error) {
-	// 1. 拒绝非法路径，将绝对路径转为工作区相对路径。
+func normalizeWritePath(ws workspace.Workspace, value string) (string, error) {
+	// 1. 解析相对路径，再拒绝空路径和根目录。
 	if value == "" || strings.ContainsRune(value, 0) {
 		return "", fmt.Errorf("path %q must not be empty or contain NUL", value)
 	}
-	relative := filepath.Clean(value)
-	if filepath.IsAbs(relative) {
-		var err error
-		relative, err = filepath.Rel(rootDirectory, relative)
-		if err != nil {
-			return "", fmt.Errorf("path %q is not inside the workspace root: %w", value, err)
-		}
-	}
-	// 2. 拒绝工作区根目录及越界路径。
-	if !filepath.IsLocal(relative) {
-		return "", fmt.Errorf("path %q escapes the workspace root or is not a valid file path", value)
+	relative, err := getToolRelativePath(ws, value)
+	if err != nil {
+		return "", err
 	}
 	if relative == "." {
 		return "", fmt.Errorf("path %q points to the workspace root, not a file", value)
+	}
+	return relative, nil
+}
+
+// getToolRelativePath 校验工具路径并返回工作区内的规范相对路径。
+func getToolRelativePath(ws workspace.Workspace, value string) (string, error) {
+	if err := workspace.CheckWorkspaceInputPath(ws, value); err != nil {
+		return "", err
+	}
+	// 1. 本机相对路径必须能安全拼接，POSIX 路径可包含字面反斜杠。
+	style := ws.GetPathStyle()
+	if strings.ContainsRune(value, 0) || (style == defs.PathStyleWindows && value != "" && !workspace.IsAbsolutePath(style, value) && !workspace.IsLocalWindowsPath(value)) {
+		return "", fmt.Errorf("path %q escapes the workspace root or is not a valid file path", value)
+	}
+	// 2. 清理绝对路径并取工作区内相对位置。
+	root := ws.GetRootDirectory()
+	absolute := workspace.GetWorkspaceAbsolutePath(ws, root, value)
+	relative, err := workspace.GetWorkspaceRelativePath(ws, root, absolute)
+	if err != nil {
+		return "", fmt.Errorf("path %q escapes the workspace root or is not a valid file path: %w", value, err)
 	}
 	return relative, nil
 }
@@ -146,7 +130,7 @@ func newFileWriteErrorResult(callID, code string, err error) *executor.ToolExecu
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return encodeContextError(callID, err)
 	}
-	return encodeToolResult(callID, nil, &defs.ToolError{Code: code, Message: err.Error()})
+	return encodeToolResult(callID, nil, defs.NewToolError(code, err))
 }
 
 // encodeToolResult 编码工具正文并附带调用 ID 和错误。
@@ -166,35 +150,26 @@ func encodeToolResult(callID string, content any, toolError *defs.ToolError) *ex
 // newInvalidArgumentsResult 返回参数无效的工具结果。
 func newInvalidArgumentsResult(callID string, err error) *executor.ToolExecutionResult {
 	// 1. 把解析、校验或路径错误写成 invalid_arguments。
-	return encodeToolResult(callID, nil, &defs.ToolError{
-		Code:    "invalid_arguments",
-		Message: err.Error(),
-	})
+	return encodeToolResult(callID, nil, defs.NewToolError("invalid_arguments", err))
 }
 
 // newReadFailedResult 返回文件或图片读取失败的工具结果。
 func newReadFailedResult(callID string, err error) *executor.ToolExecutionResult {
 	// 1. 把错误写成 read_failed。
-	return encodeToolResult(callID, nil, &defs.ToolError{
-		Code:    "read_failed",
-		Message: err.Error(),
-	})
+	return encodeToolResult(callID, nil, defs.NewToolError("read_failed", err))
 }
 
 // newSearchFailedResult 返回 glob、grep 失败的工具结果：调用取消或超时、path 参数不对、搜索命令或读取失败分别用不同的错误码。
 func newSearchFailedResult(ctx context.Context, callID string, err error) *executor.ToolExecutionResult {
 	// 1. 取消优先；path 参数不对写成 invalid_arguments；其他写成 search_failed。
-	var invalidPath *invalidSearchPathError
+	var invalidPath *workspace.InvalidSearchPathError
 	switch {
 	case ctx.Err() != nil:
 		return encodeContextError(callID, ctx.Err())
 	case errors.As(err, &invalidPath):
 		return newInvalidArgumentsResult(callID, err)
 	}
-	return encodeToolResult(callID, nil, &defs.ToolError{
-		Code:    "search_failed",
-		Message: err.Error(),
-	})
+	return encodeToolResult(callID, nil, defs.NewToolError("search_failed", err))
 }
 
 // encodeContextError 把取消或超时编码为工具错误。
@@ -204,10 +179,7 @@ func encodeContextError(callID string, err error) *executor.ToolExecutionResult 
 	if errors.Is(err, context.DeadlineExceeded) {
 		code = "timeout"
 	}
-	return encodeToolResult(callID, nil, &defs.ToolError{
-		Code:    code,
-		Message: err.Error(),
-	})
+	return encodeToolResult(callID, nil, defs.NewToolError(code, err))
 }
 
 // encodeCommandResult 把命令状态及输出页编码为工具结果。
@@ -229,6 +201,7 @@ func encodeCommandResult(callID string, output terminal.TerminalOutput) *executo
 	}
 	toolResult := encodeToolResult(callID, result, nil)
 	toolResult.Result.Truncated = output.Truncated
+	toolResult.Result.Notice = output.Info.Notice
 	return toolResult
 }
 
@@ -287,22 +260,13 @@ func newStartTerminalErrorResult(ctx context.Context, callID string, err error) 
 	// 1. 区分数量上限、集合停止和调用取消，其他错误记为 command_start_failed。
 	switch {
 	case errors.Is(err, terminal.ErrTerminalLimitReached):
-		return encodeToolResult(callID, nil, &defs.ToolError{
-			Code:    "command_limit_reached",
-			Message: err.Error(),
-		})
+		return encodeToolResult(callID, nil, defs.NewToolError("command_limit_reached", err))
 	case errors.Is(err, terminal.ErrTerminalManagerStopped):
-		return encodeToolResult(callID, nil, &defs.ToolError{
-			Code:    "terminal_stopped",
-			Message: err.Error(),
-		})
+		return encodeToolResult(callID, nil, defs.NewToolError("terminal_stopped", err))
 	case ctx.Err() != nil:
 		return encodeContextError(callID, ctx.Err())
 	}
-	return encodeToolResult(callID, nil, &defs.ToolError{
-		Code:    "command_start_failed",
-		Message: err.Error(),
-	})
+	return encodeToolResult(callID, nil, defs.NewToolError("command_start_failed", err))
 }
 
 // newCommandNotFoundResult 返回命令不属于本 Session、本环境或已被淘汰的错误。
@@ -602,7 +566,7 @@ func validatePatchPaths(changes []*patchChange) error {
 	// 1. 逐个校验相对路径，重复路径或父子路径冲突时返回 ErrInvalidPatch，否则保存规范路径。
 	seen := make(map[string]struct{}, len(changes))
 	for _, change := range changes {
-		if filepath.IsAbs(change.path) || filepath.VolumeName(change.path) != "" || strings.Contains(change.path, `\`) {
+		if path.IsAbs(change.path) || strings.Contains(change.path, `\`) {
 			return fmt.Errorf("%w: path %q must be relative to the workspace root", ErrInvalidPatch, change.path)
 		}
 		if strings.ContainsRune(change.path, 0) {
@@ -629,73 +593,6 @@ func validatePatchPaths(changes []*patchChange) error {
 	return nil
 }
 
-// quoteShellArgument 把参数用单引号包起来，交给 bash 时按字面值处理。
-func quoteShellArgument(value string) string {
-	// 1. 单引号里不能再有单引号：先结束引号，补一个转义的单引号，再重新开始引号。
-	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
-}
-
-// limitScriptLineBytes 让脚本在远端把每行输出截到 maxScriptLineBytes 字节，并保留管道里搜索命令的退出码。
-func limitScriptLineBytes(command string) string {
-	// 1. pipefail 让没有匹配（1）和出错（2）照常传回来，cut 只截长度。
-	return fmt.Sprintf("set -o pipefail; %s | cut -b 1-%d", command, maxScriptLineBytes)
-}
-
-// portableClassReplacements 是 \d \D \w \W \s \S 在 POSIX 扩展正则里的等价写法。
-var portableClassReplacements = map[byte]string{
-	'd': "[0-9]",
-	'D': "[^0-9]",
-	'w': "[[:alnum:]_]",
-	'W': "[^[:alnum:]_]",
-	's': "[[:space:]]",
-	'S': "[^[:space:]]",
-}
-
-// translatePortablePattern 把方括号外的 \d \D \w \W \s \S 换成 POSIX 扩展正则也认识的字符类，其余内容保持不变。
-func translatePortablePattern(pattern string) string {
-	// 1. 逐字节扫描：方括号内原样复制；方括号外的反斜杠转义，属于六个简写时替换，否则连同下一个字符原样复制。
-	var translated strings.Builder
-	isInBracket := false
-	for index := 0; index < len(pattern); index++ {
-		char := pattern[index]
-		switch {
-		case isInBracket:
-			if char == '[' && index+1 < len(pattern) && pattern[index+1] == ':' {
-				if end := strings.Index(pattern[index+2:], ":]"); end >= 0 {
-					translated.WriteString(pattern[index : index+end+4])
-					index += end + 3
-					continue
-				}
-			}
-			isInBracket = char != ']'
-			translated.WriteByte(char)
-		case char == '\\' && index+1 < len(pattern):
-			index++
-			if replacement, ok := portableClassReplacements[pattern[index]]; ok {
-				translated.WriteString(replacement)
-				continue
-			}
-			translated.WriteByte(char)
-			translated.WriteByte(pattern[index])
-		case char == '[':
-			isInBracket = true
-			translated.WriteByte(char)
-			// 方括号开头的 ^ 和紧跟着的 ] 都属于字符集本身，不结束方括号。
-			if index+1 < len(pattern) && pattern[index+1] == '^' {
-				index++
-				translated.WriteByte('^')
-			}
-			if index+1 < len(pattern) && pattern[index+1] == ']' {
-				index++
-				translated.WriteByte(']')
-			}
-		default:
-			translated.WriteByte(char)
-		}
-	}
-	return translated.String()
-}
-
 // isExtensionGroupPattern 正则里是否有 (? 开头的分组或内联标记？转义的 \( 和方括号里的 ( 不算。
 func isExtensionGroupPattern(pattern string) bool {
 	// 1. 跳过转义字符和方括号字符集，其余位置遇到 (? 就返回 true。
@@ -713,61 +610,4 @@ func isExtensionGroupPattern(pattern string) bool {
 		}
 	}
 	return false
-}
-
-// isHiddenPath 相对路径里是否有以 . 开头的目录或文件名？路径中的 . 本身不算。
-func isHiddenPath(relativePath string) bool {
-	// 1. 逐段检查，只要有一段以 . 开头且不是 . 就是隐藏路径。
-	for segment := range strings.SplitSeq(relativePath, "/") {
-		if segment != "." && strings.HasPrefix(segment, ".") {
-			return true
-		}
-	}
-	return false
-}
-
-// isSearchGlobMatch 相对路径是否匹配搜索通配符？不含 / 的通配符按文件名匹配任意深度（*.go 匹配 sub/b.go），含 / 的按整个相对路径匹配。
-func isSearchGlobMatch(pattern, relativePath string) bool {
-	// 1. 不含 / 时只取文件名，再用 doublestar 匹配；通配符已在调用前校验过。
-	if !strings.Contains(pattern, "/") {
-		relativePath = path.Base(relativePath)
-	}
-	return doublestar.MatchUnvalidated(pattern, relativePath)
-}
-
-// resolveSearchPath 把 glob、grep 的 path 参数转成绝对路径；省略时是工作区根目录。
-func resolveSearchPath(rootDirectory, value string) string {
-	// 1. 空值取根目录，绝对路径清理后直接用，相对路径按根目录展开。
-	switch {
-	case value == "":
-		return rootDirectory
-	case filepath.IsAbs(value):
-		return filepath.Clean(value)
-	}
-	return filepath.Join(rootDirectory, value)
-}
-
-// getDisplayPath 把绝对路径写成相对工作区根目录的路径；在根目录之外时保留绝对路径。
-func getDisplayPath(rootDirectory, absolutePath string) string {
-	// 1. 能写成不越出根目录的相对路径就用相对路径。
-	relative, err := filepath.Rel(rootDirectory, absolutePath)
-	if err != nil || relative == ".." || strings.HasPrefix(relative, "../") {
-		return absolutePath
-	}
-	return relative
-}
-
-// truncateMatchText 把匹配行截成最多 maxMatchTextChars 个字符，被截断时末尾加 …。
-func truncateMatchText(line []byte) string {
-	// 1. 去掉行尾换行；按字符数找到截断位置，不把超长行整行转成 rune 切片。
-	line = bytes.TrimRight(line, "\r\n")
-	offset := 0
-	for count := 0; count < maxMatchTextChars && offset < len(line); count++ {
-		_, size := utf8.DecodeRune(line[offset:])
-		offset += size
-	}
-	if offset >= len(line) {
-		return string(line)
-	}
-	return string(line[:offset]) + "…"
 }

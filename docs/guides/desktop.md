@@ -1,8 +1,8 @@
 # OpenVaala App {#desktop}
 
-OpenVaala App runs on macOS, Linux, Android and iOS. This guide covers the desktop interfaces and how to connect from mobile. See [Install](../getting-started/install.md) for packages and local builds.
+OpenVaala App runs on macOS, Linux, Windows, Android and iOS. This guide covers the desktop interfaces and how to connect from mobile. See [Install](../getting-started/install.md) for packages and local builds.
 
-On macOS and Linux, the app includes the complete command-line tool and two interfaces:
+On macOS, Linux and Windows, the app includes the complete command-line tool and two interfaces:
 
 - **Native** (default) — an interface drawn by OpenVaala itself, with a few extras such as a built-in terminal.
 - **WebView** — the [web UI](web.md) in a native window, available with `--webview`.
@@ -48,6 +48,8 @@ By default, both desktop interfaces use the local runtime server, starting it if
 
 A runtime server started by the desktop app keeps running after you close the window, until you run `openvaala serve stop`.
 
+A runtime server started by the desktop App has a desktop host built in. If the App connects to a server started by the standalone `openvaala` CLI, [install `openvaala-envd` separately](../getting-started/install.md#desktop-host) on the server or configure VNC for the executor. Installing the App on the viewing device doesn’t install the host on the remote machine.
+
 Closing a window does not stop anything you have sent: running turns continue and may keep using your model provider's quota. Terminals opened in the native interface's terminal panel keep running too, and come back in the terminal panel the next time you start the app.
 
 On the target machine, enable **Settings → World → Remote access**, then save and restart. Scan the QR code on another device or run `openvaala app --url '<remote access link>'` on a desktop. World links always open in the native interface, even with `--webview`. The app saves the connection and token in the server list.
@@ -68,6 +70,12 @@ Unsent drafts and interface preferences are not shared between the two. The nati
 
 Both interfaces can switch between English and Chinese and between light and dark themes in their settings. The native interface starts in Chinese; change **Language** under general settings.
 
+## Desktop and browser panels
+
+In the MyGo native interface, **Desktop** appears in the tab bar **+** menu or tab drawer whenever any executor has a desktop available; if several do, choose one from the submenu without changing the conversation’s work location. On Android, this entry is available only when connected to a remote runtime server, not the app's built-in local server. You can watch the screen, click, drag, scroll, type and send key combinations. Clipboard sync and resolution changes depend on the desktop source. See [local, SSH, and VNC setup](computer-use.md#desktop-panel) and [troubleshooting](computer-use.md#desktop-troubleshooting).
+
+In either panel, turn on **Read-only** in the toolbar to watch without sending mouse or keyboard input. In a narrow desktop or browser panel, find it in the toolbar's **⋯** menu instead. Turn it off to take control. This does not stop the Agent from working. In WebView, see [Web UI](web.md).
+
 ## Platform notes
 
 ### macOS
@@ -82,11 +90,14 @@ Both interfaces can switch between English and Chinese and between light and dar
 - The native interface needs GTK 4.14 or later: `libgtk-4-1` on Debian and Ubuntu, or `gtk4` on Fedora and Arch Linux.
 - The WebView interface also needs WebKitGTK 6.0: `libwebkitgtk-6.0-4` on Debian and Ubuntu, `webkitgtk6.0` on Fedora, `webkitgtk-6.0` on Arch Linux, or `libwebkitgtk-6_0-4` on openSUSE. If it is missing, omit `--webview` to open the native interface.
 
+### Windows
+
+- Windows 10 version 1809 or later, or Windows 11, on x64 or ARM64. Run `openvaala-setup-<version>-<arch>.exe` from [Releases](https://github.com/VaalaCat/openvaala/releases).
+- Only `--webview` mode needs the Microsoft Edge WebView2 Runtime. Windows 11 includes it; if it is missing on Windows 10, [install it from Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/). The native interface does not need it.
+
 ### Android and iOS
 
 The mobile app opens the native interface and connects to a runtime server running on another machine. See [Mobile App](../getting-started/install.md#mobile-app) for local builds.
-
-Windows is not supported.
 
 ## Use the CLI from the desktop app
 
@@ -96,5 +107,7 @@ The desktop package contains every `openvaala` command — `tui`, `serve`, `web`
 # macOS
 /Applications/OpenVaala.app/Contents/MacOS/OpenVaala tui
 ```
+
+On Windows, run `OpenVaala.exe` from its installation directory, for example `./OpenVaala.exe app --webview` in PowerShell. For terminal commands such as `tui` and `serve`, you can also download the standalone `openvaala-windows-<arch>.exe`.
 
 If you also have a separately installed `openvaala` of a different version, clients warn when the running runtime server was started by the other executable. Run `openvaala serve stop` and let the one you want start it again.

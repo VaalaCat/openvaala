@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,7 +27,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/prompt"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
-	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 	"golang.org/x/net/http/httpguts"
@@ -427,6 +428,7 @@ func (cfg *Config) newConfiguredExecutor(executorConfig *defs.ExecutorConfig) ex
 		Kind:               executorConfig.Kind,
 		Description:        executorConfig.Description,
 		WorkspaceDirectory: executorConfig.WorkspaceDirectory,
+		Desktop:            executorConfig.Desktop,
 	}
 	// 2. 按种类调对应的构造函数。
 	switch executorConfig.Kind {
@@ -439,6 +441,29 @@ func (cfg *Config) newConfiguredExecutor(executorConfig *defs.ExecutorConfig) ex
 		return executor.NewSSHExecutor(executor.NewSSHExecutorOpt(definition, executorConfig.SSH.Address, executorConfig.SSH.IdentityFile))
 	}
 	panic(fmt.Sprintf("executor %q has unvalidated kind %q", executorConfig.ID, executorConfig.Kind))
+}
+
+// normalizeExecutorDesktop 整理并校验 Executor 配置里的 desktop 段。
+func normalizeExecutorDesktop(executorConfig *defs.ExecutorConfig) error {
+	// 1. 没写 desktop 时直接返回；virtual 不支持 desktop。
+	if executorConfig.Desktop == nil {
+		return nil
+	}
+	if executorConfig.Kind == defs.ExecutorKindVirtual {
+		return errors.New("executor desktop is only supported for local, ssh and envd")
+	}
+	// 2. 整理并校验 VNC 地址。
+	return normalizeDesktopConfig(executorConfig.Desktop)
+}
+
+// normalizeDesktopConfig 去掉 vnc_address 的首尾空白并校验格式。
+func normalizeDesktopConfig(desktopConfig *defs.DesktopConfig) error {
+	// 1. 地址必须同时包含主机和端口。
+	desktopConfig.VNCAddress = strings.TrimSpace(desktopConfig.VNCAddress)
+	if host, port, err := net.SplitHostPort(desktopConfig.VNCAddress); err != nil || host == "" || port == "" {
+		return errors.New("desktop vnc_address must be host:port")
+	}
+	return nil
 }
 
 // closeWorkspace 关闭用完的工作区，失败时记 Warn。
@@ -585,11 +610,19 @@ func getWorldDirectURLs(rawURLs []string) ([]string, error) {
 	// 1. 使用 World 拨号的地址格式，保留每个入口的部署路径。
 	var urls []string
 	for _, raw := range rawURLs {
-		base, err := world.GetWorldSocketURL(raw, "")
+		base, err := worldpeer.GetWorldSocketURL(raw, "")
 		if err != nil {
 			return nil, err
 		}
 		urls = append(urls, base)
 	}
 	return urls, nil
+}
+
+// ValidateEnvdToken 拒绝与 serve 当前总令牌相同的机器令牌。
+func ValidateEnvdToken(serverToken, machineToken string) error {
+	if machineToken != "" && machineToken == serverToken {
+		return errors.New("envd token conflicts with the serve token")
+	}
+	return nil
 }

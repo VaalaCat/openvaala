@@ -11,6 +11,7 @@ import {
   useLayoutEffect,
   useEffectEvent,
   useRef,
+  type Ref,
   type ReactNode,
   type PointerEvent as ReactPointerEvent,
 } from "react"
@@ -35,6 +36,10 @@ import {
   ImagePreviewSequenceContext,
   type PreviewableImage,
 } from "@/lib/image-preview-sequence"
+import {
+  MobileImageGallery,
+  type MobileGalleryPhotoProps,
+} from "./mobile-image-gallery"
 
 // 图片排成一行，超出容器宽度时横向滚动；每张缩略图保留预览和重试操作。
 export function ImagePreviewStrip({ images }: { images: PreviewableImage[] }) {
@@ -69,10 +74,15 @@ export function ImagePreview({
   const { t } = useTranslation()
   const isMobile = useIsMobile()
   const sequence = useContext(ImagePreviewSequenceContext)
+  const thumbnail = useRef<HTMLImageElement>(null)
   const [preview, setPreview] = useState<{
     images: PreviewableImage[]
     index: number
+    mobile: boolean
+    thumbnail: HTMLImageElement | null
   }>()
+  const [isClosing, setIsClosing] = useState(false)
+  const [exitComplete, setExitComplete] = useState(false)
   const displayedImage = preview?.images[preview.index] ?? { src, alt }
   const hasNavigation = (preview?.images.length ?? 0) > 1
 
@@ -82,32 +92,43 @@ export function ImagePreview({
       if (!preview) return preview
       const index = preview.index + direction
       if (index < 0 || index >= preview.images.length) return preview
-      return { images: preview.images, index }
+      return { ...preview, index }
     })
   }
 
   return (
     <Dialog
-      open={!!preview}
+      open={!!preview && !exitComplete}
+      onOpenChangeComplete={(open) => {
+        if (!open) {
+          setPreview(undefined)
+          setIsClosing(false)
+          setExitComplete(false)
+        }
+      }}
       onOpenChange={(open) => {
         // 1. 打开时从缩略图位置开始；关闭时丢弃本次序列。
         if (!open) {
-          setPreview(undefined)
+          if (preview?.mobile) setIsClosing(true)
+          else setPreview(undefined)
           return
         }
         const images = imageKey ? (sequence?.getImages() ?? []) : []
         const index = images.findIndex((image) => image.key === imageKey)
-        setPreview(
-          index < 0
-            ? { images: [{ key: imageKey ?? "", src, alt }], index: 0 }
-            : { images, index }
-        )
+        setPreview({
+          images: index < 0 ? [{ key: imageKey ?? "", src, alt }] : images,
+          index: Math.max(index, 0),
+          mobile: isMobile,
+          thumbnail: thumbnail.current,
+        })
       }}
     >
       <PreviewImageSource src={src} imageKey={imageKey}>
         {(url) => (
           <PreviewImage
             isThumbnail
+            imageRef={thumbnail}
+            thumbnailKey={imageKey ?? ""}
             src={url}
             alt={alt}
             className={cn(
@@ -117,93 +138,131 @@ export function ImagePreview({
           />
         )}
       </PreviewImageSource>
-      <DialogContent
-        showCloseButton={false}
-        className="flex h-dvh max-h-dvh w-screen max-w-none flex-col gap-0 p-0 text-body sm:h-[90dvh] sm:max-w-[90vw]"
-        onKeyDown={(event) => {
-          if (!hasNavigation) return
-          if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-            event.preventDefault()
-            showAdjacentImage(event.key === "ArrowLeft" ? -1 : 1)
-          }
-        }}
-      >
-        <ImageViewer
-          key={preview?.index}
-          src={displayedImage.src}
-          imageKey={preview?.images[preview.index].key}
-          alt={displayedImage.alt ?? ""}
-          title={
-            <DialogTitle className="truncate text-section">
-              {t("imagePreview.title")}
-            </DialogTitle>
-          }
-          close={
-            <Tooltip disabled={isMobile}>
-              <TooltipTrigger
-                render={
-                  <DialogClose
-                    render={
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        aria-label={t("imagePreview.close")}
-                      />
-                    }
-                  />
-                }
-              >
-                <XIcon />
-              </TooltipTrigger>
-              <TooltipContent className="text-caption">
-                {t("imagePreview.close")}
-              </TooltipContent>
-            </Tooltip>
-          }
-          previous={
-            hasNavigation && (
-              <Button
-                variant="outline"
-                size="icon"
-                className="absolute inset-y-0 left-2 z-10 my-auto rounded-none bg-popover text-popover-foreground"
-                aria-label={t("imagePreview.previous")}
-                disabled={preview?.index === 0}
-                focusableWhenDisabled
-                onClick={() => showAdjacentImage(-1)}
-              >
-                <ChevronLeftIcon />
-              </Button>
-            )
-          }
-          next={
-            hasNavigation && (
-              <Button
-                variant="outline"
-                size="icon"
-                className="absolute inset-y-0 right-2 z-10 my-auto rounded-none bg-popover text-popover-foreground"
-                aria-label={t("imagePreview.next")}
-                disabled={preview?.index === (preview?.images.length ?? 0) - 1}
-                focusableWhenDisabled
-                onClick={() => showAdjacentImage(1)}
-              >
-                <ChevronRightIcon />
-              </Button>
-            )
-          }
+      {preview?.mobile ? (
+        <MobileImageGallery
+          images={preview.images}
+          initialIndex={preview.index}
+          thumbnail={preview.thumbnail}
+          isClosing={isClosing}
+          onClosed={() => setExitComplete(true)}
+          photo={MobileGalleryPhoto}
         />
-        {hasNavigation && preview && (
-          <div
-            role="status"
-            className="shrink-0 pb-3 text-center text-caption color-muted tabular-nums"
-          >
-            {t("imagePreview.position", {
-              index: preview.index + 1,
-              count: preview.images.length,
-            })}
-          </div>
-        )}
-      </DialogContent>
+      ) : !isMobile || preview ? (
+        <DialogContent
+          showCloseButton={false}
+          className="flex h-dvh max-h-dvh w-screen max-w-none flex-col gap-0 p-0 text-body sm:h-[90dvh] sm:max-w-[90vw]"
+          onKeyDown={(event) => {
+            if (!hasNavigation) return
+            if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+              event.preventDefault()
+              showAdjacentImage(event.key === "ArrowLeft" ? -1 : 1)
+            }
+          }}
+        >
+          <ImageViewer
+            key={preview?.index}
+            src={displayedImage.src}
+            imageKey={preview?.images[preview.index].key}
+            alt={displayedImage.alt ?? ""}
+            title={
+              <DialogTitle className="truncate text-section">
+                {t("imagePreview.title")}
+              </DialogTitle>
+            }
+            close={
+              <Tooltip disabled={isMobile}>
+                <TooltipTrigger
+                  render={
+                    <DialogClose
+                      render={
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          aria-label={t("imagePreview.close")}
+                        />
+                      }
+                    />
+                  }
+                >
+                  <XIcon />
+                </TooltipTrigger>
+                <TooltipContent className="text-caption">
+                  {t("imagePreview.close")}
+                </TooltipContent>
+              </Tooltip>
+            }
+            previous={
+              hasNavigation && (
+                <Button
+                  variant="outline"
+                  size="icon"
+                  className="absolute inset-y-0 left-2 z-10 my-auto rounded-none bg-popover text-popover-foreground"
+                  aria-label={t("imagePreview.previous")}
+                  disabled={preview?.index === 0}
+                  focusableWhenDisabled
+                  onClick={() => showAdjacentImage(-1)}
+                >
+                  <ChevronLeftIcon />
+                </Button>
+              )
+            }
+            next={
+              hasNavigation && (
+                <Button
+                  variant="outline"
+                  size="icon"
+                  className="absolute inset-y-0 right-2 z-10 my-auto rounded-none bg-popover text-popover-foreground"
+                  aria-label={t("imagePreview.next")}
+                  disabled={
+                    preview?.index === (preview?.images.length ?? 0) - 1
+                  }
+                  focusableWhenDisabled
+                  onClick={() => showAdjacentImage(1)}
+                >
+                  <ChevronRightIcon />
+                </Button>
+              )
+            }
+          />
+          {hasNavigation && preview && (
+            <div
+              role="status"
+              className="shrink-0 pb-3 text-center text-caption color-muted tabular-nums"
+            >
+              {t("imagePreview.position", {
+                index: preview.index + 1,
+                count: preview.images.length,
+              })}
+            </div>
+          )}
+        </DialogContent>
+      ) : null}
     </Dialog>
+  )
+}
+
+// 移动预览复用缩略图位图，其他图片仍用原来源解析和重试。
+function MobileGalleryPhoto({
+  image,
+  imageRef,
+  onLoad,
+  resolvedSource,
+}: MobileGalleryPhotoProps) {
+  // 1. 已解析的图片地址直接交给图片节点。
+  const render = (url: string) => (
+    <PreviewImage
+      src={url}
+      alt={image.alt ?? ""}
+      className="size-full origin-top-left object-contain"
+      imageRef={imageRef}
+      onLoad={onLoad}
+    />
+  )
+  if (resolvedSource) return render(resolvedSource)
+  return (
+    <PreviewImageSource src={image.src} imageKey={image.key}>
+      {render}
+    </PreviewImageSource>
   )
 }
 
@@ -231,12 +290,16 @@ function PreviewImage({
   isThumbnail = false,
   width,
   onLoad,
+  imageRef,
+  thumbnailKey,
 }: {
   src: string
   alt: string
   className: string
   width?: number
   onLoad?: (img: HTMLImageElement) => void
+  imageRef?: Ref<HTMLImageElement>
+  thumbnailKey?: string
   isThumbnail?: boolean
 }) {
   const { t } = useTranslation()
@@ -262,6 +325,8 @@ function PreviewImage({
   const image = (
     <img
       src={src}
+      ref={imageRef}
+      data-preview-thumbnail={thumbnailKey}
       alt={alt}
       draggable={false}
       style={{ width }}
@@ -275,7 +340,7 @@ function PreviewImage({
       render={
         <Button
           variant="ghost"
-          className="h-auto max-w-full p-0"
+          className="h-auto max-w-full touch-manipulation p-0"
           aria-label={t("imagePreview.open", { name: alt })}
         />
       }

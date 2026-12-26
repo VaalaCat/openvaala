@@ -101,7 +101,7 @@ internal fun ExecutorSettings(server: SettingsServer, serverName: String, receip
         if (!working && !receipt.unconfirmed && feedback != null) TextButton(onClick = { attempt++ }) { Text("刷新") }
         if (loaded != null && !working && !receipt.unconfirmed) {
             val rows = loaded.runtime + loaded.configs.values.filter { c -> loaded.runtime.none { it.id == c.id } }
-                .map { ExecutorDetails(it.id, it.kind, it.description, it.workspaceDirectory) }
+                .map { ExecutorDetails(it.id, it.kind, it.description, it.workspaceDirectory, pathStyle = PathStyle.Posix) }
             if (rows.isEmpty()) Text("还没有执行环境")
             for (row in rows) {
                 val configured = loaded.configs[row.id]?.takeIf { it.kind == ExecutorKind.Ssh && row.id !in builtinExecutorIds }

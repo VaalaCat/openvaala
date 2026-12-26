@@ -2,16 +2,17 @@ package app
 
 import (
 	"context"
-	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
-	"github.com/VaalaCat/openvaala/pkg/world"
-	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
-	"github.com/coder/websocket"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
+	"github.com/coder/websocket"
 )
 
 func TestWebviewProxy(t *testing.T) {
@@ -105,7 +106,7 @@ func (f proxyWorldFrames) WriteFrame(ctx context.Context, data []byte) error {
 }
 func (f proxyWorldFrames) Close() error { return f.socket.CloseNow() }
 func TestWebviewWorldProxy(t *testing.T) {
-	identity, err := world.LoadOrCreateIdentity(filepath.Join(t.TempDir(), "node", "identity"))
+	identity, err := worldpeer.LoadOrCreateIdentity(filepath.Join(t.TempDir(), "node", "identity"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +117,7 @@ func TestWebviewWorldProxy(t *testing.T) {
 			return
 		}
 		defer sock.CloseNow()
-		peer, err := world.AcceptSecureChannel(ctx, proxyWorldFrames{sock}, identity)
+		peer, err := worldpeer.AcceptSecureChannel(ctx, proxyWorldFrames{sock}, identity)
 		if err != nil {
 			t.Error(err)
 			return
@@ -141,7 +142,7 @@ func TestWebviewWorldProxy(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	link, err := world.FormatRemoteAccessURL(srv.URL, world.RemoteAccessTarget{PublicKey: identity.SignPublic, Entries: worldprotocol.PeerEntries{DirectURLs: []string{srv.URL}}})
+	link, err := worldpeer.FormatRemoteAccessURL(srv.URL, worldpeer.RemoteAccessTarget{PublicKey: identity.SignPublic, Entries: worldprotocol.PeerEntries{DirectURLs: []string{srv.URL}}})
 	if err != nil {
 		t.Fatal(err)
 	}

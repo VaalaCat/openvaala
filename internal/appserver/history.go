@@ -266,13 +266,20 @@ func (c *appServerConnection) listThreadItems(ctx context.Context, params codexT
 	if err != nil {
 		return nil, getCodexError(err, params.ThreadID)
 	}
-	// 4. 按日志正序翻译 Item，倒序请求在翻译后反转条目。
+	// 4. 按日志正序翻译 Item，分页截开的首轮补查更早的助手回复。
 	items := page.items
 	if direction == storage.DirectionDesc {
 		items = slices.Clone(items)
 		slices.Reverse(items)
 	}
-	entries, err := c.getItemEntries(ctx, thread, items, records)
+	var modelCallsWithReply map[turnModelCall]struct{}
+	if page.oldestOrdinal > 1 && (direction == storage.DirectionDesc || cursor != 0) {
+		modelCallsWithReply, err = c.readModelRepliesBeforePage(ctx, thread, items, page.oldestOrdinal)
+		if err != nil {
+			return nil, getCodexError(err, params.ThreadID)
+		}
+	}
+	entries, err := c.getItemEntries(ctx, thread, items, records, modelCallsWithReply)
 	if err != nil {
 		return nil, getCodexError(err, params.ThreadID)
 	}
@@ -289,7 +296,7 @@ func (c *appServerConnection) listThreadItems(ctx context.Context, params codexT
 }
 
 // getItemEntries 按 Turn 开始时的 Executor 设置转换一页 Item。
-func (c *appServerConnection) getItemEntries(ctx context.Context, thread historyThread, items []*defs.Item, records []defs.Turn) ([]codexThreadItemEntry, error) {
+func (c *appServerConnection) getItemEntries(ctx context.Context, thread historyThread, items []*defs.Item, records []defs.Turn, modelCallsWithReply map[turnModelCall]struct{}) ([]codexThreadItemEntry, error) {
 	// 1. 空输入返回空条目，否则读取 Session 并按连续 Turn 切分。
 	entries := []codexThreadItemEntry{}
 	if len(items) == 0 {
@@ -325,9 +332,52 @@ func (c *appServerConnection) getItemEntries(ctx context.Context, thread history
 	agentPaths := getAgentPaths(sessions)
 	for _, segment := range segments {
 		translator := newTurnItemTranslator(thread.conversation.ID, thread.conversation.RootSessionID, thread.sessionID, agentPaths, recordsByID[segment[0].TurnID])
-		entries = append(entries, translator.getThreadItems(segment)...)
+		entries = append(entries, translator.getThreadItems(segment, modelCallsWithReply)...)
 	}
 	return entries, nil
+}
+
+// readModelRepliesBeforePage 补查本页首轮候选推理之前已出现的同调用回复。
+func (c *appServerConnection) readModelRepliesBeforePage(ctx context.Context, thread historyThread, items []*defs.Item, oldestOrdinal storage.Ordinal) (map[turnModelCall]struct{}, error) {
+	// 1. 登记本页首轮还未见到回复的候选调用。
+	turnID := items[0].TurnID
+	if turnID == "" {
+		return nil, nil
+	}
+	inPageReplies := make(map[defs.ModelCallID]struct{})
+	missingReplies := make(map[defs.ModelCallID]struct{})
+	for _, item := range items {
+		if item.TurnID != turnID {
+			break
+		}
+		if isModelReply(item) {
+			inPageReplies[item.ModelCallID] = struct{}{}
+		} else if _, seen := inPageReplies[item.ModelCallID]; !seen && isEmptyEncryptedReasoning(item) {
+			missingReplies[item.ModelCallID] = struct{}{}
+		}
+	}
+	if len(missingReplies) == 0 {
+		return nil, nil
+	}
+	// 2. 倒序读取同轮前缀，找到这些回复或离开该轮时结束。
+	modelCallsWithReply := make(map[turnModelCall]struct{})
+	for logged, err := range c.scanItems(ctx, thread.conversation.ID, thread.sessionID, storage.DirectionDesc, oldestOrdinal, nil) {
+		if err != nil {
+			return nil, err
+		}
+		item := logged.Item
+		if item.TurnID != turnID || item.Kind == defs.ItemSessionFork {
+			break
+		}
+		if _, missing := missingReplies[item.ModelCallID]; missing && isModelReply(item) {
+			modelCallsWithReply[turnModelCall{turnID, item.ModelCallID}] = struct{}{}
+			delete(missingReplies, item.ModelCallID)
+			if len(missingReplies) == 0 {
+				break
+			}
+		}
+	}
+	return modelCallsWithReply, nil
 }
 
 // getHistoryThread 定位 Thread 的对话记录和日志所属 Session。
@@ -721,6 +771,9 @@ func (c *appServerConnection) readItemsPage(ctx context.Context, conversationID 
 			break
 		}
 		lastOrdinal = logged.Ordinal
+		if page.oldestOrdinal == 0 || logged.Ordinal < page.oldestOrdinal {
+			page.oldestOrdinal = logged.Ordinal
+		}
 		page.items = append(page.items, logged.Item)
 	}
 	return page, nil
@@ -732,7 +785,7 @@ func newThreadTurns(conversationID defs.ConversationID, rootSessionID, sessionID
 	turns := make([]codexTurn, 0, len(records))
 	for _, record := range records {
 		turn := newCodexRecordTurn(record)
-		for _, entry := range newTurnItemTranslator(conversationID, rootSessionID, sessionID, agentPaths, record).getThreadItems(itemsByTurn[record.ID]) {
+		for _, entry := range newTurnItemTranslator(conversationID, rootSessionID, sessionID, agentPaths, record).getThreadItems(itemsByTurn[record.ID], nil) {
 			turn.Items = append(turn.Items, entry.Item)
 		}
 		turn.ItemsView = codexTurnItemsFull

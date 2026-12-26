@@ -49,7 +49,7 @@ import { notifySuccess } from "@/lib/notify"
 import type { ListDomainsResult } from "@/lib/api/protocol.gen"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Checkbox } from "@/components/ui/checkbox"
+import { Checkbox } from "@/components/base/checkbox"
 import {
   Dialog,
   DialogContent,

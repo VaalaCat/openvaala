@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/VaalaCat/openvaala/internal/desktopwire"
+
 	"github.com/VaalaCat/openvaala/internal/config"
 	"github.com/VaalaCat/openvaala/pkg/agent"
 	"github.com/VaalaCat/openvaala/pkg/conversation"
@@ -218,7 +220,26 @@ type ListDirectoriesParams struct {
 
 // ListExecutorConfigsResult 是 executor/config/list 的返回结果。
 type ListExecutorConfigsResult struct {
-	Executors []defs.ExecutorConfig `json:"executors"`
+	Executors    []defs.ExecutorConfig `json:"executors"`
+	LocalDesktop *defs.DesktopConfig   `json:"local_desktop,omitempty"`
+}
+
+// GetExecutorConnectCommandsParams 指定机器和没有开启远程访问时的 serve 地址。
+type GetExecutorConnectCommandsParams struct {
+	ExecutorID string `json:"executor_id"`
+	ServerURL  string `json:"server_url"`
+}
+
+// GetExecutorConnectCommandsResult 返回机器连接链接和各环境的命令。
+type GetExecutorConnectCommandsResult struct {
+	Link       string                       `json:"link"`
+	IsLoopback bool                         `json:"is_loopback"`
+	Options    []defs.ExecutorConnectOption `json:"options"`
+}
+
+// SetLocalDesktopParams 是 executor/setLocalDesktop 的参数。
+type SetLocalDesktopParams struct {
+	Desktop *defs.DesktopConfig `json:"desktop"`
 }
 
 // SetExecutorParams 是 executor/set 的参数。
@@ -1019,4 +1040,40 @@ type BrowserClosedParams struct {
 	AttachmentID string `json:"attachment_id"`
 	// Reason 是可展示的结束原因。
 	Reason string `json:"reason"`
+}
+
+// ── 桌面接入请求、响应与通知 ──
+
+// DesktopAttachResult 返回本连接新建的双向桌面流。
+type DesktopAttachResult struct {
+	StreamID uint32 `json:"stream_id"`
+	// DesktopID 供新连接加入这次桌面，关闭桌面后失效。
+	DesktopID string `json:"desktop_id"`
+}
+
+// JoinDesktopParams 指定新连接要加入的桌面。
+type JoinDesktopParams struct {
+	DesktopID string `json:"desktop_id"`
+}
+
+// DesktopDetachParams 指定本连接要断开的桌面流。
+type DesktopDetachParams struct {
+	StreamID uint32 `json:"stream_id"`
+}
+
+// DesktopClosedParams 由服务端在桌面流自行结束时发给所属连接。
+type DesktopClosedParams struct {
+	StreamID uint32                   `json:"stream_id"`
+	Error    desktopwire.DesktopError `json:"error"`
+}
+
+// ExecutorStatusParams 选择要订阅或退订的 envd Executor。
+type ExecutorStatusParams struct {
+	ExecutorID string `json:"executor_id"`
+}
+
+// ExecutorStatusUpdatedParams 通知反向连接的状态变化。
+type ExecutorStatusUpdatedParams struct {
+	ExecutorID string          `json:"executor_id"`
+	Status     defs.EnvdStatus `json:"status"`
 }

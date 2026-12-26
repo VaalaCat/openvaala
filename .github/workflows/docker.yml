@@ -22,13 +22,13 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
       - name: Build WebUI
         run: |
           pnpm install --frozen-lockfile --filter openvaala-web
           pnpm --dir www build
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
       - uses: ko-build/setup-ko@v0.9
         with:
           version: v0.18.1

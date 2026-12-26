@@ -27,6 +27,29 @@ func testDesktop() *Desktop {
 	return &Desktop{ctx: context.Background(), preferences: defaultPreferences(), translations: loadTranslations(), localServer: remoteServer{ID: localServerID}, serverConnection: server, serverConnections: map[string]*serverConnection{localServerID: server}, sidebarSource: "local", newAgent: "default", newExecutor: "local", parkedDrafts: map[draftKey]*conversationDraft{}, workspace: newDesktopConversation(readingTarget{server: server}, defs.Conversation{}), images: map[imageResourceKey]*imageResource{}, skillCatalogs: map[skillCatalogKey]*skillCatalog{}}
 }
 
+// TestWebViewExitShowsNativeDraft 验证 WebView 中退出时能看见原生的确认和草稿。
+func TestWebViewExitShowsNativeDraft(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		quit func(*Desktop)
+	}{
+		{"window", func(d *Desktop) { d.handleWindowClose(new(mygo.CloseEvent)) }},
+		{"tray", (*Desktop).quitFromThisComputerTray},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.UIMode = UIModeWebView
+			d.uiMode.Set(UIModeWebView)
+			d.page = "executors"
+			d.executorDraft = &executorDraft{Kind: defs.ExecutorKindEnvd, ID: "test-machine", Description: "unsaved change"}
+			tt.quit(d)
+			if d.uiMode.Peek() != UIModeNative || !d.confirmExit.Peek() || d.page != "executors" || d.executorDraft.Description != "unsaved change" {
+				t.Fatal("exit did not reveal the original editor with its confirmation and draft")
+			}
+		})
+	}
+}
+
 // TestDesktopViews 验证主要工作区在正常和窄窗口中能真实构建。
 func TestDesktopViews(t *testing.T) {
 	ui.TakeTurn(t)
@@ -34,7 +57,7 @@ func TestDesktopViews(t *testing.T) {
 	for _, tt := range []struct {
 		name, page, want string
 		width            int
-	}{{"new", "", "想一起完成什么？", 1280}, {"narrow", "", "发送", 680}, {"thread", "", "原生工作台已经完成", 1280}, {"thread-dark", "", "原生工作台已经完成", 1280}, {"general", "general", "恢复默认外观", 1280}, {"provider", "providers", "服务标识", 1280}, {"hooks", "hooks", "Hook", 1280}, {"archive", "", "没有归档的对话", 1280}} {
+	}{{"new", "", "想一起完成什么？", 1280}, {"narrow", "", "发送", 680}, {"thread", "", "原生工作台已经完成", 1280}, {"thread-dark", "", "原生工作台已经完成", 1280}, {"general", "general", "恢复默认外观", 1280}, {"provider", "providers", "ID", 1280}, {"hooks", "hooks", "Hook", 1280}, {"archive", "", "没有归档的对话", 1280}} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
 			d.page = tt.page
@@ -80,6 +103,126 @@ func TestDesktopViews(t *testing.T) {
 	}
 }
 
+type pinTestWindow struct {
+	testUpdateWindow
+	pinned bool
+}
+
+func (w *pinTestWindow) SetAlwaysOnTop(v bool) { w.pinned = v }
+
+// TestDesktopSmallWindow 验证两种桌面外壳在最小窗口还能读、写、拖动并置顶。
+func TestDesktopSmallWindow(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		style, language string
+		bar             ui.TitleBar
+	}{
+		{"workbench", "en", ui.TitleBar{Height: 36, Right: 120}},
+		{"floating", "zh-CN", ui.TitleBar{Height: 36, Left: 68}},
+	} {
+		t.Run(tc.style, func(t *testing.T) {
+			d := sessionFooterFixture("root")
+			d.preferences.Style, d.preferences.Language = tc.style, tc.language
+			d.preferences.Width, d.preferences.Height = 240, 240
+			d.preferencesPath = filepath.Join(t.TempDir(), "preferences.json")
+			window := &pinTestWindow{testUpdateWindow: testUpdateWindow{updates: make(chan func(), 16)}}
+			client := &historyPageClient{Client: &sidebarInvalidationClient{}}
+			d.window, d.windowPinSupported, d.client = window, true, client
+			tab := d.getSelectedSessionTab()
+			tab.items = []viewItem{{Ordinal: 1, Item: &defs.Item{ID: "reply", Kind: defs.ItemMessage, Message: &defs.Message{Content: replaceDraftText(nil, "Desktop companion check")}}}}
+			tt := ui.NewTester(d.view, 240, 240)
+			defer tt.Close()
+			tt.SetTitleBar(tc.bar)
+			tt.Advance(time.Second)
+			bounds := func(label string) ui.Rect {
+				t.Helper()
+				r, ok := tt.Find(label)
+				if !ok || r.W < 18 || r.H < 18 || r.X < 0 || r.Y < 0 || r.X+r.W > 240 || r.Y+r.H > 240 {
+					t.Fatalf("%q 被裁剪：%+v", label, r)
+				}
+				return r
+			}
+			click := func(label string) {
+				t.Helper()
+				if err := tt.Click(label); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pin := d.t("window.pin")
+			actions := bounds(d.t("window.actions"))
+			pinBounds := bounds(pin)
+			if pinBounds.X < actions.X+actions.W || pinBounds.X+pinBounds.W > 240-tc.bar.Right {
+				t.Fatalf("置顶按钮挡住其他操作：%+v", pinBounds)
+			}
+			left := tc.bar.Left
+			if tc.style == "floating" {
+				side := bounds(d.t("toggle.sidebar"))
+				left = side.X + side.W
+			}
+			tt.ClickAt(ui.Point{X: (left + actions.X) / 2, Y: 18})
+			if tt.WindowDrags() != 1 {
+				t.Fatal("紧凑标题栏没有可拖动区")
+			}
+			for _, want := range []bool{true, false} {
+				click(pin)
+				button, _ := tt.AccessByRole(ui.RoleButton, pin)
+				restored := testDesktop()
+				restored.preferencesPath = d.preferencesPath
+				if err := restored.loadPreferences(); err != nil {
+					t.Fatal(err)
+				}
+				if window.pinned != want || button.Checked != want || restored.preferences.WindowPinned != want || restored.preferences.Width != 240 || restored.preferences.Height != 240 {
+					t.Fatalf("置顶或尺寸没有同步：窗口 %v，按钮 %+v，偏好 %v %dx%d", window.pinned, button, restored.preferences.WindowPinned, restored.preferences.Width, restored.preferences.Height)
+				}
+			}
+			bounds("Desktop companion check")
+			click(d.t("toggle.sidebar"))
+			tt.Advance(time.Second)
+			bounds(d.t("search.conversations"))
+			tt.Key(0, ui.KeyEscape)
+			tt.Advance(time.Second)
+			message := d.t("message")
+			send := d.t("send")
+			click(message)
+			const draft = "Draft one\nDraft two\nDraft three\nDraft four\nDraft five\nDraft six\nDraft seven\nDraft eight"
+			// Tester 直接送入多行文本，不读取系统剪贴板。
+			tt.Type(draft)
+			checkDraft := func(width, height float32) float32 {
+				t.Helper()
+				tt.Resize(width, height)
+				tt.Advance(time.Second)
+				tt.Key(0, ui.KeyEnd)
+				field, _ := tt.Find(message)
+				button, _ := tt.Find(send)
+				last, _ := tt.Find("Desktop companion check")
+				caret := tt.TextInputState().Caret
+				if field.W == 0 || button.W == 0 || last.H < 18 || last.Y+last.H > field.Y || field.Y < 0 || button.Y+button.H > height || caret.H <= 0 || float32(caret.Y) < field.Y || float32(caret.Y+caret.H) > field.Y+field.H {
+					t.Fatalf("%gx%g 下未能同时显示回复、输入光标和发送：回复 %+v，输入 %+v，光标 %+v，发送 %+v", width, height, last, field, caret, button)
+				}
+				return field.H
+			}
+			shortField := checkDraft(240, 240)
+			for _, width := range []float32{479, 480, 840} {
+				checkDraft(width, 240)
+			}
+			if tallField := checkDraft(840, 820); tallField < shortField+48 {
+				t.Fatalf("拉高后输入框不再恢复正常行数：矮窗 %g，高窗 %g", shortField, tallField)
+			}
+			checkDraft(240, 240)
+			tt.Type("!")
+			click(d.t("send"))
+			d.tasks.Wait()
+			if len(client.inputs) != 1 || draftText(client.inputs[0].Content) != draft+"!" {
+				t.Fatalf("紧凑窗口没有送出输入：%+v", client.inputs)
+			}
+			tt.Resize(1280, 820)
+			if tt.HasText(d.t("window.actions")) || !tt.HasText(pin) {
+				t.Fatal("常规窗口未恢复标题栏操作或遗漏置顶按钮")
+			}
+		})
+	}
+}
+
 // TestDesktopTitleBarWorkLocation 验证工作位置和系统窗口按钮的相对布局。
 func TestDesktopTitleBarWorkLocation(t *testing.T) {
 	ui.TakeTurn(t)
@@ -117,7 +260,7 @@ func TestDesktopTitleBarWorkLocation(t *testing.T) {
 			if err := tester.Click(d.t("workspace")); err != nil {
 				t.Fatal(err)
 			}
-			if !d.locationOpen {
+			if !d.locationOpen.Peek() {
 				t.Fatal("work location settings did not open")
 			}
 		})
@@ -293,8 +436,13 @@ func TestDesktopFloatingFrames(t *testing.T) {
 			// 2. 中心左缘位于侧栏和两段 8pt 间距之后；最外角透出窗底，内侧为标题栏底色。
 			if page != "files" {
 				pixel(280, 44, theme.Colors.Window)
-				pixel(296, 46, theme.Colors.TabBar)
-				pixel(380, 44, theme.Colors.BorderVariant.Over(theme.Colors.Panel))
+				bar := theme.Colors.TabBar
+				if page == "general" {
+					fill := img.RGBAAt(1100, 800)
+					bar = s.RGB(fill.R, fill.G, fill.B)
+				}
+				pixel(296, 46, bar)
+				pixel(380, 44, theme.Colors.BorderVariant.Over(bar))
 				return
 			}
 			// 3. 文件标题与正文同用一圈 1pt 描边，内侧不再重复绘制。
@@ -388,7 +536,7 @@ func TestTouchTabSheet(t *testing.T) {
 		d.preferences.Workspace.Right.Open = false
 		openIdleConversation(d, "")
 		d.workspace.record.Title = "Project notes"
-		d.executors = []conversation.ExecutorDetails{{ID: "work", Kind: defs.ExecutorKindSSH}}
+		d.executors = []conversation.ExecutorDetails{{ID: "work", Kind: defs.ExecutorKindSSH, Capabilities: []defs.ExecutorCapability{defs.ExecutorCapabilityTerminal, defs.ExecutorCapabilityBrowser}}}
 		d.workspace.record.ExecutorSettings.DefaultExecutorID = "work"
 		tt := ui.NewTester(d.view, width, 844)
 		defer tt.Close()
@@ -402,11 +550,14 @@ func TestTouchTabSheet(t *testing.T) {
 			}
 			tt.Advance(time.Second)
 		}
+		if tt.HasExactText(d.t("terminal")) {
+			t.Fatal("终端入口应只在标签面板里", tt.Texts())
+		}
 		click(d.t("mobile.tabs"))
-		if !tt.HasText(d.t("terminal.new")) {
+		if !tt.HasExactText(d.t("terminal")) {
 			t.Fatal(tt.Texts())
 		}
-		click(d.t("mobile.newBrowser"))
+		click(d.t("browser.new"))
 		if _, ok := d.workspace.selectedPane.getSelectedTab().(*browserTab); !ok {
 			t.Fatal("没有打开浏览器")
 		}
@@ -455,7 +606,7 @@ func TestTouchWelcomeActions(t *testing.T) {
 				t.Fatal("未填入建议或激活编辑器")
 			}
 			click(d.t("mobile.tabs"))
-			if tt.HasText(d.t("terminal.new")) || tt.HasText(d.t("mobile.newBrowser")) {
+			if tt.HasExactText(d.t("terminal")) || tt.HasExactText(d.t("browser.new")) {
 				t.Fatal(tt.Texts())
 			}
 			tt.ClickAt(ui.Point{X: 160, Y: 170})
@@ -690,6 +841,39 @@ func TestDesktopTouchDialogFocus(t *testing.T) {
 				t.Fatalf("初始焦点错误：active=%v，预期编辑器=%s", active, tc.editor)
 			}
 			dismissTouchDialog(t, tt, d, ui.Point{X: dialog.Bounds.Center().X, Y: dialog.Bounds.Y + 20})
+		})
+	}
+}
+
+func TestAppMenuHonorsOpenDialogs(t *testing.T) {
+	ui.TakeTurn(t)
+	before := mygo.App.Menu()
+	defer mygo.App.SetMenu(before)
+	for _, name := range []string{"none", "confirmation", "conversation settings", "work location"} {
+		t.Run(name, func(t *testing.T) {
+			d := testDesktop()
+			d.window = &testUpdateWindow{}
+			switch name {
+			case "confirmation":
+				d.confirmOpen = true
+			case "conversation settings":
+				d.locationOpen.Set(true)
+			case "work location":
+				d.newWorkLocationOpen.Set(true)
+			}
+			d.installMenu()
+			for _, group := range mygo.App.Menu().Items() {
+				for _, item := range group.Submenu {
+					if item.Accelerator == "CmdOrCtrl+," {
+						item.Click(item, nil)
+						if (d.page == "general") != (name == "none") {
+							t.Fatalf("menu navigated to %q with %s", d.page, name)
+						}
+						return
+					}
+				}
+			}
+			t.Fatal("settings menu accelerator missing")
 		})
 	}
 }

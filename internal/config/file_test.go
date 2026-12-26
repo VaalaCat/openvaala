@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"maps"
@@ -23,6 +24,46 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
+
+// TestSetEnvdExecutorCapabilities 检查保存和上报信息不会把空权限列表改成默认值。
+func TestSetEnvdExecutorCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		capabilities []defs.ExecutorCapability
+		wantJSON     string
+	}{
+		{name: "default"},
+		{name: "empty", capabilities: []defs.ExecutorCapability{}, wantJSON: `"capabilities":[]`},
+		{name: "file", capabilities: []defs.ExecutorCapability{defs.ExecutorCapabilityFile}, wantJSON: `"capabilities":["file"]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := config.NewConfigFiles(&config.LoadConfigOpt{Home: t.TempDir()})
+			definition := defs.ExecutorConfig{ID: "machine", Kind: defs.ExecutorKindEnvd, Description: "machine", Capabilities: tc.capabilities}
+			if _, err := files.SetExecutor(t.Context(), definition); err != nil {
+				t.Fatal(err)
+			}
+			listed, err := files.ListExecutorConfigs(t.Context())
+			if err != nil || len(listed) != 1 {
+				t.Fatalf("executor configs = %d, %v", len(listed), err)
+			}
+			machine := defs.EnvdMachineInfo{PathStyle: defs.PathStylePOSIX, HomeDirectory: "/home/user", Shells: []string{"bash"}}
+			if _, err := files.SaveEnvdMachine(t.Context(), "machine", listed[0].Envd.Token, machine); err != nil {
+				t.Fatal(err)
+			}
+			listed, err = files.ListExecutorConfigs(t.Context())
+			if err != nil || len(listed) != 1 || !reflect.DeepEqual(listed[0].Capabilities, tc.capabilities) {
+				t.Fatalf("capabilities not preserved: %v", err)
+			}
+			output, err := json.Marshal(listed[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantJSON == "" && strings.Contains(string(output), `"capabilities"`) || tc.wantJSON != "" && !strings.Contains(string(output), tc.wantJSON) {
+				t.Fatalf("config JSON did not preserve the capability list")
+			}
+		})
+	}
+}
 
 func TestSetSkillDisabled(t *testing.T) {
 	const unrelated = "# settings header\nskills:\n  directory: custom-skills # shared location\n"
@@ -1594,6 +1635,64 @@ func TestConfigFilesProviderModelRoundTrip(t *testing.T) {
 	}
 }
 
+// TestConfigFilesSetLocalDesktop 核对 local 桌面配置的读回和写入失败恢复。
+func TestConfigFilesSetLocalDesktop(t *testing.T) {
+	const original = "# before\nserver:\n  listen: 127.0.0.1:8686 # serve\nmodels: {} # models\n"
+	old := &defs.DesktopConfig{VNCAddress: "127.0.0.1:5900", VNCPassword: "old"}
+	next := &defs.DesktopConfig{VNCAddress: "127.0.0.1:5901", VNCPassword: "12345678"}
+	for _, tc := range []struct {
+		name, content string
+		desktop, want *defs.DesktopConfig
+		wantError     bool
+	}{
+		{"add", original, next, next, false},
+		{"replace", "server:\n  desktop:\n    vnc_address: 127.0.0.1:5900\n    vnc_password: old\n", next, next, false},
+		{"delete", "server:\n  desktop:\n    vnc_address: 127.0.0.1:5900\n", &defs.DesktopConfig{VNCPassword: "unused"}, nil, false},
+		{"missing_file", "", next, next, false},
+		{"invalid_restore", "server:\n  desktop:\n    vnc_address: 127.0.0.1:5900\n    vnc_password: old\n", &defs.DesktopConfig{VNCAddress: "abc"}, old, true},
+		{"empty_host_restore", original, &defs.DesktopConfig{VNCAddress: ":5900"}, nil, true},
+		{"empty_port_restore", original, &defs.DesktopConfig{VNCAddress: "127.0.0.1:"}, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			path := filepath.Join(home, "config.yaml")
+			if tc.content != "" {
+				if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			files := config.NewConfigFiles(&config.LoadConfigOpt{Home: home, Path: path})
+			if _, err := files.SetLocalDesktop(t.Context(), tc.desktop); tc.wantError {
+				if err == nil || !strings.HasSuffix(err.Error(), "desktop vnc_address must be host:port") {
+					t.Fatalf("SetLocalDesktop: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			content, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := files.GetLocalDesktop(t.Context())
+			if err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("local desktop did not round-trip: %v", err)
+			}
+			if tc.want == next && !strings.Contains(string(content), `vnc_password: "12345678"`) {
+				t.Fatal("numeric password was not quoted")
+			}
+			if tc.wantError && string(content) != tc.content {
+				t.Fatal("invalid write changed the original file")
+			}
+			if tc.name == "delete" && strings.Contains(string(content), "server:") {
+				t.Fatal("empty server remained")
+			}
+			if tc.name == "add" && (!strings.Contains(string(content), "# before\nserver:\n  listen: 127.0.0.1:8686 # serve") || !strings.HasSuffix(string(content), "models: {} # models\n")) {
+				t.Fatal("unrelated settings or comments changed")
+			}
+		})
+	}
+}
+
 // TestConfigFilesExecutorCRUD 验证 SSH Executor 的新增、修改、删除、非法/内置 ID 拒绝以及校验失败自动回滚。
 func TestConfigFilesExecutorCRUD(t *testing.T) {
 	home := t.TempDir()
@@ -1667,6 +1766,28 @@ func TestConfigFilesExecutorCRUD(t *testing.T) {
 			},
 			wantErr: "absolute remote path",
 		},
+		{
+			name: "virtual_desktop_rejected",
+			cfg: defs.ExecutorConfig{
+				ID:          "dev-box",
+				Kind:        defs.ExecutorKindVirtual,
+				Description: "Virtual box",
+				Desktop:     &defs.DesktopConfig{VNCAddress: "127.0.0.1:5900"},
+			},
+			wantErr: "executor desktop is only supported for local, ssh and envd",
+		},
+		{
+			name: "desktop_bad_address",
+			cfg: defs.ExecutorConfig{
+				ID:                 "dev-box",
+				Kind:               defs.ExecutorKindSSH,
+				Description:        "Broken desktop",
+				WorkspaceDirectory: "/home/coder/workspace",
+				SSH:                &defs.SSHExecutorConfig{Address: "coder@10.0.0.5"},
+				Desktop:            &defs.DesktopConfig{VNCAddress: "127.0.0.1"},
+			},
+			wantErr: "desktop vnc_address must be host:port",
+		},
 	}
 	for _, tt := range badCases {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1679,6 +1800,25 @@ func TestConfigFilesExecutorCRUD(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(afterBad, []defs.ExecutorConfig{devBox}) {
 		t.Fatalf("ListExecutorConfigs after failed writes = %+v, %v; want preserved %+v", afterBad, err, devBox)
 	}
+
+	t.Run("desktop_round_trip", func(t *testing.T) {
+		// 1. 写入带 desktop 的配置，读回的地址已去掉首尾空白，密码原样；调用方传入的值不变。
+		desktop := &defs.DesktopConfig{VNCAddress: " 127.0.0.1:5900 ", VNCPassword: " vnc secret "}
+		withDesktop := devBox
+		withDesktop.Desktop = desktop
+		if _, err := files.SetExecutor(t.Context(), withDesktop); err != nil {
+			t.Fatalf("SetExecutor(desktop) err = %v", err)
+		}
+		want := devBox
+		want.Desktop = &defs.DesktopConfig{VNCAddress: "127.0.0.1:5900", VNCPassword: " vnc secret "}
+		listed, err := files.ListExecutorConfigs(t.Context())
+		if err != nil || !reflect.DeepEqual(listed, []defs.ExecutorConfig{want}) {
+			t.Fatalf("ListExecutorConfigs() = %+v, %v; want %+v", listed, err, []defs.ExecutorConfig{want})
+		}
+		if desktop.VNCAddress != " 127.0.0.1:5900 " {
+			t.Fatalf("caller desktop = %+v, want unchanged", desktop)
+		}
+	})
 
 	// 4. 修改并删除，以及删除不存在或内置 ID 的报错。
 	devBox.Description = "Updated build box"
@@ -1983,5 +2123,31 @@ func TestSaveWorldSettings(t *testing.T) {
 				t.Fatal(got)
 			}
 		})
+	}
+}
+
+// TestEnvdMachineSaveAfterDeletion 验证已删的执行器不再接收机器资料。
+func TestEnvdMachineSaveAfterDeletion(t *testing.T) {
+	files := config.NewConfigFiles(&config.LoadConfigOpt{Home: t.TempDir()})
+	ctx := t.Context()
+	_, err := files.SetExecutor(ctx, defs.ExecutorConfig{ID: "machine", Kind: defs.ExecutorKindEnvd, Description: "machine"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	configs, err := files.ListExecutorConfigs(ctx)
+	if err != nil || len(configs) != 1 {
+		t.Fatalf("configs len=%d err=%v", len(configs), err)
+	}
+	_, err = files.DeleteExecutor(ctx, "machine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = files.SaveEnvdMachine(ctx, "machine", configs[0].Envd.Token, defs.EnvdMachineInfo{PathStyle: defs.PathStylePOSIX, HomeDirectory: "/home/machine"})
+	if err == nil || err.Error() != "this machine was removed from serve" {
+		t.Fatalf("save after removal: %v", err)
+	}
+	configs, err = files.ListExecutorConfigs(ctx)
+	if err != nil || len(configs) != 0 {
+		t.Fatalf("configs len=%d err=%v", len(configs), err)
 	}
 }

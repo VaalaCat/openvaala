@@ -1,29 +1,27 @@
 package runtimeclient
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
+	"io"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/VaalaCat/openvaala/internal/desktopwire"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
-	"github.com/VaalaCat/openvaala/pkg/world"
-	"github.com/coder/websocket"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 )
 
 const (
-	// dialTimeout 是一次拨号的超时。
+	// dialTimeout 是连接初始化及客户端内部请求的等待上限。
 	dialTimeout = 10 * time.Second
-	// maxFrameBytes 是 Client 读取单帧的上限：一页历史通常是 4 MiB 加最后 1 条 Item，远小于它；
-	// 单条 Item 极大（例如超过 28 MiB 的工具输出）时一页仍可能超过，读取失败后连接断开，Client 自动重连。
-	maxFrameBytes = 32 << 20
 	// maxRequestFrameBytes 是 serve 的单帧读取上限，与 pkg/runtimeserver 的 maxFrameBytes 一致。
 	// 编码后的请求超过上限时，客户端直接返回错误，不发送、不重试。
 	maxRequestFrameBytes = 32 << 20
@@ -38,7 +36,7 @@ var (
 
 // clientConnection 是一条已建立的 WebSocket 连接：为请求分配 id 并配对响应，把通知交给 Client 事件循环。
 type clientConnection struct {
-	conn             world.SecureChannel
+	conn             worldpeer.SecureChannel
 	connectionCtx    context.Context
 	cancelConnection context.CancelCauseFunc
 	outgoing         chan outgoingClientFrame
@@ -60,18 +58,88 @@ type clientConnection struct {
 	pendingCalls syncmap.SyncMap[int64, pendingClientCall]
 	// browserStreams 将本连接的浏览器流号对应到接入标识。
 	browserStreams syncmap.SyncMap[uint32, string]
+	// desktopStreams 按流号登记本连接的双向桌面流。
+	desktopStreams syncmap.SyncMap[uint32, *desktopStream]
+	desktopPreview *desktopPreview
 	// closed 在读循环结束、连接关闭后关闭；等待中的请求随之返回 ErrConnectionLost。
 	closed chan struct{}
+}
+
+// desktopStream 接收同一连接上按流号分发的桌面字节。
+type desktopStream struct {
+	connection *clientConnection
+	id         uint32
+	desktopID  string
+	preview    *desktopPreview
+	ctx        context.Context
+	cancel     context.CancelCauseFunc
+	inbound    chan []byte
+	// unread 只由 Read 持有，保存上一段还未交付的字节。
+	unread []byte
+}
+
+// Read 先交付已接收的所有字节，再交付流的结束原因。
+func (s *desktopStream) Read(p []byte) (int, error) {
+	// 1. 读完上一段后取队列里的下一段。结束原因不占用队列。
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if len(s.unread) == 0 {
+		select {
+		case s.unread = <-s.inbound:
+		case <-s.ctx.Done():
+			select {
+			case s.unread = <-s.inbound:
+			default:
+				return 0, context.Cause(s.ctx)
+			}
+		}
+	}
+	n := copy(p, s.unread)
+	s.unread = s.unread[n:]
+	return n, nil
+}
+
+// Write 将字节分段写入本连接，连接或流结束时返回原因。
+func (s *desktopStream) Write(p []byte) (int, error) {
+	// 1. 已结束的流不再写出新数据。
+	if err := context.Cause(s.ctx); err != nil {
+		return 0, err
+	}
+	return s.connection.writeDesktop(s.ctx, s.id, p)
+}
+
+// Close 结束本地流；主动关闭时通知服务端释放对应桌面。
+func (s *desktopStream) Close() error {
+	if s.preview != nil {
+		defer s.preview.Close()
+	}
+	// 1. 从本连接删除成功的一方负责取消和发送 detach。
+	if _, ok := s.connection.desktopStreams.LoadAndDelete(s.id); !ok {
+		return nil
+	}
+	s.cancel(io.ErrClosedPipe)
+	return s.connection.detachDesktop(s.id)
+}
+
+// detachDesktop 让服务端取消指定流，不等桌面来源退出。
+func (c *clientConnection) detachDesktop(id uint32) error {
+	// 1. 只用创建该流的连接。
+	ctx, cancel := context.WithTimeout(c.connectionCtx, dialTimeout)
+	defer cancel()
+	return c.call(ctx, "desktop/detach", &runtimeprotocol.DesktopDetachParams{StreamID: id}, nil)
 }
 
 // outgoingClientFrame 由请求或心跳提交给写循环，written 报告是否写出了完整帧。
 type outgoingClientFrame struct {
 	// method 是待写入的请求或通知名称。
-	method     string
-	requestCtx context.Context
-	payload    []byte
-	minIdle    time.Duration
-	written    chan bool
+	method          string
+	requestCtx      context.Context
+	payload         []byte
+	minIdle         time.Duration
+	written         chan bool
+	desktopAttachID int64
+	desktopAttach   pendingClientCall
 }
 
 // initialize 在连接读写任务启动前完成认证及初始化。
@@ -79,10 +147,7 @@ func (c *clientConnection) initialize(ctx context.Context, worldConnection bool,
 	// 1. World 下连续发送令牌和 initialize，直连只发送 initialize。
 	var result runtimeprotocol.InitializeResult
 	if worldConnection {
-		data, _ := json.Marshal(struct {
-			Token string `json:"token"`
-		}{token})
-		if err := c.conn.WriteMessage(ctx, data); err != nil {
+		if err := worldpeer.WriteRPCToken(ctx, c.conn, token); err != nil {
 			return result, err
 		}
 	}
@@ -101,22 +166,8 @@ func (c *clientConnection) initialize(ctx context.Context, worldConnection bool,
 	}
 	// 2. 先确认 World 认证，令牌错误直接停止重连。
 	if worldConnection {
-		data, err := c.conn.ReadMessage(ctx)
-		if err != nil {
+		if err := worldpeer.ReadRPCAuthentication(ctx, c.conn); err != nil {
 			return result, err
-		}
-		var auth struct {
-			OK    bool   `json:"ok"`
-			Error string `json:"error"`
-		}
-		if err := json.Unmarshal(data, &auth); err != nil {
-			return result, err
-		}
-		if auth.Error == "unauthorized" {
-			return result, &serverRuntimeError{message: "unauthorized", sentinel: ErrUnauthorized}
-		}
-		if !auth.OK {
-			return result, errors.New("invalid World authentication response")
 		}
 	}
 	// 3. 获取 initialize 回执，成功后由正常读循环处理后续消息。
@@ -139,37 +190,8 @@ func (c *clientConnection) initialize(ctx context.Context, worldConnection bool,
 	return result, err
 }
 
-// dialConnection 建立普通 WebSocket 或 World 加密通道；World 通道同时返回本次命中的路径。
-func (c *clientImpl) dialConnection(ctx context.Context, url, token string, target *world.RemoteAccessTarget) (world.SecureChannel, world.PeerRoute, error) {
-	if target != nil {
-		return c.peerDialer.DialPeer(ctx, *target, nil, world.ChannelPurposeRPC)
-	}
-	// 1. 设置 Bearer token，按拨号超时建立连接。
-	header := http.Header{}
-	if token != "" {
-		header.Set("Authorization", "Bearer "+token)
-	}
-	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
-	defer cancel()
-	conn, response, err := websocket.Dial(dialCtx, url, &websocket.DialOptions{
-		HTTPHeader:           header,
-		CompressionMode:      websocket.CompressionContextTakeover,
-		CompressionThreshold: runtimeprotocol.WebSocketCompressionThreshold,
-	})
-	// 2. 将 401 转为 ErrUnauthorized，其他拨号错误隐藏地址中的认证信息。
-	if err != nil {
-		if response != nil && response.StatusCode == http.StatusUnauthorized {
-			return nil, world.PeerRoute{}, ErrUnauthorized
-		}
-		return nil, world.PeerRoute{}, redactDialError(err)
-	}
-	// 3. 设置单帧读取上限并返回连接。
-	conn.SetReadLimit(maxFrameBytes)
-	return runtimeprotocol.WebSocketMessages{Conn: conn}, world.PeerRoute{}, nil
-}
-
 // newClientConnection 保存 WebSocket 和客户端事件入口。
-func newClientConnection(ctx context.Context, conn world.SecureChannel, loopInputs chan<- clientLoopInput) *clientConnection {
+func newClientConnection(ctx context.Context, conn worldpeer.SecureChannel, loopInputs chan<- clientLoopInput) *clientConnection {
 	// 1. 保存连接和事件入口，创建连接结束通知。
 	connectionCtx, cancel := context.WithCancelCause(ctx)
 	return &clientConnection{
@@ -192,7 +214,11 @@ func (c *clientConnection) Run() error {
 	tasks.Go(func() { c.cancelConnection(c.writeOutgoing(openedAt)) })
 	tasks.Go(func() { c.cancelConnection(c.runHeartbeat(openedAt)) })
 	defer func() {
-		c.cancelConnection(nil)
+		c.cancelConnection(ErrConnectionLost)
+		c.desktopStreams.Range(func(id uint32, _ *desktopStream) bool {
+			c.desktopStreams.Delete(id)
+			return true
+		})
 		c.conn.Close()
 		close(c.closed)
 		tasks.Wait()
@@ -212,7 +238,7 @@ func (c *clientConnection) Run() error {
 		}
 		switch frame[0] {
 		case runtimeprotocol.MuxVersion:
-			if err := c.handleBrowserMuxFrame(ctx, frame); err != nil {
+			if err := c.handleMuxFrame(ctx, frame, &tasks); err != nil {
 				return err
 			}
 			continue
@@ -222,12 +248,28 @@ func (c *clientConnection) Run() error {
 		}
 		var message wireMessage
 		err = json.Unmarshal(frame, &message)
-		c.observeRPCFrame(RPCReceived, message.Method, frame)
 		if err != nil {
 			return fmt.Errorf("decode frame: %w", err)
 		}
 		// 3. 将通知交给客户端事件循环。
 		if len(message.ID) == 0 {
+			if c.desktopPreview != nil {
+				continue
+			}
+			c.observeRPCFrame(RPCReceived, message.Method, frame)
+			if message.Method == "desktop/closed" {
+				var closed runtimeprotocol.DesktopClosedParams
+				if json.Unmarshal(message.Params, &closed) == nil {
+					if stream, ok := c.desktopStreams.LoadAndDelete(closed.StreamID); ok {
+						var err error = io.EOF
+						if closed.Error.Code != "" {
+							err = &closed.Error
+						}
+						stream.cancel(err)
+					}
+				}
+				continue
+			}
 			select {
 			case c.loopInputs <- &notificationReceived{
 				connection: c,
@@ -243,25 +285,86 @@ func (c *clientConnection) Run() error {
 		if err != nil {
 			continue
 		}
-		if pending, found := c.pendingCalls.LoadAndDelete(id); found {
+		pending, found := c.pendingCalls.LoadAndDelete(id)
+		c.observeRPCFrame(RPCReceived, pending.method, frame)
+		if found {
 			if pending.method == "browser/attach" && message.Error == nil {
 				var result runtimeprotocol.BrowserAttachResult
 				if json.Unmarshal(message.Result, &result) == nil {
 					c.browserStreams.Store(result.StreamID, result.AttachmentID)
 				}
 			}
+			if pending.desktopCtx != nil {
+				if message.Error == nil {
+					var result runtimeprotocol.DesktopAttachResult
+					if err := json.Unmarshal(message.Result, &result); err != nil {
+						message.desktopErr = err
+					} else if result.StreamID == 0 {
+						message.desktopErr = errors.New("invalid desktop stream ID")
+					} else {
+						streamCtx, cancel := context.WithCancelCause(ctx)
+						stream := &desktopStream{connection: c, id: result.StreamID, desktopID: result.DesktopID, ctx: streamCtx, cancel: cancel, inbound: make(chan []byte, 64)}
+						if _, loaded := c.desktopStreams.LoadOrStore(result.StreamID, stream); loaded {
+							cancel(nil)
+							message.desktopErr = errors.New("duplicate desktop stream ID")
+						} else {
+							message.desktopStream = stream
+						}
+					}
+				}
+				select {
+				case pending.reply <- &message:
+				case <-pending.desktopCtx.Done():
+					if stream := message.desktopStream; stream != nil {
+						tasks.Go(func() { _ = stream.Close() })
+					}
+				case <-ctx.Done():
+					return context.Cause(ctx)
+				}
+				continue
+			}
 			pending.reply <- &message
 		}
 	}
 }
 
-// handleBrowserMuxFrame 确认图片后交付给客户端循环，坏帧报告接入断开。
-func (c *clientConnection) handleBrowserMuxFrame(ctx context.Context, data []byte) error {
-	// 1. 解析多路头并查找本连接的接入。
+// handleMuxFrame 解析多路头，按种类交给浏览器或桌面处理。
+func (c *clientConnection) handleMuxFrame(ctx context.Context, data []byte, tasks *sync.WaitGroup) error {
+	// 1. 忽略无法解析的多路头。
 	muxFrame, err := runtimeprotocol.DecodeMuxFrame(data)
 	if err != nil {
 		return nil
 	}
+	// 2. 按流种类分发。
+	if muxFrame.Kind == runtimeprotocol.StreamKindDesktop {
+		if len(muxFrame.Payload) == 0 || len(muxFrame.Payload) > runtimeprotocol.MaxDesktopStreamPayload {
+			return nil
+		}
+		if stream, found := c.desktopStreams.Load(muxFrame.StreamID); found {
+			select {
+			case stream.inbound <- muxFrame.Payload:
+			default:
+				if _, ok := c.desktopStreams.LoadAndDelete(muxFrame.StreamID); ok {
+					stream.cancel(&desktopwire.DesktopError{Code: desktopwire.DesktopErrorConnectionLost, Message: "desktop receive queue is full"})
+					tasks.Go(func() { _ = c.detachDesktop(muxFrame.StreamID) })
+				}
+			}
+		}
+		return nil
+	}
+	if muxFrame.Kind == runtimeprotocol.StreamKindDesktopPreview {
+		if c.desktopPreview != nil && muxFrame.StreamID == 1 && c.desktopPreview.AcceptPreview(muxFrame.Payload) {
+			_, err := c.writeFrame(ctx, outgoingClientFrame{payload: runtimeprotocol.EncodeDesktopPreview(nil)})
+			return err
+		}
+		return nil
+	}
+	return c.handleBrowserMuxFrame(ctx, muxFrame)
+}
+
+// handleBrowserMuxFrame 确认图片后交付给客户端循环，坏帧报告接入断开。
+func (c *clientConnection) handleBrowserMuxFrame(ctx context.Context, muxFrame runtimeprotocol.MuxFrame) error {
+	// 1. 查找本连接的接入。
 	attachmentID, found := c.browserStreams.Load(muxFrame.StreamID)
 	if !found {
 		return nil
@@ -287,14 +390,14 @@ func (c *clientConnection) handleBrowserMuxFrame(ctx context.Context, data []byt
 	}
 }
 
-// removeBrowserStream 移除接入对应的流号。
-func (c *clientConnection) removeBrowserStream(attachmentID string) {
+// removeAttachmentStream 移除接入对应的流号。
+func removeAttachmentStream(streams *syncmap.SyncMap[uint32, string], attachmentID string) {
 	// 1. 从本连接的流表找到并移除该接入。
-	c.browserStreams.Range(func(streamID uint32, id string) bool {
+	streams.Range(func(streamID uint32, id string) bool {
 		if id != attachmentID {
 			return true
 		}
-		c.browserStreams.Delete(streamID)
+		streams.Delete(streamID)
 		return false
 	})
 }
@@ -350,7 +453,7 @@ func (c *clientConnection) runHeartbeat(openedAt time.Time) error {
 			minIdle = interval
 		}
 		payload, _ := json.Marshal(&wireRequest{ID: c.nextID.Add(1), Method: runtimeprotocol.PingMethod, Params: &runtimeprotocol.EmptyParams{}})
-		sent, err := c.writeFrame(ctx, runtimeprotocol.PingMethod, payload, minIdle)
+		sent, err := c.writeFrame(ctx, outgoingClientFrame{method: runtimeprotocol.PingMethod, payload: payload, minIdle: minIdle})
 		if err != nil {
 			return err
 		}
@@ -367,9 +470,16 @@ func (c *clientConnection) runHeartbeat(openedAt time.Time) error {
 func (c *clientConnection) call(ctx context.Context, method string, params any, result any) error {
 	// 1. 分配请求 ID，登记等待响应的通道。
 	id := c.nextID.Add(1)
-	reply := make(chan *wireMessage, 1)
-	c.pendingCalls.Store(id, pendingClientCall{method: method, reply: reply})
-	defer c.pendingCalls.Delete(id)
+	pending := pendingClientCall{method: method}
+	if method == "desktop/attach" {
+		// 接入结果只能交给本次调用；取消后由读循环回收迟到的流。
+		pending.desktopCtx = ctx
+		pending.reply = make(chan *wireMessage)
+	} else {
+		pending.reply = make(chan *wireMessage, 1)
+		c.pendingCalls.Store(id, pending)
+		defer c.pendingCalls.Delete(id)
+	}
 	// 2. 编码并写出请求。
 	payload, err := json.Marshal(&wireRequest{
 		ID:     id,
@@ -379,15 +489,23 @@ func (c *clientConnection) call(ctx context.Context, method string, params any, 
 	if err != nil {
 		return fmt.Errorf("%s: %w", method, err)
 	}
-	if _, err := c.writeFrame(ctx, method, payload, 0); err != nil {
+	frame := outgoingClientFrame{method: method, payload: payload}
+	if pending.desktopCtx != nil {
+		frame.desktopAttachID, frame.desktopAttach = id, pending
+	}
+	if _, err := c.writeFrame(ctx, frame); err != nil {
 		return err
 	}
 	// 3. 等待响应并解码到 result（result 为 nil 时不解码）；服务端错误经 getResponseError 转换，
 	// 连接断开时返回 ErrConnectionLost，调用取消时返回取消错误。
 	select {
-	case message := <-reply:
+	case message := <-pending.reply:
 		if message.Error != nil {
 			return getResponseError(method, message.Error)
+		}
+		if pending.desktopCtx != nil {
+			*result.(**desktopStream) = message.desktopStream
+			return message.desktopErr
 		}
 		if result == nil {
 			return nil
@@ -410,40 +528,51 @@ func (c *clientConnection) notify(ctx context.Context, method string, params any
 	if err != nil {
 		return fmt.Errorf("%s: %w", method, err)
 	}
-	_, err = c.writeFrame(ctx, method, payload, 0)
+	_, err = c.writeFrame(ctx, outgoingClientFrame{method: method, payload: payload})
 	return err
 }
 
+// writeDesktop 分段写出桌面流，返回已交给传输层的字节数。
+func (c *clientConnection) writeDesktop(ctx context.Context, streamID uint32, p []byte) (int, error) {
+	// 1. 逐段提交给共用写循环，写完这一段才提交下一段。
+	written := 0
+	for written < len(p) {
+		end := written + min(len(p)-written, runtimeprotocol.MaxDesktopStreamPayload)
+		frame := runtimeprotocol.EncodeDesktopStream(streamID, p[written:end])
+		sent, err := c.writeFrame(ctx, outgoingClientFrame{method: "desktop stream", payload: frame})
+		if sent {
+			written = end
+		}
+		if err != nil {
+			return written, cmp.Or(context.Cause(ctx), err)
+		}
+	}
+	return written, nil
+}
+
 // writeFrame 提交一帧并等待写入完成、请求取消或连接结束。
-func (c *clientConnection) writeFrame(ctx context.Context, method string, payload []byte, minIdle time.Duration) (bool, error) {
+func (c *clientConnection) writeFrame(ctx context.Context, frame outgoingClientFrame) (bool, error) {
 	// 1. 拒绝超过 serve 读取上限的消息。
-	if len(payload) > maxRequestFrameBytes {
-		return false, fmt.Errorf("%s: request frame is %d bytes, over the %d byte limit of the runtime server", method, len(payload), maxRequestFrameBytes)
+	if len(frame.payload) > maxRequestFrameBytes {
+		return false, fmt.Errorf("%s: request frame is %d bytes, over the %d byte limit of the runtime server", frame.method, len(frame.payload), maxRequestFrameBytes)
 	}
 	// 2. 等待写循环接收；连接和调用方都能结束等待。
-	written := make(chan bool, 1)
-	frame := outgoingClientFrame{
-		method:     method,
-		requestCtx: ctx,
-		payload:    payload,
-		minIdle:    minIdle,
-		written:    written,
-	}
+	frame.requestCtx, frame.written = ctx, make(chan bool, 1)
 	select {
 	case c.outgoing <- frame:
 	case <-ctx.Done():
 		return false, ctx.Err()
 	case <-c.connectionCtx.Done():
-		return false, fmt.Errorf("%s: %w", method, ErrConnectionLost)
+		return false, fmt.Errorf("%s: %w", frame.method, ErrConnectionLost)
 	}
 	// 3. 请求提前结束不取消已经开始的写入。
 	select {
-	case sent := <-written:
+	case sent := <-frame.written:
 		return sent, ctx.Err()
 	case <-ctx.Done():
 		return false, ctx.Err()
 	case <-c.connectionCtx.Done():
-		return false, fmt.Errorf("%s: %w", method, ErrConnectionLost)
+		return false, fmt.Errorf("%s: %w", frame.method, ErrConnectionLost)
 	}
 }
 
@@ -465,15 +594,27 @@ func (c *clientConnection) writeOutgoing(openedAt time.Time) error {
 			frame.written <- false
 			continue
 		}
-		// 2. 只用连接上下文写出，记录最后一次成功发送并回复调用方。
+		// 2. 确定要发送接入时才登记；之后即使调用取消，也要回收迟到的流。
+		if frame.desktopAttachID != 0 {
+			c.pendingCalls.Store(frame.desktopAttachID, frame.desktopAttach)
+		}
 		c.writingFrame.Store(true)
-		c.observeRPCFrame(RPCSent, frame.method, frame.payload)
-		err := c.conn.WriteMessage(ctx, frame.payload)
+		var err error
+		if len(frame.payload) != 0 && frame.payload[0] == runtimeprotocol.MuxVersion {
+			err = c.conn.WriteMessageRaw(ctx, frame.payload)
+		} else {
+			c.observeRPCFrame(RPCSent, frame.method, frame.payload)
+			err = c.conn.WriteMessage(ctx, frame.payload)
+		}
+		// 3. 记录最后一次成功发送并回复调用方。
 		if err == nil {
 			c.lastSentOffset.Store(int64(time.Since(openedAt)))
 		}
 		c.writingFrame.Store(false)
 		if err != nil {
+			if frame.desktopAttachID != 0 {
+				c.pendingCalls.Delete(frame.desktopAttachID)
+			}
 			return err
 		}
 		frame.written <- true

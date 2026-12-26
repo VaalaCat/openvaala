@@ -21,10 +21,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/openvaala/internal/testprocess"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
@@ -225,12 +225,6 @@ func getServerPID(t *testing.T, connection Connection) int {
 		t.Fatal(err)
 	}
 	return pid
-}
-
-// isProcessAlive 指定 PID 的进程是否仍存在？
-func isProcessAlive(pid int) bool {
-	// 1. 使用信号 0 查询进程。
-	return syscall.Kill(pid, 0) == nil
 }
 
 // waitForCondition 等待测试条件成立。
@@ -566,9 +560,9 @@ func TestConnection(t *testing.T) {
 					t.Fatal("GetTools() succeeded, want an error")
 				}
 				info := fixture.connection.GetInfo()
-				if info.State != ConnectionStateFailed || !strings.HasPrefix(info.Error, "MCP server process exited with code 127; stderr: ") ||
+				if info.State != ConnectionStateFailed || !strings.HasPrefix(info.Error, "start MCP server process:") ||
 					!strings.Contains(info.Error, "/nonexistent") || strings.Contains(info.Error, "client is closing") {
-					t.Fatalf("GetInfo() = %+v, want failed with the exit code and a stderr line naming the command", info)
+					t.Fatalf("GetInfo() = %+v, want a startup error naming the command", info)
 				}
 			},
 		},
@@ -770,7 +764,7 @@ func TestConnection(t *testing.T) {
 				slowResult := make(chan *defs.ToolResult, 1)
 				go func() { slowResult <- callTool(t.Context(), fixture.connection, "mcp__fake__slow", `{"seconds":30}`) }()
 				time.Sleep(500 * time.Millisecond)
-				if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+				if err := testprocess.Kill(pid); err != nil {
 					t.Fatal(err)
 				}
 				select {
@@ -909,7 +903,7 @@ func TestConnection(t *testing.T) {
 				}
 				pid := getServerPID(t, fixture.connection)
 				fixture.stopRun()
-				if isProcessAlive(pid) {
+				if testprocess.IsAlive(pid) {
 					t.Fatalf("server process %d is still alive after Run returned", pid)
 				}
 				if _, err := fixture.connection.GetTools(t.Context()); err == nil {

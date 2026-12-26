@@ -14,7 +14,7 @@ import {
   ReadWorldConversationTool,
 } from "../components/conversation/tools/world"
 import type { ViewItem } from "./api/conversation-items"
-import type { Item, ToolCall, ToolResult } from "./api/protocol.gen"
+import type { Item, LoggedItem, ToolCall, ToolResult } from "./api/protocol.gen"
 import { defaultProcessAggregation } from "./conversation-display"
 import {
   getItemRenderer,
@@ -28,6 +28,7 @@ import {
   getToolCallState,
   getToolDisplayName,
   getToolRenderer,
+  getTrailingEncryptedReasoningIndices,
   type ItemRow,
   type MessageRow,
 } from "./item-renderers"
@@ -505,6 +506,217 @@ test("getMessageRows groups a streaming reply only after another step and only w
         later.key
       )
     }
+  }
+})
+
+test("getMessageRows hides only terminal encrypted empty reasoning following a reply in the same call", async (t) => {
+  const reply = view("reply", "t", "message")
+  reply.item.model_call_id = "call1"
+  const user = view("user", "t", "message")
+  user.item.model_call_id = "call1"
+  user.item.message = {
+    from: { kind: "user", id: "user" },
+    to: null,
+    content: [],
+  }
+  const tool = view("tool", "t", "tool_call", "tool1")
+  tool.item.model_call_id = "call1"
+  const thinking = view("thinking", "t", "reasoning")
+  thinking.item.model_call_id = "call1"
+  thinking.item.reasoning = { encrypted: "opaque", status: "completed" }
+  const withReasoning = (
+    reasoning: Partial<NonNullable<Item["reasoning"]>>
+  ) => ({
+    ...thinking,
+    item: {
+      ...thinking.item,
+      reasoning: { ...thinking.item.reasoning!, ...reasoning },
+    },
+  })
+  const plain = withReasoning({ encrypted: undefined })
+  const otherCall = {
+    ...thinking,
+    item: { ...thinking.item, model_call_id: "call2" },
+  }
+  const missingCall = {
+    ...thinking,
+    item: { ...thinking.item, model_call_id: "" },
+  }
+  const otherTurn = {
+    ...thinking,
+    turnID: "other",
+    item: { ...thinking.item, turn_id: "other" },
+  }
+  const unfinished = withReasoning({
+    status: "" as NonNullable<Item["reasoning"]>["status"],
+  })
+  const fork = view("fork", "", "session_fork")
+  const pageSeams = new Set<string>()
+
+  for (const progressReplies of [false, true]) {
+    const aggregation = { ...defaultProcessAggregation, progressReplies }
+    for (const [name, items, reasoningCount, replyGrouped] of [
+      ["前置加密空思考", [thinking, tool, reply], 1, false],
+      ["前置未加密空思考", [plain, tool, reply], 1, false],
+      ["尾随加密空思考", [tool, reply, thinking], 0, false],
+      ["非相邻的尾随加密空思考", [reply, tool, thinking], 0, true],
+      ["尾随未加密空思考", [reply, plain], 1, true],
+      [
+        "尾随空白加密字段",
+        [reply, withReasoning({ encrypted: " \n" })],
+        1,
+        true,
+      ],
+      [
+        "尾随纯空白思考",
+        [reply, withReasoning({ summary: [" ", "\n"], content: ["\t", " "] })],
+        0,
+        false,
+      ],
+      [
+        "尾随非空摘要",
+        [reply, withReasoning({ summary: [" ", "摘要"], content: ["\n"] })],
+        1,
+        true,
+      ],
+      [
+        "尾随非空正文",
+        [reply, withReasoning({ summary: ["\n"], content: [" ", "正文"] })],
+        1,
+        true,
+      ],
+      ["不同调用的前置思考", [reply, tool, otherCall], 1, true],
+      ["没有调用标识", [reply, missingCall], 1, true],
+      ["不同轮次的思考", [reply, otherTurn], 1, false],
+      ["用户消息不是助手回复", [user, thinking], 1, false],
+      [
+        "没有推理对象",
+        [
+          reply,
+          { ...thinking, item: { ...thinking.item, reasoning: undefined } },
+        ],
+        1,
+        true,
+      ],
+      ["没有终态", [reply, unfinished], 1, true],
+      ["仍有流式标志", [reply, { ...thinking, isStreaming: true }], 1, true],
+      [
+        "已中断也是终态",
+        [reply, withReasoning({ status: "interrupted" })],
+        0,
+        false,
+      ],
+    ] as const) {
+      await t.test(`${name}（${progressReplies}）`, () => {
+        const rows = getMessageRows(
+          [...items],
+          pageSeams,
+          undefined,
+          aggregation
+        )
+        const turns = rows.filter((row) => row.kind === "turn")
+        assert.deepEqual(
+          turns.flatMap((turn) => turn.items),
+          items
+        )
+        const groups = turns
+          .flatMap((turn) => turn.rows)
+          .filter((row) => row.kind === "group")
+        assert.equal(
+          groups.reduce(
+            (count, group) =>
+              count + getProcessFacts(group.rows, false, false).reasoningCount,
+            0
+          ),
+          reasoningCount
+        )
+        assert.equal(
+          groups.some((group) => group.rows.some((row) => row.view === reply)),
+          progressReplies && replyGrouped
+        )
+        const visible = turns.flatMap((turn) =>
+          turn.rows.flatMap((row) =>
+            row.kind === "item"
+              ? [row.view]
+              : row.rows.map((member) => member.view)
+          )
+        )
+        assert.deepEqual(
+          visible,
+          reasoningCount
+            ? items
+            : items.filter(({ item }) => item.kind !== "reasoning")
+        )
+      })
+    }
+    for (const [name, initial, updated] of [
+      [
+        "流式结束",
+        [reply, { ...unfinished, isStreaming: true }],
+        [reply, thinking],
+      ],
+      ["分页补入前序回复", [thinking], [reply, thinking]],
+      ["前序轮次分段补入回复", [user, fork, thinking], [reply, fork, thinking]],
+    ] as const) {
+      await t.test(`${name}使已缓存的空思考消失（${progressReplies}）`, () => {
+        const rows = getMessageRows(
+          [...initial],
+          pageSeams,
+          undefined,
+          aggregation
+        )
+        const lastTurn = rows.at(-1)!
+        assert.equal(lastTurn.kind, "turn")
+        assert.ok(
+          lastTurn.rows.some(
+            (row) =>
+              row.kind === "group" &&
+              row.rows.some(({ view }) => view.key === thinking.key)
+          )
+        )
+        const next = getMessageRows(
+          [...updated],
+          pageSeams,
+          { rows, pageSeams, aggregation },
+          aggregation
+        )
+        const turn = next.at(-1)!
+        assert.equal(turn.kind, "turn")
+        assert.notStrictEqual(turn, lastTurn)
+        assert.ok(turn.items.includes(thinking))
+        assert.ok(
+          turn.rows.every((row) => row.kind === "item" && row.view !== thinking)
+        )
+      })
+    }
+  }
+})
+
+test("remote history marks only visible-page trailing entries with encryption intact", () => {
+  const reply = {
+    ...view("reply", "t", "message").item,
+    model_call_id: "call1",
+  }
+  const encrypted = {
+    ...view("thinking", "t", "reasoning").item,
+    model_call_id: "call1",
+    reasoning: { encrypted: "opaque", status: "completed" },
+  } satisfies Item
+  const redacted = {
+    ...encrypted,
+    id: "redacted",
+    reasoning: { status: "completed" },
+  } satisfies Item
+  for (const [items, want] of [
+    [[reply, null, encrypted, redacted], [2]],
+    [[encrypted, reply, redacted], []],
+    [[encrypted, redacted], []],
+  ] as const) {
+    const page: LoggedItem[] = items.map((item, index) => ({
+      ordinal: index + 1,
+      item,
+    }))
+    assert.deepEqual([...getTrailingEncryptedReasoningIndices(page)], want)
   }
 })
 

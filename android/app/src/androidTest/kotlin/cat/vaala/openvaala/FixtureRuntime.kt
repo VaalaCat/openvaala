@@ -21,6 +21,7 @@ import cat.vaala.openvaala.protocol.ConversationResult
 import cat.vaala.openvaala.protocol.CreateConversationParams
 import cat.vaala.openvaala.protocol.EmptyResult
 import cat.vaala.openvaala.protocol.ExecutorDetails
+import cat.vaala.openvaala.protocol.PathStyle
 import cat.vaala.openvaala.protocol.ExecutorKind
 import cat.vaala.openvaala.protocol.ExecutorSettings
 import cat.vaala.openvaala.protocol.ExternalCapabilities
@@ -342,12 +343,16 @@ class FixtureRuntime(
             "session/subscribe" -> {
                 val sessionId = (params as? JsonObject)?.get("session_id")?.jsonPrimitive?.content
                 val options = sessionExternalOptions[sessionId]
+                val session = sessions.firstOrNull { it.session.id == sessionId }?.session
                 val convId = (params as? JsonObject)?.get("conversation_id")?.jsonPrimitive?.content
                 val tail = (sideItems[convId] ?: initialItems).maxOfOrNull { it.ordinal } ?: 0uL
                 reply(
                     id,
                     SubscribeSessionResult.serializer(),
                     SubscribeSessionResult(
+                        historySource = session?.external?.let {
+                            "external:${session.agentName}:${it.executorID.orEmpty()}:${it.sessionID.orEmpty()}"
+                        } ?: "native:$sessionId",
                         lastSavedOrdinal = tail,
                         pendingInputs = pendingInputs,
                         options = options,
@@ -464,8 +469,8 @@ class FixtureRuntime(
                 ListExecutorsResult(
                     defaultExecutorID = "local",
                     executors = listOf(
-                        ExecutorDetails(id = "local", kind = ExecutorKind.Local, workspaceDirectory = "/workspace/demo"),
-                        ExecutorDetails(id = "remote", kind = ExecutorKind.Ssh, workspaceDirectory = "/srv/root"),
+                        ExecutorDetails(id = "local", kind = ExecutorKind.Local, workspaceDirectory = "/workspace/demo", pathStyle = PathStyle.Posix),
+                        ExecutorDetails(id = "remote", kind = ExecutorKind.Ssh, workspaceDirectory = "/srv/root", pathStyle = PathStyle.Posix),
                     ),
                 ),
             )

@@ -775,7 +775,7 @@ func TestACPListAndDirectories(t *testing.T) {
 					t.Fatalf("list by %s = %+v, want the unfiltered session in %s", first, result, second)
 				}
 			case "windows_client_mapping":
-				// Windows 路径按映射换算后用于新建和列表筛选，没映射的 Windows 路径被拒绝。
+				// Windows 路径按映射换算后用于新建和列表筛选；相对路径仍被拒绝。
 				record, err := wire.runtime.GetConversation(t.Context(), &runtime.GetConversationRequest{ConversationID: defs.ConversationID(id)})
 				if want := filepath.Join(first, "app"); err != nil || record.ExecutorSettings.GetConversationDirectory() != want {
 					t.Fatalf("executor_settings = %+v, %v; want the mapped directory %s", record.ExecutorSettings, err, want)
@@ -786,11 +786,17 @@ func TestACPListAndDirectories(t *testing.T) {
 					t.Fatalf("list by %s = %+v, want the session with the Windows directory", sessionDirectory, result)
 				}
 				rejected := wire.response(t, wire.send(t, "session/new", acp.NewSessionRequest{
-					Cwd:        `D:\other`,
+					Cwd:        `D:other`,
 					McpServers: []acp.McpServer{},
 				}))
 				if rejected.Error == nil || rejected.Error.Code != -32602 || rejected.Error.Message != "cwd must be an absolute directory" {
-					t.Fatalf("session/new with an unmapped Windows directory = %+v, want -32602", rejected)
+					t.Fatalf("session/new with a relative Windows directory = %+v, want -32602", rejected)
+				}
+				if !filepath.IsAbs(`D:\project`) {
+					rejected := wire.response(t, wire.send(t, "session/new", acp.NewSessionRequest{Cwd: `D:\project`}))
+					if rejected.Error == nil || rejected.Error.Code != -32602 || rejected.Error.Message != "cwd must be an absolute directory" {
+						t.Fatalf("session/new with an unmapped Windows directory = %+v, want -32602", rejected)
+					}
 				}
 			case "unix_client_ignores_windows_mapping":
 				// Unix 编辑器的列表结果保留 serve 路径，不套用 Windows 映射。

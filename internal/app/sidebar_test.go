@@ -249,6 +249,50 @@ func TestSidebarSearchKeyboard(t *testing.T) {
 	}
 }
 
+// TestSidebarSearchActionInset 量测搜索结果行高亮底框与末端按钮之间的实际距离。
+func TestSidebarSearchActionInset(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, style := range []string{"workbench", "floating"} {
+		t.Run(style, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.Style = style
+			d.preferences.Theme = "light"
+			entry := dao.ConversationListEntry{Conversation: defs.Conversation{ID: "result", Title: "Search result"}}
+			tt := ui.NewTester(func() {
+				d.applyAppearance()
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(kit.GetTheme().Colors.Panel)).Children(func() {
+					d.conversationRowView(d.serverConnection, func() dao.ConversationListEntry { return entry }, time.Now, false, "Project")
+				})
+			}, 320, 110)
+			defer tt.Close()
+			row, ok := tt.AccessByRole(ui.RoleButton, "Search result")
+			if !ok {
+				t.Fatal(tt.Texts())
+			}
+			tt.MoveTo(ui.Point{X: 80, Y: row.Bounds.Center().Y})
+			tt.Advance(300 * time.Millisecond)
+			button, ok := tt.Find(d.t("conversation.actions"))
+			if !ok || button.W != 20 || button.H != 20 {
+				t.Fatal(button, tt.Texts())
+			}
+			frame := tt.Image()
+			x, y := int(button.X+button.W), int(button.Center().Y)
+			background := frame.RGBAAt(x, int(row.Bounds.Y+row.Bounds.H)+1)
+			right := x
+			for right < frame.Bounds().Max.X && frame.RGBAAt(right, y) != background {
+				right++
+			}
+			top := int(button.Y)
+			for top > int(row.Bounds.Y) && frame.RGBAAt(50, top-1) != background {
+				top--
+			}
+			if right-x != 4 || int(button.Y)-top != 4 || button.Center().Y != row.Bounds.Center().Y {
+				t.Fatalf("行尾按钮到高亮右缘和上缘 = %d/%dpt，期望 4/4pt；行 %v，按钮 %v", right-x, int(button.Y)-top, row.Bounds, button)
+			}
+		})
+	}
+}
+
 // TestSidebarProjectPaging 核对展开页按项目发送 5/20 条且不串游标。
 func TestSidebarProjectPaging(t *testing.T) {
 	for _, tc := range []struct {
@@ -318,23 +362,18 @@ func TestSidebarProjectMachineIcon(t *testing.T) {
 			tester := ui.NewTester(func() {
 				d.applyAppearance()
 				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-					d.sidebarProjectHeader(group, sidebarProjectRowID{server.profileID, group.key()}, true, nil)
+					d.sidebarProjectHeader(group, sidebarProjectRowID{server.profileID, group.key()}, func() bool { return true }, nil)
 				})
 			}, 320, 80)
 			machine, ok := tester.Find(tc.machine)
 			if !ok || machine.X != 56 {
 				t.Fatalf("机器名 %q 应从 x=56 开始：%+v", tc.machine, machine)
 			}
-			// 2. 对比两档图标的绘制范围和水平中心。
-			project, ok := tester.Find(d.sidebarProjectName(group))
-			if !ok {
-				t.Fatal("project heading is missing")
-			}
+			// 2. 对比机器图标的绘制范围和水平中心。
 			icons := []struct {
 				svg    *ui.SVG
 				bounds ui.Rect
 			}{
-				{kit.IconChevronDown, ui.Rect{X: 12, Y: project.Y + 6, W: 16, H: 16}},
 				{tc.want, ui.Rect{X: 36, Y: machine.Y + 2, W: 12, H: 12}},
 			}
 			want := ui.NewTester(func() {
@@ -387,7 +426,7 @@ func TestSidebarProjectMetadataWidth(t *testing.T) {
 				theme := kit.GetTheme()
 				naturalWidth = ui.ShapeText(machine, s.Of(s.Font(theme.Typography.Font), s.FontSize(theme.Typography.CaptionSize), s.FontWeight(400)), 0).Width
 				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-					d.sidebarProjectHeader(group, sidebarProjectRowID{group.server.profileID, group.key()}, true, nil)
+					d.sidebarProjectHeader(group, sidebarProjectRowID{group.server.profileID, group.key()}, func() bool { return true }, nil)
 				})
 			}, 280, 80)
 			tester.Frame()
@@ -555,7 +594,7 @@ func TestSidebarProjectGrid(t *testing.T) {
 				size, lineHeight  float32
 				weight            int
 			}{
-				{d.t("conversations"), 0, int(theme.Metrics.TabBarHeight) - 1, 12, theme.Colors.Text, 14, 20, 400},
+				{d.t("conversations"), 0, int(theme.Metrics.TabBarHeight), 12, theme.Colors.Text, 14, 20, 400},
 				{"A local project", int(header.Y) + 4, 20, 36, theme.Colors.TextSupporting, 14, 20, 400},
 				{"A remote project", int(next.Y) + 4, 20, 36, theme.Colors.TextSupporting, 14, 20, 400},
 				{"A running conversation", int(first.Y), 28, 36, theme.Colors.TextSecondary, 14, 20, 400},
@@ -593,11 +632,14 @@ func TestSidebarProjectGrid(t *testing.T) {
 			}
 			for _, label := range []string{d.t("new.conversation"), d.t("sidebar.project.actions"), d.t("conversation.actions")} {
 				r := bounds(label)
-				side := float32(20)
-				if label == d.t("new.conversation") {
-					side = theme.Metrics.TabActionSize
+				side, right := float32(20), float32(width-4)
+				switch label {
+				case d.t("new.conversation"):
+					side, right = theme.Metrics.TabActionSize, float32(width-12)
+				case d.t("sidebar.project.actions"):
+					right = float32(width - 8) // 4pt 组头高亮内缩，再留 4pt。
 				}
-				if r.W != side || r.H != side || math.Abs(float64(r.X+r.W-float32(width-12))) > 1 {
+				if r.W != side || r.H != side || math.Abs(float64(r.X+r.W-right)) > 1 {
 					t.Errorf("%q must be %.0f square at right grid line: %+v", label, side, r)
 				}
 			}
@@ -853,6 +895,105 @@ func TestSidebarCollapsedReading(t *testing.T) {
 	}
 }
 
+// TestSidebarProjectDisclosure 检查展开、收起的中间帧，并在收起后保留阅读中的会话。
+func TestSidebarProjectDisclosure(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		name         string
+		touch, enter bool
+	}{
+		{"desktop already reading", false, false},
+		{"touch already reading", true, false},
+		{"desktop enter from new conversation", false, true},
+		{"touch enter from new conversation", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			d.mobilePlatform = &tc.touch
+			server := d.serverConnection
+			location := defs.WorkLocation{ExecutorID: "local", Directory: "/work/a"}
+			server.projects = []runtimeprotocol.Project{
+				{Name: "Project A", ExecutorID: "local", Directory: location.Directory, LatestUpdatedAt: 20},
+				{Name: "Project B", ExecutorID: "local", Directory: "/work/b", LatestUpdatedAt: 10},
+			}
+			reading := defs.Conversation{ID: "reading", Title: "Reading row", RootSessionID: "root", ExecutorSettings: defs.ExecutorSettings{DefaultExecutorID: "local", WorkspaceDirectories: map[string]string{"local": location.Directory}}}
+			entries := []dao.ConversationListEntry{{Conversation: reading}, {Conversation: defs.Conversation{ID: "after", Title: "After row"}}}
+			if !tc.enter {
+				d.workspace.record = reading
+				entries = append([]dao.ConversationListEntry{{Conversation: defs.Conversation{ID: "before", Title: "Before row"}}}, entries...)
+			}
+			server.projectPages = map[defs.WorkLocation]*sidebarConversationPage{location: {
+				loaded: true, entries: entries,
+			}}
+			minute := time.Now()
+			tt := ui.NewTester(func() {
+				d.applyAppearance()
+				ui.Column().Style(s.Width(s.Fill), s.Gap(0)).Children(func() { d.sidebarProjectsView(func() time.Time { return minute }) })
+			}, 390, 600)
+			defer tt.Close()
+			if tc.enter {
+				// 1. 从新对话点击项目第一行，提交读取完成的首屏。
+				if err := tt.Click(reading.Title); err != nil || d.opening == nil {
+					t.Fatalf("打开项目内对话：%v，%v", err, tt.Texts())
+				}
+				page := make(chan conversationFirstPage, 1)
+				page <- conversationFirstPage{}
+				d.opening.firstPage = page
+				d.showOpeningPage(d.opening)
+				tt.Frame()
+				if d.workspace.record.ID != reading.ID {
+					t.Fatal("首屏未提交")
+				}
+			}
+			y := func(label string) float32 {
+				t.Helper()
+				bounds, ok := tt.Find(label)
+				if !ok {
+					t.Fatal("找不到", label, tt.Texts())
+				}
+				return bounds.Y
+			}
+			id := func(label string) uint64 {
+				for _, node := range tt.AccessAll() {
+					if node.Name == label {
+						return node.ID
+					}
+				}
+				return 0
+			}
+			headerID, readingID := id("Project A"), id("Reading row")
+			if headerID == 0 || readingID == 0 {
+				t.Fatal(tt.Texts())
+			}
+			openY, readingY := y("Project B"), y("Reading row")
+			if err := tt.Click("Project A"); err != nil {
+				t.Fatal(err)
+			}
+			tt.Advance(48 * time.Millisecond)
+			closingY := y("Project B")
+			tt.Advance(time.Second)
+			closedY := y("Project B")
+			readingStayed := y("Reading row") == readingY
+			if !(closedY < closingY && closingY < openY) || readingStayed != tc.enter || tt.HasText("Before row") || tt.HasText("After row") {
+				t.Fatalf("收起过程高度 %v → %v → %v：%v", openY, closingY, closedY, tt.Texts())
+			}
+			closedReadingID := id("Reading row")
+			if err := tt.Click("Project A"); err != nil {
+				t.Fatal(err)
+			}
+			tt.Advance(48 * time.Millisecond)
+			openingY := y("Project B")
+			tt.Advance(time.Second)
+			if !(closedY < openingY && openingY < openY) || y("Project B") != openY || y("Reading row") != readingY || id("Project A") != headerID || id("Reading row") != closedReadingID || !tc.enter && closedReadingID != readingID {
+				t.Fatalf("展开过程高度 %v → %v → %v，组头或当前会话被替换：%v", closedY, openingY, y("Project B"), tt.Texts())
+			}
+			if writes := tt.OwnedWrites(); len(writes) != 0 {
+				t.Errorf("侧栏在计算过程中写入信号：%v", writes)
+			}
+		})
+	}
+}
+
 // TestSidebarProjectHeader 检查原生组头拖动、移动菜单、禁删说明和完整路径。
 func TestSidebarProjectHeader(t *testing.T) {
 	ui.TakeTurn(t)
@@ -888,6 +1029,12 @@ func TestSidebarProjectHeader(t *testing.T) {
 				t.Fatal(err)
 			}
 			tt.Key(ui.Shift, ui.KeyF10)
+			item, found := tt.AccessByRole(ui.RoleMenuItem, "Delete")
+			if !found || !item.Disabled || tt.HasText("Archive conversations before deleting this project") {
+				t.Fatalf("delete reason should not replace the menu title: %+v %v", item, tt.Texts())
+			}
+			tt.MoveTo(item.Bounds.Center())
+			tt.Advance(700 * time.Millisecond)
 			if !tt.HasText("Archive conversations before deleting this project") {
 				t.Fatalf("delete reason not visible: %v", tt.Texts())
 			}
@@ -1206,8 +1353,8 @@ func TestSidebarTimeRowRefresh(t *testing.T) {
 			}
 			tester.Frame()
 			rowID := func(title string) uint64 {
-				for _, node := range tester.Access().Nodes {
-					if node.Role == ui.RoleButton && node.Label == title {
+				for _, node := range tester.AccessAll() {
+					if node.Role == ui.RoleButton && node.Name == title {
 						return node.ID
 					}
 				}

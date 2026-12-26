@@ -1,10 +1,30 @@
-import { conversationOptions } from "@/lib/query/conversation"
-import { executorListOptions } from "@/lib/query/executor"
+import {
+  conversationOptions,
+  recentConversationsOptions,
+} from "@/lib/query/conversation"
+import {
+  executorListOptions,
+  getDirectorySearch,
+  workspaceDirectoriesOptions,
+} from "@/lib/query/executor"
 import { useState } from "react"
 import { useMutation, useQuery } from "@tanstack/react-query"
+import { useTranslation } from "react-i18next"
+import type { TFunction } from "i18next"
+import {
+  getRpcErrorDetail,
+  getRpcErrorMessage,
+  shouldShowLoadError,
+} from "@/lib/rpc-error"
 import { useServerConnection } from "@/components/server-connection-provider"
 import type { ExecutorDetails, ExecutorSettings } from "@/lib/api/protocol.gen"
-import type { WorkLocationEdits } from "@/lib/work-location"
+import { notifyFailure } from "@/lib/notify"
+import {
+  getWorkspaceActionExecutors,
+  getRecentDirectories,
+  recentDirectoryLimit,
+  type WorkLocationEdits,
+} from "@/lib/work-location"
 
 // WorkLocation 是正在编辑的工作位置：用哪个 Executor、在它的哪个目录；新对话页和对话设置共用
 export interface WorkLocation {
@@ -188,4 +208,103 @@ export function useFileDefaultExecutor(conversationID: string) {
       executors.data?.executors
     )
   )
+}
+
+// 共用桌面菜单与手机抽屉的入口选择和首次读取失败的重试。
+export function useWorkspaceActionExecutors(conversationID: string) {
+  const { t } = useTranslation()
+  const connection = useServerConnection()
+  const conversation = useQuery(conversationOptions(connection, conversationID))
+  const executorList = useQuery(executorListOptions(connection))
+  const failed =
+    !executorList.data && executorList.isError
+      ? executorList
+      : !conversation.data && conversation.isError
+        ? conversation
+        : undefined
+  return {
+    executors:
+      conversation.data && executorList.data
+        ? getWorkspaceActionExecutors(
+            conversation.data.conversation.executor_settings,
+            executorList.data.executors
+          )
+        : undefined,
+    retry:
+      failed &&
+      (() => {
+        notifyFailure(failed.error, t)
+        void failed.refetch({ cancelRefetch: false })
+      }),
+  }
+}
+
+// 目录下拉里最近用过的一项，值是绝对路径
+interface RecentDirectoryChoice {
+  kind: "recent"
+  directory: string
+}
+
+// 目录下拉里当前层的一个子目录，值是目录名
+interface SubdirectoryChoice {
+  kind: "subdirectory"
+  name: string
+}
+
+export type DirectoryChoice = RecentDirectoryChoice | SubdirectoryChoice
+
+// 目录列表与最近用过共用按 Executor 和父目录区分的查询。
+export function useWorkDirectoryChoices(
+  location: WorkLocation,
+  open: boolean,
+  browseResolved = false
+) {
+  const connection = useServerConnection()
+  const { directory, keyword } =
+    browseResolved && location.resolvedDirectory
+      ? { directory: location.resolvedDirectory, keyword: "" }
+      : getDirectorySearch(location.directory)
+  const directories = useQuery({
+    ...workspaceDirectoriesOptions(connection, {
+      executor_id: location.executorID!,
+      directory,
+      base_directory: location.baseDirectory,
+    }),
+    enabled: (query) =>
+      open &&
+      (query.state.status !== "error" ||
+        !shouldShowLoadError(query.state.error)),
+  })
+  const subdirectoryChoices = (directories.data?.directories ?? [])
+    .filter((name) => name.startsWith(keyword))
+    .map((name): SubdirectoryChoice => ({ kind: "subdirectory", name }))
+  // 2. 最近对话读不到时不显示「最近用过」；用户打过字后才按输入前缀过滤，预填值和点选的值显示全部。
+  const recentConversations = useQuery(recentConversationsOptions(connection))
+  const recentChoices = getRecentDirectories(
+    (recentConversations.data?.conversations ?? []).map(
+      (entry) => entry.conversation
+    ),
+    location.executorID!,
+    recentDirectoryLimit
+  )
+    .filter(
+      (recentDirectory) =>
+        !location.isDirectoryTyped ||
+        recentDirectory.startsWith(location.directory.trim())
+    )
+    .map((recentDirectory): RecentDirectoryChoice => ({
+      kind: "recent",
+      directory: recentDirectory,
+    }))
+
+  return { directories, recentChoices, subdirectoryChoices }
+}
+
+// 将目录解析失败的原因显示在输入行下方。
+export function getWorkDirectoryError(error: unknown, t: TFunction) {
+  if (!error) return undefined
+  const detail = getRpcErrorDetail(error)
+  return detail
+    ? t("workLocation.directoryInvalid", { detail })
+    : getRpcErrorMessage(error, t)
 }

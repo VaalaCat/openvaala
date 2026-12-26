@@ -116,6 +116,8 @@ type Conversation interface {
 	// SetDefinitions 按新定义装配配置，空闲时替换，忙时暂存并在空闲后自动替换；isPending 表示仍等待应用。
 	// 校验全部 Session 的 Agent 都在新定义里；WithoutExecutors 的对话不装配 Executor 和 Skill。
 	SetDefinitions(ctx context.Context, definitions *ConversationDefinitions) (isPending bool, err error)
+	// RefreshRecoveredSkills 用最新定义重装配默认机器已恢复的对话；没略过 Skill 的不变。
+	RefreshRecoveredSkills(ctx context.Context, definitions *ConversationDefinitions) error
 	// SetClientExecutor 登记客户端执行环境；Servers 为空时，只移除同一连接的登记。
 	SetClientExecutor(ctx context.Context, registration ClientExecutorRegistration) error
 }
@@ -615,6 +617,11 @@ func (c *conversationImpl) handleConfigChange(change *configChange) {
 	if base == nil {
 		base = c.config.Load()
 	}
+	if change.next.definitions.Revision < base.definitions.Revision {
+		closeWorkspaces(c.runCtx, change.next.workspaces)
+		change.reply <- configChangeReply{isPending: c.pendingConfig != nil}
+		return
+	}
 	if change.base != base {
 		closeWorkspaces(c.runCtx, change.next.workspaces)
 		change.reply <- configChangeReply{err: errConfigChanged}
@@ -807,12 +814,29 @@ func (c *conversationImpl) SetExecutorSettings(ctx context.Context, settings def
 
 // SetDefinitions 按新定义重新装配配置，交给 Run 应用或暂存到空闲时应用。
 func (c *conversationImpl) SetDefinitions(ctx context.Context, definitions *ConversationDefinitions) (isPending bool, err error) {
+	return c.setDefinitions(ctx, definitions, false)
+}
+
+// RefreshRecoveredSkills 复用普通配置更新，只补上装配时略过的项目 Skill。
+func (c *conversationImpl) RefreshRecoveredSkills(ctx context.Context, definitions *ConversationDefinitions) error {
+	_, err := c.setDefinitions(ctx, definitions, true)
+	return err
+}
+
+// setDefinitions 按对话已有设置和本次定义重新装配。
+func (c *conversationImpl) setDefinitions(ctx context.Context, definitions *ConversationDefinitions, onlyRecoveredSkills bool) (isPending bool, err error) {
 	// 1. 按新定义和最新设置装配配置；装配期间 base 被替换时重试。
 	ctx = defs.ContextWithSessionCtxMeta(ctx, defs.SessionCtxMeta{ConversationID: c.id})
 	for {
 		base, err := c.getConfigBase(ctx)
 		if err != nil {
 			return false, err
+		}
+		if definitions.Revision < base.definitions.Revision {
+			return false, nil
+		}
+		if onlyRecoveredSkills && (!base.skillsSkippedOffline || workspace.IsEnvdWorkspaceOffline(base.environments[0].GetWorkspace())) {
+			return false, nil
 		}
 		next, err := newConversationConfig(ctx, c.id, base.settings, base.settings, &c.opt, definitions, c.rootSessionID, c.sessionRecords.Values())
 		if err != nil {
@@ -1245,17 +1269,25 @@ func (c *conversationImpl) startSessionAgent(record defs.Session, spawn *SpawnAg
 		skillWorkspace = launch.SkillWorkspace
 		instance = external
 	} else {
+		// 3. 读取最新模型并登记原生实例；期间保存模型的请求等待同一把记录锁。
+		c.sessionRecordWrites.Lock()
+		latest, _ := c.sessionRecords.Load(record.ID)
+		record.Model = latest.Model
 		var nativeOrdinal storage.Ordinal
 		instance, nativeOrdinal, err = c.newNativeSession(config, record, agentDefinition, spawn != nil && !paused, paused, change)
 		if change == nil {
 			lastSavedOrdinal = nativeOrdinal
 		}
 		if err != nil {
+			c.sessionRecordWrites.Unlock()
 			return nil, err
 		}
 	}
-	// 3. 登记运行实例；并发登记时只用最先存入的实例。
-	if running, loaded := c.runningSessions.LoadOrStore(record.ID, instance); loaded {
+	running, loaded := c.runningSessions.LoadOrStore(record.ID, instance)
+	if external == nil {
+		c.sessionRecordWrites.Unlock()
+	}
+	if loaded {
 		if external != nil {
 			external.cancel()
 			closeWorkspace(config.sessionsCtx, skillWorkspace)
@@ -1303,8 +1335,11 @@ func (c *conversationImpl) newNativeSession(config *conversationConfig, record d
 			return nil, 0, err
 		}
 	}
-	// 2. 复制 Agent 定义，依次追加 Skill、执行环境、记忆规则和 Session 身份说明。
+	// 2. 复制 Agent 定义，根会话先追加主 Agent 指令，再依次追加 Skill、执行环境、记忆规则和 Session 身份说明。
 	definition := *agentDefinition
+	if record.ParentSessionID == "" && definition.RootInstructions != "" {
+		definition.Instructions += "\n" + definition.RootInstructions
+	}
 	skills := skill.GetSkillsByNames(definition.SkillNames, config.skills, false)
 	if skillInstructions := prompt.FormatSkillInstructions(skills); skillInstructions != "" {
 		definition.Instructions += "\n" + skillInstructions
@@ -1313,7 +1348,7 @@ func (c *conversationImpl) newNativeSession(config *conversationConfig, record d
 	if err != nil {
 		return nil, 0, err
 	}
-	if executorInstructions := prompt.FormatExecutorInstructions(newExecutorPromptEntries(config.environments)); executorInstructions != "" {
+	if executorInstructions := prompt.FormatExecutorInstructions(newExecutorPromptEntries(config.environments, config.executors)); executorInstructions != "" {
 		definition.Instructions += "\n" + executorInstructions
 	}
 	if slices.ContainsFunc(config.environments, isMemoryEnvironment) {
@@ -1333,6 +1368,7 @@ func (c *conversationImpl) newNativeSession(config *conversationConfig, record d
 	opt.AgentTools = append(collaborationTools, config.extraTools...)
 	opt.EnvironmentsManager = c.environmentsManager
 	opt.Skills = inputSkills
+
 	opt.Hooks = config.hooks
 	lastSavedOrdinal, err := dao.GetLastOrdinal(config.sessionsCtx, c.opt.Query, c.id, record.ID)
 	if err != nil {

@@ -1,9 +1,4 @@
-import type {
-  Content,
-  ExecutorSettings,
-  Message,
-  NodeStatus,
-} from "../src/lib/api/protocol.gen"
+import type { Message, NodeStatus } from "../src/lib/api/protocol.gen"
 import { createServer } from "node:net"
 import { promisify } from "node:util"
 import { randomUUID } from "node:crypto"
@@ -29,8 +24,6 @@ interface FixtureState {
   // serve 的回环地址
   url: string
   token: string
-  // serve 的非回环地址，页面在这里是非安全上下文；没有非回环 IPv4 时为空
-  lanURL: string
   // 控制接口和假模型的地址，假模型的 base_url 是 control + "/v1"
   control: string
   workspaceDirectory: string
@@ -41,8 +34,12 @@ interface FixtureState {
 // hold 时写完后不结束，直到测试放行或这次请求被取消；status 非零时返回带 error 原文的 HTTP 错误
 export interface ModelReply {
   text?: string
+  // 除最后一段外，每段送出后等待测试放行。
+  heldTextChunks?: string[]
   reasoning?: string
   reasoningChunks?: string[]
+  // 按从 1 开始的片段编号暂停，直至测试放行。
+  holdAfterReasoningChunk?: number
   tool?: string
   // 工具参数的 JSON 文本
   arguments?: string
@@ -55,6 +52,20 @@ export interface ModelReply {
   tools?: { name: string; arguments: string }[]
   status?: number
   error?: string
+}
+
+// 假 VNC server 收到的一条消息
+export interface DesktopServerEvent {
+  Kind: "key" | "pointer" | "clipboard" | "resize" | "update_request"
+  Keysym: number
+  IsDown: boolean
+  X: number
+  Y: number
+  Buttons: number
+  Width: number
+  Height: number
+  IsIncremental: boolean
+  Text: string
 }
 
 // 用例使用的 fixture 控制接口
@@ -167,7 +178,7 @@ export class WebUIFixture {
       await new Promise<void>((resolve) => server.close(() => resolve()))
       return "127.0.0.1:" + addr.port
     }
-    async function start(home: string, args: string[], ready: string) {
+    async function start(home: string, args: string[], ...ready: string[]) {
       const proc = spawn(
         binary,
         ["--config-file", path.join(home, "config.yaml"), ...args],
@@ -175,14 +186,21 @@ export class WebUIFixture {
       )
       processes.add(proc)
       await expect
-        .poll(
-          async () =>
-            proc.exitCode === null &&
-            (await fetch(ready).then(
-              (r) => r.ok,
-              () => false
-            ))
-        )
+        .poll(async () => {
+          if (proc.exitCode !== null || proc.signalCode !== null)
+            throw new Error(
+              `${args.join(" ")} exited before readiness (${proc.exitCode ?? proc.signalCode})`
+            )
+          const responses = await Promise.all(
+            ready.map((url) =>
+              fetch(url).then(
+                (r) => r.ok,
+                () => false
+              )
+            )
+          )
+          return responses.every(Boolean)
+        })
         .toBe(true)
       return proc
     }
@@ -297,7 +315,13 @@ base_url: ${this.modelBaseURL}
 models: {default: {context_window: 32000}}
 `
         )
-      let nodeProcess = await start(home, ["serve"], url + "/world/v1/healthz")
+      // World 管理路由需要控制面循环已启动，Runtime 健康检查不能代替它。
+      let nodeProcess = await start(
+        home,
+        ["serve"],
+        url + "/api/v1/healthz",
+        url + "/world/v1/healthz"
+      )
       const cli = (...args: string[]) =>
         promisify(execFile)(binary, ["--config-file", config, ...args], {
           env: { ...env(home), OPENVAALA_TOKEN: token },
@@ -313,8 +337,15 @@ models: {default: {context_window: 32000}}
             owner: "studio",
             expires_at: Date.now() + 3600000,
           }),
-        }).then((r) => r.json())
-        await cli("world", "join", invite.token, "--name", nodeName)
+        })
+        expect(invite.status).toBe(201)
+        await cli(
+          "world",
+          "join",
+          (await invite.json()).token,
+          "--name",
+          nodeName
+        )
         await stop(nodeProcess)
         nodeProcess = await start(home, ["serve"], url + "/api/v1/healthz")
       }
@@ -460,79 +491,24 @@ models: {default: {context_window: 32000}}
     await this.post("/models", { ids })
   }
 
-  // 在同一端口重启 serve，健康检查通过后返回
-  async restart(): Promise<void> {
+  // 在同一端口重启 serve，健康检查通过后返回。
+  private async restart(): Promise<void> {
     await this.post("/restart", {})
   }
 
-  // 预置 conversations 个各一轮的对话（「预置对话 001」起），再建一个 longConversationTurns 轮的长对话
-  // （每轮输入「长对话第 N 轮」，回复 ok），全部结束后返回长对话的 ID
-  async seed(request: {
-    conversations: number
-    longConversationTurns: number
-    directory?: string
-  }): Promise<{ longConversationID: string }> {
-    return (await this.post("/seed", request)) as {
-      longConversationID: string
-    }
-  }
-
-  // 经真实 runtimeclient 提交复杂 Content，不改浏览器草稿或队列。
-  async submitInput(
-    conversationID: string,
-    content: Content[],
-    mode: "normal" | "steer" = "normal"
-  ): Promise<{ itemID: string }> {
-    return (await this.post("/input", {
-      operation: "submit",
-      conversationID,
-      content,
-      mode,
-    })) as { itemID: string }
-  }
-
-  // 从另一个客户端取回完整输入。
-  async retrieveInput(
-    conversationID: string,
-    itemID: string
-  ): Promise<{ content: Content[] }> {
-    return (await this.post("/input", {
-      operation: "retrieve",
-      conversationID,
-      itemID,
-    })) as { content: Content[] }
+  // 取走假 VNC server 已收到的消息。
+  async takeDesktopEvents(): Promise<DesktopServerEvent[]> {
+    const response = await fetch(this.state.control + "/vnc/events")
+    return ((await response.json()) as { events: DesktopServerEvent[] }).events
   }
 
   // 读取真实保存的消息，核对 Content 的顺序和字段。
   async messages(conversationID: string): Promise<Message[]> {
     return (
       (await this.post("/input", {
-        operation: "messages",
         conversationID,
       })) as { messages: Message[] }
     ).messages
-  }
-
-  // 经 conversation/read 核对真实保存的 Executor 设置。
-  async executorSettings(conversationID: string): Promise<ExecutorSettings> {
-    // 1. 读取对话记录，不读取或修改页面草稿。
-    return (await this.post("/input", {
-      operation: "executorSettings",
-      conversationID,
-    })) as ExecutorSettings
-  }
-
-  // 受控命令：bash 命令在工作区里等放行文件出现（最多 20 秒）再继续，测试观察完运行中的界面后放行，
-  // 不靠固定睡眠，也不会因机器忙而错过运行中的状态
-  createCommandGate(name: string) {
-    const file = `.gate-${name}`
-    const filePath = path.join(this.state.workspaceDirectory, file)
-    return {
-      // 放进 bash 命令里的等待片段
-      wait: `for n in $(seq 200); do [ -e ${file} ] && break; sleep 0.1; done`,
-      release: () => writeFile(filePath, ""),
-      cleanup: () => rm(filePath, { force: true }),
-    }
   }
 
   // 用 openvaala web 打印的那种带 token 的地址打开页面，等它连上 serve、进入工作区；origin 默认是回环地址。
@@ -616,33 +592,6 @@ export const test = base.extend<
 
 export { expect }
 
-// 检查运行文字的渐变遮罩确实随浏览器帧移动。
-export async function expectShimmer(text: Locator): Promise<void> {
-  // 1. 读取两帧之间的绘制位置，文字本身保留正常填充。
-  await expect(text).toHaveCSS("mask-image", /linear-gradient/)
-  const frames = await text.evaluate(async (node) => {
-    const samples = []
-    for (let index = 0; index < 4; index++) {
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => resolve())
-      )
-      const style = getComputedStyle(node)
-      samples.push({
-        position: style.maskPosition,
-        fill: style.webkitTextFillColor,
-      })
-    }
-    return samples
-  })
-  expect(new Set(frames.map((frame) => frame.position)).size).toBeGreaterThan(1)
-  expect(
-    frames.every(
-      (frame) =>
-        frame.fill !== "transparent" && frame.fill !== "rgba(0, 0, 0, 0)"
-    )
-  ).toBe(true)
-}
-
 // 消息区
 export function getMessages(page: Page): Locator {
   return page.getByRole("region", { name: "消息" })
@@ -651,75 +600,6 @@ export function getMessages(page: Page): Locator {
 // 消息区的滚动容器：滚动位置、视口高度从这里读
 export function getMessageScroller(page: Page): Locator {
   return page.locator('[data-slot="message-scroller"]')
-}
-
-// 消息区里挂着的「长对话第 N 轮」中最小的 N
-export async function getSmallestMountedTurn(
-  messages: Locator
-): Promise<number> {
-  // 1. 消息区只挂视口附近的行，从挂着的用户消息里取轮号。
-  const texts = await messages.getByText(/^长对话第 \d+ 轮$/).allInnerTexts()
-  return Math.min(...texts.map((text) => Number(text.match(/\d+/)![0])))
-}
-
-// 消息区视口里第一条露出顶部的「长对话第 N 轮」：文字和离页面顶部的距离；视口附近的行还没挂上时等几帧
-export async function getFirstVisibleTurn(
-  page: Page
-): Promise<{ text: string; top: number }> {
-  // 1. 每帧找一次视口里的用户消息，滚动后虚拟列表在滚动事件里挂上新的行。
-  return getMessageScroller(page).evaluate(async (node) => {
-    const scrollerTop = node.getBoundingClientRect().top
-    for (let frame = 0; frame < 30; frame++) {
-      const message = [...node.querySelectorAll("p")].find((each) => {
-        const { top } = each.getBoundingClientRect()
-        return (
-          /^长对话第 \d+ 轮$/.test(each.textContent ?? "") &&
-          top >= scrollerTop &&
-          top < scrollerTop + node.clientHeight
-        )
-      })
-      if (message)
-        return {
-          text: message.textContent!,
-          top: message.getBoundingClientRect().top,
-        }
-      await new Promise((resolve) => requestAnimationFrame(resolve))
-    }
-    throw new Error("no user message in view")
-  })
-}
-
-// 反复滚到顶往前加载，每次等挂过的最小轮号变小，直到「长对话第 1 轮」挂出来
-export async function loadEarlierTurnsUntilFirst(page: Page): Promise<void> {
-  // 1. 滚到顶并发一次向上滚轮：哨兵或手势触发加载，更早的行挂到视口附近。
-  const messages = getMessages(page)
-  const scroller = getMessageScroller(page)
-  const first = messages.getByText("长对话第 1 轮", { exact: true })
-  let smallestTurn = await getSmallestMountedTurn(messages)
-  while ((await first.count()) === 0) {
-    await scroller.evaluate((node) => {
-      node.scrollTop = 0
-      node.dispatchEvent(new WheelEvent("wheel", { deltaY: -100 }))
-    })
-    await expect
-      .poll(() => getSmallestMountedTurn(messages))
-      .toBeLessThan(smallestTurn)
-    smallestTurn = await getSmallestMountedTurn(messages)
-    // 2. 加载后视口里有内容：视口中心落在某一行上，不是空白。
-    await expect
-      .poll(() =>
-        scroller.evaluate((node) => {
-          const rect = node.getBoundingClientRect()
-          return !!document
-            .elementFromPoint(
-              rect.left + rect.width / 2,
-              rect.top + rect.height / 2
-            )
-            ?.closest("[data-row-key]")
-        })
-      )
-      .toBe(true)
-  }
 }
 
 // 侧栏里的对话也可能名为「新对话」，只选择不带会话 ID 的新建入口。
@@ -732,16 +612,6 @@ export function getNewConversationLink(page: Page): Locator {
 // 输入框
 export function getComposer(page: Page): Locator {
   return page.getByRole("textbox", { name: "消息" })
-}
-
-// 整页不滚动：只有页面区、消息区这类内部容器滚动，页面里的绝对定位元素不撑出文档高度
-export async function expectDocumentNotScrollable(page: Page): Promise<void> {
-  expect(
-    await page.evaluate(() => {
-      const scrollingElement = document.scrollingElement!
-      return scrollingElement.scrollHeight - scrollingElement.clientHeight
-    })
-  ).toBe(0)
 }
 
 // 新对话页的工作位置换回 local 的默认根目录：Executor 不是 local 时选 local，目录不为空时清空。
@@ -875,36 +745,6 @@ export async function openTurnRaw(turn: Locator): Promise<Locator> {
   return raw
 }
 
-// World 请求使用替身，其余请求继续走真实 serve。
-export async function routeWorldRPC(
-  page: Page,
-  handle: (method: string, params: unknown) => unknown
-) {
-  const subscribers = new Set<WebSocketRoute>()
-  await page.routeWebSocket(/\/api\/v1\/openvaala/, (socket) => {
-    const upstream = socket.connectToServer()
-    socket.onMessage(async (frame) => {
-      const request = JSON.parse(frame.toString())
-      if (!request.method.startsWith("world/")) {
-        upstream.send(frame)
-        return
-      }
-      if (request.method === "world/subscribe") subscribers.add(socket)
-      if (request.method === "world/unsubscribe") subscribers.delete(socket)
-      const result = await handle(request.method, request.params)
-      socket.send(JSON.stringify({ id: request.id, result }))
-    })
-    socket.onClose(() => {
-      subscribers.delete(socket)
-      void upstream.close()
-    })
-  })
-  return (params: { event: string; data: unknown }) => {
-    for (const socket of subscribers)
-      socket.send(JSON.stringify({ method: "world/messageUpdated", params }))
-  }
-}
-
 // 代理页面到 serve 的 WebSocket，让用例决定何时断开、何时允许重连；要在 openApp 之前调用
 export async function controlConnection(page: Page) {
   let isHeld = false
@@ -953,26 +793,6 @@ export async function controlConnection(page: Page) {
   }
 }
 
-// 在终端里粘贴一段文字：括号粘贴模式开着时，前台程序收到的是 ESC[200~ 文字 ESC[201~
-export async function pasteIntoTerminal(
-  page: Page,
-  text: string
-): Promise<void> {
-  await page
-    .locator(".xterm-helper-textarea:visible")
-    .evaluate((node, text) => {
-      const data = new DataTransfer()
-      data.setData("text/plain", text)
-      node.dispatchEvent(
-        new ClipboardEvent("paste", {
-          clipboardData: data,
-          bubbles: true,
-          cancelable: true,
-        })
-      )
-    }, text)
-}
-
 // 关掉所有终端标签页，结束 serve 上的 shell；终端归 serve 持有，页面关掉后 shell 还在运行，用例结束时用它清理
 export async function closeTerminalTabs(page: Page): Promise<void> {
   const closeButtons = page
@@ -994,42 +814,4 @@ export async function chooseExternalModel(page: Page) {
     .last()
   await group.getByRole("option").first().click()
   await expect(page.getByRole("button", { name: "导入已有会话" })).toBeVisible()
-}
-export async function captureExternalUI(page: Page, name: string) {
-  if (process.env.EXTERNAL_UI_SHOTS) {
-    await page.waitForTimeout(220)
-    await page.screenshot({
-      path: path.join(process.env.EXTERNAL_UI_SHOTS, "t10-" + name + ".png"),
-      animations: "disabled",
-    })
-  }
-}
-
-// 走查截图同时覆盖桌面和手机；录制后恢复原视口供用例继续。
-export async function captureWorldReview(
-  page: Page,
-  name: string,
-  focus?: Locator,
-  directoryEnv = "WORLD_REVIEW_SHOTS"
-) {
-  const directory = process.env[directoryEnv]
-  if (!directory) return
-  const original = page.viewportSize()!
-  await mkdir(directory, { recursive: true })
-  for (const width of [1280, 390]) {
-    await page.setViewportSize({ width, height: width === 390 ? 844 : 900 })
-    await page.evaluate(() => document.fonts.ready)
-    if (focus) {
-      await focus.scrollIntoViewIfNeeded()
-      await expect(focus).toBeInViewport()
-    }
-    expect(
-      await page.evaluate(() => document.documentElement.scrollWidth)
-    ).toBe(width)
-    await page.screenshot({
-      path: path.join(directory, name + "-" + width + ".png"),
-      animations: "disabled",
-    })
-  }
-  await page.setViewportSize(original)
 }

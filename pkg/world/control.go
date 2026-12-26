@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 )
 
 const worldControlTimeout = 15 * time.Second
@@ -182,7 +183,7 @@ func (n *worldNodeImpl) handleInboundControl(ctx context.Context, link *peerChan
 		if err == nil {
 			data, encodeErr := json.Marshal(response)
 			err = encodeErr
-			if len(data) > maxChannelMessage {
+			if len(data) > worldpeer.MaxChannelMessage {
 				err = &worldError{"invalid_arguments", "world control response exceeds the frame limit, reduce limit"}
 			}
 		}

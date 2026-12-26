@@ -58,8 +58,8 @@ export function notifyFailure(error: unknown, t: TFunction): void {
   })
 }
 
-// 当前编辑区已关闭时，通过全局反馈显示提交失败。
-export function useNotifyIfUnmounted(t: TFunction) {
+// 当前编辑区已关闭时，通过全局反馈显示提交结果。
+export function useNotifyIfUnmounted(t: TFunction, successMessage?: string) {
   const mounted = useRef(false)
   useEffect(() => {
     mounted.current = true
@@ -68,7 +68,9 @@ export function useNotifyIfUnmounted(t: TFunction) {
     }
   }, [])
   return (error: unknown) => {
-    if (!mounted.current) notifyFailure(error, t)
+    if (mounted.current) return
+    if (error !== undefined) notifyFailure(error, t)
+    else if (successMessage) notifySuccess(successMessage)
   }
 }
 

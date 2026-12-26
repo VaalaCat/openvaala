@@ -1,6 +1,37 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { reconcileRotatingCharacters } from "./rotating-text-characters"
+import {
+  reconcileRotatingCharacters,
+  scheduleRotatingCharacters,
+} from "./rotating-text-characters"
+
+test("同键追加只给新字素安排入场", async (t) => {
+  const previous = reconcileRotatingCharacters([], "检查配置", 0)
+  const appended = reconcileRotatingCharacters(
+    previous.characters,
+    "检查配置和目录",
+    previous.nextID,
+    { mode: "replace", sameActionAppend: true }
+  )
+  for (const { name, exiting, durationMs } of [
+    { name: "追加", exiting: [], durationMs: 230 },
+    { name: "整段替换", exiting: previous.characters, durationMs: 245 },
+  ]) {
+    await t.test(name, () => {
+      const { enterDelays, exitDelays, duration } = scheduleRotatingCharacters(
+        appended.entering,
+        exiting
+      )
+      assert.deepEqual([...enterDelays.keys()], [4, 5, 6])
+      assert.deepEqual([...enterDelays.values()], [0, 0.015, 0.03])
+      assert.equal(exitDelays.size, exiting.length)
+      assert.equal(Math.round(duration * 1000), durationMs)
+      previous.characters.forEach((glyph, index) => {
+        assert.strictEqual(appended.characters[index], glyph)
+      })
+    })
+  }
+})
 
 test("逐字旋转只替换变化字素并保留共同文字的标识", async (t) => {
   const cases = [
@@ -135,6 +166,75 @@ test("流式追加和连续替换使用最新字素并且不复用已退出标�
   }
 })
 
+test("整段替换不复用共同前后缀，只有同一动作的尾部追加保留字素", () => {
+  const initial = reconcileRotatingCharacters([], "读取 a.go", 0)
+  for (const [text, sameActionAppend, retained] of [
+    ["读取 b.go", false, 0],
+    ["读取 a.go", false, 0],
+    ["读取 a.go 与目录", false, 0],
+    ["读取 a.go 与目录", true, initial.characters.length],
+  ] as const) {
+    const result = reconcileRotatingCharacters(
+      initial.characters,
+      text,
+      initial.nextID,
+      {
+        mode: "replace",
+        sameActionAppend,
+      }
+    )
+    assert.equal(result.isAppend, retained > 0)
+    assert.deepEqual(result.exiting, initial.characters.slice(retained))
+    assert.deepEqual(
+      result.characters.slice(0, retained),
+      initial.characters.slice(0, retained)
+    )
+    assert.deepEqual(result.entering, result.characters.slice(retained))
+    assert.deepEqual(
+      result.entering.map(({ id }) => id),
+      result.entering.map((_, index) => initial.nextID + index)
+    )
+    assert.equal(result.characters.map(({ value }) => value).join(""), text)
+  }
+})
+
+test("聚合计数只滚动发生变化的数位", async (t) => {
+  for (const [before, after, entering, exiting, retained] of [
+    ["89", "90", "90", "89", []],
+    ["19", "20", "20", "19", []],
+    [
+      "120",
+      "130",
+      "3",
+      "2",
+      [
+        [0, 0],
+        [2, 2],
+      ],
+    ],
+    ["1", "11", "1", "", [[0, 1]]],
+  ] as const) {
+    await t.test(`${before} → ${after}`, () => {
+      const initial = reconcileRotatingCharacters([], before, 0)
+      const result = reconcileRotatingCharacters(
+        initial.characters,
+        after,
+        initial.nextID,
+        { matchByPlaceValue: true }
+      )
+      assert.equal(result.entering.map(({ value }) => value).join(""), entering)
+      assert.equal(result.exiting.map(({ value }) => value).join(""), exiting)
+      assert.equal(result.isAppend, false)
+      for (const [oldIndex, newIndex] of retained) {
+        assert.strictEqual(
+          result.characters[newIndex],
+          initial.characters[oldIndex]
+        )
+      }
+    })
+  }
+})
+
 test("长摘要限制视觉字素数量并保留完整字素与共同前后缀", async (t) => {
   for (const scenario of [
     {
@@ -224,4 +324,34 @@ test("长摘要限制视觉字素数量并保留完整字素与共同前后缀",
       assert.strictEqual(character, initial.characters[index])
     )
   })
+})
+
+test("同一动作从 160 字追加到 161 字时只把末字原位换成省略号", () => {
+  const text = "读".repeat(159) + "取"
+  const initial = reconcileRotatingCharacters([], text, 0)
+  for (const [sameActionAppend, entering, exiting] of [
+    [true, 0, 0],
+    [false, 160, 160],
+  ] as const) {
+    const result = reconcileRotatingCharacters(
+      initial.characters,
+      text + "中",
+      initial.nextID,
+      {
+        mode: "replace",
+        sameActionAppend,
+      }
+    )
+    assert.equal(result.isAppend, sameActionAppend)
+    assert.equal(result.entering.length, entering)
+    assert.equal(result.exiting.length, exiting)
+    assert.equal(result.characters.at(-1)?.value, "…")
+    if (sameActionAppend) {
+      assert.equal(result.nextID, initial.nextID)
+      assert.equal(result.characters.at(-1)?.id, initial.characters.at(-1)?.id)
+      initial.characters.slice(0, -1).forEach((character, index) => {
+        assert.strictEqual(result.characters[index], character)
+      })
+    }
+  }
 })

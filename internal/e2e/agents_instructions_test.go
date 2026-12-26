@@ -14,6 +14,7 @@ import (
 
 // TestAgentsInstructionsEndToEnd 检查全局与项目规则进入模型、持久化及服务重启后的恢复。
 func TestAgentsInstructionsEndToEnd(t *testing.T) {
+	t.Parallel()
 	// 1. 构建程序，分别验收全局规则可读和不可读的情况。
 	binary := buildOpenVaala(t)
 	for _, test := range []struct {

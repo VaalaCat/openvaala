@@ -1,12 +1,7 @@
 package world
 
 import (
-	"bytes"
-	"cmp"
 	"context"
-	"crypto/ecdh"
-	"crypto/sha256"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,25 +15,9 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/storage"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
-
-// getRelayCandidates 按目标公钥选择实例；没有发现实例时直接使用入口。
-func getRelayCandidates(entryURL string, instances []string, peerKey []byte) []PeerRoute {
-	// 1. 实例按得分入队，没有公开列表的入口视为单实例。
-	selected := selectRelayInstances(instances, peerKey)
-	if len(selected) == 0 {
-		selected = []string{entryURL}
-	}
-	candidates := make([]PeerRoute, 0, len(selected))
-	for _, instance := range selected {
-		candidates = append(candidates, PeerRoute{
-			URL:        instance,
-			RelayEntry: entryURL,
-		})
-	}
-	return candidates
-}
 
 // getRelayReconnectDelay 返回基础退避 50% 到 100% 的随机等待时长。
 func getRelayReconnectDelay(delay time.Duration) time.Duration {
@@ -46,7 +25,7 @@ func getRelayReconnectDelay(delay time.Duration) time.Duration {
 	return delay/2 + rand.N(delay/2)
 }
 
-func readWorldMessage(ctx context.Context, channel SecureChannel) (wireMessage, error) {
+func readWorldMessage(ctx context.Context, channel worldpeer.SecureChannel) (wireMessage, error) {
 	var message wireMessage
 	payload, err := channel.ReadMessage(ctx)
 	if err != nil {
@@ -54,81 +33,6 @@ func readWorldMessage(ctx context.Context, channel SecureChannel) (wireMessage, 
 	}
 	err = json.Unmarshal(payload, &message)
 	return message, err
-}
-
-func exchangeChannelKey(private *ecdh.PrivateKey, peer []byte) ([]byte, error) {
-	// 1. 解析对端 X25519 公钥并计算共享密钥。
-	public, err := ecdh.X25519().NewPublicKey(peer)
-	if err != nil {
-		return nil, err
-	}
-	return private.ECDH(public)
-}
-
-func channelNonce(sequence uint64) [12]byte {
-	// 1. 在 4 字节零前缀后写入 8 字节小端序号。
-	var nonce [12]byte
-	binary.LittleEndian.PutUint64(nonce[4:], sequence)
-	return nonce
-}
-
-// GetWorldSocketURL 补齐控制面或直连 WebSocket 路径。
-func GetWorldSocketURL(base, path string) (string, error) {
-	u, err := worldprotocol.ParseWorldBaseURL(base, true)
-	if err != nil {
-		return "", err
-	}
-	switch u.Scheme {
-	case "http":
-		u.Scheme = "ws"
-	case "https":
-		u.Scheme = "wss"
-	}
-	if !strings.Contains(u.Host, "%") {
-		u.Host = strings.ToLower(u.Host)
-	}
-	if u.Scheme == "ws" && u.Port() == "80" || u.Scheme == "wss" && u.Port() == "443" {
-		u.Host = strings.TrimSuffix(u.Host, ":"+u.Port())
-	}
-	u.Path = strings.TrimRight(u.Path, "/")
-	if !strings.HasSuffix(u.Path, path) {
-		u.Path += path
-	}
-	return u.String(), nil
-}
-
-// relayInstancesURL 保留入口的部署前缀，使用对应的 HTTP 协议取实例列表。
-func relayInstancesURL(base string) (string, error) {
-	u, err := worldprotocol.ParseWorldBaseURL(base, true)
-	if err != nil {
-		return "", err
-	}
-	u.Scheme = strings.Replace(u.Scheme, "ws", "http", 1)
-	return strings.TrimRight(u.String(), "/") + "/world/v1/relay/instances", nil
-}
-
-// selectRelayInstances 用实例地址原文和挂靠者签名公钥计算 HRW，按得分降序取前两项。
-func selectRelayInstances(instances []string, key []byte) []string {
-	type rankedInstance struct {
-		base  string
-		score [sha256.Size]byte
-	}
-	ranked := make([]rankedInstance, 0, len(instances))
-	for _, base := range instances {
-		input := append([]byte("openvaala-relay-hrw/v1\x00"+base+"\x00"), key...)
-		ranked = append(ranked, rankedInstance{base, sha256.Sum256(input)})
-	}
-	slices.SortFunc(ranked, func(a, b rankedInstance) int {
-		if order := bytes.Compare(b.score[:], a.score[:]); order != 0 {
-			return order
-		}
-		return cmp.Compare(a.base, b.base)
-	})
-	selected := make([]string, min(len(ranked), relayInstanceCount))
-	for i := range selected {
-		selected[i] = ranked[i].base
-	}
-	return selected
 }
 
 // isRelaySelectionAttached 选中的实例是否都已确认挂靠？
@@ -164,35 +68,10 @@ type worldError struct{ code, text string }
 
 func (e *worldError) Error() string { return e.text }
 
-// Error 返回包含完整地址和底层错误链的诊断文本。
-func (e *PeerDialError) Error() string {
-	// 1. 拼出目标和每条线路的原始诊断。
-	var text strings.Builder
-	fmt.Fprintf(&text, "cannot reach %s: direct addresses and all relays are unreachable", e.Target)
-	for _, failure := range e.Failures {
-		if failure.Route.RelayEntry == "" {
-			fmt.Fprintf(&text, "\ndirect %s: %v", failure.Route.URL, failure.Err)
-		} else {
-			fmt.Fprintf(&text, "\nrelay %s via %s: %v", failure.Route.URL, failure.Route.RelayEntry, failure.Err)
-		}
-	}
-	return text.String()
-}
-
-// Unwrap 返回各次拨号的底层错误。
-func (e *PeerDialError) Unwrap() []error {
-	// 1. 保留各条线路供 errors.Is 和 errors.As 查询。
-	errs := make([]error, 0, len(e.Failures))
-	for _, failure := range e.Failures {
-		errs = append(errs, failure.Err)
-	}
-	return errs
-}
-
 // ErrorCode 返回 World 请求的错误码。
 func ErrorCode(err error) string {
 	// 1. 提取调用方可以判断的错误码。
-	var dialError *PeerDialError
+	var dialError *worldpeer.PeerDialError
 	if errors.As(err, &dialError) {
 		return "world_target_unreachable"
 	}
@@ -259,8 +138,8 @@ func senderNotAllowed(addr string) error {
 	return &worldError{"world_sender_not_allowed", fmt.Sprintf("sender %q is not allowed to message this node", addr)}
 }
 
-func domainNodeIdentity(local worldprotocol.DomainIdentity) NodeIdentity {
-	return NodeIdentity{
+func domainNodeIdentity(local worldprotocol.DomainIdentity) worldpeer.NodeIdentity {
+	return worldpeer.NodeIdentity{
 		NodeID:     worldprotocol.GetNodeIDFromSignPublic(local.SignPublic),
 		SignPublic: local.SignPublic, SignPrivate: local.SignPrivate,
 		BoxPublic: local.BoxPublic, BoxPrivate: local.BoxPrivate,

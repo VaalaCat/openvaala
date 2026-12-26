@@ -11,6 +11,25 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/storage"
 )
 
+// TestDatabaseFileURL 检查不同平台的 SQLite 路径不会被当作 URI 主机名。
+func TestDatabaseFileURL(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, want string
+		windows          bool
+	}{
+		{"unix", "/tmp/目录 a/db?#.sqlite", "file:///tmp/%E7%9B%AE%E5%BD%95%20a/db%3F%23.sqlite", false},
+		{"drive", `C:\目录 a\db#.sqlite`, "file:///C:/%E7%9B%AE%E5%BD%95%20a/db%23.sqlite", true},
+		{"unc", `\\server\share\目录 a\db.sqlite`, "file:////server/share/%E7%9B%AE%E5%BD%95%20a/db.sqlite", true},
+		{"relative windows", `dir a\db.sqlite`, "file:dir%20a/db.sqlite", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := databaseFileURL(tc.path, tc.windows); got != tc.want {
+				t.Fatalf("file URL = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // openTestDatabase 打开测试用落盘库。
 func openTestDatabase(t *testing.T) Database {
 	t.Helper()

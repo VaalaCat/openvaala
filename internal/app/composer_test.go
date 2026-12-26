@@ -85,7 +85,7 @@ func TestComposerRefreshesAfterSkillToggle(t *testing.T) {
 						d.conversationSkillsTab()
 					})
 					ui.Box().Style(s.Grow(1))
-					d.composerView(tab)
+					d.composerView(tab, nil)
 				})
 			}, 1280, 820)
 			d.tasks.Wait()
@@ -166,15 +166,17 @@ func TestComposerRemoveChip(t *testing.T) {
 		name, theme, label, cardLabel string
 		kind                          defs.ContentKind
 		imageColor                    color.Color
-		keyboard                      bool
+		keyboard, touch               bool
 	}{
-		{"浅色主题黑图片", "light", "Remove attachment", pictureName, defs.ContentImage, color.Black, false},
-		{"深色主题白图片", "dark", "Remove attachment", pictureName, defs.ContentImage, color.White, true},
-		{"长文件名", "light", "Remove attachment", "文件卡片", defs.ContentFile, nil, true},
-		{"引用", "light", "删除引用", "引用标题", defs.ContentReference, nil, false},
+		{"浅色主题黑图片", "light", "Remove attachment", pictureName, defs.ContentImage, color.Black, false, false},
+		{"深色主题白图片", "dark", "Remove attachment", pictureName, defs.ContentImage, color.White, true, false},
+		{"触控图片", "light", "Remove attachment", pictureName, defs.ContentImage, color.Black, false, true},
+		{"长文件名", "light", "Remove attachment", "文件卡片", defs.ContentFile, nil, true, false},
+		{"引用", "light", "删除引用", "引用标题", defs.ContentReference, nil, false, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
+			d.mobilePlatform = &tt.touch
 			d.preferences.Theme = tt.theme
 			part := &defs.Content{Kind: tt.kind}
 			switch tt.kind {
@@ -199,24 +201,27 @@ func TestComposerRemoveChip(t *testing.T) {
 			}, 320, 120)
 			card, foundCard := tester.Find(tt.cardLabel)
 			remove, foundRemove := tester.Find(tt.label)
-			target := float32(44)
-			if !foundCard || !foundRemove || remove.W != target || remove.H != target {
+			height := float32(40)
+			if tt.touch {
+				height = 56
+			}
+			if !foundCard || !foundRemove || card.H != height || remove.Empty() || remove.Y < card.Y || remove.Y+remove.H > card.Y+card.H {
 				t.Fatalf("卡片或删除按钮尺寸不正确：%+v / %+v；%q", card, remove, tester.Texts())
 			}
 			switch tt.kind {
 			case defs.ContentImage:
-				if card.W != 64 || card.H != 64 || remove.Center().X < card.Center().X {
+				if card.W != height || remove.Center().X < card.Center().X || remove.X+remove.W > card.X+card.W {
 					t.Fatal(card, remove)
 				}
 				tester.MoveTo(card.Center())
 			case defs.ContentFile:
 				fileNameBounds, foundName := tester.Find(fileName)
-				if !foundName || fileNameBounds.W <= 0 || remove.Center().X < card.Center().X || remove.Center().Y >= card.Center().Y {
-					t.Fatalf("删除按钮应位于附件右上角：%+v / %+v / %+v", card, fileNameBounds, remove)
+				if !foundName || fileNameBounds.W <= 0 || remove.X < fileNameBounds.X+fileNameBounds.W || remove.X+remove.W > card.X+card.W {
+					t.Fatalf("删除按钮应位于附件内且不遮住文件名：%+v / %+v / %+v", card, fileNameBounds, remove)
 				}
 			case defs.ContentReference:
-				if remove.Center().X < card.Center().X || remove.Center().Y >= card.Center().Y {
-					t.Fatalf("删除按钮应在引用右上角：%+v / %+v", card, remove)
+				if remove.X < card.X+card.W {
+					t.Fatalf("删除按钮应与引用预览分列：%+v / %+v", card, remove)
 				}
 			}
 			tester.MoveTo(card.Center())
@@ -262,7 +267,7 @@ func TestComposerPendingInputActions(t *testing.T) {
 				d.getSelectedSessionTab().externalCapabilities = &defs.ExternalCapabilities{SupportsSteer: false}
 			}
 			d.getSelectedSessionTab().pendingInputs = session.SessionPendingInputs{SteerTurnID: "turn", Inputs: []session.PendingInput{{ItemID: "queued", Preview: "排队预览", IsSteer: tt.merged}}}
-			tester := ui.NewTester(func() { d.applyAppearance(); d.composerView(d.getSelectedSessionTab()) }, 900, 420)
+			tester := ui.NewTester(func() { d.applyAppearance(); d.composerView(d.getSelectedSessionTab(), nil) }, 900, 420)
 			if err := tester.Click("排队 1"); err != nil {
 				t.Fatal(err)
 			}
@@ -336,7 +341,7 @@ func TestComposerPendingInputViewport(t *testing.T) {
 			d.getSelectedSessionTab().sessionID = "root"
 			d.getSelectedSessionTab().pendingInputs.Inputs = []session.PendingInput{{ItemID: "1", Preview: "排队一"}, {ItemID: "2", Preview: "排队二"}, {ItemID: "3", Preview: "排队三"}}
 			theme, _ := kit.BuildTheme(tt.style, "one", false)
-			tester := ui.NewTester(func() { kit.ApplyTheme(theme); d.composerView(d.getSelectedSessionTab()) }, float32(tt.width), float32(420))
+			tester := ui.NewTester(func() { kit.ApplyTheme(theme); d.composerView(d.getSelectedSessionTab(), nil) }, float32(tt.width), float32(420))
 			tester.SetPreferences(ui.Preferences{ReduceMotion: tt.reduced})
 			if err := tester.Click("排队 3"); err != nil {
 				t.Fatal(err)
@@ -570,7 +575,7 @@ func TestComposerCollapsedQueuePreview(t *testing.T) {
 			}
 			setQueue(attachment, images, fallback)
 			theme, _ := kit.BuildTheme("floating", "one", false, kit.ThemeOptions{Touch: tc.touch})
-			tt := ui.NewTester(func() { kit.ApplyTheme(theme); d.composerView(tab) }, tc.width, 440)
+			tt := ui.NewTester(func() { kit.ApplyTheme(theme); d.composerView(tab, nil) }, tc.width, 440)
 			defer tt.Close()
 			tt.Advance(time.Second)
 			click := func(label string) {
@@ -655,7 +660,7 @@ func TestComposerSurface(t *testing.T) {
 				kit.ApplyTheme(theme)
 				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(theme.Colors.Panel)).Children(func() {
 					ui.Spacer()
-					d.composerView(tab)
+					d.composerView(tab, nil)
 				})
 			}, float32(tt.width), float32(height))
 			find := func(label string) ui.Rect {
@@ -772,20 +777,135 @@ func TestComposerSurface(t *testing.T) {
 	}
 }
 
-// TestComposerPopupAnchors 检查工作位置和斜杠补全浮层对齐输入区且不占布局。
+// TestComposerNarrowError 验证英文错误和添加模型服务按钮不会互相挤压。
+func TestComposerNarrowError(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, width := range []float32{320, 390} {
+		t.Run(fmt.Sprint(width), func(t *testing.T) {
+			d := testDesktop()
+			d.mobilePlatform = new(true)
+			d.preferences.Language = "en"
+			tab := d.getSelectedSessionTab()
+			draft := tab.composer.getDraft()
+			draft.Error = strings.TrimSpace(strings.Repeat("No provider can run this conversation. ", 3))
+			draft.NeedsProvider = true
+			tester := ui.NewTester(func() { d.applyAppearance(); d.composerView(tab, nil) }, width, 600)
+			defer tester.Close()
+			tester.Advance(time.Second)
+			message, _ := tester.Find(draft.Error)
+			button, _ := tester.Find(d.t("onboarding.add"))
+			if message.H < 32 || message.X+message.W > width || button.W <= 0 || button.X+button.W > width || button.Y < message.Y+message.H {
+				t.Fatalf("错误和按钮没有在窗口中分行：错误=%+v，按钮=%+v", message, button)
+			}
+		})
+	}
+}
+
+// TestComposerControlGap 检查窄栏桌面和触控输入控件的间距。
+func TestComposerControlGap(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		name  string
+		touch bool
+		gap   float32
+	}{{"desktop", false, 4}, {"touch", true, 8}} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			d.mobilePlatform = &tc.touch
+			d.preferences.Language = "en"
+			tab := d.getSelectedSessionTab()
+			tester := ui.NewTester(func() { d.applyAppearance(); d.composerView(tab, nil) }, 390, 600)
+			defer tester.Close()
+			tester.Advance(time.Second)
+			model, _ := tester.Find(d.t("model"))
+			folder, _ := tester.Find(d.t("workspace"))
+			if model.W <= 0 || folder.W <= 0 || folder.X-(model.X+model.W) != tc.gap {
+				t.Fatalf("模型、目录间距应为 %v：%+v %+v", tc.gap, model, folder)
+			}
+		})
+	}
+}
+
+// TestComposerModelTooltip 验证换模型后再悬停显示最新模型，而不是创建按钮时的默认值。
+func TestComposerModelTooltip(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, label := range []string{"Second", "Third"} {
+		t.Run(label, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.Language = "en"
+			tab := d.getSelectedSessionTab()
+			first := defs.ModelRef{ProviderID: "first", ModelID: "model"}
+			tab.models = runtime.ModelList{AgentDefaultModel: first, Models: []*defs.ModelDefinition{{Ref: first, DisplayName: "First"}, {Ref: defs.ModelRef{ProviderID: "alternate", ModelID: "model"}, DisplayName: label}}}
+			tester := ui.NewTester(func() { d.applyAppearance(); d.composerView(tab, nil) }, 900, 600)
+			defer tester.Close()
+			for _, name := range []string{d.t("model"), label} {
+				if err := tester.Click(name); err != nil {
+					t.Fatal(err)
+				}
+				tester.Advance(time.Second)
+			}
+			tester.MoveTo(ui.Point{X: 5, Y: 500})
+			if err := tester.Hover(d.t("model")); err != nil {
+				t.Fatal(err)
+			}
+			tester.Advance(time.Second)
+			if !tester.HasText("alternate / "+label) || tester.HasText("first / First") {
+				t.Fatalf("模型提示未更新：%v", tester.Texts())
+			}
+		})
+	}
+}
+
+// TestComposerModelChoicesWhileRunning 验证开始轮次后不再提供切换 Agent，结束后恢复。
+func TestComposerModelChoicesWhileRunning(t *testing.T) {
+	ui.TakeTurn(t)
+	d := testDesktop()
+	d.preferences.Language = "en"
+	openIdleConversation(d, "")
+	tab := d.getSelectedSessionTab()
+	info := tab.getSessionInfo()
+	info.Session.AgentName = "default"
+	info.Session.Model.Ref = defs.ModelRef{ProviderID: "local", ModelID: "one"}
+	d.workspace.sessionInfos[0] = info
+	d.agents = []runtime.AgentInfo{{Name: "external", Type: defs.AgentTypeACP}}
+	tab.models.Models = []*defs.ModelDefinition{{Ref: info.Session.Model.Ref, DisplayName: "Local model"}, {Ref: defs.ModelRef{ProviderID: "external", ModelID: "default"}, DisplayName: "External agent"}}
+	tester := ui.NewTester(func() { d.applyAppearance(); d.composerView(tab, nil) }, 900, 650)
+	defer tester.Close()
+	for _, tc := range []struct {
+		name     string
+		turn     defs.TurnID
+		external bool
+	}{{"idle", "", true}, {"running", "turn", false}, {"finished", "", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			info.ActiveTurnID = tc.turn
+			d.handleConversationEvent(d.serverConnection, &runtimeclient.SessionStatusChanged{ConversationID: d.workspace.record.ID, Info: info})
+			tester.Frame()
+			if err := tester.Click(d.t("model")); err != nil {
+				t.Fatal(err, tester.Texts())
+			}
+			tester.Advance(time.Second)
+			if !tester.HasText(d.t("filter.provider.model")) || tester.HasExactText("External agent") != tc.external {
+				t.Fatalf("模型列表未跟随轮次更新：%v", tester.Texts())
+			}
+			tester.KeyPress(0, ui.KeyEscape)
+			tester.Advance(time.Second)
+		})
+	}
+}
+
+// TestComposerPopupAnchors 检查工作位置与目录按钮对齐，斜杠补全与输入区对齐。
 func TestComposerPopupAnchors(t *testing.T) {
 	ui.TakeTurn(t)
 	const width = 1040
 	for _, tt := range []struct {
-		style, palette  string
-		workLocationEnd float32
-		completionX     float32
-		completionW     float32
+		style, palette string
+		completionX    float32
+		completionW    float32
 	}{
-		{"floating", "one", 923, 117, 806},
-		{"floating", "neutral", 923, 117, 806},
-		{"floating", "catppuccin", 923, 117, 806},
-		{"workbench", "one", 1023, 121, 798},
+		{"floating", "one", 117, 806},
+		{"floating", "neutral", 117, 806},
+		{"floating", "catppuccin", 117, 806},
+		{"workbench", "one", 121, 798},
 	} {
 		t.Run(tt.palette, func(t *testing.T) {
 			d := testDesktop()
@@ -794,17 +914,28 @@ func TestComposerPopupAnchors(t *testing.T) {
 				kit.ApplyTheme(theme)
 				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 					ui.Spacer()
-					d.composerView(d.getSelectedSessionTab())
+					d.composerView(d.getSelectedSessionTab(), nil)
 				})
 			}, float32(width), float32(420))
 			input, _ := tester.Find(d.t("message"))
+			button, _ := tester.Find(d.t("workspace"))
 			if err := tester.Click(d.t("workspace")); err != nil {
 				t.Fatal(err)
 			}
 			tester.Advance(time.Second)
-			field, ok := tester.Find(d.t("executor"))
-			if !ok || field.Y+field.H >= input.Y || field.X+field.W != tt.workLocationEnd {
-				t.Fatalf("工作位置应在输入区上方并靠齐右边：输入框=%+v，Executor=%+v，期望右边=%v", input, field, tt.workLocationEnd)
+			row, ok := tester.AccessByRole(ui.RoleButton, d.t("directory"))
+			if !ok || row.Bounds.Y+row.Bounds.H >= button.Y {
+				t.Fatalf("工作位置不在目录按钮上方：按钮=%v，目录行=%v", button, row.Bounds)
+			}
+			if err := tester.Click(d.t("directory")); err != nil {
+				t.Fatal(err)
+			}
+			tester.Type("/new-location")
+			d.getSelectedSessionTab().optionsChanged.Notify()
+			tester.Frame()
+			field, ok := tester.AccessByRole(ui.RoleTextField, d.t("directory"))
+			if !ok || !d.newWorkLocationOpen.Peek() || field.Value != "/new-location" || d.newDirectory != "" {
+				t.Fatalf("目录草稿未保留: %+v", field)
 			}
 			if err := tester.Click(d.t("workspace")); err != nil {
 				t.Fatal(err)
@@ -1338,7 +1469,7 @@ func TestComposerToolbarOrder(t *testing.T) {
 	}
 }
 
-// TestReasoningPicker 检查推理强度下拉：触发器显示「推理：自动」，打开后保留档位原文。
+// TestReasoningPicker 检查推理强度触发器只显示档位原文并保留可访问名称。
 func TestReasoningPicker(t *testing.T) {
 	ui.TakeTurn(t)
 	d := testDesktop()
@@ -1350,10 +1481,10 @@ func TestReasoningPicker(t *testing.T) {
 	d.workspace.sessionInfos = []runtime.SessionRuntimeInfo{{Session: defs.Session{ID: "root", ConversationID: "conversation", AgentName: "default", Model: defs.ModelSelection{Ref: defs.ModelRef{ProviderID: "p", ModelID: "m"}}}}}
 	tester := ui.NewTester(d.view, 1600, 820)
 	tester.SetLocale("zh-Hans")
-	if !tester.HasText("推理：自动") {
+	if !tester.HasExactText("自动") || tester.HasText("推理：自动") {
 		t.Fatalf("trigger label missing: %q", tester.Texts())
 	}
-	if err := tester.Click("推理：自动"); err != nil {
+	if err := tester.Click(d.t("reasoning.effort")); err != nil {
 		t.Fatal(err)
 	}
 	for _, option := range []string{"自动", "low", "high"} {
@@ -1401,7 +1532,7 @@ func TestComposerExternalCompact(t *testing.T) {
 			d.window = &mygo.Window{}
 			tester := ui.NewTester(func() {
 				d.applyAppearance()
-				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() { d.composerView(d.getSelectedSessionTab()) })
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() { d.composerView(d.getSelectedSessionTab(), nil) })
 			}, 900, 360)
 			if err := tester.Click(d.t("message")); err != nil {
 				t.Fatal(err)
@@ -1453,7 +1584,7 @@ func TestComposerCompact(t *testing.T) {
 			d.skillCatalogs[skillCatalogKey{ConversationID: d.workspace.record.ID}] = &skillCatalog{}
 			tt := ui.NewTester(func() {
 				d.applyAppearance()
-				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() { d.composerView(d.getSelectedSessionTab()) })
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() { d.composerView(d.getSelectedSessionTab(), nil) })
 			}, 900, 360)
 			click := func(label string) {
 				t.Helper()
@@ -1543,7 +1674,7 @@ func TestComposerNarrowPane(t *testing.T) {
 			d.preferences.Style = tc.style
 			d.preferences.Language = "en"
 			d.workspace.record.ExecutorSettings = defs.ExecutorSettings{DefaultExecutorID: defs.LocalExecutorID, WorkspaceDirectories: map[string]string{defs.LocalExecutorID: "/work/openvaala"}}
-			tt := ui.NewTester(func() { d.applyAppearance(); d.composerView(d.workspace.lastSessionTab) }, tc.width, 220)
+			tt := ui.NewTester(func() { d.applyAppearance(); d.composerView(d.workspace.lastSessionTab, nil) }, tc.width, 220)
 			defer tt.Close()
 			tt.Advance(time.Second)
 			// 2. 工作位置不能侵入发送按钮的点击范围。
@@ -1561,7 +1692,7 @@ func TestDraftThumbnailTargets(t *testing.T) {
 	for _, tc := range []struct {
 		touch bool
 		side  float32
-	}{{false, 64}, {true, 64}} {
+	}{{false, 40}, {true, 56}} {
 		for _, remove := range []bool{false, true} {
 			d := testDesktop()
 			d.mobilePlatform = &tc.touch
@@ -1571,14 +1702,14 @@ func TestDraftThumbnailTargets(t *testing.T) {
 			tt := ui.NewTester(func() { d.applyAppearance(); d.attachmentsView(d.getSelectedSessionTab(), draft) }, 320, 140)
 			card, _ := tt.Find("photo.png")
 			button, _ := tt.Find("Remove attachment")
-			if card.W != tc.side || card.H != tc.side || button.W != 44 || button.Center().X < card.Center().X {
+			if card.W != tc.side || card.H != tc.side || button.Empty() || button.Center().X < card.Center().X || button.X+button.W > card.X+card.W || button.Y < card.Y || button.Y+button.H > card.Y+card.H {
 				t.Fatal(card, button)
 			}
 			tt.MoveTo(card.Center())
 			if remove {
 				tt.ClickAt(button.Center())
 			} else {
-				tt.ClickAt(card.Center())
+				tt.ClickAt(ui.Point{X: card.X + card.W/4, Y: card.Center().Y})
 			}
 			tt.Frame()
 			if d.imagePreviewOpen == remove || (len(draft.Content) == 0) != remove {
@@ -1598,12 +1729,12 @@ func TestRunningQueueStable(t *testing.T) {
 			d.mobilePlatform = new(width == 390)
 			openIdleConversation(d, "busy")
 			tab := d.getSelectedSessionTab()
-			tt := ui.NewTester(func() { d.applyAppearance(); d.composerView(tab) }, width, 250)
+			tt := ui.NewTester(func() { d.applyAppearance(); d.composerView(tab, nil) }, width, 250)
 			defer tt.Close()
 			tt.Advance(time.Second)
 			queueID := func() uint64 {
-				for _, node := range tt.Access().Nodes {
-					if node.Label == d.t("queue") {
+				for _, node := range tt.AccessAll() {
+					if node.Name == d.t("queue") {
 						return node.ID
 					}
 				}
@@ -1669,7 +1800,7 @@ func TestSessionControlsContinuity(t *testing.T) {
 			}
 			tt := ui.NewTester(func() {
 				d.applyAppearance()
-				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Justify(s.End)).Children(func() { d.composerView(tab) })
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Justify(s.End)).Children(func() { d.composerView(tab, nil) })
 			}, width, 720)
 			defer tt.Close()
 			tt.Advance(time.Second)
@@ -1719,7 +1850,7 @@ func TestTouchQueueActions(t *testing.T) {
 			openIdleConversation(d, "busy")
 			tab := d.getSelectedSessionTab()
 			tab.pendingInputs.Inputs = []session.PendingInput{{ItemID: "q", Preview: "Queued"}}
-			tt := ui.NewTester(func() { d.applyAppearance(); d.composerView(tab) }, width, 400)
+			tt := ui.NewTester(func() { d.applyAppearance(); d.composerView(tab, nil) }, width, 400)
 			defer tt.Close()
 			tt.Advance(time.Second)
 			header, ok := tt.Find(fmt.Sprintf(d.t("queued.count"), 1))
@@ -1832,7 +1963,7 @@ func TestTouchContextRing(t *testing.T) {
 			d.mobilePlatform = new(true)
 			openIdleConversation(d, turn)
 			tab := d.getSelectedSessionTab()
-			tt := ui.NewTester(func() { d.applyAppearance(); d.composerView(tab) }, 390, 400)
+			tt := ui.NewTester(func() { d.applyAppearance(); d.composerView(tab, nil) }, 390, 400)
 			defer tt.Close()
 			tt.Advance(time.Second)
 			ring, ok := tt.Find(d.t("context.usage"))
@@ -1893,8 +2024,8 @@ func TestComposerIdleContinuity(t *testing.T) {
 				for _, label := range []string{"排队 1", m.Item.Message.Content[0].Text.Text, d.t("add.files"), d.t("model"), d.t("context.usage"), d.t("send")} {
 					r, ok := tt.Find(label)
 					var id uint64
-					for _, n := range tt.Access().Nodes {
-						if n.Label == label {
+					for _, n := range tt.AccessAll() {
+						if n.Name == label {
 							id = n.ID
 							break
 						}
@@ -2070,6 +2201,111 @@ func (*historyPageClient) GetTurns(context.Context, *runtimeclient.GetTurnsReque
 	return nil, nil
 }
 
+// TestComposerPreviewInsets 验证预览外框和输入文字共用内距，换行后仍对齐。
+func TestComposerPreviewInsets(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		name  string
+		width float32
+		kinds string
+	}{
+		{"photo", 364, "p"}, {"file", 364, "f"}, {"reference", 364, "r"}, {"context", 364, "c"}, {"wrapped", 310, "pfrpc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			d.mobilePlatform = new(true)
+			d.preferences.Theme = "dark"
+			d.preferences.Style = "workbench"
+			d.preferences.Palette = "one"
+			d.preferences.Workspace.Right.Open = false
+			openIdleConversation(d, "")
+			draft := d.getSelectedSessionTab().composer.getDraft()
+			const dataURL = "data:image/png;base64,fixture"
+			bitmap := image.NewRGBA(image.Rect(0, 0, 56, 56))
+			ink := color.RGBA{R: 233, G: 61, B: 79, A: 255}
+			draw.Draw(bitmap, bitmap.Bounds(), image.NewUniform(ink), image.Point{}, draw.Src)
+			d.images[imageResourceKey{url: dataURL}] = &imageResource{Source: ui.NewBitmap(bitmap)}
+			var first string
+			photoCount := 0
+			for _, kind := range tc.kinds {
+				var part defs.Content
+				var label string
+				switch kind {
+				case 'p':
+					photoCount++
+					label = fmt.Sprintf("photo-%d.png", photoCount)
+					part = defs.Content{Kind: defs.ContentImage, Image: &defs.ImageContent{DataURL: dataURL, Alt: label}}
+				case 'f':
+					label = "notes.md"
+					part = defs.Content{Kind: defs.ContentFile, File: &defs.FileRef{Name: label, Size: 123}}
+				case 'r':
+					label = "引用示例"
+					part = defs.Content{Reference: &defs.ReferenceContent{Excerpt: label}}
+				case 'c':
+					label = d.t("context.material")
+					part = defs.Content{Kind: defs.ContentText, Text: &defs.TextContent{Text: "Expanded material", IsContext: true}}
+				}
+				if first == "" {
+					first = label
+				}
+				draft.Content = append(draft.Content, &part)
+			}
+			tt := ui.NewTester(d.view, tc.width, 844)
+			defer tt.Close()
+			tt.SetInsets(40, 0, 24, 0)
+			tt.Advance(time.Second)
+			find := func(label string) ui.Rect {
+				t.Helper()
+				r, ok := tt.Find(label)
+				if !ok {
+					t.Fatalf("未找到 %q：%v", label, tt.Texts())
+				}
+				return r
+			}
+			input, preview := find(d.t("message")), find(first)
+			// 在外框中心扫描 1pt 描边，不把阴影或圆角空白当作顶边。
+			theme, _ := kit.BuildTheme("workbench", "one", true, kit.ThemeOptions{Touch: true})
+			border := theme.Colors.Border.Over(theme.Colors.Composer)
+			pixels := tt.Image()
+			top := int(preview.Y) - 1
+			for ; top >= int(preview.Y)-40; top-- {
+				if c := pixels.RGBAAt(int(tc.width/2), top); c.R == border.R && c.G == border.G && c.B == border.B {
+					break
+				}
+			}
+			if preview.X != input.X || preview.Y-float32(top) != 17 {
+				t.Fatalf("预览未沿正文线等距：预览=%v 正文=%v 卡顶=%d", preview, input, top)
+			}
+			if tc.kinds == "pfrpc" {
+				wrapped := find("引用示例")
+				if wrapped.Y <= preview.Y || wrapped.X != input.X {
+					t.Fatalf("换行未沿正文线：%v → %v，正文 %v", preview, wrapped, input)
+				}
+			}
+			if tc.kinds == "p" {
+				remove := find("Remove attachment")
+				if preview.W != 56 || preview.H != 56 || remove.W != 22 || remove.H != 22 {
+					t.Fatalf("缩略图或移除热区变小：%v %v", preview, remove)
+				}
+				if c := pixels.RGBAAt(int(preview.X)+8, int(preview.Y)+2); c != ink {
+					t.Fatalf("缩略图圆角未按输入卡计算：%v", c)
+				}
+			}
+			if tc.kinds == "pfrpc" {
+				last := find("photo-2.png")
+				// 按末张缩略图删除热区的外沿，不命中缩略图或同排引用。
+				p := ui.Point{X: last.X + last.W - 3, Y: last.Y + 3}
+				tt.FingerDown(p)
+				tt.FingerUp(p)
+				tt.Advance(time.Second)
+				if tt.HasText("photo-2.png") || !tt.HasText("photo-1.png") || !tt.HasText("引用示例") || !tt.HasText(d.t("context.material")) {
+					t.Fatalf("末项删除有误：%v", tt.Texts())
+				}
+			}
+		})
+	}
+}
+
 // TestComposerAttachmentContinuity 输入正文、拼音和换行时保留缩略图、文件卡及展开的材料。
 func TestComposerAttachmentContinuity(t *testing.T) {
 	ui.TakeTurn(t)
@@ -2107,8 +2343,8 @@ func TestComposerAttachmentContinuity(t *testing.T) {
 				t.Helper()
 				for _, label := range []string{photo.Image.Alt, file.File.Name, d.t("context.material")} {
 					var id uint64
-					for _, node := range tt.Access().Nodes {
-						if node.Label == label {
+					for _, node := range tt.AccessAll() {
+						if node.Name == label {
 							id = node.ID
 							break
 						}

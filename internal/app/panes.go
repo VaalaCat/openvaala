@@ -8,7 +8,6 @@ import (
 	"github.com/VaalaCat/mygo/ui"
 	"github.com/VaalaCat/mygo/ui/editor"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
-	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"path"
 	"slices"
@@ -308,7 +307,7 @@ func (d *Desktop) paneView(conversation *desktopConversation, pane *desktopPane)
 }
 
 // getPaneTabs 按分栏内顺序生成标题、执行器、未保存状态和标签动作。
-func (d *Desktop) getPaneTabs(conversation *desktopConversation, pane *desktopPane, island bool) []kit.TabOpt {
+func (d *Desktop) getPaneTabs(conversation *desktopConversation, pane *desktopPane, showConversationTitle bool) []kit.TabOpt {
 	options := make([]kit.TabOpt, len(pane.tabs))
 	titles := make([]string, len(pane.tabs))
 	for i, item := range pane.tabs {
@@ -325,13 +324,18 @@ func (d *Desktop) getPaneTabs(conversation *desktopConversation, pane *desktopPa
 			if conversation.record.ID == "" {
 				opt.Title = d.t("new.conversation")
 				// 组件形态选择：标签面板按对话名称列出根会话。
-			} else if (island || d.isTouchPlatform()) && tab.sessionID == conversation.record.RootSessionID {
+			} else if (showConversationTitle || d.isTouchPlatform()) && tab.sessionID == conversation.record.RootSessionID {
 				opt.Title = conversationTitle(conversation.record)
 				opt.TitleFont = d.preferences.TitleFont
 				if agent := d.getExternalAgent(tab); agent != nil {
 					opt.Icon = agentBrandIcon(agent.Icon)
 				}
-				opt.OnDoubleClick = func() { d.startTitleEdit(conversation.record); conversation.tabListChanged.Notify() }
+				opt.OnDoubleClick = func() {
+					if !d.isConversationOpening(conversation) {
+						d.startTitleEdit(conversation.record)
+						conversation.tabListChanged.Notify()
+					}
+				}
 				if d.titleEditingID == conversation.record.ID {
 					opt.TitleEditor = func() {
 						d.titleEditor(tab)
@@ -352,7 +356,10 @@ func (d *Desktop) getPaneTabs(conversation *desktopConversation, pane *desktopPa
 			opt.Icon, opt.Title, opt.CloseLabel = kit.IconBranch, path.Base(tab.location.Path), d.t("close")
 			opt.TitleSuffix = conversation.executorSuffix(tab.location.ExecutorID)
 		case *browserTab:
-			opt.Icon, opt.Title, opt.CloseLabel = kit.IconMonitor, tab.sessionName, d.t("close")
+			opt.Icon, opt.Title, opt.CloseLabel = kit.IconGlobe, cmp.Or(tab.pageTitle, d.t("browser.new")), d.t("close")
+			opt.TitleSuffix = conversation.executorSuffix(tab.executorID)
+		case *remoteDesktopTab:
+			opt.Icon, opt.Title, opt.CloseLabel = kit.IconScreenShare, d.t("desktop.title"), d.t("close")
 			opt.TitleSuffix = conversation.executorSuffix(tab.executorID)
 		case *terminalTab:
 			opt.Icon, opt.Title, opt.CloseLabel = kit.IconTerminal, titles[i], d.t("terminal.close")
@@ -378,24 +385,113 @@ func (d *Desktop) getPaneTabs(conversation *desktopConversation, pane *desktopPa
 	return options
 }
 
-// getPaneActions 按工作位置生成标签栏与触控面板共用的新建动作。
-func (d *Desktop) getPaneActions(w *desktopConversation, pane *desktopPane) []kit.MenuItem {
-	if w.record.ID == "" {
-		return nil
-	}
-	executorID, _ := getWorkLocation(w.record)
-	browser := d.t("browser.new")
-	// 平台行为：移动设备仅展示远端可执行的终端和浏览器命令。
-	if d.isTouchPlatform() {
-		browser = d.t("mobile.newBrowser")
-		supported := slices.ContainsFunc(w.server.executors, func(e conversation.ExecutorDetails) bool {
-			return e.ID == executorID && (e.Kind == defs.ExecutorKindSSH || e.Kind == defs.ExecutorKindLocal && !(d.isMobile() && w.server.profileID == localServerID))
-		})
-		if !supported {
-			return nil
+// paneActionKey 是决定新建标签菜单结构的分栏与执行器能力。
+type paneActionKey struct {
+	pane             *desktopPane
+	hasTerminal      bool
+	hasBrowser       bool
+	executorsLoading bool
+	executorsFailed  bool
+	desktopSuffix    string
+	desktopExecutors []string
+}
+
+// isEqual 比较两次的新建菜单是否需要替换？
+func (key paneActionKey) isEqual(other paneActionKey) bool {
+	// 1. 比较分栏及按显示顺序排列的入口。
+	return key.pane == other.pane && key.hasTerminal == other.hasTerminal && key.hasBrowser == other.hasBrowser && key.executorsLoading == other.executorsLoading && key.executorsFailed == other.executorsFailed && key.desktopSuffix == other.desktopSuffix && slices.Equal(key.desktopExecutors, other.desktopExecutors)
+}
+
+// getActionExecutor 优先返回支持操作的默认执行器，否则选对话可用的第一项。
+func (w *desktopConversation) getActionExecutor(capability defs.ExecutorCapability) string {
+	preferred, _ := getWorkLocation(w.record)
+	var first string
+	for _, e := range w.server.executors {
+		if !w.record.ExecutorSettings.IsExecutorAvailable(e.ID) || !slices.Contains(e.Capabilities, capability) {
+			continue
+		}
+		if e.ID == preferred {
+			return preferred
+		}
+		if first == "" {
+			first = e.ID
 		}
 	}
-	return []kit.MenuItem{{Title: browser, Icon: kit.IconMonitor, OnSelect: func() { w.openBrowser(pane, executorID, w.record.ID.GetBrowserSessionName()) }}, {Title: d.t("terminal.new"), Shortcut: shortcutHint(ui.Ctrl|ui.Shift, "`"), Icon: kit.IconTerminal, OnSelect: func() { d.openTerminal(w, pane) }}}
+	return first
+}
+
+// getPaneActionKey 读取分栏的新建动作条件。
+func (d *Desktop) getPaneActionKey(w *desktopConversation, pane *desktopPane) paneActionKey {
+	if w.record.ID == "" {
+		return paneActionKey{}
+	}
+	executorID, _ := getWorkLocation(w.record)
+	embeddedMobile := d.isMobile() && w.server.profileID == localServerID
+	key := paneActionKey{pane: pane,
+		hasTerminal:      w.getActionExecutor(defs.ExecutorCapabilityTerminal) != "",
+		hasBrowser:       w.getActionExecutor(defs.ExecutorCapabilityBrowser) != "",
+		executorsLoading: w.server.executors == nil && w.server.executorsError == nil,
+		executorsFailed:  w.server.executors == nil && w.server.executorsError != nil,
+	}
+	for _, e := range w.server.executors {
+		if !embeddedMobile && slices.Contains(e.Capabilities, defs.ExecutorCapabilityDesktop) {
+			if e.ID == executorID {
+				key.desktopExecutors = slices.Insert(key.desktopExecutors, 0, e.ID)
+			} else {
+				key.desktopExecutors = append(key.desktopExecutors, e.ID)
+			}
+		}
+	}
+	if len(key.desktopExecutors) == 1 {
+		key.desktopSuffix = w.executorSuffix(key.desktopExecutors[0])
+	}
+	return key
+}
+
+// getPaneActions 按工作位置生成标签栏与触控面板共用的新建动作。
+func (d *Desktop) getPaneActions(w *desktopConversation, key paneActionKey) []kit.MenuItem {
+	var actions []kit.MenuItem
+	retryExecutors := func() bool {
+		if w.server.executors != nil || w.server.executorsError == nil {
+			return false
+		}
+		d.showFailure(w.server.executorsError)
+		if w.server.executorsRead == nil {
+			w.server.executorsRequested = false
+			d.loadExecutors(w.server)
+		}
+		return true
+	}
+	if key.executorsLoading || key.executorsFailed || key.hasTerminal {
+		actions = append(actions, kit.MenuItem{Title: d.t("terminal"), Shortcut: shortcutHint(ui.Ctrl|ui.Shift, "`"), Icon: kit.IconTerminal, Disabled: key.executorsLoading, OnSelect: func() {
+			if !retryExecutors() {
+				d.openTerminal(w, key.pane)
+			}
+		}})
+	}
+	if key.executorsLoading || key.executorsFailed || key.hasBrowser {
+		actions = append(actions, kit.MenuItem{Title: d.t("browser.new"), Icon: kit.IconGlobe, Disabled: key.executorsLoading, OnSelect: func() {
+			if retryExecutors() {
+				return
+			}
+			if executorID := w.getActionExecutor(defs.ExecutorCapabilityBrowser); executorID != "" {
+				w.openBrowser(key.pane, executorID, w.record.ID.GetBrowserSessionName())
+			}
+		}})
+	}
+	if ids := key.desktopExecutors; len(ids) != 0 {
+		desktop := kit.MenuItem{Title: d.t("desktop.title"), Icon: kit.IconScreenShare}
+		if len(ids) == 1 {
+			desktop.Value = key.desktopSuffix
+			desktop.OnSelect = func() { w.openRemoteDesktop(key.pane, ids[0]) }
+		} else {
+			for _, id := range ids {
+				desktop.Children = append(desktop.Children, kit.MenuItem{Title: id, OnSelect: func() { w.openRemoteDesktop(key.pane, id) }})
+			}
+		}
+		actions = append(actions, desktop)
+	}
+	return actions
 }
 
 // paneLeafView 绘制一个标签组，标签条和阅读区接收不同的拖放操作。
@@ -410,10 +506,21 @@ func (d *Desktop) paneLeafView(conversation *desktopConversation, pane *desktopP
 		surface = t.Colors.Conversation
 	}
 	group := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(0), s.Background(t.Colors.Canvas))
+	isShortPane := kit.IsCompactConversationPane(group)
+	var compactTitle bool
+	compact := ui.NewMemo(func() bool {
+		conversation.tabListChanged.Get()
+		// 改名期间标题输入留在原处，提交或取消之后再应用新的布局。
+		if !rootTab || d.titleEditingID == "" || d.titleEditingID != conversation.record.ID {
+			compactTitle = isShortPane()
+		}
+		return compactTitle
+	}).Get
 	group.Children(func() {
 		if conversation.record.ID != "" {
 			tabs := ui.NewMemoFunc(func() []kit.TabOpt {
 				conversation.tabListChanged.Get()
+				conversation.getRootSessionTab().optionsChanged.Get()
 				d.filesChanged.Get()
 				d.terminalChanged.Get()
 				for _, item := range pane.tabs {
@@ -421,50 +528,58 @@ func (d *Desktop) paneLeafView(conversation *desktopConversation, pane *desktopP
 						page.optionsChanged.Get()
 					}
 				}
-				return d.getPaneTabs(conversation, pane, island)
+				return d.getPaneTabs(conversation, pane, island || compact())
 			}, func(a, b []kit.TabOpt) bool {
 				return slices.EqualFunc(a, b, func(x, y kit.TabOpt) bool {
 					return x.Title == y.Title && x.TitleSuffix == y.TitleSuffix && x.DirtyLabel == y.DirtyLabel && x.Icon == y.Icon && x.Selected == y.Selected && (x.TitleEditor == nil) == (y.TitleEditor == nil)
 				})
 			})
-			ui.Dynamic(func() {
+			tail := kit.TabStrip(func() ([]ui.Element, int) {
 				options := tabs.Get()
-				tail := kit.TabStrip(func() ([]ui.Element, int) {
-					tabs := make([]ui.Element, len(pane.tabs))
-					selected := pane.selectedTabIndex
-					for i, opt := range options {
-						item := pane.tabs[i]
-						element := kit.Tab(opt).Key(item).Drag(desktopTabDrag{conversation, pane, item})
-						tabs[i] = element
-						tabInsertionDrop(element, conversation, pane, i, t.Colors.BorderFocused)
-					}
-					return tabs, selected
-				}, kit.TabStripOpt{Pane: group, Surface: surface, NewTab: func() {
-					if actions := d.getPaneActions(conversation, pane); len(actions) > 0 {
-						kit.MenuButton(kit.IconButtonWith(kit.IconPlus, d.t("pane.new"), kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: d.t("pane.new")}).Key("pane-new"), actions)
-					}
-				}, Actions: func() {
-					d.paneSplitMenu(conversation, pane)
-					if island && rootTab {
-						d.sessionTabActions(session)
-					}
-				}})
-				if tail.Valid() {
-					tabInsertionDrop(tail, conversation, pane, len(pane.tabs), t.Colors.BorderFocused)
+				tabs := make([]ui.Element, len(pane.tabs))
+				selected := pane.selectedTabIndex
+				for i, opt := range options {
+					item := pane.tabs[i]
+					element := kit.Tab(opt).Key(item).Drag(desktopTabDrag{conversation, pane, item})
+					tabs[i] = element
+					tabInsertionDrop(element, conversation, pane, func() int { return i }, t.Colors.BorderFocused)
 				}
-			})
+				return tabs, selected
+			}, kit.TabStripOpt{Pane: group, Surface: surface, NewTab: func() {
+				key := ui.NewMemoFunc(func() paneActionKey {
+					d.connectionChanged.Get()
+					conversation.getRootSessionTab().optionsChanged.Get()
+					return d.getPaneActionKey(conversation, pane)
+				}, paneActionKey.isEqual)
+				ui.Dynamic(func() {
+					if actions := d.getPaneActions(conversation, key.Get()); len(actions) > 0 {
+						trigger := kit.IconButtonWith(kit.IconPlus, d.t("pane.new"), kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: d.t("pane.new")}).Key("pane-new")
+						trigger.Disabled(func() bool { return d.isConversationOpening(conversation) })
+						kit.MenuButton(trigger, actions)
+					}
+				})
+			}, Actions: func() {
+				d.paneSplitMenu(conversation, pane)
+				if rootTab {
+					ui.Show(func() bool { return island || compact() }, func() { d.sessionTabActions(session) })
+				}
+			}})
+			if tail.Valid() {
+				tabInsertionDrop(tail, conversation, pane, func() int { return len(pane.tabs) }, t.Colors.BorderFocused)
+			}
 		}
 		// 2. 画本组选中页；右边和下边有独立的分屏落点。
 		selected := pane.getSelectedTab()
 		file, isFile := selected.(*fileTab)
 		hasToolbar := func() bool {
 			_, browser := selected.(*browserTab)
-			// 组件形态选择：触控顶栏承载根会话和焦点浏览器的操作。
+			_, remoteDesktop := selected.(*remoteDesktopTab)
+			// 触控顶栏承载根会话、焦点浏览器和桌面的操作。
 			if d.isTouchPlatform() {
 				if rootTab {
 					return false
 				}
-				if browser {
+				if browser || remoteDesktop {
 					conversation.tabListChanged.Get()
 					return pane != conversation.selectedPane
 				}
@@ -473,7 +588,7 @@ func (d *Desktop) paneLeafView(conversation *desktopConversation, pane *desktopP
 				d.filesChanged.Get()
 				return file.image == nil
 			}
-			return !(island && rootTab)
+			return !((island || compact() && conversation.record.ID != "") && rootTab)
 		}
 		body := ui.Column().Key(selected).Style(s.Grow(1), s.MinHeight(0), s.Gap(0))
 		if island && conversation.record.ID != "" {
@@ -496,6 +611,8 @@ func (d *Desktop) paneLeafView(conversation *desktopConversation, pane *desktopP
 						d.sessionTabActions(tab)
 					case *browserTab:
 						d.browserToolbar(pane, tab)
+					case *remoteDesktopTab:
+						d.remoteDesktopToolbar(tab, false, nil)
 					case *terminalTab:
 						d.terminalTabToolbar(tab)
 					case *fileTab:
@@ -521,28 +638,53 @@ func (d *Desktop) paneLeafView(conversation *desktopConversation, pane *desktopP
 					kit.PageTopBar(drawToolbar).Style(s.TextColor(t.Colors.TextSecondary))
 				} else {
 					_, browser := selected.(*browserTab)
-					toolbar := paneToolbar(browser, drawToolbar)
+					_, remoteDesktop := selected.(*remoteDesktopTab)
+					toolbar := paneToolbar(browser || remoteDesktop, drawToolbar)
 					if island {
 						toolbar.Style(s.Background(surface))
 					}
 					kit.PaneToolbarDivider()
 				}
 			})
-			ui.Show(func() bool { conversation.tabListChanged.Get(); return pane == conversation.selectedPane }, func() {
-				d.conversationNotices()
-			})
-			switch tab := selected.(type) {
-			case *sessionTab:
-				d.sessionTabView(tab)
-			case *fileTab:
-				d.fileView(tab)
-			case *diffTab:
-				d.diffTabView(tab)
-			case *browserTab:
-				d.browserView(tab)
-			case *terminalTab:
-				d.terminalTabView(tab)
+			reading := ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Gap(0))
+			size := reading.Size()
+			pane.noticeAnchor = func() ui.Rect {
+				size.Get()
+				return reading.LayoutBounds()
 			}
+			reading.Children(func() {
+				switch tab := selected.(type) {
+				case *sessionTab:
+					// 首屏就绪前只有正文换成骨架或错误。
+					type openingBody struct {
+						opening *conversationOpening
+						failed  bool
+					}
+					ui.DynamicOn(func() openingBody {
+						d.navigationChanged.Get()
+						if open := d.getVisibleConversationOpening(); open != nil && open.tab == tab {
+							return openingBody{open, open.openError != nil}
+						}
+						return openingBody{}
+					}, func(state openingBody) {
+						if state.opening != nil {
+							d.conversationOpeningView(state.opening)
+							return
+						}
+						d.sessionTabView(tab)
+					})
+				case *fileTab:
+					d.fileView(tab)
+				case *diffTab:
+					d.diffTabView(tab)
+				case *browserTab:
+					d.browserView(tab)
+				case *remoteDesktopTab:
+					d.remoteDesktopView(tab)
+				case *terminalTab:
+					d.terminalTabView(tab)
+				}
+			})
 		})
 		if island {
 			clip := s.Clip
@@ -573,7 +715,9 @@ func (d *Desktop) paneLeafView(conversation *desktopConversation, pane *desktopP
 func (d *Desktop) paneSplitMenu(conversation *desktopConversation, pane *desktopPane) {
 	// 1. 按选择的方向拆分当前标签。
 	split := func(direction kit.SplitDirection) { d.splitSelectedTab(conversation, pane, direction) }
-	kit.MenuButton(kit.IconButtonWith(kit.IconColumns2, d.t("pane.split"), kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: d.t("pane.split")}).Key("pane-split"), []kit.MenuItem{
+	trigger := kit.IconButtonWith(kit.IconColumns2, d.t("pane.split"), kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: d.t("pane.split")}).Key("pane-split")
+	trigger.Disabled(func() bool { return d.isConversationOpening(conversation) })
+	kit.MenuButton(trigger, []kit.MenuItem{
 		{Title: d.t("pane.split.right"), Shortcut: shortcutHint(ui.Cmd, "\\"), Icon: kit.IconColumns2, OnSelect: func() { split(kit.SplitRow) }},
 		{Title: d.t("pane.split.down"), Icon: kit.IconRows2, OnSelect: func() { split(kit.SplitColumn) }},
 	})
@@ -592,9 +736,6 @@ func paneToolbar(browser bool, content func()) ui.Element {
 		}
 	}
 	row := ui.Row().Key("pane-toolbar").Style(s.Height(t.Metrics.PaneToolbarHeight), s.NoShrink(true), s.Padding(0, right, 0, left), s.Gap(t.Space(1)), s.Align(s.Center), s.Background(t.Colors.Canvas), s.TextColor(t.Colors.TextSecondary))
-	if browser {
-		row.Style(s.Padding(0), s.Gap(0))
-	}
 	return row.Children(content)
 }
 
@@ -608,7 +749,7 @@ func paneCrumbButton(title string) ui.Element {
 }
 
 // tabInsertionDrop 在标签前标出插入线，松手时移动标签。
-func tabInsertionDrop(element ui.Element, conversation *desktopConversation, pane *desktopPane, index int, color s.Color) {
+func tabInsertionDrop(element ui.Element, conversation *desktopConversation, pane *desktopPane, index func() int, color s.Color) {
 	// 1. 只接收同一对话的标签。
 	over := false
 	element.OnDragOver(func(drag desktopTabDrag, in bool) { over = in && drag.conversation == conversation; element.Repaint() })
@@ -620,7 +761,7 @@ func tabInsertionDrop(element ui.Element, conversation *desktopConversation, pan
 	})
 	element.OnDrop(func(drag desktopTabDrag, _ ui.Point) {
 		if drag.conversation == conversation {
-			conversation.moveTab(drag.tab, drag.from, pane, index)
+			conversation.moveTab(drag.tab, drag.from, pane, index())
 		}
 	})
 }
@@ -672,9 +813,12 @@ func paneSplitDrop(body ui.Element, conversation *desktopConversation, pane *des
 func (d *Desktop) displayConversation(workspace *desktopConversation, server *serverConnection) {
 	old := d.workspace.getRootSessionTab()
 	old.composer.focusOnMount = false
-	if d.workspace != workspace && d.workspace.record.ID == "" && old.composer.draft != nil {
-		d.parkedDrafts[draftKey{ServerID: cmp.Or(d.serverID, d.profileID)}] = old.composer.draft
-		old.composer.draft = nil
+	if d.workspace != workspace {
+		d.clearWorkLocation()
+		if d.workspace.record.ID == "" && old.composer.draft != nil {
+			d.parkedDrafts[draftKey{ServerID: cmp.Or(d.serverID, d.profileID)}] = old.composer.draft
+			old.composer.draft = nil
+		}
 	}
 	if server != nil {
 		key := draftKey{cmp.Or(server.serverID, server.profileID), workspace.record.ID}
@@ -740,6 +884,10 @@ func (d *Desktop) closePaneTab(conversation *desktopConversation, pane *desktopP
 		}
 	case *browserTab:
 		d.hideBrowser(tab)
+		conversation.removePaneTab(pane, index)
+		return
+	case *remoteDesktopTab:
+		d.hideRemoteDesktop(tab)
 		conversation.removePaneTab(pane, index)
 		return
 	case *terminalTab:
@@ -871,6 +1019,9 @@ func (d *Desktop) splitSelectedTab(w *desktopConversation, pane *desktopPane, di
 			pane.tabs = append(pane.tabs, item)
 		default:
 			d.openTerminal(w, pane)
+			if len(pane.tabs) == 1 {
+				return
+			}
 			item = pane.getSelectedTab()
 		}
 	}

@@ -3,7 +3,6 @@ package app
 import (
 	"cmp"
 	"slices"
-	"strings"
 
 	kit "github.com/VaalaCat/mygo-kit"
 	s "github.com/VaalaCat/mygo/style"
@@ -25,8 +24,7 @@ func (d *Desktop) getExternalAgent(tab *sessionTab) *runtime.AgentInfo {
 			return nil
 		}
 		name = record.AgentName
-	} else if ref, err := defs.ParseModelRef(d.newModel); err == nil {
-		name = ref.ProviderID
+
 	}
 	for i := range d.agents {
 		if d.agents[i].Name == name && d.agents[i].Type.IsExternal() {
@@ -154,59 +152,26 @@ func (d *Desktop) externalSessionControls(tab *sessionTab, agent *runtime.AgentI
 	}
 }
 
-// getModelChoices 为宽屏下拉和窄屏面板生成同一份分组、模型和品牌图标。
-func (d *Desktop) getModelChoices(tab *sessionTab, agent *runtime.AgentInfo) []kit.SelectOption {
-	// 1. 保留 Agent 默认项与现有模型分组。
-	defaultLabel := d.t("agent.default")
-	// 组件形态选择：模型胶囊使用自动选择的短标签。
-	if d.isTouchPlatform() {
-		defaultLabel = d.t("mobile.auto")
+// modelSheetOptions 保留模型面板中的权限选择与推理分段。
+func modelSheetOptions(label string, value *ui.Signal[string], choices []kit.SelectOption, ready, segmented bool) ui.Element {
+	if !segmented || len(choices) > 5 {
+		return kit.SheetSelect(value, kit.SelectOpt{Label: label, Options: choices, Disabled: func() bool { return !ready }})
 	}
-	info := tab.getSessionInfo()
-	models := d.getSelectableModels(tab, agent, info.ActiveTurnID != "")
-	options := getModelOptions(models, defaultLabel)
-	if agent != nil && tab.workspace.record.ID != "" {
-		options = options[1:]
-	}
-	// 2. 模型与分组使用同一个品牌图标。
-	icons := map[string]*ui.SVG{}
-	for _, model := range models {
-		if model != nil && model.Icon != "" && icons[model.Ref.ProviderID] == nil {
-			icons[model.Ref.ProviderID] = agentBrandIcon(model.Icon)
+	t := kit.GetTheme()
+	items := make([]kit.SegmentedItem, len(choices))
+	index := -1
+	for i, choice := range choices {
+		items[i] = kit.SegmentedItem{Label: choice.Label}
+		if choice.Value == value.Peek() {
+			index = i
 		}
 	}
-	for _, agent := range d.agents {
-		if agent.Type.IsExternal() && icons[agent.Name] == nil {
-			icons[agent.Name] = agentBrandIcon(agent.Icon)
-		}
-	}
-	for i := range options {
-		option := &options[i]
-		if option.Header {
-			option.Icon = icons[option.Label]
-		} else {
-			option.Icon = icons[option.Description]
-		}
-	}
-	// 3. 将可切换的原生 Agent 单独成组。
-	if info.ActiveTurnID == "" {
-		grouped := false
-		for _, a := range d.agents {
-			if a.Type.IsExternal() || a.Name == info.Session.AgentName || a.Name == "default" && info.Session.AgentName == "" {
-				continue
-			}
-			if !grouped {
-				options = append(options, kit.SelectOption{Header: true, Label: d.t("agent")})
-				grouped = true
-			}
-			option := kit.SelectOption{Value: "/agent/" + a.Name, Label: a.Name, Description: getSingleLine(a.Description)}
-			if a.Icon != "" {
-				option.Icon = agentBrandIcon(a.Icon)
-			}
-			options = append(options, option)
-		}
-	}
-	return options
+	selected := ui.NewSignal(index)
+	row := ui.Column().Style(s.Width(s.Fill), s.PaddingY(t.Space(2)), s.Gap(t.Space(2)), s.Align(s.Stretch))
+	return row.Children(func() {
+		kit.RowTitle(label).Style(s.MarginX(t.Metrics.HighlightInset))
+		kit.SegmentedWith(selected, items, kit.SegmentedOpt{FullWidth: true}).Disabled(!ready).OnChange(func() { value.Set(choices[selected.Peek()].Value); row.SetChanged() })
+	})
 }
 
 // modelOptionsContent 在模型列表上方显示该会话支持的推理和权限选项。
@@ -216,7 +181,7 @@ func (d *Desktop) modelOptionsContent(tab *sessionTab, open *ui.Signal[bool]) {
 	query := ui.NewSignal("")
 	search := d.t("filter.provider.model")
 
-	ui.DynamicOn(func() sessionControlKey { return d.getSessionControlKey(tab, "") }, func(_ sessionControlKey) {
+	ui.DynamicOn(func() sessionControlKey { return d.getSessionControlKey(tab) }, func(_ sessionControlKey) {
 		agent := d.getExternalAgent(tab)
 		ready := d.connectionState == runtimeclient.ConnectionConnected && !tab.agentSwitching && !tab.modelLoading && (tab.workspace.record.ID == "" || tab.readingReady)
 		// 2. 选项继续调用同一会话的模型或外部配置接口。
@@ -234,16 +199,12 @@ func (d *Desktop) modelOptionsContent(tab *sessionTab, open *ui.Signal[bool]) {
 					if g == opts.Thought {
 						label = d.t("reasoning.effort")
 					}
-					kind := kit.FormKindValue
-					if g == opts.Thought {
-						kind = kit.FormKindSegmented
-					}
 					choices := make([]kit.SelectOption, 0, len(g.Options))
 					for _, v := range g.Options {
 						choices = append(choices, kit.SelectOption{Value: v.Value, Label: cmp.Or(v.Label, v.Value)})
 					}
 					value := d.externalOptionValue(tab, g)
-					kit.FormRow(kit.FormRowOpt{Title: label, Kind: kind, Value: value, Select: kit.SelectOpt{Options: choices, Disabled: func() bool { return !ready }}}).OnChange(func() {
+					modelSheetOptions(label, value, choices, ready, g == opts.Thought).OnChange(func() {
 						d.changeExternalOption(tab, defs.ExternalOptionSelection{Kind: g.Kind, ID: g.ID, Value: value.Peek()})
 						tab.optionsChanged.Notify()
 					})
@@ -263,7 +224,7 @@ func (d *Desktop) modelOptionsContent(tab *sessionTab, open *ui.Signal[bool]) {
 					return
 				}
 				value := d.modelEffortValue(tab, definition)
-				kit.FormRow(kit.FormRowOpt{Title: d.t("reasoning.effort"), Kind: kit.FormKindSegmented, Value: value, Select: kit.SelectOpt{Options: getModelEffortOptions(definition), Placeholder: d.t("automatic"), Disabled: func() bool { return !ready }}}).OnChange(func() {
+				modelSheetOptions(d.t("reasoning.effort"), value, getModelEffortOptions(definition), ready, true).OnChange(func() {
 					d.setModelSelection(tab, definition.Ref.String(), value.Peek())
 					tab.optionsChanged.Notify()
 				})
@@ -273,62 +234,37 @@ func (d *Desktop) modelOptionsContent(tab *sessionTab, open *ui.Signal[bool]) {
 	// 3. 搜索框与候选列表相邻，通知刷新选项时保留搜索焦点。
 	kit.SheetSeparator()
 	kit.SheetSearch(query, kit.SearchFieldOpt{Placeholder: search})
-	ui.DynamicOn(func() sessionControlKey { return d.getSessionControlKey(tab, "") }, func(_ sessionControlKey) {
-		agent := d.getExternalAgent(tab)
+	ui.DynamicOn(func() sessionControlKey { return d.getSessionControlKey(tab) }, func(_ sessionControlKey) {
+		info := tab.getSessionInfo()
 		ready := d.connectionState == runtimeclient.ConnectionConnected && !tab.agentSwitching && !tab.modelLoading && (tab.workspace.record.ID == "" || tab.readingReady)
-		selected := ui.NewMemo(func() string {
+		options, choices := getModelOptions(d.getModelChoices(tab, info.ActiveTurnID != ""))
+		if len(options) == 0 && tab.modelError != nil {
+			kit.FieldMessage(kit.MessageError, tab.modelError.Error())
+			kit.SheetItem(kit.ListRowOpt{Title: d.t("retry"), Icon: kit.IconRefresh}).Disabled(!ready).OnClick(func() {
+				d.loadModels(tab, tab.getReadingTarget())
+			})
+			return
+		}
+		selected := func() string {
 			tab.optionsChanged.Get()
-			model, _ := d.getModelSelection(tab)
-			if model == "" && agent == nil && tab.models.AgentDefaultModel.ProviderID != "" {
-				return tab.models.AgentDefaultModel.String()
-			}
-			return model
-		})
+			return d.getModelChoiceKey(tab)
+		}
 		kit.SelectOptions(kit.SelectOptionsOpt{
-			Options:   d.getModelChoices(tab, agent),
-			Query:     query.Get,
-			Selected:  selected.Get,
-			Disabled:  func() bool { return !ready },
-			EmptyText: d.t("no.matching.models"),
+			Options: options, Query: query.Get, Selected: selected, Disabled: func() bool { return !ready }, EmptyText: d.t("no.matching.models"),
 			OnSelect: func(option kit.SelectOption) {
-				if option.Value == selected.Peek() {
+				choice, ok := choices[option.Value]
+				if !ok || option.Value == selected() {
 					return
 				}
-				// 4. 同一 Agent 的模型和推理档位在同一个面板中连续选择。
-				externalProvider := slices.ContainsFunc(d.agents, func(a runtime.AgentInfo) bool { return a.Name == option.Description && a.Type.IsExternal() })
-				switchesAgent := strings.HasPrefix(option.Value, "/agent/") ||
-					agent == nil && externalProvider ||
-					agent != nil && agent.Name != option.Description
-				if switchesAgent {
+				if choice.Agent.Name != d.getModelAgentName(tab) {
 					open.Set(false)
 				}
 				_, effort := d.getModelSelection(tab)
-				d.selectModelOrAgent(tab, option.Value, effort)
+				d.selectModelOrAgent(tab, choice, effort)
 				tab.optionsChanged.Notify()
 			},
 		})
 	})
-}
-
-// modelSelect 配置宽屏模型下拉的搜索、显示文字和品牌图标。
-func (d *Desktop) modelSelect(tab *sessionTab, value *ui.Signal[string], agent *runtime.AgentInfo, ready bool) ui.Element {
-	// 1. 未载入外部模型时，触发器显示模型短名。
-	opt := kit.SelectOpt{
-		Options: d.getModelChoices(tab, agent), Label: d.t("model"), Placeholder: d.t("model"),
-		Searchable: true, SearchPlaceholder: d.t("filter.provider.model"), EmptyText: d.t("no.matching.models"),
-		Disabled: func() bool { return !ready },
-	}
-	if agent != nil {
-		opt.TriggerIcon = agentBrandIcon(agent.Icon)
-		opt.Placeholder = d.t("agent.default")
-		opt.FallbackLabel = func(model string) string {
-			if ref, err := defs.ParseModelRef(model); err == nil {
-				return ref.ModelID
-			}
-			return model
-		}
-	}
-	return kit.Select(value, opt)
 }
 
 // getExternalOptionValue 返回草稿待提交值，未选择时返回外部 Agent 上报的值。

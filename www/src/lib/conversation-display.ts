@@ -27,10 +27,12 @@ if (isOpenVaalaAppHost()) {
         : "ask"
     )
   )
-  $linkOpenBehavior.listen(
-    (linkOpenBehavior) =>
-      void setAppPreference({ linkOpenBehavior }).catch(console.error)
-  )
+}
+
+// 独立网页保存到浏览器；App 内等宿主确认后同步。
+export async function setLinkOpenBehavior(linkOpenBehavior: LinkOpenBehavior) {
+  if (isOpenVaalaAppHost()) await setAppPreference({ linkOpenBehavior })
+  else $linkOpenBehavior.set(linkOpenBehavior)
 }
 
 export type ConversationListView = "directory" | "time"

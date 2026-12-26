@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -15,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/VaalaCat/openvaala/internal/envdlink"
 
 	"github.com/VaalaCat/llmkit"
 	"github.com/VaalaCat/openvaala/pkg/agent"
@@ -40,12 +43,16 @@ import (
 // Runtime 保存共享定义和运行中的对话，按 ConversationID 处理对话操作与订阅。
 // 对话的装配、设置更新和客户端 MCP 登记在调用方 goroutine 里执行，运行表与定义只由 Runtime 事件循环修改。
 type Runtime interface {
+	// GetEnvdConnections 返回 Runtime 管理的反向连接。
+	GetEnvdConnections() envdlink.EnvdConnections
 	// ListBrowserSessions 查询已打开对话中指定执行器的浏览器会话。
 	ListBrowserSessions(ctx context.Context, params *ListBrowserSessionsParams) (result *ListBrowserSessionsResult, err error)
 	// AttachBrowser 接入指定浏览器会话，按请求打开页面。
 	AttachBrowser(ctx context.Context, params *AttachBrowserParams) (attachment BrowserAttachment, err error)
 	// ControlBrowser 在指定执行器上执行浏览器操作。
 	ControlBrowser(ctx context.Context, params *ControlBrowserParams) (err error)
+	// RunDesktop 在指定 Executor 上运行一次桌面接入，结束时关闭流。
+	RunDesktop(ctx context.Context, params *AttachDesktopParams, stream io.ReadWriteCloser, preview DesktopPreview) error
 	// GetAgentOptions 按定义和工作位置读取或刷新选项。
 	GetAgentOptions(context.Context, AgentOptionsRequest) (defs.ExternalOptions, error)
 	// ListExternalSessions 分页列举可导入会话。
@@ -162,6 +169,8 @@ type Runtime interface {
 	GetWorkspaceDirectories(ctx context.Context, request *GetWorkspaceDirectoriesRequest) (directories *conversation.WorkspaceDirectories, err error)
 	// SetDefinitions 替换整份定义，并行装配已打开对话；等待接收完成，结果列出等待空闲后自动应用的对话，单个装配失败只记日志。
 	SetDefinitions(ctx context.Context, request *Definitions) (SetDefinitionsResult, error)
+	// PublishDefinitions 发布 Runtime 定义，返回尚待装配的对话。
+	PublishDefinitions(ctx context.Context, request *Definitions) (*PublishedDefinitions, error)
 	// GetSkills 返回指定范围的 Skill 目录；IncludeDisabled 为 true 时列出禁用项，禁用标记取自最新定义。
 	GetSkills(ctx context.Context, request *GetSkillsRequest) ([]skill.SkillInfo, error)
 	// GetSkill 从同一目录读取指定 Skill 的正文。
@@ -221,6 +230,7 @@ type runtimeImpl struct {
 	attachmentUploadLocks syncmap.SyncMap[string, *sync.Mutex]
 	// interactiveTerminals 是用户打开的 shell，Run 返回前停止并等待全部。
 	interactiveTerminals terminal.TerminalManager
+	envdConnections      envdlink.EnvdConnections
 	// terminalConversations 是 Runtime 已登记的终端：编号到打开它的对话，没有对话时值为空。
 	terminalConversations syncmap.SyncMap[string, defs.ConversationID]
 	// terminalsChanged 合并终端打开和结束的唤醒，容量 1。
@@ -233,7 +243,8 @@ type runtimeImpl struct {
 
 // RuntimeOpt 保存全部对话共享的依赖，构造后只读。
 type RuntimeOpt struct {
-	ServerURL string
+	EnvdConnections envdlink.EnvdConnections
+	ServerURL       string
 	// DataDirectory 是本机保存对话数据及附件的根目录。
 	DataDirectory string
 	// SessionTokenSecret 是签发会话 Token 使用的 serve 令牌。
@@ -319,7 +330,13 @@ func NewRuntime(opt *RuntimeOpt) (Runtime, error) {
 		return nil, fmt.Errorf("create interactive terminal manager: %w", err)
 	}
 	// 4. 初始化请求通道和运行表，保存初始定义后清掉 opt 里的定义；模型目录可以为空。
+	connections := opt.EnvdConnections
+	if connections == nil {
+		connections = envdlink.NewEnvdConnections()
+	}
+	connections.SetEnvdConnections(opt.Definitions.EnvdConfigs)
 	r := &runtimeImpl{
+		envdConnections:      connections,
 		opt:                  *opt,
 		query:                query,
 		mutation:             mutation,
@@ -335,6 +352,7 @@ func NewRuntime(opt *RuntimeOpt) (Runtime, error) {
 	}
 	r.definitions.Store(newRuntimeDefinitions(opt.Definitions))
 	r.opt.Definitions = nil
+	r.opt.EnvdConnections = nil
 	return r, nil
 }
 
@@ -350,6 +368,7 @@ func (r *runtimeImpl) Run(ctx context.Context) error {
 	ctx = telemetry.ContextWithTelemetry(ctx, r.opt.Telemetry)
 	// 2. 启动交互终端管理器，ctx 结束时它停止并等待全部终端。
 	r.tasks.Go(func() { _ = r.interactiveTerminals.Run(ctx) })
+	r.tasks.Go(func() { _ = r.envdConnections.Run(ctx) })
 	// 3. 分发查找、启动、停止、记录修改、定义替换、终端打开和订阅请求。
 	for {
 		select {
@@ -392,6 +411,17 @@ func (r *runtimeImpl) Run(ctx context.Context) error {
 			r.publishRunningConversations(ctx)
 		case <-r.terminalsChanged:
 			r.publishRunningTerminals()
+		case <-r.envdConnections.GetOnlineChanges():
+			// 机器上线后只重新装配曾略过 Skill 的对话，不阻塞 Runtime 事件循环。
+			for _, running := range r.runningConversations {
+				if !running.isStopped() {
+					r.tasks.Go(func() {
+						if err := running.conversation.RefreshRecoveredSkills(ctx, r.definitions.Load().conversationDefinitions); err != nil && ctx.Err() == nil {
+							telemetry.GetLogger(ctx).Warn("refresh executor skills failed", "conversation_id", running.conversation.GetID(), "error", err)
+						}
+					})
+				}
+			}
 		case <-ctx.Done():
 			// 4. 上下文结束后等待全部对话、终端和后台任务退出，关闭仍登记的内存库，再返回上下文错误。
 			for stream := range r.runningSubscribers {
@@ -1302,7 +1332,7 @@ func (r *runtimeImpl) UploadAttachmentChunk(ctx context.Context, request *Upload
 		lock.Unlock()
 	}
 	// 3. 已提交文件通过已有文件引用应答。
-	filePath := filepath.Join(directory, uploadID.String(), name)
+	filePath := workspace.GetWorkspaceAbsolutePath(work, directory, uploadID.String()+"/"+name)
 	result := &UploadAttachmentChunkResult{}
 	metadata, err := files.GetMetadata(ctx, filePath, false)
 	if err == nil {
@@ -1340,12 +1370,19 @@ func (r *runtimeImpl) UploadAttachmentChunk(ctx context.Context, request *Upload
 
 // openAttachmentWorkspace 打开附件所在 Executor 的工作区并返回对话附件目录。
 func (r *runtimeImpl) openAttachmentWorkspace(ctx context.Context, selected executor.Executor, conversationID defs.ConversationID) (workspace.Workspace, string, error) {
-	// 1. SSH 需先打开工作区，才能从目标机解析登录用户的附件目录。
+	// 1. 远端需先打开工作区，才能从目标机解析登录用户的附件目录。
 	definition := selected.GetDefinition()
 	var work workspace.Workspace
 	var err error
-	if definition.Kind == defs.ExecutorKindSSH {
-		work, err = selected.NewWorkspace(ctx, &executor.NewWorkspaceRequest{RootDirectory: "/"})
+	if definition.Kind == defs.ExecutorKindSSH || definition.Kind == defs.ExecutorKindEnvd {
+		root := "/"
+		if definition.Kind == defs.ExecutorKindEnvd {
+			root = definition.WorkspaceDirectory
+			if status, _ := executor.GetEnvdExecutorStatus(selected); status != defs.EnvdOnline {
+				return nil, "", errors.New("envd attachment executor is offline")
+			}
+		}
+		work, err = selected.NewWorkspace(ctx, &executor.NewWorkspaceRequest{RootDirectory: root})
 		if err != nil {
 			return nil, "", err
 		}
@@ -1357,6 +1394,24 @@ func (r *runtimeImpl) openAttachmentWorkspace(ctx context.Context, selected exec
 		}
 		return nil, "", err
 	}
+	if definition.Kind == defs.ExecutorKindEnvd {
+		allowed, allowedDirectory := workspace.GetWorkspaceFileAccess(work)
+		if !allowed || allowedDirectory != "" && !workspace.IsWorkspacePathWithin(work, allowedDirectory, directory) {
+			_ = work.Close()
+			return nil, "", os.ErrPermission
+		}
+		if allowedDirectory == "" {
+			home, err := work.GetHomeDirectory(ctx)
+			_ = work.Close()
+			if err != nil {
+				return nil, "", err
+			}
+			work, err = selected.NewWorkspace(ctx, &executor.NewWorkspaceRequest{RootDirectory: home})
+			if err != nil {
+				return nil, "", err
+			}
+		}
+	}
 	// 2. 本机在确认数据目录和 Executor 支持附件后打开。
 	if work == nil {
 		work, err = selected.NewWorkspace(ctx, &executor.NewWorkspaceRequest{RootDirectory: r.opt.DataDirectory})
@@ -1367,7 +1422,7 @@ func (r *runtimeImpl) openAttachmentWorkspace(ctx context.Context, selected exec
 	return work, directory, nil
 }
 
-// removeConversationAttachments 清理对话在本机和已配置 SSH Executor 上的附件目录。
+// removeConversationAttachments 清理对话在本机和已配置的远端 Executor 上的附件目录。
 func (r *runtimeImpl) removeConversationAttachments(ctx context.Context, conversationID defs.ConversationID) {
 	// 1. 清理本机附件，并读取该对话的 Executor 列表。
 	logger := telemetry.GetLogger(defs.ContextWithSessionCtxMeta(ctx, defs.SessionCtxMeta{ConversationID: conversationID}))
@@ -1381,10 +1436,10 @@ func (r *runtimeImpl) removeConversationAttachments(ctx context.Context, convers
 		logger.Warn("list attachment executors failed", "error", err)
 		return
 	}
-	// 2. 通过 SSH Workspace 清理各远端目录，记录失败后继续。
+	// 2. 通过远端 Workspace 清理各远端目录，记录失败后继续。
 	for _, selected := range executors {
 		definition := selected.GetDefinition()
-		if definition.Kind != defs.ExecutorKindSSH {
+		if definition.Kind != defs.ExecutorKindSSH && definition.Kind != defs.ExecutorKindEnvd {
 			continue
 		}
 		work, directory, err := r.openAttachmentWorkspace(ctx, selected, conversationID)
@@ -1392,7 +1447,7 @@ func (r *runtimeImpl) removeConversationAttachments(ctx context.Context, convers
 			err = errors.Join(removeAttachmentDirectory(ctx, work, directory), work.Close())
 		}
 		if err != nil {
-			logger.Warn("remove SSH attachments failed", "executor", definition.ID, "error", err)
+			logger.Warn("remove remote attachments failed", "executor", definition.ID, "error", err)
 		}
 	}
 }
@@ -1408,7 +1463,7 @@ func removeAttachmentDirectory(ctx context.Context, work workspace.Workspace, di
 		return err
 	}
 	for _, entry := range entries {
-		path := filepath.Join(directory, entry.Name)
+		path := workspace.GetWorkspaceAbsolutePath(work, directory, entry.Name)
 		if entry.IsDirectory {
 			err = removeAttachmentDirectory(ctx, work, path)
 		} else {
@@ -1678,11 +1733,14 @@ func (r *runtimeImpl) newTerminalRequest(ctx context.Context, request *OpenTermi
 		selected = executors[index]
 	}
 	definition := selected.GetDefinition()
-	if definition.Kind == defs.ExecutorKindVirtual {
-		return nil, workspace.ErrTTYUnsupported
-	}
 	if definition.Kind == defs.ExecutorKindMemory {
 		return nil, fmt.Errorf("%w: memory executor has no workspace directory", conversation.ErrInvalidExecutorSettings)
+	}
+	if !definition.IsCapable(defs.ExecutorCapabilityTerminal) {
+		if definition.DisableLocalExec {
+			return nil, errors.New("local process execution is disabled on this device")
+		}
+		return nil, workspace.ErrTTYUnsupported
 	}
 	// 2. 目录为空时用默认工作目录，否则在临时工作区上解析并检查它是目录。
 	directory := definition.WorkspaceDirectory
@@ -1705,7 +1763,6 @@ func (r *runtimeImpl) newTerminalRequest(ctx context.Context, request *OpenTermi
 	return &terminal.TerminalRequest{
 		EnvironmentID: executorID,
 		Workspace:     terminalWorkspace,
-		Command:       terminalShellCommand,
 		Directory:     directory,
 		Interactive:   true,
 		Rows:          request.Rows,
@@ -1797,7 +1854,7 @@ func (r *runtimeImpl) getRunningTerminals() []RunningTerminal {
 	for _, startedTerminal := range startedTerminals {
 		info := startedTerminal.GetInfo()
 		conversationID, registered := r.terminalConversations.Load(info.ID)
-		if registered && info.Status == terminal.TerminalStatusRunning {
+		if registered && (info.Status == terminal.TerminalStatusRunning || info.Status == terminal.TerminalStatusDisconnected) {
 			running = append(running, RunningTerminal{Info: info, ConversationID: conversationID})
 		}
 	}
@@ -1859,25 +1916,44 @@ func (r *runtimeImpl) GetWorkspaceDirectories(ctx context.Context, request *GetW
 
 // SetDefinitions 替换 Runtime 定义，并行装配已打开对话，返回等待空闲后应用的对话。
 func (r *runtimeImpl) SetDefinitions(ctx context.Context, request *Definitions) (SetDefinitionsResult, error) {
+	published, err := r.PublishDefinitions(ctx, request)
+	if err != nil {
+		return SetDefinitionsResult{}, err
+	}
+	return published.Apply(ctx), nil
+}
+
+// PublishDefinitions 发布定义，不等待对话装配。
+func (r *runtimeImpl) PublishDefinitions(ctx context.Context, request *Definitions) (*PublishedDefinitions, error) {
 	// 1. 检查至少有一个 Agent，整理新定义。
 	if len(request.Agents) == 0 {
-		return SetDefinitionsResult{}, errors.New("runtime requires at least one agent")
+		return nil, errors.New("runtime requires at least one agent")
 	}
 	definitions := newRuntimeDefinitions(request)
 	// 2. 经 Runtime 事件循环替换定义并取出运行对话。
 	change := &definitionsChangeRequested{
+		envdConfigs: request.EnvdConfigs,
 		definitions: definitions,
 		reply:       make(chan []*runtimeConversation, 1),
 	}
 	select {
 	case r.requests <- change:
 	case <-r.stopped:
-		return SetDefinitionsResult{}, ErrRuntimeStopped
+		return nil, ErrRuntimeStopped
 	case <-ctx.Done():
-		return SetDefinitionsResult{}, ctx.Err()
+		return nil, ctx.Err()
 	}
+	return &PublishedDefinitions{runtime: r, definitions: definitions, conversations: <-change.reply}, nil
+}
+
+// Apply 将已发布的定义交给等待装配的对话。
+func (p *PublishedDefinitions) Apply(ctx context.Context) SetDefinitionsResult {
+	if p == nil {
+		return SetDefinitionsResult{}
+	}
+
 	// 3. 按对话 ID 排序；跳过已退出对话，并行装配并接收新配置，失败只记日志。
-	runningConversations := <-change.reply
+	runningConversations := p.conversations
 	slices.SortFunc(runningConversations, func(a, b *runtimeConversation) int {
 		return cmp.Compare(a.conversation.GetID(), b.conversation.GetID())
 	})
@@ -1890,7 +1966,10 @@ func (r *runtimeImpl) SetDefinitions(ctx context.Context, request *Definitions) 
 		}
 		conversationID := running.conversation.GetID()
 		tasks.Go(func() {
-			isPending, err := running.conversation.SetDefinitions(ctx, definitions.conversationDefinitions)
+			if p.runtime.definitions.Load() != p.definitions {
+				return
+			}
+			isPending, err := running.conversation.SetDefinitions(ctx, p.definitions.conversationDefinitions)
 			if err != nil {
 				logCtx := defs.ContextWithSessionCtxMeta(ctx, defs.SessionCtxMeta{ConversationID: conversationID})
 				telemetry.GetLogger(logCtx).Warn("set conversation definitions failed", "error", err)
@@ -1906,7 +1985,7 @@ func (r *runtimeImpl) SetDefinitions(ctx context.Context, request *Definitions) 
 			result.PendingConversationIDs = append(result.PendingConversationIDs, runningConversations[index].conversation.GetID())
 		}
 	}
-	return result, nil
+	return result
 }
 
 // SetSessionModel 保存 Session 所选模型并更新运行信息。
@@ -2238,6 +2317,8 @@ func (r *runtimeImpl) openUnsavedConversationStore(isEphemeral bool) (*unsavedCo
 // handleDefinitionsChangeRequested 替换当前定义并回复运行对话列表。
 func (r *runtimeImpl) handleDefinitionsChangeRequested(request *definitionsChangeRequested) {
 	// 1. 保存新定义，复制运行表中的实例供调用方更新。
+	r.envdConnections.SetEnvdConnections(request.envdConfigs)
+	request.definitions.conversationDefinitions.Revision = r.definitions.Load().conversationDefinitions.Revision + 1
 	r.definitions.Store(request.definitions)
 	request.reply <- slices.Collect(maps.Values(r.runningConversations))
 }
@@ -2490,26 +2571,20 @@ func (r *runtimeImpl) Exec(ctx context.Context, p *ExecutorExecRequest) (Executo
 		}
 		defer ws.Close()
 	}
-	// 2. 以工作区根目录解析相对路径，逐项引用命令参数并启动进程。
-	directory := p.Cwd
-	if !filepath.IsAbs(directory) {
-		directory = filepath.Join(ws.GetRootDirectory(), directory)
-	}
-	words := []string{workspace.QuoteShellWord(p.Command)}
-	for _, arg := range p.Args {
-		words = append(words, workspace.QuoteShellWord(arg))
-	}
+	// 2. 按目标工作区解析目录并启动指定程序。
+	directory := workspace.GetWorkspaceAbsolutePath(ws, ws.GetRootDirectory(), p.Cwd)
 	var stdout, stderr bytes.Buffer
-	proc, err := ws.StartProcess(ctx, &workspace.ProcessRequest{Command: strings.Join(words, " "), Directory: directory, Stdout: &stdout, Stderr: &stderr})
+	proc, err := ws.StartProcess(ctx, &workspace.ProcessRequest{
+		Program:   p.Command,
+		Args:      p.Args,
+		Directory: directory,
+		Stdout:    &stdout,
+		Stderr:    &stderr,
+	})
 	if err != nil {
 		return result, err
 	}
-	terminated := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() { defer close(terminated); _ = proc.Terminate() })
-	code, err := proc.Wait()
-	if !stop() {
-		<-terminated
-	}
+	code, err := waitRequestProcess(ctx, proc)
 	if ctx.Err() != nil {
 		return result, ctx.Err()
 	}
@@ -2529,3 +2604,5 @@ func (r *runtimeImpl) SetSessionAgent(ctx context.Context, request *SetSessionAg
 	}
 	return running.conversation.SetSessionAgent(ctx, &p)
 }
+
+func (r *runtimeImpl) GetEnvdConnections() envdlink.EnvdConnections { return r.envdConnections }

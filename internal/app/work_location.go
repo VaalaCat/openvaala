@@ -2,9 +2,9 @@ package app
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"github.com/VaalaCat/mygo-kit"
-	s "github.com/VaalaCat/mygo/style"
 	"github.com/VaalaCat/mygo/ui"
 	"github.com/VaalaCat/openvaala/internal/config"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
@@ -14,11 +14,9 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"maps"
-	"math"
 	"path"
 	"slices"
 	"strings"
-	"unicode/utf8"
 )
 
 const (
@@ -41,9 +39,6 @@ func (d *Desktop) loadAgents(server *serverConnection) {
 		result <- serverListResult[[]runtime.AgentInfo]{v, err}
 		win.Update(func() {
 			d.receiveServerLists(server)
-			if opening := d.opening; opening != nil && opening.tab.workspace.server == server {
-				d.showOpeningPage(opening)
-			}
 			d.sidebarChanged.Notify()
 			d.dialogsChanged.Notify()
 		})
@@ -63,9 +58,6 @@ func (d *Desktop) loadExecutors(server *serverConnection) {
 		result <- serverListResult[[]conversation.ExecutorDetails]{v, err}
 		win.Update(func() {
 			d.receiveServerLists(server)
-			if opening := d.opening; opening != nil && opening.tab.workspace.server == server {
-				d.showOpeningPage(opening)
-			}
 			d.sidebarChanged.Notify()
 			d.dialogsChanged.Notify()
 		})
@@ -85,9 +77,6 @@ func (d *Desktop) loadRecentConversations(server *serverConnection) {
 		result <- serverListResult[runtimeclient.ListConversationsResult]{v, err}
 		win.Update(func() {
 			d.receiveServerLists(server)
-			if opening := d.opening; opening != nil && opening.tab.workspace.server == server {
-				d.showOpeningPage(opening)
-			}
 			d.sidebarChanged.Notify()
 			d.dialogsChanged.Notify()
 		})
@@ -104,6 +93,7 @@ func (d *Desktop) startProjectConversation(server *serverConnection, location de
 	if d.isProviderDirty() || d.isExecutorDirty() || d.isAgentDirty() || d.isWorldDirty() {
 		d.confirm = confirmation{Kind: "navigate-project", Server: server, Location: location}
 		d.confirmOpen = true
+		d.dialogsChanged.Notify()
 		return
 	}
 	if server != d.serverConnection {
@@ -131,18 +121,25 @@ func (d *Desktop) handleRecentConversationsLoaded(conversations []defs.Conversat
 // setNewLocation 设置新对话表单的 Executor 和目录，清掉属于上一个位置的目录错误和候选。
 func (d *Desktop) setNewLocation(executorID, directory string) {
 	d.newExecutor, d.newDirectory = executorID, directory
-	d.directoryError = nil
-	d.directoryListing, d.directoryEditing = directoryListing{}, directoryEditing{}
 }
 
 // getSelectableExecutors 返回可作为工作位置的 Executor：不含内置的 openvaala 虚拟环境，含 memory（它要出现在可用开关里）；列表还没读到时只有 local。
 func (d *Desktop) getSelectableExecutors() []conversation.ExecutorDetails {
 	// 1. openvaala 只存放内置 Skill，不是工作位置。
-	executors := slices.DeleteFunc(slices.Clone(d.executors), func(executor conversation.ExecutorDetails) bool { return executor.ID == config.BuiltinExecutorID })
+	executors := slices.DeleteFunc(slices.Clone(d.executors), func(executor conversation.ExecutorDetails) bool {
+		return executor.ID == config.BuiltinExecutorID || executor.Status == defs.EnvdNeverConnected
+	})
 	if len(executors) == 0 {
 		return []conversation.ExecutorDetails{{ID: "local"}}
 	}
 	return executors
+}
+
+func (d *Desktop) workLocationExecutorStatus(executor conversation.ExecutorDetails) string {
+	if executor.Status == defs.EnvdOffline {
+		return d.t("executor.envd.offline")
+	}
+	return ""
 }
 
 // getDefaultExecutorChoices 返回可选作默认 Executor 的选项：可作为工作位置的 Executor 里去掉 memory，它只能当可用的 Executor。
@@ -151,31 +148,269 @@ func (d *Desktop) getDefaultExecutorChoices() []conversation.ExecutorDetails {
 	return slices.DeleteFunc(d.getSelectableExecutors(), func(executor conversation.ExecutorDetails) bool { return executor.Kind == defs.ExecutorKindMemory })
 }
 
-// newConversationFields 绘制新对话的工作位置表单：Agent、Executor 和目录，每个控件都有标签。
-func (d *Desktop) newConversationFields() {
-	t := kit.GetTheme()
-	ui.Column().Style(s.Width(kit.GetTheme().Space(80)), s.Gap(t.Space(3))).Children(func() {
-		// 1. 桌面弹层保留纵向字段和贴靠输入框的目录建议。
-		d.newAgentField(false)
-		d.newExecutorField(false)
-		ui.DynamicOn(func() string { d.dialogsChanged.Get(); return d.newExecutor }, func(id string) { d.directoryField("new-directory", false, id, &d.newDirectory) })
+// workLocationChoices 显示所选执行器和离线状态。
+func (d *Desktop) workLocationChoices() []kit.SelectOption {
+	d.dialogsChanged.Get()
+	d.sidebarChanged.Get()
+	var choices []kit.SelectOption
+	for _, executor := range d.getDefaultExecutorChoices() {
+		status := d.workLocationExecutorStatus(executor)
+		label := executor.ID
+		if status != "" {
+			label += " " + status
+		}
+		choices = append(choices, kit.SelectOption{Value: executor.ID, Label: label, Description: getSingleLine(executor.Description)})
+	}
+	return choices
+}
+
+// openWorkLocation 复制对话设置到弹层草稿，并读取 MCP 连接。
+func (d *Desktop) openWorkLocation() {
+	d.locationRequest++
+	d.locationPage.Set("")
+	d.locationError = nil
+	d.locationSaving = false
+	d.locationDefault, _ = getWorkLocation(d.workspace.record)
+	d.locationDirectories = maps.Clone(d.workspace.record.ExecutorSettings.WorkspaceDirectories)
+	if d.locationDirectories == nil {
+		d.locationDirectories = map[string]string{}
+	}
+	d.locationAvailable = map[string]bool{}
+	d.mcpServers, d.mcpError, d.mcpLoading = nil, nil, false
+	d.locationOpen.Set(true)
+	d.loadMCP()
+	d.dialogsChanged.Notify()
+}
+
+// clearWorkLocation 关闭工作位置弹层，丢弃离开的对话草稿及请求。
+func (d *Desktop) clearWorkLocation() {
+	d.locationOpen.Set(false)
+	d.newWorkLocationOpen.Set(false)
+	d.locationRequest++
+	d.locationDefault, d.locationDirectories, d.locationAvailable = "", nil, nil
+	d.locationError, d.locationSaving = nil, false
+	d.mcpServers, d.mcpError, d.mcpLoading = nil, nil, false
+	d.dialogsChanged.Notify()
+}
+
+// workLocationDialog 挂载已有对话的设置弹层。
+func (d *Desktop) workLocationDialog() {
+	d.workLocationLayer(&d.locationOpen, ui.Element{}, false)
+}
+
+// workLocationLayer 共用页头、滚动区、工作位置和目录子页。
+func (d *Desktop) workLocationLayer(open *ui.Signal[bool], anchor ui.Element, creating bool) {
+	page := &d.locationPage
+	if creating {
+		page = &d.newLocationPage
+	}
+	executor := func() string {
+		if creating {
+			return d.newExecutor
+		}
+		return d.locationDefault
+	}
+	directory := func() string {
+		if creating {
+			return d.newDirectory
+		}
+		return d.locationDirectories[executor()]
+	}
+	returnToMain := func() { page.Set("") }
+	back := func() {
+		if page.Peek() != "" {
+			returnToMain()
+			return
+		}
+		open.Set(false)
+	}
+	title := d.t("conversation.settings")
+	if creating {
+		title = d.t("workspace")
+	}
+	var finishDirectory func()
+	var resolving ui.Signal[bool]
+	scroll := ui.NewScrollState()
+	opt := kit.SettingPageOpt{Title: title, LiveTitle: func() string {
+		switch page.Get() {
+		case "directory":
+			return d.t("directory")
+		case "mcp":
+			return "MCP"
+		case "skill":
+			return "Skill"
+		default:
+			return title
+		}
+	}, Scroll: scroll, Back: back, BackVisible: func() bool { return page.Get() != "" }, Actions: func() {
+		ui.DynamicOn(page.Get, func(shown string) {
+			switch shown {
+			case "directory":
+				ui.Show(resolving.Get, func() { kit.Spinner(kit.IconSizeDefault) })
+				kit.SettingLayerAction(kit.NavAction{Label: d.t("workspace.done"), Disabled: resolving.Get, OnClick: func() { finishDirectory() }})
+			case "mcp":
+				kit.IconButtonTip(kit.IconRefresh, d.t("refresh.mcp")).Disabled(func() bool { d.dialogsChanged.Get(); return d.mcpLoading || d.client == nil }).OnClick(d.loadMCP)
+			case "":
+				if creating {
+					return
+				}
+				ui.Show(func() bool { d.dialogsChanged.Get(); return d.locationSaving }, func() { kit.InlineHint("", true) })
+				kit.SettingLayerAction(kit.NavAction{Label: d.t("save"), Disabled: func() bool {
+					d.dialogsChanged.Get()
+					d.connectionChanged.Get()
+					return !d.isWorkLocationDirty() || d.locationSaving || d.client == nil || d.clientStopped
+				}, OnClick: d.saveWorkLocation})
+			}
+		})
+	}}
+	var compact func() bool
+	if creating {
+		compact = func() bool { return page.Get() == "" }
+	}
+	kit.SettingLayer(open, anchor, opt, compact, func() {
+		ui.Shortcut(0, ui.KeyBack, back)
+		ui.DynamicOn(page.Get, func(shown string) {
+			scroll.ScrollTo(0, 0)
+			switch shown {
+			case "directory":
+				resolving.Set(false)
+				finishDirectory = d.workDirectoryPage(executor(), directory(), &resolving, func(resolved string) {
+					if !open.Peek() {
+						return
+					}
+					if creating {
+						d.setNewLocation(executor(), resolved)
+						d.workspace.getRootSessionTab().optionsChanged.Notify()
+					} else {
+						if resolved == "" {
+							delete(d.locationDirectories, executor())
+						} else {
+							d.locationDirectories[executor()] = resolved
+						}
+						d.locationError = nil
+					}
+					returnToMain()
+					d.dialogsChanged.Notify()
+				})
+			case "mcp":
+				ui.Dynamic(func() { d.dialogsChanged.Get(); d.mcpTab() })
+			case "skill":
+				ui.Dynamic(func() {
+					d.settingsChanged.Get()
+					d.dialogsChanged.Get()
+					d.workspace.getRootSessionTab().optionsChanged.Get()
+					d.conversationSkillsTab()
+				})
+			default:
+				d.workLocationTab(creating, executor, directory, page.Set)
+			}
+		})
 	})
 }
 
-// newConversationWorkLocationSheet 绘制新对话工作位置的底部面板。
-func (d *Desktop) newConversationWorkLocationSheet() {
-	// 1. Agent 和 Executor 使用可进一步展开的值行。
-	d.newAgentField(true)
-	d.newExecutorField(true)
-	// 2. 目录地址、候选和校验出现在同一组。
-	kit.SheetSection(d.t("directory"))
-	d.newDirectorySheetField()
+// workLocationTab 绘制已有和新对话共用的工作位置首屏。
+func (d *Desktop) workLocationTab(creating bool, executor, directory func() string, showPage func(string)) {
+	tab := d.getSelectedSessionTab()
+	saving := func() bool { d.dialogsChanged.Get(); return !creating && d.locationSaving }
+	kit.SettingSection(kit.SettingSectionOpt{}, func() {
+		if creating {
+			d.newAgentField(tab)
+		} else {
+			agent := tab.getSessionInfo().Session.AgentName
+			kit.FormRow(kit.FormRowOpt{Title: d.t("agent"), Trailing: func() { kit.SettingValue(agent) }})
+		}
+		executorChoices := ui.NewMemoFunc(d.workLocationChoices, slices.Equal)
+		ui.Dynamic(func() {
+			value := ui.NewSignal(executor())
+			kit.FormRow(kit.FormRowOpt{Title: d.t("executor"), Select: value, Disabled: saving, Choices: kit.SelectOpt{Options: executorChoices.Get(), Searchable: true}}).OnChange(func() {
+				if creating {
+					d.setNewLocation(value.Peek(), "")
+					tab.optionsChanged.Notify()
+				} else {
+					d.locationDefault = value.Peek()
+					d.locationAvailable[d.locationDefault] = true
+					d.locationError = nil
+				}
+				d.dialogsChanged.Notify()
+			})
+		})
+		ui.DynamicOn(func() string {
+			d.dialogsChanged.Get()
+			d.sidebarChanged.Get()
+			if value := directory(); value != "" {
+				return value
+			}
+			if value := getDefaultDirectory(d.executors, executor()); value != "" {
+				return d.t("workspace.default.directory") + "  " + value
+			}
+			return d.t("workspace.default.directory")
+		}, func(path string) {
+			kit.FormRow(kit.FormRowOpt{Title: d.t("directory"), Description: path, Open: func() { showPage("directory") }, Disabled: saving})
+		})
+	})
+	if creating {
+		return
+	}
+	executors := ui.NewMemoFunc(func() []conversation.ExecutorDetails {
+		d.dialogsChanged.Get()
+		d.sidebarChanged.Get()
+		return d.getSelectableExecutors()
+	}, func(a, b []conversation.ExecutorDetails) bool {
+		return slices.EqualFunc(a, b, func(a, b conversation.ExecutorDetails) bool {
+			return a.ID == b.ID && a.Status == b.Status && a.Description == b.Description
+		})
+	})
+	kit.SettingSection(kit.SettingSectionOpt{Title: d.t("available.executors")}, func() {
+		ui.Dynamic(func() {
+			for _, executor := range executors.Get() {
+				id := executor.ID
+				readChecked := func() bool { d.dialogsChanged.Get(); return d.isWorkExecutorAvailable(id) }
+				checked := ui.NewSignal(ui.Untrack(readChecked))
+				ui.Watch(readChecked, func(next, _ bool) { checked.Set(next) })
+				kit.FormRow(kit.FormRowOpt{Title: id, Description: executor.Description, Check: checked, Disabled: saving, Trailing: func() {
+					ui.Show(func() bool { d.dialogsChanged.Get(); return id == d.locationDefault }, func() { kit.SettingValue(d.t("default.badge")) })
+					if status := d.workLocationExecutorStatus(executor); status != "" {
+						kit.SettingValue(status)
+					}
+				}}).OnChange(func() {
+					if id == d.locationDefault {
+						checked.Set(true)
+						return
+					}
+					d.locationAvailable[id] = checked.Peek()
+					d.locationError = nil
+					d.dialogsChanged.Notify()
+				})
+			}
+		})
+	})
+	kit.SettingSection(kit.SettingSectionOpt{}, func() {
+		kit.FormRow(kit.FormRowOpt{Title: "MCP", Open: func() { showPage("mcp") }, Trailing: func() {
+			ui.DynamicOn(func() int { d.dialogsChanged.Get(); return len(d.mcpServers) }, func(count int) { kit.SettingValue(fmt.Sprintf(d.t("settings.item.count"), count)) })
+		}})
+		kit.FormRow(kit.FormRowOpt{Title: "Skill", Open: func() { showPage("skill") }, Trailing: func() {
+			ui.DynamicOn(func() int {
+				d.dialogsChanged.Get()
+				d.settingsChanged.Get()
+				d.workspace.getRootSessionTab().optionsChanged.Get()
+				return len(d.loadSkillCatalog(skillCatalogKey{ConversationID: d.workspace.record.ID, IncludeDisabled: true}).Skills)
+			}, func(count int) { kit.SettingValue(fmt.Sprintf(d.t("settings.item.count"), count)) })
+		}})
+	})
+	ui.DynamicOn(func() string {
+		d.dialogsChanged.Get()
+		if d.locationError != nil {
+			return d.getErrorText(d.locationError)
+		}
+		return ""
+	}, func(message string) {
+		if message != "" {
+			kit.FieldMessage(kit.MessageError, message)
+		}
+	})
 }
 
-// newAgentField 绘制新对话的 Agent 字段：Agent 下拉的说明是所选 Agent 的描述和默认模型。
-func (d *Desktop) newAgentField(inSheet bool) {
-	tab := d.getSelectedSessionTab()
-	label := d.t("agent")
+func (d *Desktop) newAgentField(tab *sessionTab) {
 	selectedAgent := func() string {
 		tab.optionsChanged.Get()
 		if external := d.getExternalAgent(tab); external != nil {
@@ -183,16 +418,11 @@ func (d *Desktop) newAgentField(inSheet bool) {
 		}
 		return d.newAgent
 	}
-	selectAgent := func(name string) {
-		d.newAgent = name
-		d.newModel, d.newEffort, d.draftOptions = "", "", nil
-		d.loadModels(tab, tab.getReadingTarget())
-		tab.optionsChanged.Notify()
-	}
-	// 1. 读取 Agent 选项；只在列表变化时替换选择控件。
-	options := ui.NewMemoFunc(func() []kit.SelectOption {
+	value := ui.NewSignal(ui.Untrack(selectedAgent))
+	ui.Watch(selectedAgent, func(next, _ string) { value.Set(next) })
+	choices := ui.NewMemoFunc(func() []kit.SelectOption {
 		d.dialogsChanged.Get()
-		options := make([]kit.SelectOption, 0, len(d.agents))
+		var options []kit.SelectOption
 		for _, agent := range d.agents {
 			description := getSingleLine(agent.Description)
 			if agent.DefaultModel != (defs.ModelRef{}) {
@@ -203,618 +433,312 @@ func (d *Desktop) newAgentField(inSheet bool) {
 		return options
 	}, slices.Equal)
 	ui.Dynamic(func() {
-		choices := options.Get()
-		value := ui.NewSignal(ui.Untrack(selectedAgent))
-		ui.Watch(selectedAgent, func(next, _ string) { value.Set(next) })
-		// 2. 服务端没有 Agent 列表时仍可直接输入 Agent 名称。
-		if len(choices) == 0 {
-			input := func() ui.Element {
-				return kit.TextInputWith(value, kit.InputOpt{Placeholder: "default"}).Label(label).OnChange(func() { selectAgent(value.Peek()) })
-			}
-			if inSheet {
-				kit.FormRow(kit.FormRowOpt{Title: label, Kind: kit.FormKindText, Control: func() { input() }})
-			} else {
-				kit.Field(kit.FieldOpt{Label: label}, input)
-			}
-			return
+		options := choices.Get()
+		opt := kit.FormRowOpt{Title: d.t("agent"), Select: value, Choices: kit.SelectOpt{Options: options, Searchable: true, SearchPlaceholder: d.t("filter.agents")}}
+		if len(options) == 0 {
+			opt.Select, opt.Text, opt.Input.Placeholder = nil, value, "default"
 		}
-		// 3. 选择后更新草稿 Agent 及它的模型列表。
-		opt := kit.SelectOpt{Options: choices, Label: label, Placeholder: label, Searchable: true, SearchPlaceholder: d.t("filter.agents"), Bordered: !inSheet}
-		onChange := func() { selectAgent(value.Peek()) }
-		if inSheet {
-			kit.FormRow(kit.FormRowOpt{Title: label, Value: value, Select: opt}).OnChange(onChange)
-			return
-		}
-		kit.Field(kit.FieldOpt{Label: label}, func() ui.Element { return kit.Select(value, opt).OnChange(onChange) })
-		ui.DynamicOn(value.Get, func(agent string) {
-			if i := slices.IndexFunc(choices, func(choice kit.SelectOption) bool { return choice.Value == agent }); i >= 0 && choices[i].Description != "" {
-				kit.RowDescription(choices[i].Description)
-			}
+		kit.FormRow(opt).OnChange(func() {
+			d.newAgent = value.Peek()
+			d.newModel, d.newEffort, d.draftOptions = "", "", nil
+			d.loadModels(tab, tab.getReadingTarget())
+			tab.optionsChanged.Notify()
 		})
 	})
 }
 
-// newExecutorField 绘制默认 Executor 选择；切换机器时清空上一个 Executor 的目录。
-func (d *Desktop) newExecutorField(inSheet bool) {
-	label := d.t("executor")
-	// 1. 只在可选 Executor 变化时重建选择控件。
-	options := ui.NewMemoFunc(func() []kit.SelectOption {
-		d.dialogsChanged.Get()
-		executors := d.getDefaultExecutorChoices()
-		options := make([]kit.SelectOption, 0, len(executors))
-		for _, executor := range executors {
-			options = append(options, kit.SelectOption{Value: executor.ID, Label: executor.ID, Description: getSingleLine(executor.Description)})
-		}
-		return options
-	}, slices.Equal)
-	ui.Dynamic(func() {
-		choices := options.Get()
-		value := ui.NewSignal(d.newExecutor)
-		ui.Watch(func() string { d.dialogsChanged.Get(); return d.newExecutor }, func(next, _ string) { value.Set(next) })
-		// 2. 更新草稿和输入框的工作位置摘要。
-		onChange := func() {
-			d.setNewLocation(value.Peek(), "")
-			d.dialogsChanged.Notify()
-			d.workspace.getRootSessionTab().optionsChanged.Notify()
-		}
-		opt := kit.SelectOpt{Options: choices, Label: label, Placeholder: label, Bordered: !inSheet}
-		if inSheet {
-			kit.FormRow(kit.FormRowOpt{Title: label, Value: value, Select: opt}).OnChange(onChange)
+// workDirectoryPage 在同一个输入框里浏览、键入和解析地址。返回时取消本页请求。
+func (d *Desktop) workDirectoryPage(executor, directory string, resolving *ui.Signal[bool], accept func(string)) func() {
+	server, foreground := d.serverConnection, d.foregroundRequest
+	ctx, cancel := context.WithCancel(cmp.Or(d.foregroundCtx, d.ctx))
+	ui.OnCleanup(cancel)
+	window := d.window
+	address := ui.NewSignal(directory)
+	var listing ui.Signal[directoryListing]
+	var fieldError ui.Signal[string]
+	var listRequest, resolveRequest uint64
+	var listCancel context.CancelFunc
+	parent, prefix := joinTargetPath(cmp.Or(directory, "."), ""), ""
+	var filter ui.Signal[string]
+	read := func(nextParent, nextPrefix string, retry bool) {
+		parent, prefix = nextParent, nextPrefix
+		filter.Set(prefix)
+		if !retry && listing.Peek().Parent == parent {
 			return
 		}
-		kit.Field(kit.FieldOpt{Label: label}, func() ui.Element { return kit.Select(value, opt).OnChange(onChange) })
-		ui.DynamicOn(value.Get, func(executor string) {
-			if i := slices.IndexFunc(choices, func(choice kit.SelectOption) bool { return choice.Value == executor }); i >= 0 && choices[i].Description != "" {
-				kit.RowDescription(choices[i].Description)
-			}
-		})
-	})
-}
-
-// newDirectorySheetField 支持直接输入目录、选择常用目录和浏览子目录。
-func (d *Desktop) newDirectorySheetField() {
-	// 1. 地址框保留正在编辑的路径，切换 Executor 或解析完成后同步已选目录。
-	query := ui.NewSignal(d.newDirectory)
-	suggesting, typed := ui.NewSignal(false), ui.NewSignal(false)
-	ui.Watch(func() string { d.dialogsChanged.Get(); return d.newDirectory }, func(next, _ string) { query.Set(next) })
-	ui.Watch(func() string { d.dialogsChanged.Get(); return d.newExecutor }, func(_, _ string) {
-		suggesting.Set(false)
-		typed.Set(false)
-		query.Set(d.newDirectory)
-	})
-	input := kit.SheetSearch(query, kit.SearchFieldOpt{Placeholder: d.t("directory")})
-	input.Placeholder(func() string {
-		d.dialogsChanged.Get()
-		return cmp.Or(getDefaultDirectory(d.executors, d.newExecutor), d.t("directory"))
-	})
-	commitDirectory := func(resolve bool) {
-		next := strings.TrimSpace(query.Peek())
-		if next == d.newDirectory && d.directoryError == nil {
-			query.Set(next)
+		listRequest++
+		request, parent := listRequest, parent
+		if listCancel != nil {
+			listCancel()
+		}
+		client := d.client
+		if client == nil {
+			listing.Set(directoryListing{Parent: parent, Err: runtimeclient.ErrConnectionLost})
 			return
 		}
-		d.newDirectory, d.directoryError = next, nil
-		query.Set(next)
-		d.dialogsChanged.Notify()
-		if resolve && next != "" && d.client != nil {
-			d.resolveDirectory(false, d.newExecutor, next)
-			return
-		}
-		d.workspace.getRootSessionTab().optionsChanged.Notify()
-	}
-	// 2. 点击后显示建议，编辑后的地址在 Enter、失焦或关闭面板时解析。
-	finishEditing := func() {
-		suggesting.Set(false)
-		if typed.Peek() {
-			typed.Set(false)
-			commitDirectory(true)
-		}
-	}
-	input.OnPressInside(func() { suggesting.Set(true) })
-	input.OnChange(func() { typed.Set(true); suggesting.Set(true) }).OnSubmit(finishEditing)
-	input.OnFocus(func(focused bool) {
-		if !focused {
-			finishEditing()
-		}
-	})
-	ui.Watch(d.newWorkLocationOpen.Get, func(open, previous bool) {
-		if previous && !open {
-			finishEditing()
-		}
-	})
-	// 3. 最近用过的目录可直接选中，子目录用其绝对路径继续浏览。
-	ui.Dynamic(func() {
-		if !suggesting.Get() {
-			return
-		}
-		d.dialogsChanged.Get()
-		address, executorID := query.Get(), d.newExecutor
-		parent, prefix := splitDirectoryInput(address)
-		d.loadDirectoryListing(executorID, parent)
-		recents, children, listing := d.getDirectoryChoices(executorID, parent, prefix, address, typed.Get())
-		for _, recent := range recents {
-			kit.SheetItem(kit.ListRowOpt{Icon: kit.IconFolder, Title: path.Base(recent), Description: recent, Selected: address == recent}).KeepFocus().OnClick(func() {
-				typed.Set(false)
-				suggesting.Set(false)
-				query.Set(recent)
-				commitDirectory(false)
+		requestCtx, stop := context.WithCancel(ctx)
+		listCancel = stop
+		listing.Set(directoryListing{Parent: parent, Loading: true})
+		d.tasks.Go(func() {
+			defer stop()
+			result, err := client.GetWorkspaceDirectories(requestCtx, &runtimeclient.GetWorkspaceDirectoriesRequest{ExecutorID: executor, Directory: parent})
+			window.Update(func() {
+				if ctx.Err() != nil || request != listRequest || !d.isForegroundServerRequest(server, foreground) {
+					return
+				}
+				next := directoryListing{Parent: parent, Err: err}
+				if err == nil {
+					next.Directory, next.Names = result.Directory, result.Directories
+				}
+				listing.Set(next)
 			})
+		})
+	}
+	setError := func(err error) {
+		fieldError.Set(fmt.Sprintf(d.t("label.detail"), d.t("directory.invalid"), getDirectoryErrorDetail(err)))
+	}
+	finish := func() {
+		if resolving.Peek() {
+			return
 		}
-		if len(recents) > 0 && len(children) > 0 {
-			kit.SheetSeparator()
+		value := strings.TrimSpace(address.Peek())
+		if value == "" {
+			accept("")
+			return
 		}
-		for _, name := range children {
-			kit.SheetItem(kit.ListRowOpt{Icon: kit.IconFolder, Title: name + "/"}).KeepFocus().OnClick(func() {
-				next := path.Join(listing.Directory, name) + "/"
-				input.ReplaceText(0, math.MaxInt, next)
+		client := d.client
+		if client == nil {
+			setError(runtimeclient.ErrConnectionLost)
+			return
+		}
+		resolveRequest++
+		request := resolveRequest
+		resolving.Set(true)
+		fieldError.Set("")
+		d.tasks.Go(func() {
+			resolved, err := client.ResolveWorkspaceDirectory(ctx, &runtimeclient.ResolveWorkspaceDirectoryRequest{ExecutorID: executor, Directory: value})
+			window.Update(func() {
+				if ctx.Err() != nil || request != resolveRequest || !d.isForegroundServerRequest(server, foreground) {
+					return
+				}
+				resolving.Set(false)
+				if err != nil {
+					setError(err)
+					return
+				}
+				accept(resolved)
 			})
-		}
-		switch {
-		case listing.Err != nil:
-			kit.FieldMessage(kit.MessageError, d.getErrorMessage(listing.Err))
-		case listing.Loading:
-			kit.InlineHint("", true)
-		case len(recents) == 0 && len(children) == 0:
-			kit.InlineHint(d.t("no.subdirectories"), false)
-		}
+		})
+	}
+	resetValidation := func() { resolveRequest++; resolving.Set(false); fieldError.Set("") }
+	kit.SettingSection(kit.SettingSectionOpt{}, func() {
+		kit.FormRow(kit.FormRowOpt{InputLabel: d.t("directory"), Text: address, LiveError: fieldError.Get, Input: kit.InputOpt{
+			Placeholder: cmp.Or(getDefaultDirectory(d.executors, executor), d.t("workspace.default.directory")), AutoFocus: !d.isTouchPlatform(), OnSubmit: finish,
+		}}).OnChange(func() {
+			resetValidation()
+			nextParent, nextPrefix := splitTargetDirectory(address.Peek())
+			read(nextParent, nextPrefix, false)
+		})
 	})
 	ui.Dynamic(func() {
 		d.dialogsChanged.Get()
-		if !typed.Get() && d.directoryError != nil {
-			kit.FieldMessage(kit.MessageError, fmt.Sprintf(d.t("label.detail"), d.t("directory.invalid"), getDirectoryErrorDetail(d.directoryError)))
+		recents := getRecentDirectories(d.recentConversations, executor, recentDirectoryLimit)
+		if len(recents) == 0 {
+			return
 		}
-	})
-}
-
-// getDirectoryChoices 返回此 Executor 和上级目录的候选，分别过滤最近目录和同级名称。
-func (d *Desktop) getDirectoryChoices(executorID, parent, prefix, directory string, typed bool) (recents, subdirectories []string, listing directoryListing) {
-	// 1. 最近目录仅在用户编辑后按完整地址前缀过滤。
-	recents = getRecentDirectories(d.recentConversations, executorID, recentDirectoryLimit)
-	if typed {
-		address := strings.TrimSpace(directory)
-		recents = slices.DeleteFunc(recents, func(recent string) bool { return !strings.HasPrefix(recent, address) })
-	}
-	// 2. 子目录只取所浏览的上一级，按地址末段过滤。
-	listing = d.directoryListing
-	if listing.ExecutorID != executorID || listing.Parent != parent {
-		return recents, nil, directoryListing{}
-	}
-	for _, name := range listing.Names {
-		if strings.HasPrefix(name, prefix) {
-			subdirectories = append(subdirectories, name)
-		}
-	}
-	return recents, subdirectories, listing
-}
-
-// directoryField 绘制带标签的目录输入框：点击或打字时给建议（最近用过的目录在前，其后是子目录），失焦时解析成绝对路径；
-// isDialog 为真时编辑的是对话工作位置弹窗里 executorID 的目录，否则是新对话的目录。
-func (d *Desktop) directoryField(key string, isDialog bool, executorID string, directory *string) {
-	// 1. 解析失败显示在字段下方，输入框用危险色边线。
-	kit.Field(kit.FieldOpt{Label: d.t("directory")}, func() ui.Element {
-		value := ui.NewSignal(*directory)
-		input := kit.TextAreaWith(value, kit.InputOpt{Placeholder: getDefaultDirectory(d.executors, executorID), Leading: kit.IconFolder}).Lines(1, 1)
-		if isDialog && !d.isTouchPlatform() {
-			input.AutoFocus()
-		}
-		t := kit.GetTheme()
-		input.Key(key).Style(s.MinHeight(t.Metrics.ControlHeight), s.Height(t.Metrics.ControlHeight), s.When(func() bool { d.dialogsChanged.Get(); return d.directoryError != nil }, s.BorderColor(t.Colors.Danger)))
-		editing := &d.directoryEditing
-		setDirectory := func(next string) {
-			*directory = next
-			if isDialog {
-				d.locationDirectories[executorID] = next
-			}
-			d.dialogsChanged.Notify()
-		}
-		ui.Watch(func() string {
-			d.dialogsChanged.Get()
-			if isDialog {
-				return d.locationDirectories[executorID]
-			}
-			return *directory
-		}, func(next, _ string) { *directory = next; value.Set(next) })
-		// 2. 点击或键入时展开建议，失焦后解析目录。
-		input.OnFocus(func(focused bool) {
-			if focused {
-				editing.IsFocused = true
-				editing.ExecutorID = executorID
-				return
-			}
-			resolving := editing.IsFocused && editing.ExecutorID == executorID && *directory != ""
-			*editing = directoryEditing{}
-			d.directoryListing = directoryListing{}
-			if resolving {
-				d.resolveDirectory(isDialog, executorID, *directory)
-			}
-			d.dialogsChanged.Notify()
-		})
-		input.OnPressInside(func() { editing.IsSuggesting = true; d.dialogsChanged.Notify() })
-		input.OnChange(func() {
-			editing.IsSuggesting, editing.IsTyped, d.directoryError = true, true, nil
-			setDirectory(value.Peek())
-		})
-		input.OnTextKey(func(k ui.TextKey) bool { return k.Key == ui.KeyEnter })
-		// 3. 最近目录在前，子目录按输入的最后一段过滤。
-		var choices []string
-		kit.CompletionMenu(input.Element, input, func() kit.CompletionOpt {
-			d.dialogsChanged.Get()
-			d.workspace.getRootSessionTab().optionsChanged.Get()
-			open := input.Focused() && editing.IsSuggesting
-			parent, prefix := splitDirectoryInput(*directory)
-			if open {
-				d.loadDirectoryListing(executorID, parent)
-			}
-			recents, subdirectories, listing := d.getDirectoryChoices(executorID, parent, prefix, *directory, editing.IsTyped)
-			opt := kit.CompletionOpt{Open: open, Loading: listing.Loading, Empty: d.t("no.subdirectories")}
+		kit.SettingSection(kit.SettingSectionOpt{Title: d.t("workspace.recent.directories")}, func() {
 			for _, recent := range recents {
-				opt.Items = append(opt.Items, kit.CompletionItem{Icon: kit.IconFolder, Title: path.Base(recent), Description: recent})
+				kit.FormRow(kit.FormRowOpt{Title: path.Base(strings.ReplaceAll(recent, `\`, "/")), Description: recent, Action: func() { accept(recent) }, PlainAction: true, Trailing: func() {
+					ui.Show(func() bool { return address.Get() == recent }, func() { kit.SettingCheckmark() })
+				}}).KeepFocus()
 			}
-			choices = recents
-			for _, name := range subdirectories {
-				choices = append(choices, path.Join(listing.Directory, name)+"/")
-				opt.Items = append(opt.Items, kit.CompletionItem{Icon: kit.IconFolder, Title: name + "/"})
-			}
-			if listing.Err != nil {
-				opt.Error = d.getErrorMessage(listing.Err)
-			}
-			return opt
-		}, func(selected int) {
-			if selected < 0 || selected >= len(choices) {
-				return
-			}
-			next := choices[selected]
-			editing.IsSuggesting = false
-			setDirectory(next)
-			value.Set(next)
-			end := utf8.RuneCountInString(next)
-			input.SetTextSelection(end, end)
 		})
-		return input.Element
 	})
-	ui.Dynamic(func() {
-		d.dialogsChanged.Get()
-		if d.directoryError != nil {
-			kit.FieldMessage(kit.MessageError, fmt.Sprintf(d.t("label.detail"), d.t("directory.invalid"), getDirectoryErrorDetail(d.directoryError)))
-		}
-	})
-}
-
-// loadDirectoryListing 读取 executorID 上 parent 目录的子目录；同一个 Executor 和上级目录只请求一次。
-func (d *Desktop) loadDirectoryListing(executorID, parent string) {
-	// 1. 已经请求过（含请求中）的目录直接沿用。
-	listing := d.directoryListing
-	if d.client == nil || listing.ExecutorID == executorID && listing.Parent == parent && (listing.Loading || listing.Names != nil || listing.Err != nil) {
-		return
-	}
-	d.directoryRequest++
-	requestID := d.directoryRequest
-	d.directoryListing = directoryListing{ExecutorID: executorID, Parent: parent, Loading: true}
-	client := d.client
-	d.tasks.Go(func() {
-		result, err := client.GetWorkspaceDirectories(d.ctx, &runtimeclient.GetWorkspaceDirectoriesRequest{ExecutorID: executorID, Directory: parent})
-		d.window.Update(func() {
-			defer d.dialogsChanged.Notify()
-			// 2. 只接受仍是当前请求的结果，目录已变化或已失焦时丢弃。
-			if d.closed || requestID != d.directoryRequest {
-				return
-			}
-			next := directoryListing{ExecutorID: executorID, Parent: parent, Err: err}
-			if err == nil {
-				next.Directory, next.Names = result.Directory, result.Directories
-				if next.Names == nil {
-					next.Names = []string{}
+	kit.SettingSection(kit.SettingSectionOpt{Title: d.t("workspace.subdirectories")}, func() {
+		ui.Dynamic(func() {
+			result, query := listing.Get(), filter.Get()
+			switch {
+			case result.Loading:
+				kit.FormRow(kit.FormRowOpt{Title: d.t("workspace.loading.directories"), Trailing: func() { kit.InlineHint("", true) }})
+			case result.Err != nil:
+				kit.FormRow(kit.FormRowOpt{Title: d.t("retry"), Error: d.getErrorText(result.Err), Action: func() { read(parent, prefix, true) }}).KeepFocus()
+			default:
+				empty := true
+				for _, name := range result.Names {
+					if !strings.HasPrefix(name, query) {
+						continue
+					}
+					empty = false
+					kit.FormRow(kit.FormRowOpt{Title: name, Open: func() {
+						resetValidation()
+						next := joinTargetPath(joinTargetPath(result.Directory, name), "")
+						address.Set(next)
+						read(next, "", false)
+					}}).KeepFocus()
+				}
+				if empty {
+					kit.FormRow(kit.FormRowOpt{Title: d.t("no.subdirectories")})
 				}
 			}
-			d.directoryListing = next
 		})
 	})
+	if strings.TrimSpace(directory) == "" {
+		parent = "."
+	}
+	read(parent, prefix, true)
+	return finish
 }
 
-// resolveDirectory 在 Executor 上把目录解析成绝对路径；仅当用户没有继续编辑时替换输入框内容，失败显示在字段下方。
-func (d *Desktop) resolveDirectory(isDialog bool, executorID, directory string) {
-	if d.client == nil {
-		return
-	}
-	client := d.client
-	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
-	d.tasks.Go(func() {
-		resolved, err := client.ResolveWorkspaceDirectory(ctx, &runtimeclient.ResolveWorkspaceDirectoryRequest{ExecutorID: executorID, Directory: directory})
-		d.window.Update(func() {
-			defer d.dialogsChanged.Notify()
-			d.handleDirectoryResolved(server, foreground, isDialog, executorID, directory, resolved, err)
-		})
-	})
-}
-
-// handleDirectoryResolved 回填仍在编辑的同一个目录输入框。
-func (d *Desktop) handleDirectoryResolved(server *serverConnection, foreground uint64, isDialog bool, executorID, directory, resolved string, err error) {
-	// 1. 旧输入的成功或错误都不写回。
-	if !d.isForegroundServerRequest(server, foreground) {
-		return
-	}
-	if isDialog {
-		if !d.locationOpen || d.locationDefault != executorID || d.locationDirectories[executorID] != directory {
-			return
-		}
-	} else if d.newExecutor != executorID || d.newDirectory != directory {
-		return
-	}
-	d.directoryError = err
-	if err != nil {
-		return
-	}
-	if isDialog {
-		d.locationDirectories[executorID] = resolved
-	} else {
-		d.newDirectory = resolved
-		d.workspace.getRootSessionTab().optionsChanged.Notify()
-	}
-}
-
-// openWorkLocation 复制对话设置到弹窗草稿，并读取这个对话的 MCP 连接。
-func (d *Desktop) openWorkLocation() {
-	defer d.dialogsChanged.Notify()
-	d.locationOpen = true
-	d.locationTab = 0
-	d.locationError, d.directoryError = nil, nil
-	d.directoryListing, d.directoryEditing = directoryListing{}, directoryEditing{}
-	d.locationDefault, _ = getWorkLocation(d.workspace.record)
-	d.locationDirectories = maps.Clone(d.workspace.record.ExecutorSettings.WorkspaceDirectories)
-	if d.locationDirectories == nil {
-		d.locationDirectories = map[string]string{}
-	}
-	d.locationAvailable = map[string]bool{}
-	for _, executor := range d.executors {
-		d.locationAvailable[executor.ID] = d.workspace.record.ExecutorSettings.IsExecutorAvailable(executor.ID)
-	}
-	d.mcpServers, d.mcpError = nil, nil
-	d.loadMCP()
-}
-
-// workLocationDialog 绘制对话的工作位置弹窗：工作位置、MCP 和 Skill 三页；保存时写入 Executor 设置。
-func (d *Desktop) workLocationDialog() {
-	// 1. 分段切换固定在弹窗正文上方，正文滚动由 DialogWith 统一铺满弹窗全宽，不再嵌套手写 ui.Scroll。
-	open := ui.NewSignal(d.locationOpen)
-	ui.Watch(func() bool { d.dialogsChanged.Get(); return d.locationOpen }, func(v, _ bool) { open.Set(v) })
-
-	selected := ui.NewSignal(d.locationTab)
-	ui.Watch(open.Get, func(v, _ bool) {
-		if v {
-			selected.Set(d.locationTab)
-		}
-	})
-	ui.Watch(selected.Get, func(next, _ int) { d.locationTab = next })
-	ui.Watch(open.Get, func(v, _ bool) {
-		if !v {
-			d.locationOpen = false
-			d.dialogsChanged.Notify()
-		}
-	})
-	sections := []kit.SegmentedItem{{Icon: kit.IconFolder, Label: d.t("workspace")}, {Icon: kit.IconServerCog, Label: "MCP"}, {Icon: kit.IconBookOpen, Label: "Skill"}}
-	opt := kit.DialogOpt{
-		Title:      d.t("workspace"),
-		FocusInput: true,
-		HeaderExtra: func() {
-			kit.SegmentedWith(selected, sections, kit.SegmentedOpt{}).Label(d.t("workspace")).Style(s.AlignSelf(s.Start))
-		},
-		ConfirmLabel:    d.t("save"),
-		ConfirmDisabled: func() bool { d.dialogsChanged.Get(); return d.locationSaving }, OnConfirm: func() { open.Set(true); d.saveWorkLocation(); d.dialogsChanged.Notify() },
-	}
-	kit.DialogWith(open, opt, func(_ func()) {
-		ui.DynamicOn(selected.Get, func(tab int) {
-			switch tab {
-			case 0:
-				d.workLocationTab()
-			case 1:
-				ui.Dynamic(func() { d.dialogsChanged.Get(); d.mcpTab() })
-			default:
-				ui.Dynamic(func() {
-					d.settingsChanged.Get()
-					d.workspace.getRootSessionTab().optionsChanged.Get()
-					d.dialogsChanged.Get()
-					d.conversationSkillsTab()
-				})
-			}
-		})
-		ui.Dynamic(func() {
-			d.dialogsChanged.Get()
-			if d.locationError != nil {
-				d.errorMessageView(d.locationError)
-			}
-		})
-	})
-}
-
-// workLocationTab 绘制工作位置页：只读的 Agent、默认 Executor、默认 Executor 的目录，以及各 Executor 是否可用。
-func (d *Desktop) workLocationTab() {
-	// 1. Agent 创建后不能改，只读显示。
-	kit.Field(kit.FieldOpt{Label: d.t("agent")}, func() ui.Element {
-		agent := d.getSelectedSessionTab().getSessionInfo().Session.AgentName
-		return kit.TextInputWith(ui.NewSignal(agent), kit.InputOpt{ReadOnly: true}).Element
-	})
-	// 2. 默认 Executor 只能从可用的、不是 memory 的 Executor 里选。
-	executors := d.getSelectableExecutors()
-	ui.DynamicOn(func() string {
-		d.dialogsChanged.Get()
-		key := d.locationDefault
-		for _, executor := range executors {
-			if d.locationAvailable[executor.ID] {
-				key += "\x00" + executor.ID
-			}
-		}
-		return key
-	}, func(string) {
-		ids, description, selected := []string{}, "", 0
-		for _, executor := range d.getDefaultExecutorChoices() {
-			if !d.locationAvailable[executor.ID] && executor.ID != d.locationDefault {
-				continue
-			}
-			if executor.ID == d.locationDefault {
-				selected, description = len(ids), executor.Description
-			}
-			ids = append(ids, executor.ID)
-		}
-		kit.Field(kit.FieldOpt{Label: d.t("default.executor"), Description: description}, func() ui.Element {
-			choice := ui.NewSignal(selected)
-			segmented := kit.Segmented(choice, ids).Style(s.AlignSelf(s.Start))
-			ui.Watch(choice.Get, func(next, _ int) {
-				d.locationDefault = ids[next]
-				d.directoryError = nil
-				d.directoryListing, d.directoryEditing = directoryListing{}, directoryEditing{}
-				d.dialogsChanged.Notify()
-			})
-			return segmented
-		})
-	})
-	// 3. 目录属于默认 Executor，各 Executor 的目录原文在弹窗里各自保留。
-	ui.DynamicOn(func() string { d.dialogsChanged.Get(); return d.locationDefault }, func(id string) {
-		directory := d.locationDirectories[id]
-		d.directoryField("location-directory", true, id, &directory)
-	})
-	// 4. 每个 Executor 一行开关；在 Elevated 弹窗内直接用无外框的细分隔行，与上方表单字段落同一条左右对齐线。
-	t := kit.GetTheme()
-	ui.Column().Style(s.Gap(t.Space(1))).Children(func() {
-		kit.RowTitle(d.t("available.executors"))
-		kit.WithListSeparators(ui.Column().Style(s.Gap(0))).Children(func() {
-			for _, executor := range executors {
-				ui.Row().Key(executor.ID).Style(s.MinHeight(t.Metrics.HeaderHeight), s.Padding(t.Space(2), 0), s.Gap(t.Space(2)), s.Align(s.Center)).Children(func() {
-					ui.Column().Style(s.Grow(1), s.Shrink(1), s.MinWidth(0)).Children(func() {
-						kit.RowTitle(executor.ID)
-						if executor.Description != "" {
-							kit.RowDescription(executor.Description)
-						}
-					})
-					available := ui.NewSignal(d.locationAvailable[executor.ID] || executor.ID == d.locationDefault)
-					kit.Switch(available, "").Label(executor.ID + "  " + d.t("available")).Disabled(func() bool { d.dialogsChanged.Get(); return executor.ID == d.locationDefault }).OnChange(func() { d.locationAvailable[executor.ID] = available.Peek(); d.dialogsChanged.Notify() })
-				})
-			}
-		})
-	})
-}
-
-// mcpTab 绘制 MCP 页：每个服务一行，状态点加状态文字，失败时显示原因；标题行有刷新。
+// mcpTab 显示 MCP 连接状态和失败原因。
 func (d *Desktop) mcpTab() {
 	t := kit.GetTheme()
-	ui.Row().Style(s.Height(t.Metrics.HeaderHeight), s.Align(s.Center)).Children(func() {
-		t.TextRole(ui.Text("MCP"), kit.TextTitle).Style(s.Grow(1))
-		kit.IconButtonTip(kit.IconRefresh, d.t("refresh.mcp")).Disabled(d.mcpLoading).OnClick(func() {
-			d.loadMCP()
-		})
+	kit.SettingSection(kit.SettingSectionOpt{}, func() {
+		if d.mcpError != nil {
+			kit.FormRow(kit.FormRowOpt{Title: d.t("retry"), Error: d.getErrorText(d.mcpError), Action: d.loadMCP})
+		}
+		if len(d.mcpServers) == 0 && d.mcpError == nil {
+			if d.mcpLoading {
+				kit.FormRow(kit.FormRowOpt{Body: func() { kit.InlineHint("", true) }})
+			} else {
+				kit.FormRow(kit.FormRowOpt{Title: d.t("no.mcp.servers")})
+			}
+		}
+		for _, server := range d.mcpServers {
+			label, color := d.t("mcp.connecting"), t.Colors.Warning
+			switch server.State {
+			case mcpclient.ConnectionStateConnected:
+				label, color = d.t("mcp.connected"), t.Colors.Success
+			case mcpclient.ConnectionStateFailed:
+				label, color = d.t("mcp.failed"), t.Colors.Danger
+			}
+			kit.FormRow(kit.FormRowOpt{Title: server.ServerID + d.workspace.executorSuffix(server.ExecutorID), Description: cmp.Or(server.Error, fmt.Sprintf(d.t("mcp.tools.count"), len(server.Tools))), Trailing: func() {
+				kit.StatusDot(color).Label(label)
+				kit.SettingValue(label)
+			}})
+		}
 	})
-	if d.mcpError != nil {
-		d.errorMessageView(d.mcpError)
-	}
-	switch {
-	case d.mcpLoading && len(d.mcpServers) == 0:
-		kit.InlineHint("", true)
-	case len(d.mcpServers) == 0 && d.mcpError == nil:
-		kit.InlineHint(d.t("no.mcp.servers"), false)
-	}
-	for _, server := range d.mcpServers {
-		stateLabel, color := d.t("mcp.connecting"), t.Colors.Warning
-		switch server.State {
-		case mcpclient.ConnectionStateConnected:
-			stateLabel, color = d.t("mcp.connected"), t.Colors.Success
-		case mcpclient.ConnectionStateFailed:
-			stateLabel, color = d.t("mcp.failed"), t.Colors.Danger
-		}
-		detail := cmp.Or(server.Error, fmt.Sprintf(d.t("mcp.tools.count"), len(server.Tools)))
-		row := kit.ListRow(kit.ListRowOpt{Icon: kit.IconServerCog, Title: server.ServerID, TitleSuffix: d.workspace.executorSuffix(server.ExecutorID), Description: detail, Trailing: func() {
-			kit.StatusDot(color).Label(stateLabel)
-			kit.RowDescription(stateLabel).Style(s.SingleLine(true))
-		}})
-		if server.Error != "" {
-			kit.Tooltip(row, server.Error)
-		}
-	}
 }
 
-// conversationSkillsTab 绘制对话的完整 Skill 列表和全局开关。
+// conversationSkillsTab 绘制对话的 Skill 列表和即时生效的全局开关。
 func (d *Desktop) conversationSkillsTab() {
-	// 1. 说明开关作用范围，读取包含禁用项的目录。
-	kit.InlineHint(d.t("skill.toggle.global"), false)
 	key := skillCatalogKey{ConversationID: d.workspace.record.ID, IncludeDisabled: true}
 	catalog := d.loadSkillCatalog(key)
-	switch {
-	case catalog.Err != nil:
-		d.errorMessageView(catalog.Err)
-		kit.Button(d.t("retry")).Style(s.AlignSelf(s.Start)).OnClick(func() {
-			delete(d.skillCatalogs, key)
-			d.dialogsChanged.Notify()
-		})
-	case catalog.Loading:
-		kit.InlineHint("", true)
-	case len(catalog.Skills) == 0:
-		kit.InlineHint(d.t("no.skills.available"), false)
-	}
-	// 2. 技能共用一张列表卡；禁用项弱化文字，开关与文字分开排布。
-	if len(catalog.Skills) == 0 {
-		return
-	}
-	t := kit.GetTheme()
-	card := ui.Column().Style(s.Width(s.Fill), s.Gap(0), s.Radius(t.Metrics.RadiusLarge), s.Overflow(s.Clip), s.BorderWidth(1), s.BorderColor(t.Colors.Border))
-	kit.WithListSeparators(card).Children(func() {
+	kit.SettingSection(kit.SettingSectionOpt{Footer: d.t("skill.toggle.global")}, func() {
+		switch {
+		case catalog.Err != nil:
+			kit.FormRow(kit.FormRowOpt{Title: d.t("retry"), Error: d.getErrorText(catalog.Err), Action: func() { delete(d.skillCatalogs, key); d.dialogsChanged.Notify() }})
+		case catalog.Loading:
+			kit.FormRow(kit.FormRowOpt{Body: func() { kit.InlineHint("", true) }})
+		case len(catalog.Skills) == 0:
+			kit.FormRow(kit.FormRowOpt{Title: d.t("no.skills.available")})
+		}
 		for _, info := range catalog.Skills {
-			ui.Row().Key(info.Name).Style(s.Width(s.Fill), s.Padding(0, t.Space(3), 0, 0), s.Gap(t.Space(2)), s.Align(s.Center)).Children(func() {
-				row := kit.ListRow(kit.ListRowOpt{Icon: kit.IconBookOpen, Title: info.Name, Description: getSingleLine(info.Description)}).Style(s.Grow(1)).Style(s.Shrink(1)).Style(s.MinWidth(0)).Style(s.Overflow(s.Clip))
-				if info.Disabled {
-					row.Style(ui.LiveOpacity(.6))
-				}
-				d.skillSwitch(info, false)
-			})
+			enabled := ui.NewSignal(!info.Disabled)
+			kit.FormRow(kit.FormRowOpt{Title: info.Name, Description: info.Description, Switch: enabled, SwitchLabel: fmt.Sprintf(d.t("skill.enable"), info.Name), Disabled: func() bool { return d.client == nil || d.serverConnection.skillSaving }}).OnChange(func() { d.setSkillDisabled(info, !enabled.Peek()) })
 		}
 	})
 }
 
-// saveWorkLocation 先把默认 Executor 的目录解析成绝对路径，再保存默认 Executor、它的目录和各 Executor 的可用设置。
+// isWorkExecutorAvailable 检查草稿或已保存的可用范围。
+func (d *Desktop) isWorkExecutorAvailable(id string) bool {
+	if id == d.locationDefault {
+		return true
+	}
+	if available, edited := d.locationAvailable[id]; edited {
+		return available
+	}
+	return d.workspace.record.ExecutorSettings.IsExecutorAvailable(id)
+}
+
+// isWorkLocationDirty 工作位置或可用机器有未保存的改动吗？
+func (d *Desktop) isWorkLocationDirty() bool {
+	executor, _ := getWorkLocation(d.workspace.record)
+	if d.locationDefault != executor || !maps.Equal(d.locationDirectories, d.workspace.record.ExecutorSettings.WorkspaceDirectories) {
+		return true
+	}
+	for _, option := range d.getSelectableExecutors() {
+		if d.isWorkExecutorAvailable(option.ID) != d.workspace.record.ExecutorSettings.IsExecutorAvailable(option.ID) {
+			return true
+		}
+	}
+	return false
+}
+
+// saveWorkLocation 提交默认 Executor、已确认的地址和可用范围；失败不关闭弹层。
 func (d *Desktop) saveWorkLocation() {
-	tab := d.getSelectedSessionTab()
-	// 1. 非默认 Executor 的目录仍在弹窗内保留，不写入本次请求；openvaala 不在弹窗里，沿用原有可用状态。
-	settings := d.workspace.record.ExecutorSettings
-	settings.WorkspaceDirectories = maps.Clone(d.workspace.record.ExecutorSettings.WorkspaceDirectories)
-	if settings.WorkspaceDirectories == nil {
-		settings.WorkspaceDirectories = map[string]string{}
+	if !d.locationOpen.Peek() || d.client == nil || d.clientStopped || d.locationSaving || !d.isWorkLocationDirty() {
+		return
 	}
-	settings.DefaultExecutorID = d.locationDefault
-	settings.ExecutorIDs = nil
+	workspace := d.workspace
+	saved := workspace.record.ExecutorSettings
+	settings := defs.ExecutorSettings{DefaultExecutorID: d.locationDefault, WorkspaceDirectories: maps.Clone(d.locationDirectories)}
+	visible := map[string]bool{}
+	for _, executor := range d.getSelectableExecutors() {
+		visible[executor.ID] = true
+	}
+	all := true
+	known := map[string]bool{}
 	for _, executor := range d.executors {
-		if d.locationAvailable[executor.ID] || executor.ID == d.locationDefault {
-			settings.ExecutorIDs = append(settings.ExecutorIDs, executor.ID)
+		id := executor.ID
+		known[id] = true
+		available := saved.IsExecutorAvailable(id)
+		if visible[id] {
+			available = d.isWorkExecutorAvailable(id)
+		}
+		if available {
+			settings.ExecutorIDs = append(settings.ExecutorIDs, id)
+		} else {
+			all = false
 		}
 	}
-	directory := d.locationDirectories[d.locationDefault]
-	oldLocation := getSidebarWorkLocation(d.workspace.record)
-	server, target, client := d.serverConnection, tab.getReadingTarget(), d.client
-	d.locationSaving = true
+	for _, id := range saved.ExecutorIDs {
+		if !known[id] {
+			settings.ExecutorIDs = append(settings.ExecutorIDs, id)
+		}
+	}
+	if all {
+		settings.ExecutorIDs = nil
+	}
+	oldLocation := getSidebarWorkLocation(workspace.record)
+	server, client, id := d.serverConnection, d.client, workspace.record.ID
+	foreground, ctx := d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
+	request := d.locationRequest
+	d.locationSaving, d.locationError = true, nil
+	d.dialogsChanged.Notify()
 	d.tasks.Go(func() {
-		// 2. 目录无效时不保存；其余错误来自 serve 的校验。
-		var err error
-		if directory != "" {
-			directory, err = client.ResolveWorkspaceDirectory(d.ctx, &runtimeclient.ResolveWorkspaceDirectoryRequest{ExecutorID: settings.DefaultExecutorID, Directory: directory})
-		}
-		var saved defs.Conversation
-		if err == nil {
-			settings.WorkspaceDirectories[settings.DefaultExecutorID] = directory
-			saved, err = client.SetConversationExecutorSettings(d.ctx, target.ConversationID, settings)
-		}
+		result, err := client.SetConversationExecutorSettings(ctx, id, settings)
 		d.window.Update(func() {
-			defer d.dialogsChanged.Notify()
-			if err == nil {
-				d.refreshSidebarServer(server, oldLocation, getSidebarWorkLocation(saved))
+			sameWorkspace := d.isForegroundServerRequest(server, foreground) && workspace == d.workspace
+			sameDraft := sameWorkspace && request == d.locationRequest
+			if err != nil {
+				if d.closed {
+					return
+				}
+				if sameDraft {
+					d.locationSaving = false
+					defer d.dialogsChanged.Notify()
+				}
+				if sameDraft && d.locationOpen.Peek() {
+					d.locationError = err
+				} else {
+					d.showFailure(err)
+				}
+				return
 			}
-			if d.closed || d.serverConnection != server || tab.workspace != d.workspace {
+			d.refreshSidebarServer(server, oldLocation, getSidebarWorkLocation(result))
+			if !sameWorkspace {
+				return
+			}
+			defer d.dialogsChanged.Notify()
+			workspace.record = result
+			if !sameDraft {
 				return
 			}
 			d.locationSaving = false
-			// 3. 失败时重新打开弹窗，保留草稿和错误；成功后更新标题栏、侧栏和这个对话的技能目录。
-			if err != nil {
-				d.locationError, d.locationOpen = err, true
-				return
+			maps.DeleteFunc(d.skillCatalogs, func(key skillCatalogKey, _ *skillCatalog) bool { return key.ConversationID == id })
+			if d.locationOpen.Peek() {
+				d.locationOpen.Set(false)
 			}
-			d.locationError = nil
-			tab.workspace.record = saved
-			maps.DeleteFunc(d.skillCatalogs, func(key skillCatalogKey, _ *skillCatalog) bool { return key.ConversationID == target.ConversationID })
 			d.showSuccess(d.t("workspace.saved"), "")
 		})
 	})
@@ -824,15 +748,17 @@ func (d *Desktop) saveWorkLocation() {
 func (d *Desktop) loadMCP() {
 	tab := d.getSelectedSessionTab()
 	target, client := tab.getReadingTarget(), d.client
-	if client == nil || target.ConversationID == "" {
+	if client == nil || target.ConversationID == "" || d.mcpLoading {
 		return
 	}
 	d.mcpLoading = true
+	request := d.locationRequest
+	d.dialogsChanged.Notify()
 	d.tasks.Go(func() {
 		servers, err := client.ListMCPServers(d.ctx, target.ConversationID)
 		d.window.Update(func() {
 			defer d.dialogsChanged.Notify()
-			if d.closed || tab.workspace != d.workspace {
+			if d.closed || tab.workspace != d.workspace || request != d.locationRequest {
 				return
 			}
 			d.mcpLoading = false

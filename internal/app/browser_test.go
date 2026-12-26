@@ -39,7 +39,8 @@ type browserTestClient struct {
 	// detached 保存已释放的接入。
 	detached chan string
 	// controls 保存页面操作。
-	controls chan runtime.ControlBrowserParams
+	controls    chan runtime.ControlBrowserParams
+	sendBrowser func(context.Context, *runtimeprotocol.BrowserMessageParams) error
 }
 
 // ListBrowserSessions 返回一个已开启串流的会话。
@@ -67,6 +68,15 @@ func (c *browserTestClient) AttachBrowser(ctx context.Context, p *runtime.Attach
 func (c *browserTestClient) DetachBrowser(ctx context.Context, p *runtimeprotocol.BrowserDetachParams) error {
 	// 1. 记录接入 ID。
 	c.detached <- p.AttachmentID
+	return nil
+}
+
+// SendBrowser 交付测试接入的输入。
+func (c *browserTestClient) SendBrowser(ctx context.Context, p *runtimeprotocol.BrowserMessageParams) error {
+	// 1. 按用例控制发送完成时机。
+	if c.sendBrowser != nil {
+		return c.sendBrowser(ctx, p)
+	}
 	return nil
 }
 
@@ -165,6 +175,75 @@ func TestBrowserVisibility(t *testing.T) {
 			d.closePaneTab(d.workspace, pane, 1)
 			if waitBrowserValue(t, client.detached) != "second" || len(client.controls) != 0 {
 				t.Fatal("close should only detach")
+			}
+		})
+	}
+}
+
+// TestBrowserKeyReleaseOnDetach 检查隐藏和队列过载时的发送收尾。
+func TestBrowserKeyReleaseOnDetach(t *testing.T) {
+	for _, scenario := range []string{"hide", "overload"} {
+		t.Run(scenario, func(t *testing.T) {
+			d, tab, client, window := newBrowserTestDesktop(t)
+			keyDownStarted, keyDownCanceled := make(chan struct{}), make(chan struct{})
+			allowKeyDown, allowKeyUp := make(chan struct{}), make(chan struct{})
+			keyUps := make(chan string, 1)
+			client.sendBrowser = func(ctx context.Context, p *runtimeprotocol.BrowserMessageParams) error {
+				var msg struct{ EventType, Key string }
+				if err := json.Unmarshal(p.Payload, &msg); err != nil {
+					return err
+				}
+				switch msg.EventType {
+				case "keyDown":
+					close(keyDownStarted)
+					select {
+					case <-allowKeyDown:
+					case <-ctx.Done():
+						close(keyDownCanceled)
+						return ctx.Err()
+					}
+				case "keyUp":
+					keyUps <- msg.Key
+					select {
+					case <-allowKeyUp:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				return nil
+			}
+			tab.visible = true
+			d.attachBrowser(tab, "")
+			waitBrowserValue(t, client.attached)
+			client.replies <- "a"
+			waitBrowserValue(t, window.updates)()
+			tab.handleBrowserKey(ui.KeyEvent{Key: ui.KeyLeft}, false)
+			waitBrowserValue(t, keyDownStarted)
+
+			if scenario == "hide" {
+				d.hideBrowser(tab)
+				close(allowKeyDown)
+				if got := waitBrowserValue(t, keyUps); got != "ArrowLeft" {
+					t.Fatalf("released %q instead of ArrowLeft", got)
+				}
+				select {
+				case <-client.detached:
+					t.Fatal("detached before keyUp was sent")
+				default:
+				}
+				close(allowKeyUp)
+			} else {
+				for range cap(tab.sendQueue) {
+					tab.send(map[string]any{"type": "config"})
+				}
+				tab.setReadOnly(true)
+				waitBrowserValue(t, keyDownCanceled)
+				if !tab.visible || tab.failure != "browser.overload" {
+					t.Fatal("overloaded browser did not keep its retry state")
+				}
+			}
+			if waitBrowserValue(t, client.detached) != "a" || tab.attachmentID != "" || len(tab.pressedKeys) != 0 || tab.sendQueue != nil || tab.stopSending != nil {
+				t.Fatal("browser attachment was not fully released")
 			}
 		})
 	}
@@ -291,6 +370,87 @@ func TestBrowserInput(t *testing.T) {
 		})
 	}
 
+}
+
+// TestBrowserReadOnly 检查只读阻止页面输入，不阻止工具栏与选取。
+func TestBrowserReadOnly(t *testing.T) {
+	for _, tc := range []struct {
+		input, press, release string
+	}{{"input_mouse", "mousePressed", "mouseReleased"}, {"input_touch", "touchStart", "touchCancel"}} {
+		t.Run(tc.input, func(t *testing.T) {
+			d, tab, client, _ := newBrowserTestDesktop(t)
+			touch := tc.input == "input_touch"
+			d.mobilePlatform = &touch
+			tab.attachmentID = "a"
+			tab.sendQueue = make(chan json.RawMessage, 16)
+			pixels := image.NewRGBA(image.Rect(0, 0, 100, 50))
+			tab.displayBrowserFrame(browserFrame{pixels: pixels, device: browserDevice{Width: 100, Height: 50}})
+			tt := ui.NewTester(func() {
+				d.applyAppearance()
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+					d.browserToolbar(d.workspace.selectedPane, tab)
+					d.browserView(tab)
+				})
+			}, 800, 500)
+			defer tt.Close()
+			point := tab.canvas.Bounds().Center()
+			if touch {
+				tt.Touch(1, ui.TouchBegan, point)
+			} else {
+				tt.PressButton(point, 2, 1)
+			}
+			arrow := ui.KeyEvent{Key: ui.KeyLeft}
+			tab.handleBrowserKey(arrow, false)
+			tab.setReadOnly(true)
+			if touch {
+				tt.Touch(1, ui.TouchEnded, point)
+				tt.Touch(2, ui.TouchBegan, point)
+				tt.Touch(2, ui.TouchEnded, point)
+			} else {
+				tt.ReleaseButton(point, 2)
+				tt.ClickAt(point)
+				tt.Wheel(point, 0, 40, false, 0)
+			}
+			tt.Key(0, ui.KeyLeft)
+			tt.Key(ui.Cmd, ui.KeyC)
+			tab.ReplaceText(nil, "中文")
+			for _, kind := range []string{"input_keyboard", "input_insert_text", "input_read_clipboard"} {
+				tab.send(map[string]any{"type": kind})
+			}
+			tab.send(map[string]any{"type": "config", "maxFps": 15})
+			tt.Advance(40 * time.Millisecond)
+			for _, want := range []string{tc.press, "keyDown", "keyUp", tc.release, "config"} {
+				var msg struct{ Type, EventType string }
+				if err := json.Unmarshal(waitBrowserValue(t, tab.sendQueue), &msg); err != nil || msg.EventType != want && msg.Type != want {
+					t.Fatalf("want %s, got %+v: %v", want, msg, err)
+				}
+			}
+			if len(tab.sendQueue) != 0 {
+				t.Fatal("read-only forwarded page input")
+			}
+			tab.setReadOnly(false)
+			tab.handleBrowserKey(arrow, true)
+			tab.handleBrowserKey(arrow, false)
+			tab.handleBrowserKey(arrow, true)
+			for _, want := range []string{"keyDown", "keyUp"} {
+				var msg struct{ EventType, Key string }
+				if err := json.Unmarshal(waitBrowserValue(t, tab.sendQueue), &msg); err != nil || msg.EventType != want || msg.Key != "ArrowLeft" {
+					t.Fatalf("want ArrowLeft %s, got %+v: %v", want, msg, err)
+				}
+			}
+			if len(tab.sendQueue) != 0 {
+				t.Fatal("physical key release was forwarded twice")
+			}
+			tab.setReadOnly(true)
+			if err := tt.Click(d.t("browser.pick")); err != nil {
+				t.Fatal(err)
+			}
+			tt.ClickAt(point)
+			if got := waitBrowserValue(t, client.picks); got.AttachmentID != "a" {
+				t.Fatal(got)
+			}
+		})
+	}
 }
 
 // TestBrowserTabs 检查原生 Chrome 标签菜单的切换、新建和关闭。
@@ -876,7 +1036,8 @@ func TestWorkspaceBrowserLinks(t *testing.T) {
 			w, pane := d.workspace, d.workspace.selectedPane
 			w.record.ID = "01938fd1-1747-79b5-83de-3bec5e691f81"
 			w.record.ExecutorSettings = defs.ExecutorSettings{DefaultExecutorID: "server"}
-			d.executors = []conversation.ExecutorDetails{{ID: "server", Kind: defs.ExecutorKindSSH}, {ID: "local", Kind: defs.ExecutorKindLocal}}
+			capabilities := []defs.ExecutorCapability{defs.ExecutorCapabilityBrowser}
+			d.executors = []conversation.ExecutorDetails{{ID: "server", Kind: defs.ExecutorKindSSH, Capabilities: capabilities}, {ID: "local", Kind: defs.ExecutorKindLocal, Capabilities: capabilities}}
 			if !tc.reuse {
 				w.removePaneTab(pane, 1)
 			} else if !tc.attached {
@@ -1251,6 +1412,76 @@ func TestBrowserTouchPoints(t *testing.T) {
 	}
 }
 
+// TestBrowserFrameClearEndsPointerTracking 检查清屏前的手势不进入下一帧。
+func TestBrowserFrameClearEndsPointerTracking(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		touch          bool
+		first, resumed string
+	}{
+		{"mouse", false, "mousePressed", "mouseMoved"},
+		{"touch", true, "touchStart", "touchStart"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, tab, _, window := newBrowserTestDesktop(t)
+			d.mobilePlatform = &tc.touch
+			tab.attachmentID = "a"
+			tab.sendQueue = make(chan json.RawMessage, 8)
+			var jpegData bytes.Buffer
+			if err := jpeg.Encode(&jpegData, image.NewRGBA(image.Rect(0, 0, 100, 50)), nil); err != nil {
+				t.Fatal(err)
+			}
+			frame := func() {
+				d.handleBrowserFrame(tab, &runtimeclient.BrowserFrameReceived{AttachmentID: "a", JPEG: jpegData.Bytes(), Metadata: json.RawMessage(`{"deviceWidth":100,"deviceHeight":50}`)})
+				waitBrowserValue(t, window.updates)()
+			}
+			frame()
+			tt := ui.NewTester(func() { d.applyAppearance(); d.browserView(tab) }, 400, 400)
+			defer tt.Close()
+			bounds := tab.canvas.Bounds()
+			point := ui.Point{X: bounds.X + bounds.W/2, Y: bounds.Y + bounds.H/4}
+			read := func(want string) json.RawMessage {
+				t.Helper()
+				msg := waitBrowserValue(t, tab.sendQueue)
+				var event struct{ EventType string }
+				if err := json.Unmarshal(msg, &event); err != nil || event.EventType != want {
+					t.Fatalf("want %s, got %s: %v", want, msg, err)
+				}
+				return msg
+			}
+			if tc.touch {
+				tt.Touch(1, ui.TouchBegan, point)
+			} else {
+				tt.PressButton(point, 0, 1)
+			}
+			read(tc.first)
+			d.handleBrowserEvent(tab, json.RawMessage(`{"type":"frame_clear"}`))
+			if tc.touch {
+				tt.Touch(1, ui.TouchEnded, point)
+			} else {
+				tt.ReleaseButton(point, 0)
+			}
+			frame()
+			if tc.touch {
+				tt.Touch(2, ui.TouchBegan, point)
+				var event struct{ TouchPoints []struct{ ID uint64 } }
+				msg := read(tc.resumed)
+				if err := json.Unmarshal(msg, &event); err != nil || len(event.TouchPoints) != 1 || event.TouchPoints[0].ID != 2 {
+					t.Fatalf("resumed frame got old touch: %s", msg)
+				}
+			} else {
+				tt.MoveTo(ui.Point{X: point.X + 10, Y: point.Y})
+				tt.Advance(40 * time.Millisecond)
+				var event struct{ Buttons int }
+				msg := read(tc.resumed)
+				if err := json.Unmarshal(msg, &event); err != nil || event.Buttons != 0 {
+					t.Fatalf("resumed frame got pressed mouse: %s", msg)
+				}
+			}
+		})
+	}
+}
+
 func TestTouchBrowserToolbar(t *testing.T) {
 	ui.TakeTurn(t)
 	for _, width := range []float32{390, 560, 1194} {
@@ -1276,6 +1507,69 @@ func TestTouchBrowserToolbar(t *testing.T) {
 	}
 }
 
+// TestBrowserCustomViewport 验证宽窄工具栏都可提交自定义视口，错误输入不发送请求。
+func TestBrowserCustomViewport(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		width, resized float32
+		compact        bool
+		viewportWidth  int
+	}{{"wide", 680, 0, false, 8192}, {"compact", 380, 0, true, 8192}, {"wide to narrow", 680, 380, false, 666}} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, tab, client, _ := newBrowserTestDesktop(t)
+			tab.attachmentID = "a"
+			tester := ui.NewTester(func() {
+				d.applyAppearance()
+				ui.Row().Style(s.Width(tc.width), s.MaxWidth(s.Fill)).Children(func() { d.browserToolbar(d.workspace.selectedPane, tab) })
+				d.browserCustomViewportDialog(tab)
+			}, 800, 600)
+			defer tester.Close()
+			tester.Frame()
+			click := func(key string) {
+				t.Helper()
+				if err := tester.Click(d.t(key)); err != nil {
+					t.Fatal(err, tester.Texts())
+				}
+				tester.Advance(time.Second)
+			}
+			if tc.compact {
+				click("browser.more")
+			}
+			click("browser.viewport")
+			click("browser.custom")
+			typeSize := func(key, value string) {
+				field, ok := tester.AccessByRole(ui.RoleTextField, d.t(key))
+				if !ok {
+					t.Fatal("找不到视口输入：", key, tester.Texts())
+				}
+				tester.ClickAt(field.Bounds.Center())
+				tester.KeyPress(ui.Ctrl, ui.KeyA)
+				tester.Type(value)
+			}
+			typeSize("browser.viewportWidth", "0")
+			tester.KeyPress(0, ui.KeyEnter)
+			if !tab.customViewportOpen.Peek() || tab.viewport == "custom" {
+				t.Fatal("无效宽度被提交")
+			}
+			expectedWidth := fmt.Sprint(tc.viewportWidth)
+			typeSize("browser.viewportWidth", expectedWidth)
+			if tc.resized > 0 {
+				tester.Resize(tc.resized, 600)
+				tester.Advance(time.Second)
+				if field, ok := tester.AccessByRole(ui.RoleTextField, d.t("browser.viewportWidth")); !ok || field.Value != expectedWidth {
+					t.Fatalf("调整窗口后丢失宽度：%+v，期望 %s", field, expectedWidth)
+				}
+			}
+			typeSize("browser.viewportHeight", "1")
+			tester.KeyPress(0, ui.KeyEnter)
+			got := waitBrowserValue(t, client.controls)
+			if got.Action != runtime.BrowserActionViewport || got.Width != tc.viewportWidth || got.Height != 1 || tab.viewport != "custom" || tab.customViewportOpen.Peek() {
+				t.Fatalf("未固定自定义视口：请求=%+v，模式=%q", got, tab.viewport)
+			}
+		})
+	}
+}
+
 // TestCompactBrowserMenu 验证窄分栏收起的工具仍能从更多菜单访问。
 func TestCompactBrowserMenu(t *testing.T) {
 	for _, touch := range []bool{true, false} {
@@ -1286,16 +1580,67 @@ func TestCompactBrowserMenu(t *testing.T) {
 			tab.visible = true
 			d.handleBrowserEvent(tab, json.RawMessage(`{"type":"tabs","tabs":[{"tabId":"1","active":true,"title":"First"},{"tabId":"2","title":"Second"}]}`))
 			tab.address.Set("https://fieldnotes.org/lake")
+			width := float32(800)
+			if touch {
+				width = 390
+			}
 			tt := ui.NewTester(func() {
 				d.applyAppearance()
-				ui.Row().Style(s.Width(390)).Children(func() { d.browserToolbar(d.workspace.selectedPane, tab) })
-			}, 800, 600)
+				if touch {
+					d.touchWorkspaceHeader("", ui.NewSignal(false), ui.NewSignal(false), ui.NewSignal(false))
+				} else {
+					ui.Row().Style(s.Width(390)).Children(func() { d.browserToolbar(d.workspace.selectedPane, tab) })
+				}
+			}, width, 844)
 			defer tt.Close()
 			tt.Frame()
 			if tt.HasText(d.t("browser.tabs")) {
 				t.Fatal(tt.Texts())
 			}
-			for _, label := range []string{"browser.more", "browser.tabs"} {
+			if err := tt.Click(d.t("browser.more")); err != nil {
+				t.Fatal(err)
+			}
+			if touch {
+				waitBrowserValue(t, window.updates)()
+			}
+			tt.Advance(time.Second)
+			labels := []string{"browser.forward", "browser.reload", "browser.tabs", "browser.readOnly", "browser.viewport", "browser.streamSettings", "browser.executor", "browser.sessions", "browser.end"}
+			if touch {
+				labels = []string{"browser.back", "browser.forward", "browser.reload", "mobile.panels", "browser.tabs", "browser.readOnly", "browser.pick", "browser.console", "browser.viewport", "browser.streamSettings", "browser.executor", "browser.sessions", "browser.end"}
+			}
+			var last ui.Rect
+			for _, key := range labels {
+				var bounds ui.Rect
+				for _, row := range tt.AccessAll() {
+					if row.Name == d.t(key) && row.Role == ui.RoleMenuItem {
+						bounds = row.Bounds
+						break
+					}
+				}
+				if bounds.W == 0 || bounds.Y < last.Y || bounds.Y == last.Y && bounds.X <= last.X {
+					t.Fatalf("菜单顺序错误：%s %v，上一项 %v，%v", key, bounds, last, tt.Texts())
+				}
+				last = bounds
+			}
+			// 1. 串流设置在二级菜单内连续切换，只有帧率发给当前接入。
+			tab.sendQueue = make(chan json.RawMessage, 2)
+			for _, label := range []string{d.t("browser.streamSettings"), "60 FPS", d.t("browser.qualityHigh")} {
+				if err := tt.Click(label); err != nil {
+					t.Fatal(err, tt.Texts())
+				}
+				tt.Advance(time.Second)
+			}
+			for label, checked := range map[string]bool{"60 FPS": true, "30 FPS": false, d.t("browser.qualityHigh"): true, d.t("browser.qualityStandard"): false} {
+				if row, ok := tt.AccessByRole(ui.RoleMenuItem, label); !ok || row.Checked != checked {
+					t.Fatalf("串流选项 %q 勾选状态错误：%+v", label, row)
+				}
+			}
+			if payload := string(waitBrowserValue(t, tab.sendQueue)); payload != `{"maxFps":60,"pacing":"push","type":"config"}` || len(tab.sendQueue) != 0 {
+				t.Fatal("串流配置发送错误", payload)
+			}
+			tt.Key(0, ui.KeyEscape)
+			tt.Advance(time.Second)
+			for _, label := range []string{"browser.tabs"} {
 				if err := tt.Click(d.t(label)); err != nil {
 					t.Fatal(label, err, tt.Texts())
 				}
@@ -1304,7 +1649,7 @@ func TestCompactBrowserMenu(t *testing.T) {
 			if !tt.HasText(d.t("browser.newTab")) {
 				t.Fatal(tt.Texts())
 			}
-			// 1. 远端切换标签时保留子菜单，关闭操作指向新选中页。
+			// 2. 远端切换标签时保留子菜单，关闭操作指向新选中页。
 			d.handleBrowserEvent(tab, json.RawMessage(`{"type":"tabs","tabs":[{"tabId":"1","title":"First"},{"tabId":"2","active":true,"title":"Second"}]}`))
 			tt.Frame()
 			if node, ok := tt.AccessNamed("Second"); !ok || !node.Checked {
@@ -1325,8 +1670,12 @@ func TestCompactBrowserMenu(t *testing.T) {
 			if !tt.HasExactText("First") || tt.HasExactText("Second") || !tt.HasExactText(d.t("browser.closeTab")) {
 				t.Fatal("关闭网页后应保留其余标签", tt.Texts())
 			}
-			// 2. 返回主菜单并刷新会话，刷新完成后仍停在原菜单。
+			// 3. 返回主菜单并刷新会话，刷新完成后仍停在原菜单。
 			tt.Key(0, ui.KeyEscape)
+			tt.Advance(time.Second)
+			if err := tt.Click(d.t("browser.sessions")); err != nil {
+				t.Fatal(err, tt.Texts())
+			}
 			tt.Advance(time.Second)
 			if err := tt.Click(d.t("browser.refresh")); err != nil {
 				t.Fatal(err, tt.Texts())
@@ -1335,6 +1684,18 @@ func TestCompactBrowserMenu(t *testing.T) {
 			tt.Advance(time.Second)
 			if !tt.HasExactText("shared") || !tt.HasExactText(d.t("browser.refresh")) {
 				t.Fatal("刷新会话后菜单丢失", tt.Texts())
+			}
+			tab.sessions = append(tab.sessions, runtime.BrowserSessionInfo{SessionName: "other", Enabled: true})
+			d.browserChanged.Notify()
+			tt.Advance(time.Second)
+			if node, ok := tt.AccessNamed("shared"); !ok || !node.Checked {
+				t.Fatal("未勾选当前会话", tt.Texts())
+			}
+			if err := tt.Click("other"); err != nil {
+				t.Fatal(err, tt.Texts())
+			}
+			if selected, ok := d.workspace.selectedPane.getSelectedTab().(*browserTab); !ok || selected.sessionName != "other" {
+				t.Fatal("未切换会话")
 			}
 		})
 	}
@@ -1363,10 +1724,11 @@ func TestBrowserExecutorMenu(t *testing.T) {
 			tab.attachmentID = "a"
 			tab.visible = true
 			tab.address.Set("https://fieldnotes.org/lake")
+			capabilities := []defs.ExecutorCapability{defs.ExecutorCapabilityBrowser}
 			tab.workspace.server.executors = []conversation.ExecutorDetails{
-				{ID: "local", Kind: defs.ExecutorKindLocal},
-				{ID: "remote-browser", Kind: defs.ExecutorKindSSH},
-				{ID: "backup-browser", Kind: defs.ExecutorKindSSH},
+				{ID: "local", Kind: defs.ExecutorKindLocal, Capabilities: capabilities},
+				{ID: "remote-browser", Kind: defs.ExecutorKindSSH, Capabilities: capabilities},
+				{ID: "backup-browser", Kind: defs.ExecutorKindSSH, Capabilities: capabilities},
 			}
 			tab.workspace.record.ExecutorSettings.ExecutorIDs = []string{"local", "remote-browser"}
 			tt := ui.NewTester(func() {
@@ -1566,6 +1928,33 @@ func TestBrowserSelectionMobile(t *testing.T) {
 			}
 			if action == "crop-error" && len(d.pendingToasts) == 0 {
 				t.Fatal("裁剪失败没有提示")
+			}
+		})
+	}
+}
+
+// TestBrowserPageTabTitle 验证活动页的标题、主机名、默认名及断线后的保留。
+func TestBrowserPageTabTitle(t *testing.T) {
+	for _, tc := range []struct {
+		name, title, address, want string
+	}{
+		{"page title", "Issue tracker", "https://example.org/tasks", "Issue tracker"},
+		{"hostname", "", "https://example.org:8443/tasks", "example.org"},
+		{"chrome blank", "", "chrome://newtab/", "浏览器"},
+		{"about blank", "", "about:blank", "浏览器"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. 只从活动页取显示名；丢掉连接后仍显示相同的标签名。
+			d, tab, _, _ := newBrowserTestDesktop(t)
+			pane := tab.workspace.selectedPane
+			data := json.RawMessage(fmt.Sprintf(`{"type":"tabs","tabs":[{"title":"Inactive"},{"active":true,"title":%q,"url":%q}]}`, tc.title, tc.address))
+			d.handleBrowserEvent(tab, data)
+			if got := d.getPaneTabs(tab.workspace, pane, false)[1].Title; got != tc.want {
+				t.Fatalf("浏览器标题 = %q，期望 %q", got, tc.want)
+			}
+			d.stopBrowser(tab, "Disconnected")
+			if got := d.getPaneTabs(tab.workspace, pane, false)[1].Title; got != tc.want || len(tab.tabs) != 0 {
+				t.Fatalf("断线后标题 = %q，期望 %q；页面列表 = %v", got, tc.want, tab.tabs)
 			}
 		})
 	}

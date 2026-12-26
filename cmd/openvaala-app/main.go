@@ -11,6 +11,8 @@ import (
 
 	"github.com/VaalaCat/openvaala/internal/app"
 	"github.com/VaalaCat/openvaala/internal/cli"
+	"github.com/VaalaCat/openvaala/internal/envd"
+	"github.com/VaalaCat/openvaala/internal/envd/desktop"
 	"github.com/spf13/cobra"
 )
 
@@ -53,7 +55,7 @@ func newDesktopCommand() *cobra.Command {
 	}
 	appCommand.Flags().BoolVar(&flags.WebView, "webview", false, "use the WebView instead of the native interface")
 	cli.AddURLFlag(appCommand.Flags())
-	command.AddCommand(appCommand)
+	command.AddCommand(appCommand, envd.NewEnvdCommand(desktop.NewDesktopCommand()))
 	return command
 }
 

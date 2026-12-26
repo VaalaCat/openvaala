@@ -32,6 +32,8 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
+	"github.com/VaalaCat/openvaala/pkg/workspace"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	acp "github.com/coder/acp-go-sdk"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
@@ -58,7 +60,7 @@ func withTerminalLookupHint(err error) error {
 // withRuntimeConnectionHint 为首次连接失败添加认证或网络提示。
 func withRuntimeConnectionHint(err error, sessionID defs.SessionID) error {
 	// 1. 认证失败时提示检查令牌。
-	if errors.Is(err, runtimeclient.ErrUnauthorized) {
+	if errors.Is(err, worldpeer.ErrUnauthorized) {
 		return fmt.Errorf("%w; check OPENVAALA_TOKEN", err)
 	}
 	// 2. 网络失败时按是否有来源会话给出连接提示。
@@ -654,13 +656,19 @@ func getACPToolLocations(call *defs.ToolCall, executors []conversation.ExecutorD
 			paths = append(paths, file.Path)
 		}
 	}
-	// 3. 按 Executor 工作目录补全相对路径并整理路径。
+	// 3. 按 Executor 上报的路径写法解析，只有相对路径才需要工作目录。
+	style := selected.PathStyle
 	result := make([]acp.ToolCallLocation, 0, len(paths))
 	for _, path := range paths {
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(selected.WorkspaceDirectory, path)
+		if !workspace.IsAbsolutePath(style, path) {
+			if !workspace.IsAbsolutePath(style, selected.WorkspaceDirectory) {
+				continue
+			}
+			path = workspace.JoinPath(style, selected.WorkspaceDirectory, path)
+		} else {
+			path = workspace.CleanPath(style, path)
 		}
-		result = append(result, acp.ToolCallLocation{Path: filepath.Clean(path)})
+		result = append(result, acp.ToolCallLocation{Path: path})
 	}
 	return result
 }
@@ -933,9 +941,34 @@ func getSessionItemText(item *defs.Item) string {
 	return text.String()
 }
 
-// printSessionItem 打印一条日志的类型和可见内容。
-func printSessionItem(out io.Writer, row runtimeprotocol.LoggedItem) {
+// isSessionModelReply 日志 Item 是否为带 Turn 和模型调用 ID 的助手回复？
+func isSessionModelReply(item *defs.Item) bool {
+	// 1. 检查消息来源和两个 ID。
+	return item.Kind == defs.ItemMessage && item.Message != nil && item.Message.From != nil &&
+		item.Message.From.Kind == defs.IdentityAgent && item.TurnID != "" && item.ModelCallID != ""
+}
+
+// isEmptyEncryptedReasoning 日志 Item 是否为已结束、无可见文本的加密推理？
+func isEmptyEncryptedReasoning(item *defs.Item) bool {
+	// 1. 检查推理状态、加密内容和可见文字。
+	reasoning := item.Reasoning
+	return item.Kind == defs.ItemReasoning && reasoning != nil && item.ModelCallID != "" &&
+		(reasoning.Status == defs.ReasoningCompleted || reasoning.Status == defs.ReasoningInterrupted) &&
+		strings.TrimSpace(reasoning.Encrypted) != "" && strings.TrimSpace(strings.Join(reasoning.Summary, "")) == "" &&
+		strings.TrimSpace(strings.Join(reasoning.Content, "")) == ""
+}
+
+// printSessionItem 登记助手回复并打印可见日志。
+func printSessionItem(out io.Writer, row runtimeprotocol.LoggedItem, modelCallsWithReply map[turnModelCall]struct{}) {
+	// 1. 登记助手回复，跳过同一次调用的尾随加密空推理。
 	item := row.Item
+	call := turnModelCall{item.TurnID, item.ModelCallID}
+	if isSessionModelReply(item) {
+		modelCallsWithReply[call] = struct{}{}
+	} else if _, seen := modelCallsWithReply[call]; seen && isEmptyEncryptedReasoning(item) {
+		return
+	}
+	// 2. 按 Item 类型选择显示内容，并转义换行。
 	text := getSessionItemText(item)
 	switch {
 	case item.ToolCall != nil:
@@ -944,6 +977,9 @@ func printSessionItem(out io.Writer, row runtimeprotocol.LoggedItem) {
 		text = string(item.ToolResult.Content)
 		if item.ToolResult.Error != nil {
 			text = item.ToolResult.Error.Message
+		}
+		if item.ToolResult.Notice != "" {
+			text += "\n" + item.ToolResult.Notice
 		}
 	}
 	fmt.Fprintf(out, "%d %s %s\n", row.Ordinal, item.Kind, strings.ReplaceAll(text, "\n", "\\n"))

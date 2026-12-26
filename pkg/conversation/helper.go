@@ -98,10 +98,14 @@ func getAvailableExecutors(settings defs.ExecutorSettings, executors []executor.
 }
 
 // getMemoryProjectName 返回默认 Executor 和根目录对应的项目记忆目录，相对记忆根目录：
-// projects/<executorID>/<把根目录里的 / 换成 - 之后的名字>。
+// projects/<executorID>/<把根目录里的路径分隔符换成 - 之后的名字>。
 func getMemoryProjectName(executorID, rootDirectory string) string {
-	// 1. 根目录里的 / 换成 -，作为 Executor 目录下的一层目录名。
-	return filepath.Join("projects", executorID, strings.ReplaceAll(rootDirectory, "/", "-"))
+	// 1. 把根目录编码为一层目录名；Windows 另外替换反斜杠和盘符冒号。
+	name := strings.ReplaceAll(rootDirectory, "/", "-")
+	if filepath.Separator == '\\' {
+		name = strings.NewReplacer(`\`, "-", ":", "-").Replace(name)
+	}
+	return filepath.Join("projects", executorID, name)
 }
 
 // getUnknownExecutorIDs 返回设置里 Executor 列表中没有的 ID。
@@ -124,12 +128,12 @@ func getSkillDirectories(executorID string, executorWorkspace workspace.Workspac
 		{
 			Workspace:  executorWorkspace,
 			ExecutorID: executorID,
-			Path:       filepath.Join(directory, ".agents", "skills"),
+			Path:       workspace.GetWorkspaceAbsolutePath(executorWorkspace, directory, ".agents/skills"),
 		},
 		{
 			Workspace:  executorWorkspace,
 			ExecutorID: executorID,
-			Path:       filepath.Join(directory, ".claude", "skills"),
+			Path:       workspace.GetWorkspaceAbsolutePath(executorWorkspace, directory, ".claude/skills"),
 		},
 	}
 }
@@ -393,16 +397,26 @@ func newExecutorDetails(environments []executor.ExecutionEnvironment, executors 
 		}
 		// 2. 在列表里找同 ID 的 Executor，取它的种类。
 		var kind defs.ExecutorKind
+		style := defs.PathStylePOSIX
+		var status defs.EnvdStatus
+		capabilities := []defs.ExecutorCapability{}
 		if environment.IsDynamic() {
 			kind = defs.ExecutorKindClient
 		} else if executorIndex := slices.IndexFunc(executors, func(listed executor.Executor) bool { return listed.GetDefinition().ID == environment.GetID() }); executorIndex >= 0 {
-			kind = executors[executorIndex].GetDefinition().Kind
+			definition := executors[executorIndex].GetDefinition()
+			kind = definition.Kind
+			style = definition.GetPathStyle()
+			status, _ = executor.GetEnvdExecutorStatus(executors[executorIndex])
+			capabilities = append(capabilities, definition.Capabilities...)
 		}
 		details[index] = ExecutorDetails{
 			ID:                 environment.GetID(),
 			Kind:               kind,
+			Capabilities:       capabilities,
 			Description:        environment.GetDescription(),
 			WorkspaceDirectory: directory,
+			PathStyle:          style,
+			Status:             status,
 		}
 	}
 	return details
@@ -780,7 +794,7 @@ func getDefaultExecutorID(environments []executor.ExecutionEnvironment) string {
 }
 
 // newExecutorPromptEntries 按稳定执行环境生成系统提示里的 Executor 条目。
-func newExecutorPromptEntries(environments []executor.ExecutionEnvironment) []prompt.ExecutorEntry {
+func newExecutorPromptEntries(environments []executor.ExecutionEnvironment, executors []executor.Executor) []prompt.ExecutorEntry {
 	// 1. 按环境顺序填写 ID、说明和工作区根目录，第一个仍是默认 Executor。
 	entries := make([]prompt.ExecutorEntry, 0, len(environments))
 	for _, environment := range environments {
@@ -791,11 +805,19 @@ func newExecutorPromptEntries(environments []executor.ExecutionEnvironment) []pr
 		if environmentWorkspace := environment.GetWorkspace(); environmentWorkspace != nil {
 			directory = environmentWorkspace.GetRootDirectory()
 		}
-		entries = append(entries, prompt.ExecutorEntry{
+		entry := prompt.ExecutorEntry{
 			ID:                 environment.GetID(),
 			Description:        environment.GetDescription(),
 			WorkspaceDirectory: directory,
-		})
+		}
+		for _, listed := range executors {
+			definition := listed.GetDefinition()
+			if definition.ID == entry.ID && definition.Kind == defs.ExecutorKindEnvd {
+				entry.Shell = definition.Shell
+				break
+			}
+		}
+		entries = append(entries, entry)
 	}
 	return entries
 }
@@ -866,6 +888,9 @@ func renderChatHistorySummary(items []*defs.Item) string {
 			text := string(result.Content)
 			if result.Error != nil {
 				text = result.Error.Message
+			}
+			if result.Notice != "" {
+				text += "\n" + result.Notice
 			}
 			lines = append(lines, "["+cmp.Or(names[result.CallID], "Tool")+"] "+text)
 		}

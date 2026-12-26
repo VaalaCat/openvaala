@@ -28,6 +28,7 @@ import type {
 } from "@/lib/api/protocol.gen"
 import {
   getToolActionLabel,
+  getTrailingEncryptedReasoningIndices,
   type ToolRendererProps,
 } from "@/lib/item-renderers"
 import { formatModelRef } from "@/lib/utils"
@@ -372,6 +373,10 @@ export function ReadWorldConversationTool(props: ToolRendererProps) {
     Object.hasOwn(content, "items")
   const sessions = content?.sessions ?? []
   const items = content?.items ?? []
+  const hiddenReasoning = getTrailingEncryptedReasoningIndices(items)
+  const visibleItems = items.flatMap(({ ordinal, item }, index) =>
+    item && !hiddenReasoning.has(index) ? [{ ordinal, item }] : []
+  )
   const nextCursor = content?.next_cursor
   const toolNames = new Map(
     items.flatMap(({ item }) =>
@@ -391,7 +396,7 @@ export function ReadWorldConversationTool(props: ToolRendererProps) {
             items={[
               content?.title,
               t("world.tools.sessionCount", { count: sessions.length }),
-              t("world.tools.itemCount", { count: items.length }),
+              t("world.tools.itemCount", { count: visibleItems.length }),
               !!nextCursor && t("world.tools.moreHistory"),
             ]}
           />
@@ -440,13 +445,12 @@ export function ReadWorldConversationTool(props: ToolRendererProps) {
               </ul>
             </DetailSection>
           )}
-          {items.length > 0 && (
+          {visibleItems.length > 0 && (
             <DetailSection
-              label={t("world.tools.itemCount", { count: items.length })}
+              label={t("world.tools.itemCount", { count: visibleItems.length })}
             >
               <ul className="max-h-96 min-w-0 divide-y overflow-y-auto">
-                {items.map(({ ordinal, item }) => {
-                  if (!item) return null
+                {visibleItems.map(({ ordinal, item }) => {
                   const message =
                     item.message &&
                     getContentText(

@@ -176,8 +176,8 @@ func runCodexCommand(ctx context.Context, args *AppArgs) (err error) {
 	codexArguments := slices.Concat([]string{"--remote", "unix://" + socketPath, "-C", directory}, args.CodexRootArguments, args.CodexArguments)
 	command := exec.CommandContext(ctx, codexPath, codexArguments...)
 	command.Stdin, command.Stdout, command.Stderr = args.Stdin, args.Stdout, args.Stderr
-	// ctx 取消时给 codex 发 SIGTERM，codex 和它的 node 包装进程随之退出，这时终端不做恢复。
-	command.Cancel = func() error { return command.Process.Signal(syscall.SIGTERM) }
+	// ctx 取消时终止 Codex 子进程。
+	command.Cancel = func() error { return terminateProcess(command.Process) }
 	codexErr := command.Run()
 	// 7. 因退出信号结束时正常返回；codex 执行失败时返回错误，正常退出时输出重连提示。
 	if ctx.Err() != nil {

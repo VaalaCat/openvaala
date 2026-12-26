@@ -40,6 +40,26 @@ type receivedFrame struct {
 // deferredResponse 在请求的串行操作完成后等待最终结果。
 type deferredResponse func() (any, error)
 
+// requestOrderKey 区分对话、文件、附件上传和终端的请求队列。
+type requestOrderKey struct {
+	conversationID defs.ConversationID
+	fileExecutorID string
+	filePath       string
+	uploadID       string
+	terminalID     string
+}
+
+type orderedResponse struct {
+	key  requestOrderKey
+	wait deferredResponse
+}
+
+// responseWithForwarder 保留响应先于该接入的通知入队的顺序。
+type responseWithForwarder struct {
+	result  any
+	forward func()
+}
+
 // methodHandler 是一个方法的参数、结果类型和处理函数；类型与 runtimeprotocol.Methods 里同名方法登记的一致。
 type methodHandler struct {
 	// params 是方法参数结构体的类型，处理函数收到它的指针。
@@ -57,6 +77,7 @@ const (
 	subscriptionKindTarget               subscriptionKind = "target"
 	subscriptionKindRunningConversations subscriptionKind = "running_conversations"
 	subscriptionKindTerminals            subscriptionKind = "terminals"
+	subscriptionKindExecutor             subscriptionKind = "executor"
 	subscriptionKindWorld                subscriptionKind = "world"
 )
 
@@ -65,6 +86,7 @@ type subscriptionKey struct {
 	kind           subscriptionKind
 	conversationID defs.ConversationID
 	sessionID      defs.SessionID
+	executorID     string
 }
 
 // connectionSubscription 是一个订阅在连接里的登记。

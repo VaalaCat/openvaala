@@ -6,6 +6,7 @@ import (
 	"fmt"
 	ovruntime "github.com/VaalaCat/openvaala/pkg/runtime"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -100,6 +101,63 @@ func TestClientRPCLog(t *testing.T) {
 			for _, frame := range reconnected {
 				if frame.ConnectionID != 2 || frame.Sequence <= lastSequence {
 					t.Fatalf("reconnected frame = %+v", frame)
+				}
+			}
+		})
+	}
+}
+
+// TestClientRPCLogOmitsVNCPassword 检查桌面密码只留在设置请求和真实响应中。
+func TestClientRPCLogOmitsVNCPassword(t *testing.T) {
+	const password = "desktop-private"
+	desktop := &defs.DesktopConfig{VNCAddress: "127.0.0.1:5900", VNCPassword: password}
+	executor := defs.ExecutorConfig{ID: "desktop", Kind: defs.ExecutorKindSSH, Desktop: desktop}
+	for _, method := range []string{"executor/set", "executor/setLocalDesktop", "executor/config/list"} {
+		t.Run(method, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			requests := make(chan runtimeprotocol.JSONRPCRequest, 1)
+			client, _ := startProtocolClient(t, runtimeclient.ClientOpt{RPCFrameCapacity: 8}, func(ctx context.Context, conn *websocket.Conn, request runtimeprotocol.JSONRPCRequest) bool {
+				if request.Method != method {
+					return false
+				}
+				requests <- request
+				result := runtimeprotocol.ListExecutorConfigsResult{}
+				if method == "executor/config/list" {
+					result.LocalDesktop, result.Executors = desktop, []defs.ExecutorConfig{executor}
+				}
+				data, _ := json.Marshal(result)
+				_ = conn.Write(ctx, websocket.MessageText, fmt.Appendf(nil, `{"id":%s,"result":%s}`, request.ID, data))
+				return true
+			})
+			waitProtocolEvent(t, client, isConnectionState(runtimeclient.ConnectionConnected))
+			var err error
+			switch method {
+			case "executor/set":
+				_, err = client.SetExecutor(ctx, executor)
+			case "executor/setLocalDesktop":
+				_, err = client.SetLocalDesktop(ctx, desktop)
+			case "executor/config/list":
+				var result runtimeprotocol.ListExecutorConfigsResult
+				result, err = client.ListExecutorConfigs(ctx)
+				if err == nil && (result.LocalDesktop == nil || result.LocalDesktop.VNCPassword != password || len(result.Executors) != 1 || result.Executors[0].Desktop.VNCPassword != password) {
+					t.Fatal("settings response lost its desktop passwords")
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := <-requests
+			if method != "executor/config/list" && !strings.Contains(string(request.Params), password) {
+				t.Fatal("desktop password was not sent to the server")
+			}
+			frames, err := client.GetRPCFrames(ctx)
+			if err != nil || len(frames) < 2 {
+				t.Fatalf("could not read RPC exchange: %v", err)
+			}
+			for _, frame := range frames[len(frames)-2:] {
+				if !json.Valid(frame.Payload) || strings.Contains(string(frame.Payload), password) {
+					t.Fatalf("invalid or unredacted %s debug frame", frame.Direction)
 				}
 			}
 		})

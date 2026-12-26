@@ -189,7 +189,7 @@ func TestRPCFilterToolbar(t *testing.T) {
 			}
 			prev := direction
 			for _, button := range []ui.Rect{pause, clear, export} {
-				if button.X-prev.X-prev.W != 8 || button.Y != direction.Y || button.H != method.H || button.H != theme.Metrics.TabActionSize {
+				if button.X-prev.X-prev.W != 8 || button.Center().Y != direction.Center().Y || button.H != theme.Metrics.TabActionSize {
 					t.Fatalf("操作区位置：%v %v", prev, button)
 				}
 				prev = button

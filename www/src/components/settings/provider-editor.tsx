@@ -1,65 +1,39 @@
-import { KeyValueRows } from "@/components/base/key-value-rows"
-import {
-  Tooltip,
-  TooltipTrigger,
-  TooltipContent,
-} from "@/components/ui/tooltip"
-import { OverflowTooltip } from "@/components/base/overflow-tooltip"
+import { KeyValueRows } from "@/components/settings/key-value-rows"
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import { useMutation, useQuery } from "@tanstack/react-query"
 import { useStore } from "@nanostores/react"
-import {
-  ChevronDownIcon,
-  DownloadIcon,
-  LibraryIcon,
-  PencilIcon,
-  PlusIcon,
-  XIcon,
-} from "lucide-react"
+import { CheckIcon, EyeIcon, EyeOffIcon } from "lucide-react"
 import { useTranslation } from "react-i18next"
-import { useNavigate } from "react-router"
+import {
+  Navigate,
+  useLocation,
+  useNavigate,
+  useSearchParams,
+} from "react-router"
 import { ConfigurationChangeDialog } from "@/components/base/configuration-change-dialog"
-import { ConfigurationLayout } from "@/components/base/configuration-layout"
-import { DangerZone } from "@/components/base/danger-zone"
-import { EntityCombobox } from "@/components/base/entity-combobox"
-import { NumberUnitInput } from "@/components/base/number-unit-input"
-import { TokenNumberValue } from "@/components/base/token-number-value"
-import { FormInput } from "@/components/base/form-input"
-import { SettingsDraftActions } from "@/components/settings/settings-layout"
+import { PageLayout } from "@/components/base/page-layout"
+import {
+  SettingsDraftActions,
+  SettingsStaleDraftNotice,
+} from "@/components/settings/settings-layout"
+import {
+  SettingsAddButton,
+  SettingsRow,
+} from "@/components/settings/settings-row"
+import { SettingsSection } from "@/components/settings/settings-section"
 import { RequestError } from "@/components/base/request-error"
-import { RowList } from "@/components/base/row-list"
-import { SecretInput } from "@/components/base/secret-input"
 import { UnsavedChangesGuard } from "@/components/base/unsaved-changes-guard"
-import { FetchModelsDialog } from "@/components/settings/fetch-models-dialog"
+import { FetchedModelChoices } from "@/components/settings/fetched-model-choices"
 import { useServerConnection } from "@/components/server-connection-provider"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Checkbox } from "@/components/ui/checkbox"
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible"
-import {
-  Field,
-  FieldError,
-  FieldGroup,
-  FieldLabel,
-  FieldLegend,
-  FieldSet,
-} from "@/components/ui/field"
-import { Input } from "@/components/ui/input"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectGroup,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { getProviderEditPath, getSettingsEditorRoot } from "@/lib/paths"
 import { useDraftBaseline } from "@/hooks/use-draft-baseline"
 import type { ModelDefaults, ProviderConfig } from "@/lib/api/protocol.gen"
-import type { DraftBaselineRules } from "@/lib/draft-baseline"
+import {
+  StaleSettingsDraftError,
+  type DraftBaselineRules,
+} from "@/lib/draft-baseline"
 import {
   notifyDefinitionsUpdated,
   notifyFailure,
@@ -72,6 +46,8 @@ import {
   fromProviderConfig,
   getProviderIDIssue,
   getProviderModelIssues,
+  getProviderDefaultModelUpdate,
+  getProviderAgentModelReference,
   getProviderModelReasoning,
   isSameProviderDraft,
   providerProtocolLabelKeys,
@@ -91,22 +67,16 @@ import {
   fetchProviderModelsOptions,
   setProviderOptions,
 } from "@/lib/query/provider"
-import { parseNumberUnit, formatNumberUnit } from "@/lib/number-unit"
+import { formatNumberUnit } from "@/lib/number-unit"
 import { shouldShowLoadError } from "@/lib/rpc-error"
 
 // 已保存的 Provider 和表单的比较规则；模块级常量，供 useDraftBaseline 使用
 const providerDraftRules: DraftBaselineRules<ProviderConfig, ProviderDraft> = {
   readDraft: fromProviderConfig,
-  isSameSaved: (a, b) => JSON.stringify(a) === JSON.stringify(b),
   isSameDraft: isSameProviderDraft,
 }
 
-// 拉取模型弹窗的来源：上游 /models（provider/fetchModels），或从模型目录选的服务（catalog/models/list）
-type ModelSource = "upstream" | "catalog"
-
-// 模型服务表单：新增时可以先从模型目录选服务，预填 ID、协议和 base_url，目录拿不到时直接手动填；
-// 模型可以拉取、从目录选或手动输入，默认模型随保存一起写进配置。页头放「撤销」「应用」（新增时是「创建」），
-// 失败原因显示在表单顶部；有未保存修改时拦住离开。新增成功回到 listPath，编辑页最后一节可以删除
+// 编辑页持有整份模型服务草稿，由子路径选择显示的字段。
 export function ProviderEditor({
   mode,
   saved,
@@ -129,9 +99,65 @@ export function ProviderEditor({
   const isConnected = useStore(connection.$state) === "connected"
   const navigate = useNavigate()
   const isCreating = mode === "create"
-  const save = useMutation(setProviderOptions(connection))
+  const save = useMutation(
+    setProviderOptions(connection, (latest, provider) => {
+      if (!isCreating) {
+        const current = latest.providers.find(({ id }) => id === saved.id)
+        if (!current) throw new StaleSettingsDraftError()
+        edit.checkLatest(current)
+        provider = toProviderConfig({
+          ...draft,
+          harnessToolProfile: current.harness_tool_profile,
+          clearReasoningOnErrors: current.clear_reasoning_on_errors,
+          modelConfigs: Object.fromEntries(
+            draft.models.map((id) => {
+              const currentModel = current.models?.[id]
+              const model = draft.modelConfigs[id]
+              return [
+                id,
+                Object.hasOwn(current.models ?? {}, id)
+                  ? {
+                      ...model,
+                      harness_tool_profile: currentModel?.harness_tool_profile,
+                      clear_reasoning_on_errors:
+                        currentModel?.clear_reasoning_on_errors,
+                      reasoning_context: currentModel?.reasoning_context,
+                    }
+                  : model,
+              ]
+            })
+          ),
+        })
+      }
+      const update = getProviderDefaultModelUpdate(
+        draft,
+        defaultModelID,
+        latest.default_model
+      )
+      if (update.removed)
+        throw new Error(
+          t("settings.providerEditor.defaultModelRemoved", {
+            model: latest.default_model,
+          })
+        )
+      return { provider, defaultModel: update.defaultModel }
+    })
+  )
   const remove = useMutation(deleteProviderOptions(connection))
   const fetchModels = useMutation(fetchProviderModelsOptions(connection))
+  const location = useLocation()
+  const root = getSettingsEditorRoot(location.pathname)!
+  const subpage = location.pathname.slice(root.length + 1)
+  const [search] = useSearchParams()
+  const modelID = search.get("model") ?? ""
+  function sectionPath(section = "", model?: string) {
+    const params = new URLSearchParams()
+    if (!isCreating) params.set("id", saved.id)
+    if (model !== undefined) params.set("model", model)
+    return (
+      root + (section ? "/" + section : "") + (params.size ? "?" + params : "")
+    )
+  }
   // 保存时一起设为默认的模型（这个服务里的模型 id），空表示不改
   const [defaultModelID, setDefaultModelID] = useState("")
   const edit = useDraftBaseline({
@@ -143,22 +169,28 @@ export function ProviderEditor({
   const draft = edit.draft
   // 新增时从模型目录选的服务，没选时为空
   const [catalogProviderID, setCatalogProviderID] = useState("")
-  const [catalogKeyword, setCatalogKeyword] = useState("")
   const [manualModelText, setManualModelText] = useState("")
-  const [expandedModelID, setExpandedModelID] = useState<string>()
+  const [revealed, setRevealed] = useState(false)
   const [hasSubmitted, setHasSubmitted] = useState(false)
-  const [modelSource, setModelSource] = useState<ModelSource>()
   const [isDeleteOpen, setIsDeleteOpen] = useState(false)
-  // 新增成功后先清掉未保存状态，下一次渲染再跳回列表，否则离开拦截会拦住这次跳转
-  const [isCreated, setIsCreated] = useState(false)
+  // 新增成功后先清掉未保存状态，再进入编辑页，否则离开拦截会拦住这次跳转
+  const [createdID, setCreatedID] = useState("")
+  const [savedStatus, setSavedStatus] = useState("")
   const isMounted = useRef(true)
   const catalog = useQuery({
     ...catalogProviderListOptions(connection),
-    enabled: isCreating,
+    enabled: isCreating || subpage === "add-model",
   })
+  const knownCatalogID =
+    catalogProviderID ||
+    catalog.data?.providers.find(
+      (provider) =>
+        provider.id === saved.id || provider.base_url === saved.base_url
+    )?.id ||
+    ""
   const catalogModels = useQuery({
-    ...catalogModelListOptions(connection, catalogProviderID),
-    enabled: modelSource === "catalog",
+    ...catalogModelListOptions(connection, knownCatalogID),
+    enabled: subpage === "add-model" && !!knownCatalogID,
   })
   useEffect(() => {
     isMounted.current = true
@@ -167,26 +199,33 @@ export function ProviderEditor({
     }
   }, [])
   useEffect(() => {
-    if (isCreated) void navigate(listPath)
-  }, [isCreated, listPath, navigate])
+    if (createdID)
+      void navigate(getProviderEditPath(connection.getServerID(), createdID), {
+        replace: true,
+      })
+  }, [connection, createdID, navigate])
 
   const providerID = draft.id.trim()
-  const dirty = !isCreated && edit.dirty
+  const dirty = !createdID && edit.dirty
   // 保存中和保存成功后列表里已经有这个 ID，不再查重
   const idIssue =
     isCreating && (save.isIdle || save.isError)
       ? getProviderIDIssue(draft.id, existingProviderIDs)
       : undefined
   // 编辑的服务里有现在的默认模型、它又被移出了模型列表时，必须另选一个
-  const [defaultProviderID, defaultProviderModelID] = defaultModel.split("/")
+  const defaultPrefix = `${saved.id}/`
+  const defaultProviderModelID = defaultModel.startsWith(defaultPrefix)
+    ? defaultModel.slice(defaultPrefix.length)
+    : ""
   const isDefaultModelRemoved =
     !isCreating &&
     !defaultModelID &&
-    defaultProviderID === saved.id &&
+    !!defaultProviderModelID &&
     !draft.models.includes(defaultProviderModelID)
   const modelIssues = getProviderModelIssues(draft, defaults)
 
   function change(patch: Partial<ProviderDraft>) {
+    setSavedStatus("")
     edit.setDraft({ ...draft, ...patch })
   }
 
@@ -203,20 +242,16 @@ export function ProviderEditor({
   }
 
   function addTypedModels() {
+    if (!manualModelText.trim()) return
     change(addManualModels(draft, manualModelText))
     setManualModelText("")
+    void navigate(sectionPath())
   }
 
   function removeModel(modelID: string) {
     change({ models: draft.models.filter((each) => each !== modelID) })
     if (modelID === defaultModelID) setDefaultModelID("")
-    if (modelID === expandedModelID) setExpandedModelID(undefined)
-  }
-
-  function openModelSource(source: ModelSource) {
-    if (source === "upstream" && connection.$state.get() !== "connected") return
-    setModelSource(source)
-    if (source === "upstream") fetchModels.mutate(connectionConfig())
+    void navigate(sectionPath(), { replace: true })
   }
 
   // 拉取模型只读取连接字段，模型编辑中的原文继续留在草稿。
@@ -239,82 +274,84 @@ export function ProviderEditor({
 
   function handleSubmit(event: FormEvent) {
     event.preventDefault()
-    if (connection.$state.get() !== "connected") return
-    // 1. ID 有问题、一个模型都没有、默认模型被移除时停在表单，原因显示在字段旁。
+    if (connection.$state.get() !== "connected" || save.isPending || edit.stale)
+      return
+    // 1. ID、服务地址和模型列表不完整时留在表单。
     setHasSubmitted(true)
-    if (idIssue || draft.models.length === 0 || isDefaultModelRemoved) return
+    if (
+      idIssue ||
+      !providerID ||
+      !draft.baseURL.trim() ||
+      draft.models.length === 0
+    ) {
+      if (subpage) void navigate(sectionPath())
+      return
+    }
     const invalidModelID = Object.keys(modelIssues)[0]
     if (invalidModelID) {
-      setExpandedModelID(invalidModelID)
+      if (modelID !== invalidModelID)
+        void navigate(sectionPath("model", invalidModelID))
       return
     }
     // 2. 提交整份 Provider；选了默认模型时一起写进配置。
     const provider = toProviderConfig(draft)
-    const selectedDefaultID =
-      defaultModelID ||
-      (defaultProviderID === saved.id &&
-      draft.models.includes(defaultProviderModelID)
-        ? defaultProviderModelID
-        : "")
-    const selectedDefaultAlias = selectedDefaultID
-      ? draft.modelAliases[selectedDefaultID].trim()
-      : ""
     void save
-      .mutateAsync({
-        provider,
-        default_model: selectedDefaultAlias
-          ? provider.id + "/" + selectedDefaultAlias
-          : undefined,
-      })
+      .mutateAsync(provider)
       .then((result) => {
-        // 3. 新增成功回到列表；编辑时留在本页，草稿换成刚保存的内容。
+        // 3. 新增成功进入编辑页；编辑时留在本页，草稿换成刚保存的内容。
         if (!isMounted.current) return
-        notifyDefinitionsUpdated(
-          t(
-            isCreating
-              ? "settings.providerEditor.created"
-              : "settings.providerEditor.saved",
-            { name: provider.id }
-          ),
-          result,
-          t
-        )
+        if (isCreating)
+          notifyDefinitionsUpdated(
+            t("settings.providerEditor.created", { name: provider.id }),
+            result,
+            t
+          )
+        else setSavedStatus(t("settings.saved"))
         setDefaultModelID("")
         setHasSubmitted(false)
-        if (isCreating) setIsCreated(true)
-        else edit.commit(provider)
+        if (isCreating) setCreatedID(provider.id)
+        else {
+          edit.commit(provider)
+          if (
+            subpage === "model" &&
+            modelID !== draft.modelAliases[modelID]?.trim()
+          )
+            void navigate(
+              sectionPath("model", draft.modelAliases[modelID]?.trim()),
+              { replace: true }
+            )
+        }
       })
       .catch((error: unknown) => {
         // 4. 失败时编辑器还在就显示在表单顶部；已经离开了就弹出提示。
-        if (!isMounted.current) notifyFailure(error, t)
+        if (!isMounted.current && !(error instanceof StaleSettingsDraftError))
+          notifyFailure(error, t)
       })
   }
 
-  const catalogProviders = [...(catalog.data?.providers ?? [])].sort(
-    (a, b) =>
-      a.name.toLowerCase().localeCompare(b.name.toLowerCase()) ||
-      a.id.localeCompare(b.id)
-  )
-  const isCatalogUnavailable =
-    (catalog.isError && shouldShowLoadError(catalog.error)) ||
-    (catalog.isSuccess && catalogProviders.length === 0)
-  const catalogOptions = catalogProviders
-    .filter((each) =>
-      (each.name + " " + each.id)
-        .toLowerCase()
-        .includes(catalogKeyword.toLowerCase())
+  function providerWriteError(error: unknown) {
+    const reference = getProviderAgentModelReference(error)
+    return (
+      <RequestError
+        error={error}
+        title={
+          reference
+            ? t("settings.providerEditor.agentUsesModel", reference)
+            : undefined
+        }
+      />
     )
-    .map((each) => ({
-      id: each.id,
-      label: each.name,
-      description: each.id === each.name ? undefined : each.id,
-    }))
+  }
+
+  const protocolChoices = providerProtocols.map((value) => ({
+    value,
+    label: t(providerProtocolLabelKeys[value]),
+  }))
   const savedDefaultModelID =
-    defaultProviderID === saved.id &&
-    draft.models.includes(defaultProviderModelID)
+    !!defaultProviderModelID && draft.models.includes(defaultProviderModelID)
       ? defaultProviderModelID
       : ""
-  const defaultModelOptions = [
+  const defaultModelChoices = [
     ...(!savedDefaultModelID
       ? [
           {
@@ -323,9 +360,9 @@ export function ProviderEditor({
           },
         ]
       : []),
-    ...draft.models.map((modelID) => ({
-      value: modelID,
-      label: providerID + "/" + draft.modelAliases[modelID],
+    ...draft.models.map((value) => ({
+      value,
+      label: providerID + "/" + draft.modelAliases[value],
     })),
   ]
   const idError =
@@ -334,501 +371,440 @@ export function ProviderEditor({
       : idIssue === "duplicate"
         ? t("settings.providerEditor.idDuplicate", { name: providerID })
         : undefined
-
+  const editorTitle = saved.id || t("settings.providers.add")
+  const labels = {
+    model: draft.modelAliases[modelID] || modelID,
+    "add-model": t("settings.providerEditor.addModelPage"),
+    endpoints: t("settings.providerEditor.endpoints"),
+    headers: t("settings.providerEditor.headers"),
+  }
+  const subpageTitle = labels[subpage as keyof typeof labels]
+  const parents = [
+    { label: t("settings.title") },
+    { label: t("settings.sections.providers"), to: listPath },
+    ...(subpageTitle ? [{ label: editorTitle, to: sectionPath() }] : []),
+  ]
+  const countLabel = (count: number) =>
+    count
+      ? t("settings.itemCount", { count })
+      : t("settings.providerEditor.noDefault")
+  const toggleModels = (
+    models: NonNullable<ProviderConfig["models"]>,
+    ids: string[],
+    checked: boolean
+  ) => {
+    const selected = new Set(
+      draft.models.filter((id) => Object.hasOwn(models, id))
+    )
+    for (const id of ids) {
+      if (checked) selected.add(id)
+      else selected.delete(id)
+    }
+    const next = applyFetchedModelSelection(draft, models, [...selected])
+    change(next)
+    if (defaultModelID && !next.models.includes(defaultModelID))
+      setDefaultModelID("")
+  }
   function revert() {
     edit.revert()
+    setSavedStatus("")
+    setCatalogProviderID("")
+    setRevealed(false)
     setDefaultModelID("")
     setHasSubmitted(false)
-    setExpandedModelID(undefined)
     save.reset()
   }
-
+  if (subpage === "model" && !draft.models.includes(modelID))
+    return <Navigate to={sectionPath()} replace />
   return (
-    <div className="flex min-w-0 flex-col gap-4">
-      <UnsavedChangesGuard dirty={dirty} />
-      <SettingsDraftActions
-        dirty={edit.dirty}
-        saving={save.isPending}
-        saveDisabled={!isConnected || (isCreating ? isCreated : edit.stale)}
-        saveLabel={
-          isCreating
-            ? t("settings.providerEditor.create")
-            : t("settings.providerEditor.apply")
+    <PageLayout
+      title={subpageTitle || editorTitle}
+      parents={parents}
+      compactTopBar
+    >
+      <UnsavedChangesGuard
+        dirty={dirty}
+        isLeaving={(next) =>
+          getSettingsEditorRoot(next.pathname) !== root ||
+          (!isCreating &&
+            new URLSearchParams(next.search).get("id") !== saved.id)
         }
-        form="provider-editor"
-        onRevert={isCreating ? undefined : revert}
       />
-      {save.isError && <RequestError error={save.error} />}
-      {edit.stale && (
-        <p role="status" className="text-caption color-warning">
-          {t("settings.providerEditor.savedChanged")}
-        </p>
-      )}
+      <SettingsDraftActions
+        dirty={dirty}
+        saving={save.isPending}
+        saveDisabled={!isConnected || !!createdID || edit.stale}
+        saveLabel={t("settings.save")}
+        form="provider-editor"
+        onRevert={revert}
+        status={dirty ? undefined : savedStatus}
+      />
       <form
         id="provider-editor"
-        className="flex min-w-0 flex-col gap-4"
+        className="settings-groups"
         onSubmit={handleSubmit}
       >
-        <fieldset
-          disabled={save.isPending}
-          className="flex min-w-0 flex-col gap-4"
-        >
-          <ConfigurationLayout title={t("settings.providerEditor.connection")}>
-            {isCreating &&
-              (isCatalogUnavailable ? (
-                <p
-                  role="status"
-                  className="text-caption wrap-anywhere color-muted"
-                >
-                  {catalog.isError
-                    ? t("settings.providerEditor.catalogFailed", {
-                        detail: catalog.error.message,
-                      })
-                    : t("settings.providerEditor.catalogEmpty")}
-                </p>
-              ) : (
-                <EntityCombobox
-                  label={t("settings.providerEditor.catalog")}
-                  placeholder={t("settings.providerEditor.catalogPlaceholder")}
-                  value={catalogProviderID}
-                  onChange={chooseCatalogProvider}
-                  options={catalogOptions}
-                  selectedOptions={catalogOptions.filter(
-                    (each) => each.id === catalogProviderID
-                  )}
-                  loading={catalog.isPending}
-                  error={catalog.error}
-                  shouldShowError={shouldShowLoadError}
-                  paused={!isConnected}
-                  onRetry={() => void catalog.refetch()}
-                  onSearch={setCatalogKeyword}
-                />
-              ))}
-            <FieldGroup className="grid min-w-0 items-start gap-3 sm:grid-cols-2">
+        {save.isError &&
+          !(save.error instanceof StaleSettingsDraftError) &&
+          providerWriteError(save.error)}
+        <SettingsStaleDraftNotice stale={edit.stale} />
+        <fieldset className="contents" disabled={save.isPending}>
+          {!subpage && (
+            <>
               {isCreating && (
-                <FormInput
-                  id="provider-id"
-                  label={t("settings.providerEditor.id")}
-                  value={draft.id}
-                  required
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder={t("settings.providerEditor.idPlaceholder")}
-                  error={idError}
-                  onChange={(event) => change({ id: event.target.value })}
-                />
-              )}
-              <Field>
-                <FieldLabel className="text-ui" htmlFor="provider-protocol">
-                  {t("settings.providerEditor.protocol")}
-                </FieldLabel>
-                <Select
-                  value={draft.protocol}
-                  onValueChange={(next: string | null) => {
-                    if (next) change({ protocol: next })
-                  }}
-                  items={providerProtocols.map((each) => ({
-                    value: each,
-                    label: t(providerProtocolLabelKeys[each]),
-                  }))}
+                <SettingsSection
+                  footer={
+                    catalog.isError && shouldShowLoadError(catalog.error) ? (
+                      <RequestError
+                        error={catalog.error}
+                        onRetry={() => void catalog.refetch()}
+                      />
+                    ) : catalog.isSuccess && !catalog.data.providers.length ? (
+                      t("settings.providerEditor.catalogEmpty")
+                    ) : undefined
+                  }
                 >
-                  <SelectTrigger
-                    id="provider-protocol"
-                    className="w-full min-w-0"
-                  >
-                    <SelectValue className="truncate" />
-                  </SelectTrigger>
-                  <SelectContent alignItemWithTrigger={false} align="start">
-                    <SelectGroup>
-                      {providerProtocols.map((each) => (
-                        <SelectItem
-                          key={each}
-                          value={each}
-                        >
-                          {t(providerProtocolLabelKeys[each])}
-                        </SelectItem>
-                      ))}
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
-              </Field>
-              <FormInput
-                id="provider-base-url"
-                label={t("settings.providerEditor.baseURL")}
-                value={draft.baseURL}
-                required
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="https://api.openai.com/v1"
-                onChange={(event) => change({ baseURL: event.target.value })}
-              />
-              <SecretInput
-                id="provider-api-key"
-                label={t("settings.providerEditor.apiKey")}
-                value={draft.apiKey}
-                onChange={(apiKey) => change({ apiKey })}
-              />
-            </FieldGroup>
-            <Collapsible
-              defaultOpen={Object.values(saved.endpoints ?? {}).some(Boolean)}
-              className="flex min-w-0 flex-col"
-            >
-              <CollapsibleTrigger
-                render={
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    className="self-start text-ui"
+                  <SettingsRow
+                    title={t("settings.providerEditor.catalog")}
+                    disabled={
+                      catalog.isPending || !catalog.data?.providers.length
+                    }
+                    select={{
+                      value: catalogProviderID || null,
+                      placeholder: t(
+                        "settings.providerEditor.catalogPlaceholder"
+                      ),
+                      choices: [...(catalog.data?.providers ?? [])]
+                        .sort((a, b) => a.name.localeCompare(b.name))
+                        .map((item) => ({ value: item.id, label: item.name })),
+                      onValueChange: (value) =>
+                        chooseCatalogProvider(value ?? ""),
+                    }}
                   />
-                }
-              >
-                <ChevronDownIcon data-icon="inline-start" />
-                {t("settings.providerEditor.endpoints")}
-              </CollapsibleTrigger>
-              <CollapsibleContent
-                className="process-disclosure-panel"
-                render={(props, state) => (
-                  <div
-                    {...props}
-                    inert={!state.open}
-                    aria-hidden={!state.open || undefined}
+                </SettingsSection>
+              )}
+              <SettingsSection title={t("settings.providerEditor.connection")}>
+                {isCreating && (
+                  <SettingsRow
+                    title={t("settings.providerEditor.id")}
+                    error={idError}
+                    input={{
+                      value: draft.id,
+                      required: true,
+                      autoComplete: "off",
+                      spellCheck: false,
+                      placeholder: t("settings.providerEditor.idPlaceholder"),
+                      onChange: (e) => change({ id: e.target.value }),
+                    }}
                   />
                 )}
-              >
-                <FieldGroup className="process-disclosure-content grid min-w-0 gap-3 pt-3 sm:grid-cols-2">
-                  {providerProtocols.map((protocol) => (
-                    <FormInput
-                      key={protocol}
-                      id={"provider-endpoint-" + protocol}
-                      label={t(providerProtocolLabelKeys[protocol])}
-                      value={draft.endpoints[protocol] ?? ""}
-                      type="url"
-                      placeholder={
-                        draft.baseURL || "https://api.example.com/v1"
+                <SettingsRow
+                  title={t("settings.providerEditor.protocol")}
+                  select={{
+                    value: draft.protocol,
+                    choices: protocolChoices,
+                    onValueChange: (value) => {
+                      if (value) change({ protocol: value })
+                    },
+                  }}
+                />
+                <SettingsRow
+                  title={t("settings.providerEditor.baseURL")}
+                  input={{
+                    value: draft.baseURL,
+                    required: true,
+                    autoComplete: "off",
+                    spellCheck: false,
+                    placeholder: "https://api.openai.com/v1",
+                    onChange: (e) => change({ baseURL: e.target.value }),
+                  }}
+                />
+                <SettingsRow
+                  title={t("settings.providerEditor.apiKey")}
+                  input={{
+                    type: revealed ? "text" : "password",
+                    value: draft.apiKey,
+                    placeholder: t("settings.providerEditor.noDefault"),
+                    autoComplete: "off",
+                    onChange: (e) => change({ apiKey: e.target.value }),
+                  }}
+                  trailing={
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      type="button"
+                      aria-label={t(
+                        revealed
+                          ? "common.actions.hide"
+                          : "common.actions.reveal"
+                      )}
+                      aria-pressed={revealed}
+                      onClick={() => setRevealed(!revealed)}
+                    >
+                      {revealed ? <EyeOffIcon /> : <EyeIcon />}
+                    </Button>
+                  }
+                />
+              </SettingsSection>
+              <SettingsSection title={t("settings.providerEditor.models")}>
+                {draft.models.map((id) => {
+                  const alias = draft.modelAliases[id] || id
+                  const upstream = draft.modelConfigs[id]?.upstream_model
+                  return (
+                    <SettingsRow
+                      key={id}
+                      title={alias}
+                      description={
+                        upstream && upstream !== alias ? upstream : undefined
                       }
-                      onChange={(event) =>
-                        change({
-                          endpoints: {
-                            ...draft.endpoints,
-                            [protocol]: event.target.value,
-                          },
-                        })
+                      open={{ to: sectionPath("model", id) }}
+                      trailing={
+                        Object.hasOwn(modelIssues, id) ? (
+                          <span className="color-destructive">
+                            {t("common.errors.invalidParams")}
+                          </span>
+                        ) : (defaultModelID || savedDefaultModelID) === id ? (
+                          t("settings.providers.defaultBadge")
+                        ) : undefined
                       }
                     />
-                  ))}
-                </FieldGroup>
-              </CollapsibleContent>
-            </Collapsible>
-            <Collapsible
-              defaultOpen={Object.keys(saved.headers ?? {}).length > 0}
-              className="flex min-w-0 flex-col"
-            >
-              <CollapsibleTrigger
-                render={
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    className="self-start text-ui"
-                  />
-                }
-              >
-                <ChevronDownIcon data-icon="inline-start" />
-                {t("settings.providerEditor.headers")}
-              </CollapsibleTrigger>
-              <CollapsibleContent
-                className="process-disclosure-panel"
-                render={(props, state) => (
-                  <div
-                    {...props}
-                    inert={!state.open}
-                    aria-hidden={!state.open || undefined}
-                  />
-                )}
-              >
-                <FieldGroup className="process-disclosure-content min-w-0 gap-3 pt-3">
-                  <KeyValueRows
-                    rows={draft.headers}
-                    onChange={(headers) => change({ headers })}
-                    nameLabel={t("settings.providerEditor.headerName")}
-                    valueLabel={t("settings.providerEditor.headerValue")}
-                    addLabel={t("settings.providerEditor.addHeader")}
-                    removeLabel={t("settings.providerEditor.removeHeader")}
-                  />
-                  <p className="text-caption wrap-anywhere color-muted">
-                    {t("settings.providerEditor.headersHint")}
-                  </p>
-                </FieldGroup>
-              </CollapsibleContent>
-            </Collapsible>
-          </ConfigurationLayout>
-          <ConfigurationLayout
-            title={t("settings.providerEditor.models")}
-            summary={t("settings.providers.modelCount", {
-              count: draft.models.length,
-            })}
-          >
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <Input
-                aria-label={t("settings.providerEditor.modelIDs")}
-                placeholder={t("settings.providerEditor.modelIDsPlaceholder")}
-                className="min-w-48 flex-1 text-ui"
-                value={manualModelText}
-                autoComplete="off"
-                spellCheck={false}
-                onChange={(event) => setManualModelText(event.target.value)}
-                onKeyDown={(event) => {
-                  // 回车加进列表，不提交整个表单
-                  if (event.key !== "Enter" || event.nativeEvent.isComposing)
-                    return
-                  event.preventDefault()
-                  addTypedModels()
-                }}
-              />
-              <Button
-                className="text-ui"
-                type="button"
-                variant="outline"
-                disabled={!manualModelText.trim()}
-                onClick={addTypedModels}
-              >
-                <PlusIcon data-icon="inline-start" />
-                {t("settings.providerEditor.addModels")}
-              </Button>
-              <Button
-                className="text-ui"
-                type="button"
-                variant="outline"
-                disabled={!draft.baseURL.trim() || !isConnected}
-                onClick={() => openModelSource("upstream")}
-              >
-                <DownloadIcon data-icon="inline-start" />
-                {t("settings.providerEditor.fetchModels")}
-              </Button>
-              {catalogProviderID && (
-                <Button
-                  className="text-ui"
-                  type="button"
-                  variant="outline"
-                  onClick={() => openModelSource("catalog")}
-                >
-                  <LibraryIcon data-icon="inline-start" />
-                  {t("settings.providerEditor.catalogModels")}
-                </Button>
-              )}
-            </div>
-            {draft.models.length > 0 && (
-              <RowList>
-                {draft.models.map((modelID) => {
-                  const config = draft.modelConfigs[modelID]
-                  const alias = draft.modelAliases[modelID]
-                  const capacity = parseNumberUnit(config.context_window)
-                  const contextWindow = capacity.ok
-                    ? capacity.value || defaults.context_window
-                    : undefined
-                  const expanded = expandedModelID === modelID
-                  return (
-                    <Collapsible
-                      key={modelID}
-                      render={<li />}
-                      open={expanded}
-                      onOpenChange={(open) =>
-                        setExpandedModelID(open ? modelID : undefined)
-                      }
-                      className="flex min-w-0 flex-col text-table"
-                    >
-                      <div className="flex min-h-8 min-w-0 items-center gap-2 p-2">
-                        <OverflowTooltip
-                          render={<span className="min-w-0 truncate" />}
-                        >
-                          {alias || modelID}
-                        </OverflowTooltip>
-                        {config.display_name && (
-                          <OverflowTooltip
-                            render={
-                              <span className="min-w-0 truncate color-muted max-sm:hidden" />
-                            }
-                          >
-                            {config.display_name}
-                          </OverflowTooltip>
-                        )}
-                        <span className="ml-auto flex shrink-0 items-center gap-2">
-                          {(defaultModelID ||
-                            (defaultProviderID === saved.id
-                              ? defaultProviderModelID
-                              : "")) === modelID && (
-                            <Badge variant="outline" className="text-caption">
-                              {t("settings.providers.defaultBadge")}
-                            </Badge>
-                          )}
-                          {contextWindow !== undefined && (
-                            <TokenNumberValue
-                              value={contextWindow}
-                              className="color-muted"
-                            />
-                          )}
-                          <Tooltip>
-                            <TooltipTrigger
-                              render={
-                                <CollapsibleTrigger
-                                  render={
-                                    <Button variant="ghost" size="icon-sm" />
-                                  }
-                                  className="text-ui"
-                                  type="button"
-                                  aria-label={t(
-                                    "settings.providerEditor.editModel",
-                                    {
-                                      name: alias || modelID,
-                                    }
-                                  )}
-                                  aria-expanded={expanded}
-                                  aria-controls={"model-fields-" + modelID}
-                                />
-                              }
-                            >
-                              <PencilIcon />
-                            </TooltipTrigger>
-                            <TooltipContent className="text-caption">
-                              {t("settings.providerEditor.editModel", {
-                                name: alias || modelID,
-                              })}
-                            </TooltipContent>
-                          </Tooltip>
-                          <Tooltip>
-                            <TooltipTrigger
-                              render={
-                                <Button
-                                  className="text-ui"
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon-sm"
-                                  aria-label={t(
-                                    "settings.providerEditor.removeModel",
-                                    { name: alias || modelID }
-                                  )}
-                                  onClick={() => removeModel(modelID)}
-                                />
-                              }
-                            >
-                              <XIcon />
-                            </TooltipTrigger>
-                            <TooltipContent className="text-caption">
-                              {t("settings.providerEditor.removeModel", {
-                                name: alias || modelID,
-                              })}
-                            </TooltipContent>
-                          </Tooltip>
-                        </span>
-                      </div>
-                      <CollapsibleContent
-                        id={"model-fields-" + modelID}
-                        className="process-disclosure-panel min-w-0"
-                        inert={!expanded}
-                        aria-hidden={!expanded || undefined}
-                      >
-                        <div className="process-disclosure-content min-w-0 border-t bg-muted/20 p-3">
-                          <ProviderModelFields
-                            modelID={modelID}
-                            alias={alias}
-                            model={config}
-                            defaults={defaults}
-                            providerProtocol={draft.protocol}
-                            issues={modelIssues[modelID] ?? {}}
-                            onAliasChange={(value) =>
-                              change(
-                                changeProviderModelAlias(draft, modelID, value)
-                              )
-                            }
-                            onChange={(patch) =>
-                              change({
-                                modelConfigs: {
-                                  ...draft.modelConfigs,
-                                  [modelID]: { ...config, ...patch },
-                                },
-                              })
-                            }
-                          />
-                        </div>
-                      </CollapsibleContent>
-                    </Collapsible>
                   )
                 })}
-              </RowList>
-            )}
-            {hasSubmitted && draft.models.length === 0 && (
-              <FieldError className="text-caption">
-                {t("settings.providerEditor.modelsRequired")}
-              </FieldError>
-            )}
-            <Field data-invalid={isDefaultModelRemoved}>
-              <FieldLabel className="text-ui" htmlFor="provider-default-model">
-                {t("settings.providers.defaultModel")}
-              </FieldLabel>
-              <Select
-                value={defaultModelID || savedDefaultModelID || null}
-                onValueChange={(next: string | null) =>
-                  setDefaultModelID(
-                    next === savedDefaultModelID ? "" : (next ?? "")
-                  )
-                }
-                items={defaultModelOptions}
-              >
-                <SelectTrigger
-                  id="provider-default-model"
-                  className="w-full max-w-96 min-w-0"
-                  aria-invalid={isDefaultModelRemoved || undefined}
+                <SettingsRow
+                  title={labels["add-model"]}
+                  open={{ to: sectionPath("add-model") }}
+                />
+                <SettingsRow
+                  title={t("settings.providers.defaultModel")}
+                  error={
+                    hasSubmitted && !draft.models.length
+                      ? t("settings.providerEditor.modelsRequired")
+                      : isDefaultModelRemoved
+                        ? t("settings.providerEditor.defaultModelRemoved", {
+                            model: defaultModel,
+                          })
+                        : undefined
+                  }
+                  select={{
+                    choices: defaultModelChoices,
+                    value: defaultModelID || savedDefaultModelID || null,
+                    onValueChange: (value) => {
+                      setSavedStatus("")
+                      setDefaultModelID(
+                        value === savedDefaultModelID ? "" : (value ?? "")
+                      )
+                    },
+                  }}
+                />
+              </SettingsSection>
+              <SettingsSection title={t("settings.advanced")}>
+                <SettingsRow
+                  title={labels.endpoints}
+                  trailing={countLabel(
+                    Object.values(draft.endpoints).filter((value) =>
+                      value.trim()
+                    ).length
+                  )}
+                  open={{ to: sectionPath("endpoints") }}
+                />
+                <SettingsRow
+                  title={labels.headers}
+                  trailing={countLabel(
+                    draft.headers.filter(({ name }) => name.trim()).length
+                  )}
+                  open={{ to: sectionPath("headers") }}
+                />
+              </SettingsSection>
+              {!isCreating && (
+                <SettingsSection
+                  footer={
+                    dirty
+                      ? t("settings.providerEditor.dirtyActions")
+                      : undefined
+                  }
                 >
-                  <OverflowTooltip
-                    data-slot="select-value"
-                    render={<SelectValue className="truncate" />}
+                  <SettingsRow
+                    title={t("settings.providerEditor.delete")}
+                    disabled={save.isPending || dirty || !isConnected}
+                    action={{
+                      danger: true,
+                      onClick: () => {
+                        remove.reset()
+                        setIsDeleteOpen(true)
+                      },
+                    }}
                   />
-                </SelectTrigger>
-                <SelectContent alignItemWithTrigger={false} align="start">
-                  <SelectGroup>
-                    {defaultModelOptions.map((option) => (
-                      <SelectItem
-                        key={option.value ?? "__default"}
-                        value={option.value}
-                        className="[&>span:first-child]:min-w-0 [&>span:first-child]:shrink"
-                      >
-                        <OverflowTooltip
-                          render={<span className="min-w-0 truncate" />}
-                        >
-                          {option.label}
-                        </OverflowTooltip>
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-              {isDefaultModelRemoved && (
-                <FieldError className="text-caption">
-                  {t("settings.providerEditor.defaultModelRemoved", {
-                    model: defaultModel,
-                  })}
-                </FieldError>
+                </SettingsSection>
               )}
-            </Field>
-          </ConfigurationLayout>
+            </>
+          )}
+          {subpage === "endpoints" && (
+            <SettingsSection>
+              {protocolChoices.map(({ value, label }) => (
+                <SettingsRow
+                  key={value}
+                  title={label}
+                  input={{
+                    type: "url",
+                    value: draft.endpoints[value] ?? "",
+                    placeholder: draft.baseURL || "https://api.example.com/v1",
+                    onChange: (e) =>
+                      change({
+                        endpoints: {
+                          ...draft.endpoints,
+                          [value]: e.target.value,
+                        },
+                      }),
+                  }}
+                />
+              ))}
+            </SettingsSection>
+          )}
+          {subpage === "headers" && (
+            <SettingsSection footer={t("settings.providerEditor.headersHint")}>
+              <KeyValueRows
+                rows={draft.headers}
+                onChange={(headers) => change({ headers })}
+                nameLabel={t("settings.providerEditor.headerName")}
+                valueLabel={t("settings.providerEditor.headerValue")}
+                addLabel={t("settings.providerEditor.addHeader")}
+                removeLabel={t("settings.providerEditor.removeHeader")}
+              />
+            </SettingsSection>
+          )}
+          {subpage === "model" && (
+            <>
+              <ProviderModelFields
+                alias={draft.modelAliases[modelID]}
+                model={draft.modelConfigs[modelID]}
+                defaults={defaults}
+                providerProtocol={draft.protocol}
+                issues={modelIssues[modelID] ?? {}}
+                onAliasChange={(value) =>
+                  change(changeProviderModelAlias(draft, modelID, value))
+                }
+                onChange={(patch) =>
+                  change({
+                    modelConfigs: {
+                      ...draft.modelConfigs,
+                      [modelID]: { ...draft.modelConfigs[modelID], ...patch },
+                    },
+                  })
+                }
+              />
+              <SettingsSection>
+                <SettingsRow
+                  title={t("settings.providerEditor.removeModel")}
+                  action={{ danger: true, onClick: () => removeModel(modelID) }}
+                />
+              </SettingsSection>
+            </>
+          )}
+          {subpage === "add-model" && (
+            <>
+              <SettingsSection
+                title={t("settings.providerEditor.manualModels")}
+              >
+                <SettingsRow
+                  title={t("settings.providerEditor.modelIDs")}
+                  input={{
+                    value: manualModelText,
+                    placeholder: t(
+                      "settings.providerEditor.modelIDsPlaceholder"
+                    ),
+                    onChange: (event) => setManualModelText(event.target.value),
+                    onKeyDown: (event) => {
+                      if (
+                        event.key === "Enter" &&
+                        !event.nativeEvent.isComposing
+                      ) {
+                        event.preventDefault()
+                        addTypedModels()
+                      }
+                    },
+                  }}
+                  trailing={
+                    <SettingsAddButton
+                      disabled={!manualModelText.trim()}
+                      onClick={addTypedModels}
+                    />
+                  }
+                />
+              </SettingsSection>
+              <SettingsSection
+                title={t("settings.providerEditor.fetchFromService")}
+              >
+                <SettingsRow
+                  title={t("settings.providerEditor.fetchModels")}
+                  disabled={
+                    !draft.baseURL.trim() ||
+                    !isConnected ||
+                    fetchModels.isPending
+                  }
+                  action={{
+                    onClick: () => fetchModels.mutate(connectionConfig()),
+                  }}
+                />
+                {fetchModels.isPending && (
+                  <SettingsRow title={t("settings.fetchModels.loading")} />
+                )}
+                {fetchModels.error && (
+                  <SettingsRow
+                    body={
+                      <RequestError
+                        error={fetchModels.error}
+                        onRetry={() => fetchModels.mutate(connectionConfig())}
+                      />
+                    }
+                  />
+                )}
+                {fetchModels.data && (
+                  <FetchedModelChoices
+                    models={fetchModels.data.models ?? {}}
+                    configuredModelIDs={draft.models}
+                    onToggle={(ids, checked) =>
+                      toggleModels(fetchModels.data?.models ?? {}, ids, checked)
+                    }
+                  />
+                )}
+              </SettingsSection>
+              {knownCatalogID && (
+                <SettingsSection
+                  title={t("settings.providerEditor.catalogModels")}
+                >
+                  {catalogModels.isPending && (
+                    <SettingsRow title={t("settings.fetchModels.loading")} />
+                  )}
+                  {catalogModels.error &&
+                    shouldShowLoadError(catalogModels.error) && (
+                      <SettingsRow
+                        body={
+                          <RequestError
+                            error={catalogModels.error}
+                            onRetry={() => void catalogModels.refetch()}
+                          />
+                        }
+                      />
+                    )}
+                  {catalogModels.data && (
+                    <FetchedModelChoices
+                      models={catalogModels.data.models ?? {}}
+                      configuredModelIDs={draft.models}
+                      onToggle={(ids, checked) =>
+                        toggleModels(
+                          catalogModels.data?.models ?? {},
+                          ids,
+                          checked
+                        )
+                      }
+                    />
+                  )}
+                </SettingsSection>
+              )}
+            </>
+          )}
         </fieldset>
       </form>
-      {!isCreating && (
-        <DangerZone
-          actionLabel={t("settings.providerEditor.delete")}
-          disabled={save.isPending || edit.dirty || !isConnected}
-          disabledReason={
-            !isConnected
-              ? t("common.errors.connectionLost")
-              : edit.dirty
-                ? t("settings.providerEditor.dirtyActions")
-                : undefined
-          }
-          onAction={() => {
-            remove.reset()
-            setIsDeleteOpen(true)
-          }}
-        />
-      )}
       <ConfigurationChangeDialog
         open={isDeleteOpen}
         onOpenChange={setIsDeleteOpen}
@@ -836,77 +812,29 @@ export function ProviderEditor({
         description={t("settings.providerEditor.deleteConfirmDescription", {
           name: saved.id,
         })}
-        preview={remove.isError && <RequestError error={remove.error} />}
+        preview={remove.isError && providerWriteError(remove.error)}
         confirmLabel={t("settings.providerEditor.delete")}
         destructive
         pending={remove.isPending}
         confirmDisabled={!isConnected}
         onConfirm={() => {
-          if (connection.$state.get() !== "connected") return
-          remove.mutate(saved.id, {
-            onSuccess: () => {
-              notifySuccess(
-                t("settings.providerEditor.deleted", { name: saved.id })
-              )
-              setIsDeleteOpen(false)
-              void navigate(listPath)
-            },
-          })
+          if (isConnected)
+            remove.mutate(saved.id, {
+              onSuccess: () => {
+                notifySuccess(
+                  t("settings.providerEditor.deleted", { name: saved.id })
+                )
+                void navigate(listPath, { replace: true })
+              },
+            })
         }}
       />
-      <FetchModelsDialog
-        open={!!modelSource}
-        title={t(
-          modelSource === "catalog"
-            ? "settings.fetchModels.catalogTitle"
-            : "settings.fetchModels.title"
-        )}
-        models={
-          modelSource === "catalog"
-            ? catalogModels.data && (catalogModels.data.models ?? {})
-            : fetchModels.data && (fetchModels.data.models ?? {})
-        }
-        error={
-          modelSource === "catalog" ? catalogModels.error : fetchModels.error
-        }
-        shouldShowError={
-          modelSource === "catalog" ? shouldShowLoadError : undefined
-        }
-        configuredModelIDs={draft.models}
-        onRetry={() => {
-          if (connection.$state.get() !== "connected") return
-          if (modelSource === "catalog") void catalogModels.refetch()
-          else fetchModels.mutate(connectionConfig())
-        }}
-        onConfirm={(selectedModelIDs) => {
-          const fetched =
-            (modelSource === "catalog"
-              ? catalogModels.data?.models
-              : fetchModels.data?.models) ?? {}
-          const next = applyFetchedModelSelection(
-            draft,
-            fetched,
-            selectedModelIDs
-          )
-          change(next)
-          if (expandedModelID && !next.models.includes(expandedModelID))
-            setExpandedModelID(undefined)
-          // 选作默认的模型被取消勾选时，恢复已保存的默认模型。
-          if (defaultModelID && !next.models.includes(defaultModelID))
-            setDefaultModelID("")
-          setModelSource(undefined)
-        }}
-        onOpenChange={(open) => {
-          if (!open) setModelSource(undefined)
-        }}
-      />
-    </div>
+    </PageLayout>
   )
 }
 
 // 展示单个模型的全部字段，修改直接写入整页草稿。
 function ProviderModelFields({
-  modelID,
   alias,
   model,
   defaults,
@@ -915,7 +843,6 @@ function ProviderModelFields({
   onAliasChange,
   onChange,
 }: {
-  modelID: string
   alias: string
   model: ProviderModelDraft
   defaults: ModelDefaults
@@ -926,7 +853,6 @@ function ProviderModelFields({
 }) {
   // 1. 从字段本身读取继承模式与有效值。
   const { t } = useTranslation()
-  const id = "model-" + modelID + "-"
   const inherited = (value: string) =>
     t("settings.providerEditor.inherited", { value })
   const reasoning = getProviderModelReasoning(model, defaults)
@@ -939,8 +865,11 @@ function ProviderModelFields({
     duplicate: "settings.providerEditor.aliasDuplicate",
   } as const
   const aliasError = issues.alias ? t(aliasErrorKeys[issues.alias]) : undefined
-  const modeOptions = [
-    { value: "inherit", label: t("settings.providerEditor.inherit") },
+  const modeOptions = (value: string | undefined) => [
+    {
+      value: "inherit",
+      label: value ? inherited(value) : t("settings.providerEditor.inherit"),
+    },
     { value: "custom", label: t("settings.providerEditor.custom") },
   ]
   const inputLabels = {
@@ -976,110 +905,104 @@ function ProviderModelFields({
     unsafe: "numberUnitInput.errors.unsafe",
   } as const
 
-  // 2. 基本、容量、推理和列表字段按两列展示，窄屏自动变为一列。
+  const protocolChoices = [
+    { value: null, label: inherited(protocolLabel) },
+    ...providerProtocols.map((value) => ({
+      value,
+      label: t(providerProtocolLabelKeys[value]),
+    })),
+  ]
+  const effortChoices = [
+    {
+      value: null,
+      label: t("settings.providerEditor.automatic", {
+        value: reasoning.automatic || t("settings.providerEditor.none"),
+      }),
+    },
+    ...reasoning.efforts.map((value) => ({ value, label: value })),
+    ...(issues.default_reasoning_effort && model.default_reasoning_effort
+      ? [
+          {
+            value: model.default_reasoning_effort,
+            label: model.default_reasoning_effort,
+          },
+        ]
+      : []),
+  ]
   return (
-    <FieldGroup className="min-w-0 gap-4">
-      <FieldSet className="min-w-0 gap-3">
-        <FieldLegend className="text-section">
-          {t("settings.providerEditor.basic")}
-        </FieldLegend>
-        <FieldGroup className="grid min-w-0 gap-3 sm:grid-cols-2">
-          <FormInput
-            id={id + "alias"}
-            label={t("settings.providerEditor.alias")}
-            value={alias}
-            error={aliasError}
-            required
-            autoComplete="off"
-            spellCheck={false}
-            onChange={(event) => onAliasChange(event.target.value)}
+    <>
+      <SettingsSection title={t("settings.providerEditor.basic")}>
+        <SettingsRow
+          title={t("settings.providerEditor.alias")}
+          error={aliasError}
+          input={{
+            value: alias,
+            required: true,
+            onChange: (e) => onAliasChange(e.target.value),
+          }}
+        />
+        <SettingsRow
+          title={t("settings.providerEditor.upstreamID")}
+          input={{
+            value: model.upstream_model ?? "",
+            placeholder: alias,
+            onChange: (e) => onChange({ upstream_model: e.target.value }),
+          }}
+        />
+        <SettingsRow
+          title={t("settings.providerEditor.displayName")}
+          input={{
+            value: model.display_name ?? "",
+            placeholder: alias,
+            onChange: (e) => onChange({ display_name: e.target.value }),
+          }}
+        />
+        <SettingsRow
+          title={t("settings.providerEditor.description")}
+          input={{
+            value: model.description ?? "",
+            onChange: (e) => onChange({ description: e.target.value }),
+          }}
+        />
+        <SettingsRow
+          title={t("settings.providerEditor.protocol")}
+          select={{
+            value: model.protocol || null,
+            choices: protocolChoices,
+            onValueChange: (value) =>
+              onChange({ protocol: value ?? undefined }),
+          }}
+        />
+      </SettingsSection>
+      <SettingsSection title={t("settings.providerEditor.capacity")}>
+        {(["context_window", "max_output_tokens"] as const).map((field) => (
+          <SettingsRow
+            key={field}
+            title={t(
+              field === "context_window"
+                ? "settings.providerEditor.contextWindow"
+                : "settings.providerEditor.maxOutputTokens"
+            )}
+            error={issues[field] && t(numberErrorKeys[issues[field]])}
+            input={{
+              value: model[field],
+              placeholder: inherited(formatNumberUnit(defaults[field])),
+              onChange: (e) => onChange({ [field]: e.target.value }),
+            }}
           />
-          <FormInput
-            id={id + "upstream"}
-            label={t("settings.providerEditor.upstreamID")}
-            value={model.upstream_model ?? ""}
-            placeholder={alias}
-            autoComplete="off"
-            spellCheck={false}
-            onChange={(event) =>
-              onChange({ upstream_model: event.target.value })
-            }
-          />
-          <FormInput
-            id={id + "display"}
-            label={t("settings.providerEditor.displayName")}
-            value={model.display_name ?? ""}
-            placeholder={alias}
-            onChange={(event) => onChange({ display_name: event.target.value })}
-          />
-          <FormInput
-            id={id + "description"}
-            label={t("settings.providerEditor.description")}
-            value={model.description ?? ""}
-            onChange={(event) => onChange({ description: event.target.value })}
-          />
-          <ProviderFieldSelect
-            id={id + "protocol"}
-            label={t("settings.providerEditor.protocol")}
-            value={model.protocol || null}
-            options={[
-              { value: null, label: inherited(protocolLabel) },
-              ...providerProtocols.map((protocol) => ({
-                value: protocol,
-                label: t(providerProtocolLabelKeys[protocol]),
-              })),
-            ]}
-            onChange={(value) => onChange({ protocol: value ?? undefined })}
-          />
-        </FieldGroup>
-      </FieldSet>
-      <FieldSet className="min-w-0 gap-3">
-        <FieldLegend className="text-section">
-          {t("settings.providerEditor.capacity")}
-        </FieldLegend>
-        <FieldGroup className="grid min-w-0 gap-3 sm:grid-cols-2">
-          {(["context_window", "max_output_tokens"] as const).map((field) => (
-            <Field key={field} data-invalid={!!issues[field]}>
-              <FieldLabel className="text-ui" htmlFor={id + field}>
-                {t(
-                  field === "context_window"
-                    ? "settings.providerEditor.contextWindow"
-                    : "settings.providerEditor.maxOutputTokens"
-                )}
-              </FieldLabel>
-              <NumberUnitInput
-                id={id + field}
-                value={model[field]}
-                error={issues[field]}
-                aria-invalid={!!issues[field]}
-                placeholder={inherited(formatNumberUnit(defaults[field]))}
-                onChange={(value) => onChange({ [field]: value })}
-              />
-              {issues[field] && (
-                <FieldError className="text-caption">
-                  {t(numberErrorKeys[issues[field]])}
-                </FieldError>
-              )}
-            </Field>
-          ))}
-        </FieldGroup>
-      </FieldSet>
-      <FieldSet className="min-w-0 gap-3">
-        <FieldLegend className="text-section">
-          {t("settings.providerEditor.reasoning")}
-        </FieldLegend>
-        <FieldGroup className="grid min-w-0 gap-3 sm:grid-cols-2">
-          <ProviderFieldSelect
-            id={id + "thinking"}
-            label={t("settings.providerEditor.thinking")}
-            value={
+        ))}
+      </SettingsSection>
+      <SettingsSection title={t("settings.providerEditor.reasoning")}>
+        <SettingsRow
+          title={t("settings.providerEditor.thinking")}
+          select={{
+            value:
               model.thinking === undefined
                 ? null
                 : model.thinking
                   ? "on"
-                  : "off"
-            }
-            options={[
+                  : "off",
+            choices: [
               {
                 value: null,
                 label: inherited(
@@ -1092,238 +1015,188 @@ function ProviderModelFields({
               },
               { value: "on", label: t("settings.providerEditor.on") },
               { value: "off", label: t("settings.providerEditor.off") },
-            ]}
-            onChange={(value) =>
+            ],
+            onValueChange: (value) =>
               onChange({
                 thinking: value === null ? undefined : value === "on",
-              })
-            }
-          />
-          <ProviderFieldSelect
-            id={id + "effort-mode"}
-            label={t("settings.providerEditor.reasoningEfforts")}
-            value={model.reasoning_efforts === undefined ? "inherit" : "custom"}
-            options={modeOptions}
-            onChange={(value) =>
+              }),
+          }}
+        />
+        <SettingsRow
+          title={t("settings.providerEditor.reasoningEfforts")}
+          select={{
+            value: model.reasoning_efforts === undefined ? "inherit" : "custom",
+            choices: modeOptions(
+              defaults.reasoning_efforts?.join(", ") ||
+                (defaults.reasoning_efforts
+                  ? t("settings.providerEditor.none")
+                  : undefined)
+            ),
+            onValueChange: (value) =>
               onChange({
                 reasoning_efforts:
-                  value === "inherit"
-                    ? undefined
-                    : (defaults.reasoning_efforts ?? []).join(", "),
-              })
-            }
-          />
-          <FormInput
-            id={id + "efforts"}
-            label={t("settings.providerEditor.effortValues")}
-            disabled={model.reasoning_efforts === undefined}
-            value={
-              model.reasoning_efforts ??
-              (defaults.reasoning_efforts ?? []).join(", ")
-            }
-            placeholder={t("settings.providerEditor.emptyList")}
+                  value === "custom"
+                    ? (defaults.reasoning_efforts ?? []).join(", ")
+                    : undefined,
+              }),
+          }}
+        />
+        {model.reasoning_efforts !== undefined && (
+          <SettingsRow
+            title={t("settings.providerEditor.effortValues")}
             error={effortError}
-            onChange={(event) =>
-              onChange({ reasoning_efforts: event.target.value })
-            }
+            input={{
+              value: model.reasoning_efforts,
+              placeholder: t("settings.providerEditor.emptyList"),
+              onChange: (e) => onChange({ reasoning_efforts: e.target.value }),
+            }}
           />
-          <ProviderFieldSelect
-            id={id + "default-effort"}
-            label={t("settings.providerEditor.defaultEffort")}
-            value={model.default_reasoning_effort || null}
-            error={
-              issues.default_reasoning_effort
-                ? t("settings.providerEditor.effortUnavailable")
-                : undefined
-            }
-            options={[
-              {
-                value: null,
-                label: t("settings.providerEditor.automatic", {
-                  value:
-                    reasoning.automatic || t("settings.providerEditor.none"),
-                }),
-              },
-              ...reasoning.efforts.map((effort) => ({
-                value: effort,
-                label: effort,
-              })),
-              ...(issues.default_reasoning_effort
-                ? [
-                    {
-                      value: model.default_reasoning_effort!,
-                      label: model.default_reasoning_effort!,
+        )}
+        <SettingsRow
+          title={t("settings.providerEditor.defaultEffort")}
+          error={
+            issues.default_reasoning_effort
+              ? t("settings.providerEditor.effortUnavailable")
+              : undefined
+          }
+          select={{
+            value: model.default_reasoning_effort || null,
+            choices: effortChoices,
+            onValueChange: (value) =>
+              onChange({ default_reasoning_effort: value ?? undefined }),
+          }}
+        />
+      </SettingsSection>
+      <SettingsSection
+        title={t("settings.providerEditor.inputCapabilities")}
+        footer={
+          model.capabilities?.input?.length === 0
+            ? t("settings.providerEditor.textFallback")
+            : undefined
+        }
+      >
+        <SettingsRow
+          title={t("settings.providerEditor.inputMode")}
+          select={{
+            value:
+              model.capabilities?.input === undefined ? "inherit" : "custom",
+            choices: modeOptions(
+              (defaults.capabilities.input?.length
+                ? defaults.capabilities.input
+                : (["text"] as const)
+              )
+                .map((input) => {
+                  const key = inputLabels[input as keyof typeof inputLabels]
+                  return key ? t(key) : input
+                })
+                .join(", ")
+            ),
+            onValueChange: (value) =>
+              onChange({
+                capabilities: {
+                  ...model.capabilities,
+                  input:
+                    value === "custom"
+                      ? [...(defaults.capabilities.input ?? ["text"])]
+                      : undefined,
+                },
+              }),
+          }}
+        />
+        {model.capabilities?.input !== undefined && (
+          <SettingsRow
+            body={
+              <ToggleGroup
+                variant="outline"
+                className="settings-tags"
+                multiple
+                value={inputs}
+                aria-label={t("settings.providerEditor.inputMode")}
+                onValueChange={(values) =>
+                  onChange({
+                    capabilities: {
+                      ...model.capabilities,
+                      input: values as typeof inputs,
                     },
-                  ]
-                : []),
-            ]}
-            onChange={(value) =>
-              onChange({ default_reasoning_effort: value ?? undefined })
+                  })
+                }
+              >
+                {(Object.keys(inputLabels) as (keyof typeof inputLabels)[]).map(
+                  (value) => (
+                    <ToggleGroupItem key={value} value={value}>
+                      <CheckIcon
+                        data-icon="inline-start"
+                        className={
+                          inputs.includes(value) ? undefined : "invisible"
+                        }
+                        aria-hidden
+                      />
+                      {t(inputLabels[value])}
+                    </ToggleGroupItem>
+                  )
+                )}
+              </ToggleGroup>
             }
           />
-        </FieldGroup>
-      </FieldSet>
-      <FieldSet className="min-w-0 gap-3">
-        <FieldLegend className="text-section">
-          {t("settings.providerEditor.inputCapabilities")}
-        </FieldLegend>
-        <ProviderFieldSelect
-          id={id + "input-mode"}
-          label={t("settings.providerEditor.inputMode")}
-          value={model.capabilities?.input === undefined ? "inherit" : "custom"}
-          options={modeOptions}
-          onChange={(value) =>
-            onChange({
-              capabilities: {
-                ...model.capabilities,
-                input:
-                  value === "inherit"
-                    ? undefined
-                    : [...(defaults.capabilities.input ?? ["text"])],
-              },
-            })
-          }
-        />
-        <FieldGroup className="flex flex-row flex-wrap gap-4">
-          {(Object.keys(inputLabels) as (keyof typeof inputLabels)[]).map(
-            (input) => (
-              <Field
-                key={input}
-                orientation="horizontal"
-                className="w-auto"
-                data-disabled={model.capabilities?.input === undefined}
-              >
-                <Checkbox
-                  id={id + "input-" + input}
-                  checked={inputs.includes(input)}
-                  disabled={model.capabilities?.input === undefined}
-                  onCheckedChange={(checked) =>
-                    onChange({
-                      capabilities: {
-                        ...model.capabilities,
-                        input: checked
-                          ? [...inputs, input]
-                          : inputs.filter((value) => value !== input),
-                      },
-                    })
-                  }
-                />
-                <FieldLabel className="text-ui" htmlFor={id + "input-" + input}>
-                  {t(inputLabels[input])}
-                </FieldLabel>
-              </Field>
-            )
-          )}
-        </FieldGroup>
-        {inputs.length === 0 && (
-          <p className="text-caption color-muted">
-            {t("settings.providerEditor.textFallback")}
-          </p>
         )}
-      </FieldSet>
-      <FieldSet className="min-w-0 gap-3">
-        <FieldLegend className="text-section">
-          {t("settings.providerEditor.messageMerge")}
-        </FieldLegend>
-        <ProviderFieldSelect
-          id={id + "merge-mode"}
-          label={t("settings.providerEditor.mergeMode")}
-          value={model.merge_message_roles === undefined ? "inherit" : "custom"}
-          options={modeOptions}
-          onChange={(value) =>
-            onChange({
-              merge_message_roles:
-                value === "inherit"
-                  ? undefined
-                  : [...(defaults.merge_message_roles ?? [])],
-            })
-          }
-        />
-        <FieldGroup className="flex flex-row flex-wrap gap-4">
-          {(Object.keys(roleLabels) as (keyof typeof roleLabels)[]).map(
-            (role) => (
-              <Field
-                key={role}
-                orientation="horizontal"
-                className="w-auto"
-                data-disabled={model.merge_message_roles === undefined}
-              >
-                <Checkbox
-                  id={id + "role-" + role}
-                  checked={roles.includes(role)}
-                  disabled={model.merge_message_roles === undefined}
-                  onCheckedChange={(checked) =>
-                    onChange({
-                      merge_message_roles: checked
-                        ? [...roles, role]
-                        : roles.filter((value) => value !== role),
+      </SettingsSection>
+      <SettingsSection title={t("settings.providerEditor.messageMerge")}>
+        <SettingsRow
+          title={t("settings.providerEditor.mergeMode")}
+          select={{
+            value:
+              model.merge_message_roles === undefined ? "inherit" : "custom",
+            choices: modeOptions(
+              defaults.merge_message_roles?.length
+                ? defaults.merge_message_roles
+                    .map((role) => {
+                      const key = roleLabels[role as keyof typeof roleLabels]
+                      return key ? t(key) : role
                     })
-                  }
-                />
-                <FieldLabel className="text-ui" htmlFor={id + "role-" + role}>
-                  {t(roleLabels[role])}
-                </FieldLabel>
-              </Field>
-            )
-          )}
-        </FieldGroup>
-        {roles.length === 0 && (
-          <p className="text-caption color-muted">
-            {t("settings.providerEditor.noMerge")}
-          </p>
-        )}
-      </FieldSet>
-    </FieldGroup>
-  )
-}
-
-// 展示带标签、选项和字段错误的模型选择框。
-function ProviderFieldSelect({
-  id,
-  label,
-  value,
-  options,
-  error,
-  onChange,
-}: {
-  id: string
-  label: string
-  value: string | null
-  options: { value: string | null; label: string }[]
-  error?: string
-  onChange(value: string | null): void
-}) {
-  // 1. 选择值直接交回整页草稿。
-  return (
-    <Field className="min-w-0" data-invalid={!!error}>
-      <FieldLabel className="text-ui" htmlFor={id}>
-        {label}
-      </FieldLabel>
-      <Select value={value} items={options} onValueChange={onChange}>
-        <SelectTrigger
-          id={id}
-          className="w-full min-w-0"
-          aria-invalid={!!error}
-        >
-          <SelectValue className="truncate" />
-        </SelectTrigger>
-        <SelectContent alignItemWithTrigger={false} align="start">
-          <SelectGroup>
-            {options.map((option) => (
-              <SelectItem
-                className="[&>span:first-child]:min-w-0 [&>span:first-child]:shrink"
-                key={option.value ?? "__inherit"}
-                value={option.value}
+                    .join(", ")
+                : t("settings.providerEditor.noMerge")
+            ),
+            onValueChange: (value) =>
+              onChange({
+                merge_message_roles:
+                  value === "custom"
+                    ? [...(defaults.merge_message_roles ?? [])]
+                    : undefined,
+              }),
+          }}
+        />
+        {model.merge_message_roles !== undefined && (
+          <SettingsRow
+            body={
+              <ToggleGroup
+                variant="outline"
+                className="settings-tags"
+                multiple
+                value={roles}
+                aria-label={t("settings.providerEditor.mergeMode")}
+                onValueChange={(values) =>
+                  onChange({ merge_message_roles: values as typeof roles })
+                }
               >
-                <OverflowTooltip render={<span className="min-w-0 truncate" />}>
-                  {option.label}
-                </OverflowTooltip>
-              </SelectItem>
-            ))}
-          </SelectGroup>
-        </SelectContent>
-      </Select>
-      {error && <FieldError className="text-caption">{error}</FieldError>}
-    </Field>
+                {(Object.keys(roleLabels) as (keyof typeof roleLabels)[]).map(
+                  (value) => (
+                    <ToggleGroupItem key={value} value={value}>
+                      <CheckIcon
+                        data-icon="inline-start"
+                        className={
+                          roles.includes(value) ? undefined : "invisible"
+                        }
+                        aria-hidden
+                      />
+                      {t(roleLabels[value])}
+                    </ToggleGroupItem>
+                  )
+                )}
+              </ToggleGroup>
+            }
+          />
+        )}
+      </SettingsSection>
+    </>
   )
 }

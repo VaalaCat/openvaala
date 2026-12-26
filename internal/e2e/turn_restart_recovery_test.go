@@ -753,7 +753,7 @@ func runRestartInterruptServer(t *testing.T, configPath string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	definitions, err := cfg.GetRuntimeDefinitions(t.Context())
+	definitions, err := cfg.GetRuntimeDefinitions(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

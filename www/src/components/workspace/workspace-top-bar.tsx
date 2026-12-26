@@ -1,4 +1,7 @@
-import { getSessionExecutorID } from "@/hooks/use-work-location"
+import {
+  getSessionExecutorID,
+  useFileDefaultExecutor,
+} from "@/hooks/use-work-location"
 import { executorListOptions } from "@/lib/query/executor"
 import { conversationOptions } from "@/lib/query/conversation"
 import { getExecutorSubtitle } from "@/lib/work-location"
@@ -16,7 +19,7 @@ import {
   PanelRightOpenIcon,
 } from "lucide-react"
 import { useStore } from "@nanostores/react"
-import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useQuery } from "@tanstack/react-query"
 import { useTranslation } from "react-i18next"
 import { PageActions } from "@/components/base/page-layout"
 import { RenameConversationDialog } from "@/components/conversation-list/rename-conversation-dialog"
@@ -39,7 +42,6 @@ import {
   getConversationPath,
   getSessionPath,
 } from "@/lib/paths"
-import { getCachedConversationListEntry } from "@/lib/query/conversation"
 import { useWorldStatus, worldThreadsOptions } from "@/lib/query/world"
 import { getSessionAncestors, getSessionName } from "@/lib/session-tree"
 import type { TabWorkspace } from "@/lib/workspace/tab-workspace"
@@ -78,6 +80,8 @@ export function WorkspaceTopBar({
   const [params, setParams] = useSearchParams()
   // 终端标题跟着 shell 变化
   useStore(workspace.$terminalTitles)
+  useStore(workspace.$browserTitles)
+  const defaultExecutorID = useFileDefaultExecutor(workspace.conversationID)
   const isSubSession = tab.kind === "sub-agent"
   const RightPanelIcon = rightPanel.isMobile
     ? EllipsisIcon
@@ -89,11 +93,18 @@ export function WorkspaceTopBar({
       {(tab.kind === "main" || tab.kind === "sub-agent") && sync ? (
         <ConversationTabTitle
           key={selectedTabID}
+          workspace={workspace}
           sync={sync}
           sessionID={tab.kind === "sub-agent" ? tab.sessionID : undefined}
         />
       ) : (
-        <PlainTabTitle title={workspace.getTabTitle(selectedTabID)} />
+        <PlainTabTitle
+          title={workspace.getTabTitle(selectedTabID)}
+          suffix={workspace.getTabExecutorSuffix(
+            selectedTabID,
+            defaultExecutorID
+          )}
+        />
       )}
       <PageActions>
         {/* 宽屏有标签栏，窄屏才用这个按钮拉起标签页列表 */}
@@ -111,7 +122,7 @@ export function WorkspaceTopBar({
           !(isSubSession && isMobile) && (
             <ConversationSettingsDialog
               key={workspace.conversationID}
-              conversationID={workspace.conversationID}
+              sync={workspace.getRootSync()}
             />
           )}
         <Tooltip>
@@ -154,16 +165,18 @@ export function WorkspaceTopBar({
 }
 
 // 旁支和终端标签页的标题：只是文字，点了没有反应
-function PlainTabTitle({ title }: { title: string }) {
-  usePageNavigation(title)
-  return <h1 className="sr-only">{title}</h1>
+function PlainTabTitle({ title, suffix }: { title: string; suffix: string }) {
+  usePageNavigation(title, undefined, undefined, undefined, undefined, suffix)
+  return <h1 className="sr-only">{title + suffix}</h1>
 }
 
 // 对话标签页的标题（主 Session 点标题改名；子 Session 的标题是子 Agent 名，面包屑链回上级 Session）和改名对话框
 function ConversationTabTitle({
+  workspace,
   sync,
   sessionID,
 }: {
+  workspace: TabWorkspace
   sync: ConversationSync
   sessionID?: SessionID
 }) {
@@ -187,16 +200,7 @@ function ConversationTabTitle({
   const isReady = sync.hasInitialData()
   const conversationTitle = useStore(sync.$title)
   const sessions = useStore(sync.$sessions)
-  const queryClient = useQueryClient()
-  const cachedTitle = getCachedConversationListEntry(
-    queryClient,
-    sync.serverID,
-    sync.conversationID
-  )?.conversation.title
-  const title =
-    conversationTitle ||
-    cachedTitle ||
-    t(isReady ? "conversationList.untitled" : "common.loading")
+  const title = workspace.getConversationTitle()
   const [isRenaming, setIsRenaming] = useState(false)
   const openRenameDialog = useCallback(
     () => setIsRenaming(true),

@@ -1,7 +1,7 @@
-import {parseURL} from "../utils"
+import { parseURL } from "../utils"
 import { $browserStream } from "../appearance/preferences"
 import type { BrowserImage } from "../api/mux"
-import { atom, computed } from "nanostores"
+import { atom, computed, type ReadableAtom } from "nanostores"
 import type {
   AttachBrowserParams,
   BrowserElementInfo,
@@ -131,6 +131,15 @@ export function getBrowserLogLocation(source: ReferenceContent["source"]) {
 // BrowserLog 保存日志到达时的页面来源和正文。
 export type BrowserLog = { reference: ReferenceContent; isError: boolean }
 
+type BrowserInput = Record<string, unknown> & {
+  type:
+    | "input_mouse"
+    | "input_keyboard"
+    | "input_insert_text"
+    | "input_touch"
+    | "input_read_clipboard"
+}
+
 // 一个浏览器标签页持有一个执行器上的会话，面板可见时接入串流。
 export class BrowserSession {
   readonly $phase = atom<BrowserPhase>("idle")
@@ -148,6 +157,11 @@ export class BrowserSession {
   )
   readonly $command = atom<{ id: string; action: string } | undefined>()
   readonly $tabs = atom<ChromeTab[]>([])
+  private readonly readOnly = atom(false)
+  readonly $readOnly: ReadableAtom<boolean> = this.readOnly
+  private pressedMouse?: BrowserInput
+  private readonly pressedKeys = new Map<string, BrowserInput>()
+  private touchInProgress = false
   private readonly connection: ServerConnection
   private readonly target: Pick<
     AttachBrowserParams,
@@ -379,9 +393,12 @@ export class BrowserSession {
   // 使旧回复和事件失效，并通知画布清屏。
   private clearAttachment(): void {
     // 1. 取消等待并清除本次接入。
+    this.releaseKeys()
     this.generation++
     this.attachmentID = undefined
     this.clipboardRequested = false
+    this.pressedMouse = undefined
+    this.touchInProgress = false
     this.pendingLink = undefined
     this.cancelSelection()
     this.$command.set(undefined)
@@ -457,6 +474,7 @@ export class BrowserSession {
         break
       }
       case "frame_clear":
+        this.releaseKeys()
         this.cancelSelection()
         this.frameListener?.(undefined)
         break
@@ -592,7 +610,11 @@ export class BrowserSession {
 
   // 开始一次新的画面选择，取消后旧请求不能再更新它。
   beginSelection(): void {
-    if (this.attachmentID) this.$selection.set({ phase: "ready" })
+    if (this.attachmentID) {
+      this.releaseKeys()
+      this.releasePointerInput()
+      this.$selection.set({ phase: "ready" })
+    }
   }
 
   // 记住按下位置，从这一帧开始定住画面。
@@ -660,19 +682,76 @@ export class BrowserSession {
       })
   }
 
-  // 把面板输入发给当前接入。
-  sendInput(
-    event: Record<string, unknown> & {
-      type:
-        | "input_mouse"
-        | "input_keyboard"
-        | "input_insert_text"
-        | "input_touch"
-        | "input_read_clipboard"
+  // 切换网页输入模式，开启只读前先松开远端输入。
+  setReadOnly(readOnly: boolean): void {
+    // 1. 松开已发出的键盘、鼠标和触摸输入。
+    if (readOnly) {
+      this.releaseKeys()
+      this.releasePointerInput()
     }
-  ): void {
-    // 1. 断开或选择画面期间只保留独立的帧确认。
-    if (!this.attachmentID || this.$selection.get()) return
+    // 2. 通知本标签页的画布和工具栏。
+    this.readOnly.set(readOnly)
+  }
+
+  // 松开已发出但还未释放的键盘按键。
+  releaseKeys(): void {
+    // 1. 补发每个按键的松开事件。
+    for (const event of this.pressedKeys.values()) this.sendInput(event)
+    this.pressedKeys.clear()
+  }
+
+  // 向当前接入松开鼠标按钮并取消仍在进行的触摸。
+  private releasePointerInput(): void {
+    // 1. 用上一次发送的画面坐标松开鼠标。
+    if (this.pressedMouse)
+      this.sendInput({
+        ...this.pressedMouse,
+        eventType: "mouseReleased",
+        buttons: 0,
+      })
+    // 2. 结束整组触点。
+    if (this.touchInProgress)
+      this.sendInput({
+        type: "input_touch",
+        eventType: "touchCancel",
+        touchPoints: [],
+      })
+  }
+
+  // 把面板输入发给当前接入并记录未结束的手势。
+  sendInput(event: BrowserInput): void {
+    // 1. 未接入、只读或正在选取时不转发网页输入。
+    if (!this.attachmentID || this.readOnly.get() || this.$selection.get())
+      return
+    // 2. 记录远端收到的按键、鼠标、触摸和剪贴板请求。
+    if (event.type === "input_keyboard" && typeof event.code === "string") {
+      if (event.eventType === "keyDown" || event.eventType === "rawKeyDown") {
+        this.pressedKeys.set(event.code, {
+          type: "input_keyboard",
+          eventType: "keyUp",
+          key: event.key,
+          code: event.code,
+          windowsVirtualKeyCode: event.windowsVirtualKeyCode,
+          modifiers: 0,
+        })
+      } else if (
+        event.eventType === "keyUp" &&
+        !this.pressedKeys.delete(event.code)
+      ) {
+        return
+      }
+    }
+    if (event.type === "input_mouse") {
+      if (event.eventType === "mousePressed") this.pressedMouse = event
+      else if (event.eventType === "mouseReleased") {
+        if (!this.pressedMouse) return
+        this.pressedMouse = undefined
+      } else if (event.eventType === "mouseMoved" && this.pressedMouse)
+        this.pressedMouse = { ...this.pressedMouse, x: event.x, y: event.y }
+    }
+    if (event.type === "input_touch")
+      this.touchInProgress =
+        Array.isArray(event.touchPoints) && event.touchPoints.length > 0
     if (event.type === "input_read_clipboard") this.clipboardRequested = true
     this.connection.notify("browser/send", {
       attachment_id: this.attachmentID,

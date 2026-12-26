@@ -72,6 +72,10 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - uses: actions/setup-go@v5
+        if: steps.release.outputs.reuse != 'true'
+        with:
+          go-version-file: go.mod
       - name: Build WebUI
         if: steps.release.outputs.reuse != 'true'
         run: |
@@ -133,6 +137,7 @@ jobs:
           go test -run TestServeRuntimeAssembly ./internal/cli
           script/build.sh --matrix --skip-frontend --version "$VERSION"
           dist/openvaala-linux-amd64 --version
+          bash script/desktop-notices.sh dist
       - uses: actions/upload-artifact@v4
         with:
           name: release-assets-cli
@@ -152,6 +157,12 @@ jobs:
           - runner: macos-15
             name: macos
             platforms: darwin/universal
+          - runner: ubuntu-latest
+            name: windows-amd64
+            platforms: windows/amd64
+          - runner: ubuntu-latest
+            name: windows-arm64
+            platforms: windows/arm64
     runs-on: ${{ matrix.runner }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -171,6 +182,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Install NSIS
+        if: startsWith(matrix.name, 'windows-')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nsis
       - name: Set desktop package version
         run: |
           python3 - <<'PY'
@@ -198,6 +214,12 @@ jobs:
         run: |
           mkdir -p dist/release
           cp dist/desktop/darwin-universal/*.dmg dist/release/
+      - name: Collect Windows desktop package
+        if: startsWith(matrix.name, 'windows-')
+        run: |
+          arch=${PLATFORMS#windows/}
+          mkdir -p dist/release
+          cp "dist/desktop/windows-$arch/openvaala-setup-${VERSION#v}-$arch.exe" dist/release/
       - uses: actions/upload-artifact@v4
         with:
           name: release-assets-desktop-${{ matrix.name }}

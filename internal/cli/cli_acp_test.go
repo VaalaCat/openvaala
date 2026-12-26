@@ -337,7 +337,7 @@ func TestACPCommandProcess(t *testing.T) {
 					promptID := editor.wire.prompt(t, id, "print the mark")
 					test.model.next(t).reply <- acpModelReply{
 						tool:      "bash",
-						arguments: `{"command":"echo $TOOL_ENV_MARK"}`,
+						arguments: cliShellToolArgs("echo $TOOL_ENV_MARK", "Write-Output $env:TOOL_ENV_MARK"),
 					}
 					test.model.next(t).reply <- acpModelReply{text: "done"}
 					assertACPPromptResult(t, editor.wire.response(t, promptID), acp.StopReasonEndTurn)
@@ -409,7 +409,7 @@ func TestACPCommandProcess(t *testing.T) {
 				}
 				request.reply <- acpModelReply{
 					tool:      "bash",
-					arguments: `{"command":"pwd"}`,
+					arguments: cliShellToolArgs("pwd", "(Get-Location).Path"),
 				}
 				test.model.next(t).reply <- acpModelReply{text: "done"}
 				assertACPPromptResult(t, editor.wire.response(t, promptID), acp.StopReasonEndTurn)
@@ -434,7 +434,7 @@ func TestACPCommandProcess(t *testing.T) {
 				promptID := editor.wire.prompt(t, id, "where am I")
 				test.model.next(t).reply <- acpModelReply{
 					tool:      "bash",
-					arguments: `{"command":"pwd"}`,
+					arguments: cliShellToolArgs("pwd", "(Get-Location).Path"),
 				}
 				test.model.next(t).reply <- acpModelReply{text: "done"}
 				assertACPPromptResult(t, editor.wire.response(t, promptID), acp.StopReasonEndTurn)
@@ -505,7 +505,7 @@ func TestACPCommandProcess(t *testing.T) {
 			model := newACPModel(t)
 			configPath := writeACPConfig(t, model.server.URL)
 			// 每个场景有独立的进程名，收尾按可执行文件路径检查残留进程。
-			scenarioBinary := filepath.Join(t.TempDir(), "openvaala")
+			scenarioBinary := filepath.Join(t.TempDir(), "openvaala"+filepath.Ext(binary))
 			if err := os.Link(binary, scenarioBinary); err != nil {
 				t.Fatal(err)
 			}
@@ -687,7 +687,7 @@ func copyTestBinary(t *testing.T, binary string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	copied := filepath.Join(t.TempDir(), "openvaala")
+	copied := filepath.Join(t.TempDir(), "openvaala"+filepath.Ext(binary))
 	if err := os.WriteFile(copied, content, 0755); err != nil {
 		t.Fatal(err)
 	}

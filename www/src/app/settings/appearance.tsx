@@ -5,18 +5,20 @@ import { useTranslation } from "react-i18next"
 import { Terminal } from "@xterm/xterm"
 import { FitAddon } from "@xterm/addon-fit"
 import { MinusIcon, PlusIcon } from "lucide-react"
-import { ThemeSwitcher } from "@/components/base/theme-switcher"
 import { MarkdownView } from "@/components/conversation/markdown-view"
 import { CodeView } from "@/components/base/code-view"
+import { SettingsSection } from "@/components/settings/settings-section"
+import { SettingsRow } from "@/components/settings/settings-row"
 import { SettingsLayout } from "@/components/settings/settings-layout"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { $pendingAppPreferences } from "@/lib/api/app-bridge"
+import { useIsMobile } from "@/hooks/use-mobile"
 import {
   $appearance,
   defaultAppearance,
   appearanceNumberRanges,
+  getTerminalAppearance,
 } from "@/lib/appearance/preferences"
 import { getTerminalTheme } from "@/lib/workspace/terminal-session"
 import "@xterm/xterm/css/xterm.css"
@@ -36,301 +38,222 @@ const numberLabels = {
   padding: "settings.appearance.padding",
 } as const satisfies Record<string, ParseKeys>
 
-// 外观按主题与字体、正文、代码、终端分组，即时保存并更新预览。
+// 外观按主题、字体和阅读区域分组，即时保存并更新预览。
 export function AppearanceSettingsPage() {
-  // 1. 主题和字体沿用已有偏好，阅读尺寸与终端独立调整。
   const { t } = useTranslation()
   const appearance = useStore($appearance)
+  const savingTheme = useStore($pendingAppPreferences).has("theme")
+  const terminal = getTerminalAppearance(appearance.terminal, useIsMobile())
+  const values = {
+    ...appearance,
+    terminal: { ...terminal, padding: terminal.paddingX },
+  }
   const fonts = [
     { value: "noto-serif", label: "Noto Serif" },
     { value: "jetbrains-mono", label: "JetBrains Mono" },
     { value: "system", label: t("settings.appearance.systemFont") },
   ] as const
+  const modeChoices = [
+    { value: "light", label: t("common.theme.light") },
+    { value: "dark", label: t("common.theme.dark") },
+    { value: "system", label: t("common.theme.system") },
+  ]
   return (
-    <SettingsLayout
-      section="appearance"
-      actions={
-        <Button
-          variant="outline"
-          className="text-ui"
-          onClick={() => $appearance.set({ ...defaultAppearance })}
-        >
-          {t("settings.appearance.reset")}
-        </Button>
-      }
-    >
-      <div className="flex max-w-4xl min-w-0 flex-col gap-6">
-        <section
-          aria-labelledby="appearance-theme-title"
-          className="flex min-w-0 flex-col gap-4"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <h2 id="appearance-theme-title" className="text-section">
-              {t("settings.appearance.themeAndFonts")}
-            </h2>
-            <Button
-              variant="ghost"
-              className="text-ui"
-              onClick={() =>
+    <SettingsLayout section="appearance">
+      <div className="settings-groups">
+        <SettingsSection title={t("settings.appearance.themeAndFonts")}>
+          <SettingsRow
+            title={t("common.theme.title")}
+            disabled={savingTheme}
+            select={{
+              value: appearance.mode,
+              choices: modeChoices,
+              onValueChange: (mode) => {
+                if (mode === "light" || mode === "dark" || mode === "system")
+                  $appearance.set({ ...$appearance.get(), mode })
+              },
+            }}
+          />
+          <SettingsRow
+            title={t("settings.appearance.color")}
+            select={{
+              value: appearance.theme,
+              choices: [
+                { value: "stone", label: t("settings.appearance.stone") },
+                { value: "blue", label: t("settings.appearance.blue") },
+              ],
+              onValueChange: (theme) => {
+                if (theme === "stone" || theme === "blue")
+                  $appearance.set({ ...$appearance.get(), theme })
+              },
+            }}
+          />
+          {(
+            [
+              ["bodyFont", "settings.appearance.bodyFont"],
+              ["headingFont", "settings.appearance.headingFont"],
+            ] as const
+          ).map(([name, label]) => (
+            <SettingsRow
+              key={name}
+              title={t(label)}
+              select={{
+                value: appearance[name],
+                choices: [...fonts],
+                onValueChange: (value) => {
+                  const font = fonts.find((font) => font.value === value)?.value
+                  if (font)
+                    $appearance.set({ ...$appearance.get(), [name]: font })
+                },
+              }}
+            />
+          ))}
+          <SettingsRow
+            title={t("settings.appearance.resetGroup")}
+            disabled={savingTheme}
+            action={{
+              onClick: () =>
                 $appearance.set({
                   ...$appearance.get(),
                   mode: defaultAppearance.mode,
                   theme: defaultAppearance.theme,
                   bodyFont: defaultAppearance.bodyFont,
                   headingFont: defaultAppearance.headingFont,
-                })
-              }
-            >
-              {t("settings.appearance.resetGroup")}
-            </Button>
-          </div>
-          <div className="grid min-w-0 gap-4 lg:grid-cols-2">
-            <FieldGroup className="min-w-0 gap-4">
-              <Field>
-                <FieldLabel htmlFor="appearance-mode" className="text-ui">
-                  {t("common.theme.title")}
-                </FieldLabel>
-                <ThemeSwitcher
-                  render={
-                    <Button
-                      id="appearance-mode"
-                      variant="outline"
-                      className="text-ui selection-value"
-                    />
-                  }
-                />
-              </Field>
-              <Field>
-                <FieldLabel id="appearance-theme-label" className="text-ui">
-                  {t("settings.appearance.color")}
-                </FieldLabel>
-                <ToggleGroup
-                  variant="outline"
-                  aria-labelledby="appearance-theme-label"
-                  value={[appearance.theme]}
-                  onValueChange={(values) => {
-                    const theme = values[0]
-                    if (theme === "stone" || theme === "blue")
-                      $appearance.set({ ...$appearance.get(), theme })
-                  }}
-                >
-                  <ToggleGroupItem value="stone" className="text-ui selection-value">
-                    {t("settings.appearance.stone")}
-                  </ToggleGroupItem>
-                  <ToggleGroupItem value="blue" className="text-ui selection-value">
-                    {t("settings.appearance.blue")}
-                  </ToggleGroupItem>
-                </ToggleGroup>
-              </Field>
-              {(
-                [
-                  {
-                    name: "bodyFont",
-                    label: t("settings.appearance.bodyFont"),
-                  },
-                  {
-                    name: "headingFont",
-                    label: t("settings.appearance.headingFont"),
-                  },
-                ] as const
-              ).map(({ name, label }) => (
-                <Field key={name}>
-                  <FieldLabel
-                    id={`appearance-${name}-label`}
-                    className="text-ui"
-                  >
-                    {label}
-                  </FieldLabel>
-                  <ToggleGroup
-                    variant="outline"
-                    aria-labelledby={`appearance-${name}-label`}
-                    value={[appearance[name]]}
-                    className="flex-wrap"
-                    onValueChange={(values) => {
-                      const font = values[0]
-                      if (fonts.some(({ value }) => value === font))
-                        $appearance.set({ ...$appearance.get(), [name]: font })
-                    }}
-                  >
-                    {fonts.map(({ value, label }) => (
-                      <ToggleGroupItem
-                        key={value}
-                        value={value}
-                        className="text-ui selection-value"
-                      >
-                        {label}
-                      </ToggleGroupItem>
-                    ))}
-                  </ToggleGroup>
-                </Field>
-              ))}
-            </FieldGroup>
-            <div
-              className="flex min-w-0 flex-col gap-3 border bg-background p-3"
-              aria-label={t("settings.appearance.preview")}
-            >
-              <h3 className="text-section">
-                {t("settings.appearance.previewTitle")}
-              </h3>
-              <p className="text-body">
-                {t("settings.appearance.previewBody")}
-              </p>
-              <p className="text-caption color-muted">
-                {t("settings.appearance.previewCaption")}
-              </p>
-            </div>
-          </div>
-        </section>
+                }),
+            }}
+          />
+        </SettingsSection>
         {appearanceGroups.map(({ name, label }) => (
-          <section
-            key={name}
-            aria-labelledby={`appearance-${name}-title`}
-            className="flex min-w-0 flex-col gap-4 border-t pt-4"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <h2 id={`appearance-${name}-title`} className="text-section">
-                {t(label)}
-              </h2>
-              <Button
-                variant="ghost"
-                className="text-ui"
-                onClick={() =>
+          <SettingsSection key={name} title={t(label)}>
+            {Object.entries(appearanceNumberRanges[name]).map(
+              ([field, range]) => {
+                const fieldLabel = t(
+                  numberLabels[field as keyof typeof numberLabels]
+                )
+                const value = (values[name] as Record<string, number>)[field]
+                const setValue = (next: number) =>
+                  $appearance.set({
+                    ...$appearance.get(),
+                    [name]: { ...$appearance.get()[name], [field]: next },
+                  })
+                return (
+                  <SettingsRow
+                    key={field}
+                    title={fieldLabel}
+                    trailing={
+                      <>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          disabled={value <= range.min}
+                          aria-label={t("settings.appearance.decrease", {
+                            field: fieldLabel,
+                          })}
+                          onClick={() =>
+                            setValue(
+                              Math.max(
+                                range.min,
+                                Number((value - range.step).toFixed(2))
+                              )
+                            )
+                          }
+                        >
+                          <MinusIcon />
+                        </Button>
+                        <AppearanceNumberInput
+                          label={fieldLabel}
+                          value={value}
+                          range={range}
+                          onChange={setValue}
+                        />
+                        <span className="w-5 shrink-0 text-center text-caption color-muted">
+                          {name === "terminal" && field === "lineHeight"
+                            ? "×"
+                            : "px"}
+                        </span>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          disabled={value >= range.max}
+                          aria-label={t("settings.appearance.increase", {
+                            field: fieldLabel,
+                          })}
+                          onClick={() =>
+                            setValue(
+                              Math.min(
+                                range.max,
+                                Number((value + range.step).toFixed(2))
+                              )
+                            )
+                          }
+                        >
+                          <PlusIcon />
+                        </Button>
+                      </>
+                    }
+                  />
+                )
+              }
+            )}
+            <SettingsRow
+              title={t("settings.appearance.resetGroup")}
+              action={{
+                onClick: () =>
                   $appearance.set({
                     ...$appearance.get(),
                     [name]: { ...defaultAppearance[name] },
-                  })
-                }
-              >
-                {t("settings.appearance.resetGroup")}
-              </Button>
-            </div>
-            <div className="grid min-w-0 gap-4 lg:grid-cols-2">
-              <FieldGroup className="min-w-0 gap-4">
-                {Object.entries(appearanceNumberRanges[name]).map(
-                  ([field, range]) => {
-                    const fieldLabel = t(
-                      numberLabels[field as keyof typeof numberLabels]
-                    )
-                    const value = (appearance[name] as Record<string, number>)[
-                      field
-                    ]
-                    const setValue = (next: number) =>
-                      $appearance.set({
-                        ...$appearance.get(),
-                        [name]: { ...$appearance.get()[name], [field]: next },
-                      })
-                    const unit =
-                      name === "terminal" && field === "lineHeight" ? "×" : "px"
-                    return (
-                      <Field
-                        key={field}
-                        className="min-w-0"
-                        orientation="horizontal"
-                      >
-                        <FieldLabel
-                          htmlFor={`appearance-${name}-${field}`}
-                          className="flex-1 text-ui"
-                        >
-                          {fieldLabel}
-                        </FieldLabel>
-                        <div className="flex shrink-0 items-center gap-2">
-                          <Button
-                            variant="outline"
-                            size="icon"
-                            disabled={value <= range.min}
-                            aria-label={t("settings.appearance.decrease", {
-                              field: fieldLabel,
-                            })}
-                            onClick={() =>
-                              setValue(
-                                Math.max(
-                                  range.min,
-                                  Number((value - range.step).toFixed(2))
-                                )
-                              )
-                            }
-                          >
-                            <MinusIcon />
-                          </Button>
-                          <AppearanceNumberInput
-                            id={`appearance-${name}-${field}`}
-                            value={value}
-                            range={range}
-                            onChange={setValue}
-                          />
-                          <span className="w-5 text-caption color-muted">
-                            {unit}
-                          </span>
-                          <Button
-                            variant="outline"
-                            size="icon"
-                            disabled={value >= range.max}
-                            aria-label={t("settings.appearance.increase", {
-                              field: fieldLabel,
-                            })}
-                            onClick={() =>
-                              setValue(
-                                Math.min(
-                                  range.max,
-                                  Number((value + range.step).toFixed(2))
-                                )
-                              )
-                            }
-                          >
-                            <PlusIcon />
-                          </Button>
-                        </div>
-                      </Field>
-                    )
-                  }
-                )}
-              </FieldGroup>
-              <div
-                className="min-w-0"
-                aria-label={t("settings.appearance.preview")}
-              >
-                {name === "body" && (
-                  <div className="border p-3">
-                    <MarkdownView
-                      text={
-                        t("settings.appearance.previewBody") +
-                        "\n\n" +
-                        t("settings.appearance.previewSecondParagraph")
-                      }
-                    />
-                  </div>
-                )}
-                {name === "code" && (
-                  <CodeView
-                    lang="typescript"
-                    code={
-                      'const message = "Hello, 世界";\nconsole.log(message);\n// 0123456789 _ → ─│┌┐└┘'
-                    }
-                  />
-                )}
-                {name === "terminal" && <TerminalAppearancePreview />}
-              </div>
-            </div>
-          </section>
+                  }),
+              }}
+            />
+          </SettingsSection>
         ))}
+        <SettingsSection title={t("settings.appearance.preview")}>
+          <SettingsRow
+            body={
+              <MarkdownView
+                text={
+                  t("settings.appearance.previewBody") +
+                  "\n\n" +
+                  t("settings.appearance.previewSecondParagraph")
+                }
+              />
+            }
+          />
+          <SettingsRow
+            body={
+              <CodeView
+                lang="typescript"
+                code={'const message = "Hello, 世界";\nconsole.log(message);'}
+              />
+            }
+          />
+          <SettingsRow body={<TerminalAppearancePreview />} />
+        </SettingsSection>
+        <SettingsSection>
+          <SettingsRow
+            title={t("settings.appearance.reset")}
+            action={{
+              onClick: () => $appearance.set({ ...defaultAppearance }),
+            }}
+          />
+        </SettingsSection>
       </div>
     </SettingsLayout>
   )
 }
 
-// 数字输入保留未输完的小数，合法数值立即生效，失焦时恢复最后的合法值。
+// 数字输入失焦时恢复最后一个合法值。
 function AppearanceNumberInput({
-  id,
+  label,
   value,
   range,
   onChange,
 }: {
-  id: string
+  label: string
   value: number
   range: { min: number; max: number; step: number }
-  onChange: (value: number) => void
+  onChange(value: number): void
 }) {
-  // 1. 加减按钮、重置和其他标签页的修改直接同步到输入，不重建输入框。
   const inputRef = useRef<HTMLInputElement>(null)
   useLayoutEffect(() => {
     inputRef.current!.value = String(value)
@@ -338,20 +261,20 @@ function AppearanceNumberInput({
   return (
     <Input
       ref={inputRef}
-      id={id}
+      aria-label={label}
       type="number"
       inputMode="decimal"
-      className="w-20 text-center text-ui"
+      className="settings-row-input w-16 text-center"
       min={range.min}
       max={range.max}
       step={range.step}
       defaultValue={value}
-      onChange={(event) => {
-        if (event.target.value && event.target.validity.valid)
-          onChange(event.target.valueAsNumber)
+      onChange={(e) => {
+        if (e.target.value && e.target.validity.valid)
+          onChange(e.target.valueAsNumber)
       }}
-      onBlur={(event) => {
-        event.target.value = String(value)
+      onBlur={(e) => {
+        e.target.value = String(value)
       }}
     />
   )
@@ -375,7 +298,9 @@ function TerminalAppearancePreview() {
     let frame = 0
     const update = () => {
       if (disposed) return
-      const { fontSize, lineHeight, letterSpacing } = $appearance.get().terminal
+      const { fontSize, lineHeight, letterSpacing } = getTerminalAppearance(
+        $appearance.get().terminal
+      )
       terminal.options = {
         fontSize,
         lineHeight,
@@ -419,7 +344,7 @@ function TerminalAppearancePreview() {
   return (
     <div
       ref={hostRef}
-      className="appearance-terminal-preview h-40 min-w-0 overflow-hidden border bg-background text-code"
+      className="appearance-terminal-preview h-40 min-w-0 overflow-hidden bg-background text-code"
     />
   )
 }

@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/VaalaCat/mygo-kit"
-	"github.com/VaalaCat/openvaala/pkg/agent"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +16,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	kit "github.com/VaalaCat/mygo-kit"
+	"github.com/VaalaCat/openvaala/pkg/agent"
 
 	"github.com/VaalaCat/mygo"
 	"github.com/VaalaCat/mygo/style"
@@ -31,6 +32,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/coder/websocket"
 )
@@ -88,75 +90,166 @@ func TestSessionSourceFilters(t *testing.T) {
 	}
 }
 
-// TestConnectionBanner 检查对话区顶部的连接横幅：断线、服务退出、重连各有本地化原因，连接正常和初次连接中不显示。
-func TestConnectionBanner(t *testing.T) {
+type serverMenuRetryClient struct {
+	runtimeclient.Client
+	requests chan struct{}
+}
+
+func (c *serverMenuRetryClient) Reconnect(context.Context) error {
+	c.requests <- struct{}{}
+	return nil
+}
+
+// TestServerMenuConnectionFeedback 检查连接状态只出现在菜单中，按钮仍使用前台连接。
+func TestServerMenuConnectionFeedback(t *testing.T) {
 	ui.TakeTurn(t)
-	for _, tt := range []struct {
+	for _, tc := range []struct {
 		name    string
-		prepare func(d *Desktop)
-		want    string
+		state   runtimeclient.ConnectionState
+		err     error
+		stopped bool
 	}{
-		{"connected", func(d *Desktop) {}, ""},
-		{"first connection", func(d *Desktop) { d.connecting = true }, ""},
-		{"first connection dialing", func(d *Desktop) { d.connecting, d.connectionState = true, runtimeclient.ConnectionConnecting }, ""},
-		{"connection lost", func(d *Desktop) {
-			d.connectionState, d.connectionError = runtimeclient.ConnectionReconnecting, fmt.Errorf("read: %w", runtimeclient.ErrConnectionLost)
-		}, "与本机服务的连接已断开"},
-		{"server exited", func(d *Desktop) {
-			d.connectionState, d.connectionError = runtimeclient.ConnectionConnecting, errors.New("runtime server exited (exit status 1)")
-		}, "本机服务已退出"},
-		{"cannot connect", func(d *Desktop) {
-			d.connectionState, d.connectionError = runtimeclient.ConnectionConnecting, errors.New("dial tcp: connection refused")
-		}, "无法连接本机服务"},
-		{"reconnecting without error", func(d *Desktop) { d.connectionState = runtimeclient.ConnectionReconnecting }, "正在重新连接本机服务…"},
-		{"manual retry in flight", func(d *Desktop) {
-			d.connecting, d.connectionError = true, errors.New("dial tcp: connection refused")
-		}, "无法连接本机服务"},
+		{"connected", runtimeclient.ConnectionConnected, nil, false},
+		{"reconnecting", runtimeclient.ConnectionReconnecting, nil, false},
+		{"disconnected with error", runtimeclient.ConnectionReconnecting, errors.New("socket closed unexpectedly"), false},
+		{"stopped", runtimeclient.ConnectionConnected, nil, true},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			d := testDesktop()
-			tt.prepare(d)
-			tester := ui.NewTester(d.view, 1280, 820)
-			tester.SetLocale("zh-Hans")
-			texts := tester.Texts()
-			if tt.want == "" {
-				if slices.Contains(texts, "重试") || tester.HasText("正在重新连接本机服务…") {
-					t.Fatalf("banner shown: %q", texts)
+			d.preferences.Language = "en"
+			d.preferences.RemoteServers = []remoteServer{{ID: "remote", Name: "Remote", URL: "ws://example.test"}}
+			server := d.serverConnection
+			server.profileID, server.connectionState, server.connectionError, server.clientStopped = "remote", tc.state, tc.err, tc.stopped
+			d.serverConnections["remote"] = server
+			server.ctx = t.Context()
+			client := &serverMenuRetryClient{requests: make(chan struct{}, 1)}
+			server.client = client
+			win := &testUpdateWindow{Window: &mygo.Window{}, updates: make(chan func(), 16)}
+			d.window = win
+			tester := ui.NewTester(func() {
+				d.applyAppearance()
+				d.serverMenuPopover(kit.StatusButton(kit.IconServer, "Servers", false), ui.NewSignal(false))
+			}, 480, 640)
+			defer tester.Close()
+			if tester.HasText(d.getConnectionMessage(server)) {
+				t.Fatal("connection details shown before opening menu")
+			}
+			if err := tester.Click("Servers"); err != nil {
+				t.Fatal(err)
+			}
+			tester.Advance(time.Second)
+			wantActions := tc.state == runtimeclient.ConnectionReconnecting || tc.stopped
+			if tester.HasText(d.t("retry")) != wantActions || tester.HasText(d.t("server.switch.local")) != wantActions || tester.HasText(d.t("connection.copyError")) != (tc.err != nil) {
+				t.Fatalf("wrong connection actions: %q", tester.Texts())
+			}
+			if tc.err != nil {
+				if !tester.HasText(tc.err.Error()) {
+					t.Fatal(tester.Texts())
 				}
-				return
-			}
-			if !tester.HasText(tt.want) {
-				t.Fatalf("banner reason %q missing in %q", tt.want, texts)
-			}
-			// 横幅在对话区顶部：原因文字在对话标题下方、消息列左边线上。
-			title, _ := tester.Find("新对话")
-			reason, _ := tester.Find(tt.want)
-			if reason.Y <= title.Y {
-				t.Fatalf("banner is not below the header: title %+v reason %+v", title, reason)
+				if err := tester.Click(d.t("connection.copyError")); err != nil {
+					t.Fatal(err)
+				}
+				if got := tester.Clipboard(); got != tc.err.Error() {
+					t.Fatalf("copied %q", got)
+				}
+				if err := tester.Click(d.t("retry")); err != nil {
+					t.Fatal(err)
+				}
+				d.tasks.Wait()
+				win.dispatch()
+				if len(client.requests) != 1 {
+					t.Fatal("retry did not reach foreground connection")
+				}
 			}
 		})
 	}
 }
 
-// TestConversationConnectionNotice 检查同一对话只显示所属服务器或打开对话的重试入口。
-func TestConversationConnectionNotice(t *testing.T) {
+// TestDisconnectedHeaderServerButton 检查无底栏时才在顶栏补入异常状态按钮。
+func TestDisconnectedHeaderServerButton(t *testing.T) {
 	ui.TakeTurn(t)
 	for _, tc := range []struct {
-		name    string
-		offline bool
-	}{{"offline", true}, {"conversation missing", false}} {
+		name, style string
+		touch, want bool
+	}{
+		{"floating", "floating", false, true}, {"workbench", "workbench", false, false}, {"sharp", "sharp", false, false}, {"touch", "floating", true, true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := testDesktop()
-			server := d.serverConnection
-			id := defs.ConversationID("summary")
-			d.beginConversationReading(server, id, "", defs.Conversation{ID: id, Title: "总结一下"})
-			d.handleReadingFailed(d.getSelectedReadingTarget(), errors.New("conversation not found"))
-			if tc.offline {
-				d.connectionState, d.connectionError = runtimeclient.ConnectionReconnecting, errors.New("no relay reachable")
+			d.preferences.Style, d.preferences.Language = tc.style, "en"
+			d.mobilePlatform = &tc.touch
+			openIdleConversation(d, "")
+			d.workspace.record.Title = "Reading now"
+			serversOpen := ui.NewSignal(false)
+			width := float32(1000)
+			if tc.touch {
+				width = 390
 			}
-			tester := ui.NewTester(d.view, 1280, 820)
-			if got := strings.Count(strings.Join(tester.Texts(), "\n"), "无法打开「总结一下」"); (got == 0) != tc.offline {
-				t.Fatalf("duplicate or missing notice: %q", tester.Texts())
+			view := ui.NewTester(func() {
+				d.applyAppearance()
+				if tc.touch {
+					tabs, settings := ui.NewSignal(false), ui.NewSignal(false)
+					ui.DynamicOn(func() bool { d.connectionChanged.Get(); return d.serverConnection.isDisconnected() }, func(bool) { d.touchWorkspaceHeader("", tabs, settings, serversOpen) })
+				} else {
+					kit.TitleBar(func() { d.titleBarView(nil, func() string { return "" }) })
+				}
+			}, width, 800)
+			defer view.Close()
+			label := d.t("server.switch.menu")
+			for _, state := range []runtimeclient.ConnectionState{runtimeclient.ConnectionConnected, runtimeclient.ConnectionReconnecting, runtimeclient.ConnectionConnected} {
+				d.connectionState = state
+				d.connectionChanged.Notify()
+				view.Frame()
+				if view.HasText(label) != (tc.want && state == runtimeclient.ConnectionReconnecting) || view.HasText(d.getConnectionMessage(d.serverConnection)) {
+					t.Fatalf("wrong header for %v: %q", state, view.Texts())
+				}
+				if !tc.touch && tc.want && state == runtimeclient.ConnectionReconnecting {
+					if err := view.Click(label); err != nil {
+						t.Fatal(err)
+					}
+					view.Advance(time.Second)
+					if !view.HasText(d.t("retry")) {
+						t.Fatal("server menu did not open")
+					}
+				}
+				if state == runtimeclient.ConnectionConnected {
+					view.Advance(time.Second)
+					if view.HasText(d.t("retry")) || view.HasText(d.t("server.manage.ellipsis")) {
+						t.Fatal("stale server menu after connection recovered")
+					}
+				}
+				if tc.touch && state == runtimeclient.ConnectionReconnecting {
+					if err := view.Click(label); err != nil {
+						t.Fatal(err)
+					}
+					if !serversOpen.Peek() {
+						t.Fatal("touch status did not open server menu")
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestServerListLoadErrorsStayInline 检查 Agent 和 Executor 后台请求失败后不弹 Toast。
+func TestServerListLoadErrorsStayInline(t *testing.T) {
+	for _, list := range []string{"agents", "executors"} {
+		t.Run(list, func(t *testing.T) {
+			d := testDesktop()
+			err := errors.New("list request failed")
+			server := d.serverConnection
+			if list == "agents" {
+				result := make(chan serverListResult[[]runtime.AgentInfo], 1)
+				result <- serverListResult[[]runtime.AgentInfo]{err: err}
+				server.agentsRequested, server.agentsRead = true, result
+			} else {
+				result := make(chan serverListResult[[]conversation.ExecutorDetails], 1)
+				result <- serverListResult[[]conversation.ExecutorDetails]{err: err}
+				server.executorsRequested, server.executorsRead = true, result
+			}
+			d.receiveServerLists(server)
+			if !errors.Is(server.agentsError, err) && !errors.Is(server.executorsError, err) || len(d.pendingToasts) != 0 {
+				t.Fatalf("load error not kept inline: %+v", d.pendingToasts)
 			}
 		})
 	}
@@ -168,7 +261,7 @@ func TestWorldConnectionNoticeRecovery(t *testing.T) {
 	for _, crossServer := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cross server=%t", crossServer), func(t *testing.T) {
 			// 1. 启动两条 relay 线路，第一条恢复后接入真实 World 通道握手和 RPC 客户端。
-			identity, err := world.LoadOrCreateIdentity(filepath.Join(t.TempDir(), "world", "identity.json"))
+			identity, err := worldpeer.LoadOrCreateIdentity(filepath.Join(t.TempDir(), "world", "identity.json"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -197,7 +290,7 @@ func TestWorldConnectionNoticeRecovery(t *testing.T) {
 					}
 					ctx := r.Context()
 					defer socket.CloseNow()
-					accepted, err := world.AcceptSecureChannel(ctx, &testRelayFrameTransport{socket}, identity)
+					accepted, err := worldpeer.AcceptSecureChannel(ctx, &testRelayFrameTransport{socket}, identity)
 					if err != nil {
 						return
 					}
@@ -247,7 +340,7 @@ func TestWorldConnectionNoticeRecovery(t *testing.T) {
 			relayA, relayB := startRelay(true), startRelay(false)
 			defer relayA.Close()
 			defer relayB.Close()
-			link, err := world.FormatRemoteAccessURL(relayA.URL, world.RemoteAccessTarget{Name: "dev", PublicKey: identity.SignPublic, Entries: worldprotocol.PeerEntries{Relays: []string{relayA.URL, relayB.URL}}})
+			link, err := worldpeer.FormatRemoteAccessURL(relayA.URL, worldpeer.RemoteAccessTarget{Name: "dev", PublicKey: identity.SignPublic, Entries: worldprotocol.PeerEntries{Relays: []string{relayA.URL, relayB.URL}}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -301,22 +394,22 @@ func TestWorldConnectionNoticeRecovery(t *testing.T) {
 					}
 				}
 			}
-			waitFor("直连和所有中继都连不上。")
-			text := strings.Join(tester.Texts(), "\n")
-			if !tester.HasText("无法连接「dev」") || !tester.HasText(d.t("loading.history")) || strings.Contains(text, "无法打开") || strings.Contains(text, "/world/v1/") || strings.Contains(text, " via ") || strings.Count(text, "切回本机") == 0 {
-				t.Fatalf("unexpected connection notice: %q", text)
-			}
-			for _, relay := range []*httptest.Server{relayA, relayB} {
-				if !strings.Contains(text, strings.TrimPrefix(relay.URL, "http://")+"：服务暂不可用") {
-					t.Fatalf("relay host missing: %q", text)
+			waitDisconnected := func() {
+				deadline := time.Now().Add(8 * time.Second)
+				for time.Now().Before(deadline) {
+					window.dispatch()
+					tester.Frame()
+					if remote.connectionError != nil {
+						return
+					}
+					time.Sleep(20 * time.Millisecond)
 				}
+				t.Fatal("remote connection did not report an error")
 			}
-			capture("offline")
-			if err := tester.Click("复制错误详情"); err != nil {
-				t.Fatal(err)
-			}
-			if raw := tester.Clipboard(); !strings.Contains(raw, " via ") || !strings.Contains(raw, relayB.URL) {
-				t.Fatalf("raw connection error not copied: %q", raw)
+			waitDisconnected()
+			text := strings.Join(tester.Texts(), "\n")
+			if strings.Contains(text, "无法连接「dev」") || strings.Contains(text, " via ") || strings.Contains(text, "切回本机") {
+				t.Fatalf("connection details leaked outside server menu: %q", text)
 			}
 			// 3. 恢复线路，不按重试，检查同一对话的历史及错误卡片已经消失。
 			online.Store(true)
@@ -333,7 +426,7 @@ func TestWorldConnectionNoticeRecovery(t *testing.T) {
 			default:
 				t.Fatal("relay did not register a connected socket")
 			}
-			waitFor("直连和所有中继都连不上。")
+			waitDisconnected()
 			if !tester.HasText(history) || !tester.HasText("核对来源") {
 				t.Fatalf("offline page lost history or Agent tree: %q", tester.Texts())
 			}
@@ -385,13 +478,13 @@ func TestConnectionStatusBar(t *testing.T) {
 			tt.prepare(d)
 			tester := ui.NewTester(d.view, 1280, 820)
 			tester.SetLocale("zh-Hans")
-			// 状态栏的文字排在侧栏开关之后（文档顺序里最后一段）。
+			// 状态栏的文字从侧栏开关排到调试按钮，后面可能接着悬浮提示。
 			texts := tester.Texts()
-			start := slices.Index(texts, "切换侧栏")
-			if start < 0 {
+			start, end := slices.Index(texts, "切换侧栏"), slices.Index(texts, "调试")
+			if start < 0 || end < start {
 				t.Fatalf("status bar not found: %q", texts)
 			}
-			bar := texts[start:]
+			bar := texts[start : end+1]
 			if !slices.Contains(bar, "切换服务器  Workstation  "+tt.wantStatus) || !slices.Contains(bar, "Workstation") || slices.Contains(bar, "localhost:8790") || slices.Contains(bar, "重试") || slices.ContainsFunc(bar, func(s string) bool { return strings.Contains(s, raw) }) {
 				t.Fatalf("status bar texts %q, want server name with accessible status %q", bar, tt.wantStatus)
 			}
@@ -435,12 +528,19 @@ func TestDesktopSwitchServer(t *testing.T) {
 		t.Fatalf("ActiveServer = %q, want remote-1", d.preferences.ActiveServer)
 	}
 
-	// 3. 远端失败时对话区横幅显示远端名称和「切回本机」，点击后切回本机。
+	// 3. 远端失败后从服务器菜单切回本机。
 	d.connectionError = errors.New("dial tcp: connection refused")
 	tester := ui.NewTester(d.view, 1280, 820)
 	tester.SetLocale("zh-Hans")
+	if tester.HasText("无法连接「公司开发机」") {
+		t.Fatalf("connection reason shown outside the server menu: %q", tester.Texts())
+	}
+	if err := tester.Click(d.t("server.switch.menu") + "  公司开发机  " + d.t("connection.failed")); err != nil {
+		t.Fatal(err)
+	}
+	tester.Advance(time.Second)
 	if !tester.HasText("无法连接「公司开发机」") {
-		t.Fatalf("missing remote banner text in %q", tester.Texts())
+		t.Fatalf("missing menu error: %q", tester.Texts())
 	}
 	if !tester.HasText("切回本机") {
 		t.Fatalf("missing switch-to-local button in %q", tester.Texts())
@@ -891,7 +991,7 @@ func TestCrossServerReading(t *testing.T) {
 				server.connectionState = runtimeclient.ConnectionConnected
 				d.handleReadingFailed(stale, runtime.ErrConversationNotFound)
 				tester.Frame()
-				if !tester.HasText("Original") || !tester.HasText(d.t("server.switch.menu")+"  First  "+d.t("connected")) || d.serverConnection != old {
+				if !tester.HasText("Second") || tester.HasText("Original") || !tester.HasText(d.t("server.switch.menu")+"  First  "+d.t("connected")) || d.serverConnection != old {
 					t.Fatal(tester.Texts())
 				}
 				if err := tester.Click(d.t("retry")); err != nil {
@@ -963,7 +1063,7 @@ func TestServerListsAcrossSwitches(t *testing.T) {
 			aa, bb := &catalogClient{name: "first"}, &catalogClient{name: "second"}
 			a.client, b.client = aa, bb
 			load := func(s *serverConnection) {
-				d.activateForegroundServer(s, false)
+				d.activateForegroundServer(s)
 				d.loadAgents(s)
 				d.loadExecutors(s)
 				d.loadRecentConversations(s)
@@ -1199,8 +1299,9 @@ func TestSessionTabDelayedReply(t *testing.T) {
 // workspaceReadingClient 提供可区分的首屏并记录实际打开和关闭顺序。
 type workspaceReadingClient struct {
 	catalogClient
-	operations chan string
-	history    string
+	operations    chan string
+	history       string
+	terminalCalls chan string
 }
 
 func (c *workspaceReadingClient) OpenConversationSession(_ context.Context, req *runtimeclient.OpenConversationRequest) (defs.Conversation, error) {
@@ -1212,6 +1313,9 @@ func (c *workspaceReadingClient) CloseConversation(context.Context) error {
 	return nil
 }
 func (c *workspaceReadingClient) ListItems(_ context.Context, req *runtimeclient.ListItemsRequest) (runtimeclient.ListItemsResult, error) {
+	if req.Cursor != 0 {
+		return runtimeclient.ListItemsResult{}, nil
+	}
 	item := &defs.Item{ID: defs.ItemID(req.SessionID + "-saved"), Kind: defs.ItemMessage, Message: &defs.Message{Content: replaceDraftText(nil, c.history+" "+string(req.SessionID))}}
 	return runtimeclient.ListItemsResult{Items: []runtimeprotocol.LoggedItem{{Ordinal: 1, Item: item}}}, nil
 }
@@ -1223,12 +1327,31 @@ func (c *workspaceReadingClient) SubmitInput(_ context.Context, req *runtimeclie
 	return "sent", nil
 }
 
+func (c *workspaceReadingClient) SubscribeTerminals(context.Context) error {
+	if c.terminalCalls != nil {
+		c.terminalCalls <- "subscribe"
+	}
+	return nil
+}
+
+func (c *workspaceReadingClient) AttachTerminal(_ context.Context, id string, cursor uint64) (*runtimeprotocol.TerminalAttachResult, error) {
+	c.terminalCalls <- fmt.Sprintf("attach:%s:%d", id, cursor)
+	return &runtimeprotocol.TerminalAttachResult{Rows: 30, Cols: 100}, nil
+}
+
 // TestConversationWorkspaceHandoff 验证切换释放原订阅，返回时完整地重新同步原标签对象。
 func TestConversationWorkspaceHandoff(t *testing.T) {
+	ui.TakeTurn(t)
 	for _, tc := range []struct {
-		name                string
-		cross, failExternal bool
-	}{{"same server", false, false}, {"cross server", true, false}, {"external child fails", false, true}} {
+		name                                        string
+		cross, failExternal, replaceRoot, supersede bool
+	}{
+		{name: "same server"},
+		{name: "cross server", cross: true},
+		{name: "external child fails", failExternal: true},
+		{name: "external root history replaced", replaceRoot: true},
+		{name: "cached cross-server opening superseded", cross: true, supersede: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := testDesktop()
 			ctx, cancel := context.WithCancel(t.Context())
@@ -1243,12 +1366,19 @@ func TestConversationWorkspaceHandoff(t *testing.T) {
 			serverB, clientB := serverA, clientA
 			if tc.cross {
 				d.preferences.RemoteServers = []remoteServer{{ID: "B", URL: "ws://b"}}
+				clientA.terminalCalls = make(chan string, 8)
 				clientB = &workspaceReadingClient{operations: make(chan string, 16), history: "server B"}
 				serverB = &serverConnection{profileID: "B", serverID: "id-B", url: "ws://b", ctx: ctx, client: clientB, connectionState: runtimeclient.ConnectionConnected}
 				d.serverConnections["B"] = serverB
 			}
 			convA := defs.Conversation{ID: "A", RootSessionID: "root-A", Title: "Conversation A"}
 			convB := defs.Conversation{ID: "B", RootSessionID: "root-B", Title: "Conversation B"}
+			settle := func() {
+				d.tasks.Wait()
+				window.dispatch()
+				d.tasks.Wait()
+				window.dispatch()
+			}
 			opened := func(client *workspaceReadingClient, want string) {
 				t.Helper()
 				select {
@@ -1263,12 +1393,37 @@ func TestConversationWorkspaceHandoff(t *testing.T) {
 			syncRoot := func(server *serverConnection, conv defs.Conversation) {
 				t.Helper()
 				seq := server.foregroundEvents.Load()
-				d.handleServerEvent(server, seq, &runtimeclient.ConversationSynced{ConversationID: conv.ID, Conversation: conv, OpenRequest: seq})
-				d.handleServerEvent(server, seq, &runtimeclient.SessionSynced{ConversationID: conv.ID, SessionID: conv.RootSessionID})
-				d.tasks.Wait()
-				window.dispatch()
-				d.tasks.Wait()
-				window.dispatch()
+				snapshot := &runtimeclient.SessionSynced{ConversationID: conv.ID, SessionID: conv.RootSessionID}
+				info := runtime.SessionRuntimeInfo{Session: defs.Session{ID: conv.RootSessionID, ConversationID: conv.ID}}
+				if tc.replaceRoot && conv.ID == convA.ID {
+					info.Session.External = &defs.ExternalSession{AgentType: defs.AgentTypeACP}
+					snapshot.External = true
+					snapshot.HistoryAction = runtimeclient.HistoryReplace
+				}
+				d.handleServerEvent(server, seq, &runtimeclient.ConversationSynced{ConversationID: conv.ID, Conversation: conv, OpenRequest: seq, SessionInfos: []runtime.SessionRuntimeInfo{info}})
+				d.handleServerEvent(server, seq, snapshot)
+				if tc.replaceRoot && conv.ID == convA.ID && d.workspace.record.ID == convA.ID {
+					test := ui.NewTester(func() {
+						d.applyAppearance()
+						ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() { d.itemsView(d.workspace.getRootSessionTab(), nil) })
+					}, 800, 600)
+					defer test.Close()
+					if !test.HasText("before departure root-A") {
+						t.Fatalf("HistoryReplace cleared the visible cache before the page arrived: %v", test.Texts())
+					}
+				}
+				settle()
+			}
+			assertTerminal := func(terminal *terminalTab) {
+				t.Helper()
+				var calls []string
+				for len(clientA.terminalCalls) != 0 {
+					calls = append(calls, <-clientA.terminalCalls)
+				}
+				slices.Sort(calls)
+				if !slices.Equal(calls, []string{"attach:terminal-A:24", "subscribe"}) || terminal.phase != terminalRunning {
+					t.Fatalf("terminal subscriptions not restored: %v, phase=%v", calls, terminal.phase)
+				}
 			}
 			d.beginConversationReading(serverA, convA.ID, convA.RootSessionID, convA)
 			opened(clientA, "open:A:root-A")
@@ -1279,6 +1434,21 @@ func TestConversationWorkspaceHandoff(t *testing.T) {
 			d.openSessionTab(workspaceA, workspaceA.layout, "hidden")
 			hidden := workspaceA.lastSessionTab
 			opened(clientA, "open:A:hidden")
+			d.handleServerEvent(serverA, serverA.foregroundEvents.Load(), &runtimeclient.SessionSynced{ConversationID: "A", SessionID: "hidden"})
+			d.tasks.Wait()
+			window.dispatch()
+			if len(hidden.items) != 1 || draftText(hidden.items[0].Item.Message.Content) != "before departure hidden" {
+				t.Fatal("initial native child session did not load")
+			}
+			hidden.items = append([]viewItem{{Ordinal: 1, Item: &defs.Item{ID: "older-page"}}}, hidden.items...)
+			hidden.itemCursor = 50
+			var terminal *terminalTab
+			if tc.cross {
+				terminal = newTerminalTab(workspaceA, "local", "/work")
+				terminal.terminalID, terminal.phase, terminal.receivedCursor = "terminal-A", terminalRunning, 24
+				workspaceA.layout.tabs = append(workspaceA.layout.tabs, terminal)
+				defer terminal.state.Close()
+			}
 			d.openSessionTab(workspaceA, workspaceA.layout, "external")
 			external := workspaceA.lastSessionTab
 			opened(clientA, "open:A:external")
@@ -1307,13 +1477,34 @@ func TestConversationWorkspaceHandoff(t *testing.T) {
 			}
 			clientA.history = "written while away"
 			d.beginConversationReading(serverA, convA.ID, convA.RootSessionID, convA)
+			if d.workspace != workspaceA || len(root.items) != 1 || draftText(root.items[0].Item.Message.Content) != "before departure root-A" || len(hidden.items) != 2 || d.getVisibleConversationOpening() != nil {
+				t.Fatal("cached conversation did not become visible before resync")
+			}
 			if !tc.cross {
 				opened(clientB, "close")
 			}
 			opened(clientA, "open:A:root-A")
+			if tc.supersede {
+				// 缓存页还没收到快照，用户已在同一台服务器选择了另一个对话。
+				next := defs.Conversation{ID: "A2", RootSessionID: "root-A2", Title: "Conversation A2"}
+				d.beginConversationReading(serverA, next.ID, next.RootSessionID, next)
+				opened(clientA, "close")
+				opened(clientA, "open:A2:root-A2")
+				settle()
+				// 等新的同服退订回执触发终端请求，并把挂接结果交给窗口。
+				d.tasks.Wait()
+				window.dispatch()
+				assertTerminal(terminal)
+				syncRoot(serverA, next)
+				if d.workspace.record.ID != next.ID {
+					t.Fatal("replacement conversation did not open")
+				}
+				return
+			}
 			syncRoot(serverA, convA)
 			if tc.cross {
 				opened(clientB, "close")
+				assertTerminal(terminal)
 			}
 			var reopened []string
 			for range 2 {
@@ -1387,6 +1578,53 @@ func TestSessionSyncPaging(t *testing.T) {
 				t.Fatal(tab.items)
 			}
 		})
+	}
+}
+
+// TestSessionSyncTrailingReasoning 检查重连后已结束但未保存的空思考不遮住最终回复。
+func TestSessionSyncTrailingReasoning(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, touch := range []bool{false, true} {
+		for _, tc := range []struct {
+			name       string
+			status     defs.ReasoningStatus
+			showAnswer bool
+		}{
+			{"completed", defs.ReasoningCompleted, true},
+			{"interrupted", defs.ReasoningInterrupted, true},
+			{"still streaming", "", false},
+		} {
+			t.Run(fmt.Sprintf("touch=%t/%s", touch, tc.name), func(t *testing.T) {
+				d := testDesktop()
+				d.mobilePlatform = &touch
+				d.preferences.ProcessAggregation.Reasoning = true
+				d.preferences.ProcessAggregation.ProgressReplies = true
+				openIdleConversation(d, "turn")
+				tab := d.getSelectedSessionTab()
+				tab.readingReady = true
+				tester := ui.NewTester(func() { d.applyAppearance(); d.itemsView(tab, nil) }, 390, 460)
+				defer tester.Close()
+				d.handleClientEvent(d.serverConnection, &runtimeclient.SessionSyncing{ConversationID: "conversation", SessionID: "root"})
+				d.handleClientEvent(d.serverConnection, &runtimeclient.SessionSynced{
+					ConversationID: "conversation", SessionID: "root",
+					StreamingItems: []runtimeprotocol.StreamingItem{
+						{ItemIndex: 0, Item: &defs.Item{ID: "answer", Kind: defs.ItemMessage, TurnID: "turn", ModelCallID: "call", Message: &defs.Message{
+							Content: []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: "Final answer after reconnect"}}},
+						}}},
+						{ItemIndex: 1, Item: &defs.Item{ID: "reason", Kind: defs.ItemReasoning, TurnID: "turn", ModelCallID: "call", Reasoning: &defs.Reasoning{
+							Status: tc.status, Encrypted: "opaque",
+						}}},
+					},
+				})
+				tester.Frame()
+				if got := tester.HasText("Final answer after reconnect"); got != tc.showAnswer {
+					t.Fatalf("最终回复可见=%t，期望 %t：%v", got, tc.showAnswer, tester.Texts())
+				}
+				if got := tester.HasText(d.t("reasoning.thinking")); got == tc.showAnswer {
+					t.Fatalf("重连后思考提示可见=%t：%v", got, tester.Texts())
+				}
+			})
+		}
 	}
 }
 

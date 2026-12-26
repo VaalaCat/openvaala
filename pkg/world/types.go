@@ -8,6 +8,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/coder/websocket"
 )
@@ -53,43 +54,9 @@ type Address struct {
 	Target string `json:"target,omitempty"`
 }
 
-// ── 节点拨号 ──
-
-// PeerRoute 记录一次拨号实际连上的地址；URL 为空表示尚未连上。
-type PeerRoute struct {
-	// URL 是直连地址或命中的中继实例地址。
-	URL string
-	// RelayEntry 是该实例所属的中继入口；直连时为空。
-	RelayEntry string
-}
-
-// PeerRouteFailure 保存一次拨号的路线、实际主机和原始错误。
-type PeerRouteFailure struct {
-	Route PeerRoute
-	Host  string
-	Err   error
-}
-
-// PeerDialError 汇总目标所有未能连通的线路。
-type PeerDialError struct {
-	Target   string
-	Failures []PeerRouteFailure
-}
-
-// ── 节点身份密钥 ──
-
-// NodeIdentity 保存本机持久身份，私钥仅用于本地签名和密钥协商。
-type NodeIdentity struct {
-	NodeID      string `json:"node_id"`
-	SignPublic  []byte `json:"sign_public"`
-	SignPrivate []byte `json:"sign_private"`
-	BoxPublic   []byte `json:"box_public"`
-	BoxPrivate  []byte `json:"box_private"`
-}
-
 // ── 联邦信封 ──
 
-// wireMessage 是在 SecureChannel 密文内传输的联邦消息信封。
+// wireMessage 是在 worldpeer.SecureChannel 密文内传输的联邦消息信封。
 type wireMessage struct {
 	Kind       string             `json:"kind"` // message | reply | ack | status_query | control_request | control_response
 	MessageID  string             `json:"message_id"`
@@ -390,7 +357,7 @@ type peerChannel struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 
-	secure SecureChannel
+	secure worldpeer.SecureChannel
 
 	lastUsed time.Time
 	outbound []wireMessage
@@ -410,9 +377,6 @@ type cachedMember struct {
 	member  worldprotocol.DomainMember
 	expires time.Time
 }
-
-// directFrameTransport 将单帧映射成一条二进制 WebSocket 消息。
-type directFrameTransport struct{ socket *websocket.Conn }
 
 // ── 节点事件 ──
 
@@ -452,13 +416,13 @@ func (RelayIncoming) isNodeEvent() {}
 
 // directAccepted 由直连 HTTP 路由升级 WebSocket 后提交。
 type directAccepted struct {
-	transport *directFrameTransport
+	transport *worldpeer.WebSocketFrames
 }
 
 // channelNegotiated 由拨号任务在握手结束时提交，接收任务同时交付已解密的首条消息。
 type channelNegotiated struct {
 	link         *peerChannel
-	secure       SecureChannel
+	secure       worldpeer.SecureChannel
 	peerKey      []byte
 	firstMessage *wireMessage
 	err          error

@@ -328,7 +328,7 @@ export function ModelPicker({
               }
             >
               {t("externalSession.more")}
-              <ChevronDownIcon />
+              <ChevronDownIcon className="size-icon-secondary" />
             </PopoverTrigger>
             <PopoverContent
               side="top"
@@ -375,7 +375,7 @@ export function ModelPicker({
         {showReasoningEffort && effort && (
           <span className="shrink-0 color-muted">{effort}</span>
         )}
-        <ChevronDownIcon className="shrink-0" />
+        <ChevronDownIcon className="size-icon-secondary shrink-0" />
       </Button>
     )
     const onCompactOpenChange = (next: boolean) => {

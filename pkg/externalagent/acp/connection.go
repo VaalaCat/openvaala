@@ -56,29 +56,45 @@ func (s *acpAgentSession) startACPConnection(ctx context.Context, ws workspace.W
 	if err != nil {
 		return nil, err
 	}
-	words := []string{"exec", "env", "--"}
+	// 1. 合并配置与会话环境；SSH 仍从标准输入读取会话令牌。
 	variables := maps.Clone(command.Env)
 	if variables == nil {
 		variables = make(map[string]string)
 	}
 	maps.Copy(variables, env)
-	token, hasToken := variables["OPENVAALA_TOKEN"]
-	if hasToken {
-		if strings.ContainsRune(token, 0) {
-			return nil, errors.New("invalid ACP session token")
-		}
+	request := &workspace.ProcessRequest{Directory: cwd, Stderr: processLog{ctx}}
+	var token string
+	var sendToken bool
+	shell, ok := ws.(workspace.ShellProcessWorkspace)
+	usesShell := ok && shell.UsesShellProcessCommand()
+	if usesShell {
+		token, sendToken = variables["OPENVAALA_TOKEN"]
 		delete(variables, "OPENVAALA_TOKEN")
-		// bash 从非 TTY stdin 消费一个 NUL 结尾的私有值，再让后端独占余下的 ACP 流。
-		words = append([]string{"IFS= read -r -d '' OPENVAALA_TOKEN && export OPENVAALA_TOKEN &&"}, words...)
 	}
+	if strings.ContainsRune(token, 0) {
+		return nil, errors.New("invalid ACP session token")
+	}
+	var environment []string
 	for _, key := range slices.Sorted(maps.Keys(variables)) {
 		if key == "" || strings.ContainsAny(key, "=\x00") {
 			return nil, errors.New("invalid ACP environment variable name")
 		}
-		words = append(words, workspace.QuoteShellWord(key+"="+variables[key]))
+		if strings.ContainsRune(variables[key], 0) {
+			return nil, errors.New("invalid ACP environment variable value")
+		}
+		environment = append(environment, key+"="+variables[key])
 	}
-	for _, word := range append([]string{command.Command}, command.Args...) {
-		words = append(words, workspace.QuoteShellWord(word))
+	if usesShell {
+		words := []string{"exec", "env", "--"}
+		if sendToken {
+			words = append([]string{"IFS= read -r -d '' OPENVAALA_TOKEN && export OPENVAALA_TOKEN &&"}, words...)
+		}
+		for _, word := range slices.Concat(environment, []string{command.Command}, command.Args) {
+			words = append(words, workspace.QuoteShellWord(word))
+		}
+		request.Command = strings.Join(words, " ")
+	} else {
+		request.Program, request.Args, request.Env = command.Command, command.Args, environment
 	}
 	// 本机直接把文件描述符交给子进程，进程退出不依赖 Go 的 stdin 复制协程。
 	input, writer, err := os.Pipe()
@@ -86,7 +102,8 @@ func (s *acpAgentSession) startACPConnection(ctx context.Context, ws workspace.W
 		return nil, err
 	}
 	reader, output := io.Pipe()
-	process, err := ws.StartProcess(ctx, &workspace.ProcessRequest{Directory: cwd, Command: strings.Join(words, " "), Stdin: input, Stdout: output, Stderr: processLog{ctx}})
+	request.Stdin, request.Stdout = input, output
+	process, err := ws.StartProcess(ctx, request)
 	if err != nil {
 		input.Close()
 		writer.Close()
@@ -109,7 +126,7 @@ func (s *acpAgentSession) startACPConnection(ctx context.Context, ws workspace.W
 		close(c.exited)
 		output.Close()
 	}()
-	if hasToken {
+	if sendToken {
 		if _, err := io.WriteString(writer, token+"\x00"); err != nil {
 			c.close()
 			return nil, fmt.Errorf("initialize ACP process environment: %w", err)
@@ -159,9 +176,7 @@ func (c *acpConnection) close() {
 	select {
 	case <-c.exited:
 	default:
-		if err := c.process.Terminate(); err != nil {
-			_ = c.process.Close()
-		}
+		_ = workspace.CloseProcess(c.process)
 		<-c.exited
 	}
 	<-c.client.Done()

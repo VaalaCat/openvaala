@@ -30,6 +30,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/storage/sqlite"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
 	"github.com/coder/websocket"
@@ -159,7 +160,7 @@ func newTestFederation(t *testing.T, relayMode ...string) *testFederation {
 	return f
 }
 
-func (f *testFederation) register(t *testing.T, name string) NodeIdentity {
+func (f *testFederation) register(t *testing.T, name string) worldpeer.NodeIdentity {
 	t.Helper()
 	// 1. 签发一次性凭据并使用本机真实身份入网。
 	identity := testNodeIdentity(t)
@@ -375,7 +376,7 @@ func TestWorldNodeDelivery(t *testing.T) {
 	}
 }
 
-func testDialDirect(t *testing.T, local, remote *testWorldNode) SecureChannel {
+func testDialDirect(t *testing.T, local, remote *testWorldNode) worldpeer.SecureChannel {
 	t.Helper()
 	// 1. 实际握手后由测试端控制信封次序。
 	socket, _, err := websocket.Dial(t.Context(), remote.url+"/world/v1/direct?purpose=world&target="+base64.RawURLEncoding.EncodeToString(remote.opt.Identity.SignPublic),
@@ -385,14 +386,14 @@ func testDialDirect(t *testing.T, local, remote *testWorldNode) SecureChannel {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	secure, err := DialSecureChannel(ctx, &directFrameTransport{socket}, &local.opt.Identity, remote.opt.Identity.SignPublic, ChannelPurposeWorld)
+	secure, err := worldpeer.DialSecureChannel(ctx, &worldpeer.WebSocketFrames{Conn: socket}, &local.opt.Identity, remote.opt.Identity.SignPublic, worldpeer.ChannelPurposeWorld)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { secure.Close() })
 	return secure
 }
-func writeWireMessage(t *testing.T, ch SecureChannel, msg wireMessage) {
+func writeWireMessage(t *testing.T, ch worldpeer.SecureChannel, msg wireMessage) {
 	t.Helper()
 	data, err := json.Marshal(msg)
 	if err != nil {
@@ -402,7 +403,7 @@ func writeWireMessage(t *testing.T, ch SecureChannel, msg wireMessage) {
 		t.Fatal(err)
 	}
 }
-func readWireMessage(t *testing.T, ch SecureChannel) wireMessage {
+func readWireMessage(t *testing.T, ch worldpeer.SecureChannel) wireMessage {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -494,7 +495,7 @@ func replaceControlConnection(t *testing.T, w *testWorldNode) {
 	// 1. 等待控制面确认新的 epoch，再断开临时连接。
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	url, _ := GetWorldSocketURL(w.opt.ServerURL, "/world/v1/connect")
+	url, _ := worldpeer.GetWorldSocketURL(w.opt.ServerURL, "/world/v1/connect")
 	conn, _, err := websocket.Dial(ctx, url, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -629,7 +630,7 @@ func TestWorldNodeReconciliation(t *testing.T) {
 		{"lost ack", false, false}, {"lost reply", true, false}, {"not found resends original id", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// 1. 可控对端同样通过通讯录与 SecureChannel 验签，可逐条断开或重放回信。
+			// 1. 可控对端同样通过通讯录与 worldpeer.SecureChannel 验签，可逐条断开或重放回信。
 			sockets := make(chan *websocket.Conn, 8)
 			endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				socket, err := websocket.Accept(w, r, nil)
@@ -644,13 +645,13 @@ func TestWorldNodeReconciliation(t *testing.T) {
 			a.start(t)
 			b.start(t)
 			a.waitPeer(t, "bob", true)
-			accept := func() SecureChannel {
+			accept := func() worldpeer.SecureChannel {
 				t.Helper()
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 				select {
 				case socket := <-sockets:
-					ch, err := AcceptSecureChannel(ctx, &directFrameTransport{socket}, b.opt.Identity)
+					ch, err := worldpeer.AcceptSecureChannel(ctx, &worldpeer.WebSocketFrames{Conn: socket}, b.opt.Identity)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -1073,7 +1074,7 @@ func TestWorldHomeRelayAttachment(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
-			channel, _, err := new(PeerDialer).DialPeer(ctx, RemoteAccessTarget{Name: "bob@" + testDomain, PublicKey: bob.opt.Identity.SignPublic, Entries: worldprotocol.PeerEntries{Relays: []string{proxy.URL}}}, &alice, ChannelPurposeWorld)
+			channel, _, err := new(worldpeer.PeerDialer).DialPeer(ctx, worldpeer.RemoteAccessTarget{Name: "bob@" + testDomain, PublicKey: bob.opt.Identity.SignPublic, Entries: worldprotocol.PeerEntries{Relays: []string{proxy.URL}}}, &alice, worldpeer.ChannelPurposeWorld)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1108,7 +1109,7 @@ func TestWorldReceiveACL(t *testing.T) {
 			if route == "direct" {
 				entries = worldprotocol.PeerEntries{DirectURLs: []string{b.url}}
 			}
-			ch, _, err := new(PeerDialer).DialPeer(t.Context(), RemoteAccessTarget{Name: "bob@" + testDomain, PublicKey: b.opt.Identity.SignPublic, Entries: entries}, &a.opt.Identity, ChannelPurposeWorld)
+			ch, _, err := new(worldpeer.PeerDialer).DialPeer(t.Context(), worldpeer.RemoteAccessTarget{Name: "bob@" + testDomain, PublicKey: b.opt.Identity.SignPublic, Entries: entries}, &a.opt.Identity, worldpeer.ChannelPurposeWorld)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1155,7 +1156,7 @@ func TestWorldInboundChannelProof(t *testing.T) {
 			if scenario == "delayed relay accept" {
 				relayCtx, stop := context.WithTimeout(ctx, 1400*time.Millisecond)
 				defer stop()
-				ch, _, err := new(PeerDialer).DialPeer(relayCtx, RemoteAccessTarget{Name: "bob@" + testDomain, PublicKey: b.opt.Identity.SignPublic, Entries: worldprotocol.PeerEntries{Relays: []string{f.url}}}, &a.opt.Identity, ChannelPurposeWorld)
+				ch, _, err := new(worldpeer.PeerDialer).DialPeer(relayCtx, worldpeer.RemoteAccessTarget{Name: "bob@" + testDomain, PublicKey: b.opt.Identity.SignPublic, Entries: worldprotocol.PeerEntries{Relays: []string{f.url}}}, &a.opt.Identity, worldpeer.ChannelPurposeWorld)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1363,7 +1364,7 @@ func TestWorldMessagePermissions(t *testing.T) {
 	if ErrorCode(err) != "world_peer_not_found" || err.Error() != `world peer "missing@world.example" is not in directory` {
 		t.Fatal(err)
 	}
-	_, _, err = new(PeerDialer).DialPeer(t.Context(), RemoteAccessTarget{Name: "alice@remote.test", PublicKey: a.opt.Identity.SignPublic}, &b.opt.Identity, ChannelPurposeWorld)
+	_, _, err = new(worldpeer.PeerDialer).DialPeer(t.Context(), worldpeer.RemoteAccessTarget{Name: "alice@remote.test", PublicKey: a.opt.Identity.SignPublic}, &b.opt.Identity, worldpeer.ChannelPurposeWorld)
 	if ErrorCode(err) != "world_target_unreachable" || err.Error() != "cannot reach alice@remote.test: direct addresses and all relays are unreachable" {
 		t.Fatal(err)
 	}
@@ -1391,7 +1392,7 @@ func TestWorldRemoteAccessPage(t *testing.T) {
 
 type discardRemoteRPC struct{}
 
-func (discardRemoteRPC) ServeWorldRPC(_ context.Context, channel SecureChannel) error {
+func (discardRemoteRPC) ServeWorldRPC(_ context.Context, channel worldpeer.SecureChannel) error {
 	channel.Close()
 	return nil
 }

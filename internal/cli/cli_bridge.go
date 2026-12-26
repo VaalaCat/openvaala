@@ -7,10 +7,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"syscall"
 
 	"github.com/VaalaCat/openvaala/pkg/storage/sqlite"
 	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/spf13/cobra"
 )
 
@@ -43,7 +43,7 @@ func runBridgeCommand(command *cobra.Command, _ []string) (err error) {
 	defer func() { err = errors.Join(err, shutdown(context.WithoutCancel(ctx))) }()
 
 	directory := filepath.Join(cfg.GetDataDirectory(), "world")
-	identity, err := world.LoadOrCreateIdentity(filepath.Join(directory, "identity.json"))
+	identity, err := worldpeer.LoadOrCreateIdentity(filepath.Join(directory, "identity.json"))
 	if err != nil {
 		return err
 	}
@@ -65,7 +65,7 @@ func runBridgeCommand(command *cobra.Command, _ []string) (err error) {
 	return err
 }
 
-// openBridgeStdio 为桥接命令准备可关闭的标准流，返回独立句柄的清理函数。
+// openBridgeStdio 为桥接命令准备可关闭的标准流，返回标准流清理函数。
 func openBridgeStdio(command *cobra.Command) (io.ReadCloser, io.WriteCloser, func(), error) {
 	input, ok := command.InOrStdin().(io.ReadCloser)
 	if !ok {
@@ -75,11 +75,13 @@ func openBridgeStdio(command *cobra.Command) (io.ReadCloser, io.WriteCloser, fun
 	if !ok {
 		return nil, nil, nil, errors.New("bridge stdout must be closable")
 	}
-	stdin, err := openBridgePipe(input)
+	inputFile, _ := input.(*os.File)
+	stdin, err := openBridgePipe(inputFile)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("prepare bridge stdin: %w", err)
 	}
-	stdout, err := openBridgePipe(output)
+	outputFile, _ := output.(*os.File)
+	stdout, err := openBridgePipe(outputFile)
 	if err != nil {
 		if stdin != nil {
 			stdin.Close()
@@ -100,29 +102,4 @@ func openBridgeStdio(command *cobra.Command) (io.ReadCloser, io.WriteCloser, fun
 			stdout.Close()
 		}
 	}, nil
-}
-
-// openBridgePipe 给继承的管道和 socket 创建可由 Close 中断的独立文件句柄。
-func openBridgePipe(stream io.Closer) (*os.File, error) {
-	file, ok := stream.(*os.File)
-	if !ok {
-		return nil, nil
-	}
-	info, err := file.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if info.Mode()&(os.ModeNamedPipe|os.ModeSocket|os.ModeCharDevice) == 0 {
-		return nil, nil
-	}
-	fd, err := syscall.Dup(int(file.Fd()))
-	if err != nil {
-		return nil, err
-	}
-	syscall.CloseOnExec(fd)
-	if err := syscall.SetNonblock(fd, true); err != nil {
-		syscall.Close(fd)
-		return nil, err
-	}
-	return os.NewFile(uintptr(fd), file.Name()), nil
 }

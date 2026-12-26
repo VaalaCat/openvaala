@@ -16,7 +16,13 @@ import (
 )
 
 func TestACPFileToolMapping(t *testing.T) {
-	executors := []conversation.ExecutorDetails{{ID: "local", WorkspaceDirectory: "/local"}, {ID: "remote", WorkspaceDirectory: "/remote"}}
+	executors := []conversation.ExecutorDetails{
+		{ID: "local", PathStyle: defs.PathStylePOSIX, WorkspaceDirectory: "/local"},
+		{ID: "remote", PathStyle: defs.PathStylePOSIX, WorkspaceDirectory: "/remote"},
+		{ID: "double-slash", PathStyle: defs.PathStylePOSIX, WorkspaceDirectory: "//srv/project"},
+		{ID: "windows", PathStyle: defs.PathStyleWindows, WorkspaceDirectory: `C:\project`},
+		{ID: "windows-no-root", PathStyle: defs.PathStyleWindows},
+	}
 	for _, tc := range []struct {
 		tool, args, path string
 		kind             acp.ToolKind
@@ -25,6 +31,11 @@ func TestACPFileToolMapping(t *testing.T) {
 		{"edit_file", `{"path":"readme.txt","executor":"remote"}`, "/remote/readme.txt", acp.ToolKindEdit},
 		{"write_file", `{"path":"/local/new.txt"}`, "/local/new.txt", acp.ToolKindEdit},
 		{"apply_patch", `{"patch":"*** Begin Patch\n*** Add File: new.txt\n+new\n*** End Patch"}`, "/local/new.txt", acp.ToolKindEdit},
+		{"read_file", `{"path":"sub/note.txt","executor":"windows"}`, `C:\project\sub\note.txt`, acp.ToolKindRead},
+		{"read_file", `{"path":"D:/other/./note.txt","executor":"windows"}`, `D:\other\note.txt`, acp.ToolKindRead},
+		{"read_file", `{"path":"sub\\note.txt","executor":"remote"}`, `/remote/sub\note.txt`, acp.ToolKindRead},
+		{"read_file", `{"path":"sub/note.txt","executor":"double-slash"}`, "/srv/project/sub/note.txt", acp.ToolKindRead},
+		{"read_file", `{"path":"D:/other/./note.txt","executor":"windows-no-root"}`, `D:\other\note.txt`, acp.ToolKindRead},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
 			kind := getACPToolKind(tc.tool)
@@ -232,6 +243,10 @@ var acpGlobalHeaders = map[string]string{"User-Agent": acpGlobalUserAgent, acpEd
 // TestGetACPClientMCPTransport 检查本机 MCP 传输的目录、环境和请求头。
 func TestGetACPClientMCPTransport(t *testing.T) {
 	// 1. 准备工作目录并列出三种传输配置。
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	directory, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -250,8 +265,8 @@ func TestGetACPClientMCPTransport(t *testing.T) {
 			getServer: func(string) acp.McpServer {
 				return acp.McpServer{Stdio: &acp.McpServerStdio{
 					Name:    "fs",
-					Command: "sh",
-					Args:    []string{"-c", `printf '%s|%s|%s' "$MCP_TEST_ENV" "$KEEP" "$(pwd)"`},
+					Command: executable,
+					Args:    []string{"--openvaala-test-mcp-environment"},
 					Env: []acp.EnvVariable{{
 						Name:  "MCP_TEST_ENV",
 						Value: "from-editor",

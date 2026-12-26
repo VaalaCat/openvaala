@@ -1,5 +1,6 @@
 import type {
   Conversation,
+  ExecutorCapability,
   ExecutorDetails,
   ExecutorSettings,
 } from "./api/protocol.gen"
@@ -14,6 +15,24 @@ export const recentDirectoryLimit = 5
 export interface NewConversationLocationState {
   // 侧栏选中的工作位置
   preset?: ExecutorSettings
+}
+
+// 每项操作优先选对话的默认 Executor，否则按列表顺序取第一台可用机器。
+export function getWorkspaceActionExecutors(
+  settings: ExecutorSettings,
+  executors: ExecutorDetails[]
+): { terminal?: string; browser?: string } {
+  const preferred = settings.default_executor_id || fallbackExecutorID
+  const allowed = settings.executor_ids
+  const available = executors.filter(
+    ({ id }) => !allowed?.length || allowed.includes(id)
+  )
+  const primary = available.find(({ id }) => id === preferred)
+  const select = (capability: ExecutorCapability) =>
+    primary?.capabilities.includes(capability)
+      ? primary.id
+      : available.find((e) => e.capabilities.includes(capability))?.id
+  return { terminal: select("terminal"), browser: select("browser") }
 }
 
 // 每个 Executor 的目录编辑和已解析值。
@@ -115,8 +134,26 @@ export function getRecentDirectories(
 }
 
 // 返回已有对话顶栏中的非本机执行器名称。
-export function getExecutorSubtitle(executor?: ExecutorDetails): string | undefined {
+export function getExecutorSubtitle(
+  executor?: ExecutorDetails
+): string | undefined {
   // 1. 执行器未加载或使用本机时不显示副标题。
   if (!executor?.kind || executor.kind === "local") return
   return executor.description?.trim().replace(/\s+/g, " ") || executor.id
+}
+
+// 对话设置只把目录子页已确认的值带回主页；空值撤销该 Executor 的目录。
+export function applyWorkspaceDirectoryEdits(
+  saved?: Record<string, string>,
+  edits?: Record<string, string>
+) {
+  const workspaceDirectories = { ...saved }
+  let directoriesChanged = false
+  for (const [executorID, directory] of Object.entries(edits ?? {})) {
+    if ((saved?.[executorID] ?? "") === directory) continue
+    directoriesChanged = true
+    if (directory) workspaceDirectories[executorID] = directory
+    else delete workspaceDirectories[executorID]
+  }
+  return { workspaceDirectories, directoriesChanged }
 }

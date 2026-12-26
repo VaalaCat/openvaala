@@ -3,10 +3,37 @@ package app
 import (
 	"errors"
 	"github.com/VaalaCat/mygo"
+	"github.com/VaalaCat/mygo/ui"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"net/url"
 	"strings"
 )
+
+// webViewTitleBar 是网页需为宿主窗口控件预留的尺寸，单位为窗口逻辑点。
+type webViewTitleBar struct {
+	Height     float64 `json:"height"`
+	InsetLeft  float64 `json:"insetLeft"`
+	InsetRight float64 `json:"insetRight"`
+}
+
+// watchWebViewTitleBar 将宿主窗口的标题栏尺寸同步到网页状态。
+func (d *Desktop) watchWebViewTitleBar(publish func()) {
+	// 1. 桌面按窗口逻辑点推送，原生阅读区的缩放不改变网页留白。
+	if d.isMobile() {
+		return
+	}
+	c := ui.Current()
+	bar := c.TitleBar()
+	ui.Watch(bar.Get, func(b, _ ui.TitleBar) {
+		zoom := c.Zoom()
+		titleBar := webViewTitleBar{float64(b.Height * zoom), float64(b.Left * zoom), float64(b.Right * zoom)}
+		if d.webViewTitleBar != nil && *d.webViewTitleBar == titleBar {
+			return
+		}
+		d.webViewTitleBar = &titleBar
+		publish()
+	})
+}
 
 func (d *Desktop) isMobile() bool {
 	if d.mobilePlatform != nil {
@@ -32,15 +59,20 @@ func (d *Desktop) switchUIMode(mode UIMode) error {
 			return err
 		}
 	}
+	d.setUIMode(mode)
+	if mode == UIModeNative {
+		d.restoreAppConversation()
+	}
+	return nil
+}
+
+// setUIMode 切换渲染方式和菜单，保留原生界面的编辑现场。
+func (d *Desktop) setUIMode(mode UIMode) {
 	d.preferences.UIMode = mode
 	d.uiMode.Set(mode)
 	d.windowHidden = d.suspended || mode == UIModeWebView
 	d.visibilityChanged.Notify()
 	d.installMenu()
-	if mode == UIModeNative {
-		d.restoreAppConversation()
-	}
-	return nil
 }
 func (d *Desktop) restoreAppConversation() {
 	if !d.restoreConversation || d.preferences.UIMode != UIModeNative || d.serverConnection == nil || d.serverConnection.client == nil || d.preferences.ActiveConversationServer != d.serverConnection.profileID {

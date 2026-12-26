@@ -36,6 +36,7 @@ import { LatticeLoader } from "@/components/base/lattice-loader"
 import { ListEmpty } from "@/components/base/list-empty"
 import { sidebarIconButtonProps } from "@/components/base/sidebar-icon-button"
 import { NavigationButton } from "@/components/base/navigation-button"
+import { RequestError } from "@/components/base/request-error"
 import { StatusDot } from "@/components/base/status-dot"
 import {
   ConversationListItem,
@@ -112,6 +113,7 @@ import {
 import { executorListOptions } from "@/lib/query/executor"
 import { worldThreadsOptions } from "@/lib/query/world"
 import { formatRelativeTime } from "@/lib/relative-time"
+import { shouldShowLoadError } from "@/lib/rpc-error"
 import { cn } from "@/lib/utils"
 import {
   getConversationWorkLocation,
@@ -128,9 +130,13 @@ function isOffline(state: ConnectionState | undefined) {
 // 左栏用勾选的连接查项目、时间线和搜索；地址中的连接独立服务右侧。
 export function ConversationList({
   worldStatus,
+  viewedServerID,
+  viewedConversationID,
   viewedConversation,
 }: {
   worldStatus?: WorldStatus
+  viewedServerID?: string
+  viewedConversationID?: Conversation["id"]
   viewedConversation?: Conversation
 }) {
   const { t } = useTranslation()
@@ -341,6 +347,8 @@ export function ConversationList({
             projectOrder={projectOrder}
             source={source}
             connection={connection}
+            viewedServerID={viewedServerID}
+            viewedConversationID={viewedConversationID}
             viewedConversation={viewedConversation}
             inboundThreads={inboundThreads}
           />
@@ -373,8 +381,9 @@ export function ConversationList({
                               : undefined
                           }
                           isOpened={
-                            server.pool!.connection === connection &&
-                            conversation.id === viewedConversation?.id
+                            server.pool!.connection.getServerID() ===
+                              viewedServerID &&
+                            conversation.id === viewedConversationID
                           }
                           threadBinding={
                             server.pool!.connection === connection
@@ -400,6 +409,8 @@ function ProjectDirectory({
   projectOrder,
   source,
   connection,
+  viewedServerID,
+  viewedConversationID,
   viewedConversation,
   inboundThreads,
 }: {
@@ -407,6 +418,8 @@ function ProjectDirectory({
   projectOrder: readonly string[]
   source: ConversationListFilter["source"]
   connection: ReturnType<typeof useServerConnection>
+  viewedServerID?: string
+  viewedConversationID?: Conversation["id"]
   viewedConversation?: Conversation
   inboundThreads?: ReturnType<typeof getInboundThreadBindings>
 }) {
@@ -485,6 +498,21 @@ function ProjectDirectory({
       (query, index) =>
         knownServers[index].state === "connected" && query.isPending
     ) || servers.some(({ state }) => state === "connecting")
+  const catalogLoadError = catalogs.find(
+    (query, index) =>
+      !knownServers[index].projectListUnsupported &&
+      query.isLoadingError &&
+      shouldShowLoadError(query.error)
+  )
+  const offlineWithoutProjects =
+    !projects.length &&
+    (catalogs.some(
+      (query) => query.isLoadingError && !shouldShowLoadError(query.error)
+    ) ||
+      servers.some(
+        ({ state, projectListUnsupported }) =>
+          !projectListUnsupported && isOffline(state)
+      ))
   return (
     <>
       <DndContext
@@ -520,6 +548,11 @@ function ProjectDirectory({
                       [key]: !expanded,
                     })
                   }
+                  viewedConversationID={
+                    projectConnection.getServerID() === viewedServerID
+                      ? viewedConversationID
+                      : undefined
+                  }
                   viewedConversation={
                     projectConnection === connection && key === viewedProject
                       ? viewedConversation
@@ -537,8 +570,17 @@ function ProjectDirectory({
         </SortableContext>
         <ProjectDragPreview />
       </DndContext>
-      {loading && <SidebarLoading />}
+      {catalogLoadError ? (
+        <RequestError
+          error={catalogLoadError.error}
+          onRetry={() => void catalogLoadError.refetch()}
+          retryDisabled={catalogLoadError.isFetching}
+        />
+      ) : (
+        (loading || offlineWithoutProjects) && <SidebarLoading />
+      )}
       {!loading &&
+        !offlineWithoutProjects &&
         !projects.length &&
         !catalogs.some((query) => query.isError) &&
         knownServers.some(({ state }) => state === "connected") && (
@@ -739,14 +781,35 @@ function MergedConversations({
         listedServers[index].server.state === "connected" && query.isPending
     ) ||
     servers.some(({ state }) => state === "connecting")
+  const loadError = !rows.length
+    ? queries.find(
+        (query) => query.isLoadingError && shouldShowLoadError(query.error)
+      )
+    : undefined
+  const offlineWithoutData =
+    !rows.length &&
+    !queries.some((query) => query.data) &&
+    servers.some(
+      ({ state, projectListUnsupported }) =>
+        !projectListUnsupported && isOffline(state)
+    )
   return (
     <>
       {rows.length > 0 && <ul>{renderItems(rows)}</ul>}
-      {loading ||
-      queries.some((query) => query.hasNextPage && query.isFetching) ? (
+      {loadError ? (
+        <RequestError
+          error={loadError.error}
+          onRetry={() => void loadError.refetch()}
+          retryDisabled={loadError.isFetching}
+        />
+      ) : loading ||
+        offlineWithoutData ||
+        (!rows.length && queries.some((query) => query.isLoadingError)) ||
+        queries.some((query) => query.hasNextPage && query.isFetching) ? (
         <SidebarLoading />
       ) : null}
       {!loading &&
+        !offlineWithoutData &&
         !rows.length &&
         !queries.some((query) => query.isError) &&
         listedServers.some(({ server }) => server.state === "connected") &&

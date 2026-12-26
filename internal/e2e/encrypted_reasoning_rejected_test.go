@@ -18,6 +18,7 @@ import (
 
 // TestEncryptedReasoningRejectedRecovery 验证上游拒收后的重发、日志和下一轮历史。
 func TestEncryptedReasoningRejectedRecovery(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name, rejection string
 		fails           bool

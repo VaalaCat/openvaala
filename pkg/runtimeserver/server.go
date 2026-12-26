@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/VaalaCat/openvaala/internal/envdlink"
+
 	"github.com/VaalaCat/openvaala/internal/config"
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/defs"
@@ -30,6 +32,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
 	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
@@ -50,8 +53,9 @@ type RuntimeServer interface {
 // runtimeServerImpl 保存 WebSocket 连接任务和空闲退出状态。
 type runtimeServerImpl struct {
 	opt               RuntimeServerOpt
-	remoteTarget      world.RemoteAccessTarget
+	remoteTarget      worldpeer.RemoteAccessTarget
 	remoteAttachments syncmap.SyncMap[string, bool]
+	desktopStreams    syncmap.SyncMap[string, *desktopStream]
 
 	// started 是否已经调用过 Run？
 	started atomic.Bool
@@ -71,8 +75,8 @@ type runtimeServerImpl struct {
 	shutdownRequested chan struct{}
 	// worldConfigWrite 串行处理 World 写入，成功提交后由新 serve 接受下一次保存。
 	worldConfigWrite chan struct{}
-	// skillConfigWriteMu 串行处理 Skill 禁用配置的保存、重载和运行定义应用。
-	skillConfigWriteMu sync.Mutex
+	// definitionsWriteMu 对同一份配置按写入、读取和发布的顺序串行处理。
+	definitionsWriteMu sync.Mutex
 }
 
 // Configuration 读写 serve 本机的配置。写方法写完重新加载整份配置，加载失败时恢复写之前的文件并返回加载错误；
@@ -104,6 +108,10 @@ type Configuration interface {
 	Reload(ctx context.Context) (*runtime.Definitions, error)
 	// ListExecutorConfigs 按 ID 顺序返回 executors/*.yaml 里的原样配置。
 	ListExecutorConfigs(ctx context.Context) (executors []defs.ExecutorConfig, err error)
+	// GetLocalDesktop 读取内置 local 的桌面配置。
+	GetLocalDesktop(ctx context.Context) (*defs.DesktopConfig, error)
+	// SetLocalDesktop 更新内置 local 的桌面配置并重载；nil 或空地址删除配置。
+	SetLocalDesktop(ctx context.Context, desktop *defs.DesktopConfig) (*runtime.Definitions, error)
 	// SetExecutor 原子写入 executors/<id>.yaml 并重新加载配置；失败时恢复原文件。
 	SetExecutor(ctx context.Context, executor defs.ExecutorConfig) (definitions *runtime.Definitions, err error)
 	// DeleteExecutor 删除 executors/<id>.yaml 并重新加载配置；文件不存在时返回错误。
@@ -171,7 +179,7 @@ func NewRuntimeServer(opt *RuntimeServerOpt) (RuntimeServer, error) {
 		return nil, errors.New("runtime server requires a runtime, a configuration, a model catalog, and a token")
 	}
 	// 2. 确定 Runtime 名称并创建连接就绪和关闭请求通道，最多暂存一个关闭请求。
-	target := world.RemoteAccessTarget{Name: opt.RemoteAccessName}
+	target := worldpeer.RemoteAccessTarget{Name: opt.RemoteAccessName}
 	if target.Name == "" {
 		target.Name, _ = os.Hostname()
 	}
@@ -213,10 +221,10 @@ func (s *runtimeServerImpl) Run(ctx context.Context) error {
 	s.lastConnectionClosedAt.Store(&startedAt)
 	var tasks sync.WaitGroup
 	var relayEvents chan world.RelayEvent
-	var identity world.NodeIdentity
+	var identity worldpeer.NodeIdentity
 	if s.opt.WorldRunning.RemoteAccessEnabled && s.opt.WorldNode == nil && len(s.opt.RemoteAccessRelays) > 0 {
 		var err error
-		identity, err = world.LoadOrCreateIdentity(s.opt.WorldIdentityPath)
+		identity, err = worldpeer.LoadOrCreateIdentity(s.opt.WorldIdentityPath)
 		if err != nil {
 			stopConnections()
 			return err
@@ -224,7 +232,7 @@ func (s *runtimeServerImpl) Run(ctx context.Context) error {
 		relayEvents = make(chan world.RelayEvent)
 		s.remoteTarget.PublicKey = identity.SignPublic
 		for _, raw := range s.opt.RemoteAccessRelays {
-			base, err := world.GetWorldSocketURL(raw, "")
+			base, err := worldpeer.GetWorldSocketURL(raw, "")
 			if err != nil {
 				stopConnections()
 				tasks.Wait()
@@ -251,7 +259,7 @@ func (s *runtimeServerImpl) Run(ctx context.Context) error {
 }
 
 // waitUntilStopped 等到 ctx 结束、收到关闭请求或空闲超时。
-func (s *runtimeServerImpl) waitUntilStopped(ctx context.Context, relayEvents <-chan world.RelayEvent, identity world.NodeIdentity, tasks *sync.WaitGroup) {
+func (s *runtimeServerImpl) waitUntilStopped(ctx context.Context, relayEvents <-chan world.RelayEvent, identity worldpeer.NodeIdentity, tasks *sync.WaitGroup) {
 	// 1. 空闲超时大于零时启动周期检查。
 	var idleChecks <-chan time.Time
 	if s.opt.IdleTimeout > 0 {
@@ -271,12 +279,12 @@ func (s *runtimeServerImpl) waitUntilStopped(ctx context.Context, relayEvents <-
 			case world.RelayIncoming:
 				tasks.Go(func() {
 					handshake, cancel := context.WithTimeout(ctx, 5*time.Second)
-					accepted, err := world.AcceptRelayChannel(handshake, e.AcceptURL, identity)
+					accepted, err := worldpeer.AcceptRelayChannel(handshake, e.AcceptURL, identity)
 					cancel()
 					if err != nil {
 						return
 					}
-					if accepted.Purpose != world.ChannelPurposeRPC {
+					if accepted.Purpose != worldpeer.ChannelPurposeRPC {
 						accepted.Channel.Close()
 						return
 					}
@@ -406,22 +414,27 @@ type RuntimeMessageConn interface {
 	Close() error
 }
 
-func (s *runtimeServerImpl) authenticate(token string) (*sessionCaller, bool) {
+func (s *runtimeServerImpl) authenticate(token string) (*sessionCaller, envdlink.EnvdConnection, bool) {
 	secret := s.opt.TokenSecret.GetToken()
 	if subtle.ConstantTimeCompare([]byte(token), []byte(secret)) == 1 {
-		return nil, true
+		return nil, nil, true
+	}
+	if connections := s.opt.Runtime.GetEnvdConnections(); connections != nil {
+		if machine, ok := connections.GetConnectionByToken(token); ok {
+			return nil, machine, true
+		}
 	}
 	conversationID, sessionID, ok := sessiontoken.Verify(secret, token)
 	if !ok {
-		return nil, false
+		return nil, nil, false
 	}
-	return &sessionCaller{conversationID: conversationID, sessionID: sessionID}, true
+	return &sessionCaller{conversationID: conversationID, sessionID: sessionID}, nil, true
 }
 
 // handleOpenVaalaUpgrade 校验令牌并升级普通 WebSocket。
 func (s *runtimeServerImpl) handleOpenVaalaUpgrade(c *gin.Context) {
 	token := getRequestToken(c)
-	_, ok := s.authenticate(token)
+	_, _, ok := s.authenticate(token)
 	if !ok {
 		s.handleTokenRejection(c)
 		c.AbortWithStatus(http.StatusUnauthorized)
@@ -441,11 +454,11 @@ func (s *runtimeServerImpl) handleOpenVaalaUpgrade(c *gin.Context) {
 	}
 	socket.SetReadLimit(maxFrameBytes)
 	defer socket.CloseNow()
-	_ = s.serveConnection(ctx, runtimeprotocol.WebSocketMessages{Conn: socket}, token)
+	_ = s.serveConnection(ctx, worldpeer.WebSocketMessages{Conn: socket}, token)
 }
 
 // ServeWorldRPC 读取加密通道上的首条令牌消息。
-func (s *runtimeServerImpl) ServeWorldRPC(ctx context.Context, conn world.SecureChannel) error {
+func (s *runtimeServerImpl) ServeWorldRPC(ctx context.Context, conn worldpeer.SecureChannel) error {
 	auth, cancel := context.WithTimeout(ctx, 10*time.Second)
 	data, err := conn.ReadMessage(auth)
 	cancel()
@@ -464,7 +477,7 @@ func (s *runtimeServerImpl) ServeWorldRPC(ctx context.Context, conn world.Secure
 
 func (s *runtimeServerImpl) ServeMessageConn(ctx context.Context, conn RuntimeMessageConn, token string) error {
 	defer conn.Close()
-	_, ok := s.authenticate(token)
+	_, _, ok := s.authenticate(token)
 	result := []byte(`{"ok":true}`)
 	if !ok {
 		result = []byte(`{"error":"unauthorized"}`)
@@ -491,7 +504,10 @@ func (s *runtimeServerImpl) serveConnection(ctx context.Context, conn RuntimeMes
 	}
 	s.connectionsMu.Lock()
 	runCtx := s.tokenConnections
-	caller, ok := s.authenticate(token)
+	caller, machine, ok := s.authenticate(token)
+	if machine != nil {
+		runCtx = s.runCtx
+	}
 	if !ok {
 		s.connectionsMu.Unlock()
 		return errors.New("unauthorized")
@@ -513,6 +529,28 @@ func (s *runtimeServerImpl) serveConnection(ctx context.Context, conn RuntimeMes
 	stop := context.AfterFunc(runCtx, cancel)
 	defer stop()
 	defer cancel()
+	if machine != nil {
+		return machine.Run(ctx, conn, token, func(ctx context.Context, id string, machine defs.EnvdMachineInfo) error {
+			files, ok := s.opt.Configuration.(interface {
+				SaveEnvdMachine(context.Context, string, string, defs.EnvdMachineInfo) (*runtime.Definitions, error)
+			})
+			if !ok {
+				return errors.New("envd requires writable executor configuration")
+			}
+			s.definitionsWriteMu.Lock()
+			definitions, err := files.SaveEnvdMachine(ctx, id, token, machine)
+			var published *runtime.PublishedDefinitions
+			if err == nil && definitions != nil {
+				published, err = s.publishDefinitions(ctx, definitions)
+			}
+			s.definitionsWriteMu.Unlock()
+			if err != nil {
+				return err
+			}
+			published.Apply(ctx)
+			return nil
+		})
+	}
 	logger := telemetry.GetLogger(ctx)
 	logger.Info("connection opened")
 	telemetry.AddActiveConnections(ctx, 1)
@@ -526,6 +564,30 @@ func (s *runtimeServerImpl) serveConnection(ctx context.Context, conn RuntimeMes
 	}
 	logger.Log(ctx, level, "connection closed", "reason", closeReason)
 	return closeReason
+}
+
+// publishDefinitions 校验机器令牌后发布新定义，不等待对话装配。
+func (s *runtimeServerImpl) publishDefinitions(ctx context.Context, definitions *runtime.Definitions) (*runtime.PublishedDefinitions, error) {
+	for _, machine := range definitions.EnvdConfigs {
+		if err := config.ValidateEnvdToken(s.opt.TokenSecret.GetToken(), machine.Token); err != nil {
+			return nil, err
+		}
+	}
+	return s.opt.Runtime.PublishDefinitions(ctx, definitions)
+}
+
+// publishForDeferredApply 先按请求顺序发布定义，再在连接任务里装配对话。
+func (s *runtimeServerImpl) publishForDeferredApply(ctx context.Context, definitions *runtime.Definitions) (deferredResponse, error) {
+	// 1. 校验并发布定义，再交给打开的对话。
+	published, err := s.publishDefinitions(ctx, definitions)
+	if err != nil {
+		return nil, err
+	}
+	return func() (any, error) {
+		result := published.Apply(ctx)
+		result.PendingConversationIDs = getNonNilSlice(result.PendingConversationIDs)
+		return &result, nil
+	}, nil
 }
 
 // resetToken 先持久化新令牌，再让后续连接使用它，旧连接在重置响应发出后关闭。

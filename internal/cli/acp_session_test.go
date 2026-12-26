@@ -10,12 +10,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -347,7 +347,7 @@ func TestACPToolCallTitle(t *testing.T) {
 		{
 			name:      "builtin_tool",
 			tool:      "bash",
-			arguments: `{"command":"true"}`,
+			arguments: cliShellToolArgs("true", "exit 0"),
 			wantTitle: "bash",
 			wantKind:  acp.ToolKindExecute,
 		},
@@ -494,7 +494,7 @@ func TestACPTurnStreaming(t *testing.T) {
 					reply.arguments = `{"path":"missing.txt"}`
 				}
 				if scenario == "bash_progress" {
-					reply.tool, reply.arguments = "bash", `{"command":"printf FIRST; sleep 0.05; printf SECOND"}`
+					reply.tool, reply.arguments = "bash", cliShellToolArgs("printf FIRST; sleep 0.05; printf SECOND", "[Console]::Write('FIRST'); Start-Sleep -Milliseconds 50; [Console]::Write('SECOND')")
 				}
 				request.reply <- reply
 				second := model.next(t)
@@ -644,6 +644,9 @@ func TestACPHistoryReplay(t *testing.T) {
 			model := newACPModel(t)
 			cfg, _ := newACPConfig(t, model.server.URL)
 			if scenario == "load_while_tool_runs" {
+				if goruntime.GOOS == "windows" {
+					t.Skip("requires a POSIX FIFO")
+				}
 				// 2. load_while_tool_runs：starter 执行等 FIFO 的 bash，loader 中途加载，只看到一个工具调用，之后收到加载后的输出。
 				server := startACPTestServer(t, cfg, nil)
 				starter, loader := startACPAgent(t, cfg, server), startACPAgent(t, cfg, server)
@@ -651,8 +654,8 @@ func TestACPHistoryReplay(t *testing.T) {
 				loader.initialize(t)
 				directory := t.TempDir()
 				fifo := filepath.Join(directory, "release.fifo")
-				if err := syscall.Mkfifo(fifo, 0600); err != nil {
-					t.Fatal(err)
+				if output, err := exec.Command("mkfifo", "-m", "600", fifo).CombinedOutput(); err != nil {
+					t.Fatalf("mkfifo: %v: %s", err, output)
 				}
 				id := starter.newSession(t, directory)
 				promptID := starter.prompt(t, id, "wait for it")
@@ -744,9 +747,10 @@ func TestACPHistoryReplay(t *testing.T) {
 				chunks := make(chan string)
 				model.next(t).reply <- acpModelReply{stream: chunks}
 				var reply strings.Builder
+				padding := strings.Repeat(" payload", 125)
 				sendChunk := func() {
 					t.Helper()
-					part := fmt.Sprintf("[%06d]%s", reply.Len(), strings.Repeat("x", 1000))
+					part := fmt.Sprintf("[%06d]%s", reply.Len(), padding)
 					chunks <- part
 					reply.WriteString(part)
 					for {

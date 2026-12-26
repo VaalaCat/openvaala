@@ -1,5 +1,9 @@
 import { parseURL } from "../utils"
 import { atom } from "nanostores"
+import {
+  applyDesktopTitleBar,
+  type DesktopTitleBar,
+} from "../desktop-title-bar"
 
 export type AppUIMode = "native" | "webview"
 export interface AppServer {
@@ -22,10 +26,46 @@ export interface AppBootstrap {
   activeServerId: string
   activeConversationId?: string
   servers: AppServer[]
+  titleBar?: DesktopTitleBar
 }
 export type AppPreferencePatch = Partial<
   Pick<AppBootstrap, "uiMode" | "language" | "theme" | "linkOpenBehavior">
 >
+
+export interface ThisComputerState {
+  available: boolean
+  executorID?: string
+  defaultID?: string
+  description?: string
+  enabled: boolean
+  autoStart: boolean
+}
+
+export async function getThisComputer(serverID: string) {
+  return getRuntime()?.call<ThisComputerState>(
+    "openvaalaApp.GetThisComputer",
+    serverID
+  )
+}
+
+export async function connectThisComputer(
+  serverID: string,
+  executorID: string
+) {
+  await getRuntime()?.call(
+    "openvaalaApp.ConnectThisComputer",
+    serverID,
+    executorID
+  )
+}
+
+export async function disconnectThisComputer(serverID: string) {
+  await getRuntime()?.call("openvaalaApp.DisconnectThisComputer", serverID)
+}
+
+export async function setThisComputerAutoStart(enabled: boolean) {
+  await getRuntime()?.call("openvaalaApp.SetThisComputerAutoStart", enabled)
+}
 
 interface MyGoRuntime {
   call<T>(method: string, ...args: unknown[]): Promise<T>
@@ -50,6 +90,9 @@ export function isOpenVaalaAppHost(): boolean {
 }
 
 export const $appState = atom<AppBootstrap | undefined>()
+export const $pendingAppPreferences = atom<
+  ReadonlySet<keyof AppPreferencePatch>
+>(new Set())
 export const $appBootstrapStatus = atom<
   "standalone" | "loading" | "ready" | "failed"
 >(isOpenVaalaAppHost() ? "loading" : "standalone")
@@ -67,7 +110,15 @@ export async function getAppBootstrap(): Promise<AppBootstrap | undefined> {
     attempts++
     if (runtime?.call && runtime.on) {
       let timer: ReturnType<typeof setTimeout> | number | undefined
+      let unsubscribe: (() => void) | undefined
       try {
+        // 先订阅宿主推送；收到启动数据前只保留最后一份推送。
+        let bootstrapApplied = false
+        let bufferedAppState: AppBootstrap | undefined
+        unsubscribe = runtime.on("openvaala:app-state", (next) => {
+          if (bootstrapApplied) handleAppState(next)
+          else bufferedAppState = next
+        })
         const state = await Promise.race([
           runtime.call<AppBootstrap>("openvaalaApp.GetBootstrap"),
           new Promise<undefined>((resolve) => {
@@ -75,18 +126,22 @@ export async function getAppBootstrap(): Promise<AppBootstrap | undefined> {
           }),
         ])
         if (state && Array.isArray(state.servers)) {
-          runtime.on("openvaala:app-state", (next) => $appState.set(next))
-          $appState.set(state)
+          handleAppState(state)
+          if (bufferedAppState) handleAppState(bufferedAppState)
+          bufferedAppState = undefined
+          bootstrapApplied = true
+          unsubscribe = undefined
           $appBootstrapStatus.set("ready")
           if (attempts > 1)
             console.info("OpenVaala app bootstrap ready", { attempts })
-          return state
+          return $appState.get()
         }
       } catch {
         if (attempts === 1)
           console.warn("OpenVaala app bootstrap failed; retrying")
       } finally {
         clearTimeout(timer)
+        unsubscribe?.()
       }
     } else if (attempts === 1) console.info("OpenVaala app waiting for MyGo")
     if (Date.now() < deadline)
@@ -100,6 +155,33 @@ export async function getAppBootstrap(): Promise<AppBootstrap | undefined> {
 }
 
 if ($appBootstrapStatus.get() === "loading") void getAppBootstrap()
+
+// 应用宿主启动和推送的数据。
+function handleAppState(state: AppBootstrap) {
+  // 1. 同步宿主平台和标题栏尺寸，再通知订阅者。
+  const root = globalThis.document?.documentElement
+  if (root) {
+    if (state.platform === "mobile")
+      root.setAttribute("data-app-platform", "mobile")
+    else root.removeAttribute("data-app-platform")
+  }
+  if (state.titleBar) applyDesktopTitleBar(state.titleBar)
+  const previous = $appState.get()
+  const pending = $pendingAppPreferences.get()
+  const language = pending.has("language") ? previous?.language : undefined
+  const linkOpenBehavior = pending.has("linkOpenBehavior")
+    ? previous?.linkOpenBehavior
+    : undefined
+  $appState.set(
+    language !== undefined || linkOpenBehavior !== undefined
+      ? {
+          ...state,
+          language: language ?? state.language,
+          linkOpenBehavior: linkOpenBehavior ?? state.linkOpenBehavior,
+        }
+      : state
+  )
+}
 
 // 订阅首次启动和之后的宿主状态，返回取消监听入口。
 export function subscribeAppState(
@@ -149,13 +231,29 @@ export async function setAppPreference(
       })
     return
   }
-  // 2. 不回写宿主刚推送的值。
-  if (
-    Object.entries(patch).some(
-      ([key, value]) => state[key as keyof AppPreferencePatch] !== value
-    )
+  // 2. 每项偏好只发一笔请求，宿主成功返回后再显示新值。
+  const pending = $pendingAppPreferences.get()
+  const keys = (Object.keys(patch) as (keyof AppPreferencePatch)[]).filter(
+    (key) => state[key] !== patch[key]
   )
-    await getRuntime()?.call("openvaalaApp.SetPreference", patch)
+  if (!keys.length || keys.some((key) => pending.has(key))) return
+  const runtime = getRuntime()
+  if (!runtime) throw new Error("App host is unavailable")
+  $pendingAppPreferences.set(new Set([...pending, ...keys]))
+  try {
+    await runtime.call("openvaalaApp.SetPreference", patch)
+    const confirmed = $appState.get()
+    if (confirmed)
+      $appState.set({
+        ...confirmed,
+        language: patch.language ?? confirmed.language,
+        linkOpenBehavior: patch.linkOpenBehavior ?? confirmed.linkOpenBehavior,
+      })
+  } finally {
+    const remaining = new Set($pendingAppPreferences.get())
+    for (const key of keys) remaining.delete(key)
+    $pendingAppPreferences.set(remaining)
+  }
 }
 
 // 记录当前服务器上最后访问的对话。

@@ -62,8 +62,7 @@ export function ListExecutorsTool(props: ToolRendererProps) {
                 <ToolMeta
                   items={[
                     getStringField(executor, "kind"),
-                    id === defaultID &&
-                      t("conversationSettings.executor.default"),
+                    id === defaultID && t("conversationSettings.default"),
                     getBooleanField(executor, "is_dynamic") &&
                       t("conversation.tool.executor.dynamic"),
                     t("conversationSettings.mcp.tools", {

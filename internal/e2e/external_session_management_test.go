@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/VaalaCat/openvaala/pkg/sessiontoken"
@@ -455,6 +456,7 @@ func TestExternalSingleReload(t *testing.T) {
 	}
 }
 func TestExternalDetach(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		restart bool
@@ -465,6 +467,9 @@ func TestExternalDetach(t *testing.T) {
 
 func testExternalDetach(t *testing.T, restart bool) {
 	f := newExternalFixture(t, "-prompt", "wait-cancel")
+	const rootInstructions = "Coordinate detached work."
+	f.writeConfigFiles(t, map[string]string{"agents/assistant.yaml": "name: assistant\ninstructions: Be concise.\nroot_instructions: " + rootInstructions + "\n"})
+	f.reloadConfig(t)
 	c := f.create(t, "default")
 	root := openRuntimeObserver(t, f.config, c.ID)
 	root.startTurn(t, "delegate")
@@ -615,7 +620,7 @@ func testExternalDetach(t *testing.T, restart bool) {
 	reopened.startTurn(t, "detached continuation")
 	first := strings.Join(waitExternalPrompt(t, f.audit, "detached continuation"), "\n")
 	info := fmt.Sprintf("<openvaala-session-info>\n<session_id>%s</session_id>\n<detached_from_conversation_id>%s</detached_from_conversation_id>\n<detached_from_session_id>%s</detached_from_session_id>\n<hint>你已被用户转为独立对话，现在是主 Agent，没有父 Agent。你原来的子 Agent 留在原对话里。\n你运行在 OpenVaala 中。用 openvaala MCP 的 `get_skill` 工具读取 `openvaala` 查看协作方式（或运行 `openvaala skill get openvaala`）。沙箱内 CLI 无法连接 OpenVaala 时，请改用当前会话提供的 openvaala MCP 工具。</hint>\n</openvaala-session-info>", target.RootSessionID, c.ID, child.SessionID)
-	if !strings.HasSuffix(first, info) {
+	if !strings.HasSuffix(first, info) || strings.Contains(first, rootInstructions) {
 		t.Errorf("new root prompt: %s", first)
 	}
 
@@ -649,6 +654,24 @@ func testExternalDetach(t *testing.T, restart bool) {
 	reopened.startTurn(t, "second detached input")
 	if second := strings.Join(waitExternalPrompt(t, f.audit, "second detached input"), "\n"); strings.Contains(second, "<openvaala-session-info>") {
 		t.Errorf("second input: %s", second)
+	}
+
+	// 转出后的根会话先走 ACP；交给原生 Agent 后核对下一次模型请求的系统消息。
+	operator.call(t, "conversation/interruptTurn", runtimeprotocol.ConversationParams{ConversationID: target.ID}, nil)
+	readTurnFinished(t, reopened, defs.TurnStatusInterrupted)
+	callWhenIdle(t, func(ctx context.Context) error {
+		_, err := f.control.SetSessionAgent(ctx, &runtimeprotocol.SetSessionAgentParams{
+			ConversationID: target.ID,
+			SessionID:      target.RootSessionID,
+			AgentName:      "assistant",
+		})
+		return err
+	})
+	request, _ := f.runTurn(t, reopened, "continue with the native agent", e2eModelReply{text: "continued"})
+	if !slices.ContainsFunc(getModelMessageTexts(request.body), func(message modelMessageText) bool {
+		return message.role == "system" && strings.Contains(message.text, rootInstructions)
+	}) {
+		t.Errorf("native detached root did not receive main agent instructions: %v", getModelMessageTexts(request.body))
 	}
 }
 
@@ -708,6 +731,7 @@ func callExternalMCP(t *testing.T, f *externalFixture, cid defs.ConversationID, 
 }
 
 func TestExternalReferences(t *testing.T) {
+	t.Parallel()
 	for _, embedded := range []bool{true, false} {
 		t.Run(fmt.Sprint(embedded), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "prompt")

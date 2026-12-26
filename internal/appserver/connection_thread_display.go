@@ -42,9 +42,29 @@ func (t *connectionThread) ensureStreamingDisplay(itemIndex int) *threadItemDisp
 
 // displayItem 按 Item 类型补发开始、增量和完成通知。
 func (t *connectionThread) displayItem(ctx context.Context, item *defs.Item, display *threadItemDisplay, isFinished bool) {
-	// 1. 先完成本轮中已有后续输出的回复和推理。
+	// 1. 按首次出现的顺序登记回复和推理；回复后的空推理等待可见文字或终态。
+	call := turnModelCall{item.TurnID, item.ModelCallID}
+	if isModelReply(item) {
+		t.modelCallsWithReply[call] = struct{}{}
+	}
+	if item.Kind == defs.ItemReasoning && item.Reasoning != nil {
+		if display.itemID == "" {
+			display.itemID = item.ID
+			_, display.followsModelReply = t.modelCallsWithReply[call]
+		}
+		if display.followsModelReply && !display.isStarted {
+			if isFinished && isEmptyEncryptedReasoning(item) {
+				return
+			}
+			if !isFinished && isReasoningTextEmpty(item.Reasoning) {
+				t.addOpenReply(display, item)
+				return
+			}
+		}
+	}
+	// 2. 完成本轮中已有后续输出的回复和推理。
 	t.completeContinuedReplies(ctx, item, display)
-	// 2. 登记工具调用，参数收齐时发送开始，中断或结果到达时发送完成。
+	// 3. 登记工具调用，参数收齐时发送开始，中断或结果到达时发送完成。
 	switch item.Kind {
 	case defs.ItemToolCall:
 		display.itemID = item.ID
@@ -64,12 +84,12 @@ func (t *connectionThread) displayItem(ctx context.Context, item *defs.Item, dis
 		t.completeItem(ctx, item.TurnID, t.displayedItems[call.ID], t.translator.getCompletedItem(call, item))
 		return
 	}
-	// 3. 转换独立 Item，跳过不显示和已完成的记录。
+	// 4. 转换独立 Item，跳过不显示和已完成的记录。
 	threadItem := t.translator.getStandaloneItem(item)
 	if threadItem == nil || display.isCompleted {
 		return
 	}
-	// 4. 登记 Item ID，为本连接提交的用户消息填入 clientId。
+	// 5. 登记 Item ID，为本连接提交的用户消息填入 clientId。
 	display.itemID = item.ID
 	if userMessage, isUserMessage := threadItem.(*codexUserMessageItem); isUserMessage {
 		if clientID, found := t.clientUserMessageIDs[item.ID]; found {
@@ -77,7 +97,7 @@ func (t *connectionThread) displayItem(ctx context.Context, item *defs.Item, dis
 			delete(t.clientUserMessageIDs, item.ID)
 		}
 	}
-	// 5. 发送开始和缺少的增量，回复等待 phase 确定，未完成推理登记为待完成。
+	// 6. 发送开始和缺少的增量，回复等待 phase 确定，未完成推理登记为待完成。
 	t.startItem(ctx, item.TurnID, display, getStartedThreadItem(threadItem))
 	switch threadItem.(type) {
 	case *codexAgentMessageItem:
@@ -98,7 +118,7 @@ func (t *connectionThread) displayItem(ctx context.Context, item *defs.Item, dis
 			t.addOpenReply(display, item)
 		}
 	}
-	// 6. 最终内容发送完成通知，摘要另发 thread/compacted。
+	// 7. 最终内容发送完成通知，摘要另发 thread/compacted。
 	if isFinished && t.completeItem(ctx, item.TurnID, display, threadItem) && item.Kind == defs.ItemContextSummary {
 		t.notify(ctx, "thread/compacted", codexContextCompactedNotification{
 			ThreadID: t.threadID,
@@ -131,7 +151,7 @@ func (t *connectionThread) completeContinuedReplies(ctx context.Context, item *d
 		if reply.display.isCompleted {
 			return true
 		}
-		if replyItem.TurnID != item.TurnID || !isTurnContinuedAfter(replyItem, item) {
+		if !reply.display.isStarted || replyItem.TurnID != item.TurnID || !isTurnContinuedAfter(replyItem, item) {
 			return false
 		}
 		reply.display.messagePhase = codexMessagePhaseCommentary
@@ -147,6 +167,9 @@ func (t *connectionThread) completeOpenReplies(ctx context.Context, turnID defs.
 		replyItem := reply.getContent()
 		if replyItem.TurnID != turnID {
 			return false
+		}
+		if !reply.display.isStarted && reply.display.followsModelReply && isEmptyEncryptedReasoning(replyItem) {
+			return true
 		}
 		reply.display.messagePhase = codexMessagePhaseFinalAnswer
 		t.completeItem(ctx, turnID, reply.display, t.translator.getStandaloneItem(replyItem))

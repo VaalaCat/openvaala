@@ -99,7 +99,7 @@ func (a *terminalAttachment) run(firstOutput terminal.TerminalOutput) {
 		}
 
 		// 3. 终端已结束且输出已收全时发 terminal/exited，接入到此为止。
-		if output.Info.Status != terminal.TerminalStatusRunning && !output.HasMore {
+		if output.Info.Status != terminal.TerminalStatusRunning && output.Info.Status != terminal.TerminalStatusDisconnected && !output.HasMore {
 			exited := &runtimeprotocol.TerminalExitedParams{TerminalID: a.terminalID, ExitCode: -1}
 			if output.Info.ExitCode != nil {
 				exited.ExitCode = *output.Info.ExitCode
@@ -135,7 +135,7 @@ func (a *terminalAttachment) writeTerminal() {
 		case data := <-a.input:
 			// 2. 先按这条连接最新的窗口尺寸改 PTY，再写入输入；失败记 Warn，丢弃该块。
 			a.resizeTerminal()
-			if _, err := a.terminal.WriteInput(a.ctx, string(data)); err != nil && a.ctx.Err() == nil {
+			if _, err := a.terminal.StreamInput(a.ctx, string(data)); err != nil && a.ctx.Err() == nil {
 				telemetry.GetLogger(a.ctx).Warn("terminal input dropped", "terminal.id", a.terminalID, "error", err)
 			}
 		}
@@ -171,13 +171,13 @@ func (a *terminalAttachment) handleInput(data []byte) {
 	}
 }
 
-// attachTerminal 登记本连接对一个终端的接入，响应入队之后才启动转发，客户端先拿到响应再收到输出。
-func (c *serverConnection) attachTerminal(runtimeTerminal terminal.Terminal, firstOutput terminal.TerminalOutput) {
+// registerTerminalAttachment 登记接入并返回响应入队后运行的转发任务。
+func (c *serverConnection) registerTerminalAttachment(runtimeTerminal terminal.Terminal, firstOutput terminal.TerminalOutput) func() {
 	// 1. 创建接入并登记，让后续的 terminal/input、terminal/resize 找得到它。
 	attachment := newTerminalAttachment(c, runtimeTerminal, firstOutput)
 	c.terminalAttachments.Store(attachment.terminalID, attachment)
 	// 2. 响应入队后启动转发。
-	c.startAfterResponse(func() { attachment.run(firstOutput) })
+	return func() { attachment.run(firstOutput) }
 }
 
 // cancelTerminalAttachment 取消本连接对一个终端的接入并等待它收尾；没有接入时直接返回。

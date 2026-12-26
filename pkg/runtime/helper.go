@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -14,7 +15,29 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/skill"
+	"github.com/VaalaCat/openvaala/pkg/workspace"
 )
+
+// isRelativeWorkspacePath 路径是否为不会越过起始目录的相对路径？
+func isRelativeWorkspacePath(ws workspace.Workspace, target string) bool {
+	// 1. 本机按宿主系统判断；POSIX 路径清理后不允许以 .. 离开基准目录。
+	if ws.GetPathStyle() == defs.PathStyleWindows {
+		return workspace.IsLocalWindowsPath(target)
+	}
+	cleaned := path.Clean(target)
+	return !path.IsAbs(cleaned) && cleaned != ".." && !strings.HasPrefix(cleaned, "../")
+}
+
+// pathForGit 将工作区路径换成 Git 使用的斜杠路径。
+func pathForGit(ws workspace.Workspace, target string) string {
+	// 1. POSIX 工作区只清理路径，保留文件名里的反斜杠。
+	style := ws.GetPathStyle()
+	target = workspace.CleanPath(style, target)
+	if style == defs.PathStyleWindows {
+		return strings.ReplaceAll(target, `\`, "/")
+	}
+	return target
+}
 
 // getTitleFromInput 从用户原始正文生成对话标题。
 func getTitleFromInput(content []*defs.Content) string {
@@ -111,17 +134,21 @@ func newAgentInfos(agents []*agent.AgentDefinition) []AgentInfo {
 	return infos
 }
 
-// newExecutorDetails 按列表顺序取出各 Executor 的种类、说明和默认根目录。
+// newExecutorDetails 按列表顺序取出各 Executor 的种类、说明、默认根目录和能否打开桌面。
 func newExecutorDetails(executors []executor.Executor) []conversation.ExecutorDetails {
-	// 1. 按列表顺序提取 Executor 的标识、种类、说明和工作目录。
+	// 1. 按列表顺序提取 Executor 的展示字段，检查能否打开桌面。
 	details := make([]conversation.ExecutorDetails, len(executors))
 	for index, listed := range executors {
 		definition := listed.GetDefinition()
+		status, _ := executor.GetEnvdExecutorStatus(listed)
 		details[index] = conversation.ExecutorDetails{
 			ID:                 definition.ID,
 			Kind:               definition.Kind,
 			Description:        definition.Description,
 			WorkspaceDirectory: definition.WorkspaceDirectory,
+			PathStyle:          definition.GetPathStyle(),
+			Status:             status,
+			Capabilities:       append([]defs.ExecutorCapability{}, definition.Capabilities...),
 		}
 	}
 	return details

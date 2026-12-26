@@ -4,6 +4,7 @@ import {
   queryOptions,
 } from "@tanstack/react-query"
 import type { InfiniteData, QueryClient } from "@tanstack/react-query"
+import { cacheSavedSettings } from "./client"
 import type { ServerConnection } from "../api/server-connection"
 import type {
   ConversationID,
@@ -251,8 +252,14 @@ export function setExecutorSettingsOptions(connection: ServerConnection) {
         conversation_id: variables.conversationID,
         executor_settings: variables.executorSettings,
       }),
-    onSuccess: (_result, _variables, _onMutateResult, context) => {
-      invalidateConversations(context.client, connection)
+    onSuccess: async (result, { conversationID }, _onMutateResult, context) => {
+      await cacheSavedSettings(
+        context.client,
+        conversationOptions(connection, conversationID).queryKey,
+        () => result,
+        false
+      )
+      void invalidateConversations(context.client, connection)
       for (const segment of ["skills", "mcpServers", "sessionDetails"])
         void context.client.invalidateQueries({
           queryKey: [connection.getServerID(), segment],

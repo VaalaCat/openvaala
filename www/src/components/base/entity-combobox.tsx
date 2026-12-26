@@ -193,7 +193,11 @@ export function EntityCombobox(
                   />
                 }
               >
-                {selected.length > 0 ? <XIcon /> : <ChevronDownIcon />}
+                {selected.length > 0 ? (
+                  <XIcon className="size-icon-secondary" />
+                ) : (
+                  <ChevronDownIcon className="size-icon-secondary" />
+                )}
               </TooltipTrigger>
               <TooltipContent className="text-caption">
                 {selected.length > 0

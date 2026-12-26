@@ -18,7 +18,7 @@ test("control modifier turns a single character into its control byte", () => {
     assert.equal(getControlCharacter(each.input), each.want, each.input)
 })
 
-test("cursor keys follow the application cursor mode", () => {
+test("terminal shortcut bytes preserve the application cursor mode", () => {
   const cases: {
     key: Parameters<typeof getTerminalKeySequence>[0]
     isApplicationCursorMode: boolean
@@ -32,6 +32,13 @@ test("cursor keys follow the application cursor mode", () => {
     { key: "ctrl-c", isApplicationCursorMode: false, want: "\x03" },
     { key: "esc", isApplicationCursorMode: true, want: "\x1b" },
     { key: "enter", isApplicationCursorMode: false, want: "\r" },
+    { key: "page-up", isApplicationCursorMode: true, want: "\x1b[5~" },
+    { key: "page-down", isApplicationCursorMode: true, want: "\x1b[6~" },
+    { key: "delete", isApplicationCursorMode: true, want: "\x1b[3~" },
+    { key: "ctrl-r", isApplicationCursorMode: false, want: "\x12" },
+    { key: "ctrl-l", isApplicationCursorMode: false, want: "\x0c" },
+    { key: "ctrl-u", isApplicationCursorMode: false, want: "\x15" },
+    { key: "ctrl-w", isApplicationCursorMode: false, want: "\x17" },
   ]
   for (const each of cases)
     assert.equal(

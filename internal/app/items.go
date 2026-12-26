@@ -42,37 +42,79 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 
 	var items []viewItem
 	var rows []messageRow
+	var rowIndexes map[string]int
 	var results map[string]*defs.ToolResult
 	var hasStatus bool
 	visibleRows := ui.NewMemoFunc(func() []messageRow {
 		tab.itemsChanged.Get()
-
+		d.connectionChanged.Get()
 		tab.activeTurnChanged.Get()
 		items = slices.Clone(tab.items)
 		if tab.displayedHistory != nil {
 			items = tab.displayedHistory
 		}
-		rows, results = buildMessageRows(items, tab.historyPageSeams, d.preferences.ProcessAggregation)
+		rows, results = buildMessageRows(items, tab.historyPageSeams, d.preferences.ProcessAggregation, tab.itemCursor != 0)
 		finalTurns := d.getFinalTurns(tab, items)
-		hasStatus = tab.historyError != nil || tab.historyRestoring || tab.historyLoading && (!touch || tab.itemCursor == 0 || len(rows) == 0)
+		hasStatus = tab.historyError != nil && (len(items) == 0 || shouldShowLoadError(tab.workspace.server, tab.historyError)) || tab.historyRestoring || tab.historyLoading && (!touch || tab.itemCursor == 0 || len(rows) == 0)
 		active := tab.getRunningTurnID()
+		// 最新输入可能先于会话状态到达，也可能还没有轮次编号。
+		latestTurn := active
+		for _, view := range slices.Backward(tab.items) {
+			item := view.Item
+			if item.TurnID != "" || isUserMessage(item) {
+				latestTurn = item.TurnID
+				break
+			}
+		}
+		if active != "" && latestTurn != "" && active != latestTurn && !slices.ContainsFunc(tab.items, func(view viewItem) bool { return view.Item.TurnID == active }) {
+			latestTurn = active
+		}
+		lastReply := -1
+		if latestTurn != "" {
+			for index, view := range slices.Backward(items) {
+				item := view.Item
+				if item.TurnID == latestTurn && isAssistantMessage(item) && item.Message.AgentSender == nil && hasReplyContent(item.Message.Content) {
+					lastReply = index
+					break
+				}
+			}
+		}
 		answers := make(map[defs.TurnID]int)
 		ends := make(map[defs.TurnID]int)
+		interrupted := make(map[defs.TurnID]bool)
+		lastActiveRow := -1
 		for i, row := range rows {
 			item := items[row.Index].Item
 			if item.TurnID == "" {
 				continue
 			}
 			ends[item.TurnID] = i
+			if item.TurnID == active && (len(row.ProcessGroupIndexes) != 0 || !isAssistantMessage(item) || hasReplyContent(item.Message.Content)) {
+				lastActiveRow = i
+			}
+			if item.Kind == defs.ItemTurnInterrupted {
+				interrupted[item.TurnID] = true
+			}
 		}
 		busy := false
 		displayed := make([]messageRow, 0, len(rows)+len(ends)+1)
+		// 最后一个合资格的呈现行独占重试，补绘中断也参与同一顺序。
+		resendRow := -1
+		canOfferResend := latestTurn != "" && !d.isReadingChildSession(tab)
 		appendTurnTail := func(id defs.TurnID) {
-			tail := messageRow{Key: "turn-tail:" + string(id), Index: -1, Tail: id, role: kit.MessageRowTurnTail}
+			tail := messageRow{Key: "turn-tail:" + string(id), Index: -1, Tail: id, turn: id, role: kit.MessageRowTurnTail}
 			switch {
 			case tab.turns[id].Status == defs.TurnStatusInterrupted:
+				if interrupted[id] || d.isReadingChildSession(tab) {
+					return
+				}
 				tail.tailStatus = kit.TurnTailInterrupted
+				tail.role = kit.MessageRowProcessTail
+				if canOfferResend && id == latestTurn {
+					resendRow = len(displayed)
+				}
 			case active == id:
+				tail.role = kit.MessageRowProcessTail
 				if !busy {
 					tail.tailStatus = kit.TurnTailWaiting
 				}
@@ -90,10 +132,14 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 			row.view = items[row.Index]
 			item := row.view.Item
 			id := item.TurnID
-			row.running = id != "" && active == id
+			row.turn = id
+			row.role = itemDisplayRole(item)
+			running := id != "" && active == id
 			switch {
 			case len(row.ProcessGroupIndexes) > 0:
 				row.role = kit.MessageRowActivity
+				row.running = running
+				row.processContinuing = i == lastActiveRow
 				for _, index := range row.ProcessGroupIndexes {
 					row.members = append(row.members, items[index])
 					// 工具结果不单独成行，结果到达时同步刷新聚合行里的运行提示。
@@ -104,26 +150,28 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 				if row.running && d.getProcessSummary(tab, row, items, results).Shimmer {
 					busy = true
 				}
-			case isUserMessage(item):
-				row.role = kit.MessageRowUser
-			case item.Message != nil && (item.Message.From == nil || item.ModelCallID != ""):
-				row.role = kit.MessageRowAssistant
+			case isAssistantMessage(item):
 				if id != "" && item.Message.AgentSender == nil {
 					answers[id] = row.Index
 				}
-				if row.running && row.view.Streaming && messageMarkdown(item.Message.Content) != "" {
+				if running && row.view.Streaming {
 					busy = true
 				}
+			case item.Kind == defs.ItemModelError || item.Kind == defs.ItemTurnInterrupted:
+				row.running = tab.turns[id].Status == defs.TurnStatusRunning
+				if canOfferResend && id == latestTurn && row.Index > lastReply {
+					resendRow = len(displayed)
+				}
 			default:
-				row.role = kit.MessageRowActivity
 				if item.ToolCall != nil {
+					row.running = running
 					row.result = results[item.ToolCall.CallID]
 					if row.running && getToolActivityStatus(item.ToolCall, row.result, row.running) == kit.ActivityRunning {
 						busy = true
 					}
 				}
-				if row.running && item.Reasoning != nil && row.view.Streaming {
-					busy = true
+				if item.Reasoning != nil {
+					busy = busy || (running && row.view.Streaming)
 				}
 			}
 			for _, index := range row.MergedErrors {
@@ -136,6 +184,9 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 		}
 		if _, ok := ends[active]; active != "" && !ok {
 			appendTurnTail(active)
+		}
+		if resendRow >= 0 {
+			displayed[resendRow].showRetry = true
 		}
 		if len(tab.submittedItems) > 0 && tab.displayedHistory == nil {
 			for _, r := range displayed {
@@ -158,14 +209,17 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 				}
 			}
 		}
-		if tab.messageReading != nil && tab.readingReady && !tab.historyLoading && !tab.historySyncing && tab.pinnedTurn != "" {
-			// 匹配本机回执后，返回时只为仍是最新提问的那一行留屏。
-			latest := len(displayed) - 1
-			for latest >= 0 && displayed[latest].role != kit.MessageRowUser {
-				latest--
-			}
-			if latest < 0 || displayed[latest].Key != tab.pinnedTurn {
-				tab.pinnedTurn, tab.pinRequested = "", false
+		if tab.readingReady && tab.displayedHistory == nil && !tab.historySyncing && tab.pinnedTurn != "" {
+			// 在末尾才撤销旧预留；恢复时也校验刚匹配的本机回执。
+			if saved := tab.messageReading; saved != nil && (saved.atEnd || tab.pinRequested) ||
+				saved == nil && tab.messageList != nil && ui.Untrack(tab.messageList.AtEnd) {
+				latest := len(displayed) - 1
+				for latest >= 0 && displayed[latest].role != kit.MessageRowUser {
+					latest--
+				}
+				if latest < 0 || displayed[latest].Key != tab.pinnedTurn {
+					tab.pinnedTurn, tab.pinRequested = "", false
+				}
 			}
 		}
 		var previousTurn defs.TurnID
@@ -183,6 +237,7 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 			previousTurn = id
 		}
 		rows = displayed
+		rowIndexes = nil
 		return rows
 	}, func(a, b []messageRow) bool {
 		// 置顶只改变列表的滚动范围，不重建消息正文。
@@ -206,13 +261,6 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 	column := ui.Column().Key(tab).Style(style.Grow(1), style.MinWidth(0), style.MinHeight(0))
 	metrics := kit.GetTheme().Metrics
 	size := column.Size()
-	messageWidth := ui.NewMemo(func() float32 {
-		width := size.Get().Width
-		if width <= 0 {
-			width = c.Size().Get().Width
-		}
-		return min(max(0, width-2*metrics.MessageInset), metrics.MessageMaxWidth)
-	})
 	column.Children(func() {
 		openComment := d.referenceEditor(column, d.t("reference.add"), tab.workspace)
 		ui.Show(func() bool { return len(visibleRows.Get()) == 0 && hasStatus }, func() { d.historyStatusView(tab, false) }, func() {
@@ -220,6 +268,7 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 			opt := kit.MessageScrollerOpt[messageRow, string]{
 				ComposerInset: composerInset,
 				RowRole:       func(r messageRow) kit.MessageRowRole { return r.role },
+				RowTurn:       func(r messageRow) string { return string(r.turn) },
 				PinnedKey: func() (string, bool) {
 					visibleRows.Get()
 					return tab.pinnedTurn, tab.pinnedTurn != ""
@@ -239,7 +288,7 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 				displayed := visibleRows.Get()
 				out := make([]messageRow, len(displayed))
 				for i, r := range displayed {
-					out[i] = messageRow{Key: r.Key, Tail: r.Tail, role: r.role}
+					out[i] = messageRow{Key: r.Key, Tail: r.Tail, turn: r.turn, role: r.role}
 					if r.Tail != "" {
 						out[i].Index = -1
 					}
@@ -249,8 +298,9 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 				}
 				return out
 			}, func(a, b []messageRow) bool { return slices.EqualFunc(a, b, equalMessageRow) })
-			list := kit.MessageScroller(structure, func(row messageRow) string { return row.Key }, opt, func(row messageRow, r ui.ListRow) {
-				reply := replyRow{row: r, openComment: openComment}
+			messageWidth := ui.NewSignal(float32(0))
+			list := kit.MessageScroller(structure, func(row messageRow) string { return row.Key }, opt, func(row messageRow, r kit.MessageListRow) {
+				reply := replyRow{row: r.ListRow, openComment: openComment, followedByProcess: r.IsFollowedByProcess}
 				t := kit.GetTheme()
 				ui.Row().Key(row.Key).Style(style.Justify(style.Center)).Children(func() {
 					container := ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.MaxWidth(metrics.MessageMaxWidth), style.Gap(t.Space(3)))
@@ -259,40 +309,54 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 						current := ui.NewMemoFunc(func() messageRow {
 							displayed := visibleRows.Get()
 							i := r.Index()
-							if i < 0 || i >= len(displayed) || displayed[i].Key != row.Key {
-								return messageRow{Index: -1}
+							if i >= 0 && i < len(displayed) && displayed[i].Key == row.Key {
+								return displayed[i]
 							}
-							return displayed[i]
+							// 补页时列表还没更新行序号；按同一快照的键定位，只在序号不匹配时建索引。
+							if rowIndexes == nil {
+								rowIndexes = make(map[string]int, len(displayed))
+								for i, entry := range displayed {
+									rowIndexes[entry.Key] = i
+								}
+							}
+							if i, found := rowIndexes[row.Key]; found {
+								return displayed[i]
+							}
+							return messageRow{Index: -1}
 						}, equalMessageRow)
 						ui.Show(func() bool { return current.Get().status }, func() { d.historyStatusView(tab, true) })
 						if row.Index < 0 {
 							id := row.Tail
-							kit.TurnTail(kit.TurnTailOpt{
-								Status: func() kit.TurnTailStatus {
-									status := current.Get().tailStatus
-									if status == kit.TurnTailWaiting && slowTurn.Get() == id {
-										return kit.TurnTailSlow
-									}
-									return status
-								},
-								SlowLabel:        d.t("turn.slow"),
-								InterruptedLabel: d.t("turn.interrupted"),
-								Retry:            func() { d.resendTurn(tab, id) },
-								Actions: func() {
-									ui.Dynamic(func() {
-										v := current.Get().view
-										if v.Item != nil {
-											d.itemFooter(tab, v)
+							ui.Show(func() bool { return current.Get().tailStatus == kit.TurnTailInterrupted }, func() {
+								ui.DynamicOn(func() bool { return current.Get().showRetry }, func(showRetry bool) {
+									kit.ActivityCard(nil, d.interruptedTurnCard(tab, id, showRetry), nil, nil)
+								})
+							}, func() {
+								kit.TurnTail(kit.TurnTailOpt{
+									Status: func() kit.TurnTailStatus {
+										status := current.Get().tailStatus
+										if status == kit.TurnTailWaiting && slowTurn.Get() == id {
+											return kit.TurnTailSlow
 										}
-									})
-								},
+										return status
+									},
+									SlowLabel: d.t("turn.slow"),
+									Actions: func() {
+										ui.Dynamic(func() {
+											v := current.Get().view
+											if v.Item != nil {
+												d.itemFooter(tab, v)
+											}
+										})
+									},
+								})
 							})
 							return
 						}
 						read := func() viewItem { return current.Get().view }
 						initial := ui.Untrack(read)
 						d.handleMenuClosed(tab, kit.ContextMenu(container, d.messageMenuItems(tab, read)))
-						if row.role == kit.MessageRowAssistant && initial.Item != nil {
+						if row.role == kit.MessageRowAssistant && initial.Item != nil && isAssistantMessage(initial.Item) {
 							source := func() string {
 								v := read()
 								if v.Item == nil || v.Item.Message == nil {
@@ -330,7 +394,7 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 						if initial.Item != nil && initial.Item.ToolCall != nil {
 							d.toolCallRow(tab, func() toolCallRow {
 								row := current.Get()
-								return toolCallRow{row.view, row.result, row.running}
+								return toolCallRow{view: row.view, result: row.result, running: row.running}
 							})
 							return
 						}
@@ -346,20 +410,20 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 							for _, m := range row.MergedErrors {
 								merged = append(merged, items[m])
 							}
-							d.itemView(tab, reply, view, results, merged, columnWidth)
+							d.itemView(tab, reply, view, results, merged, columnWidth, row.showRetry)
 							if view.Item.TurnID == "" && d.isItemFooterVisible(tab, view, nil, index == len(rows)-1) {
 								d.itemFooter(tab, view)
 							}
 						})
 					})
 				})
-			})
+			}).OnWidth(func(width float32) { messageWidth.Set(min(width, metrics.MessageMaxWidth)) })
 			list.Selectable()
-			// 3. 没有待定位的新提问时，继承上一个列表的阅读位置。
-			if previous := tab.messageList; previous == nil && tab.messageReading == nil {
-				tab.pinRequested = tab.pinnedTurn != ""
-			} else if previous != nil && !tab.pinRequested {
+			// 3. 没有待定位的新提问时，恢复阅读位置或从含预留空间的末尾开始。
+			if previous := tab.messageList; previous != nil && !tab.pinRequested {
 				list.RestoreScrollFrom(previous)
+			} else if previous == nil && tab.messageReading == nil && !tab.pinRequested && tab.pinnedTurn != "" {
+				list.ScrollToEnd()
 			}
 			tab.messageList = list
 			var scroll *ui.ScrollState
@@ -415,10 +479,11 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 			// 4. 定位引用或指定轮次。
 			ui.WatchFunc(func() []messageRow {
 				tab.itemsChanged.Get()
+				tab.replyJump.Get()
 				return visibleRows.Get()
 			}, func(rows, _ []messageRow) {
-				if tab.replyJump != nil && !tab.replyLocated {
-					id := tab.replyJump.Source.ItemID
+				if ref := tab.replyJump.Peek(); ref != nil && !tab.replyLocated {
+					id := ref.Source.ItemID
 					i := slices.IndexFunc(items, func(v viewItem) bool { return v.Item.ID == id })
 					if row := getMessageRowIndex(rows, items, i); row >= 0 {
 						if len(rows[row].ProcessGroupIndexes) > 0 {
@@ -430,7 +495,7 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 						if tab.itemCursor != 0 && tab.historyError == nil {
 							d.loadHistory(tab)
 						} else {
-							tab.replyJump = nil
+							tab.replyJump.Set(nil)
 							d.showToast(kit.ToastOpt{Title: d.t("turn.not.loaded"), Kind: kit.ToastInfo})
 						}
 					}
@@ -477,6 +542,9 @@ func (d *Desktop) historyStatusView(tab *sessionTab, inline bool) {
 			opt.OnRetry = func() {
 				if tab.readingReady {
 					d.loadHistory(tab)
+				} else if tab == tab.workspace.getRootSessionTab() && tab.workspace == d.workspace {
+					conv := tab.workspace.record
+					d.beginConversationReading(tab.workspace.server, conv.ID, conv.RootSessionID, conv)
 				} else if tab.workspace.server != nil {
 					d.subscribeSessionTab(tab)
 				}
@@ -604,9 +672,14 @@ func (d *Desktop) itemFooter(tab *sessionTab, view viewItem) {
 
 // inspectButton 绘制打开调试面板的图标按钮。
 func (d *Desktop) inspectButton(tab *sessionTab, view viewItem) {
+	d.inspectButtonSized(tab, view, kit.IconButtonRow)
+}
+
+// inspectButtonSized 使用条目所在行的操作按钮档位。
+func (d *Desktop) inspectButtonSized(tab *sessionTab, view viewItem, size kit.IconButtonSize) {
 	// 1. 点击时打开调试面板并选中当前条目。
 	label := d.t("inspect")
-	kit.IconButtonWith(kit.IconBug, label, kit.IconButtonOpt{Size: kit.IconButtonRow, Tooltip: label}).OnClick(func() {
+	kit.IconButtonWith(kit.IconBug, label, kit.IconButtonOpt{Size: size, Tooltip: label}).OnClick(func() {
 		d.inspectItem(tab, view)
 	})
 }
@@ -622,13 +695,32 @@ func (d *Desktop) inspectItem(tab *sessionTab, view viewItem) {
 }
 
 // buildMessageRows 配对工具调用和结果，再按原序生成过程组、错误组和独立行。
-func buildMessageRows(items []viewItem, pageSeams map[defs.ItemID]bool, aggregation processAggregation) ([]messageRow, map[string]*defs.ToolResult) {
+func buildMessageRows(items []viewItem, pageSeams map[defs.ItemID]bool, aggregation processAggregation, hasEarlier bool) ([]messageRow, map[string]*defs.ToolResult) {
 	// 1. 按 CallID 配对，并记录各轮最后一次思考、调用或回复的位置。
 	results := map[string]*defs.ToolResult{}
 	calls := map[string]bool{}
 	lastProcessStep := map[defs.TurnID]int{}
+	type modelCallKey struct {
+		turn defs.TurnID
+		call defs.ModelCallID
+	}
+	answeredCalls := map[modelCallKey]bool{}
+	var trailingReasoning map[int]bool
 	for index, view := range items {
 		item := view.Item
+		if item.TurnID != "" && item.ModelCallID != "" {
+			key := modelCallKey{item.TurnID, item.ModelCallID}
+			if isAssistantMessage(item) {
+				answeredCalls[key] = true
+			} else if r := item.Reasoning; item.Kind == defs.ItemReasoning && r != nil && answeredCalls[key] && !view.Streaming &&
+				(r.Status == defs.ReasoningCompleted || r.Status == defs.ReasoningInterrupted) && strings.TrimSpace(r.Encrypted) != "" && reasoningText(r) == "" {
+				if trailingReasoning == nil {
+					trailingReasoning = make(map[int]bool)
+				}
+				trailingReasoning[index] = true
+				continue
+			}
+		}
 		if item.ToolResult != nil {
 			results[item.ToolResult.CallID] = item.ToolResult
 		}
@@ -636,7 +728,7 @@ func buildMessageRows(items []viewItem, pageSeams map[defs.ItemID]bool, aggregat
 			calls[item.ToolCall.CallID] = true
 		}
 		if aggregation.ProgressReplies && item.TurnID != "" &&
-			(item.Kind == defs.ItemReasoning || item.Kind == defs.ItemToolCall || item.Kind == defs.ItemMessage && item.ModelCallID != "" && !isUserMessage(item)) {
+			(item.Kind == defs.ItemReasoning || item.Kind == defs.ItemToolCall || item.ModelCallID != "" && isAssistantMessage(item) && !isEmptyStreamingReply(view)) {
 			lastProcessStep[item.TurnID] = index
 		}
 	}
@@ -648,7 +740,8 @@ func buildMessageRows(items []viewItem, pageSeams map[defs.ItemID]bool, aggregat
 		if pageSeams[item.ID] || index > 0 && items[index-1].Item.TurnID != item.TurnID {
 			startsNewGroup = true
 		}
-		if item.Kind == defs.ItemModelCallResult || (item.ToolResult != nil && calls[item.ToolResult.CallID]) {
+		// 结果并入调用行；还有更早历史时，调用在上一页的结果等补读后再显示。
+		if trailingReasoning[index] || item.Kind == defs.ItemModelCallResult || (item.ToolResult != nil && (calls[item.ToolResult.CallID] || hasEarlier)) || isEmptyStreamingReply(view) {
 			continue
 		}
 		groupProcess := item.TurnID != "" && isProcessGroupItem(item, lastProcessStep[item.TurnID] > index, aggregation)
@@ -683,6 +776,39 @@ func buildMessageRows(items []viewItem, pageSeams map[defs.ItemID]bool, aggregat
 		startsNewGroup = false
 	}
 	return rows, results
+}
+
+// itemDisplayRole 按呈现内容区分对话正文与过程标题。
+func itemDisplayRole(item *defs.Item) kit.MessageRowRole {
+	if isUserMessage(item) {
+		return kit.MessageRowUser
+	}
+	if item.Message != nil && !isAgentMail(item) {
+		return kit.MessageRowAssistant
+	}
+	return kit.MessageRowProcess
+}
+
+// isAgentMail 这条消息是否显示来源标题，而非直接显示为回复正文？
+func isAgentMail(item *defs.Item) bool {
+	return item.Message != nil && item.Message.From != nil && item.Message.From.Kind == defs.IdentityAgent && item.ModelCallID == ""
+}
+
+// isAssistantMessage 这条消息是否在会话正文中按助手回复展示？
+func isAssistantMessage(item *defs.Item) bool {
+	return item.Message != nil && !isUserMessage(item) && (item.Message.From == nil || item.ModelCallID != "")
+}
+
+// isEmptyStreamingReply 这条流式回复是否尚未收到文字或附带材料？
+func isEmptyStreamingReply(view viewItem) bool {
+	return view.Streaming && isAssistantMessage(view.Item) && !hasReplyContent(view.Item.Message.Content)
+}
+
+// hasReplyContent 助手回复是否已经包含文字或附带材料？
+func hasReplyContent(content []*defs.Content) bool {
+	return slices.ContainsFunc(content, func(part *defs.Content) bool {
+		return part != nil && (part.Image != nil || part.File != nil || part.Reference != nil || part.Text != nil && strings.TrimSpace(part.Text.Text) != "")
+	})
 }
 
 // isProcessGroupItem 这条消息是否按当前设置并入过程组？
@@ -726,7 +852,7 @@ func (d *Desktop) getProcessSummary(tab *sessionTab, row messageRow, items []vie
 			hasEncryptedReasoningRejection = true
 		case defs.ItemMessage:
 			messages++
-			if !streamingReply && v.Streaming && turnRunning && item.Message != nil && messageMarkdown(item.Message.Content) != "" {
+			if !streamingReply && v.Streaming && turnRunning && isAssistantMessage(item) && !isEmptyStreamingReply(*v) {
 				streamingReply = true
 			}
 		case defs.ItemReasoning:
@@ -756,23 +882,23 @@ func (d *Desktop) getProcessSummary(tab *sessionTab, row messageRow, items []vie
 		}
 	}
 	// 2. 生成计数和异常提示，再展示最近一个仍在运行的动作。
-	var parts []string
+	var titles []string
+	opt := kit.ActivityCardOpt{Icon: kit.IconListTree, Group: true, CountsOngoing: row.processContinuing, Shimmer: turnRunning && (streamingReply || action != nil)}
 	for _, part := range []struct {
-		key string
-		n   int
-	}{{"tools", tools}, {"reasoning", reasoning}, {"agentMessages", messages}} {
+		key  string
+		icon *ui.SVG
+		n    int
+	}{{"tools", kit.IconWrench, tools}, {"reasoning", kit.IconBrain, reasoning}, {"agentMessages", kit.IconBot, messages}} {
 		if part.n > 0 {
 			form := "_other"
 			if part.n == 1 {
 				form = "_one"
 			}
-			parts = append(parts, fmt.Sprintf(d.t("process."+part.key+form), part.n))
+			titles = append(titles, fmt.Sprintf(d.t("process."+part.key+form), part.n))
+			opt.Counts = append(opt.Counts, kit.ActivityCount{Icon: part.icon, Count: part.n})
 		}
 	}
-	opt := kit.ActivityCardOpt{Group: true, Icon: kit.IconListTree, Title: strings.Join(parts, d.t("process.countsSeparator")), Shimmer: turnRunning && (streamingReply || action != nil)}
-	if reasoning > 0 && tools == 0 && messages == 0 {
-		opt.Icon = kit.IconBrain
-	}
+	opt.Title = strings.Join(titles, d.t("process.countsSeparator"))
 	if opt.Title == "" {
 		if hasEncryptedReasoningRejection {
 			opt.Title = d.t("reasoning.rejected")
@@ -790,8 +916,15 @@ func (d *Desktop) getProcessSummary(tab *sessionTab, row messageRow, items []vie
 			if action.toolArgumentsChanged != nil {
 				action.toolArgumentsChanged.Get()
 			}
-			opt.Summary, opt.Parts = d.getToolAction(tab, call, action.Streaming && call.Status == "")
+			generating := action.Streaming && call.Status == ""
+			phase := "running"
+			if generating {
+				phase = "arguments"
+			}
+			opt.PreviewKey = string(action.Item.ID) + ":" + phase
+			opt.Summary, opt.Parts = d.getToolAction(tab, call, generating)
 		} else if r := action.Item.Reasoning; r != nil {
+			opt.PreviewKey = string(action.Item.ID) + ":reasoning"
 			opt.Summary = d.t("reasoning.thinking")
 			text := strings.TrimSpace(strings.Join(r.Summary, ""))
 			if text == "" {
@@ -829,68 +962,53 @@ func (d *Desktop) processGroupView(tab *sessionTab, reply replyRow, read func() 
 		return d.getProcessSummary(tab, row, getItems(), getResults())
 	}
 	groupDetails := func() {
-		type memberKey struct {
-			id       defs.ItemID
-			position int
-		}
-		ui.For(func() []memberKey {
-			members := read().members
-			keys := make([]memberKey, len(members))
-			for i, view := range members {
-				keys[i] = memberKey{view.Item.ID, i}
-			}
-			return keys
-		}, func(key memberKey) defs.ItemID { return key.id }, func(key memberKey) {
-			member := ui.Column().Key(key.id).Style(style.MinWidth(0), style.Gap(t.Space(2)))
-			member.Children(func() {
-				view := ui.NewMemo(func() viewItem {
-					members := read().members
-					if key.position >= len(members) || members[key.position].Item.ID != key.id {
-						return viewItem{}
+		kit.ActivityGroupMembers(func() []viewItem { return read().members },
+			func(view viewItem) defs.ItemID { return view.Item.ID },
+			func(view viewItem) bool { return itemDisplayRole(view.Item).IsProcess() },
+			func(member ui.Element, view func() viewItem, followedByProcess func() bool) {
+				memberReply := reply
+				memberReply.followedByProcess = followedByProcess
+				initial := ui.Untrack(view)
+				member.Key(initial.Item.ID).Children(func() {
+					d.handleMenuClosed(tab, kit.ContextMenu(member, d.messageMenuItems(tab, view)))
+					if initial.Item.Reasoning != nil {
+						d.reasoningLine(tab, view, string(initial.Item.ID))
+						return
 					}
-					return members[key.position]
-				})
-				initial := ui.Untrack(view.Get)
-				d.handleMenuClosed(tab, kit.ContextMenu(member, d.messageMenuItems(tab, view.Get)))
-				if initial.Item.Reasoning != nil {
-					d.reasoningLine(tab, view.Get, string(key.id))
-					return
-				}
-				if initial.Item.ToolCall != nil {
-					d.toolCallRow(tab, func() toolCallRow {
-						v := view.Get()
-						if v.Item == nil {
-							return toolCallRow{}
+					if initial.Item.ToolCall != nil {
+						d.toolCallRow(tab, func() toolCallRow {
+							v := view()
+							if v.Item == nil {
+								return toolCallRow{}
+							}
+							return toolCallRow{view: v, result: getResults()[v.Item.ToolCall.CallID], running: read().running}
+						})
+						return
+					}
+					ui.Dynamic(func() {
+						if v := view(); v.Item != nil {
+							d.itemView(tab, memberReply, v, getResults(), nil, max(0, width()-t.ActivityGroupMemberInset()), false)
 						}
-						return toolCallRow{v, getResults()[v.Item.ToolCall.CallID], read().running}
 					})
-					return
-				}
-				ui.Dynamic(func() {
-					if v := view.Get(); v.Item != nil {
-						d.itemView(tab, reply, v, getResults(), nil, max(0, width()-t.Space(4)))
-					}
 				})
 			})
-		})
 	}
-	// 2. 组头和折叠区紧贴，正文顶部留白随折叠区高度一起变化。
-	ui.Column().Style(style.Gap(0)).Children(func() {
-		kit.ActivityLine(groupSummary, open, func() {
-			ui.Column().Style(style.Gap(t.Space(2)), style.Padding(t.Space(3), 0, 0)).Children(groupDetails)
-		})
-	})
-
-	// 3. 收起时横向预览组内工具图片。
-	ui.Show(func() bool { return !open.Get() }, func() {
-		d.messageImageStrip(tab, func() []*defs.ImageContent {
-			return getProcessGroupImages(read().ProcessGroupIndexes, getItems(), getResults())
-		})
+	// 2. 折叠预览和展开详情共用 Kit 的高度过渡。
+	kit.ActivityLine(kit.ActivityLineOpt{
+		Summary:      groupSummary,
+		Open:         open,
+		Details:      groupDetails,
+		InitialWidth: ui.Untrack(width),
+		Collapsed: func() {
+			d.messageImageStrip(tab, func() []*defs.ImageContent {
+				return getProcessGroupImages(read().ProcessGroupIndexes, getItems(), getResults())
+			})
+		},
 	})
 }
 
-// itemView 按十三种业务 Item 绘制原生正文；除正文外都是 ActivityCard 标题行，展开状态各自独立。
-func (d *Desktop) itemView(tab *sessionTab, reply replyRow, view viewItem, results map[string]*defs.ToolResult, mergedErrors []viewItem, columnWidth float32) {
+// itemView 绘制会话 Item 的正文或过程标题。
+func (d *Desktop) itemView(tab *sessionTab, reply replyRow, view viewItem, results map[string]*defs.ToolResult, mergedErrors []viewItem, columnWidth float32, showRetry bool) {
 	// 1. 内容缺失以局部错误显示，未知类型保留原始数据。
 	item := view.Item
 	key := string(item.ID)
@@ -908,42 +1026,42 @@ func (d *Desktop) itemView(tab *sessionTab, reply replyRow, view viewItem, resul
 		}
 	case defs.ItemToolResult:
 		if item.ToolResult != nil {
-			d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconWrench, Title: d.t("tool.result.earlier")}, nil, func() {
+			d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconWrench, Title: d.t("tool.result.earlier")}, func() {
 				d.messageImageStrip(tab, func() []*defs.ImageContent { return item.ToolResult.Images })
 				d.jsonView("tool-result", d.t("tool.result"), item.ToolResult, kit.JSONOpt{})
 			})
 		}
 	case defs.ItemModelError:
-		d.modelErrorView(tab, view, key, mergedErrors)
+		d.modelErrorView(tab, view, key, mergedErrors, showRetry)
 	case defs.ItemContextSummary:
 		if value := item.ContextSummary; value != nil {
 			title := d.t("context.compressed")
 			if view.Streaming {
 				title = d.t("context.compressing")
 			}
-			d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconArchive, Title: title, Shimmer: view.Streaming}, nil, func() { d.markdownView(tab, item.ID, value.Text, false) })
+			d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconArchive, Title: title, Shimmer: view.Streaming}, func() { d.markdownView(tab, item.ID, value.Text, false) })
 		}
 	case defs.ItemSkillInstruction:
 		if value := item.SkillInstruction; value != nil {
-			d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconBookOpen, Title: d.t("skill.loaded"), Parts: []kit.ActivityPart{{Text: value.Name, Code: true}}}, nil, func() {
+			d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconBookOpen, Title: d.t("skill.loaded"), Parts: []kit.ActivityPart{{Text: value.Name, Code: true}}}, func() {
 				d.instructionSource(value.Path, tab.workspace.executorSuffix(value.Executor))
 				d.markdownView(tab, item.ID, value.Text, false)
 			})
 		}
 	case defs.ItemAgentsInstruction:
 		if value := item.AgentsInstruction; value != nil {
-			d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconFileText, Title: d.t("agents.loaded"), Parts: []kit.ActivityPart{{Text: value.Path, Code: true}}}, nil, func() {
+			d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconFileText, Title: d.t("agents.loaded"), Parts: []kit.ActivityPart{{Text: value.Path, Code: true}}}, func() {
 				d.instructionSource(value.Path, tab.workspace.executorSuffix(value.Executor))
 				d.markdownView(tab, item.ID, value.Text, false)
 			})
 		}
 	case defs.ItemClientInstruction:
 		if value := item.ClientInstruction; value != nil {
-			d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconMessageSquare, Title: d.t("client.instruction")}, nil, func() { d.markdownView(tab, item.ID, value.Text, false) })
+			d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconMessageSquare, Title: d.t("client.instruction")}, func() { d.markdownView(tab, item.ID, value.Text, false) })
 		}
 	case defs.ItemMemoryIndex:
 		if value := item.MemoryIndex; value != nil {
-			d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconBrain, Title: d.t("memory.loaded"), Parts: []kit.ActivityPart{{Text: value.Path, Code: true}}}, nil, func() {
+			d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconBrain, Title: d.t("memory.loaded"), Parts: []kit.ActivityPart{{Text: value.Path, Code: true}}}, func() {
 				d.instructionSource(value.Path, tab.workspace.executorSuffix(defs.MemoryExecutorID))
 				if value.IsTruncated {
 					t := kit.GetTheme()
@@ -958,33 +1076,59 @@ func (d *Desktop) itemView(tab *sessionTab, reply replyRow, view viewItem, resul
 		d.sessionForkView(tab, view, key)
 	case defs.ItemAgentChange:
 		if v := item.AgentChange; v != nil {
-			d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconReplace, Title: fmt.Sprintf(d.t("session.agent.changed"), v.PreviousAgent, v.Agent)}, nil, nil)
+			d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconReplace, Title: fmt.Sprintf(d.t("session.agent.changed"), v.PreviousAgent, v.Agent)}, nil)
 		}
 	case defs.ItemModelChange:
 		if value := item.ModelChange; value != nil {
-			d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconReplace, Title: fmt.Sprintf(d.t("model.changed.to"), value.PreviousModel.String(), value.Model.String())}, nil, nil)
+			d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconReplace, Title: fmt.Sprintf(d.t("model.changed.to"), value.PreviousModel.String(), value.Model.String())}, nil)
 		}
 	case defs.ItemExecutorsChange:
 		d.executorsChangeView(tab, view, key)
 	case defs.ItemEncryptedReasoningRejected:
-		d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconRefresh, Title: d.t("reasoning.rejected")}, nil, nil)
+		d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconRefresh, Title: d.t("reasoning.rejected")}, nil)
 	case defs.ItemTurnInterrupted:
-		d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconBan, Title: d.t("turn.interrupted"), Tone: kit.ActivityWarning}, nil, nil)
+		d.activityItem(tab, key, view, d.interruptedTurnCard(tab, item.TurnID, showRetry), nil)
 	default:
-		d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconBraces, Title: fmt.Sprintf(d.t("unknown.item.kind"), item.Kind)}, nil, func() { d.jsonView("unknown-item", d.t("unknown.item"), item, kit.JSONOpt{}) })
+		d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconBraces, Title: fmt.Sprintf(d.t("unknown.item.kind"), item.Kind)}, func() { d.jsonView("unknown-item", d.t("unknown.item"), item, kit.JSONOpt{}) })
 	}
 }
 
-// activityItem 把 Item 画成一行 ActivityCard；展开状态按 key 保存，extraActions 和调试按钮只在悬停或聚焦本行时出现。
-func (d *Desktop) activityItem(tab *sessionTab, key string, view viewItem, opt kit.ActivityCardOpt, extraActions, detail func()) {
+// interruptedTurnCard 显示轮次中断提示和可用的重试操作。
+func (d *Desktop) interruptedTurnCard(tab *sessionTab, turnID defs.TurnID, showRetry bool) kit.ActivityCardOpt {
+	opt := kit.ActivityCardOpt{Icon: kit.IconBan, Title: d.t("turn.interrupted"), Tone: kit.ActivityWarning}
+	if showRetry {
+		opt.Retry = d.turnRetry(tab, turnID, d.t("retry"))
+	}
+	return opt
+}
+
+// turnRetry 让错误和中断共用重发的可用性判断与点击行为。
+func (d *Desktop) turnRetry(tab *sessionTab, turnID defs.TurnID, label string) *kit.ActivityRetry {
+	return &kit.ActivityRetry{
+		Label: label,
+		Disabled: func() bool {
+			return d.isTurnResendUnavailable(tab, turnID) || tab.turns[turnID].Status == defs.TurnStatusRunning || tab.getRunningTurnID() == turnID
+		},
+		OnClick: func() { d.resendTurn(tab, turnID) },
+	}
+}
+
+// isTurnResendUnavailable 当前连接或历史页是否还不能重发本轮输入？
+func (d *Desktop) isTurnResendUnavailable(tab *sessionTab, turnID defs.TurnID) bool {
+	// 1. 连接变化、轮次起点或原输入加载后更新按钮。
+	d.connectionChanged.Get()
+	tab.activeTurnChanged.Get()
+	tab.itemsChanged.Get()
+	return d.connectionState != runtimeclient.ConnectionConnected || len(getLoadedTurnInput(tab.items, turnID, tab.turns[turnID].ItemsRange.FirstOrdinal, tab.itemCursor != 0)) == 0
+}
+
+// activityItem 把 Item 画成一行 ActivityCard；展开状态按 key 保存，调试按钮只在悬停或聚焦本行时出现。
+func (d *Desktop) activityItem(tab *sessionTab, key string, view viewItem, opt kit.ActivityCardOpt, detail func()) {
 	// 1. 没有详情的条目不可展开，也不记录展开状态。
 	open := ui.NewSignal(tab.itemExpanded[key])
 	ui.Effect(func() { tab.itemExpanded[key] = open.Get() })
 	kit.ActivityCard(open, opt, func() {
-		if extraActions != nil {
-			extraActions()
-		}
-		d.inspectButton(tab, view)
+		d.inspectButtonSized(tab, view, kit.IconButtonProcessRow)
 	}, detail)
 
 }
@@ -1005,22 +1149,22 @@ func (d *Desktop) messageView(tab *sessionTab, reply replyRow, view viewItem, ke
 		return
 	}
 	// 2. 其他 Agent 的来信：标题加 Session 链接，正文预览最多 4 行，超过 4 行（含自动换行）才可展开。
-	if item.Message.From != nil && item.Message.From.Kind == defs.IdentityAgent && item.ModelCallID == "" {
+	if isAgentMail(item) {
 		fullText := contentText(item.Message.Content)
 		preview, clipped := getMessagePreviewText(fullText, userMessagePreviewHardMaxLines, userMessagePreviewMaxRunes)
-		long := clipped || isTextExceedingLines(preview, max(0, columnWidth-t.Space(4)), t.Typography.Font, t.Typography.BodySize, userMessagePreviewLines)
+		long := clipped || isTextExceedingLines(preview, max(0, columnWidth-t.ActivityInlineBodyInset()), t.Typography.Font, t.Typography.BodySize, userMessagePreviewLines)
 		var detail func()
 		if long || strings.Contains(fullText, "![") || slices.ContainsFunc(item.Message.Content, func(part *defs.Content) bool { return part != nil && part.Image != nil }) {
 			detail = func() { d.contentView(tab, reply, item.ID, "", item.Message.Content, false) }
 		}
-		open := ui.NewSignal(tab.itemExpanded[key])
-		ui.Effect(func() { tab.itemExpanded[key] = open.Get() })
-		opt := kit.ActivityCardOpt{Icon: kit.IconMessageSquare, Title: d.t("agent.mail.from"), Extra: func() { d.sessionLink(tab, defs.SessionID(item.Message.From.ID)) }}
-		kit.ActivityCard(open, opt, func() { d.inspectButton(tab, view) }, detail)
-
-		ui.Show(func() bool { return !open.Get() }, func() {
-			t.TextRole(ui.Text(preview).Style(style.MaxLines(userMessagePreviewLines), style.MinWidth(0)), kit.TextProse).Style(style.TextColor(t.Colors.TextSecondary)).Style(style.Margin(0, 0, 0, t.Space(6)))
-		})
+		body := &kit.ActivityInlineBody{FollowedByProcess: reply.followedByProcess}
+		if strings.TrimSpace(preview) != "" {
+			body.Preview = func() {
+				t.TextRole(ui.Text(preview).Style(style.MaxLines(userMessagePreviewLines), style.MinWidth(0)), kit.TextProse).Style(style.TextColor(t.Colors.TextSecondary))
+			}
+		}
+		opt := kit.ActivityCardOpt{Icon: kit.IconMessageSquare, Title: d.t("agent.mail.from"), InlineBody: body, Extra: func() { d.sessionLink(tab, defs.SessionID(item.Message.From.ID)) }}
+		d.activityItem(tab, key, view, opt, detail)
 		return
 	}
 	// 3. 用户卡片和模型正文各自独立绘制。
@@ -1058,6 +1202,7 @@ func (d *Desktop) userMessageView(tab *sessionTab, view viewItem, columnWidth fl
 		}
 	}
 	text := strings.Join(textParts, "\n")
+	hasText := strings.TrimSpace(text) != ""
 	key := "user-message:" + string(item.ID)
 	open := ui.NewSignal(tab.itemExpanded[key])
 	ui.Effect(func() { tab.itemExpanded[key] = open.Get() })
@@ -1074,13 +1219,13 @@ func (d *Desktop) userMessageView(tab *sessionTab, view viewItem, columnWidth fl
 
 	}
 	textWidth := max(0, messageWidth-2*t.Metrics.BubbleInset-2*border)
-	large := isLargeUserMessage(text)
+	large := hasText && isLargeUserMessage(text)
 
 	buildMessage := func() {
 		card := ui.Column().Style(style.MinWidth(0), style.Overflow(style.Clip), style.Padding(t.Metrics.BubbleInset, 0), style.Gap(t.Space(2)), style.Radius(t.Metrics.RadiusLarge), style.Background(surface))
 		if bubble {
 			card.Style(style.AlignSelf(style.End)).Style(style.MaxWidth(style.Percent(100)))
-			if t.Style.FitBubbleContent && !large && text != "" && len(contextParts) == 0 && len(textParts)+len(attachments) == len(item.Message.Content) && !slices.ContainsFunc(attachments, func(part *defs.Content) bool { return part.Image == nil }) {
+			if t.Style.FitBubbleContent && !large && hasText && len(contextParts) == 0 && len(textParts)+len(attachments) == len(item.Message.Content) && !slices.ContainsFunc(attachments, func(part *defs.Content) bool { return part.Image == nil }) {
 				// 仅普通纯文本按折行后的最长行收紧，材料和虚拟正文保留完整列宽。
 				layout := c.ShapeText(text, style.Of(style.Font(t.Typography.Font), style.FontSize(t.Typography.BodySize)), textWidth)
 				if len(layout.Lines) <= userMessagePreviewLines {
@@ -1099,7 +1244,7 @@ func (d *Desktop) userMessageView(tab *sessionTab, view viewItem, columnWidth fl
 		}
 		card.Children(func() {
 			d.referenceChips(tab, item.Message.Content, nil)
-			if text != "" {
+			if hasText {
 				ui.Column().Style(style.Padding(0, t.Metrics.BubbleInset), style.MinWidth(0)).Children(func() {
 					opt := kit.ClampedTextOpt{Lines: 4, Surface: surface, Open: open}
 					if large {
@@ -1244,12 +1389,12 @@ func (d *Desktop) reasoningLine(tab *sessionTab, read func() viewItem, key strin
 				kit.MarkdownStream(text, func() bool { return !read().Streaming }, opt)
 			}
 		}
-		kit.ActivityLine(line, open, details)
+		kit.ActivityLine(kit.ActivityLineOpt{Summary: line, Open: open, Details: details})
 	})
 }
 
 // modelErrorView 绘制同一 Turn 内紧邻的模型错误组：默认折叠，标题后附最后一次错误码；Turn 仍在运行时说明是第几次重试，带重新发送。
-func (d *Desktop) modelErrorView(tab *sessionTab, view viewItem, key string, merged []viewItem) {
+func (d *Desktop) modelErrorView(tab *sessionTab, view viewItem, key string, merged []viewItem, showRetry bool) {
 	// 1. 摘要依次是错误码、重试次数（Turn 仍在运行说明模型还在重试）和合并的条数。
 	group := append([]viewItem{view}, merged...)
 	t := kit.GetTheme()
@@ -1265,16 +1410,10 @@ func (d *Desktop) modelErrorView(tab *sessionTab, view viewItem, key string, mer
 		summary = append(summary, fmt.Sprintf("×%d", len(group)))
 	}
 	opt := kit.ActivityCardOpt{Icon: kit.IconTriangleAlert, Title: d.t("model.error.title"), Summary: strings.Join(summary, "  "), Tone: kit.ActivityDanger}
-	resend := func() {
-		if d.isReadingChildSession(tab) {
-			return
-		}
-		button := kit.IconButtonTip(kit.IconRefresh, d.t("resend")).Disabled(d.connectionState != runtimeclient.ConnectionConnected || running)
-		button.OnClick(func() {
-			d.resendTurn(tab, turnID)
-		})
+	if showRetry {
+		opt.Retry = d.turnRetry(tab, turnID, d.t("resend"))
 	}
-	d.activityItem(tab, key, view, opt, resend, func() {
+	d.activityItem(tab, key, view, opt, func() {
 		for _, entry := range group {
 			if failure := entry.Item.ModelError; failure != nil {
 				text := failure.Message
@@ -1305,7 +1444,7 @@ func (d *Desktop) hookRunView(tab *sessionTab, view viewItem, key string) {
 	case defs.HookRunFailed:
 		opt.Status, opt.Tone = kit.ActivityFailed, kit.ActivityDanger
 	}
-	d.activityItem(tab, key, view, opt, nil, func() {
+	d.activityItem(tab, key, view, opt, func() {
 		kit.TextWithMutedSuffix(value.SourcePath, tab.workspace.executorSuffix(value.ExecutorID)).Style(style.MinWidth(0)).Selectable()
 		d.outputView(d.t("output"), d.t("copy.output"), value.Handler+"\n"+value.AdditionalContext+"\n"+value.ErrorMessage+"\n"+value.BlockReason, false)
 		d.jsonView("hook-details", d.t("hook.details"), value, kit.JSONOpt{})
@@ -1330,7 +1469,7 @@ func (d *Desktop) sessionForkView(tab *sessionTab, view viewItem, key string) {
 	} else {
 		opt.Extra = func() { d.sessionLink(tab, fork.SourceSessionID) }
 	}
-	d.activityItem(tab, key, view, opt, nil, nil)
+	d.activityItem(tab, key, view, opt, nil)
 }
 
 // executorsChangeView 绘制 Executor 变化：一行前后对比，详情是前后列表。
@@ -1367,7 +1506,7 @@ func (d *Desktop) executorsChangeView(tab *sessionTab, view viewItem, key string
 		})
 	}
 	title := fmt.Sprintf(d.t("executors.changed.to"), ids(change.PreviousExecutors), ids(change.Executors))
-	d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconServerCog, Title: title}, nil, func() {
+	d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconServerCog, Title: title}, func() {
 		list(d.t("executors.previous"), change.PreviousExecutors)
 		list(d.t("executors.current"), change.Executors)
 	})
@@ -1411,9 +1550,11 @@ func (d *Desktop) replyMarkdown(tab *sessionTab, reply replyRow, itemID defs.Ite
 	} else {
 		body := ui.Column().Style(style.MinWidth(0)).Selectable()
 		body.Children(func() {
-			// 先让虚拟列表挂载目标行，排版后再把摘录从阅读器坐标换算到行内坐标。
+			// 1. 绑定阅读器和包含表格的摘录查询。
 			var view *markdown.ViewElement
+			var findExcerpt func(string) (ui.Rect, bool)
 			opt.OnView = func(v *markdown.ViewElement) { view = v }
+			opt.OnExcerptBounds = func(find func(string) (ui.Rect, bool)) { findExcerpt = find }
 			var flash ui.Signal[struct{}]
 			var since time.Time
 			var excerpt string
@@ -1426,27 +1567,36 @@ func (d *Desktop) replyMarkdown(tab *sessionTab, reply replyRow, itemID defs.Ite
 				return excerpt, .25 * min(1, max(0, float32(remaining)/float32(time.Second)))
 			}
 			draw()
-			ui.DynamicOn(func() *defs.ReferenceContent {
-				tab.itemsChanged.Get()
-				if ref := tab.replyJump; ref != nil && ref.Source.ItemID == itemID {
+			fade := ui.OnFrame(func(ui.Frame) bool {
+				elapsed := c.Now().Sub(since)
+				if elapsed >= time.Second {
+					flash.Notify()
+				}
+				return elapsed < 2*time.Second
+			})
+			fade.Stop()
+			// 2. 排版后将摘录坐标换算到列表行，滚动原文并淡出高亮。
+			ui.Watch(func() *defs.ReferenceContent {
+				if ref := tab.replyJump.Get(); ref != nil && ref.Source.ItemID == itemID {
 					return ref
 				}
 				return nil
-			}, func(ref *defs.ReferenceContent) {
+			}, func(ref, _ *defs.ReferenceContent) {
 				if ref == nil {
 					return
 				}
 				revealed := false
 				ui.OnFrame(func(ui.Frame) bool {
-					if tab.replyJump != ref {
+					if tab.replyJump.Peek() != ref {
 						return false
 					}
-					if !tab.replyLocated || view == nil || view.Bounds().W == 0 {
+					if !tab.replyLocated || findExcerpt == nil || view.Bounds().W == 0 {
 						return true
 					}
-					rect, ok := view.ExcerptBounds(ref.Excerpt)
+					rect, ok := findExcerpt(ref.Excerpt)
 					if !ok {
-						tab.replyJump, tab.replyLocated = nil, false
+						tab.replyLocated = false
+						tab.replyJump.Set(nil)
 						return false
 					}
 					if !revealed {
@@ -1454,17 +1604,12 @@ func (d *Desktop) replyMarkdown(tab *sessionTab, reply replyRow, itemID defs.Ite
 						revealed = true
 						return true
 					}
-					tab.replyJump, tab.replyLocated = nil, false
+					tab.replyLocated = false
+					tab.replyJump.Set(nil)
 					since = c.Now()
 					excerpt = ref.Excerpt
 					flash.Notify()
-					ui.OnFrame(func(ui.Frame) bool {
-						elapsed := c.Now().Sub(since)
-						if elapsed >= time.Second {
-							flash.Notify()
-						}
-						return elapsed < 2*time.Second
-					})
+					fade.Start()
 					return false
 				})
 			})
@@ -1550,9 +1695,11 @@ func (d *Desktop) messageMarkdownOptions(tab *sessionTab, itemID defs.ItemID, st
 		m.Item(d.t("links.copy")).OnClick(func() { c.WriteClipboard(address) })
 	}, Streaming: streaming, ShareSelection: true, Image: func(url string) kit.ImageResource {
 		return d.getImageResource(tab, url, "")
-	}, OnImage: func(url, alt string, offset int) {
+	}, ImageMounted: func(url, alt string, offset int, image ui.Element) {
+		d.registerImagePreviewAnchor(tab, conversationImage{itemID: itemID, source: url, alt: alt, offset: offset}, image, false)
+	}, OnImage: func(url, alt string, offset int, image ui.Element) {
 		if d.getImageResource(tab, url, alt).Source != nil {
-			d.openImagePreview(tab, conversationImage{itemID: itemID, source: url, alt: alt, offset: offset}, itemID != "")
+			d.openImagePreview(tab, conversationImage{itemID: itemID, source: url, alt: alt, offset: offset}, itemID != "", image)
 		}
 	}}
 }
@@ -1613,7 +1760,7 @@ func (d *Desktop) linkPickerView() {
 				d.openWorkspaceLink(link.workspace, link.address)
 			}
 			executor, _ := link.workspace.getBrowserLinkTarget()
-			kit.ListRow(kit.ListRowOpt{PopoverHighlight: highlight, Icon: kit.IconMonitor, Title: d.t("links.openWorkspace"), Disabled: executor == ""}).OnClick(func() { choose("workspace") })
+			kit.ListRow(kit.ListRowOpt{PopoverHighlight: highlight, Icon: kit.IconGlobe, Title: d.t("links.openWorkspace"), Disabled: executor == ""}).OnClick(func() { choose("workspace") })
 			kit.ListRow(kit.ListRowOpt{PopoverHighlight: highlight, Icon: kit.IconArrowUpRight, Title: d.t("links.openSystem")}).OnClick(func() { choose("system") })
 			kit.MenuSeparator()
 			kit.Checkbox(remember, d.t("links.remember"), highlight)
@@ -1698,8 +1845,10 @@ func (d *Desktop) messageImageStrip(tab *sessionTab, images func() []*defs.Image
 						resource := d.getImageResource(tab, image.DataURL, image.Alt)
 						preview := kit.MessageImage(resource, strip)
 						if resource.Source != nil {
+							photo := conversationImage{attachment: image, source: image.DataURL, alt: image.Alt}
+							d.registerImagePreviewAnchor(tab, photo, preview, false)
 							preview.OnClick(func() {
-								d.openImagePreview(tab, conversationImage{attachment: image, source: image.DataURL, alt: image.Alt}, true)
+								d.openImagePreview(tab, photo, true, preview)
 							})
 						}
 					})
@@ -1930,5 +2079,5 @@ func (tab *sessionTab) applyHookRun(event *runtimeclient.HookRunChanged) {
 
 // equalMessageRow 用已保存条目的身份和流式追加版本隔离无关更新。
 func equalMessageRow(a, b messageRow) bool {
-	return a.Key == b.Key && a.Index == b.Index && a.role == b.role && a.view == b.view && a.result == b.result && a.running == b.running && a.tailStatus == b.tailStatus && a.status == b.status && slices.Equal(a.members, b.members) && slices.Equal(a.memberResults, b.memberResults) && slices.Equal(a.ProcessGroupIndexes, b.ProcessGroupIndexes) && slices.Equal(a.MergedErrors, b.MergedErrors)
+	return a.Key == b.Key && a.Index == b.Index && a.role == b.role && a.turn == b.turn && a.view == b.view && a.result == b.result && a.running == b.running && a.processContinuing == b.processContinuing && a.tailStatus == b.tailStatus && a.status == b.status && a.showRetry == b.showRetry && slices.Equal(a.members, b.members) && slices.Equal(a.memberResults, b.memberResults) && slices.Equal(a.ProcessGroupIndexes, b.ProcessGroupIndexes) && slices.Equal(a.MergedErrors, b.MergedErrors)
 }

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"regexp"
+	"runtime"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -12,6 +14,18 @@ import (
 
 	"github.com/VaalaCat/llmkit"
 )
+
+// GetPathStyle 返回执行器使用的路径写法。
+func (d *ExecutorDefinition) GetPathStyle() PathStyle {
+	// 1. 本机与 serve 使用相同的路径写法；其他内置执行器使用 POSIX 路径。
+	if d.Kind == ExecutorKindEnvd && d.EnvdPathStyle != "" {
+		return d.EnvdPathStyle
+	}
+	if d.Kind == ExecutorKindLocal && runtime.GOOS == "windows" {
+		return PathStyleWindows
+	}
+	return PathStylePOSIX
+}
 
 // IsSameSession 两条 Session 记录的字段是否相同？
 func IsSameSession(a, b Session) bool {
@@ -345,6 +359,7 @@ func (result *ToolResult) Clone() *ToolResult {
 		Images:    images,
 		Error:     result.Error.Clone(),
 		Truncated: result.Truncated,
+		Notice:    result.Notice,
 	}
 }
 
@@ -639,6 +654,79 @@ var GetBuildVersion = sync.OnceValue(func() string {
 	return info.Main.Version
 })
 
+var envdReleaseVersion = regexp.MustCompile(`^v\d+\.\d+\.\d+$`)
+
+// GetEnvdInstallCommand 返回在桌面所在机器上安装 envd 的单行命令。
+func GetEnvdInstallCommand(version string) string {
+	// 1. 正式版本下载同名发布包，其他构建使用最新发布包。
+	release := "latest/download"
+	if envdReleaseVersion.MatchString(version) {
+		release = "download/" + version
+	}
+	return `mkdir -p ~/.local/bin && curl -fL -o ~/.local/bin/openvaala-envd "https://github.com/VaalaCat/openvaala/releases/` + release + `/openvaala-envd-$(uname -s | tr A-Z a-z)-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')" && chmod +x ~/.local/bin/openvaala-envd`
+}
+
+// GetEnvdConnectOptions 返回各安装方式的安装和连接命令。
+func GetEnvdConnectOptions(version, link string) []ExecutorConnectOption {
+	// 1. 正式构建用同版本，开发构建沿用各安装渠道的默认标签。
+	asset, docker, module := "latest/download", "alpha", "latest"
+	if envdReleaseVersion.MatchString(version) {
+		asset, docker, module = "download/"+version, version, version
+	}
+	// 2. 分别按 sh 和 PowerShell 的写法包住链接。
+	sh := "'" + strings.ReplaceAll(link, "'", "'\"'\"'") + "'"
+	ps := "'" + strings.ReplaceAll(link, "'", "''") + "'"
+	const installed = `~/.local/bin/openvaala-envd envd connect `
+	install := GetEnvdInstallCommand(version)
+	return []ExecutorConnectOption{
+		{Environment: EnvdEnvironmentLinux, InstallCommand: install, ConnectCommand: installed + sh, AutoStartConnectCommand: installed + "--install " + sh},
+		{Environment: EnvdEnvironmentMac, InstallCommand: install, ConnectCommand: installed + sh},
+		{Environment: EnvdEnvironmentWindows, InstallCommand: `$arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant(); if ($arch -eq 'x64') { $arch = 'amd64' }; $dir = Join-Path $env:LOCALAPPDATA 'OpenVaala'; New-Item -ItemType Directory -Force $dir | Out-Null; Invoke-WebRequest -Uri "https://github.com/VaalaCat/openvaala/releases/` + asset + `/openvaala-envd-windows-$arch.exe" -OutFile (Join-Path $dir 'openvaala-envd.exe')`, ConnectCommand: `& "$env:LOCALAPPDATA\OpenVaala\openvaala-envd.exe" envd connect ` + ps},
+		{Environment: EnvdEnvironmentDocker, ConnectCommand: `docker run -d --name openvaala-envd --restart unless-stopped vaalacat/openvaala:` + docker + ` envd connect ` + sh},
+		{Environment: EnvdEnvironmentGo, InstallCommand: `go install github.com/VaalaCat/openvaala/cmd/openvaala-envd@` + module, ConnectCommand: `openvaala-envd envd connect ` + sh},
+		{Environment: EnvdEnvironmentOpenVaala, ConnectCommand: `openvaala envd connect ` + sh},
+	}
+}
+
+const (
+	desktopInstallDebian     = "sudo apt update && sudo env DEBIAN_FRONTEND=noninteractive apt install -y xvfb xfce4 xfce4-terminal dbus-x11"
+	desktopInstallFedora     = "sudo dnf install -y xorg-x11-server-Xvfb @xfce-desktop-environment xfce4-terminal dbus-x11"
+	desktopInstallAlmaLinux9 = "sudo dnf install -y epel-release && sudo dnf install -y xorg-x11-server-Xvfb @Xfce xfce4-terminal dbus-x11"
+)
+
+// GetDesktopEnvironmentInstallCommand 按 os-release 的发行版和版本返回虚拟桌面安装命令。
+func GetDesktopEnvironmentInstallCommand(release string) string {
+	// 1. 读取发行版 ID 和版本，再选择对应的安装命令。
+	var id, version string
+	for line := range strings.SplitSeq(release, "\n") {
+		key, value, _ := strings.Cut(line, "=")
+		switch key {
+		case "ID":
+			id = strings.Trim(value, `"'`)
+		case "VERSION_ID":
+			version = strings.Trim(value, `"'`)
+		}
+	}
+	switch id {
+	case "debian", "ubuntu":
+		return desktopInstallDebian
+	case "fedora":
+		return desktopInstallFedora
+	case "almalinux":
+		major, _, _ := strings.Cut(version, ".")
+		if major == "9" {
+			return desktopInstallAlmaLinux9
+		}
+	}
+	return ""
+}
+
+// IsDesktopEnvironmentInstallCommand 这条命令是否与内置虚拟桌面安装命令完全相同？
+func IsDesktopEnvironmentInstallCommand(command string) bool {
+	// 1. 只接受与发行版表中一项完全相同的命令。
+	return command == desktopInstallDebian || command == desktopInstallFedora || command == desktopInstallAlmaLinux9
+}
+
 // Clone 复制 Agent 配置。
 func (definition *AgentConfig) Clone() *AgentConfig {
 	// 1. nil 原样返回，否则复制模型引用、工具、skill、MCP server 列表和 ACP 启动命令。
@@ -646,16 +734,17 @@ func (definition *AgentConfig) Clone() *AgentConfig {
 		return nil
 	}
 	clone := &AgentConfig{
-		Name:         definition.Name,
-		Type:         definition.Type,
-		Description:  definition.Description,
-		Instructions: definition.Instructions,
-		Model:        definition.Model.Clone(),
-		CompactModel: definition.CompactModel.Clone(),
-		Tools:        slices.Clone(definition.Tools),
-		Skills:       slices.Clone(definition.Skills),
-		MCPServers:   slices.Clone(definition.MCPServers),
-		ACP:          definition.ACP.Clone(),
+		Name:             definition.Name,
+		Type:             definition.Type,
+		Description:      definition.Description,
+		Instructions:     definition.Instructions,
+		RootInstructions: definition.RootInstructions,
+		Model:            definition.Model.Clone(),
+		CompactModel:     definition.CompactModel.Clone(),
+		Tools:            slices.Clone(definition.Tools),
+		Skills:           slices.Clone(definition.Skills),
+		MCPServers:       slices.Clone(definition.MCPServers),
+		ACP:              definition.ACP.Clone(),
 	}
 	if definition.MaxSteps != nil {
 		clone.MaxSteps = new(*definition.MaxSteps)

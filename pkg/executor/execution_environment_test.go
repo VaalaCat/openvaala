@@ -14,10 +14,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/openvaala/internal/testprocess"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/mcpclient"
@@ -103,12 +103,6 @@ func newFakeServerDefinition(id, binary string, executorIDs []string, arguments 
 		StartupTimeout: 5 * time.Second,
 		ToolTimeout:    30 * time.Second,
 	}
-}
-
-// isProcessAlive 指定 PID 的进程是否仍在运行？
-func isProcessAlive(pid int) bool {
-	// 1. 使用信号 0 查询进程。
-	return syscall.Kill(pid, 0) == nil
 }
 
 // singleStartWorkspace 是只允许启动一次进程的本机工作区，断开后的重连会失败。
@@ -429,14 +423,14 @@ func TestExecutionEnvironmentMCPTools(t *testing.T) {
 					t.Fatal(err)
 				}
 				pid := getServerPID(t, fixture.newToolExecutor(t, defs.OptionalStringList{"ok"}), "ok")
-				if !isProcessAlive(pid) {
+				if !testprocess.IsAlive(pid) {
 					t.Fatalf("server process %d is not running before Run is canceled", pid)
 				}
 				if err := fixture.stopRun(); !errors.Is(err, context.Canceled) {
 					t.Fatalf("Run() after cancel = %v, want context.Canceled", err)
 				}
 				deadline := time.Now().Add(5 * time.Second)
-				for isProcessAlive(pid) {
+				for testprocess.IsAlive(pid) {
 					if time.Now().After(deadline) {
 						t.Fatalf("server process %d still running after Run returned", pid)
 					}
@@ -458,7 +452,7 @@ func TestExecutionEnvironmentMCPTools(t *testing.T) {
 					t.Fatal(err)
 				}
 				pid := getServerPID(t, toolExecutor, "ok")
-				if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+				if err := testprocess.Kill(pid); err != nil {
 					t.Fatal(err)
 				}
 				deadline := time.Now().Add(5 * time.Second)

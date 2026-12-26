@@ -1,45 +1,43 @@
-import { KeyValueRows } from "@/components/base/key-value-rows"
+import {
+  agentEnvRows,
+  isSameAgentDraft,
+  mergeAgentSettings,
+  toAgentDraft,
+} from "./agent-form"
+import { useDraftBaseline } from "@/hooks/use-draft-baseline"
+import { StaleSettingsDraftError } from "@/lib/draft-baseline"
+import { KeyValueRows } from "@/components/settings/key-value-rows"
 import { useState, type FormEvent } from "react"
 import { useStore } from "@nanostores/react"
 import { useMutation, useQuery } from "@tanstack/react-query"
-import { PlusIcon } from "lucide-react"
 import { useTranslation } from "react-i18next"
-import { Navigate, useNavigate, useSearchParams } from "react-router"
-import { NavigationButton } from "@/components/base/navigation-button"
-import { BrandIcon } from "@/components/base/brand-icon"
-import { EntityCombobox } from "@/components/base/entity-combobox"
+import {
+  Navigate,
+  useLocation,
+  useNavigate,
+  useSearchParams,
+} from "react-router"
 import { ConfigurationChangeDialog } from "@/components/base/configuration-change-dialog"
-import { ConfigurationLayout } from "@/components/base/configuration-layout"
-import { DangerZone } from "@/components/base/danger-zone"
-import { FormInput } from "@/components/base/form-input"
 import { PageLayout } from "@/components/base/page-layout"
 import { QueryState } from "@/components/base/query-state"
 import { RequestError } from "@/components/base/request-error"
-import { RowList, RowListItem } from "@/components/base/row-list"
 import { UnsavedChangesGuard } from "@/components/base/unsaved-changes-guard"
-import { ModelPicker } from "@/components/conversation/model-picker"
 import {
   SettingsDraftActions,
+  SettingsStaleDraftNotice,
   SettingsLayout,
 } from "@/components/settings/settings-layout"
-import { useServerConnection } from "@/components/server-connection-provider"
-import { Button } from "@/components/ui/button"
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
-import { Textarea } from "@/components/ui/textarea"
-import type {
-  AgentConfig,
-  AgentInfo,
-  AgentModelConfig,
-} from "@/lib/api/protocol.gen"
-import { notifyDefinitionsUpdated } from "@/lib/notify"
-import { getSettingsPath } from "@/lib/paths"
+  SettingsAddButton,
+  SettingsRow,
+} from "@/components/settings/settings-row"
+import { SettingsSection } from "@/components/settings/settings-section"
+import { useServerConnection } from "@/components/server-connection-provider"
+import type { AgentConfig } from "@/lib/api/protocol.gen"
+import { notifyDefinitionsUpdated, useNotifyIfUnmounted } from "@/lib/notify"
+import { getSettingsEditorRoot, getSettingsPath } from "@/lib/paths"
+import { skillListOptions } from "@/lib/query/skill"
+import { modelListOptions } from "@/lib/query/model"
 import {
   agentCatalogOptions,
   agentDefinitionOptions,
@@ -55,59 +53,41 @@ function agentEditPath(listPath: string, name: string) {
   return listPath + "/edit?" + new URLSearchParams({ name }).toString()
 }
 
-function AgentRow({ info, path }: { info: AgentInfo; path: string }) {
-  const connection = useServerConnection()
-  const definition = useQuery({
-    ...agentDefinitionOptions(connection, info.name),
-    enabled: info.type !== "native",
-  })
-  const detail =
-    info.type !== "native"
-      ? definition.data?.acp?.command
-      : info.default_model && formatModelRef(info.default_model)
-  return (
-    <RowListItem to={agentEditPath(path, info.name)}>
-      <span className="flex min-w-0 items-center gap-2 text-table">
-        <BrandIcon icon={info.icon ?? ""} />
-        <span className="truncate">{info.name}</span>
-      </span>
-      {detail && (
-        <span className="block truncate pl-6 text-table color-muted">
-          {detail}
-        </span>
-      )}
-    </RowListItem>
-  )
-}
-
+// 展示可编辑的 Agent 和新增入口。
 export function AgentListPage() {
   const { t } = useTranslation()
   const connection = useServerConnection()
   const agents = useQuery(agentCatalogOptions(connection))
   const path = getSettingsPath(connection.getServerID(), "agents")
   return (
-    <SettingsLayout
-      section="agents"
-      actions={
-        <Button
-          className="text-ui"
-          role="button"
-          render={<NavigationButton to={path + "/new"} />}
-        >
-          <PlusIcon data-icon="inline-start" />
-          {t("settings.agents.add")}
-        </Button>
-      }
-    >
-      <QueryState query={agents} shouldShowError={shouldShowLoadError}>
-        {(data) => (
-          <RowList>
-            {data.agents.map((info) => (
-              <AgentRow key={info.name} info={info} path={path} />
-            ))}
-          </RowList>
-        )}
-      </QueryState>
+    <SettingsLayout section="agents">
+      <div className="settings-groups">
+        <QueryState query={agents} shouldShowError={shouldShowLoadError}>
+          {(data) => (
+            <SettingsSection>
+              {data.agents.map((agent) => (
+                <SettingsRow
+                  key={agent.name}
+                  title={agent.name}
+                  description={agent.description}
+                  trailing={
+                    agent.type === "native"
+                      ? t("settings.agents.native")
+                      : agent.type === "acp"
+                        ? t("settings.agents.external")
+                        : agent.type
+                  }
+                  open={{ to: agentEditPath(path, agent.name) }}
+                />
+              ))}
+              <SettingsRow
+                title={t("settings.add")}
+                open={{ to: path + "/new" }}
+              />
+            </SettingsSection>
+          )}
+        </QueryState>
+      </div>
     </SettingsLayout>
   )
 }
@@ -123,7 +103,6 @@ export function AgentEditPage() {
 }
 
 function AgentSettingsPage({ name }: { name?: string }) {
-  const { t } = useTranslation()
   const connection = useServerConnection()
   const path = getSettingsPath(connection.getServerID(), "agents")
   const agents = useQuery({
@@ -135,13 +114,7 @@ function AgentSettingsPage({ name }: { name?: string }) {
     enabled: name !== undefined,
   })
   return (
-    <PageLayout
-      title={name ?? t("settings.agents.add")}
-      parents={[
-        { label: t("settings.title") },
-        { label: t("settings.sections.agents"), to: path },
-      ]}
-    >
+    <>
       {name === undefined ? (
         <QueryState query={agents} shouldShowError={shouldShowLoadError}>
           {(data) => (
@@ -160,71 +133,13 @@ function AgentSettingsPage({ name }: { name?: string }) {
           )}
         </QueryState>
       )}
-    </PageLayout>
+    </>
   )
 }
 
-function AgentModelField({
-  label,
-  value,
-  onChange,
-  disabled,
-}: {
-  label: string
-  value: AgentModelConfig | undefined
-  onChange(model: AgentModelConfig | undefined): void
-  disabled: boolean
-}) {
-  const { t } = useTranslation()
-  return (
-    <Field>
-      <FieldLabel className="text-ui">{label}</FieldLabel>
-      <div className="flex items-center gap-2">
-        <ModelPicker
-          agentName=""
-          variant="outline"
-          showReasoningEffort={false}
-          disabled={disabled}
-          value={
-            value
-              ? {
-                  ref: {
-                    provider_id: value.provider,
-                    model_id: value.model || "default",
-                  },
-                }
-              : undefined
-          }
-          onChange={({ ref }) =>
-            onChange({ provider: ref.provider_id, model: ref.model_id })
-          }
-        />
-        {value && (
-          <Button
-            type="button"
-            variant="ghost"
-            className="text-ui"
-            disabled={disabled}
-            onClick={() => onChange(undefined)}
-          >
-            {t("settings.agents.clearModel")}
-          </Button>
-        )}
-      </div>
-    </Field>
-  )
-}
-
-function agentEnvRows(env?: Record<string, string>) {
-  return Object.entries(env ?? {}).map(([name, value]) => ({ name, value }))
-}
-
-function agentListInputs(agent: AgentConfig) {
-  return {
-    tools: (agent.tools ?? []).join(" "),
-    skills: (agent.skills ?? []).join(" "),
-    mcp_servers: (agent.mcp_servers ?? []).join(" "),
-  }
+const agentDraftRules = {
+  readDraft: toAgentDraft,
+  isSameDraft: isSameAgentDraft,
 }
 
 function AgentEditor({
@@ -242,24 +157,60 @@ function AgentEditor({
   const connection = useServerConnection()
   const connected = useStore(connection.$state) === "connected"
   const navigate = useNavigate()
-  const save = useMutation(setAgentOptions(connection))
+  const notifyIfUnmounted = useNotifyIfUnmounted(t)
+  const save = useMutation({
+    ...setAgentOptions(connection, async (definition, client) => {
+      if (creating) return definition
+      const latest = await client.fetchQuery(
+        agentDefinitionOptions(connection, saved.name)
+      )
+      edit.checkLatest(latest)
+      return mergeAgentSettings(latest, definition)
+    }),
+    onError: (error) => {
+      if (!(error instanceof StaleSettingsDraftError)) notifyIfUnmounted(error)
+    },
+  })
   const remove = useMutation(deleteAgentOptions(connection))
   const presets = useQuery({
     ...agentPresetCatalogOptions(connection),
     enabled: creating,
   })
   const [presetName, setPresetName] = useState("")
-  const [presetSearch, setPresetSearch] = useState("")
-  const [baseline, setBaseline] = useState(saved)
-  const [draft, setDraft] = useState(saved)
-  const [env, setEnv] = useState(() => agentEnvRows(saved.acp?.env))
-  // 输入保留编辑中的空格，保存时按名字拆分。
-  const [names, setNames] = useState(() => agentListInputs(saved))
+  const edit = useDraftBaseline({
+    saved,
+    pending: save.isPending,
+    rules: agentDraftRules,
+  })
+  const {
+    draft: { config: draft, env },
+    dirty,
+  } = edit
   const [deleting, setDeleting] = useState(false)
-  const [leaving, setLeaving] = useState(false)
+  const [createdName, setCreatedName] = useState("")
+  const [savedStatus, setSavedStatus] = useState("")
+  const invalidSelection =
+    draft.tools?.length === 0 || draft.skills?.length === 0
+  const location = useLocation()
+  const root = getSettingsEditorRoot(location.pathname)!
+  const subpage = location.pathname.slice(root.length + 1)
+  const subpagePath = (page = "") =>
+    root +
+    (page ? "/" + page : "") +
+    (creating ? "" : "?" + new URLSearchParams({ name: saved.name }))
+  const models = useQuery(modelListOptions(connection, ""))
+  const skills = useQuery({
+    ...skillListOptions(
+      connection,
+      { agentName: "default", executorSettings: {} },
+      true
+    ),
+    enabled: subpage === "skills",
+  })
   const type = draft.type ?? "native"
   const external = type !== "native"
-  const canWrite = connected && !leaving && !save.isPending && !remove.isPending
+  const canWrite =
+    connected && !createdName && !save.isPending && !remove.isPending
   const name = draft.name.trim()
   const duplicateName =
     creating &&
@@ -268,21 +219,20 @@ function AgentEditor({
   const environment = Object.fromEntries(
     env.map(({ name, value }) => [name.trim(), value]).filter(([name]) => name)
   )
-  const dirty =
-    JSON.stringify(draft) !== JSON.stringify(baseline) ||
-    JSON.stringify(environment) !== JSON.stringify(baseline.acp?.env ?? {}) ||
-    env.length !== Object.keys(environment).length
   function change(patch: Partial<AgentConfig>) {
-    setDraft((previous) => ({ ...previous, ...patch }))
+    if (!canWrite) return
+    setSavedStatus("")
+    edit.setDraft((previous) => ({
+      ...previous,
+      config: { ...previous.config, ...patch },
+    }))
   }
   function changeACP(patch: Partial<NonNullable<AgentConfig["acp"]>>) {
     change({ acp: { command: "", ...draft.acp, ...patch } })
   }
   const presetOptions = (presets.data?.presets ?? []).map((preset) => ({
-    id: preset.name,
+    value: preset.name,
     label: preset.display_name,
-    description: preset.command,
-    icon: <BrandIcon icon={preset.icon} />,
   }))
   function choosePreset(name: string) {
     setPresetName(name)
@@ -299,18 +249,22 @@ function AgentEditor({
         ephemeral_param_overwrite: preset.ephemeral_param_overwrite,
       },
     })
-    setEnv(agentEnvRows(preset.env))
+    edit.setDraft((previous) => ({
+      ...previous,
+      env: agentEnvRows(preset.env),
+    }))
   }
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!canWrite || duplicateName) return
+    if (!canWrite || duplicateName || edit.stale || invalidSelection) return
+    if (!name || (type === "acp" && !draft.acp?.command.trim())) {
+      if (subpage) void navigate(subpagePath())
+      return
+    }
     const next: AgentConfig = {
       ...draft,
       name,
       type,
-      tools: draft.tools?.length ? draft.tools : undefined,
-      skills: draft.skills?.length ? draft.skills : undefined,
-      mcp_servers: draft.mcp_servers?.length ? draft.mcp_servers : undefined,
     }
     if (type === "acp") {
       next.acp = {
@@ -322,253 +276,411 @@ function AgentEditor({
       delete next.model
       delete next.compact_model
       delete next.instructions
+      delete next.root_instructions
       delete next.max_steps
     } else if (!external) {
       delete next.acp
     }
     save.mutate(next, {
       onSuccess: (result) => {
-        setBaseline(next)
-        setDraft(next)
-        notifyDefinitionsUpdated(t("settings.agents.saved"), result, t)
-        if (creating) setLeaving(true)
+        edit.commit(next)
+        if (creating) {
+          notifyDefinitionsUpdated(t("settings.agents.saved"), result, t)
+          setCreatedName(next.name)
+        } else setSavedStatus(t("settings.saved"))
       },
     })
   }
 
-  const fields = [
-    {
-      key: "tools",
-      label: external
-        ? t("settings.agents.externalTools")
-        : t("settings.agents.tools"),
-    },
-    {
-      key: "skills",
-      label: external
-        ? t("settings.agents.externalSkills")
-        : t("settings.agents.skills"),
-    },
-    { key: "mcp_servers", label: "MCP" },
-  ] as const
+  const visibilityLabels = {
+    tools: t("settings.agents.tools"),
+    skills: t("settings.agents.skills"),
+    environment: t("settings.agents.env"),
+    mcp: "MCP",
+  }
+  const subpageTitle =
+    visibilityLabels[subpage as keyof typeof visibilityLabels]
+  const title = saved.name || t("settings.agents.add")
+  const parents = [
+    { label: t("settings.title") },
+    { label: t("settings.sections.agents"), to: path },
+    ...(subpageTitle ? [{ label: title, to: subpagePath() }] : []),
+  ]
+  const modelChoices = [
+    { value: null, label: t("settings.agents.clearModel") },
+    ...(models.data?.models ?? []).flatMap((model) =>
+      model
+        ? [
+            {
+              value: formatModelRef(model.ref),
+              label: formatModelRef(model.ref),
+            },
+          ]
+        : []
+    ),
+  ]
+  const choicesLabel = (values?: string[], allowEmpty = false) =>
+    values === undefined
+      ? t("settings.all")
+      : values.length
+        ? t("settings.itemCount", { count: values.length })
+        : t(
+            allowEmpty
+              ? "settings.agents.mcpNone"
+              : "settings.agents.noneSelected"
+          )
+  const toolNames = [
+    "read_file",
+    "edit_file",
+    "write_file",
+    "apply_patch",
+    "glob",
+    "grep",
+    "bash",
+    "read_command_output",
+    "write_stdin",
+    "stop_command",
+    "list_commands",
+  ]
+  const [addedNames, setAddedNames] = useState<{
+    skills?: string[]
+    mcp_servers?: string[]
+  }>({})
+  const selection =
+    subpage === "tools" ? "tools" : subpage === "mcp" ? "mcp_servers" : "skills"
+  const available =
+    selection === "tools"
+      ? toolNames
+      : selection === "skills"
+        ? skills.data?.map((skill) => skill.name)
+        : undefined
   function revert() {
-    setDraft(baseline)
-    setEnv(agentEnvRows(baseline.acp?.env))
-    setNames(agentListInputs(baseline))
+    edit.revert()
+    setAddedNames({})
+    setPresetName("")
     save.reset()
   }
+  if (subpage === "environment" && type !== "acp")
+    return <Navigate to={subpagePath()} replace />
   return (
-    <div className="flex min-w-0 flex-col gap-4">
-      <UnsavedChangesGuard dirty={dirty && !leaving} />
+    <PageLayout title={subpageTitle || title} parents={parents} compactTopBar>
+      <UnsavedChangesGuard
+        dirty={dirty && !createdName}
+        isLeaving={(next) =>
+          getSettingsEditorRoot(next.pathname) !== root ||
+          (!creating &&
+            new URLSearchParams(next.search).get("name") !== saved.name)
+        }
+      />
+      {createdName && (
+        <Navigate to={agentEditPath(path, createdName)} replace />
+      )}
       <SettingsDraftActions
         dirty={dirty}
         saving={save.isPending}
-        saveDisabled={!canWrite}
-        saveLabel={t("settings.agents.save")}
+        saveDisabled={!canWrite || edit.stale || invalidSelection}
+        saveLabel={t("settings.save")}
         form="agent-editor"
-        onRevert={creating ? undefined : revert}
+        onRevert={revert}
+        status={dirty ? undefined : savedStatus}
       />
-      {leaving && <Navigate to={path} replace />}
-      {save.isError && <RequestError error={save.error} />}
-      <form
-        id="agent-editor"
-        className="flex min-w-0 flex-col gap-4"
-        onSubmit={submit}
-      >
-        <ConfigurationLayout title={t("settings.agents.definition")}>
-          <fieldset disabled={!canWrite} className="grid min-w-0 gap-4">
-            {creating && (
-              <EntityCombobox
-                label={t("settings.agents.preset")}
-                placeholder={t("settings.agents.presetPlaceholder")}
-                value={presetName}
-                onChange={choosePreset}
-                options={presetOptions.filter((option) =>
-                  [option.id, option.label, option.description]
-                    .join(" ")
-                    .toLowerCase()
-                    .includes(presetSearch.toLowerCase())
-                )}
-                selectedOptions={presetOptions.filter(
-                  (option) => option.id === presetName
-                )}
-                loading={presets.isPending}
-                error={presets.error}
-                shouldShowError={shouldShowLoadError}
-                onRetry={() => void presets.refetch()}
-                onSearch={setPresetSearch}
-              />
-            )}
-            {creating && (
-              <Field>
-                <FieldLabel htmlFor="agent-type" className="text-ui">
-                  {t("settings.agents.type")}
-                </FieldLabel>
-                <Select
-                  value={type}
-                  onValueChange={(type) => {
-                    if (type === "native" || type === "acp") change({ type })
-                  }}
-                  items={[
-                    { value: "native", label: t("settings.agents.native") },
-                    { value: "acp", label: "ACP" },
-                  ]}
-                >
-                  <SelectTrigger id="agent-type">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="native">
-                      {t("settings.agents.native")}
-                    </SelectItem>
-                    <SelectItem value="acp">ACP</SelectItem>
-                  </SelectContent>
-                </Select>
-              </Field>
-            )}
-            {creating && (
-              <FormInput
-                id="agent-name"
-                label={t("settings.agents.name")}
-                aria-invalid={duplicateName || undefined}
-                error={
-                  duplicateName
-                    ? t("settings.agents.nameDuplicate", { name })
-                    : undefined
-                }
-                value={draft.name}
-                required
-                onChange={(e) => change({ name: e.target.value })}
-              />
-            )}
-            <FormInput
-              id="agent-description"
-              label={t("settings.agents.description")}
-              value={draft.description ?? ""}
-              onChange={(e) => change({ description: e.target.value })}
-            />
-            {type === "acp" && (
-              <>
-                <FormInput
-                  id="agent-command"
-                  label={t("settings.agents.command")}
-                  value={draft.acp?.command ?? ""}
-                  required
-                  onChange={(e) => changeACP({ command: e.target.value })}
-                />
-                <Field>
-                  <FieldLabel htmlFor="agent-args" className="text-ui">
-                    {t("settings.agents.args")}
-                  </FieldLabel>
-                  <Textarea
-                    id="agent-args"
-                    className="text-ui"
-                    value={draft.acp?.args?.join("\n") ?? ""}
-                    onChange={(e) =>
-                      changeACP({
-                        args: e.target.value
-                          ? e.target.value.split("\n")
-                          : undefined,
-                      })
-                    }
-                  />
-                </Field>
-                <Field>
-                  <FieldLabel className="text-ui">
-                    {t("settings.agents.env")}
-                  </FieldLabel>
-                  <KeyValueRows
-                    rows={env}
-                    onChange={setEnv}
-                    nameLabel={t("settings.providerEditor.headerName")}
-                    valueLabel={t("settings.providerEditor.headerValue")}
-                    addLabel={t("settings.agents.addEnv")}
-                    removeLabel={t("settings.agents.removeEnv")}
-                  />
-                </Field>
-              </>
-            )}
-            {!external && (
-              <>
-                <div className="grid min-w-0 gap-4 sm:grid-cols-2">
-                  <AgentModelField
-                    label={t("settings.agents.model")}
-                    value={draft.model}
-                    disabled={!canWrite}
-                    onChange={(model) => change({ model })}
-                  />
-                  <AgentModelField
-                    label={t("settings.agents.compactModel")}
-                    value={draft.compact_model}
-                    disabled={!canWrite}
-                    onChange={(compact_model) => change({ compact_model })}
-                  />
-                </div>
-                <Field>
-                  <FieldLabel htmlFor="agent-instructions" className="text-ui">
-                    {t("settings.agents.instructions")}
-                  </FieldLabel>
-                  <Textarea
-                    id="agent-instructions"
-                    rows={5}
-                    className="text-ui"
-                    value={draft.instructions ?? ""}
-                    onChange={(e) => change({ instructions: e.target.value })}
-                  />
-                </Field>
-                <FormInput
-                  id="agent-max-steps"
-                  type="number"
-                  min="0"
-                  label={t("settings.agents.maxSteps")}
-                  value={draft.max_steps ?? ""}
-                  onChange={(e) =>
-                    change({
-                      max_steps: e.target.value
-                        ? Number(e.target.value)
-                        : undefined,
-                    })
+      <form id="agent-editor" className="settings-groups" onSubmit={submit}>
+        {save.isError && !(save.error instanceof StaleSettingsDraftError) && (
+          <RequestError error={save.error} />
+        )}
+        <SettingsStaleDraftNotice stale={edit.stale} />
+        <fieldset disabled={!canWrite} className="contents">
+          {!subpage && (
+            <>
+              {creating && (
+                <SettingsSection
+                  footer={
+                    presets.error && shouldShowLoadError(presets.error) ? (
+                      <RequestError
+                        error={presets.error}
+                        onRetry={() => void presets.refetch()}
+                      />
+                    ) : undefined
                   }
-                />
-              </>
-            )}
-            {fields.map(({ key, label }) => (
-              <div key={key} className="flex flex-col gap-1">
-                <FormInput
-                  id={"agent-" + key}
-                  label={label}
-                  value={names[key]}
-                  onChange={(event) => {
-                    const raw = event.target.value
-                    setNames({ ...names, [key]: raw })
-                    const values = raw.trim().split(/\s+/).filter(Boolean)
-                    change({ [key]: values.length ? values : undefined })
+                >
+                  <SettingsRow
+                    title={t("settings.agents.preset")}
+                    select={{
+                      value: presetName || null,
+                      placeholder: t("settings.agents.presetPlaceholder"),
+                      choices: presetOptions,
+                      onValueChange: (value) => {
+                        if (value) choosePreset(value)
+                      },
+                    }}
+                    disabled={!presetOptions.length}
+                  />
+                  <SettingsRow
+                    title={t("settings.agents.type")}
+                    select={{
+                      value: type,
+                      choices: [
+                        { value: "native", label: t("settings.agents.native") },
+                        { value: "acp", label: t("settings.agents.external") },
+                      ],
+                      onValueChange: (value) => {
+                        if (value === "native" || value === "acp")
+                          change({ type: value })
+                      },
+                    }}
+                  />
+                  <SettingsRow
+                    title={t("settings.agents.name")}
+                    error={
+                      duplicateName
+                        ? t("settings.agents.nameDuplicate", { name })
+                        : undefined
+                    }
+                    input={{
+                      value: draft.name,
+                      required: true,
+                      onChange: (e) => change({ name: e.target.value }),
+                    }}
+                  />
+                </SettingsSection>
+              )}
+              <SettingsSection title={t("settings.providerEditor.basic")}>
+                <SettingsRow
+                  title={t("settings.agents.description")}
+                  input={{
+                    value: draft.description ?? "",
+                    onChange: (e) => change({ description: e.target.value }),
                   }}
                 />
-                {external && key !== "mcp_servers" && (
-                  <FieldDescription className="text-caption">
-                    {t("settings.agents.externalHint")}
-                  </FieldDescription>
+              </SettingsSection>
+              {!external && (
+                <>
+                  <SettingsSection
+                    title={t("settings.providerEditor.models")}
+                    footer={
+                      models.error && shouldShowLoadError(models.error) ? (
+                        <RequestError
+                          error={models.error}
+                          onRetry={() => void models.refetch()}
+                        />
+                      ) : undefined
+                    }
+                  >
+                    {(
+                      [
+                        ["model", "settings.agents.model"],
+                        ["compact_model", "settings.agents.compactModel"],
+                      ] as const
+                    ).map(([field, key]) => {
+                      const value = draft[field]
+                        ? `${draft[field].provider}/${draft[field].model || "default"}`
+                        : null
+                      return (
+                        <SettingsRow
+                          key={field}
+                          title={t(key)}
+                          select={{
+                            value,
+                            choices:
+                              value &&
+                              !modelChoices.some(
+                                (choice) => choice.value === value
+                              )
+                                ? [...modelChoices, { value, label: value }]
+                                : modelChoices,
+                            onValueChange: (model) => {
+                              const separator = model?.indexOf("/") ?? -1
+                              change({
+                                [field]:
+                                  model && separator >= 0
+                                    ? {
+                                        provider: model.slice(0, separator),
+                                        model: model.slice(separator + 1),
+                                      }
+                                    : undefined,
+                              })
+                            },
+                          }}
+                        />
+                      )
+                    })}
+                    <SettingsRow
+                      title={t("settings.agents.maxSteps")}
+                      input={{
+                        type: "number",
+                        min: 0,
+                        value: draft.max_steps ?? "",
+                        placeholder: t("settings.agents.stepsUnlimited"),
+                        onChange: (e) =>
+                          change({
+                            max_steps: e.target.value
+                              ? e.target.valueAsNumber
+                              : undefined,
+                          }),
+                      }}
+                    />
+                  </SettingsSection>
+                  <SettingsSection title={t("settings.agents.instructions")}>
+                    <SettingsRow
+                      textarea={{
+                        "aria-label": t("settings.agents.instructions"),
+                        rows: 5,
+                        value: draft.instructions ?? "",
+                        onChange: (e) =>
+                          change({ instructions: e.target.value }),
+                      }}
+                    />
+                  </SettingsSection>
+                  <SettingsSection
+                    title={t("settings.agents.rootInstructions")}
+                    footer={t("settings.agents.rootInstructionsHint")}
+                  >
+                    <SettingsRow
+                      textarea={{
+                        "aria-label": t("settings.agents.rootInstructions"),
+                        rows: 5,
+                        value: draft.root_instructions ?? "",
+                        onChange: (e) =>
+                          change({ root_instructions: e.target.value }),
+                      }}
+                    />
+                  </SettingsSection>
+                </>
+              )}
+              {type === "acp" && (
+                <SettingsSection title={t("settings.agents.startup")}>
+                  <SettingsRow
+                    title={t("settings.agents.command")}
+                    input={{
+                      value: draft.acp?.command ?? "",
+                      required: true,
+                      onChange: (e) => changeACP({ command: e.target.value }),
+                    }}
+                  />
+                  <SettingsRow
+                    title={t("settings.agents.args")}
+                    textarea={{
+                      rows: 4,
+                      value: draft.acp?.args?.join("\n") ?? "",
+                      onChange: (e) =>
+                        changeACP({
+                          args: e.target.value
+                            ? e.target.value.split("\n")
+                            : undefined,
+                        }),
+                    }}
+                  />
+                  <SettingsRow
+                    title={visibilityLabels.environment}
+                    open={{ to: subpagePath("environment") }}
+                    trailing={t("settings.itemCount", {
+                      count: Object.keys(environment).length,
+                    })}
+                  />
+                </SettingsSection>
+              )}
+              <SettingsSection
+                title={t(
+                  external
+                    ? "settings.agents.externalCapabilities"
+                    : "settings.agents.capabilities"
                 )}
-              </div>
-            ))}
-          </fieldset>
-        </ConfigurationLayout>
+                footer={
+                  external ? t("settings.agents.externalHint") : undefined
+                }
+              >
+                <SettingsRow
+                  title={visibilityLabels.tools}
+                  trailing={choicesLabel(draft.tools)}
+                  open={{ to: subpagePath("tools") }}
+                />
+                <SettingsRow
+                  title={visibilityLabels.skills}
+                  trailing={choicesLabel(draft.skills)}
+                  open={{ to: subpagePath("skills") }}
+                />
+                <SettingsRow
+                  title={visibilityLabels.mcp}
+                  trailing={choicesLabel(draft.mcp_servers, true)}
+                  open={{ to: subpagePath("mcp") }}
+                />
+              </SettingsSection>
+              {!creating && saved.name !== "default" && (
+                <SettingsSection
+                  footer={
+                    dirty
+                      ? t("settings.providerEditor.dirtyActions")
+                      : undefined
+                  }
+                >
+                  <SettingsRow
+                    title={t("settings.agents.delete")}
+                    disabled={!canWrite || dirty}
+                    action={{
+                      danger: true,
+                      onClick: () => {
+                        remove.reset()
+                        setDeleting(true)
+                      },
+                    }}
+                  />
+                </SettingsSection>
+              )}
+            </>
+          )}
+          {(subpage === "tools" ||
+            subpage === "skills" ||
+            subpage === "mcp") && (
+            <AgentSelectionPage
+              key={selection}
+              selection={selection}
+              selected={draft[selection]}
+              available={available}
+              configured={[
+                ...(edit.baseline[selection] ?? []),
+                ...(selection === "tools" ? [] : (addedNames[selection] ?? [])),
+              ]}
+              onAdd={
+                selection === "tools"
+                  ? undefined
+                  : (name) =>
+                      setAddedNames((previous) => ({
+                        ...previous,
+                        [selection]: [...(previous[selection] ?? []), name],
+                      }))
+              }
+              onChange={(next) => change({ [selection]: next })}
+              loadError={
+                subpage === "skills" &&
+                skills.error &&
+                shouldShowLoadError(skills.error) ? (
+                  <RequestError
+                    error={skills.error}
+                    onRetry={() => void skills.refetch()}
+                  />
+                ) : undefined
+              }
+              disabled={!canWrite}
+            />
+          )}
+          {subpage === "environment" && (
+            <SettingsSection>
+              <KeyValueRows
+                rows={env}
+                onChange={(rows) => {
+                  if (!canWrite) return
+                  edit.setDraft((previous) => ({ ...previous, env: rows }))
+                  setSavedStatus("")
+                }}
+                nameLabel={t("settings.providerEditor.headerName")}
+                valueLabel={t("settings.providerEditor.headerValue")}
+                addLabel={t("settings.agents.addEnv")}
+                removeLabel={t("settings.agents.removeEnv")}
+              />
+            </SettingsSection>
+          )}
+        </fieldset>
       </form>
-      {!creating && saved.name !== "default" && (
-        <DangerZone
-          actionLabel={t("settings.agents.delete")}
-          disabled={!canWrite || dirty}
-          disabledReason={
-            !connected
-              ? t("common.errors.connectionLost")
-              : dirty
-                ? t("settings.providerEditor.dirtyActions")
-                : undefined
-          }
-          onAction={() => setDeleting(true)}
-        />
-      )}
       <ConfigurationChangeDialog
         open={deleting}
         onOpenChange={setDeleting}
@@ -588,6 +700,105 @@ function AgentEditor({
           })
         }
       />
-    </div>
+    </PageLayout>
+  )
+}
+
+// 工具、Skill 和 MCP 共用全选、半选及自定义名称行。
+function AgentSelectionPage({
+  selection,
+  selected,
+  available,
+  configured,
+  onChange,
+  onAdd,
+  loadError,
+  disabled,
+}: {
+  selection: "tools" | "skills" | "mcp_servers"
+  selected?: string[]
+  available?: string[]
+  configured: string[]
+  onAdd?: (name: string) => void
+  onChange(values: string[] | undefined): void
+  loadError?: React.ReactNode
+  disabled: boolean
+}) {
+  const { t } = useTranslation()
+  const [name, setName] = useState("")
+  const choices = [
+    ...new Set([...(available ?? []), ...configured, ...(selected ?? [])]),
+  ]
+  const allowEmpty = selection === "mcp_servers"
+  const all = selected === undefined
+  function toggle(item: string, checked: boolean) {
+    const values = selected ?? choices
+    const next = checked
+      ? [...new Set([...values, item])]
+      : values.filter((value) => value !== item)
+    // 没有完整目录时，「全部」只能由用户直接选中。
+    onChange(
+      selection === "tools" && next.length === choices.length ? undefined : next
+    )
+  }
+  return (
+    <SettingsSection
+      footer={
+        <>
+          {selected?.length === 0 && (
+            <p>
+              {t(
+                allowEmpty
+                  ? "settings.agents.mcpDisabledHint"
+                  : "settings.agents.pickAtLeastOne"
+              )}
+            </p>
+          )}
+          {loadError}
+        </>
+      }
+    >
+      <SettingsRow
+        title={t("settings.all")}
+        disabled={disabled}
+        check={{
+          checked: all,
+          indeterminate: !!selected?.length,
+          onCheckedChange: () => onChange(all ? [] : undefined),
+        }}
+      />
+      {choices.map((item) => (
+        <SettingsRow
+          key={item}
+          title={item}
+          disabled={disabled}
+          check={{
+            checked: all || !!selected?.includes(item),
+            onCheckedChange: (checked) => toggle(item, checked),
+          }}
+        />
+      ))}
+      {selection !== "tools" && (
+        <SettingsRow
+          title={t(
+            allowEmpty ? "settings.agents.mcpName" : "settings.agents.skillName"
+          )}
+          disabled={disabled}
+          input={{ value: name, onChange: (e) => setName(e.target.value) }}
+          trailing={
+            <SettingsAddButton
+              disabled={
+                disabled || !name.trim() || choices.includes(name.trim())
+              }
+              onClick={() => {
+                onAdd?.(name.trim())
+                onChange([...(selected ?? choices), name.trim()])
+                setName("")
+              }}
+            />
+          }
+        />
+      )}
+    </SettingsSection>
   )
 }

@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { mock, test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { QueryClient } from "@tanstack/react-query"
+import { defaultProcessAggregation } from "../conversation-display"
+import { getMessageRows } from "../item-renderers"
 import { RpcError, rpcConnectionLostCode } from "../rpc-error"
 import {
   $conversationResults,
@@ -586,6 +588,75 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
       await delay(60)
       assert.deepEqual(getKeys(h.sync), ["reply"])
       assert.equal(getText(h.sync.$items.get()[0]), "今天sunny!")
+    },
+  },
+  {
+    name: "resync_preserves_terminal_reasoning_status_before_items_are_saved",
+    async run(h) {
+      const stop = await h.start()
+      try {
+        const reply = {
+          ...messageItem("reply", "t1", "最终回答"),
+          model_call_id: "call1",
+        }
+        for (const [status, isStreaming] of [
+          ["completed", false],
+          ["interrupted", false],
+          ["", true],
+        ] as const) {
+          const reasoning: Item = {
+            id: "reasoning",
+            turn_id: reply.turn_id,
+            model_call_id: reply.model_call_id,
+            kind: "reasoning",
+            reasoning: {
+              status: status as NonNullable<Item["reasoning"]>["status"],
+              encrypted: "opaque",
+            },
+          }
+          h.connection.reply("session/subscribe", () => ({
+            pending_inputs: { inputs: [] },
+            history_source: "native:root",
+            last_saved_ordinal: 0,
+            streaming_items: [
+              { item_index: 0, item: reply },
+              { item_index: 1, item: reasoning },
+            ],
+          }))
+          h.connection.connect()
+          await flush()
+          const items = h.sync.$items.get()
+          assert.deepEqual(
+            items.map((view) => [view.key, view.isStreaming, view.ordinal]),
+            [
+              ["reply", true, undefined],
+              ["reasoning", isStreaming, undefined],
+            ],
+            `status=${JSON.stringify(status)}`
+          )
+          for (const progressReplies of [false, true]) {
+            const [turn] = getMessageRows(items, undefined, undefined, {
+              ...defaultProcessAggregation,
+              progressReplies,
+            })
+            assert.equal(turn.kind, "turn")
+            assert.deepEqual(
+              turn.rows.map((row) =>
+                row.kind === "item"
+                  ? row.view.key
+                  : row.rows.map(({ view }) => view.key)
+              ),
+              !isStreaming
+                ? ["reply"]
+                : progressReplies
+                  ? [["reply", "reasoning"]]
+                  : ["reply", ["reasoning"]]
+            )
+          }
+        }
+      } finally {
+        stop()
+      }
     },
   },
   {

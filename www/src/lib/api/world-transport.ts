@@ -444,17 +444,18 @@ export class WorldTransport implements WebSocketLike {
     void this.connect(target, token).catch(() => this.finish())
   }
 
-  send(data: string) {
-    this.queuedWrites++
+  send(data: string | Bytes) {
+    const bytes = typeof data === "string" ? encoder.encode(data) : data
+    this.queuedWrites += bytes.byteLength
     this.writes = this.writes
       .then(async () => {
         if (this.stopped) return
-        const frame = await this.channel!.encrypt(encoder.encode(data))
+        const frame = await this.channel!.encrypt(bytes)
         if (!this.stopped) this.socket!.send(frame)
       })
       .catch(() => this.finish())
       .finally(() => {
-        this.queuedWrites--
+        this.queuedWrites -= bytes.byteLength
       })
   }
 

@@ -8,13 +8,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 
+	storesqlite "github.com/VaalaCat/openvaala/pkg/storage/sqlite"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/google/uuid"
 	"gorm.io/datatypes"
@@ -70,7 +71,7 @@ func openSQLiteDB(path, domain string, staticACL []worldprotocol.ACLRule) (_ *go
 	if err != nil {
 		return nil, nil, err
 	}
-	if info.Mode().Perm() != 0o700 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
 		return nil, nil, fmt.Errorf("world database directory %q must have permissions 0700", dir)
 	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
@@ -82,12 +83,7 @@ func openSQLiteDB(path, domain string, staticACL []worldprotocol.ACLRule) (_ *go
 	}
 
 	// 2. 用纯 Go SQLite 打开 WAL 数据库，每个写事务先取得写锁。
-	fileURL := url.URL{
-		Scheme:   "file",
-		Path:     path,
-		RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_txlock=immediate",
-	}
-	dsn := fileURL.String()
+	dsn := storesqlite.DatabaseFileURL(path) + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_txlock=immediate"
 	sqlDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, nil, err

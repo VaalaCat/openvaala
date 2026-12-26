@@ -10,7 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
 	"io"
+	mathrand "math/rand"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -26,10 +29,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/go-desktop/desktop"
+	gosession "github.com/VaalaCat/go-desktop/protocol/session"
 	"github.com/VaalaCat/llmkit"
 	"github.com/VaalaCat/openvaala/internal/config"
 	"github.com/VaalaCat/openvaala/internal/modelcatalog"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
+	"github.com/VaalaCat/openvaala/internal/vnctest"
 	"github.com/VaalaCat/openvaala/pkg/agent"
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/dao"
@@ -41,11 +47,13 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/sessiontoken"
 	"github.com/VaalaCat/openvaala/pkg/storage/sqlite"
 	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
 	"github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -56,6 +64,7 @@ const (
 )
 
 func TestWorldFederation(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []struct {
 		name string
 		run  func(*testing.T, *federationServer)
@@ -71,6 +80,7 @@ func TestWorldFederation(t *testing.T) {
 		{"revoke_owner", func(t *testing.T, f *federationServer) { testFederationRevocation(t, f, true) }},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
+			t.Parallel()
 			f := newFederationServer(t, "domain")
 			scenario.run(t, f)
 		})
@@ -583,9 +593,9 @@ func (f *federationServer) start(t *testing.T) {
 	})
 }
 
-func (f *federationServer) register(t *testing.T, dir, name, owner string) world.NodeIdentity {
+func (f *federationServer) register(t *testing.T, dir, name, owner string) worldpeer.NodeIdentity {
 	t.Helper()
-	identity, err := world.LoadOrCreateIdentity(filepath.Join(dir, "identity.json"))
+	identity, err := worldpeer.LoadOrCreateIdentity(filepath.Join(dir, "identity.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -603,7 +613,7 @@ func (f *federationServer) register(t *testing.T, dir, name, owner string) world
 type federationNode struct {
 	name     string
 	url      string
-	identity world.NodeIdentity
+	identity worldpeer.NodeIdentity
 	model    *federationModel
 	node     world.WorldNode
 	rt       runtime.Runtime
@@ -1152,7 +1162,12 @@ func TestWorldSettingsRestart(t *testing.T) {
 			params.Settings.RelayMode = "domain"
 			if step.join {
 				var issued worldprotocol.CreateJoinTokenResponse
-				openExternalWire(t, f.config).call(t, "world/admin/createToken", worldprotocol.CreateJoinTokenRequest{
+				wire := openExternalWire(t, f.config)
+				// serve 的健康检查不会等待 World 控制面的数据库。入网码列表和创建使用同一个数据库入口。
+				federationEventually(t, "World admin database accepts requests", func() bool {
+					return wire.response(t, wire.request(t, "world/admin/listTokens", nil)).Error == nil
+				})
+				wire.call(t, "world/admin/createToken", worldprotocol.CreateJoinTokenRequest{
 					Owner: "settings", ExpiresAt: time.Now().Add(time.Hour).UnixMilli(),
 				}, &issued)
 				if issued.Token == "" {
@@ -1368,7 +1383,7 @@ note` {
 	}
 	nodes := make([]worldprotocol.RegisterNodeResponse, 0, 2)
 	for _, name := range []string{"office", "lab"} {
-		id, err := world.LoadOrCreateIdentity(filepath.Join(t.TempDir(), "world", "identity.json"))
+		id, err := worldpeer.LoadOrCreateIdentity(filepath.Join(t.TempDir(), "world", "identity.json"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1393,7 +1408,7 @@ note` {
 		t.Fatalf("nodes: %+v", list)
 	}
 	// 同服管理 RPC 导入调用域，分别由直连和同服 relay 查询活动成员。
-	caller, err := world.LoadOrCreateIdentity(filepath.Join(t.TempDir(), "caller", "domain.json"))
+	caller, err := worldpeer.LoadOrCreateIdentity(filepath.Join(t.TempDir(), "caller", "domain.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1415,7 +1430,7 @@ note` {
 	if err != nil || json.Unmarshal(data, &self) != nil || !slices.Equal(self.Entries.DirectURLs, []string{direct}) || !slices.Equal(self.Entries.Relays, []string{direct}) {
 		t.Fatalf("self card: %+v %v", self, err)
 	}
-	channel, _, err := new(world.PeerDialer).DialPeer(ctx, world.RemoteAccessTarget{Name: self.Domain, PublicKey: self.PublicKey, Entries: self.Entries}, &caller, world.ChannelPurposeDomain)
+	channel, _, err := new(worldpeer.PeerDialer).DialPeer(ctx, worldpeer.RemoteAccessTarget{Name: self.Domain, PublicKey: self.PublicKey, Entries: self.Entries}, &caller, worldpeer.ChannelPurposeDomain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1428,7 +1443,7 @@ note` {
 	}
 	channel.Close()
 	for _, entries := range []worldprotocol.PeerEntries{{DirectURLs: self.Entries.DirectURLs}, {Relays: self.Entries.Relays}} {
-		ch, _, err := new(world.PeerDialer).DialPeer(ctx, world.RemoteAccessTarget{Name: self.Domain, PublicKey: self.PublicKey, Entries: entries}, &caller, world.ChannelPurposeDomain)
+		ch, _, err := new(worldpeer.PeerDialer).DialPeer(ctx, worldpeer.RemoteAccessTarget{Name: self.Domain, PublicKey: self.PublicKey, Entries: entries}, &caller, worldpeer.ChannelPurposeDomain)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1451,6 +1466,7 @@ note` {
 }
 
 func TestWorldDialRoutes(t *testing.T) {
+	t.Parallel()
 	binary := buildOpenVaala(t)
 	const address = "bob@" + federationDomain
 	for _, tc := range []struct {
@@ -1520,7 +1536,7 @@ func TestWorldDialRoutes(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
-			channel, route, err := new(world.PeerDialer).DialPeer(ctx, world.RemoteAccessTarget{Name: address, PublicKey: identity.SignPublic, Entries: entries}, &sender, world.ChannelPurposeWorld)
+			channel, route, err := new(worldpeer.PeerDialer).DialPeer(ctx, worldpeer.RemoteAccessTarget{Name: address, PublicKey: identity.SignPublic, Entries: entries}, &sender, worldpeer.ChannelPurposeWorld)
 			if tc.stopPublic {
 				if world.ErrorCode(err) != "world_target_unreachable" || !strings.Contains(err.Error(), observed.URL) || !strings.Contains(err.Error(), publicURL) {
 					t.Fatal(err)
@@ -1533,7 +1549,7 @@ func TestWorldDialRoutes(t *testing.T) {
 			defer channel.Close()
 			switch {
 			case tc.direct:
-				if route != (world.PeerRoute{URL: direct}) {
+				if route != (worldpeer.PeerRoute{URL: direct}) {
 					t.Fatalf("route = %+v, want direct %s", route, direct)
 				}
 			case tc.stopHome:
@@ -1592,6 +1608,7 @@ func TestWorldControlPlaneRelayStatus(t *testing.T) {
 
 // TestWorldCrossDomainDelivery 用两个独立域、三个节点和公共 relay 验证双向身份和断线恢复。
 func TestWorldCrossDomainDelivery(t *testing.T) {
+	t.Parallel()
 	binary := buildOpenVaala(t)
 	relayConfig := writeE2EConfigWithoutModels(t)
 	relayAddr := getFreeAddress(t)
@@ -1644,7 +1661,7 @@ func TestWorldCrossDomainDelivery(t *testing.T) {
 			}
 		}
 	}()
-	node := func(d *domainProcess, name, domain, defaultTarget string) (*conversationManagementFixture, world.NodeIdentity) {
+	node := func(d *domainProcess, name, domain, defaultTarget string) (*conversationManagementFixture, worldpeer.NodeIdentity) {
 		t.Helper()
 		f := &conversationManagementFixture{binary: binary, config: writeE2EConfig(t, model.server.URL)}
 		cfg, _, err := config.LoadConfigSettings(&config.LoadConfigOpt{Home: filepath.Dir(f.config), Path: f.config})
@@ -1769,7 +1786,7 @@ world:
 	}
 	for _, tc := range []struct {
 		name string
-		id   *world.NodeIdentity
+		id   *worldpeer.NodeIdentity
 	}{
 		{"member domain query", &aliceID}, {"anonymous domain query", nil},
 	} {
@@ -1801,7 +1818,7 @@ world:
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			channel, _, err := new(world.PeerDialer).DialPeer(ctx, world.RemoteAccessTarget{Name: "bob.org", PublicKey: bobCard.PublicKey, Entries: entries}, tc.id, world.ChannelPurposeDomain)
+			channel, _, err := new(worldpeer.PeerDialer).DialPeer(ctx, worldpeer.RemoteAccessTarget{Name: "bob.org", PublicKey: bobCard.PublicKey, Entries: entries}, tc.id, worldpeer.ChannelPurposeDomain)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1818,7 +1835,7 @@ world:
 	federationHTTP(t, "PUT", bobDomain.base+"/world/v1/admin/acl", nil, []worldprotocol.ACLRule{{From: []string{"node:sibling"}, To: []string{"node:bob"}, Action: "deny"}}, 204)
 	for _, tc := range []struct {
 		from       world.Address
-		id         world.NodeIdentity
+		id         worldpeer.NodeIdentity
 		code, text string
 	}{
 		{world.Address{Node: "alice", Domain: "third.test"}, aliceID, "world_domain_not_trusted", `domain "third.test" is not trusted`},
@@ -1828,7 +1845,7 @@ world:
 		t.Run(tc.code, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
-			ch, _, err := new(world.PeerDialer).DialPeer(ctx, world.RemoteAccessTarget{Name: "bob@bob.org", PublicKey: bobID.SignPublic, Entries: entries}, &tc.id, world.ChannelPurposeWorld)
+			ch, _, err := new(worldpeer.PeerDialer).DialPeer(ctx, worldpeer.RemoteAccessTarget{Name: "bob@bob.org", PublicKey: bobID.SignPublic, Entries: entries}, &tc.id, worldpeer.ChannelPurposeWorld)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1949,9 +1966,24 @@ func startRemoteRuntime(t *testing.T) *remoteRuntimeFixture {
 	f := &remoteRuntimeFixture{}
 	binary := buildOpenVaala(t)
 	home := newFederationServer(t, "domain")
-	addr, cfg := getFreeAddress(t), writeE2EConfigWithoutModels(t)
+	cfg := writeE2EConfigWithoutModels(t)
 	appendE2EConfig(t, cfg, "\nworld: {relay_mode: public, server: {domain: relay.test}}\n")
-	startE2EProcess(t, binary, cfg, []string{"world", "serve", "--listen", addr}, false)
+	// 1. 由 World 子进程绑定临时端口，读取实际监听地址。
+	var stdout e2eOutput
+	command := exec.Command(binary, "--config-file", cfg, "world", "--json", "serve", "--listen", "127.0.0.1:0")
+	command.Dir = filepath.Dir(cfg)
+	command.Env = getE2EEnvironment(command.Dir)
+	command.Stdout = &stdout
+	relay := &e2eProcess{command: command, stderr: &e2eOutput{}}
+	relay.start(t, nil)
+	t.Cleanup(func() { relay.stop(t) })
+	var listening struct {
+		Listen string `json:"listen"`
+	}
+	require.Eventually(t, func() bool {
+		return json.Unmarshal([]byte(stdout.String()), &listening) == nil && listening.Listen != ""
+	}, e2eTimeout, 20*time.Millisecond, "World did not publish its listen address")
+	addr := listening.Listen
 	upstream, _ := url.Parse("http://" + addr)
 	proxy := httputil.NewSingleHostReverseProxy(upstream)
 	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2031,12 +2063,12 @@ func startRemoteRuntime(t *testing.T) *remoteRuntimeFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	target, err := world.ParseRemoteAccessURL(f.link)
+	target, err := worldpeer.ParseRemoteAccessURL(f.link)
 	if err != nil {
 		t.Fatal(err)
 	}
 	target.Entries = worldprotocol.PeerEntries{DirectURLs: []string{strings.TrimSuffix(conn.URL, "/api/v1/openvaala")}}
-	f.directLink, err = world.FormatRemoteAccessURL(page.URL, target)
+	f.directLink, err = worldpeer.FormatRemoteAccessURL(page.URL, target)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2044,7 +2076,7 @@ func startRemoteRuntime(t *testing.T) *remoteRuntimeFixture {
 	return f
 }
 
-func (f *remoteRuntimeFixture) connect(t *testing.T, link, token string) (runtimeclient.Client, world.PeerRoute) {
+func (f *remoteRuntimeFixture) connect(t *testing.T, link, token string) (runtimeclient.Client, worldpeer.PeerRoute) {
 	t.Helper()
 	client, err := runtimeclient.NewClient(runtimeclient.NewClientOpt(link, token))
 	if err != nil {
@@ -2057,7 +2089,7 @@ func (f *remoteRuntimeFixture) connect(t *testing.T, link, token string) (runtim
 	return client, waitWorldConnection(t, client)
 }
 
-func waitWorldConnection(t *testing.T, client runtimeclient.Client) world.PeerRoute {
+func waitWorldConnection(t *testing.T, client runtimeclient.Client) worldpeer.PeerRoute {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), e2eTimeout)
 	defer cancel()
@@ -2071,7 +2103,7 @@ func waitWorldConnection(t *testing.T, client runtimeclient.Client) world.PeerRo
 				if e.State == runtimeclient.ConnectionConnected {
 					return e.WorldRoute
 				}
-				if e.WorldRoute != (world.PeerRoute{}) {
+				if e.WorldRoute != (worldpeer.PeerRoute{}) {
 					t.Fatalf("route shown while %s: %+v", e.State, e.WorldRoute)
 				}
 			}
@@ -2106,11 +2138,11 @@ func TestWorldRemoteRuntimeAccess(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), e2eTimeout)
 	defer cancel()
 	_, direct := f.connect(t, f.directLink, f.token)
-	target, err := world.ParseRemoteAccessURL(f.directLink)
+	target, err := worldpeer.ParseRemoteAccessURL(f.directLink)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if direct != (world.PeerRoute{URL: target.Entries.DirectURLs[0]}) {
+	if direct != (worldpeer.PeerRoute{URL: target.Entries.DirectURLs[0]}) {
 		t.Fatalf("direct route: %+v", direct)
 	}
 	operator, relay := f.connect(t, f.link, f.token)
@@ -2142,7 +2174,7 @@ func TestWorldRemoteRuntimeAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = bad.Run(ctx); !errors.Is(err, runtimeclient.ErrUnauthorized) || err.Error() != "unauthorized" {
+	if err = bad.Run(ctx); !errors.Is(err, worldpeer.ErrUnauthorized) || err.Error() != "unauthorized" {
 		t.Fatalf("bad token: %v", err)
 	}
 	cmd := exec.CommandContext(ctx, f.node.binary, "--config-file", f.node.config, "world", "status", "--url", legacyLink)
@@ -2306,6 +2338,7 @@ func (s federationBinarySocket) WriteFrame(ctx context.Context, data []byte) err
 func (s federationBinarySocket) Close() error { return s.CloseNow() }
 
 func TestWorldRelayInstances(t *testing.T) {
+	t.Parallel()
 	home := newFederationServer(t, "off")
 	const count = 3
 	servers := make([]*httptest.Server, count)
@@ -2363,7 +2396,7 @@ func TestWorldRelayInstances(t *testing.T) {
 			if err != nil {
 				return false
 			}
-			ch, err := world.DialSecureChannel(ctx, federationBinarySocket{socket}, nil, b.identity.SignPublic, world.ChannelPurposeRPC)
+			ch, err := worldpeer.DialSecureChannel(ctx, federationBinarySocket{socket}, nil, b.identity.SignPublic, worldpeer.ChannelPurposeRPC)
 			if err != nil {
 				return rank == 2 && websocket.CloseStatus(err) == 4004
 			}
@@ -2435,7 +2468,7 @@ func TestRemoteAccessOnboarding(t *testing.T) {
 		})
 	}
 	waitStatus(false, 1)
-	target, err := world.ParseRemoteAccessURL(original)
+	target, err := worldpeer.ParseRemoteAccessURL(original)
 	if err != nil || target.Name != "studio" || target.Domain != "" || target.Token == "" {
 		t.Fatal("standalone target", err)
 	}
@@ -2473,7 +2506,7 @@ func TestRemoteAccessOnboarding(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	if err := old.Run(ctx); !errors.Is(err, runtimeclient.ErrUnauthorized) {
+	if err := old.Run(ctx); !errors.Is(err, worldpeer.ErrUnauthorized) {
 		t.Fatalf("old link: %v", err)
 	}
 	settings, err := files.GetWorldSettings()
@@ -2494,8 +2527,8 @@ func TestRemoteAccessOnboarding(t *testing.T) {
 		s, err := b.control.GetWorldStatus(t.Context())
 		return err == nil && s.Enabled && s.RemoteAccessURL == "" && len(s.RelayAttachments) == 2 && s.RelayAttachments[1].Connected && attachments.Load() == 3
 	})
-	var dialer world.PeerDialer
-	channel, _, err := dialer.DialPeer(t.Context(), target, nil, world.ChannelPurposeRPC)
+	var dialer worldpeer.PeerDialer
+	channel, _, err := dialer.DialPeer(t.Context(), target, nil, worldpeer.ChannelPurposeRPC)
 	if err == nil {
 		defer channel.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -2535,7 +2568,7 @@ func TestWorldRemoteAccessRelayReplacement(t *testing.T) {
 		oldLink = status.RemoteAccessURL
 		return err == nil && oldLink != "" && len(status.RemoteAccessRelays) == 1 && status.RemoteAccessRelays[0].Connected
 	})
-	oldTarget, err := world.ParseRemoteAccessURL(oldLink)
+	oldTarget, err := worldpeer.ParseRemoteAccessURL(oldLink)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2557,8 +2590,8 @@ func TestWorldRemoteAccessRelayReplacement(t *testing.T) {
 	if err != nil || !result.Restarting {
 		t.Fatalf("set World settings: %v, restarting = %t", err, result.Restarting)
 	}
-	next, err := world.ParseRemoteAccessURL(result.RemoteAccessURL)
-	newBase, _ := world.GetWorldSocketURL(newRelay.URL, "")
+	next, err := worldpeer.ParseRemoteAccessURL(result.RemoteAccessURL)
+	newBase, _ := worldpeer.GetWorldSocketURL(newRelay.URL, "")
 	if err != nil || !slices.Equal(next.Entries.Relays, []string{newBase}) ||
 		!bytes.Equal(next.PublicKey, oldTarget.PublicKey) || next.Token != oldTarget.Token {
 		t.Fatalf("returned remote access link has unexpected identity or relay: %v", err)
@@ -2764,13 +2797,13 @@ else echo '{"data":{"enabled":true,"port":%s}}'; fi`, strings.TrimPrefix(server.
 			// 2. 首次接入打开页面，重新连接只附着已有会话。
 			var previousID string
 			for attempt := range 2 {
-				var channel world.SecureChannel
+				var channel worldpeer.SecureChannel
 				if route == "relay" {
-					target, err := world.ParseRemoteAccessURL(f.link)
+					target, err := worldpeer.ParseRemoteAccessURL(f.link)
 					if err != nil {
 						t.Fatal(err)
 					}
-					conn, path, err := new(world.PeerDialer).DialPeer(ctx, target, nil, world.ChannelPurposeRPC)
+					conn, path, err := new(worldpeer.PeerDialer).DialPeer(ctx, target, nil, worldpeer.ChannelPurposeRPC)
 					if err != nil || path.RelayEntry == "" {
 						t.Fatalf("relay = %+v, %v", path, err)
 					}
@@ -2788,7 +2821,7 @@ else echo '{"data":{"enabled":true,"port":%s}}'; fi`, strings.TrimPrefix(server.
 						t.Fatal(err)
 					}
 					conn.SetReadLimit(32 << 20)
-					channel = runtimeprotocol.WebSocketMessages{Conn: conn}
+					channel = worldpeer.WebSocketMessages{Conn: conn}
 				}
 				defer channel.Close()
 				send := func(id int, method string, params any) {
@@ -2954,4 +2987,123 @@ else echo '{"data":{"enabled":true,"port":%s}}'; fi`, strings.TrimPrefix(server.
 			f.node.runTurn(t, observer, "after browser disconnect", e2eModelReply{text: "still working"})
 		})
 	}
+}
+
+// TestWorldDesktopPreview 验证直连和 relay 共用的连接可以同时传输桌面和对话。
+func TestWorldDesktopPreview(t *testing.T) {
+	f := startRemoteRuntime(t)
+	const side = 1024
+	for _, route := range []struct {
+		name, link string
+		relay      bool
+	}{{"direct", f.directLink, false}, {"relay", f.link, true}} {
+		t.Run(route.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), e2eTimeout)
+			defer cancel()
+			// 1. 在可复现的高熵画面上打开真实 VNC 和 World 接入。
+			vnc := vnctest.NewServer(t, vnctest.ServerOpt{Width: side, Height: side})
+			rng := mathrand.New(mathrand.NewSource(18))
+			for y := 0; y < side; y += 2 {
+				for x := 0; x < side; x += 2 {
+					n := rng.Uint32()
+					vnc.Fill(image.Rect(x, y, x+2, y+2), color.RGBA{R: byte(n), G: byte(n >> 8), B: byte(n >> 16), A: 255})
+				}
+			}
+			want := color.RGBA{0x28, 0x40, 0x60, 255}
+			vnc.Fill(image.Rect(0, 0, 4, 4), want)
+			_, err := f.node.control.SetLocalDesktop(ctx, &defs.DesktopConfig{VNCAddress: vnc.Address()})
+			require.NoError(t, err)
+			client, path := f.connect(t, route.link, f.token)
+			require.NotEmpty(t, path.URL)
+			require.Equal(t, route.relay, path.RelayEntry != "")
+			go func() {
+				for range client.Events() {
+				}
+			}()
+			record, err := client.CreateConversation(ctx, &runtimeclient.CreateConversationRequest{AgentName: "assistant"})
+			require.NoError(t, err)
+			observer := runtimeObserver{client: client, conversation: record}
+			lanes, err := client.AttachDesktop(ctx, "local", nil)
+			require.NoError(t, err)
+			defer lanes.Control.Close()
+			counted := &worldDesktopStream{ReadWriteCloser: lanes.Control, firstChunk: make(chan struct{}), resume: make(chan struct{}), ctx: ctx}
+			lanes.Control = counted
+			peer, err := gosession.ConnectLanes(ctx, lanes, gosession.ClientConfig{TrustedStream: true, Requested: gosession.FeatureFrames | gosession.FeatureInput})
+			require.NoError(t, err)
+			defer peer.Close()
+			require.NoError(t, peer.Input(ctx, desktop.Event{Kind: desktop.Key, Keysym: 'a', Down: true}))
+			require.NoError(t, peer.Input(ctx, desktop.Event{Kind: desktop.Key, Keysym: 'a'}))
+			for _, down := range []bool{true, false} {
+				for {
+					select {
+					case ev := <-vnc.Events():
+						if ev.Kind != vnctest.EventKey {
+							continue
+						}
+						require.Equal(t, vnctest.Event{Kind: vnctest.EventKey, Keysym: 'a', IsDown: down}, ev)
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					}
+					break
+				}
+			}
+			// 2. 客户端读到首段画面后停在下一次读，普通请求仍在原连接完成。
+			pictures := make(chan error, 1)
+			var visual gosession.VisualUpdate
+			go func() { var err error; visual, err = peer.NextVisual(ctx); pictures <- err }()
+			select {
+			case <-counted.firstChunk:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			observer.startTurn(t, "while large desktop frame is pending")
+			f.node.model.next(t).reply <- e2eModelReply{text: "desktop concurrent reply"}
+			federationEventually(t, "并发桌面对话回复", func() bool {
+				items, _ := json.Marshal(listRestartItems(t, client, record))
+				return bytes.Contains(items, []byte("desktop concurrent reply"))
+			})
+			close(counted.resume)
+			require.NoError(t, <-pictures)
+			require.Greater(t, counted.total.Load(), int64(runtimeprotocol.MaxDesktopStreamPayload))
+			require.Equal(t, image.Pt(side, side), visual.Size())
+			require.Equal(t, gosession.VisualLossless, visual.Mode)
+			pixel := visual.Frame.Buffer.Row(1, 1, 1)
+			require.Equal(t, want, color.RGBA{R: pixel[2], G: pixel[1], B: pixel[0], A: 255})
+			t.Logf("World %s：桌面流 %d bytes", route.name, counted.total.Load())
+			// 3. 关闭桌面后仍通过同一 World 连接完成另一轮对话。
+			require.NoError(t, peer.Close())
+			require.NoError(t, vnc.WaitClosed(ctx))
+			observer.startTurn(t, "after desktop detach")
+			f.node.model.next(t).reply <- e2eModelReply{text: "reply after desktop detach"}
+			federationEventually(t, "桌面分离后的对话回复", func() bool {
+				items, _ := json.Marshal(listRestartItems(t, client, record))
+				return bytes.Contains(items, []byte("reply after desktop detach"))
+			})
+		})
+	}
+}
+
+// worldDesktopStream 在首帧读到一段数据后暂停客户端绘制，并统计实际收到的字节。
+type worldDesktopStream struct {
+	io.ReadWriteCloser
+	ctx                context.Context
+	firstChunk, resume chan struct{}
+	total              atomic.Int64
+}
+
+func (s *worldDesktopStream) Read(p []byte) (int, error) {
+	// 1. 首帧读到足量画面后暂停；握手和键盘应答照常通过。
+	if s.total.Load() >= 64<<10 {
+		select {
+		case <-s.resume:
+		case <-s.ctx.Done():
+			return 0, s.ctx.Err()
+		}
+	}
+	n, err := s.ReadWriteCloser.Read(p)
+	previous := s.total.Add(int64(n)) - int64(n)
+	if previous < 64<<10 && previous+int64(n) >= 64<<10 {
+		close(s.firstChunk)
+	}
+	return n, err
 }

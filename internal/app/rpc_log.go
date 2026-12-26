@@ -29,6 +29,7 @@ func (d *Desktop) loadRPCFrames() {
 		return
 	}
 	d.rpcLoading = true
+	d.rpcChanged.Notify()
 	client := d.client
 	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
 	d.tasks.Go(func() {
@@ -56,8 +57,8 @@ func (d *Desktop) rpcLogView() {
 	gap, height := t.Space(2), t.Metrics.TabActionSize
 	ui.Column().Style(s.NoShrink(true), s.Padding(gap, t.Space(3)), s.Gap(gap)).Children(func() {
 		ui.Row().Style(s.Gap(gap)).Children(func() {
-			kit.TextInput(&d.rpcMethod).Placeholder(d.t("method")).Key("rpc-method").Label(d.t("rpc.method.filter")).Style(s.Height(height), s.Basis(0), s.Grow(1), s.MinWidth(0))
-			kit.TextInput(&d.rpcConversation).Placeholder(d.t("conversation.id")).Key("rpc-conversation").Label(d.t("rpc.conversation.filter")).Style(s.Height(height), s.Basis(0), s.Grow(1), s.MinWidth(0))
+			kit.TextInputWith(&d.rpcMethod, kit.InputOpt{Role: kit.InputRoleUtility, Placeholder: d.t("method")}).Key("rpc-method").Label(d.t("rpc.method.filter")).Style(s.Basis(0), s.Grow(1), s.MinWidth(0))
+			kit.TextInputWith(&d.rpcConversation, kit.InputOpt{Role: kit.InputRoleUtility, Placeholder: d.t("conversation.id")}).Key("rpc-conversation").Label(d.t("rpc.conversation.filter")).Style(s.Basis(0), s.Grow(1), s.MinWidth(0))
 		})
 		ui.Row().Style(s.Gap(gap), s.Align(s.Center)).Children(func() {
 			kit.Select(&d.rpcDirection, kit.SelectOpt{Options: selectOptions([]string{"", "sent", "received"}, []string{d.t("all.directions"), d.t("rpc.sent"), d.t("rpc.received")}), Label: d.t("direction"), Placeholder: d.t("direction"), Bordered: true}).Key("rpc-direction").Style(s.Height(height), s.Grow(1), s.Shrink(1), s.MinWidth(0))
@@ -306,7 +307,7 @@ func maskRPCPayload(data []byte) json.RawMessage {
 	return out.Bytes()
 }
 
-// exportRPC 由用户明确选择文件位置，取消不报保存失败。
+// exportRPC 打开系统保存对话框，保存 JSONL 后显示分享提醒。
 func (d *Desktop) exportRPC() {
 	// 1. 固定用户点击时的脱敏副本，再打开系统保存对话框。
 	var data strings.Builder
@@ -325,13 +326,22 @@ func (d *Desktop) exportRPC() {
 	parent, _ := win.(*mygo.Window)
 	d.tasks.Go(func() {
 		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: parent, DefaultPath: "openvaala-rpc.jsonl"})
-		if err == nil && path != "" {
+		// 2. 用户选定位置后保存，成功时提醒检查导出的内容。
+		if err == nil {
+			if path == "" {
+				return
+			}
 			err = os.WriteFile(path, []byte(content), 0600)
 		}
 		win.Update(func() {
-			if !d.closed && err != nil {
-				d.showFailure(err)
+			if d.closed {
+				return
 			}
+			if err != nil {
+				d.showFailure(err)
+				return
+			}
+			d.showSuccess(d.t("rpc.export.done"), "")
 		})
 	})
 }

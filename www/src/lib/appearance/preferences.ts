@@ -5,6 +5,7 @@ import {
 } from "../api/app-bridge"
 import { persistentAtom } from "@nanostores/persistent"
 import { atom, onSet } from "nanostores"
+import { getIsMobile } from "../../hooks/use-mobile"
 
 export type AppearanceMode = "light" | "dark" | "system"
 export type AppearancePreferences = {
@@ -20,10 +21,10 @@ export type AppearancePreferences = {
     paddingY: number
   }
   terminal: {
-    fontSize: number
-    lineHeight: number
+    fontSize?: number
+    lineHeight?: number
     letterSpacing: number
-    padding: number
+    padding?: number
   }
 }
 
@@ -34,7 +35,22 @@ export const defaultAppearance: AppearancePreferences = {
   headingFont: "system",
   body: { fontSize: 14, lineHeight: 24, paragraphSpacing: 12 },
   code: { fontSize: 12, lineHeight: 20, paddingX: 12, paddingY: 8 },
-  terminal: { fontSize: 13, lineHeight: 1.1, letterSpacing: 0, padding: 8 },
+  terminal: { letterSpacing: 0 },
+}
+
+// 将用户选定的终端外观和当前视口的默认值合并。
+export function getTerminalAppearance(
+  terminal: AppearancePreferences["terminal"],
+  isMobile = typeof window !== "undefined" && getIsMobile()
+) {
+  // 1. 按视口补齐未设置的字号、行高和内边距。
+  return {
+    fontSize: terminal.fontSize ?? (isMobile ? 10 : 13),
+    lineHeight: terminal.lineHeight ?? (isMobile ? 1 : 1.1),
+    letterSpacing: terminal.letterSpacing,
+    paddingX: terminal.padding ?? (isMobile ? 4 : 8),
+    paddingY: terminal.padding ?? 8,
+  }
 }
 // 阅读和终端数值的可选范围、步长；菜单和已保存设置使用同一份尺度。
 export const appearanceNumberRanges = {
@@ -50,7 +66,7 @@ export const appearanceNumberRanges = {
     paddingY: { min: 0, max: 32, step: 4 },
   },
   terminal: {
-    fontSize: { min: 10, max: 24, step: 1 },
+    fontSize: { min: 4, max: 24, step: 1 },
     lineHeight: { min: 1, max: 1.6, step: 0.05 },
     letterSpacing: { min: 0, max: 4, step: 0.5 },
     padding: { min: 0, max: 32, step: 4 },
@@ -172,7 +188,9 @@ export function initializeAppearance(): void {
     root.style.setProperty("--code-line-height", `${code.lineHeight}px`)
     root.style.setProperty("--code-padding-x", `${code.paddingX}px`)
     root.style.setProperty("--code-padding-y", `${code.paddingY}px`)
-    root.style.setProperty("--terminal-padding", `${terminal.padding}px`)
+    const { paddingX, paddingY } = getTerminalAppearance(terminal)
+    root.style.setProperty("--terminal-padding-x", `${paddingX}px`)
+    root.style.setProperty("--terminal-padding-y", `${paddingY}px`)
 
     // 2. 同步页面背景和明暗模式给浏览器。
     colorScheme.content = dark ? "dark" : "light"
@@ -181,6 +199,9 @@ export function initializeAppearance(): void {
     )
   }
   media.addEventListener("change", applyAppearance)
+  window
+    .matchMedia("(width < 768px)")
+    .addEventListener("change", applyAppearance)
   $appearance.subscribe(applyAppearance)
   // 3. 同步其他标签页保存或清除的外观。
   window.addEventListener("storage", (event) => {
@@ -285,6 +306,41 @@ const defaultBrowserStream: BrowserStreamPreferences = {
   quality: 85,
   max_fps: 30,
 }
+
+// 未选过时使用主要指针的设备默认值。
+export const $desktopTouchMode = persistentAtom<"touchpad" | "direct" | "">(
+  "openvaala.desktopTouchMode",
+  "",
+  {
+    encode: (mode) => mode,
+    decode: (saved) =>
+      saved === "touchpad" || saved === "direct" ? saved : "",
+  }
+)
+
+// 保存新开浏览器的画质与接入帧率。
+export type DesktopTransferSize = "auto" | "original" | "75" | "50"
+export type DesktopQuality = "balanced" | "smooth" | "clear"
+
+export const $desktopTransferSize = persistentAtom<DesktopTransferSize>(
+  "openvaala.desktopTransferSize",
+  "auto",
+  {
+    encode: (size) => size,
+    decode: (size) =>
+      size === "original" || size === "75" || size === "50" ? size : "auto",
+  }
+)
+
+export const $desktopQuality = persistentAtom<DesktopQuality>(
+  "openvaala.desktopQuality",
+  "balanced",
+  {
+    encode: (quality) => quality,
+    decode: (quality) =>
+      quality === "smooth" || quality === "clear" ? quality : "balanced",
+  }
+)
 
 // 保存新开浏览器的画质与接入帧率。
 export const $browserStream = persistentAtom(

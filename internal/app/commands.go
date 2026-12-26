@@ -154,7 +154,7 @@ func (d *Desktop) runCommand(commandID string) {
 		d.startNewConversation()
 	case commandSettings:
 		if d.page != "" {
-			d.navigate("")
+			d.backFromSettings()
 		} else {
 			d.navigate("general")
 		}
@@ -257,36 +257,30 @@ func (d *Desktop) runDynamicCommand(commandID string) {
 	}
 }
 
-// cycleModel 换成下一个模型：Agent 默认之后依次是各服务的模型，最后回到 Agent 默认。
+// cycleModel 按模型目录顺序轮换当前模型。
 func (d *Desktop) cycleModel() {
-	defer d.getSelectedSessionTab().optionsChanged.Notify()
 	tab := d.getSelectedSessionTab()
 	if tab.composer == nil {
 		return
 	}
 	// 1. 已有会话的快捷键只轮换同一 Agent 的模型。
-	agent := d.getExternalAgent(tab)
-	models := d.getSelectableModels(tab, agent, d.workspace.record.ID != "")
-	candidates := []string{""}
-	for _, model := range models {
-		if model != nil {
-			candidates = append(candidates, model.Ref.String())
-		}
+	choices := d.getModelChoices(tab, tab.workspace.record.ID != "")
+	if len(choices) == 0 {
+		return
 	}
-	if d.workspace.record.ID != "" && agent != nil {
-		candidates = candidates[1:]
-		if len(candidates) == 0 {
-			return
-		}
+	current := d.getModelChoiceKey(tab)
+	index := slices.IndexFunc(choices, func(choice sessionModelChoice) bool {
+		return modelChoiceKey(choice.Agent.Name, choice.Model.Ref) == current
+	})
+	next := choices[(index+1)%len(choices)]
+	if modelChoiceKey(next.Agent.Name, next.Model.Ref) == current {
+		return
 	}
-	model, effort := d.getModelSelection(tab)
-	next := candidates[(slices.Index(candidates, model)+1)%len(candidates)]
-	// 2. 新模型不支持当前推理强度时恢复自动。
-	if !slices.Contains(getReasoningEfforts(tab.models, next), effort) {
-		effort = ""
-	}
-	d.setModelSelection(tab, next, effort)
-	d.showToast(kit.ToastOpt{Title: fmt.Sprintf(d.t("command.model.switched"), getModelTooltip(models, next, d.t("agent.default"))), Kind: kit.ToastInfo})
+	// 2. 只有选中项变化才提交并提示。
+	defer tab.optionsChanged.Notify()
+	_, effort := d.getModelSelection(tab)
+	d.selectModelOrAgent(tab, next, effort)
+	d.showToast(kit.ToastOpt{Title: fmt.Sprintf(d.t("command.model.switched"), getModelTooltip([]*defs.ModelDefinition{next.Model}, next.Model.Ref.String(), d.t("agent.default"))), Kind: kit.ToastInfo})
 }
 
 // cycleReasoning 换成所选模型的下一档推理强度：自动之后依次是各档，最后回到自动。
@@ -341,11 +335,32 @@ func (d *Desktop) cycleLanguage() {
 	d.savePreferencesWithToast()
 }
 
-// savePreferencesWithToast 保存偏好，失败时用通知说明。
+// savePreferencesWithToast 保存已应用的界面布局等偏好，失败时通知。
 func (d *Desktop) savePreferencesWithToast() {
 	if err := d.savePreferences(); err != nil {
 		d.showToast(kit.ToastOpt{Title: d.t("preferences.were.not.saved"), Description: err.Error(), Kind: kit.ToastError})
 	}
+}
+
+// savePreferenceChange 保存一次即时偏好修改；落盘失败时还原再刷新控件。
+func (d *Desktop) savePreferenceChange(change func() error) {
+	before := d.preferences
+	defer d.settingsChanged.Notify()
+	defer d.appearanceChanged.Notify()
+	if err := change(); err != nil {
+		d.showFailure(err)
+		return
+	}
+	if err := d.savePreferences(); err != nil {
+		modeChanged := d.preferences.UIMode != before.UIMode
+		d.preferences = before
+		if modeChanged {
+			d.setUIMode(before.UIMode)
+		}
+		d.showToast(kit.ToastOpt{Title: d.t("preferences.were.not.saved"), Description: err.Error(), Kind: kit.ToastError})
+		return
+	}
+	d.installMenu()
 }
 
 // openPanel 显示右侧面板；窄窗口里打开抽屉。
@@ -432,7 +447,7 @@ func (d *Desktop) handleWorkspaceShortcuts() {
 	}
 	closeTab := func() {
 		if d.page != "" {
-			d.navigate("")
+			d.backFromSettings()
 			return
 		}
 		d.runCommand(commandCloseTab)
@@ -454,7 +469,7 @@ func (d *Desktop) handleWorkspaceShortcuts() {
 	}
 	bind(0, ui.KeyEscape, func() {
 		if d.page != "" {
-			d.navigate("")
+			d.backFromSettings()
 		}
 	})
 	bind(ui.Ctrl, ui.KeyTab, func() { d.runCommand(commandPreviousConversation) })

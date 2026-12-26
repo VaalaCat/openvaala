@@ -3,10 +3,12 @@ package app
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/VaalaCat/mygo"
 	"github.com/VaalaCat/mygo-kit"
 	"github.com/VaalaCat/mygo/ui"
+	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 )
@@ -244,7 +246,7 @@ func TestRunConversationCommands(t *testing.T) {
 		{"theme", commandSwitchTheme, func(d *Desktop) bool { return d.preferences.Theme == "light" }},
 		{"language", commandSwitchLanguage, func(d *Desktop) bool { return d.preferences.Language == "en" }},
 		{"new terminal", commandNewTerminal, func(d *Desktop) bool { return d.getSelectedTerminal() != nil }},
-		{"switch model", commandSwitchModel, func(d *Desktop) bool { return d.newModel == "" && len(d.pendingToasts) == 1 }},
+		{"switch model", commandSwitchModel, func(d *Desktop) bool { return d.newModel == "provider/second" && len(d.pendingToasts) == 1 }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
@@ -252,6 +254,14 @@ func TestRunConversationCommands(t *testing.T) {
 			d.recentConversations = []defs.Conversation{{ID: "other", RootSessionID: "root-other"}}
 			openIdleConversation(d, "")
 			d.previousConversation = defs.Conversation{ID: "other", RootSessionID: "root-other"}
+			if tt.command == commandNewTerminal {
+				d.executors = []conversation.ExecutorDetails{{ID: "local", Capabilities: []defs.ExecutorCapability{defs.ExecutorCapabilityTerminal}}}
+			}
+			if tt.command == commandSwitchModel {
+				first := defs.ModelRef{ProviderID: "provider", ModelID: "first"}
+				d.workspace.record.ID = ""
+				d.getSelectedSessionTab().models = runtime.ModelList{AgentDefaultModel: first, Models: []*defs.ModelDefinition{{Ref: first}, {Ref: defs.ModelRef{ProviderID: "provider", ModelID: "second"}}}}
+			}
 			d.runCommand(tt.command)
 			if d.opening != nil {
 				finishTestNavigation(t, d)
@@ -267,6 +277,67 @@ func TestRunConversationCommands(t *testing.T) {
 	d.openConversation("other", "root-other")
 	if d.previousConversation.ID != "conversation" {
 		t.Fatalf("previous = %q", d.previousConversation.ID)
+	}
+}
+
+// TestCycleModelRestoresNativeAgent 从工作位置切到外部 Agent 后用命令切回普通模型。
+func TestCycleModelRestoresNativeAgent(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, native := range []string{"default", "reviewer"} {
+		t.Run(native, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.Language = "en"
+			d.newAgent = native
+			d.agents = []runtime.AgentInfo{{Name: native, Type: defs.AgentTypeNative}, {Name: "external", Type: defs.AgentTypeACP}}
+			tab := d.getSelectedSessionTab()
+			tab.models.Models = []*defs.ModelDefinition{{Ref: defs.ModelRef{ProviderID: "external", ModelID: "default"}}, {Ref: defs.ModelRef{ProviderID: "provider", ModelID: "local"}}}
+			tester := ui.NewTester(d.view, 1280, 820)
+			defer tester.Close()
+			for _, label := range []string{d.t("workspace"), native, "external"} {
+				if err := tester.Click(label); err != nil {
+					t.Fatal(err, tester.Texts())
+				}
+				tester.Advance(time.Second)
+			}
+			if d.newAgent != "external" {
+				t.Fatalf("工作位置选择的 Agent = %q", d.newAgent)
+			}
+			d.newWorkLocationOpen.Set(false)
+			tester.Advance(time.Second)
+			d.commandPaletteOpen.Set(true)
+			tester.Frame()
+			tester.Type(d.t("command.switch.model"))
+			tester.Key(0, ui.KeyEnter)
+			if d.newAgent != native || d.newModel != "provider/local" {
+				t.Fatalf("轮换后 Agent = %q，模型 = %q", d.newAgent, d.newModel)
+			}
+		})
+	}
+}
+
+// TestCycleModelOnlyCandidate 检查只有当前模型时不提交选项或通知切换。
+func TestCycleModelOnlyCandidate(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		models []*defs.ModelDefinition
+	}{
+		{"unprobed", nil},
+		{"default placeholder", []*defs.ModelDefinition{{Ref: defs.ModelRef{ProviderID: "acp", ModelID: "default"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			openIdleConversation(d, "")
+			record := &d.workspace.sessionInfos[0].Session
+			record.AgentName, record.External = "acp", &defs.ExternalSession{AgentType: defs.AgentTypeACP}
+			d.getSelectedSessionTab().models.Models = tc.models
+			client := &switchAgentClient{}
+			d.client = client
+			d.runCommand(commandSwitchModel)
+			d.tasks.Wait()
+			if len(client.options) != 0 || len(d.pendingToasts) != 0 {
+				t.Fatalf("重复提交当前模型：options=%v toasts=%v", client.options, d.pendingToasts)
+			}
+		})
 	}
 }
 

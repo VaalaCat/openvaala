@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/VaalaCat/openvaala/internal/envdlink"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
 )
@@ -24,6 +25,8 @@ type Terminal interface {
 	// PTY 里的程序不读输入且 chars 超出 PTY 缓冲时，一直等到程序读走或写入失败；ctx 结束时立即返回 ctx 错误，
 	// 已开始的写入留在后台，到程序读走或命令结束关闭终端时结束。
 	WriteInput(ctx context.Context, chars string) (int, error)
+	// StreamInput 转发用户在终端面板输入的字节，断线时仍可排入流。
+	StreamInput(ctx context.Context, chars string) (int, error)
 	// Resize 修改 PTY 行列数，和当前尺寸相同时不处理；非 PTY 命令返回 ErrInputUnavailable，命令已结束返回 ErrTerminalFinished。
 	// 和 WriteInput 按调用顺序依次执行。
 	Resize(ctx context.Context, rows, cols uint16) (err error)
@@ -68,8 +71,10 @@ type terminalImpl struct {
 	outputReadErr error
 	// processExit 是 Process.Wait 的结果；进程还没退出时为 nil。
 	processExit *terminalProcessExited
-	// stopReason 是 Terminate 已确认成功的停止原因，结束时写进 info；为空表示没有确认过停止。
+	// stopReason 是已发送或已排队的停止原因，进程结束后写进 info。
 	stopReason TerminalStopReason
+	// stopErr 是停止已排队、但机器还未确认时回复给调用方的错误。
+	stopErr error
 	// terminatingReason 是正在后台进行的 Terminate 的停止原因；为空表示没有，同一时间最多一个。
 	terminatingReason TerminalStopReason
 	// stopResults 是等正在进行的 Terminate 的 Stop 回复通道（容量 1），它返回时统一回复。
@@ -108,9 +113,16 @@ func newTerminal(id string, request *TerminalRequest, opt *TerminalManagerOpt) *
 }
 
 // run 启动命令并处理事件，收齐退出和输出结果后结束。
-func (t *terminalImpl) run(ctx context.Context, stopping <-chan struct{}) {
+func (t *terminalImpl) run(ctx context.Context, stopContext context.Context) {
 	// 1. 启动进程；失败时关闭独占的工作区，写入失败信息并关闭结束信号，再公布启动结果。
-	process, outputPipes, err := t.startProcess(ctx)
+	startCtx := ctx
+	if workspace.GetEnvdWorkspaceConnection(t.request.Workspace) != nil {
+		var cancel context.CancelFunc
+		startCtx, cancel = context.WithCancel(ctx)
+		stop := context.AfterFunc(stopContext, cancel)
+		defer func() { stop(); cancel() }()
+	}
+	process, outputPipes, err := t.startProcess(startCtx)
 	t.process, t.startErr = process, err
 	if err != nil {
 		t.info.Status, t.info.Err = TerminalStatusFailed, err
@@ -139,6 +151,7 @@ func (t *terminalImpl) run(ctx context.Context, stopping <-chan struct{}) {
 		timeout = timer.C
 	}
 	// 3. 串行处理读取、停止、清除输出、改尺寸和退出事件；管理器停止或超时时请求停止命令。
+	stopping := stopContext.Done()
 	for t.processExit == nil || t.openOutputStreams > 0 || t.terminatingReason != "" {
 		select {
 		case event := <-t.terminalEvents:
@@ -177,6 +190,8 @@ func (t *terminalImpl) run(ctx context.Context, stopping <-chan struct{}) {
 
 	// 5. 优先记录进程等待错误，再记录输出错误，否则写退出码；记录已确认的停止原因。
 	switch {
+	case workspace.IsEnvdCommandEnd(t.processExit.err):
+		t.info.Status, t.info.Err = TerminalStatusFailed, t.processExit.err
 	case t.processExit.err != nil:
 		t.info.Status = TerminalStatusFailed
 		t.info.Err = fmt.Errorf("wait for command: %w; remote command termination was not confirmed", t.processExit.err)
@@ -226,17 +241,29 @@ func (t *terminalImpl) handleReadRequested(request terminalReadRequested) {
 
 // handleStopRequested 接收停止请求并安排进程终止。
 func (t *terminalImpl) handleStopRequested(ctx context.Context, request terminalStopRequested) {
-	// 1. 记录管理器停止请求及需要回复的调用方。
+	// 1. 管理器退出时，释放 envd 进程和原有停止请求的本地等待。
+	if request.reason == TerminalStoppedByManager && t.processExit == nil && workspace.IsEnvdProcess(t.process) {
+		if t.stopReason == "" {
+			t.stopReason = request.reason
+		}
+		if err := workspace.CloseProcess(t.process); err != nil {
+			telemetry.GetLogger(ctx).Warn("close command failed", "command_id", t.id, "error", err)
+		}
+		return
+	}
+	// 2. 记录管理器停止请求及需要回复的调用方。
 	if request.reason == TerminalStoppedByManager {
 		t.isManagerStopRequested = true
 	}
 	if request.stopResult != nil {
 		t.stopResults = append(t.stopResults, request.stopResult)
 	}
-	// 2. 已退出或已确认停止时回复成功；已有终止任务时等待，否则启动终止任务。
+	// 3. 已退出时回复成功；已提交停止时回复上次的结果，否则等待或启动 Terminate。
 	switch {
-	case t.processExit != nil || t.stopReason != "":
+	case t.processExit != nil:
 		t.replyStopResults(nil)
+	case t.stopReason != "":
+		t.replyStopResults(t.stopErr)
 	case t.terminatingReason == "":
 		t.startTerminate(ctx, request.reason)
 	}
@@ -246,12 +273,17 @@ func (t *terminalImpl) handleStopRequested(ctx context.Context, request terminal
 func (t *terminalImpl) handleStopFinished(ctx context.Context, event terminalStopFinished) {
 	// 1. 清除正在终止的原因，成功时记录已确认停止原因，再回复等待的调用方。
 	t.terminatingReason = ""
-	if event.err == nil {
-		t.stopReason = event.reason
+	var offline *envdlink.OfflineError
+	isQueued := errors.As(event.err, &offline) && offline.IsStop
+	if event.err == nil || isQueued {
+		t.stopReason, t.stopErr = event.reason, event.err
+		if event.reason == TerminalStoppedByTimeout {
+			t.info.StopReason = event.reason
+		}
 	}
 	t.replyStopResults(event.err)
 	// 2. 其他终止失败且管理器已要求停止时，按管理器停止再终止一次。
-	if event.err != nil && t.isManagerStopRequested && event.reason != TerminalStoppedByManager && t.processExit == nil {
+	if event.err != nil && !isQueued && t.isManagerStopRequested && event.reason != TerminalStoppedByManager && t.processExit == nil {
 		t.startTerminate(ctx, TerminalStoppedByManager)
 	}
 }
@@ -304,7 +336,8 @@ func (t *terminalImpl) terminateProcess(ctx context.Context, reason TerminalStop
 		if reason != TerminalStoppedByRequest {
 			logger.Warn("terminate command failed", "command_id", t.id, "stop_reason", reason, "error", err)
 		}
-		if reason == TerminalStoppedByManager || t.request.OwnsWorkspace {
+		var offline *envdlink.OfflineError
+		if (reason == TerminalStoppedByManager || t.request.OwnsWorkspace) && !(errors.As(err, &offline) && offline.IsStop) {
 			if closeErr := t.process.Close(); closeErr != nil {
 				logger.Warn("close command failed", "command_id", t.id, "error", closeErr)
 			}
@@ -325,7 +358,13 @@ func (t *terminalImpl) writeTerminal(rows, cols uint16) {
 			switch write := write.(type) {
 			case terminalInputWrite:
 				// 1. 等进程读取输入或写入失败，再回复实际写入字节数和错误。
-				count, err := t.process.WriteTerminalInput(write.data)
+				var count int
+				var err error
+				if write.ctx == nil {
+					count, err = t.process.WriteTerminalInput(write.data)
+				} else {
+					count, err = workspace.WriteConfirmedTerminalInput(write.ctx, t.process, write.data)
+				}
 				write.written <- terminalInputWritten{
 					count: count,
 					err:   err,
@@ -402,7 +441,7 @@ func (t *terminalImpl) GetInfo() TerminalInfo {
 	if isChannelClosed(t.finished) {
 		return t.info
 	}
-	return newTerminalInfo(t.id, t.request, t.createdAt)
+	return t.getCommandInfo(newTerminalInfo(t.id, t.request, t.createdAt))
 }
 
 // ReadOutput 读取指定游标后的输出，必要时等待变化。
@@ -426,12 +465,14 @@ func (t *terminalImpl) ReadOutput(ctx context.Context, cursor uint64, wait time.
 		// 3. 有输出或错误时立即返回，否则等输出变化、命令结束、时限或 ctx 结束。
 		page := <-reply
 		if page.err != nil || page.output.Text != "" {
+			page.output.Info = t.getCommandInfo(page.output.Info)
 			return page.output, page.err
 		}
 		select {
 		case <-page.outputChanged:
 		case <-t.finished:
 		case <-waitTimer.C:
+			page.output.Info = t.getCommandInfo(page.output.Info)
 			return page.output, nil
 		case <-ctx.Done():
 			return TerminalOutput{}, ctx.Err()
@@ -441,6 +482,15 @@ func (t *terminalImpl) ReadOutput(ctx context.Context, cursor uint64, wait time.
 
 // WriteInput 把 PTY 输入交给写入循环并等待写入结果。
 func (t *terminalImpl) WriteInput(ctx context.Context, chars string) (int, error) {
+	return t.writeInput(ctx, chars, ctx)
+}
+
+func (t *terminalImpl) StreamInput(ctx context.Context, chars string) (int, error) {
+	return t.writeInput(ctx, chars, nil)
+}
+
+// writeInput 依次提交输入，按 writeCtx 决定是否等待远端确认。
+func (t *terminalImpl) writeInput(ctx context.Context, chars string, writeCtx context.Context) (int, error) {
 	// 1. 非交互命令返回 ErrInputUnavailable，已结束命令返回 ErrTerminalFinished。
 	if !t.request.Interactive {
 		return 0, ErrInputUnavailable
@@ -452,6 +502,7 @@ func (t *terminalImpl) WriteInput(ctx context.Context, chars string) (int, error
 	inputWritten := make(chan terminalInputWritten, 1)
 	select {
 	case t.terminalWrites <- terminalInputWrite{
+		ctx:     writeCtx,
 		data:    []byte(chars),
 		written: inputWritten,
 	}:
@@ -560,6 +611,17 @@ func (t *terminalImpl) readOutput(cursor uint64) (TerminalOutput, error) {
 		HasMore:    hasMore,
 		Truncated:  truncated,
 	}, nil
+}
+
+// getCommandInfo 附上读取此刻的断线提示，不改动进程的退出状态。
+func (t *terminalImpl) getCommandInfo(info TerminalInfo) TerminalInfo {
+	// 1. 进程公布启动结果后读取底层连接状态。
+	if info.Status == TerminalStatusRunning && t.isStartSucceeded() {
+		if notice, startup := workspace.GetEnvdProcessNotices(t.process); notice != "" {
+			info.Status, info.Notice, info.StartupNotice = TerminalStatusDisconnected, notice, startup
+		}
+	}
+	return info
 }
 
 // wakeTerminalFinished 向管理器的创建者发一次命令结束的唤醒；没有配置通道或通道已有未处理的唤醒时跳过。

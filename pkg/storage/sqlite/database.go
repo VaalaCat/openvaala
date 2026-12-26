@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/storage"
@@ -86,11 +88,7 @@ func OpenDatabase(opt *DatabaseOpt) (Database, error) {
 	if opt.IsInMemory {
 		dsn = "file:" + uuid.NewString() + "?mode=memory&_pragma=foreign_keys(1)" + busyTimeoutPragma
 	} else {
-		fileURL := (&url.URL{
-			Scheme: "file",
-			Path:   filepath.Clean(opt.Path),
-		}).String()
-		dsn = fileURL +
+		dsn = DatabaseFileURL(opt.Path) +
 			"?_pragma=foreign_keys(1)" +
 			"&_pragma=journal_mode(WAL)" +
 			"&_pragma=synchronous(FULL)" +
@@ -148,6 +146,26 @@ func OpenDatabase(opt *DatabaseOpt) (Database, error) {
 		},
 		logs: &logStorageImpl{db: db},
 	}, nil
+}
+
+// DatabaseFileURL 返回落盘 SQLite 数据库的文件 URI，不含连接参数。
+func DatabaseFileURL(path string) string {
+	// 1. 依宿主路径规则清理，再编码为 SQLite 接受的 URI。
+	return databaseFileURL(filepath.Clean(path), runtime.GOOS == "windows")
+}
+
+func databaseFileURL(path string, windows bool) string {
+	// 1. UNC 的服务器名留在路径内，SQLite 不接受非本地主机名作为 authority。
+	if windows {
+		path = strings.ReplaceAll(path, `\`, "/")
+		if len(path) >= 3 && path[1:3] == ":/" {
+			path = "/" + path
+		}
+		if !strings.HasPrefix(path, "/") {
+			return "file:" + (&url.URL{Path: path}).EscapedPath()
+		}
+	}
+	return (&url.URL{Scheme: "file", Path: path}).String()
 }
 
 // Record 返回本数据库的记录存储。

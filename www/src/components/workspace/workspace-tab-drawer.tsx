@@ -8,6 +8,7 @@ import {
   WorkspaceTabTitle,
 } from "@/components/workspace/workspace-tab-label"
 import { BrowserEntry } from "./browser-panel"
+import { RemoteDesktopEntry } from "./remote-desktop-panel"
 import { Button } from "@/components/ui/button"
 import {
   Drawer,
@@ -16,6 +17,10 @@ import {
   DrawerTitle,
 } from "@/components/ui/drawer"
 import { useIsTerminalRunning } from "@/hooks/use-terminal-running"
+import {
+  useFileDefaultExecutor,
+  useWorkspaceActionExecutors,
+} from "@/hooks/use-work-location"
 import type { TabWorkspace } from "@/lib/workspace/tab-workspace"
 
 // 窄屏的标签页列表：从底部拉起，按区域顺序列出全部标签页，当前那一个打勾；
@@ -32,7 +37,12 @@ export function WorkspaceTabDrawer({
   const { t } = useTranslation()
   const tabs = useStore(workspace.$tabs)
   const selectedTabID = useStore(workspace.$selectedTabID)
+  const defaultExecutorID = useFileDefaultExecutor(workspace.conversationID)
+  const browserTitles = useStore(workspace.$browserTitles)
   const isTerminalRunning = useIsTerminalRunning(workspace, selectedTabID)
+  const { executors, retry } = useWorkspaceActionExecutors(
+    workspace.conversationID
+  )
   return (
     <Drawer open={open} onOpenChange={onOpenChange}>
       <DrawerContent className="text-body [--drawer-content-max-height:85svh]">
@@ -44,12 +54,18 @@ export function WorkspaceTabDrawer({
             const tab = tabs[tabID]
             if (!tab) return null
             const isSelected = tabID === selectedTabID
+            const suffix = workspace.getTabExecutorSuffix(
+              tabID,
+              defaultExecutorID
+            )
+            const name = workspace.getTabTitle(tabID) + suffix
             return (
               <li key={tabID} className="flex items-center pr-2">
                 <Button
                   variant="ghost"
                   className="selection-value h-10 min-w-0 flex-1 justify-start gap-2 px-4 text-ui"
                   aria-current={isSelected ? "true" : undefined}
+                  aria-label={name}
                   onClick={() => {
                     workspace.selectTab(tabID)
                     onOpenChange(false)
@@ -57,9 +73,12 @@ export function WorkspaceTabDrawer({
                 >
                   <CheckIcon className={isSelected ? undefined : "invisible"} />
                   <WorkspaceTabIcon workspace={workspace} tabID={tabID} />
-                  <span className="truncate">
-                    <WorkspaceTabTitle workspace={workspace} tabID={tabID} />
-                  </span>
+                  <WorkspaceTabTitle
+                    workspace={workspace}
+                    tabID={tabID}
+                    suffix={suffix}
+                    browserTitle={browserTitles[tabID] || undefined}
+                  />
                 </Button>
                 {workspace.isTabClosable(tabID) && (
                   <Button
@@ -67,7 +86,7 @@ export function WorkspaceTabDrawer({
                     size="icon"
                     className="size-10 shrink-0"
                     aria-label={t("workspace.tabs.close", {
-                      name: workspace.getTabTitle(tabID),
+                      name,
                     })}
                     onClick={() => void workspace.closeTab(tabID)}
                   >
@@ -81,19 +100,31 @@ export function WorkspaceTabDrawer({
             )
           })}
         </ul>
-        <DrawerFooter className="flex-row flex-wrap border-t pt-4 [&>button]:min-h-10">
-          <Button
-            variant="outline"
-            className="flex-1 text-ui"
-            onClick={() => {
-              void workspace.openTerminal()
-              onOpenChange(false)
-            }}
-          >
-            <TerminalIcon data-icon="inline-start" />
-            {t("workspace.newTerminal")}
-          </Button>
-          <BrowserEntry
+        <DrawerFooter className="flex-row flex-wrap border-t pt-4 [&>button]:min-h-10 [&>button]:gap-icon-label">
+          {(!executors || executors.terminal) && (
+            <Button
+              variant="outline"
+              className="flex-1 text-ui"
+              disabled={!executors?.terminal && !retry}
+              onClick={() => {
+                if (retry) return retry()
+                void workspace.openTerminal()
+                onOpenChange(false)
+              }}
+            >
+              <TerminalIcon data-icon="inline-start" />
+              {t("workspace.terminal.screen")}
+            </Button>
+          )}
+          {(!executors || executors.browser) && (
+            <BrowserEntry
+              workspace={workspace}
+              executorID={executors?.browser}
+              retry={retry}
+              onOpened={() => onOpenChange(false)}
+            />
+          )}
+          <RemoteDesktopEntry
             workspace={workspace}
             onOpened={() => onOpenChange(false)}
           />

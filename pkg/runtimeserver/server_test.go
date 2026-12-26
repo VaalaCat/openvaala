@@ -202,6 +202,59 @@ func TestRuntimeServerAuth(t *testing.T) {
 	}
 }
 
+// TestExecutorRequestCancellation 验证关闭连接时取消等候中的 Executor 操作。
+func TestExecutorRequestCancellation(t *testing.T) {
+	blocked := &blockedFileRuntime{started: make(chan string, 2), finished: make(chan error, 2)}
+	h := startTestServer(t, func(opt *runtimeserver.RuntimeServerOpt) {
+		blocked.Runtime = opt.Runtime
+		opt.Runtime = blocked
+	})
+	client := h.dial(t)
+	client.initialize(t)
+	client.sendRaw(t, `{"id":10,"method":"file/list","params":{}}`)
+	client.sendRaw(t, `{"id":11,"method":"git/status","params":{}}`)
+	for range 2 {
+		select {
+		case <-blocked.started:
+		case <-time.After(time.Second):
+			t.Fatal("executor requests did not both start")
+		}
+	}
+	_ = client.conn.CloseNow()
+	for range 2 {
+		select {
+		case err := <-blocked.finished:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("executor request finished with %v instead of cancellation", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("executor request still waiting after the connection closed")
+		}
+	}
+}
+
+type blockedFileRuntime struct {
+	runtime.Runtime
+	started  chan string
+	finished chan error
+}
+
+func (r *blockedFileRuntime) ListFiles(ctx context.Context, _ *runtime.ListFilesParams) (*runtime.ListFilesResult, error) {
+	return nil, r.waitForDisconnect(ctx, "file/list")
+}
+
+func (r *blockedFileRuntime) GetGitStatus(ctx context.Context, _ *runtime.GitStatusParams) (*runtime.GitStatusResult, error) {
+	return nil, r.waitForDisconnect(ctx, "git/status")
+}
+
+// waitForDisconnect 模拟一个只能由连接取消来唤醒的工作区操作。
+func (r *blockedFileRuntime) waitForDisconnect(ctx context.Context, method string) error {
+	r.started <- method
+	<-ctx.Done()
+	r.finished <- ctx.Err()
+	return ctx.Err()
+}
+
 // TestScopedRuntimeConnection 检查会话 Token 握手、后代授权和操作者路由。
 func TestScopedRuntimeConnection(t *testing.T) {
 	h := startTestServer(t)
@@ -860,9 +913,9 @@ type serverStore struct {
 // openServerStore 创建服务测试使用的记录库、日志和 DAO。
 func openServerStore(t *testing.T) *serverStore {
 	t.Helper()
-	// 1. 创建临时 sqlite 库并登记关闭。
+	// 1. 创建独立的内存 SQLite 记录库并登记关闭。
 	root := t.TempDir()
-	database, err := storagesqlite.OpenDatabase(storagesqlite.NewDatabaseOpt(filepath.Join(root, "records.db"), dao.RecordNamespaces()...))
+	database, err := storagesqlite.OpenDatabase(storagesqlite.NewMemoryDatabaseOpt(dao.RecordNamespaces()...))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -988,10 +1041,11 @@ type testConfiguration struct {
 	defaultModel defs.ModelRef
 	defaults     defs.ModelDefaults
 	// agents、models 是写方法和 Reload 返回的定义。
-	agents    []*agent.AgentDefinition
-	models    []*defs.ModelDefinition
-	executors []defs.ExecutorConfig
-	sshHosts  []defs.SSHConfigHost
+	agents       []*agent.AgentDefinition
+	models       []*defs.ModelDefinition
+	executors    []defs.ExecutorConfig
+	localDesktop *defs.DesktopConfig
+	sshHosts     []defs.SSHConfigHost
 	// err 非 nil 时全部方法只返回它。
 	err   error
 	calls testCalls
@@ -1064,6 +1118,18 @@ func (c *testConfiguration) ListExecutorConfigs(context.Context) ([]defs.Executo
 		return nil, c.err
 	}
 	return c.executors, nil
+}
+
+func (c *testConfiguration) GetLocalDesktop(context.Context) (*defs.DesktopConfig, error) {
+	return c.localDesktop, c.err
+}
+
+func (c *testConfiguration) SetLocalDesktop(_ context.Context, desktop *defs.DesktopConfig) (*runtime.Definitions, error) {
+	c.calls.record("SetLocalDesktop", desktop)
+	if c.err == nil {
+		c.localDesktop = desktop
+	}
+	return c.getDefinitions()
 }
 
 // SetExecutor 记录 Executor 写入并返回预设定义。

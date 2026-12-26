@@ -159,7 +159,7 @@ func normalizeACPToolCall(call *protocolToolCall, status sdk.ToolCallStatus, ima
 		output = call.content
 	}
 
-	// 2. 核对前缀后的内置工具名，保留原有参数和结果。
+	// 2. 核对前缀后的内置工具名，从匹配的 OpenVaala MCP 信封中取出参数对象。
 	for _, name := range []string{call.name, call.title} {
 		name = strings.TrimPrefix(name, "Run ")
 		for _, prefix := range []string{"mcp__openvaala__", "mcp_openvaala_", "openvaala/", "openvaala:", "MCP Tool "} {
@@ -176,6 +176,12 @@ func normalizeACPToolCall(call *protocolToolCall, status sdk.ToolCallStatus, ima
 				"send_world_message", "list_world_peers", "get_world_message", "inspect_world_peer", "read_world_conversation", "interrupt_world_session",
 				"terminal_list", "terminal_open", "terminal_close", "terminal_send_keys", "terminal_capture",
 				"list_skills", "search_skills", "get_skill":
+				envelope, _ := call.input.(map[string]any)
+				if envelope["ServerName"] == "openvaala" && envelope["ToolName"] == toolName {
+					if arguments, ok := envelope["Arguments"].(map[string]any); ok {
+						return toolName, arguments, output
+					}
+				}
 				return toolName, call.input, output
 			}
 		}
@@ -461,25 +467,19 @@ func parseSearchCursor(cursor string) (string, int, error) {
 	return pos.Cursor, pos.Skip, nil
 }
 
-// restoreUserBlocks 在一条消息内按 URI 出现顺序配对标签和资源，保留未识别的原文。
-func restoreUserBlocks(blocks []sdk.ContentBlock) []*defs.Content {
-	// 1. 记录同 URI 的资源位置；消息内的引用可能先于资源到达。
-	resources := map[string][]int{}
-	used := make([]bool, len(blocks))
-	for i, b := range blocks {
-		if b.Resource != nil && b.Resource.Resource.TextResourceContents != nil {
-			uri := b.Resource.Resource.TextResourceContents.Uri
-			resources[uri] = append(resources[uri], i)
-		}
-	}
+// collectReplayUserBlocks 合并连续原始文本，记录图片与资源的位置。
+func collectReplayUserBlocks(blocks []sdk.ContentBlock) ([]*defs.Content, map[*defs.Content]*sdk.TextResourceContents) {
+	// 1. 保留连续文本的段落边界，并标记转为显示文本的资源。
 	var result []*defs.Content
-	var resourceParts []int
-	appendText := func(text string) {
-		if text != "" {
-			result = append(result, &defs.Content{Kind: defs.ContentText, Text: &defs.TextContent{Text: text}})
+	var resourceTexts map[*defs.Content]*sdk.TextResourceContents
+	appendResourceText := func(text string, resource *sdk.TextResourceContents) {
+		part := &defs.Content{Kind: defs.ContentText, Text: &defs.TextContent{Text: text}}
+		result = append(result, part)
+		if resourceTexts == nil {
+			resourceTexts = make(map[*defs.Content]*sdk.TextResourceContents)
 		}
+		resourceTexts[part] = resource
 	}
-	// 2. 合并连续文本分片，逐个还原完整的引用；图片、普通资源保留在原位置。
 	for i := 0; i < len(blocks); i++ {
 		b := blocks[i]
 		switch {
@@ -490,58 +490,111 @@ func restoreUserBlocks(blocks []sdk.ContentBlock) []*defs.Content {
 				i++
 				joined.WriteString(blocks[i].Text.Text)
 			}
-			body := joined.String()
-			for {
-				at := strings.Index(body, "<reference>\n")
-				closing := "\n</reference>"
-				if legacy := strings.Index(body, "<reference "); legacy >= 0 && (at < 0 || legacy < at) {
-					at, closing = legacy, "</reference>"
-				}
-				if at < 0 {
-					appendText(body)
-					break
-				}
-				appendText(body[:at])
-				body = body[at:]
-				end := strings.Index(body, closing)
-				r := new(defs.ReferenceContent)
-				if end < 0 || !r.FromACP(body[:end+len(closing)], nil) {
-					// 未闭合的引用保留为正文，从下一个引用重新读取。
-					next := strings.Index(body[1:], "<reference")
-					if next < 0 {
-						appendText(body)
-						break
-					}
-					appendText(body[:next+1])
-					body = body[next+1:]
-					continue
-				}
-				body = body[end+len(closing):]
-				if q := resources[r.Source.URI]; r.Source.Kind == "file" && len(q) > 0 {
-					index := q[0]
-					r.Excerpt = blocks[index].Resource.Resource.TextResourceContents.Text
-					resources[r.Source.URI] = q[1:]
-					used[index] = true
-				}
-				result = append(result, &defs.Content{Kind: defs.ContentReference, Reference: r})
+			if joined.Len() > 0 {
+				result = append(result, &defs.Content{Kind: defs.ContentText, Text: &defs.TextContent{Text: joined.String()}})
 			}
 		case b.Image != nil:
 			result = append(result, &defs.Content{Kind: defs.ContentImage, Image: &defs.ImageContent{DataURL: "data:" + b.Image.MimeType + ";base64," + b.Image.Data}})
 		case b.Resource != nil && b.Resource.Resource.TextResourceContents != nil:
-			resourceParts = append(resourceParts, len(result), i)
 			v := b.Resource.Resource.TextResourceContents
-			appendText(v.Uri + "\n" + v.Text)
+			appendResourceText(v.Uri+"\n"+v.Text, v)
 		case b.ResourceLink != nil:
-			appendText(b.ResourceLink.Name + "\n" + b.ResourceLink.Uri)
+			appendResourceText(b.ResourceLink.Name+"\n"+b.ResourceLink.Uri, nil)
 		}
 	}
-	// 3. 删除已作为引用摘录消费的资源，其他块保持原序。
-	for i := 0; i < len(resourceParts); i += 2 {
-		if used[resourceParts[i+1]] {
-			result[resourceParts[i]] = nil
+	return result, resourceTexts
+}
+
+// restoreReplayReferences 还原用户片段中的引用并配对本批输入中的资源摘录。
+func restoreReplayReferences(items []*defs.Item, resourceTexts map[*defs.Content]*sdk.TextResourceContents) []*defs.Item {
+	// 1. 按原序收集同 URI 的资源，并记录待还原的用户消息。
+	resources := make(map[string][]*defs.Content)
+	var userMessages []*defs.Message
+	for _, item := range items {
+		if message := item.Message; message != nil && message.From.Kind == defs.IdentityUser {
+			userMessages = append(userMessages, message)
+			for _, part := range message.Content {
+				if resource := resourceTexts[part]; resource != nil {
+					resources[resource.Uri] = append(resources[resource.Uri], part)
+				}
+			}
 		}
 	}
-	return slices.DeleteFunc(result, func(c *defs.Content) bool { return c == nil })
+
+	// 2. 逐个还原用户文本中的引用；其他内容留在原位。
+	usedResources := make(map[*defs.Content]bool)
+	for _, message := range userMessages {
+		var parts []*defs.Content
+		for _, part := range message.Content {
+			_, isResource := resourceTexts[part]
+			if part.Text == nil || isResource || !strings.Contains(part.Text.Text, "<reference") {
+				parts = append(parts, part)
+				continue
+			}
+			start := len(parts)
+			parts = appendReplayReferences(parts, part.Text.Text)
+			for _, parsed := range parts[start:] {
+				if reference := parsed.Reference; reference != nil && reference.Source.Kind == "file" {
+					uri := reference.Source.URI
+					if pending := resources[uri]; len(pending) > 0 {
+						resourcePart := pending[0]
+						reference.Excerpt = resourceTexts[resourcePart].Text
+						resources[uri] = pending[1:]
+						usedResources[resourcePart] = true
+					}
+				}
+			}
+		}
+		message.Content = parts
+	}
+
+	// 3. 删除已配对的资源及其留下的空用户消息。
+	if len(usedResources) == 0 {
+		return items
+	}
+	for _, message := range userMessages {
+		message.Content = slices.DeleteFunc(message.Content, func(part *defs.Content) bool { return usedResources[part] })
+	}
+	return slices.DeleteFunc(items, func(item *defs.Item) bool {
+		return item.Message != nil && item.Message.From.Kind == defs.IdentityUser && len(item.Message.Content) == 0
+	})
+}
+
+// appendReplayReferences 将单段用户正文拆成文本和引用。
+func appendReplayReferences(parts []*defs.Content, body string) []*defs.Content {
+	// 1. 依次还原完整的引用；未识别或未闭合的引用保留为正文。
+	appendText := func(text string) {
+		if text != "" {
+			parts = append(parts, &defs.Content{Kind: defs.ContentText, Text: &defs.TextContent{Text: text}})
+		}
+	}
+	for {
+		at := strings.Index(body, "<reference>\n")
+		closing := "\n</reference>"
+		if legacy := strings.Index(body, "<reference "); legacy >= 0 && (at < 0 || legacy < at) {
+			at, closing = legacy, "</reference>"
+		}
+		if at < 0 {
+			appendText(body)
+			return parts
+		}
+		appendText(body[:at])
+		body = body[at:]
+		end := strings.Index(body, closing)
+		reference := new(defs.ReferenceContent)
+		if end < 0 || !reference.FromACP(body[:end+len(closing)], nil) {
+			next := strings.Index(body[1:], "<reference")
+			if next < 0 {
+				appendText(body)
+				return parts
+			}
+			appendText(body[:next+1])
+			body = body[next+1:]
+			continue
+		}
+		body = body[end+len(closing):]
+		parts = append(parts, &defs.Content{Kind: defs.ContentReference, Reference: reference})
+	}
 }
 
 // attachmentBlock 保留文本块边界，后端可把相邻分片拼为一条用户消息。
@@ -583,52 +636,167 @@ func restoreUserContent(parts []*defs.Content) []*defs.Content {
 	return suffix
 }
 
-// restoreReplayInputs 只还原完全由协作块组成的消息或独立的系统提示。
-func restoreReplayInputs(parts []*defs.Content) []*defs.Item {
-	// 1. 带附件或其他内容的消息仍由用户持有。
-	if len(parts) != 1 || parts[0].Text == nil {
-		return nil
-	}
-	text := parts[0].Text.Text
-	if item := prompt.ParseSystemInfo(text); item != nil {
-		return []*defs.Item{item}
+// restoreReplayInputs 按顺序还原回放中的用户内容、协作消息和独立系统提示。
+func restoreReplayInputs(parts []*defs.Content, resourceTexts map[*defs.Content]*sdk.TextResourceContents) []*defs.Item {
+	// 1. 整条输入是系统提示时，沿用独立事件的还原方式。
+	if len(parts) == 1 && parts[0].Text != nil {
+		if _, isResource := resourceTexts[parts[0]]; !isResource {
+			if item := prompt.ParseSystemInfo(parts[0].Text.Text); item != nil {
+				return []*defs.Item{item}
+			}
+		}
 	}
 
-	// 2. 整条文本都能还原时才交付协作来信。
+	// 2. 按出现顺序还原协作块，并合并相邻的用户内容。
 	var items []*defs.Item
-	for {
-		var closingTag string
-		switch {
-		case strings.HasPrefix(text, "<openvaala-agent-message>\n"):
-			closingTag = "</openvaala-agent-message>"
-		case strings.HasPrefix(text, "<openvaala-subagent-notification>\n"):
-			closingTag = "</openvaala-subagent-notification>"
-		default:
-			return nil
+	var userContent []*defs.Content
+	flushUser := func() {
+		if len(userContent) > 0 {
+			items = append(items, &defs.Item{Kind: defs.ItemMessage, Message: &defs.Message{
+				From: &defs.Address{Kind: defs.IdentityUser}, Content: userContent,
+			}})
+			userContent = nil
 		}
-		body, rest, closed := strings.Cut(text, closingTag)
-		if !closed {
-			return nil
+	}
+	var fence string
+	for _, part := range parts {
+		_, isResource := resourceTexts[part]
+		if part.Text == nil || isResource {
+			userContent = append(userContent, part)
+			continue
 		}
-		block := body + closingTag
+		text := part.Text.Text
+		userTextStart, paragraphStart := 0, true
+		for offset := 0; offset < len(text); {
+			line, nextLine, _ := strings.Cut(text[offset:], "\n")
+			fence = updateReplayFence(fence, line)
+			// 跳过连续引用的正文，闭标签后同行的内容仍不算新段落。
+			for rest, referenceLine := text[offset:], line; fence == "" && strings.HasSuffix(referenceLine, "<reference>"); {
+				referenceStart := len(referenceLine) - len("<reference>")
+				_, afterReference, closed := strings.Cut(rest[referenceStart:], "\n</reference>")
+				if !closed {
+					break
+				}
+				rest = afterReference
+				referenceLine, nextLine, _ = strings.Cut(rest, "\n")
+			}
+			if fence == "" && paragraphStart {
+				if item, end := parseReplayCollaboration(text[offset:], line); item != nil {
+					body := strings.TrimSuffix(text[userTextStart:offset], "\n\n")
+					if strings.TrimSpace(body) != "" {
+						userContent = append(userContent, &defs.Content{Kind: defs.ContentText, Text: &defs.TextContent{Text: body}})
+					}
+					flushUser()
+					items = append(items, item)
+					offset += end
+					if strings.HasPrefix(text[offset:], "\n\n") {
+						offset += 2
+					}
+					userTextStart = offset
+					continue
+				}
+			}
+			paragraphStart = strings.TrimSpace(line) == ""
+			offset = len(text) - len(nextLine)
+		}
+		if body := text[userTextStart:]; strings.TrimSpace(body) != "" {
+			part.Text.Text = body
+			userContent = append(userContent, part)
+		}
+	}
+
+	flushUser()
+
+	// 3. 还原用户引用，消费资源摘录后将尾部附件归入前一条用户消息。
+	items = restoreReplayReferences(items, resourceTexts)
+	if len(items) < 2 {
+		return items
+	}
+	lastMessage := items[len(items)-1].Message
+	if lastMessage.From.Kind != defs.IdentityUser || slices.ContainsFunc(lastMessage.Content, func(part *defs.Content) bool {
+		return part.Image == nil && part.File == nil
+	}) {
+		return items
+	}
+	for _, item := range slices.Backward(items[:len(items)-1]) {
+		if item.Message.From.Kind == defs.IdentityUser {
+			item.Message.Content = append(item.Message.Content, lastMessage.Content...)
+			return items[:len(items)-1]
+		}
+	}
+	return items
+}
+
+// updateReplayFence 按当前行打开、保留或关闭 Markdown 围栏。
+func updateReplayFence(fence, line string) string {
+	// 1. 识别缩进至多三个空格的反引号或波浪号围栏。
+	trimmed := strings.TrimLeft(line, " ")
+	if len(line)-len(trimmed) > 3 || !(strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~")) {
+		return fence
+	}
+	tail := strings.TrimLeft(trimmed, trimmed[:1])
+	marker := trimmed[:len(trimmed)-len(tail)]
+	// 2. 关闭围栏时要求同一种标记、至少同样长，标记后只能有空白。
+	if fence == "" && (marker[0] == '~' || !strings.Contains(tail, "`")) {
+		return marker
+	}
+	if fence != "" && strings.HasPrefix(marker, fence) && strings.TrimSpace(tail) == "" {
+		return ""
+	}
+	return fence
+}
+
+// isReplayCollaborationOpening 这一行是已知协作块的开标签吗？
+func isReplayCollaborationOpening(line string) bool {
+	// 1. 比对独立一行的协作标签。
+	return line == "<openvaala-agent-message>" || line == "<openvaala-subagent-notification>"
+}
+
+// parseReplayCollaboration 还原一段通过字段校验的协作消息。
+func parseReplayCollaboration(text, openingLine string) (*defs.Item, int) {
+	// 1. 匹配协作标签及其第一个未转义的闭标签。
+	if !isReplayCollaborationOpening(openingLine) {
+		return nil, 0
+	}
+	closingTag := "</" + openingLine[1:]
+	bodyBeforeClosing, tail, closed := strings.Cut(text, closingTag)
+	if !closed || tail != "" && tail != "\n" && !strings.HasPrefix(tail, "\n\n") {
+		return nil, 0
+	}
+
+	// 2. 检查同名顶层开标签是否都有对应的转义闭标签。
+	escapedClosingTag := `<\/` + openingLine[1:]
+	var nestedOpenings int
+	var fence string
+	paragraphStart := false
+	for line := range strings.SplitSeq(bodyBeforeClosing, "\n") {
+		fence = updateReplayFence(fence, line)
+		if fence == "" {
+			if paragraphStart && line == openingLine {
+				nestedOpenings++
+			} else if nestedOpenings > 0 && strings.Contains(line, escapedClosingTag) {
+				nestedOpenings--
+			}
+		}
+		paragraphStart = strings.TrimSpace(line) == ""
+	}
+	if nestedOpenings != 0 {
+		return nil, 0
+	}
+	end := len(text) - len(tail)
+	block := text[:end]
+
+	// 3. 还原已通过字段校验的发送方、通知和正文。
+	if openingLine == "<openvaala-subagent-notification>" {
 		if sender, notification, body, ok := prompt.ParseSubagentNotification(block); ok {
 			item := replayAgentMessage(sender, defs.AgentSender{Relation: defs.AgentRelationChild}, body)
 			item.Message.SubagentNotification = &notification
-			items = append(items, item)
-		} else if sender, agentSender, body, ok := prompt.ParseAgentMessage(block); ok {
-			items = append(items, replayAgentMessage(sender, agentSender, body))
-		} else {
-			return nil
+			return item, end
 		}
-		if rest == "" {
-			return items
-		}
-		var separated bool
-		text, separated = strings.CutPrefix(rest, "\n\n")
-		if !separated {
-			return nil
-		}
+	} else if sender, agentSender, body, ok := prompt.ParseAgentMessage(block); ok {
+		return replayAgentMessage(sender, agentSender, body), end
 	}
+	return nil, 0
 }
 
 // replayAgentMessage 组装已恢复发送方的 Agent 来信。

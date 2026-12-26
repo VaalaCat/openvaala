@@ -74,6 +74,10 @@ volumes:
 
 执行 `docker compose exec openvaala cat /data/runtime-server.yaml` 查看运行时 Token，代入 `http://127.0.0.1:8790/web/v1/#token=<token>` 后打开。重建容器时复用原卷即可保留 Token 和对话。
 
+### 从容器连接桌面
+
+镜像里只有 `openvaala`，没有桌面服务和图形环境。要打开「桌面」，可以用另一个 Linux 或 macOS 主机做 [SSH Executor](computer-use.md#desktop-panel)，在目标机器上装 `openvaala-envd`；也可以填写容器能访问的 VNC 地址。`127.0.0.1` 在容器里指容器自己，不是宿主机。Alpine 不支持运行 `openvaala-envd`，请用 VNC 或另一台机器。
+
 ## 用 Caddy 提供 HTTPS
 
 将域名解析到宿主机，在宿主机运行 Caddy。公开 relay 和域控制面可使用以下 Caddyfile：

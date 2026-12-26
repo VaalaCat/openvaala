@@ -29,6 +29,19 @@ import (
 
 const testSourcePath = "/etc/openvaala/hooks/test.yaml"
 
+// TestHooksWithoutDefinitions 检查没有配置 hook 的对话可以处理事件。
+func TestHooksWithoutDefinitions(t *testing.T) {
+	for _, name := range []defs.HookEventName{defs.HookEventName("SessionStart"), defs.HookEventName("UserPromptSubmit")} {
+		t.Run(string(name), func(t *testing.T) {
+			request := &hook.HookEventRequest{Event: &hook.HookEvent{Name: name}}
+			outcome := hook.NewHooks(hook.NewHooksOpt(nil)).RunEvent(t.Context(), request, nil)
+			if outcome.IsBlocked || outcome.IsTurnStopped || len(outcome.SavedRuns) != 0 {
+				t.Fatalf("without configured hooks: %+v", outcome)
+			}
+		})
+	}
+}
+
 var (
 	rootSession = defs.Session{
 		ID:             "session-root",

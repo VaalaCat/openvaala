@@ -29,6 +29,8 @@ func TestProtocolNotificationNames(t *testing.T) {
 				"hook/started", "hook/completed",
 				"clientMCP/connect", "clientMCP/message", "clientMCP/disconnect",
 				"browser/event", "browser/closed",
+				"desktop/closed",
+				"executor/statusUpdated",
 				"terminal/output", "terminal/exited", "terminal/listChanged", "terminal/listClosed",
 				"world/messageUpdated", "world/messageUpdatedClosed",
 			},

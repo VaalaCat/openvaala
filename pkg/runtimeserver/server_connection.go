@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/VaalaCat/openvaala/internal/desktopwire"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/conversation"
@@ -53,10 +55,13 @@ type serverConnection struct {
 	subscriptions syncmap.SyncMap[subscriptionKey, *connectionSubscription]
 	// connectionCtx 是 Run 的 ctx，即连接的生命周期；转发给客户端的 MCP 消息没有调用方 ctx，用它发送，连接结束时发送立即返回。
 	// 由 Run 在启动任何任务之前设置，之后只读。
-	connectionCtx context.Context
-	connectionID  string
-	// clientExecutors 记录本连接在每个对话登记的 Executor ID。只由请求主循环读写，Run 在主循环结束后注销登记。
-	clientExecutors map[defs.ConversationID]string
+	connectionCtx    context.Context
+	cancelConnection context.CancelCauseFunc
+	connectionID     string
+	// clientExecutors 记录本连接在每个对话登记的 Executor ID。各对话的请求在同一队列，Run 等请求退出后注销。
+	clientExecutors syncmap.SyncMap[defs.ConversationID, string]
+	// requestTails 保存每个排队键的最后一个请求完成信号。
+	requestTails syncmap.SyncMap[requestOrderKey, chan struct{}]
 	// clientMCPStreams 是还没结束的转发流：stream_id 对应所属 server 的转发传输，客户端发来的消息按它分发；
 	// 流由 clientMCPSender 在连接和断开时登记与移除，客户端发来 clientMCP/closed 或连接结束时也移除。
 	clientMCPStreams syncmap.SyncMap[string, mcpclient.RelayTransport]
@@ -65,8 +70,11 @@ type serverConnection struct {
 	terminalAttachments syncmap.SyncMap[string, *terminalAttachment]
 	// browserAttachments 按接入 ID 保存本连接的浏览器串流。
 	browserAttachments syncmap.SyncMap[string, *browserAttachment]
-	// nextBrowserStreamID 由请求主循环为每次成功接入递增。
-	nextBrowserStreamID uint32
+	// desktopStreams 按流号登记本连接的桌面接入。
+	desktopStreams syncmap.SyncMap[uint32, *desktopStream]
+	desktopPreview atomic.Pointer[desktopwire.PreviewConnection]
+	// nextStreamID 由请求主循环为每次浏览器或桌面接入递增。
+	nextStreamID uint32
 	// tasks 是读任务、writer、各订阅转发任务与终端接入转发任务；Run 返回前等待。
 	tasks sync.WaitGroup
 }
@@ -107,16 +115,16 @@ func newServerConnection(conn RuntimeMessageConn, server *runtimeServerImpl, cal
 			make(chan outgoingFrame, 4),
 		},
 
-		connectionID:    uuid.NewString(),
-		clientExecutors: make(map[defs.ConversationID]string),
+		connectionID: uuid.NewString(),
 	}
 }
 
 // Run 运行连接的读写和请求处理，返回连接结束的原因。
 func (c *serverConnection) Run(ctx context.Context) (closeReason error) {
-	// 1. 创建带结束原因的连接上下文；退出时（含 panic）依次以结束原因取消连接、移除客户端 MCP 并等待后台任务。
+	// 1. 创建带结束原因的连接上下文；退出时取消连接，等请求与转发收尾，再注销客户端执行环境。
 	ctx, cancel := context.WithCancelCause(ctx)
 	c.connectionCtx = ctx
+	c.cancelConnection = cancel
 	defer func() {
 		cancel(closeReason)
 		c.browserAttachments.Range(func(id string, a *browserAttachment) bool {
@@ -124,8 +132,13 @@ func (c *serverConnection) Run(ctx context.Context) (closeReason error) {
 			_ = a.stream.Close()
 			return true
 		})
-		c.releaseClientExecutors(ctx)
+		c.desktopStreams.Range(func(id uint32, stream *desktopStream) bool {
+			c.desktopStreams.Delete(id)
+			c.server.desktopStreams.Delete(stream.desktopID)
+			return true
+		})
 		c.tasks.Wait()
+		c.releaseClientExecutors(ctx)
 	}()
 	// 2. 启动写出和读帧任务；返回第一个使连接结束的原因。
 	c.tasks.Go(func() {
@@ -166,12 +179,30 @@ func (c *serverConnection) handleRequest(ctx context.Context, frames <-chan rece
 			}
 			return nil
 		}
-		if response != nil && !c.send(ctx, response) {
-			return context.Cause(ctx)
+		var written chan struct{}
+		if response != nil {
+			if frame.request.Method == "desktop/attach" || frame.request.Method == "desktop/join" {
+				written = make(chan struct{})
+			}
+			select {
+			case c.outgoingByPriority[0] <- outgoingFrame{message: response, written: written}:
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			}
 		}
-		// 2. 启动本次登记的任务，清空登记后处理下一帧。
+		// 2. 桌面任务等回复写出再开始；请求循环继续读取。
 		for _, task := range c.tasksAfterResponse {
-			c.tasks.Go(task)
+			if written == nil {
+				c.tasks.Go(task)
+				continue
+			}
+			c.tasks.Go(func() {
+				select {
+				case <-written:
+					task()
+				case <-ctx.Done():
+				}
+			})
 		}
 		c.tasksAfterResponse = nil
 	}
@@ -191,7 +222,22 @@ func (c *serverConnection) readFrames(ctx context.Context, frames chan<- receive
 			return fmt.Errorf("read frame: %w", err)
 		}
 		lastReceivedAt = time.Now()
-		// 2. 已鉴权连接的心跳直接进入写队列，不占用业务请求循环。
+		// 2. 桌面段直接投递；非法段和未知流不进入 JSON 解析。
+		if len(payload) != 0 && payload[0] == runtimeprotocol.MuxVersion {
+			frame, err := runtimeprotocol.DecodeMuxFrame(payload)
+			if err == nil && frame.Kind == runtimeprotocol.StreamKindDesktop && frame.StreamID != 0 &&
+				len(frame.Payload) > 0 && len(frame.Payload) <= runtimeprotocol.MaxDesktopStreamPayload {
+				if stream, ok := c.desktopStreams.Load(frame.StreamID); ok {
+					stream.deliver(frame.Payload)
+				}
+			} else if err == nil && frame.Kind == runtimeprotocol.StreamKindDesktopPreview && frame.StreamID == 1 && len(frame.Payload) == 0 {
+				if preview := c.desktopPreview.Load(); preview != nil {
+					preview.Acknowledge()
+				}
+			}
+			continue
+		}
+		// 3. 已鉴权连接的心跳直接进入写队列，不占用业务请求循环。
 		var frame receivedFrame
 		frame.decodeErr = json.Unmarshal(payload, &frame.request)
 		if frame.decodeErr == nil && frame.request.Method == runtimeprotocol.PingMethod {
@@ -200,7 +246,7 @@ func (c *serverConnection) readFrames(ctx context.Context, frames chan<- receive
 			}
 			continue
 		}
-		// 3. 按顺序交出业务帧，上下文结束时停止交付。
+		// 4. 按顺序交出业务帧，上下文结束时停止交付。
 		select {
 		case frames <- frame:
 		case <-ctx.Done():
@@ -240,13 +286,60 @@ func (c *serverConnection) handleFrame(ctx context.Context, frame *receivedFrame
 		return &runtimeprotocol.JSONRPCMessage{ID: request.ID, Result: result}
 	}
 	result, err := c.dispatchRequest(ctx, request.Method, request.Params)
-	if wait, ok := result.(deferredResponse); ok {
-		c.startAfterResponse(func() {
-			c.send(ctx, response(wait()))
-		})
-		return nil
+	var deferred orderedResponse
+	switch result := result.(type) {
+	case orderedResponse:
+		deferred = result
+	case deferredResponse:
+		deferred.wait = result
+	default:
+		return response(result, err)
 	}
-	return response(result, err)
+	c.startRequestTask(ctx, deferred.key, func() func() {
+		result, err := deferred.wait()
+		if followed, ok := result.(responseWithForwarder); ok {
+			c.send(ctx, response(followed.result, err))
+			return followed.forward
+		}
+		c.send(ctx, response(result, err))
+		return nil
+	})
+	return nil
+}
+
+// startRequestTask 按键串行执行请求；转发事件不占用请求队列。
+func (c *serverConnection) startRequestTask(ctx context.Context, key requestOrderKey, task func() func()) {
+	// 1. 主循环按收帧顺序登记各键的最后一个任务。
+	var previous, finished chan struct{}
+	if key != (requestOrderKey{}) {
+		finished = make(chan struct{})
+		previous, _ = c.requestTails.Swap(key, finished)
+	}
+	c.tasks.Go(func() {
+		// 2. 在连接任务中等待前一项，完成后释放下一项并删除空队列。
+		forward := func() func() {
+			if finished != nil {
+				defer func() {
+					close(finished)
+					c.requestTails.DeleteIf(key, func(tail chan struct{}) bool { return tail == finished })
+				}()
+			}
+			if previous != nil {
+				select {
+				case <-previous:
+				case <-ctx.Done():
+					return nil
+				}
+			}
+			if ctx.Err() != nil && finished != nil {
+				return nil
+			}
+			return task()
+		}()
+		if forward != nil {
+			forward()
+		}
+	})
 }
 
 // handleNotification 将客户端通知交给本连接的 MCP、浏览器或终端接入。
@@ -481,11 +574,11 @@ func (c *serverConnection) writeOutgoing(ctx context.Context) error {
 		} else {
 			err = c.conn.WriteMessage(ctx, payload)
 		}
-		if frame.written != nil {
-			close(frame.written)
-		}
 		if err != nil {
 			return fmt.Errorf("write message: %w", err)
+		}
+		if frame.written != nil {
+			close(frame.written)
 		}
 	}
 }
@@ -549,7 +642,7 @@ func (c *serverConnection) releaseClientExecutors(ctx context.Context) {
 	removeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), clientExecutorReleaseTimeout)
 	defer cancel()
 	// 3. 逐个注销本连接登记的执行环境；Runtime 停止和对话未打开的错误忽略，其余记 Warn。
-	for conversationID, executorID := range c.clientExecutors {
+	c.clientExecutors.Range(func(conversationID defs.ConversationID, executorID string) bool {
 		err := c.runtime.SetClientExecutor(removeCtx, &runtime.SetClientExecutorRequest{
 			ConversationID: conversationID,
 			ConnectionID:   c.connectionID,
@@ -558,7 +651,8 @@ func (c *serverConnection) releaseClientExecutors(ctx context.Context) {
 		if err != nil && !errors.Is(err, runtime.ErrConversationNotOpen) && !errors.Is(err, runtime.ErrRuntimeStopped) {
 			telemetry.GetLogger(ctx).Warn("remove client executor failed", "gen_ai.conversation.id", string(conversationID), "executor_id", executorID, "error", err)
 		}
-	}
+		return true
+	})
 }
 
 // clientMCPSender 保存一次客户端 MCP server 登记对应的连接和传输，向客户端发送转发通知。

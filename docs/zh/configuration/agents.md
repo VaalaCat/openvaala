@@ -33,6 +33,7 @@ max_steps: 50                        # 可选；默认 0，不限
 - `name`：必填，和文件名一致。可以用字母、数字、`-`、`_` 和 `.`。
 - `description`：这个 Agent 是做什么的。其他 Agent 决定把子任务交给谁时会读它，所以写清楚它负责什么工作，而不是它的性格。
 - `instructions`：必填。Agent 的系统指令。
+- `root_instructions`：可选。只追加到原生 Agent 主会话的系统提示，派出的子 Agent 看不到。ACP Agent 不能设置。ACP 子 Agent 转为独立对话后仍是 ACP；交接给原生 Agent 时，按该原生 Agent 的配置追加。
 - `model`：用哪个模型：`provider` 是 `models/` 里的 Provider id，`model` 是这个 Provider 里的模型 id（默认 `default`）。不写时用 `models.default_model`，见[选择模型](models.md#选择模型)。
 - `compact_model`：上下文快满时总结对话的模型。默认和 `model` 相同。它的上下文窗口不能比主模型小。用一个更便宜、窗口大的模型很合适。
 - `tools`：这个 Agent 能用的文件和命令工具。不写表示全部能用。见[限制 Agent 能用的工具](tools.md#限制-agent-能用的工具)。
@@ -41,6 +42,8 @@ max_steps: 50                        # 可选；默认 0，不限
 - `max_steps`：一轮最多调用几次模型。默认 `0` 表示不限，不能为负数。到最后一次调用时，Agent 不能再用工具，模型会总结已经做完的和还剩下的。这一轮正常结束，你说继续就开始新的一轮。
 
 每个模型引用都必须对应一个已配置的模型，否则配置加载失败。
+
+如果不想让某个 Agent 看到 `agent-desktop`，就在 `skills` 中只列出它需要的其他 skill。这不会阻止它用 shell 执行该命令，见[按 Agent 开关](../guides/computer-use.md#per-agent)。
 
 ## ACP 请求参数
 

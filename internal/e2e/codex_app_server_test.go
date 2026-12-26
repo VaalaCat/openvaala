@@ -384,6 +384,7 @@ func TestCodexHandshake(t *testing.T) {
 
 // TestCodexNoModelConfigured 检查未配置模型时的握手、查询和创建错误。
 func TestCodexNoModelConfigured(t *testing.T) {
+	t.Parallel()
 	// 1. 启动没有 Provider、模型和 Agent 文件的服务，完成握手。
 	const wantMessage = "no model is configured; run openvaala to set up a model provider"
 	binary := buildOpenVaala(t)
@@ -430,6 +431,7 @@ func TestCodexNoModelConfigured(t *testing.T) {
 
 // TestCodexListen 检查监听入口、Origin 拒绝和忽略参数日志。
 func TestCodexListen(t *testing.T) {
+	t.Parallel()
 	// 1. 编译程序，分别用回环 WebSocket 和 Unix socket 两种 --listen 地址运行。
 	binary := buildOpenVaala(t)
 	tests := []struct {
@@ -1830,6 +1832,7 @@ func assertCodexTurnCompleted(t *testing.T, messages codexTurnMessages, status s
 
 // TestCodexAutomaticThreadTitle 检查自动标题、空标题和显式改名通知。
 func TestCodexAutomaticThreadTitle(t *testing.T) {
+	t.Parallel()
 	// 1. 在两种传输上分别提交文本、图片和空白输入，核对保存标题与观察者通知。
 	binary := buildOpenVaala(t)
 	for _, mode := range []string{"stdio", "unix"} {
@@ -1915,6 +1918,7 @@ func TestCodexAutomaticThreadTitle(t *testing.T) {
 
 // TestCodexThreadTitle 检查临时 Thread 生成标题和退出后的数据。
 func TestCodexThreadTitle(t *testing.T) {
+	t.Parallel()
 	// 1. 编译程序，分别在 stdio 和 Unix 传输上运行。
 	binary := buildOpenVaala(t)
 	const titleSchema = `{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}`
@@ -4195,6 +4199,7 @@ func TestCodexSubAgents(t *testing.T) {
 
 // TestCodexSubAgentParentActivity 检查子 Agent 向父 Agent 发消息时的根 Thread 身份与历史。
 func TestCodexSubAgentParentActivity(t *testing.T) {
+	t.Parallel()
 	// 1. 分别启动 stdio 和 Unix app-server，从模型请求取得根 Session 身份。
 	binary := buildOpenVaala(t)
 	for _, mode := range []string{"stdio", "unix"} {

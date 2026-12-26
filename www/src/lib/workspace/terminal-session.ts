@@ -17,7 +17,7 @@ import {
   isConnectionLostError,
   RpcError,
 } from "../rpc-error"
-import { $appearance } from "../appearance/preferences"
+import { $appearance, getTerminalAppearance } from "../appearance/preferences"
 import {
   getControlCharacter,
   getTerminalKeySequence,
@@ -46,6 +46,8 @@ const textEncoder = new TextEncoder()
 
 // 重画终端时两次改尺寸之间的间隔：连续改两次尺寸全屏程序可能不重画
 const redrawIntervalMs = 100
+const prefillQuietMs = 300
+const prefillLimitMs = 3000
 
 // TerminalSession 持有一个终端标签页的 xterm 实例和它在 serve 上的终端。
 // 终端由 serve 持有：连接断开或页面刷新后用 resume 接回，从已收到的输出位置续读，终端结束后才标为已结束。
@@ -79,6 +81,9 @@ export class TerminalSession {
   private wasTruncated = false
   // 最近一次 terminal/open 的处理；打开还没回复时关闭标签页，等它回来才知道要结束哪个终端
   private openRequest: Promise<void> = Promise.resolve()
+  private prefillCommand?: string
+  private prefillDeadline = 0
+  private prefillTimer?: ReturnType<typeof setTimeout>
   private redrawTimer: ReturnType<typeof setTimeout> | undefined
   // 已关闭的终端：xterm 已销毁，不再处理任何事件
   private isClosed = false
@@ -98,7 +103,9 @@ export class TerminalSession {
     this.conversationID = conversationID
     this.executorID = executorID
     this.directory = directory
-    const { fontSize, lineHeight, letterSpacing } = $appearance.get().terminal
+    const { fontSize, lineHeight, letterSpacing } = getTerminalAppearance(
+      $appearance.get().terminal
+    )
     this.terminal = new Terminal({
       cursorBlink: true,
       scrollback: 5000,
@@ -107,6 +114,7 @@ export class TerminalSession {
       letterSpacing,
     })
     this.terminal.loadAddon(this.fitAddon)
+    this.terminal.onKey(this.cancelPrefill)
     this.terminal.onData((data) => this.handleInput(data))
     this.terminal.onBinary((data) =>
       this.sendInput(Uint8Array.from(data, (char) => char.charCodeAt(0)))
@@ -118,7 +126,9 @@ export class TerminalSession {
     this.snapshot = this.createSnapshot()
     this.stopAppearance = $appearance.listen((appearance, previous) => {
       if (appearance.terminal === previous?.terminal) return
-      const { fontSize, lineHeight, letterSpacing } = appearance.terminal
+      const { fontSize, lineHeight, letterSpacing } = getTerminalAppearance(
+        appearance.terminal
+      )
       this.terminal.options = { fontSize, lineHeight, letterSpacing }
       if (this.container) this.fit(this.container)
     })
@@ -153,6 +163,36 @@ export class TerminalSession {
     return this.openRequest
   }
 
+  // 等本次终端有输出且安静后预填一行，不附加回车。
+  prefill(command: string): void {
+    // 1. 只在新终端打开时登记预填。
+    if (this.phase !== "opening" || !command.trim() || /\p{Cc}/u.test(command))
+      return
+    this.prefillCommand = command
+  }
+
+  // 等待输出安静，最迟在打开后三秒发送。
+  private schedulePrefill(delay: number): void {
+    // 1. 新输出重排同一计时器，但不延后截止时间。
+    clearTimeout(this.prefillTimer)
+    this.prefillTimer = setTimeout(
+      () => {
+        const command = this.prefillCommand
+        this.cancelPrefill()
+        if (command !== undefined) this.sendInput(textEncoder.encode(command))
+      },
+      Math.min(delay, Math.max(0, this.prefillDeadline - Date.now()))
+    )
+  }
+
+  // 丢弃本次尚未发出的预填内容。
+  private cancelPrefill = (): void => {
+    // 1. 清掉命令和等待计时器。
+    clearTimeout(this.prefillTimer)
+    this.prefillTimer = undefined
+    this.prefillCommand = undefined
+  }
+
   // 接回 serve 上已有的终端：新 xterm 从 0 开始回放，连接断开后重连从 receivedCursor 续读
   resume(terminalID: string): void {
     this.terminalID = terminalID
@@ -173,13 +213,20 @@ export class TerminalSession {
     const fontFamily = getMonospaceFontFamily(container)
     const fit = () => {
       cancelAnimationFrame(frame)
-      frame = requestAnimationFrame(() => this.fit(container))
+      frame = requestAnimationFrame(() => {
+        const { fontSize, lineHeight } = getTerminalAppearance(
+          $appearance.get().terminal
+        )
+        this.terminal.options = { fontSize, lineHeight }
+        this.fit(container)
+      })
     }
     const applyTheme = () => {
       this.terminal.options.theme = getTerminalTheme(container)
     }
     const sizeObserver = new ResizeObserver(fit)
     const themeObserver = new MutationObserver(applyTheme)
+    const userEvents = new AbortController()
     const mount = () => {
       if (isDetached || this.isClosed) return
       this.terminal.options.fontFamily = fontFamily
@@ -187,6 +234,10 @@ export class TerminalSession {
       if (this.terminal.element) container.append(this.terminal.element)
       else this.terminal.open(container)
       this.container = container
+      // 软键盘输入和浏览器粘贴不一定产生 xterm 的按键事件。
+      const options = { capture: true, signal: userEvents.signal }
+      container.addEventListener("input", this.cancelPrefill, options)
+      container.addEventListener("paste", this.cancelPrefill, options)
       onMounted()
       sizeObserver.observe(container)
       themeObserver.observe(document.documentElement, {
@@ -201,6 +252,7 @@ export class TerminalSession {
     // 2. 取消：停止观察，xterm 留在原处等下一次接入。
     return () => {
       isDetached = true
+      userEvents.abort()
       if (this.container === container) this.container = undefined
       sizeObserver.disconnect()
       themeObserver.disconnect()
@@ -231,6 +283,7 @@ export class TerminalSession {
 
   // 把终端标为已结束并保留标签页；reason 显示在界面上
   markExited(reason: string): void {
+    this.cancelPrefill()
     this.stopListening?.()
     this.stopListening = undefined
     this.phase = "exited"
@@ -247,6 +300,7 @@ export class TerminalSession {
     this.stopListening = undefined
     this.stopAppearance()
     clearTimeout(this.redrawTimer)
+    this.cancelPrefill()
     // 2. 标记浏览器终端已经关闭，清掉监听并销毁 xterm。
     this.container = undefined
     this.phase = "exited"
@@ -279,8 +333,17 @@ export class TerminalSession {
     this.publish()
   }
 
+  // 发出终端工具栏的文字，保留 xterm 的输入与粘贴处理。
+  sendUserText(text: string, paste = false): void {
+    // 1. 用户已经开始操作，不再预填。
+    this.cancelPrefill()
+    if (paste) this.terminal.paste(text)
+    else this.terminal.input(text)
+  }
+
   // 发出窄屏按键条的一个按键
   sendKey(key: TerminalKey): void {
+    this.cancelPrefill()
     this.isControlPending = false
     this.publish()
     this.sendInput(
@@ -323,6 +386,7 @@ export class TerminalSession {
       if (this.phase === "reconnecting") this.attachTerminal()
       return
     }
+    this.cancelPrefill()
     if (this.phase !== "running" && this.phase !== "reconnecting") return
     this.phase = "reconnecting"
     this.isControlPending = false
@@ -344,6 +408,10 @@ export class TerminalSession {
     this.reportedRows = rows
     this.reportedCols = cols
     this.phase = "running"
+    if (this.prefillCommand !== undefined) {
+      this.prefillDeadline = Date.now() + prefillLimitMs
+      this.schedulePrefill(prefillLimitMs)
+    }
     this.publish()
     this.syncSize()
   }
@@ -422,6 +490,8 @@ export class TerminalSession {
     }
     // 2. 写入输出；回放的最后一批写完才结束回放，xterm 的自动回答在写入期间产生。
     this.receivedCursor = output.next_cursor
+    if (this.prefillCommand !== undefined && output.data)
+      this.schedulePrefill(prefillQuietMs)
     const isLastReplayed = this.isReplaying && !output.has_more
     this.terminal.write(
       decodeBase64(output.data),

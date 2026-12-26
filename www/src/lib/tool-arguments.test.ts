@@ -573,7 +573,13 @@ test("tool file locations require the original executor and its session director
     executors: [{ id: "remote", workspace_directory: "/src" }],
   }
   const executors = [
-    { id: "remote", kind: "local" as const, workspace_directory: "/src" },
+    {
+      id: "remote",
+      kind: "local" as const,
+      workspace_directory: "/src",
+      path_style: "posix" as const,
+      capabilities: [],
+    },
   ]
   const external = {
     ...session,
@@ -634,6 +640,98 @@ test("tool file locations require the original executor and its session director
           }
         : undefined,
       path
+    )
+  }
+})
+
+test("tool file locations normalize Windows drive paths on any host", () => {
+  const session = {
+    conversation_id: "conversation",
+    id: "session",
+    agent_name: "assistant",
+  }
+  const cases = [
+    {
+      cwd: "C:\\Users\\foo",
+      path: "C:\\Users\\foo\\src\\a.txt",
+      want: "src/a.txt",
+    },
+    { cwd: "C:/Users/foo", path: "C:/Users/foo/src/a.txt", want: "src/a.txt" },
+    {
+      cwd: "C:\\Users/foo\\",
+      path: "c:/Users\\foo/src\\a.txt",
+      want: "src/a.txt",
+    },
+    { cwd: "c:\\", path: "C:/a.txt", want: "a.txt" },
+    { cwd: "C:\\Users\\foo", path: "src\\a.txt", want: "src/a.txt" },
+    { cwd: "C:\\Users\\foo", path: "src\\a.txt", external: true },
+    {
+      cwd: "C:\\Users\\foo",
+      path: "c:/Users\\foo/a.txt",
+      external: true,
+      want: "a.txt",
+    },
+    { cwd: "C:\\Users\\foo", path: "D:/Users/foo/a.txt" },
+    { cwd: "C:\\Users\\foo", path: "C:/Users/foobar/a.txt" },
+    {
+      cwd: "C:\\Users\\foo",
+      configuredCwd: "c:/Users/foo/",
+      path: "C:/Users/foo/a.txt",
+      want: "a.txt",
+    },
+    {
+      cwd: "c:/Users/foo/",
+      configuredCwd: "C:\\Users/foo",
+      path: "a.txt",
+      want: "a.txt",
+    },
+    { cwd: "C:\\Users\\foo", configuredCwd: "D:/Users/foo", path: "a.txt" },
+    { cwd: "C:\\Users\\foo", configuredCwd: "C:/Users/other", path: "a.txt" },
+    { cwd: "C:\\Users\\foo", path: "C:/Users/foo/../a.txt" },
+    { cwd: "C:\\Users\\foo", path: "C:a.txt" },
+    { cwd: "C:\\Users\\foo", path: "\\a.txt" },
+    { cwd: "C:\\Users\\foo", path: "\\\\host\\share\\a.txt" },
+    { cwd: "C:Users\\foo", path: "a.txt" },
+  ]
+  for (const { cwd, configuredCwd, path, external, want } of cases) {
+    const executors = [
+      {
+        id: "remote",
+        kind: "local" as const,
+        workspace_directory: cwd,
+        path_style: "windows" as const,
+        capabilities: [],
+      },
+    ]
+    const source = getToolFileSource(
+      external
+        ? {
+            ...session,
+            external: { agent_type: "acp", cwd, executor_id: "remote" },
+          }
+        : session,
+      {
+        id: "turn",
+        status: "completed",
+        session_id: session.id,
+        conversation_id: session.conversation_id,
+        executors,
+      },
+      {},
+      executors.map((executor) => ({
+        ...executor,
+        workspace_directory: configuredCwd ?? cwd,
+      })),
+      external
+        ? { content: { path, content: "1: a" } }
+        : { executor: "remote" },
+      undefined,
+      "read_file"
+    )
+    assert.equal(
+      getToolFileLocation(source, path)?.path,
+      want,
+      `${cwd}: ${path}`
     )
   }
 })

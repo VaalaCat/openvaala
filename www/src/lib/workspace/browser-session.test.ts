@@ -221,6 +221,109 @@ test("only the attached stream reaches the canvas and clear resets it", async ()
   session.dispose()
 })
 
+test("read-only cancels pressed input and still sends browser configuration", async () => {
+  const mouse = {
+    type: "input_mouse",
+    eventType: "mousePressed",
+    x: 20,
+    y: 30,
+    button: "right",
+    buttons: 2,
+  } as const
+  const touch = {
+    type: "input_touch",
+    eventType: "touchStart",
+    touchPoints: [{ id: 1, x: 20, y: 30 }],
+  } as const
+  const inputs = [
+    mouse,
+    touch,
+    { type: "input_keyboard", key: "Enter" },
+    { type: "input_insert_text", text: "中文" },
+    { type: "input_read_clipboard" },
+  ] as const
+  for (const [press, release] of [
+    [mouse, { ...mouse, eventType: "mouseReleased", buttons: 0 }],
+    [touch, { ...touch, eventType: "touchCancel", touchPoints: [] }],
+  ] as const) {
+    const { session, connection, calls, sent, emit } = createSession(["preview"])
+    session.setVisible(true)
+    await setImmediate()
+    assert.equal(session.$readOnly.get(), false)
+    session.sendInput(press)
+    session.setReadOnly(true)
+    for (const input of inputs) session.sendInput(input)
+    session.setFrameRate(30)
+    assert.deepEqual(
+      sent.map(({ payload }) => payload),
+      [press, release, { type: "config", maxFps: 30, pacing: "push" }]
+    )
+    const element = {
+      url: url + "/",
+      title: "Example",
+      selector: "main",
+      text: "Example",
+      rect: { x: 10, y: 20, width: 20, height: 20 },
+      viewport_width: 100,
+      viewport_height: 50,
+    }
+    emit("a1", { type: "url", url: element.url })
+    connection.pick = Promise.resolve(element)
+    session.beginSelection()
+    session.startSelection(20, 30)
+    await session.pickElement(20, 30, { url: element.url, width: 100, height: 50 })
+    assert.deepEqual(session.$selection.get(), { phase: "comment", element })
+    assert.deepEqual(calls.at(-1), {
+      method: "browser/pick",
+      params: { attachment_id: "a1", x: 20, y: 30 },
+    })
+    session.cancelSelection()
+    session.setReadOnly(false)
+    session.sendInput({ type: "input_insert_text", text: "恢复输入" })
+    assert.deepEqual(sent.at(-1)?.payload, {
+      type: "input_insert_text",
+      text: "恢复输入",
+    })
+    session.dispose()
+  }
+})
+
+test("releases held browser keys on read-only, blur and frame clear", async (t) => {
+  for (const trigger of ["read-only", "blur", "frame clear"] as const) {
+    await t.test(trigger, async () => {
+      const { session, sent, emit } = createSession(["preview"])
+      session.setVisible(true)
+      await setImmediate()
+      const keyDown = {
+        type: "input_keyboard",
+        eventType: "keyDown",
+        code: "ArrowLeft",
+        key: "ArrowLeft",
+        windowsVirtualKeyCode: 37,
+        modifiers: 0,
+      } as const
+      const keyUp = { ...keyDown, eventType: "keyUp" }
+      session.sendInput(keyDown)
+      if (trigger === "read-only") session.setReadOnly(true)
+      else if (trigger === "blur") session.releaseKeys()
+      else emit("a1", { type: "frame_clear" })
+      assert.deepEqual(
+        sent.map(({ payload }) => payload),
+        [keyDown, keyUp]
+      )
+      if (trigger === "read-only") session.setReadOnly(false)
+      session.sendInput(keyUp)
+      session.sendInput(keyDown)
+      session.sendInput(keyUp)
+      assert.deepEqual(
+        sent.map(({ payload }) => payload),
+        [keyDown, keyUp, keyDown, keyUp]
+      )
+      session.dispose()
+    })
+  }
+})
+
 test("only explicit close ends the shared browser session", async () => {
   for (const explicit of [true, false]) {
     const { session, calls, close } = createSession(["preview"])

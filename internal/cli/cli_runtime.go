@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/VaalaCat/openvaala/internal/config"
@@ -271,7 +270,7 @@ func newRuntimeServerCommand(opt *RuntimeServerStartOpt) (*exec.Cmd, error) {
 	command := exec.Command(opt.Executable, serveArgs...)
 	command.Dir = home
 	command.Env = environment
-	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	configureDetachedCmd(command)
 	return command, nil
 }
 
@@ -313,15 +312,15 @@ func lockDataDirectory(dataDirectory string) (unlock func() error, err error) {
 		return nil, fmt.Errorf("open data directory lock: %w", err)
 	}
 	// 2. 不等待地尝试独占锁；失败时关闭文件，锁被别的进程占着时提示先 serve stop。
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := lockDataDir(lockFile); err != nil {
 		closeErr := lockFile.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
+		if errors.Is(err, errDataDirectoryLocked) {
 			return nil, fmt.Errorf("another openvaala process is using %s; run openvaala serve stop first", dataDirectory)
 		}
 		return nil, errors.Join(fmt.Errorf("lock data directory: %w", err), closeErr)
 	}
-	// 3. 返回关闭锁文件的函数，关闭即释放锁。
-	return lockFile.Close, nil
+	// 3. 显式解锁，再关闭锁文件。
+	return func() error { return errors.Join(unlockDataDir(lockFile), lockFile.Close()) }, nil
 }
 
 // isDataDirectoryLocked 是否有其他进程持有数据目录锁？

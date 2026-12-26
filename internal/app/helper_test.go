@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"reflect"
 	"slices"
 	"strings"
@@ -200,8 +202,8 @@ func TestGetSkillCatalogKey(t *testing.T) {
 	}
 }
 
-// TestSplitDirectoryInput 检查目录输入拆成要列出的上级目录和同层名称前缀。
-func TestSplitDirectoryInput(t *testing.T) {
+// TestSplitTargetDirectory 检查目录输入拆成要列出的上级目录和同层名称前缀。
+func TestSplitTargetDirectory(t *testing.T) {
 	for _, tt := range []struct{ input, wantParent, wantPrefix string }{
 		{"", ".", ""},
 		{"pro", ".", "pro"},
@@ -210,9 +212,12 @@ func TestSplitDirectoryInput(t *testing.T) {
 		{"~", "~/", ""},
 		{"..", "../", ""},
 		{" /tmp/x ", "/tmp/", "x"},
+		{`C:\Users\al`, `C:\Users\`, "al"},
+		{`D:/repo/a`, `D:/repo/`, "a"},
+		{`\\host\share\new`, `\\host\share\`, "new"},
 	} {
 		t.Run(tt.input, func(t *testing.T) {
-			parent, prefix := splitDirectoryInput(tt.input)
+			parent, prefix := splitTargetDirectory(tt.input)
 			if parent != tt.wantParent || prefix != tt.wantPrefix {
 				t.Fatalf("parent=%q prefix=%q want %q %q", parent, prefix, tt.wantParent, tt.wantPrefix)
 			}
@@ -250,24 +255,32 @@ func TestWorkLocationDisplay(t *testing.T) {
 	}
 }
 
-// TestGetModelOptions 检查模型选项第一项是 Agent 默认，其后按服务分组，分组标题是 Header，每个模型的说明是服务名。
+// TestGetModelOptions 检查模型按服务分组，不插入空值选项。
 func TestGetModelOptions(t *testing.T) {
 	models := []*defs.ModelDefinition{
 		{Ref: defs.ModelRef{ProviderID: "a", ModelID: "one"}},
 		{Ref: defs.ModelRef{ProviderID: "b", ModelID: "x"}, DisplayName: "X Model"},
 		{Ref: defs.ModelRef{ProviderID: "a", ModelID: "two"}, DisplayName: "Two"},
 	}
-	got := getModelOptions(models, "默认")
-	want := []kit.SelectOption{
-		{Value: "", Label: "默认"},
-		{Label: "a", Header: true},
-		{Value: "a/one", Label: "one", Description: "a"},
-		{Value: "a/two", Label: "Two", Description: "a"},
-		{Label: "b", Header: true},
-		{Value: "b/x", Label: "X Model", Description: "b"},
+	choices := []sessionModelChoice{
+		{Agent: runtime.AgentInfo{Name: "default"}, Model: models[0]},
+		{Agent: runtime.AgentInfo{Name: "writer"}, Model: models[1]},
+		{Agent: runtime.AgentInfo{Name: "default"}, Model: models[2]},
+		{Agent: runtime.AgentInfo{Name: "writer"}, Model: models[0]},
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("options=%+v want %+v", got, want)
+	got, byKey := getModelOptions(choices)
+	var headers []string
+	for _, row := range got {
+		if row.Header {
+			headers = append(headers, row.Label)
+			continue
+		}
+		if row.Value == "" || byKey[row.Value].Model == nil {
+			t.Fatalf("无模型选项：%+v", row)
+		}
+	}
+	if want := []string{"a", "writer / b", "writer / a"}; !reflect.DeepEqual(headers, want) || len(byKey) != len(choices) {
+		t.Fatalf("分组 = %v，选项 = %v", headers, got)
 	}
 }
 
@@ -627,6 +640,53 @@ func TestMergeVisibleProjectOrder(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := mergeVisibleProjectOrder(tc.saved, tc.visible); !slices.Equal(got, tc.want) {
 				t.Fatalf("order=%v want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestTargetPath 检查跨平台绝对路径和候选拼接。
+func TestTargetPath(t *testing.T) {
+	for _, tc := range []struct {
+		dir, child, joined string
+		abs                bool
+	}{
+		{"/", "home", "/home", true},
+		{`C:\repo`, "docs", `C:\repo\docs`, true},
+		{`c:/repo/`, "docs", `c:\repo\docs`, true},
+		{`\\host\share\`, "docs", `\\host\share\docs`, true},
+		{`C:`, "docs", `C:\docs`, false},
+		{`repo`, "docs", `repo/docs`, false},
+	} {
+		t.Run(tc.dir, func(t *testing.T) {
+			if got := isTargetAbsPath(tc.dir); got != tc.abs {
+				t.Fatalf("absolute = %t", got)
+			}
+			if got := joinTargetPath(tc.dir, tc.child); got != tc.joined {
+				t.Fatalf("join = %q, want %q", got, tc.joined)
+			}
+		})
+	}
+}
+
+// TestShouldShowLoadError 区分断连期间的传输错误和业务错误。
+func TestShouldShowLoadError(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state runtimeclient.ConnectionState
+		err   error
+		want  bool
+	}{
+		{"no error", runtimeclient.ConnectionReconnecting, nil, false},
+		{"wrapped connection error", runtimeclient.ConnectionReconnecting, fmt.Errorf("read: %w", runtimeclient.ErrConnectionLost), false},
+		{"stopped request", runtimeclient.ConnectionReconnecting, runtimeclient.ErrClientStopped, false},
+		{"transport op", runtimeclient.ConnectionReconnecting, &net.OpError{Op: "read", Err: io.EOF}, false},
+		{"connected failure", runtimeclient.ConnectionConnected, runtimeclient.ErrConnectionLost, true},
+		{"business failure", runtimeclient.ConnectionReconnecting, runtime.ErrConversationNotFound, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldShowLoadError(&serverConnection{connectionState: tc.state}, tc.err); got != tc.want {
+				t.Fatalf("show error = %t, want %t", got, tc.want)
 			}
 		})
 	}

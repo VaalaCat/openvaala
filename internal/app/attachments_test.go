@@ -29,11 +29,13 @@ func TestAttachmentImageLoad(t *testing.T) {
 	}
 	source := "data:image/png;base64," + base64.StdEncoding.EncodeToString(encoded.Bytes())
 	for _, tc := range []struct {
-		name  string
-		draft bool
-	}{{"message", false}, {"draft", true}} {
+		name         string
+		draft, touch bool
+		size         float32
+	}{{"message", false, true, kit.AttachmentThumbnailSize}, {"desktop draft", true, false, 40}, {"touch draft", true, true, 56}} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := testDesktop()
+			d.mobilePlatform = &tc.touch
 			window := &testUpdateWindow{updates: make(chan func(), 1)}
 			d.window = window
 			tab := d.getSelectedSessionTab()
@@ -52,7 +54,7 @@ func TestAttachmentImageLoad(t *testing.T) {
 			window.dispatch()
 			tester.Advance(300 * time.Millisecond)
 			r, ok := tester.Find("photo.png")
-			if !ok || r.W != kit.AttachmentThumbnailSize {
+			if !ok || r.W != tc.size || r.H != tc.size {
 				t.Fatalf("thumbnail bounds = %v, found = %v", r, ok)
 			}
 			if got := tester.Image().RGBAAt(int(r.Center().X), int(r.Center().Y)); got != ink {

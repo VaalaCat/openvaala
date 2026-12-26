@@ -1,14 +1,60 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import type { Conversation, ExecutorSettings } from "./api/protocol.gen"
+import type {
+  Conversation,
+  ExecutorDetails,
+  ExecutorSettings,
+} from "./api/protocol.gen"
 import {
   getConversationWorkLocation,
+  applyWorkspaceDirectoryEdits,
   getRecentDirectories,
   getWorkDirectoryParts,
   getWorkLocationSettings,
+  getWorkspaceActionExecutors,
   getExecutorSubtitle,
   truncateWorkPath,
 } from "./work-location"
+
+test("workspace entries use independent capabilities and the allowed executor list", () => {
+  const local: ExecutorDetails = {
+    id: "local",
+    kind: "virtual",
+    path_style: "posix",
+    capabilities: ["file", "command"],
+  }
+  const browser: ExecutorDetails = {
+    id: "browser",
+    kind: "ssh",
+    path_style: "posix",
+    capabilities: ["browser"],
+  }
+  const terminal: ExecutorDetails = {
+    id: "terminal",
+    kind: "ssh",
+    path_style: "posix",
+    capabilities: ["terminal"],
+  }
+  for (const [settings, executors, want] of [
+    [{}, [local], { terminal: undefined, browser: undefined }],
+    [{}, [local, browser], { terminal: undefined, browser: "browser" }],
+    [
+      { executor_ids: ["local", "terminal"] },
+      [local, browser, terminal],
+      { terminal: "terminal", browser: undefined },
+    ],
+    [
+      { default_executor_id: "last" },
+      [browser, { ...browser, id: "last" }],
+      { terminal: undefined, browser: "last" },
+    ],
+  ] as const) {
+    assert.deepEqual(
+      getWorkspaceActionExecutors(settings as ExecutorSettings, [...executors]),
+      want
+    )
+  }
+})
 
 test("work directory label separates the last directory from its parent", () => {
   const cases = [
@@ -182,5 +228,28 @@ test("conversation subtitle uses executor kind rather than ID", () => {
     [{ id: "local", kind: "ssh", description: " Studio\nMac " }, "Studio Mac"],
     [{ id: "sandbox", kind: "virtual" }, "sandbox"],
     [{ id: "memory", kind: "memory", description: "Sandbox" }, "Sandbox"],
-  ] as const) assert.equal(getExecutorSubtitle(executor), expected)
+  ] as const)
+    assert.equal(
+      getExecutorSubtitle(
+        executor && { ...executor, path_style: "posix", capabilities: [] }
+      ),
+      expected
+    )
+})
+
+test("directory changes are merged across executors, including clears", () => {
+  const saved = { local: "/work", first: "/srv", unused: "/other" }
+  for (const [edits, changed, directories] of [
+    [{ local: "/work", second: "" }, false, saved],
+    [
+      { local: "/work/demo", first: "", second: "/src" },
+      true,
+      { local: "/work/demo", second: "/src", unused: "/other" },
+    ],
+  ] as const) {
+    assert.deepEqual(applyWorkspaceDirectoryEdits(saved, edits), {
+      workspaceDirectories: directories,
+      directoriesChanged: changed,
+    })
+  }
 })

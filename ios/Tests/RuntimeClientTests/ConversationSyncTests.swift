@@ -93,7 +93,7 @@ struct ConversationSyncTests {
         try await h.handshake(from: &requests)
         let content = try await nextRequest("session/subscribe", from: &requests)
         #expect(content.params?["session_id"] == .string("worker"))
-        try await h.wire.reply(to: content, with: snapshot(tail: 1))
+        try await h.wire.reply(to: content, with: snapshot(tail: 1, historySource: "native:worker"))
         let history = try await nextRequest("session/items/list", from: &requests)
         try await h.wire.reply(to: history, with: ListItemsResult(items: [logged(1)]))
         _ = try await nextScreen(from: &screens) { $0.state == .synced }
@@ -332,7 +332,7 @@ struct ConversationSyncTests {
         try await h.wire.reply(to: unsub, with: EmptyResult())
         let sub = try await nextRequest("session/subscribe", from: &requests)
         #expect(sub.params?["session_id"] == .string("child"))
-        try await h.wire.reply(to: sub, with: snapshot(tail: 1))
+        try await h.wire.reply(to: sub, with: snapshot(tail: 1, historySource: "native:child"))
         let newPage = try await nextRequest("session/items/list", from: &requests)
         try await h.wire.reply(to: newPage, with: ListItemsResult(items: [logged(1, id: "child-item")]))
         try await follow.value
@@ -357,17 +357,18 @@ struct ConversationSyncTests {
         let tasks = h.start()
         defer { tasks.cancel() }
         let external = info(external: true)
-        try await h.initial(from: &requests, snapshot: snapshot(tail: 2), page: ListItemsResult(items: [logged(2, id: "old")]), info: external)
+        let historySource = "external:default::"
+        try await h.initial(from: &requests, snapshot: snapshot(tail: 2, historySource: historySource), page: ListItemsResult(items: [logged(2, id: "old")]), info: external)
         _ = try await nextScreen(from: &screens) { $0.state == .synced }
         try await h.reconnect(from: &requests)
         if restoring {
-            try await h.subscriptions(from: &requests, snapshot: snapshot(tail: 0, restoring: true), info: external)
+            try await h.subscriptions(from: &requests, snapshot: snapshot(tail: 0, restoring: true, historySource: historySource), info: external)
             let waiting = try await nextScreen(from: &screens) { $0.isRestoring }
             #expect(waiting.items.isEmpty)
             try await h.send(.subscriptionClosed(closed("external history ready")))
-            try await h.wire.reply(to: try await nextRequest("session/subscribe", from: &requests), with: snapshot(tail: 2))
+            try await h.wire.reply(to: try await nextRequest("session/subscribe", from: &requests), with: snapshot(tail: 2, historySource: historySource))
         } else {
-            try await h.subscriptions(from: &requests, snapshot: snapshot(tail: 2), info: external)
+            try await h.subscriptions(from: &requests, snapshot: snapshot(tail: 2, historySource: historySource), info: external)
         }
         let page = try await nextRequest("session/items/list", from: &requests)
         #expect(page.params?["order"] == .string("desc"))
@@ -504,8 +505,8 @@ func nextScreen(from screens: inout AsyncStream<ConversationScreen>.Iterator, ma
     throw CancellationError()
 }
 
-func snapshot(tail: Ordinal, pending itemID: ItemID? = nil, restoring: Bool = false) -> SubscribeSessionResult {
-    SubscribeSessionResult(restoring: restoring, lastSavedOrdinal: tail, streamingItems: [], pendingInputs: pending(itemID).pendingInputs)
+func snapshot(tail: Ordinal, pending itemID: ItemID? = nil, restoring: Bool = false, historySource: String = "native:root") -> SubscribeSessionResult {
+    SubscribeSessionResult(restoring: restoring, historySource: historySource, lastSavedOrdinal: tail, streamingItems: [], pendingInputs: pending(itemID).pendingInputs)
 }
 
 private func info(external: Bool = false, lastTurn: TurnID? = nil, terminal: TurnStatus? = nil) -> SessionRuntimeInfo {

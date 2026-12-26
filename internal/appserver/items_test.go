@@ -15,6 +15,58 @@ const (
 	testGrandSessionID defs.SessionID = "s-grand"
 )
 
+// TestThreadItemsTrailingReasoning 检查历史按同轮、同调用的原始顺序过滤推理。
+func TestThreadItemsTrailingReasoning(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		turn             defs.TurnID
+		call             defs.ModelCallID
+		from             defs.IdentityKind
+		status           defs.ReasoningStatus
+		encrypted        string
+		summary, content []string
+		reasoningFirst   bool
+		wantReasoning    bool
+	}{
+		{name: "tail", turn: "turn-1", call: "model", status: defs.ReasoningCompleted, encrypted: "signature"},
+		{name: "whitespace tail interrupted", turn: "turn-1", call: "model", status: defs.ReasoningInterrupted, encrypted: " signature ", summary: []string{" ", "\t"}, content: []string{"\n"}},
+		{name: "GPT first", turn: "turn-1", call: "model", status: defs.ReasoningCompleted, encrypted: "signature", reasoningFirst: true, wantReasoning: true},
+		{name: "missing encrypted payload", turn: "turn-1", call: "model", status: defs.ReasoningCompleted, encrypted: " \t", wantReasoning: true},
+		{name: "has summary", turn: "turn-1", call: "model", status: defs.ReasoningCompleted, encrypted: "signature", summary: []string{" thought "}, wantReasoning: true},
+		{name: "has content", turn: "turn-1", call: "model", status: defs.ReasoningCompleted, encrypted: "signature", content: []string{" thought "}, wantReasoning: true},
+		{name: "different call", turn: "turn-1", call: "other", status: defs.ReasoningCompleted, encrypted: "signature", wantReasoning: true},
+		{name: "no call", turn: "turn-1", status: defs.ReasoningCompleted, encrypted: "signature", wantReasoning: true},
+		{name: "different turn", turn: "turn-2", call: "model", status: defs.ReasoningCompleted, encrypted: "signature", wantReasoning: true},
+		{name: "after user", turn: "turn-1", call: "model", from: defs.IdentityUser, status: defs.ReasoningCompleted, encrypted: "signature", wantReasoning: true},
+		{name: "still streaming", turn: "turn-1", call: "model", encrypted: "signature", wantReasoning: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := newTestMessage("reply", testRootAgent, newTestText("answer"))
+			reply.TurnID, reply.ModelCallID = "turn-1", "model"
+			if tc.from != "" {
+				reply.Message.From = &defs.Address{Kind: tc.from}
+			}
+			reasoning := &defs.Item{ID: "reasoning", Kind: defs.ItemReasoning, TurnID: tc.turn, ModelCallID: tc.call,
+				Reasoning: &defs.Reasoning{Status: tc.status, Encrypted: tc.encrypted, Summary: tc.summary, Content: tc.content}}
+			items := []*defs.Item{reply, reasoning}
+			if tc.reasoningFirst {
+				items[0], items[1] = items[1], items[0]
+			}
+			entries := newTestTranslator(testRootSessionID).getThreadItems(items, nil)
+			want := 1
+			if tc.wantReasoning {
+				want = 2
+			}
+			if len(entries) != want {
+				t.Fatalf("got %d items, want %d", len(entries), want)
+			}
+			if !tc.wantReasoning && entries[0].Item.(*codexAgentMessageItem).Phase != codexMessagePhaseFinalAnswer {
+				t.Fatal("hidden reasoning changed the reply phase")
+			}
+		})
+	}
+}
+
 // newTestTranslator 创建有根、子和孙 Session 路径的测试翻译器。
 func newTestTranslator(sessionID defs.SessionID) *codexItemTranslator {
 	// 1. 设置 /root 层级路径，local 目录为 /work，ssh 目录为 /srv。
@@ -748,7 +800,7 @@ func TestCodexItemTranslatorGetThreadItems(t *testing.T) {
 			if sessionID == "" {
 				sessionID = testRootSessionID
 			}
-			entries := newTestTranslator(sessionID).getThreadItems(tt.items)
+			entries := newTestTranslator(sessionID).getThreadItems(tt.items, nil)
 			threadItems := make([]codexThreadItem, len(entries))
 			for index, entry := range entries {
 				threadItems[index] = entry.Item
@@ -802,7 +854,7 @@ func TestCodexItemTranslatorEntries(t *testing.T) {
 	// 2. 转换日志条目，核对 Turn ID、开始时间和完成时间的 JSON。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assertJSONEqual(t, newTestTranslator(testRootSessionID).getThreadItems(tt.items), tt.want)
+			assertJSONEqual(t, newTestTranslator(testRootSessionID).getThreadItems(tt.items, nil), tt.want)
 		})
 	}
 }

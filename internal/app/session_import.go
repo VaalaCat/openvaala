@@ -45,7 +45,6 @@ func (d *Desktop) openSessionImport(agent *runtime.AgentInfo) {
 			}
 			dialog.resolving = false
 			if err != nil {
-				d.directoryError = err
 				d.showFailure(err)
 				d.importDialog = nil
 				return
@@ -128,13 +127,13 @@ func (d *Desktop) importSessionView() {
 			return dialog.importing || strings.TrimSpace(dialog.selected) == ""
 		}}
 		opt.HeaderExtra = func() {
-			ui.Row().Style(s.Gap(kit.GetTheme().Space(2)), s.Align(s.Center)).Children(func() {
-				ui.Icon(agentBrandIcon(dialog.icon)).Style(s.Width(kit.IconSizeLarge), s.Height(kit.IconSizeLarge))
+			ui.Row().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(t.Space(2)), s.Align(s.Start)).Children(func() {
+				ui.Icon(agentBrandIcon(dialog.icon)).Style(s.Width(kit.IconSizeLarge), s.Height(kit.IconSizeLarge), s.NoShrink(true))
 				label := cmp.Or(dialog.location.Cwd, getDefaultDirectory(d.executors, dialog.location.ExecutorID))
 				if defaultID, _ := d.getWorkLocationExecutor(); defaultID != dialog.location.ExecutorID {
 					label += "@" + dialog.location.ExecutorID
 				}
-				kit.RowDescription(label).Style(s.SingleLine(true))
+				kit.RowDescription(label).Style(s.Grow(1), s.Shrink(1), s.MinWidth(0)).Selectable()
 			})
 		}
 		opt.OnConfirm = func() {

@@ -22,6 +22,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtimeserver"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/VaalaCat/openvaala/pkg/worldserver"
 	"github.com/VaalaCat/openvaala/www"
@@ -440,7 +441,7 @@ func (f *worldCommandFlags) joinWorld(cmd *cobra.Command, args *AppArgs, argv []
 	if err != nil {
 		return err
 	}
-	id, err := world.LoadOrCreateIdentity(filepath.Join(args.Config.GetDataDirectory(), "world", "identity.json"))
+	id, err := worldpeer.LoadOrCreateIdentity(filepath.Join(args.Config.GetDataDirectory(), "world", "identity.json"))
 	if err != nil {
 		return err
 	}

@@ -1,81 +1,123 @@
-import { shouldShowLoadError } from "@/lib/rpc-error"
-import { OverflowTooltip } from "@/components/base/overflow-tooltip"
 import { useQuery } from "@tanstack/react-query"
 import { useTranslation } from "react-i18next"
+import { useSearchParams } from "react-router"
 import { ListEmpty } from "@/components/base/list-empty"
+import { PageLayout } from "@/components/base/page-layout"
 import { QueryState } from "@/components/base/query-state"
-import { RowList, RowListItem } from "@/components/base/row-list"
 import { SettingsLayout } from "@/components/settings/settings-layout"
+import { SettingsRow } from "@/components/settings/settings-row"
+import { SettingsSection } from "@/components/settings/settings-section"
 import { useServerConnection } from "@/components/server-connection-provider"
-import { Badge } from "@/components/ui/badge"
-import type { HookInfo } from "@/lib/api/protocol.gen"
+import { getSettingsPath } from "@/lib/paths"
 import { hookListOptions } from "@/lib/query/hook"
+import { shouldShowLoadError } from "@/lib/rpc-error"
 
-// hook 列表（只读）：事件、matcher、命令、超时、所属插件和配置文件，按配置顺序
+// Hook 配置只读；列表显示事件和命令，详情显示完整配置。
 export function HookSettingsPage() {
   const { t } = useTranslation()
+  const [params] = useSearchParams()
+  const key = params.get("key")
   const connection = useServerConnection()
   const hooks = useQuery(hookListOptions(connection))
+  const path = getSettingsPath(connection.getServerID(), "hooks")
+  if (key !== null)
+    return (
+      <QueryState query={hooks} shouldShowError={shouldShowLoadError}>
+        {(data) => {
+          const hook = data.hooks?.find((item) => item?.key === key)
+          return (
+            <PageLayout
+              compactTopBar
+              title={hook?.event ?? t("settings.sections.hooks")}
+              parents={[
+                { label: t("settings.title") },
+                { label: t("settings.sections.hooks"), to: path },
+              ]}
+            >
+              {hook ? (
+                <div className="settings-groups">
+                  <SettingsSection>
+                    <SettingsRow
+                      title={t("settings.hooks.event")}
+                      trailing={hook.event}
+                    />
+                    <SettingsRow
+                      title={t("settings.hooks.matcher")}
+                      body={
+                        <p className="wrap-anywhere">
+                          {hook.matcher || t("settings.hooks.matchAll")}
+                        </p>
+                      }
+                    />
+                    <SettingsRow
+                      title={t("settings.hooks.command")}
+                      body={
+                        <pre className="text-code-reading wrap-anywhere whitespace-pre-wrap">
+                          {hook.handler}
+                        </pre>
+                      }
+                    />
+                    <SettingsRow
+                      title={t("settings.hooks.timeoutLabel")}
+                      trailing={t("settings.hooks.timeout", {
+                        timeout: hook.timeout_seconds,
+                      })}
+                    />
+                    <SettingsRow
+                      title={t("settings.hooks.source")}
+                      body={<p className="wrap-anywhere">{hook.source_path}</p>}
+                      trailing={
+                        hook.plugin_name
+                          ? t("settings.hooks.plugin", {
+                              name: hook.plugin_name,
+                            })
+                          : undefined
+                      }
+                    />
+                  </SettingsSection>
+                </div>
+              ) : (
+                <ListEmpty title={t("settings.hooks.empty")} />
+              )}
+            </PageLayout>
+          )
+        }}
+      </QueryState>
+    )
   return (
     <SettingsLayout section="hooks">
-      <QueryState shouldShowError={shouldShowLoadError} query={hooks}>
-        {(data) => {
-          const hookList = (data.hooks ?? []).filter(
-            (each): each is HookInfo => !!each
-          )
-          if (hookList.length === 0)
-            return (
+      <div className="settings-groups">
+        <QueryState query={hooks} shouldShowError={shouldShowLoadError}>
+          {(data) =>
+            data.hooks?.length ? (
+              <SettingsSection footer={t("settings.hooks.configSource")}>
+                {data.hooks.flatMap((hook) =>
+                  hook ? (
+                    <SettingsRow
+                      key={hook.key}
+                      title={hook.event}
+                      description={hook.handler}
+                      open={{
+                        to:
+                          path +
+                          "/detail?" +
+                          new URLSearchParams({ key: hook.key }),
+                      }}
+                    />
+                  ) : (
+                    []
+                  )
+                )}
+              </SettingsSection>
+            ) : (
               <ListEmpty
                 title={t("settings.hooks.empty")}
                 description={t("settings.hooks.emptyDescription")}
               />
             )
-          return (
-            <RowList>
-              {hookList.map((hook) => (
-                <RowListItem key={hook.key}>
-                  <div className="flex min-w-0 items-center gap-2">
-                    <Badge variant="outline" className="text-ui">
-                      {hook.event}
-                    </Badge>
-                    {hook.matcher && (
-                      <OverflowTooltip
-                        render={<span className="min-w-0 truncate" />}
-                      >
-                        {hook.matcher}
-                      </OverflowTooltip>
-                    )}
-                    {hook.plugin_name && (
-                      <OverflowTooltip
-                        render={
-                          <span className="ml-auto max-w-1/2 min-w-0 truncate text-table color-muted" />
-                        }
-                      >
-                        {t("settings.hooks.plugin", { name: hook.plugin_name })}
-                      </OverflowTooltip>
-                    )}
-                  </div>
-                  <pre className="overflow-x-auto text-code-reading">
-                    {hook.handler}
-                  </pre>
-                  <div className="flex min-w-0 items-center gap-2 color-muted">
-                    <OverflowTooltip
-                      render={<span className="min-w-0 truncate text-table" />}
-                    >
-                      {hook.source_path}
-                    </OverflowTooltip>
-                    <span className="ml-auto shrink-0 text-caption">
-                      {t("settings.hooks.timeout", {
-                        timeout: hook.timeout_seconds,
-                      })}
-                    </span>
-                  </div>
-                </RowListItem>
-              ))}
-            </RowList>
-          )
-        }}
-      </QueryState>
+          }
+        </QueryState>
+      </div>
     </SettingsLayout>
   )
 }

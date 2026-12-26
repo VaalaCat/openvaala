@@ -42,6 +42,7 @@ func (d *Desktop) registerPlatformLifecycle(w *mygo.Window) {
 		d.suspended = true
 		d.windowHidden = true
 		d.syncBrowserVisibility()
+		d.syncRemoteDesktopVisibility()
 		d.savePreferencesWithToast()
 	})
 	mygo.Power.OnResume(func() {
@@ -85,9 +86,10 @@ func (d *Desktop) registerPlatformLifecycle(w *mygo.Window) {
 				d.embeddedWebView.Destroy()
 				d.embeddedWebView = nil
 			}
-			if d.browserWorkspace != nil {
+			if d.browserWorkspace != nil || d.remoteDesktopWorkspace != nil {
 				d.windowHidden = true
 				d.syncBrowserVisibility()
+				d.syncRemoteDesktopVisibility()
 				d.windowHidden = d.suspended || d.preferences.UIMode == UIModeWebView
 				d.visibilityChanged.Notify()
 			}

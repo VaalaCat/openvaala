@@ -3,8 +3,8 @@ package world
 import (
 	"errors"
 	"fmt"
-	"regexp"
 
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 
 	"strings"
@@ -12,8 +12,6 @@ import (
 
 // ErrInvalidWorldAddress 标识无法解析的联邦地址。
 var ErrInvalidWorldAddress = errors.New("invalid_world_address")
-
-var nodeOrTargetPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 
 // ParseAddress 解析节点与可选目标，并补全同域简写。
 func ParseAddress(raw, defaultDomain string) (Address, error) {
@@ -24,7 +22,7 @@ func ParseAddress(raw, defaultDomain string) (Address, error) {
 		domain = defaultDomain
 	}
 	// 2. 校验节点、域名和显式指定的目标。
-	if !nodeOrTargetPattern.MatchString(node) || !worldprotocol.IsValidDomain(domain) || (hasTarget && !nodeOrTargetPattern.MatchString(target)) {
+	if !worldpeer.IsValidNodeOrTargetName(node) || !worldprotocol.IsValidDomain(domain) || (hasTarget && !worldpeer.IsValidNodeOrTargetName(target)) {
 		return Address{}, fmt.Errorf("%w: invalid world address %q", ErrInvalidWorldAddress, raw)
 	}
 	return Address{

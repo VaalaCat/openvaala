@@ -61,5 +61,5 @@ private struct RPCVector: Decodable {
 func worldFixture(_ name: String, from source: String = #filePath) throws -> Data {
     var root = URL(fileURLWithPath: source)
     for _ in 0..<4 { root.deleteLastPathComponent() }
-    return try Data(contentsOf: root.appendingPathComponent("pkg/world/testdata/\(name)"))
+    return try Data(contentsOf: root.appendingPathComponent("pkg/world/peer/testdata/\(name)"))
 }

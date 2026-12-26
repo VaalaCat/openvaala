@@ -337,6 +337,8 @@ type groupStep struct {
 // groupReasoning 是组内的一段推理：生成中按增量追加片段，完成或保存时换成 Item 上的完整摘要与正文。
 type groupReasoning struct {
 	itemID defs.ItemID
+	// followsModelReply 记录首次出现时同一调用是否已有助手回复。
+	followsModelReply bool
 	// summary、content 是 TUI 自己持有的片段副本，不引用事件里的 Item。
 	summary []string
 	content []string
@@ -344,6 +346,12 @@ type groupReasoning struct {
 	isGenerating bool
 	// savedAt 是推理 Item 的保存时间（Unix 毫秒），汇总的耗时用它计算；未保存时为 0。
 	savedAt int64
+}
+
+// turnModelCall 标识一轮中的一次模型调用。
+type turnModelCall struct {
+	turnID      defs.TurnID
+	modelCallID defs.ModelCallID
 }
 
 // toolCall 是组内的一次调用及其结果，按 CallID 配对。

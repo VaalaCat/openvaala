@@ -18,11 +18,11 @@ class ExecutorSettingsTest {
         val configured = linkedMapOf<String, ExecutorConfig>()
         val runtime = FixtureRuntime(settingsRpc = { method, params -> when (method) {
             "executor/list" -> RuntimeJson.encodeToJsonElement(ListExecutorsResult(executors = listOf(
-                ExecutorDetails("local", ExecutorKind.Local, "serve 所在机器", "/work"),
-                ExecutorDetails("openvaala", ExecutorKind.Virtual, "内置执行环境"),
-                ExecutorDetails("memory", ExecutorKind.Memory, "内存执行环境"),
-                ExecutorDetails("scratch", ExecutorKind.Virtual, "运行时环境"),
-            ) + configured.values.map { ExecutorDetails(it.id, it.kind, it.description, it.workspaceDirectory) }))
+                ExecutorDetails("local", ExecutorKind.Local, "serve 所在机器", "/work", pathStyle = PathStyle.Posix),
+                ExecutorDetails("openvaala", ExecutorKind.Virtual, "内置执行环境", pathStyle = PathStyle.Posix),
+                ExecutorDetails("memory", ExecutorKind.Memory, "内存执行环境", pathStyle = PathStyle.Posix),
+                ExecutorDetails("scratch", ExecutorKind.Virtual, "运行时环境", pathStyle = PathStyle.Posix),
+            ) + configured.values.map { ExecutorDetails(it.id, it.kind, it.description, it.workspaceDirectory, pathStyle = PathStyle.Posix) }))
             "executor/config/list" -> RuntimeJson.encodeToJsonElement(ListExecutorConfigsResult(configured.values.toList()))
             "executor/sshConfigHosts" -> RuntimeJson.encodeToJsonElement(ListSSHConfigHostsResult(listOf(
                 SSHConfigHost("build-host", "build@builder.example.test:22", "~/.ssh/work-key"),

@@ -79,6 +79,11 @@ The model chooses executors by their `description`, so say what each one is for.
 - `ssh` — connection settings, only for `kind: ssh`:
   - `address` — `[user@]host[:port]`. The user defaults to your local user name and the port to 22.
   - `identity_file` — optional private key on the runtime server's machine. A relative path is resolved against the executor file's directory; `~` is expanded. The file must exist.
+- `desktop` — optional VNC settings for a `local` or `ssh` executor. For the built-in `local` executor, use `server.desktop` in `config.yaml` instead.
+  - `vnc_address` — VNC server address in `host:port` form, as seen from the executor's machine.
+  - `vnc_password` — optional VNC password, stored in plain text. In YAML, quote all-digit passwords, for example `"12345678"`.
+
+See [Connect the Desktop panel](../guides/computer-use.md#desktop-panel) for examples and setup.
 
 ## SSH executors
 
@@ -92,6 +97,8 @@ Most Linux and macOS hosts already have the required tools:
 **Authentication** uses public keys only. OpenVaala offers, in order: `identity_file` if set, keys from your ssh-agent (`SSH_AUTH_SOCK`), and — only when `identity_file` is not set — `~/.ssh/id_ed25519`, `~/.ssh/id_ecdsa` and `~/.ssh/id_rsa`. Keys protected by a passphrase cannot be read from a file; add them to ssh-agent instead.
 
 **Connections** open on first use and are kept alive. If one drops, the next tool call reconnects; a command that was running at that moment ends as failed. When an SSH executor is a conversation's default, it connects as soon as the conversation opens, because skills and project instructions are read from it.
+
+**Desktop access** doesn’t require VNC. If `desktop.vnc_address` is unset, install `openvaala-envd` for the login account on the SSH target. If you set the address, the panel uses VNC only. See [Connect the Desktop panel](../guides/computer-use.md#desktop-panel).
 
 > [!WARNING]
 > Host keys are not verified. Use SSH executors only with hosts and networks you trust.

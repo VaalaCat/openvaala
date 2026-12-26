@@ -20,7 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/VaalaCat/mygo-kit"
+	kit "github.com/VaalaCat/mygo-kit"
 	"github.com/VaalaCat/mygo/ui"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/conversation"
@@ -30,6 +30,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 )
 
 func conversationTitle(conv defs.Conversation) string {
@@ -84,9 +85,9 @@ func getFirstStringArgument(arguments string) string {
 		if err := decoder.Decode(&value); err != nil {
 			return ""
 		}
-		var text string
-		if json.Unmarshal(value, &text) == nil {
-			return text
+		var text *string
+		if json.Unmarshal(value, &text) == nil && text != nil {
+			return *text
 		}
 	}
 	return ""
@@ -221,7 +222,7 @@ func (d *Desktop) getConnectionErrorSummary(err error) string {
 	if err == nil {
 		return ""
 	}
-	var dialErr *world.PeerDialError
+	var dialErr *worldpeer.PeerDialError
 	if !errors.As(err, &dialErr) {
 		return d.getDialFailureReason(err)
 	}
@@ -247,9 +248,9 @@ func (d *Desktop) getDialFailureReason(err error) string {
 		return d.t("connection.routes.tlsTimeout")
 	case errors.As(err, &dns):
 		return d.t("connection.routes.dns")
-	case errors.Is(err, world.ErrChannelVersionMismatch):
+	case errors.Is(err, worldpeer.ErrChannelVersionMismatch):
 		return d.t("connection.routes.version")
-	case errors.Is(err, world.ErrPeerUnavailable):
+	case errors.Is(err, worldpeer.ErrPeerUnavailable):
 		return d.t("connection.routes.unavailable")
 	case errors.Is(err, syscall.ECONNREFUSED):
 		return d.t("connection.routes.refused")
@@ -266,7 +267,7 @@ func (d *Desktop) getErrorMessage(err error) string {
 	switch {
 	case errors.Is(err, runtimeclient.ErrConnectionLost), errors.Is(err, runtimeclient.ErrClientStopped):
 		return d.t("error.connection.lost")
-	case errors.Is(err, runtimeclient.ErrUnauthorized):
+	case errors.Is(err, worldpeer.ErrUnauthorized):
 		return d.t("error.unauthorized")
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
 		return d.t("error.timeout")
@@ -367,18 +368,56 @@ func getSkillCatalogKey(conversationID defs.ConversationID, agentName, executorI
 	return skillCatalogKey{AgentName: agentName, ExecutorID: executorID, Directory: directory}
 }
 
-// splitDirectoryInput 把用户输入的目录拆成要列出的上级目录和同层的名称前缀，规则与 WebUI 一致。
-func splitDirectoryInput(input string) (parent, prefix string) {
-	// 1. 显式的当前位置、上层和主目录按完整目录读取，其余只取最后一个斜线前的路径。
-	path := strings.TrimSpace(input)
-	if path == "." || path == ".." || path == "~" {
-		return path + "/", ""
+// shouldShowLoadError 读取错误是否应该在数据区显示？连接异常下的传输错误由服务器入口负责。
+func shouldShowLoadError(server *serverConnection, err error) bool {
+	// 1. 只过滤已断连服务器的连接错误；业务错误仍由相应的数据区显示。
+	if err == nil {
+		return false
 	}
-	separator := strings.LastIndex(path, "/")
+	if server == nil || !server.isDisconnected() {
+		return true
+	}
+	var op *net.OpError
+	return !errors.Is(err, runtimeclient.ErrConnectionLost) && !errors.Is(err, runtimeclient.ErrClientStopped) && !errors.As(err, &op)
+}
+
+// hasTargetDrive 路径是否带有 Windows 盘符？
+func hasTargetDrive(targetPath string) bool {
+	// 1. 识别路径开头的 ASCII 盘符。
+	return len(targetPath) >= 2 && targetPath[1] == ':' && (targetPath[0]|0x20) >= 'a' && (targetPath[0]|0x20) <= 'z'
+}
+
+// isTargetAbsPath 目标路径是否为 POSIX、Windows 盘符或 UNC 绝对路径？
+func isTargetAbsPath(targetPath string) bool {
+	// 1. 识别 POSIX 根、UNC 前缀和带根分隔符的盘符。
+	return strings.HasPrefix(targetPath, "/") || strings.HasPrefix(targetPath, `\\`) ||
+		hasTargetDrive(targetPath) && len(targetPath) >= 3 && strings.ContainsRune(`/\`, rune(targetPath[2]))
+}
+
+// splitTargetDirectory 将目录输入拆成上级目录和同层名称前缀。
+func splitTargetDirectory(input string) (dir, prefix string) {
+	// 1. 显式目录直接读取，其余取最后一个分隔符前的目录。
+	input = strings.TrimSpace(input)
+	if input == "." || input == ".." || input == "~" {
+		return input + "/", ""
+	}
+	separator := strings.LastIndexAny(input, `/\`)
 	if separator < 0 {
-		return ".", path
+		return ".", input
 	}
-	return path[:separator+1], path[separator+1:]
+	return input[:separator+1], input[separator+1:]
+}
+
+// joinTargetPath 按目标目录的路径风格拼接子项。
+func joinTargetPath(dir, name string) string {
+	// 1. Windows 目录用反斜杠；空名称表示保留结尾的继续补全分隔符。
+	if dir == "" {
+		return name
+	}
+	if hasTargetDrive(dir) || strings.Contains(dir, `\`) {
+		return strings.TrimRight(strings.ReplaceAll(dir, "/", `\`), `\`) + `\` + name
+	}
+	return strings.TrimRight(dir, "/") + "/" + name
 }
 
 // getWorkLocationDisplay 将已选择的目录和机器分开，未选目录不借用执行器的默认路径。
@@ -460,12 +499,15 @@ func getDefaultDirectory(executors []conversation.ExecutorDetails, executorID st
 }
 
 // getSessionControlKey 输入和流式正文不改变模型选择结构。
-func (d *Desktop) getSessionControlKey(tab *sessionTab, location string) sessionControlKey {
+func (d *Desktop) getSessionControlKey(tab *sessionTab) sessionControlKey {
 	tab.optionsChanged.Get()
-
+	tab.activeTurnChanged.Get()
 	d.connectionChanged.Get()
 	info := tab.getSessionInfo()
-	key := sessionControlKey{agent: info.Session.AgentName, location: location, count: len(tab.models.Models), agents: len(d.agents), loading: tab.modelLoading, ready: tab.readingReady, switching: tab.agentSwitching, detached: info.Session.DetachedConversationID != "", connected: d.connectionState == runtimeclient.ConnectionConnected}
+	key := sessionControlKey{agent: info.Session.AgentName, count: len(tab.models.Models), agents: len(d.agents), loading: tab.modelLoading, ready: tab.readingReady, switching: tab.agentSwitching, detached: info.Session.DetachedConversationID != "", connected: d.connectionState == runtimeclient.ConnectionConnected, running: info.ActiveTurnID != ""}
+	if tab.modelError != nil {
+		key.modelFailure = tab.modelError.Error()
+	}
 	// 选中值由控件自行订阅；等值的 ACP 快照不替换控件。
 	if opts := tab.externalOptions; opts != nil {
 		var groups []defs.ExternalOptionGroup
@@ -490,6 +532,9 @@ func (d *Desktop) getSessionControlKey(tab *sessionTab, location string) session
 	}
 	if tab.workspace.record.ID == "" {
 		key.agent, key.executor, key.directory = d.newAgent, d.newExecutor, d.newDirectory
+		if agent := d.getExternalAgent(tab); agent != nil {
+			key.draftExternalModel = cmp.Or(d.newModel, agent.Name+"/default")
+		}
 	}
 	return key
 }
@@ -506,70 +551,93 @@ func (tab *sessionTab) getModelCatalogRequest() runtime.ListModelsRequest {
 	return runtime.ListModelsRequest{AgentName: record.AgentName, ExecutorID: executor, Cwd: cwd}
 }
 
-// getNativeAgentName 从外部模型切回时优先接回零轮前任，其次使用默认原生 Agent。
-func (d *Desktop) getNativeAgentName(record defs.Session) string {
-	// 1. 已配置的原生 Agent 中优先使用 default。
-	if h := record.AgentHandoff; h != nil && h.PreviousExternal == nil {
-		return h.PreviousAgent
-	}
-	var name string
-	for _, agent := range d.agents {
-		if !agent.Type.IsExternal() && (name == "" || agent.Name == "default") {
-			name = agent.Name
+// getModelChoices 选择工作位置可用的具体模型，并明确记录执行它的 Agent。
+func (d *Desktop) getModelChoices(tab *sessionTab, onlySessionAgent bool) []sessionModelChoice {
+	// 1. 当前外部会话的实时选项优先于目录。
+	current := d.getModelAgentName(tab)
+	agents := d.agents
+	external := d.getExternalAgent(tab)
+	if !slices.ContainsFunc(agents, func(agent runtime.AgentInfo) bool { return agent.Name == current }) {
+		agent := runtime.AgentInfo{Name: current}
+		if external != nil {
+			agent = *external
 		}
+		agents = append(slices.Clone(agents), agent)
 	}
-	return name
-}
-
-// getSelectableModels 返回工作目录的模型；快捷键与运行中的会话只允许选同一 Agent 的模型。
-func (d *Desktop) getSelectableModels(tab *sessionTab, agent *runtime.AgentInfo, onlySessionAgent bool) []*defs.ModelDefinition {
-	// 1. 当前外部模型以会话实时选项为准，其他服务沿用工作目录的完整目录。
-	models := tab.models.Models
-	if agent != nil && tab.externalOptions != nil && tab.externalOptions.Model != nil && len(tab.externalOptions.Model.Options) > 0 {
-		models = slices.DeleteFunc(slices.Clone(models), func(m *defs.ModelDefinition) bool { return m != nil && m.Ref.ProviderID == agent.Name })
-		for _, v := range tab.externalOptions.Model.Options {
-			models = append(models, &defs.ModelDefinition{Ref: defs.ModelRef{ProviderID: agent.Name, ModelID: v.Value}, DisplayName: v.Label, Icon: agent.Icon})
+	var choices []sessionModelChoice
+	for _, agent := range agents {
+		if onlySessionAgent && agent.Name != current {
+			continue
 		}
-	}
-	if onlySessionAgent {
-		models = slices.DeleteFunc(slices.Clone(models), func(m *defs.ModelDefinition) bool {
-			if m == nil {
-				return false
+		if agent.Type.IsExternal() && agent.Name == current && external != nil && tab.externalOptions != nil && tab.externalOptions.Model != nil && len(tab.externalOptions.Model.Options) > 0 {
+			for _, value := range tab.externalOptions.Model.Options {
+				model := &defs.ModelDefinition{Ref: defs.ModelRef{ProviderID: agent.Name, ModelID: value.Value}, DisplayName: value.Label, Icon: agent.Icon}
+				choices = append(choices, sessionModelChoice{Agent: agent, Model: model})
 			}
-			if agent != nil {
-				return m.Ref.ProviderID != agent.Name
-			}
-			return slices.ContainsFunc(d.agents, func(a runtime.AgentInfo) bool { return a.Type.IsExternal() && a.Name == m.Ref.ProviderID })
-		})
-	}
-	return models
-}
-
-// getModelOptions 返回模型下拉的选项：第一项是 Agent 默认，其后按服务分组，每组前有一个分组标题；每个模型的说明是它所属的服务，搜索服务名也能命中。
-func getModelOptions(models []*defs.ModelDefinition, defaultLabel string) []kit.SelectOption {
-	// 1. 服务按首次出现的顺序分组。
-	options := []kit.SelectOption{{Value: "", Label: defaultLabel}}
-	providers := []string{}
-	for _, model := range models {
-		if model != nil && !slices.Contains(providers, model.Ref.ProviderID) {
-			providers = append(providers, model.Ref.ProviderID)
+			continue
 		}
-	}
-	// 2. 分组标题不是选项，不参与选择。
-	for _, provider := range providers {
-		options = append(options, kit.SelectOption{Label: provider, Header: true})
-		for _, model := range models {
-			if model == nil || model.Ref.ProviderID != provider {
+		// 2. 原生模型可由每个原生 Agent 执行，外部模型仅由所属 Agent 执行。
+		start := len(choices)
+		for _, model := range tab.models.Models {
+			if model == nil || model.Ref.ModelID == "" {
 				continue
 			}
-			label := model.DisplayName
-			if label == "" {
-				label = model.Ref.ModelID
+			if agent.Type.IsExternal() {
+				if model.Ref.ProviderID != agent.Name {
+					continue
+				}
+			} else if slices.ContainsFunc(agents, func(a runtime.AgentInfo) bool { return a.Type.IsExternal() && a.Name == model.Ref.ProviderID }) {
+				continue
 			}
-			options = append(options, kit.SelectOption{Value: model.Ref.String(), Label: label, Description: provider})
+			choices = append(choices, sessionModelChoice{Agent: agent, Model: model})
+		}
+		if agent.Type.IsExternal() && start == len(choices) {
+			model := &defs.ModelDefinition{Ref: defs.ModelRef{ProviderID: agent.Name, ModelID: "default"}, Icon: agent.Icon}
+			choices = append(choices, sessionModelChoice{Agent: agent, Model: model})
 		}
 	}
-	return options
+	return choices
+}
+
+// modelChoiceKey 将 Agent 和模型的组合编码成 Kit 选项键。
+func modelChoiceKey(agent string, ref defs.ModelRef) string {
+	// 1. 空引用不对应任何选项。
+	if ref.ModelID == "" {
+		return ""
+	}
+	key, _ := json.Marshal([2]string{agent, ref.ProviderID + "/" + ref.ModelID})
+	return string(key)
+}
+
+// getModelOptions 按 Provider 或 Agent / Provider 分组，将选择键对应到完整候选。
+func getModelOptions(choices []sessionModelChoice) ([]kit.SelectOption, map[string]sessionModelChoice) {
+	// 1. 组和组内模型都保留目录顺序。
+	var groups []string
+	groupOptions := map[string][]kit.SelectOption{}
+	byKey := make(map[string]sessionModelChoice, len(choices))
+	for _, choice := range choices {
+		model := choice.Model
+		group := model.Ref.ProviderID
+		if choice.Agent.Name != "default" && !choice.Agent.Type.IsExternal() {
+			group = choice.Agent.Name + " / " + group
+		}
+		if len(groupOptions[group]) == 0 {
+			groups = append(groups, group)
+		}
+		key := modelChoiceKey(choice.Agent.Name, model.Ref)
+		if _, exists := byKey[key]; exists {
+			continue
+		}
+		byKey[key] = choice
+		label := cmp.Or(model.DisplayName, model.Ref.ModelID)
+		groupOptions[group] = append(groupOptions[group], kit.SelectOption{Value: key, Label: label, Description: group, Icon: agentBrandIcon(cmp.Or(model.Icon, choice.Agent.Icon))})
+	}
+	var options []kit.SelectOption
+	for _, group := range groups {
+		options = append(options, kit.SelectOption{Header: true, Label: group, Icon: groupOptions[group][0].Icon})
+		options = append(options, groupOptions[group]...)
+	}
+	return options, byKey
 }
 
 // getSelectedModelDefinition 从会话目录取所选的模型定义，未指定时取 Agent 默认模型的定义。
@@ -697,6 +765,47 @@ func getUniqueTitles(titles []string) []string {
 		unique[index] = candidate
 	}
 	return unique
+}
+
+// getLoadedTurnInput 返回已加载的本轮开场输入。
+func getLoadedTurnInput(items []viewItem, turnID defs.TurnID, firstOrdinal uint64, hasEarlierHistory bool) []*defs.Content {
+	// 1. 无起点记录时，只有历史已加载完才取同轮第一条用户消息。
+	if firstOrdinal == 0 {
+		if hasEarlierHistory {
+			return nil
+		}
+		for _, view := range items {
+			if view.Item.TurnID == turnID && isUserMessage(view.Item) {
+				return view.Item.Message.Content
+			}
+		}
+		return nil
+	}
+	// 2. 从已加载的轮次起点读取第一组输入，按交接记录找到原输入。
+	start := slices.IndexFunc(items, func(view viewItem) bool { return uint64(view.Ordinal) == firstOrdinal })
+	if start < 0 {
+		return nil
+	}
+	for offset, view := range items[start:] {
+		if uint64(view.Ordinal) != firstOrdinal+uint64(offset) {
+			break
+		}
+		if view.Item.TurnID != turnID || view.Item.HandedOffInputItemID == "" {
+			continue
+		}
+		for _, input := range items[start : start+offset+1] {
+			if input.Item.ID == view.Item.HandedOffInputItemID && input.Item.TurnID == turnID && isUserMessage(input.Item) {
+				return input.Item.Message.Content
+			}
+		}
+		return nil
+	}
+	// 3. 无交接记录时只接受起点本身的用户消息。
+	item := items[start].Item
+	if item.TurnID == turnID && isUserMessage(item) {
+		return item.Message.Content
+	}
+	return nil
 }
 
 // getTurnInputIndex 返回 Turn 开始时用户输入在 items 里的下标，找不到时返回 -1。
@@ -913,7 +1022,7 @@ const (
 type remoteServerInput struct {
 	URL, Token, DefaultName string
 	ExtractedToken          bool
-	WorldTarget             *world.RemoteAccessTarget
+	WorldTarget             *worldpeer.RemoteAccessTarget
 }
 
 // parseRemoteServerInput 把用户粘贴的 openvaala web 链接、ws(s) 链接或 host:port 规范成干净的 WebSocket 地址和令牌。
@@ -925,7 +1034,7 @@ func parseRemoteServerInput(rawURL, fallbackToken string) (remoteServerInput, er
 		return remoteServerInput{}, errors.New("server address is required")
 	}
 	if page, _, ok := strings.Cut(trimmed, "#world="); ok {
-		target, err := world.ParseRemoteAccessURL(trimmed)
+		target, err := worldpeer.ParseRemoteAccessURL(trimmed)
 		if err != nil {
 			return remoteServerInput{}, err
 		}
@@ -942,7 +1051,7 @@ func parseRemoteServerInput(rawURL, fallbackToken string) (remoteServerInput, er
 		}
 		token := target.Token
 		target.Token = ""
-		link, err := world.FormatRemoteAccessURL(origin, target)
+		link, err := worldpeer.FormatRemoteAccessURL(origin, target)
 		if err != nil {
 			return remoteServerInput{}, err
 		}

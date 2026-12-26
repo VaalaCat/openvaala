@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"path/filepath"
 	"strings"
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
@@ -77,7 +76,7 @@ func (t *editFileToolImpl) Execute(ctx context.Context, call *defs.Item, _ chan<
 		return newInvalidArgumentsResult(callID, err)
 	}
 	rootDirectory := t.workspace.GetRootDirectory()
-	relativePath, err := normalizeWritePath(rootDirectory, arguments.Path)
+	relativePath, err := normalizeWritePath(t.workspace, arguments.Path)
 	if err != nil {
 		return newInvalidArgumentsResult(callID, err)
 	}
@@ -88,7 +87,7 @@ func (t *editFileToolImpl) Execute(ctx context.Context, call *defs.Item, _ chan<
 	}
 
 	// 2. 检查目标本身并读取不超过 16 MiB 的普通文件。
-	absolutePath := filepath.Join(rootDirectory, relativePath)
+	absolutePath := workspace.GetWorkspaceAbsolutePath(t.workspace, rootDirectory, relativePath)
 	metadata, err := t.workspace.GetMetadata(ctx, absolutePath, false)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):

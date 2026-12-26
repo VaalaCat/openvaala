@@ -829,16 +829,15 @@ function SendControls({
             />
           }
         >
-          <span className="relative flex size-4 items-center justify-center">
+          <span className="relative flex size-icon-primary items-center justify-center">
             <MorphIcon
               icon={showStop ? Square : ArrowUp}
-              size={16}
               aria-hidden
-              className={isLoading ? "invisible" : undefined}
+              className={cn("size-icon-primary", isLoading && "invisible")}
             />
             {isLoading && (
               <LatticeLoader
-                className="absolute"
+                className="absolute size-icon-primary"
                 aria-label={t("common.loading")}
               />
             )}

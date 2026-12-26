@@ -11,9 +11,11 @@ import (
 var fonts embed.FS
 
 const (
-	defaultStyle     = "workbench"
-	defaultPalette   = "one"
-	sidebarRowHeight = 48 // 侧栏对话行：标题与说明两行
+	defaultStyle            = "workbench"
+	defaultPalette          = "one"
+	sidebarRowHeight        = 48 // 侧栏对话行：标题与说明两行
+	desktopTerminalFontSize = 13
+	touchTerminalFontSize   = 10
 	// conversationColumnWidth 是消息列与输入框内容的最大宽度，在中间区水平居中。
 	conversationColumnWidth = 800
 	// settingInputWidth 是设置行右侧输入框的宽度。
@@ -69,9 +71,9 @@ func (d *Desktop) getAppearance(dark bool) kit.Theme {
 	touch := d.isTouchPlatform()
 	terminal := d.preferences.TerminalFontSize
 	if terminal == 0 {
-		terminal = 13
+		terminal = desktopTerminalFontSize
 		if touch {
-			terminal = 14
+			terminal = touchTerminalFontSize
 		}
 	}
 	opt := kit.ThemeOptions{Touch: touch, LineSpacing: d.preferences.LineSpacing, RowDensity: d.preferences.RowDensity, BodySize: float32(d.preferences.BodyFontSize), CodeSize: float32(d.preferences.CodeFontSize), TerminalSize: float32(terminal)}

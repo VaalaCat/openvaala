@@ -1,0 +1,573 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import {
+  getDesktopKey,
+  getDesktopKeyboardAction,
+  type DesktopKeyboardEvent,
+  type DesktopKeyboardState,
+  getDesktopPoint,
+  TouchGestures,
+  type DesktopInput,
+} from "./remote-desktop-input"
+
+const screen = { width: 640, height: 400 }
+// 800×800 的区域里画面放大到 800×500，上下各留 150 黑边。
+const view = { left: 10, top: 20, width: 800, height: 800 } as DOMRect
+const fitted = { scale: 1, x: 0, y: 0 }
+const zoomed = { scale: 2, x: 100, y: -50 }
+
+const keydown = (key: string, keyCode = 0): DesktopKeyboardEvent => ({
+  kind: "keydown",
+  event: { key, keyCode } as KeyboardEvent,
+})
+const edit = (
+  kind: "input" | "beforeinput",
+  inputType: string,
+  text = ""
+): DesktopKeyboardEvent => ({
+  kind,
+  event: { inputType, data: text } as InputEvent,
+  text,
+})
+
+for (const [key, ordinary, withPending] of [
+  ["a", "text", "tap"],
+  ["ArrowLeft", "hold", "tap"],
+  ["Backspace", "hold", "tap"],
+  ["Shift", "hold", "hold"],
+  ["Control", "hold", "hold"],
+  ["Alt", "hold", "hold"],
+  ["Meta", "hold", "hold"],
+] as const) {
+  for (const pending of [false, true]) {
+    test(`desktop hardware ${key} with pending modifier ${pending}`, () => {
+      assert.deepEqual(getDesktopKeyboardAction({}, keydown(key), pending), {
+        kind: pending ? withPending : ordinary,
+        value: key,
+      })
+    })
+  }
+}
+
+test("desktop Android 229 dispatches each of three backspaces once", () => {
+  const state = {}
+  for (let i = 0; i < 3; i++) {
+    assert.equal(
+      getDesktopKeyboardAction(state, keydown("Unidentified", 229), false),
+      undefined
+    )
+    assert.deepEqual(
+      getDesktopKeyboardAction(
+        state,
+        edit("beforeinput", "deleteContentBackward"),
+        false
+      ),
+      { kind: "tap", value: "Backspace" }
+    )
+  }
+})
+
+for (const trailing of [false, true]) {
+  test(`desktop IME sends one commit with ${trailing ? "trailing" : "preceding"} input`, () => {
+    const state: DesktopKeyboardState = {}
+    const start = { kind: "compositionstart", text: "" } as const
+    const end = { kind: "compositionend", text: "中文" } as const
+    const input = edit("input", "insertText", "中文")
+    const sequence = [
+      start,
+      keydown("Backspace"),
+      edit("beforeinput", "deleteContentBackward"),
+      ...(trailing ? [end, input] : [input, end]),
+    ]
+    assert.deepEqual(
+      sequence.flatMap(
+        (event) => getDesktopKeyboardAction(state, event, true) ?? []
+      ),
+      [{ kind: "commit", value: "中文" }]
+    )
+  })
+}
+
+for (const { name, zoom = fitted, at, clamp, point } of [
+  { name: "center", at: [410, 420], point: { x: 320, y: 200 } },
+  { name: "image corner", at: [10, 170], point: { x: 0, y: 0 } },
+  { name: "letterbox", at: [15, 120], point: undefined },
+  { name: "letterbox clamped", at: [15, 120], clamp: true, point: [4, 0] },
+  { name: "right edge", at: [810, 420], point: undefined },
+  { name: "outside clamped", at: [900, 900], clamp: true, point: [639, 399] },
+  { name: "zoomed center", zoom: zoomed, at: [510, 370], point: [320, 200] },
+  { name: "zoomed offset", zoom: zoomed, at: [760, 370], point: [420, 200] },
+]) {
+  test(`desktop point: ${name}`, () => {
+    assert.deepEqual(
+      getDesktopPoint(view, screen, zoom, at[0], at[1], clamp),
+      Array.isArray(point) ? { x: point[0], y: point[1] } : point
+    )
+  })
+}
+
+for (const { name, key, code = "", modifiers = [], want } of [
+  { name: "function key", key: "F5", want: "F5" },
+  { name: "plain letter is text", key: "a", code: "KeyA", want: undefined },
+  {
+    name: "dead key is left to the input method",
+    key: "Dead",
+    want: undefined,
+  },
+  { name: "unsupported key", key: "CapsLock", want: undefined },
+  {
+    name: "ctrl letter",
+    key: "c",
+    code: "KeyC",
+    modifiers: ["ctrl"],
+    want: "c",
+  },
+  {
+    name: "ctrl shift letter is uppercase",
+    key: "C",
+    code: "KeyC",
+    modifiers: ["ctrl", "shift"],
+    want: "C",
+  },
+  {
+    name: "mac option letter",
+    key: "å",
+    code: "KeyA",
+    modifiers: ["alt"],
+    want: "a",
+  },
+  {
+    name: "mac option dead key",
+    key: "Dead",
+    code: "KeyE",
+    modifiers: ["alt"],
+    want: "e",
+  },
+  {
+    name: "command digit",
+    key: "!",
+    code: "Digit1",
+    modifiers: ["meta"],
+    want: "1",
+  },
+  {
+    name: "ctrl punctuation",
+    key: "/",
+    code: "Slash",
+    modifiers: ["ctrl"],
+    want: "/",
+  },
+]) {
+  test(`desktop key: ${name}`, () => {
+    const event = {
+      key,
+      code,
+      ctrlKey: modifiers.includes("ctrl"),
+      altKey: modifiers.includes("alt"),
+      metaKey: modifiers.includes("meta"),
+      shiftKey: modifiers.includes("shift"),
+    } as KeyboardEvent
+    assert.equal(getDesktopKey(event), want)
+  })
+}
+
+// 触摸步骤是「类型 手指 x y 时刻」；区域和屏幕一样大，坐标不换算。
+function runTouches(
+  steps: string[],
+  options?: ConstructorParameters<typeof TouchGestures>[1]
+) {
+  let height = 400
+  const getView = () => ({
+    view: { left: 0, top: 0, width: 640, height } as DOMRect,
+    screen,
+  })
+  const gestures = new TouchGestures(getView, options)
+  const inputs = steps.flatMap((step) => {
+    const [type, pointerId, clientX, clientY, now] = step.split(" ")
+    if (type === "expire") return gestures.expireTap(Number(pointerId))
+    if (type === "key") return gestures.releasePendingTap()
+    if (type === "reset") return gestures.cancel()
+    if (type === "zoom") {
+      assert.equal(gestures.zoom.scale, Number(pointerId))
+      return []
+    }
+    if (type === "keyboard") {
+      gestures.setKeyboardFocused(pointerId === "open")
+      return []
+    }
+    if (type === "resize") {
+      height = Number(pointerId)
+      gestures.centerView(getView())
+      return []
+    }
+    return gestures.handle(
+      {
+        type: `pointer${type}`,
+        pointerId: Number(pointerId),
+        clientX: Number(clientX),
+        clientY: Number(clientY),
+      } as PointerEvent,
+      Number(now)
+    )
+  })
+  return { inputs, zoom: gestures.zoom }
+}
+
+const mouse = (
+  x: number,
+  y: number,
+  buttons: number,
+  wheel_y?: number
+): DesktopInput => ({
+  kind: "mouse",
+  x,
+  y,
+  buttons,
+  frameSize: screen,
+  ...(wheel_y !== undefined && { wheel_x: 0, wheel_y }),
+})
+
+for (const { name, steps, want, zoom = fitted } of [
+  {
+    name: "tap is a left click",
+    steps: ["down 1 100 100 0", "move 1 105 103 50", "up 1 105 103 100"],
+    want: [mouse(100, 100, 1), mouse(100, 100, 0)],
+  },
+  {
+    name: "long press is a right click",
+    steps: ["down 1 100 100 0", "up 1 100 100 500"],
+    want: [mouse(100, 100, 4), mouse(100, 100, 0)],
+  },
+  {
+    name: "long press then move drags with the left button",
+    steps: [
+      "down 1 100 100 0",
+      "move 1 130 100 600",
+      "move 1 150 110 620",
+      "up 1 150 110 640",
+    ],
+    want: [
+      mouse(100, 100, 1),
+      mouse(130, 100, 1),
+      mouse(150, 110, 1),
+      mouse(150, 110, 0),
+    ],
+  },
+  {
+    name: "swipe scrolls one tick per 40 pixels",
+    steps: [
+      "down 1 100 300 0",
+      "move 1 100 250 50",
+      "move 1 100 221 70",
+      "move 1 100 220 90",
+      "up 1 100 220 100",
+    ],
+    want: [mouse(100, 300, 0, 1), mouse(100, 300, 0, 1)],
+  },
+  {
+    name: "two fingers zoom and pan without input",
+    steps: [
+      "down 1 220 200 0",
+      "down 2 420 200 10",
+      "move 2 620 200 50",
+      "up 2 620 200 60",
+      "up 1 220 200 70",
+    ],
+    want: [],
+    zoom: { scale: 2, x: 100, y: 0 },
+  },
+  {
+    name: "zoom stays within 1 to 4",
+    steps: ["down 1 320 200 0", "down 2 330 200 10", "move 2 620 200 50"],
+    want: [],
+    zoom: { scale: 4, x: 130, y: 0 },
+  },
+  {
+    name: "a second finger releases a drag",
+    steps: ["down 1 100 100 0", "move 1 130 100 600", "down 2 300 100 620"],
+    want: [mouse(100, 100, 1), mouse(130, 100, 1), mouse(130, 100, 0)],
+  },
+  {
+    name: "cancelled press sends nothing",
+    steps: ["down 1 100 100 0", "cancel 1 100 100 50"],
+    want: [],
+  },
+]) {
+  test(`touch gestures: ${name}`, () => {
+    assert.deepEqual(runTouches(steps), { inputs: want, zoom })
+  })
+}
+
+for (const {
+  name,
+  steps,
+  want,
+  zoom = fitted,
+  pointer,
+  readOnly,
+  modifiers,
+} of [
+  {
+    name: "moves relative to the latest remote pointer",
+    pointer: { x: 130, y: 90 },
+    steps: ["down 1 100 100 0", "move 1 120 90 50", "up 1 120 90 70"],
+    want: [mouse(160, 75, 0)],
+  },
+  {
+    name: "tap waits 200 ms to release",
+    steps: ["down 1 100 100 0", "up 1 100 100 50", "expire 249"],
+    want: [mouse(320, 200, 1)],
+  },
+  {
+    name: "tap releases at the deadline",
+    steps: ["down 1 100 100 0", "up 1 100 100 50", "expire 250"],
+    want: [mouse(320, 200, 1), mouse(320, 200, 0)],
+  },
+  {
+    name: "double tap without motion clicks twice",
+    steps: [
+      "down 1 100 100 0",
+      "up 1 100 100 50",
+      "down 1 100 100 100",
+      "up 1 100 100 150",
+    ],
+    want: [
+      mouse(320, 200, 1),
+      mouse(320, 200, 0),
+      mouse(320, 200, 1),
+      mouse(320, 200, 0),
+    ],
+  },
+  {
+    name: "tap then drag keeps the first down and modifier",
+    modifiers: ["Control"],
+    steps: [
+      "down 1 100 100 0",
+      "up 1 100 100 50",
+      "down 1 100 100 100",
+      "move 1 120 100 150",
+      "up 1 120 100 180",
+    ],
+    want: [
+      { kind: "key", key: "Control", down: true },
+      mouse(320, 200, 1),
+      mouse(350, 200, 1),
+      mouse(350, 200, 0),
+      { kind: "key", key: "Control", down: false },
+    ],
+  },
+  {
+    name: "long press drags from the cursor",
+    steps: ["down 1 100 100 0", "move 1 120 100 501", "up 1 120 100 510"],
+    want: [mouse(320, 200, 1), mouse(350, 200, 1), mouse(350, 200, 0)],
+  },
+  {
+    name: "long press released in place is right click",
+    steps: ["down 1 100 100 0", "up 1 100 100 501"],
+    want: [mouse(320, 200, 4), mouse(320, 200, 0)],
+  },
+  {
+    name: "two finger tap is right click",
+    steps: [
+      "down 1 100 100 0",
+      "down 2 140 100 20",
+      "up 2 140 100 60",
+      "up 1 100 100 80",
+    ],
+    want: [mouse(320, 200, 4), mouse(320, 200, 0)],
+  },
+  {
+    name: "two fingers moving together scroll despite changing distance",
+    steps: [
+      "down 1 100 100 0",
+      "down 2 140 100 20",
+      "move 1 100 90 30",
+      "move 2 140 85 40",
+      "move 1 100 55 50",
+      "move 2 140 45 60",
+      "up 1 100 55 70",
+      "up 2 140 45 80",
+    ],
+    want: [mouse(320, 200, 0, 1)],
+  },
+  {
+    name: "two fingers moving 25 px along their axis do not zoom between events",
+    steps: [
+      "down 1 100 100 0",
+      "down 2 100 150 10",
+      "move 1 100 75 80",
+      "zoom 1",
+      "move 2 100 125 90",
+      "move 1 100 50 100",
+      "move 2 100 100 110",
+      "zoom 1",
+      "up 1 100 50 120",
+      "up 2 100 100 130",
+    ],
+    want: [mouse(320, 200, 0, 1)],
+  },
+  {
+    name: "one large event per finger still scrolls without zoom",
+    steps: [
+      "down 1 100 150 0",
+      "down 2 100 200 10",
+      "move 1 100 50 200",
+      "zoom 1",
+      "move 2 100 100 205",
+      "up 1 100 50 215",
+      "up 2 100 100 220",
+    ],
+    want: [mouse(320, 200, 0, 2)],
+  },
+  {
+    name: "one stationary finger permits a pinch after 50 ms of movement",
+    steps: [
+      "down 1 100 100 0",
+      "down 2 150 100 10",
+      "move 2 175 100 80",
+      "zoom 1",
+      "move 2 190 100 129",
+      "zoom 1",
+      "move 2 200 100 130",
+      "zoom 2",
+      "up 2 200 100 135",
+      "up 1 100 100 140",
+    ],
+    want: [],
+    zoom: { scale: 2, x: 0, y: 0 },
+  },
+  {
+    name: "a new finger releases the drag, then scrolls without right click",
+    steps: [
+      "down 1 100 100 0",
+      "move 1 120 100 500",
+      "down 2 160 100 510",
+      "move 1 120 88 520",
+      "move 2 160 88 530",
+      "move 1 120 50 540",
+      "move 2 160 50 550",
+      "up 1 120 50 560",
+      "up 2 160 50 570",
+    ],
+    want: [
+      mouse(320, 200, 1),
+      mouse(350, 200, 1),
+      mouse(350, 200, 0),
+      mouse(350, 200, 0, 1),
+    ],
+  },
+  {
+    name: "pinch follows pointer; the frame stops at the lower right",
+    pointer: { x: 550, y: 300 },
+    steps: [
+      "down 1 180 200 0",
+      "down 2 380 200 10",
+      "move 2 550 200 30",
+      "move 2 580 200 80",
+      "up 2 580 200 90",
+      "up 1 180 200 100",
+      "down 1 100 100 120",
+      "move 1 420 390 140",
+    ],
+    want: [mouse(639, 399, 0)],
+    zoom: { scale: 2, x: -320, y: -200 },
+  },
+  {
+    name: "read-only still zooms with two fingers",
+    readOnly: true,
+    steps: [
+      "down 1 180 200 0",
+      "down 2 380 200 10",
+      "move 2 580 200 30",
+      "up 2 580 200 40",
+      "up 1 180 200 50",
+      "down 1 100 100 70",
+      "up 1 100 100 95",
+    ],
+    want: [],
+    zoom: { scale: 2, x: 0, y: 0 },
+  },
+  {
+    name: "key input flushes a pending left release",
+    steps: ["down 1 100 100 0", "up 1 100 100 50", "key", "expire 250"],
+    want: [mouse(320, 200, 1), mouse(320, 200, 0)],
+  },
+  {
+    name: "cancel releases once and ignores the remaining touch",
+    steps: [
+      "down 1 100 100 0",
+      "move 1 120 100 501",
+      "cancel 1 120 100 510",
+      "reset",
+      "up 1 120 100 520",
+    ],
+    want: [mouse(320, 200, 1), mouse(350, 200, 1), mouse(350, 200, 0)],
+  },
+]) {
+  test(`touchpad: ${name}`, () => {
+    assert.deepEqual(
+      runTouches(steps, {
+        mode: "touchpad",
+        getPointer: () => pointer,
+        isReadOnly: () => !!readOnly,
+        takeModifiers: () => modifiers ?? [],
+      }),
+      { inputs: want, zoom }
+    )
+  })
+}
+
+for (const { name, afterKeyboard, want, y } of [
+  {
+    name: "show the last remote click after opening and shrinking",
+    afterKeyboard: [],
+    want: [],
+    y: -7.5,
+  },
+  {
+    name: "follow the pointer again on movement",
+    afterKeyboard: ["down 1 100 100 470", "move 1 130 100 490"],
+    want: [mouse(350, 365, 0)],
+    y: -150,
+  },
+  {
+    name: "follow the pointer again when the keyboard closes",
+    afterKeyboard: ["keyboard close"],
+    want: [],
+    y: -150,
+  },
+]) {
+  test(`touchpad keyboard: ${name}`, () => {
+    const { inputs, zoom } = runTouches(
+      [
+        "down 1 180 200 0",
+        "down 2 380 200 10",
+        "move 1 80 200 30",
+        "move 2 480 200 40",
+        "up 1 80 200 50",
+        "up 2 480 200 60",
+        "down 1 100 150 70",
+        "move 1 100 50 85",
+        "up 1 100 50 90",
+        "down 1 100 50 100",
+        "up 1 100 50 120",
+        "expire 320",
+        "down 1 100 50 330",
+        "move 1 100 370 350",
+        "up 1 100 370 370",
+        "keyboard open",
+        "resize 300",
+        ...afterKeyboard,
+      ],
+      { mode: "touchpad", getPointer: () => undefined }
+    )
+    assert.deepEqual(inputs, [
+      mouse(320, 125, 0),
+      mouse(320, 125, 1),
+      mouse(320, 125, 0),
+      mouse(320, 365, 0),
+      ...want,
+    ])
+    assert.equal(zoom.y, y)
+  })
+}

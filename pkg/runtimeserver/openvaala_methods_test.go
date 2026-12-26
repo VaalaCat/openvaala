@@ -3,6 +3,7 @@ package runtimeserver_test
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,7 +40,8 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/VaalaCat/openvaala/pkg/telemetry/telemetrytest"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
-	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
+	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/google/uuid"
 )
 
@@ -1585,8 +1587,12 @@ func TestOpenVaalaExecutorMethods(t *testing.T) {
 			name:   "list",
 			method: "executor/list",
 			wantResult: func(defaultDirectory string) string {
-				return `{"executors":[{"id":"local","kind":"local","description":"本机","workspace_directory":` + strconv.Quote(defaultDirectory) + `},` +
-					`{"id":"a","kind":"virtual","description":"虚拟","workspace_directory":"/workspace"}]}`
+				localStyle := "posix"
+				if os.PathSeparator == '\\' {
+					localStyle = "windows"
+				}
+				return `{"executors":[{"id":"local","kind":"local","description":"本机","workspace_directory":` + strconv.Quote(defaultDirectory) + `,"path_style":` + strconv.Quote(localStyle) + `,"capabilities":["file","command","terminal","browser","desktop"]},` +
+					`{"id":"a","kind":"virtual","description":"虚拟","workspace_directory":"/workspace","path_style":"posix","capabilities":["file","command"]}]}`
 			},
 		},
 		{
@@ -1838,7 +1844,7 @@ func TestOpenVaalaConfigurationMethods(t *testing.T) {
 		ModelID:    "m1",
 	}}}
 	definitionsSet := testCall{
-		method: "SetDefinitions",
+		method: "PublishDefinitions",
 		argument: runtime.Definitions{
 			Agents: agents,
 			Models: models,
@@ -1848,8 +1854,6 @@ func TestOpenVaalaConfigurationMethods(t *testing.T) {
 		name   string
 		method string
 		params any
-		// pendingConversationIDs 是假 Runtime 的 SetDefinitions 返回的忙对话。
-		pendingConversationIDs []defs.ConversationID
 		// defaultModel 是 Configuration.ListProviders 返回的默认模型。
 		defaultModel defs.ModelRef
 		// wantCalls 是 Configuration、ModelCatalog 和 Runtime.SetDefinitions 按顺序收到的调用。
@@ -1874,15 +1878,14 @@ func TestOpenVaalaConfigurationMethods(t *testing.T) {
 			wantResult: `{"providers":[` + providerJSON + `],"default_model":"","defaults":` + defaultsJSON + `}`,
 		},
 		{
-			name:                   "provider_set",
-			method:                 "provider/set",
-			params:                 map[string]any{"provider": json.RawMessage(providerJSON)},
-			pendingConversationIDs: []defs.ConversationID{"busy-1", "busy-2"},
+			name:   "provider_set",
+			method: "provider/set",
+			params: map[string]any{"provider": json.RawMessage(providerJSON)},
 			wantCalls: []testCall{{
 				method:   "SetProvider",
 				argument: testProviderWrite{provider: provider},
 			}, definitionsSet},
-			wantResult: `{"pending_conversation_ids":["busy-1","busy-2"]}`,
+			wantResult: `{"pending_conversation_ids":[]}`,
 		},
 		{
 			// 带 default_model 时 Provider 和默认模型一起交给 Configuration，只替换一次 Runtime。
@@ -1902,21 +1905,19 @@ func TestOpenVaalaConfigurationMethods(t *testing.T) {
 			wantResult: `{"pending_conversation_ids":[]}`,
 		},
 		{
-			name:                   "provider_delete",
-			method:                 "provider/delete",
-			params:                 map[string]any{"provider_id": "gw"},
-			pendingConversationIDs: []defs.ConversationID{"busy-1"},
+			name:   "provider_delete",
+			method: "provider/delete",
+			params: map[string]any{"provider_id": "gw"},
 			wantCalls: []testCall{{
 				method:   "DeleteProvider",
 				argument: "gw",
 			}, definitionsSet},
-			wantResult: `{"pending_conversation_ids":["busy-1"]}`,
+			wantResult: `{"pending_conversation_ids":[]}`,
 		},
 		{
-			name:                   "set_default_model",
-			method:                 "config/setDefaultModel",
-			params:                 map[string]any{"model": "gw/m1"},
-			pendingConversationIDs: []defs.ConversationID{"busy-1"},
+			name:   "set_default_model",
+			method: "config/setDefaultModel",
+			params: map[string]any{"model": "gw/m1"},
 			wantCalls: []testCall{{
 				method: "SetDefaultModel",
 				argument: defs.ModelRef{
@@ -1924,13 +1925,13 @@ func TestOpenVaalaConfigurationMethods(t *testing.T) {
 					ModelID:    "m1",
 				},
 			}, definitionsSet},
-			wantResult: `{"pending_conversation_ids":["busy-1"]}`,
+			wantResult: `{"pending_conversation_ids":[]}`,
 		},
 		{
 			// 没有忙的对话时输出 []，不是 null。
 			name:       "reload_without_busy_conversations",
 			method:     "config/reload",
-			wantCalls:  []testCall{{method: "Reload"}, definitionsSet},
+			wantCalls:  []testCall{{method: "Reload"}, {method: "PublishDefinitions", argument: definitionsSet.argument}},
 			wantResult: `{"pending_conversation_ids":[]}`,
 		},
 		{
@@ -1965,8 +1966,7 @@ func TestOpenVaalaConfigurationMethods(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			calls := make(testCalls, 16)
 			recording := &definitionsRecordingRuntime{
-				result: runtime.SetDefinitionsResult{PendingConversationIDs: tt.pendingConversationIDs},
-				calls:  calls,
+				calls: calls,
 			}
 			h := startTestServer(t, func(opt *runtimeserver.RuntimeServerOpt) {
 				recording.Runtime = opt.Runtime
@@ -2101,6 +2101,53 @@ func TestOpenVaalaConfigurationErrors(t *testing.T) {
 	}
 }
 
+// TestExecutorConnectCommandAddresses 验证代理路径、IPv6 和 World 分享链接的机器地址。
+func TestExecutorConnectCommandAddresses(t *testing.T) {
+	const machineToken = "test-machine-token"
+	worldTarget := worldpeer.RemoteAccessTarget{PublicKey: make(ed25519.PublicKey, ed25519.PublicKeySize), Entries: worldprotocol.PeerEntries{DirectURLs: []string{"wss://node.test/api/v1/openvaala"}}, Token: "original-token"}
+	worldLink, err := worldpeer.FormatRemoteAccessURL("https://node.test", worldTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := startTestServer(t, func(opt *runtimeserver.RuntimeServerOpt) {
+		opt.Configuration = &testConfiguration{executors: []defs.ExecutorConfig{{ID: "test-pc", Kind: defs.ExecutorKindEnvd, Envd: &defs.EnvdExecutorConfig{Token: machineToken}}}}
+	})
+	client := h.dial(t)
+	client.initialize(t)
+	for _, tc := range []struct {
+		name, input, want string
+		loopback          bool
+	}{
+		{"prefix", "https://node.test/serve/web/v1/", "https://node.test/serve/api/v1/openvaala#token=" + machineToken, false},
+		{"ipv6", "http://[::1]:8080/web/v1/", "http://[::1]:8080/api/v1/openvaala#token=" + machineToken, true},
+		{"world", worldLink, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := client.call(t, "executor/getConnectCommands", runtimeprotocol.GetExecutorConnectCommandsParams{ExecutorID: "test-pc", ServerURL: tc.input})
+			if reply.Error != nil {
+				t.Fatal(reply.Error)
+			}
+			var result runtimeprotocol.GetExecutorConnectCommandsResult
+			if err := json.Unmarshal(reply.Result, &result); err != nil {
+				t.Fatal(err)
+			}
+			if result.IsLoopback != tc.loopback {
+				t.Fatal("wrong loopback flag")
+			}
+			if tc.want != "" {
+				if result.Link != tc.want {
+					t.Fatalf("link=%q, want %q", result.Link, tc.want)
+				}
+				return
+			}
+			target, err := worldpeer.ParseRemoteAccessURL(result.Link)
+			if err != nil || target.Token != machineToken || !slices.Equal(target.Entries.DirectURLs, worldTarget.Entries.DirectURLs) {
+				t.Fatal("World link did not preserve the target and replace the token", err)
+			}
+		})
+	}
+}
+
 // TestExecutorConfigMethods 验证 5 个 Executor 配置与测试 RPC 的正常调用与错误透传。
 func TestExecutorConfigMethods(t *testing.T) {
 	sampleExecutor := defs.ExecutorConfig{
@@ -2133,6 +2180,10 @@ func TestExecutorConfigMethods(t *testing.T) {
 	client.initialize(t)
 
 	// 1. executor/config/list
+	desktop := &defs.DesktopConfig{VNCAddress: "127.0.0.1:5900", VNCPassword: "12345678"}
+	if reply := client.call(t, "executor/setLocalDesktop", runtimeprotocol.SetLocalDesktopParams{Desktop: desktop}); reply.Error != nil {
+		t.Fatalf("executor/setLocalDesktop error = %+v", reply.Error)
+	}
 	listResp := client.call(t, "executor/config/list", nil)
 	if listResp.Error != nil {
 		t.Fatalf("executor/config/list error = %+v", listResp.Error)
@@ -2140,6 +2191,9 @@ func TestExecutorConfigMethods(t *testing.T) {
 	var listResult runtimeprotocol.ListExecutorConfigsResult
 	if err := json.Unmarshal(listResp.Result, &listResult); err != nil || !reflect.DeepEqual(listResult.Executors, []defs.ExecutorConfig{sampleExecutor}) {
 		t.Fatalf("executor/config/list = %+v, %v", listResult, err)
+	}
+	if !reflect.DeepEqual(listResult.LocalDesktop, desktop) {
+		t.Fatal("local desktop did not round-trip")
 	}
 
 	// 2. executor/sshConfigHosts
@@ -2174,19 +2228,17 @@ func TestExecutorConfigMethods(t *testing.T) {
 	}
 }
 
-// definitionsRecordingRuntime 是测试用的 Runtime：SetDefinitions 只把请求记进 calls 并返回 result，不交给真实 Runtime；
+// definitionsRecordingRuntime 是测试用的 Runtime：定义替换只把请求记进 calls，不交给真实 Runtime；
 // 其余方法用真实 Runtime。
 type definitionsRecordingRuntime struct {
 	runtime.Runtime
-	result runtime.SetDefinitionsResult
-	calls  testCalls
+	calls testCalls
 }
 
-// SetDefinitions 记录定义替换请求并返回预设结果。
-func (r *definitionsRecordingRuntime) SetDefinitions(_ context.Context, request *runtime.Definitions) (runtime.SetDefinitionsResult, error) {
-	// 1. 复制请求到调用记录，返回预设忙碌对话列表。
-	r.calls.record("SetDefinitions", *request)
-	return r.result, nil
+// PublishDefinitions 记录定义发布请求，这个测试 Runtime 没有需要重新装配的对话。
+func (r *definitionsRecordingRuntime) PublishDefinitions(_ context.Context, request *runtime.Definitions) (*runtime.PublishedDefinitions, error) {
+	r.calls.record("PublishDefinitions", *request)
+	return nil, nil
 }
 
 // ── Executor 设置测试夹具 ──
@@ -4606,6 +4658,35 @@ func TestSkillSetDisabledRPC(t *testing.T) {
 	}
 }
 
+// TestSkillSetDisabledRejectsConflictingEnvdToken 验证 Skill 设置也校验新加载的机器令牌。
+func TestSkillSetDisabledRejectsConflictingEnvdToken(t *testing.T) {
+	home := t.TempDir()
+	files := config.NewConfigFiles(&config.LoadConfigOpt{Home: home, Path: filepath.Join(home, "config.yaml")})
+	h := startTestServer(t, func(opt *runtimeserver.RuntimeServerOpt) {
+		opt.Configuration = files
+		dir := filepath.Join(home, "executors")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		body := fmt.Sprintf("id: machine\nkind: envd\ndescription: Test machine\nenvd:\n  token: %q\n", opt.TokenSecret.GetToken())
+		if err := os.WriteFile(filepath.Join(dir, "machine.yaml"), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	client := h.dial(t)
+	client.initialize(t)
+	t.Run("set_skill", func(t *testing.T) {
+		requireErrorCode(t, client.call(t, "skill/setDisabled", runtimeprotocol.SetSkillDisabledParams{Name: "openvaala", Disabled: true}), -32000, "envd token conflicts with the serve token")
+	})
+	t.Run("get_connect_commands", func(t *testing.T) {
+		response := client.call(t, "executor/getConnectCommands", runtimeprotocol.GetExecutorConnectCommandsParams{ExecutorID: "machine", ServerURL: "https://serve.example"})
+		if response.Error == nil {
+			t.Fatal("connection commands accepted a machine token matching the serve token")
+		}
+		requireErrorCode(t, response, -32000, "envd token conflicts with the serve token")
+	})
+}
+
 // TestConcurrentSkillSetDisabledRPC 检查两个连接保存的禁用状态都会写入文件并应用到运行目录。
 func TestConcurrentSkillSetDisabledRPC(t *testing.T) {
 	home := t.TempDir()
@@ -4935,7 +5016,7 @@ func TestWorldSettingsRPC(t *testing.T) {
 			var response runtimeprotocol.SetWorldResult
 			client.callResult(t, "config/setWorld", map[string]any{"settings": result.Settings}, &response)
 			if tt.wantLink {
-				target, err := world.ParseRemoteAccessURL(response.RemoteAccessURL)
+				target, err := worldpeer.ParseRemoteAccessURL(response.RemoteAccessURL)
 				if err != nil || !slices.Equal(target.Entries.Relays, []string{"wss://team", "wss://new.example"}) || target.Token == "" {
 					t.Fatalf("remote access target = %+v, error = %v", target, err)
 				}

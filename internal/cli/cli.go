@@ -21,6 +21,9 @@ type CLIOpt struct {
 	Stderr io.Writer
 }
 
+// 从 Windows 资源管理器启动时照常运行，不显示「这是命令行工具」提示。
+func init() { cobra.MousetrapHelpText = "" }
+
 // NewCLI 创建命令树，注册参数和子命令。
 func NewCLI(opt *CLIOpt) *cobra.Command {
 	// 1. 创建根命令：不收位置参数，运行任何命令前检查 -c/--config 的值，直接运行时进入 TUI；再设置输出流和参数错误提示。

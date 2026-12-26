@@ -102,3 +102,22 @@ export function getExecutorEditPath(
     new URLSearchParams({ id: executorID }).toString()
   )
 }
+
+// 安装和连接命令是 Executor 编辑页的子页。
+export function getExecutorCommandsPath(
+  serverID: string,
+  executorID: string
+): string {
+  return (
+    getSettingsPath(serverID, "executors") +
+    "/edit/commands?" +
+    new URLSearchParams({ id: executorID }).toString()
+  )
+}
+
+// 按编辑器入口保留页内草稿；子页只改变入口后的路径。
+export function getSettingsEditorRoot(pathname: string): string | undefined {
+  return pathname.match(
+    /^(\/s\/[^/]+\/settings\/(?:(?:agents|providers)\/(?:new|edit)|executors\/edit|world-admin))(?:\/|$)/
+  )?.[1]
+}

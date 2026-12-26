@@ -24,7 +24,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/prompt"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
-	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/spf13/pflag"
 	"gopkg.in/yaml.v3"
 )
@@ -97,7 +97,7 @@ func TestWorldRemoteAccessURL(t *testing.T) {
 				}
 				return
 			}
-			target, err := world.ParseRemoteAccessURL(link)
+			target, err := worldpeer.ParseRemoteAccessURL(link)
 			if err != nil || !strings.HasPrefix(link, tt.page+"/web/v1/#world=") || target.Token != "a+b" || !slices.Equal(target.PublicKey, key) ||
 				!slices.Equal(target.Entries.Relays, tt.relays) || !slices.Equal(target.Entries.DirectURLs, tt.direct) {
 				t.Fatalf("GetRemoteAccessURL() = %q, target = %+v, error = %v", link, target, err)
@@ -168,7 +168,7 @@ func TestDataDirectory(t *testing.T) {
 			if want := filepath.Join(root, tt.wantLog); cfg.Telemetry.LogFile != want {
 				t.Fatalf("telemetry.log_file = %q, want %q", cfg.Telemetry.LogFile, want)
 			}
-			definitions, err := cfg.GetRuntimeDefinitions(t.Context())
+			definitions, err := cfg.GetRuntimeDefinitions(t.Context(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1457,11 +1457,12 @@ func TestConfigDefaultAgent(t *testing.T) {
 	// providerB 的模型 id 排在 a/m1 之前，验证默认模型先按 Provider id 再按模型 id 排序。
 	const providerB = "id: b\nbase_url: https://b.example/v1\nmodels:\n  aa: {}\n"
 	type wantAgent struct {
-		name         string
-		description  string
-		instructions string
-		model        defs.ModelRef
-		toolNames    []string
+		name             string
+		description      string
+		instructions     string
+		rootInstructions string
+		model            defs.ModelRef
+		toolNames        []string
 	}
 	builtin := func(model defs.ModelRef) wantAgent {
 		return wantAgent{
@@ -1496,6 +1497,33 @@ func TestConfigDefaultAgent(t *testing.T) {
 				"agents/default.yaml": "model: {provider: a, model: m2}\n",
 			},
 			want: []wantAgent{builtin(modelA("m2"))},
+		},
+		{
+			name:  "default_file_only_sets_root_instructions",
+			files: map[string]string{"agents/default.yaml": "root_instructions: 组织团队\n"},
+			want: []wantAgent{{
+				name:             "default",
+				description:      prompt.DefaultAgentDescription,
+				instructions:     prompt.DefaultAgentInstructions,
+				rootInstructions: "组织团队",
+			}},
+		},
+		{
+			name:  "native_agent_with_root_instructions",
+			files: map[string]string{"agents/worker.yaml": "name: worker\ninstructions: 干活\nroot_instructions: 组织团队\n"},
+			want: []wantAgent{
+				builtin(defs.ModelRef{}),
+				{
+					name:             "worker",
+					instructions:     "干活",
+					rootInstructions: "组织团队",
+				},
+			},
+		},
+		{
+			name:    "acp_agent_with_root_instructions_rejected",
+			files:   map[string]string{"agents/worker.yaml": "name: worker\ntype: acp\nacp: {command: worker}\nroot_instructions: 组织团队\n"},
+			wantErr: "worker.yaml: acp agent must not configure root_instructions",
 		},
 		{
 			name: "default_file_overrides_instructions_and_tools",
@@ -1703,6 +1731,7 @@ func TestConfigDefaultAgent(t *testing.T) {
 			for index, want := range tt.want {
 				definition := definitions[index]
 				if definition.Name != want.name || definition.Description != want.description || definition.Instructions != want.instructions ||
+					definition.RootInstructions != want.rootInstructions ||
 					definition.Model != want.model || !slices.Equal(definition.ToolNames, want.toolNames) ||
 					definition.CompactModel != (defs.ModelRef{}) || len(definition.SkillNames) != 0 {
 					t.Fatalf("agent definition = %+v, want %+v", definition, want)
@@ -1711,7 +1740,7 @@ func TestConfigDefaultAgent(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if (agentConfig.Model == nil) != (want.model == defs.ModelRef{}) || agentConfig.Instructions != want.instructions {
+				if (agentConfig.Model == nil) != (want.model == defs.ModelRef{}) || agentConfig.Instructions != want.instructions || agentConfig.RootInstructions != want.rootInstructions {
 					t.Fatalf("GetAgent(%q) = %+v, want %+v", want.name, agentConfig, want)
 				}
 			}
@@ -1730,12 +1759,41 @@ func TestConfigExecutors(t *testing.T) {
 		wantWorkspace string // 以 / 开头时为虚拟或远端路径原样比较，否则相对配置目录
 		wantKind      defs.ExecutorKind
 		wantSSH       *defs.SSHExecutorConfig // IdentityFile 相对配置目录
+		wantDesktop   *defs.DesktopConfig
 	}{
 		{
 			name:          "local_executor_loaded",
 			file:          "sandbox.yaml",
 			body:          "id: sandbox\nkind: local\ndescription: 试验目录\nworkspace_directory: {{workspace}}\n",
 			wantWorkspace: "ws",
+		},
+		{
+			name:          "local_desktop",
+			file:          "sandbox.yaml",
+			body:          "id: sandbox\nkind: local\ndescription: 试验目录\nworkspace_directory: {{workspace}}\ndesktop:\n  vnc_address: ' 127.0.0.1:5901 '\n",
+			wantWorkspace: "ws",
+			wantDesktop:   &defs.DesktopConfig{VNCAddress: "127.0.0.1:5901"},
+		},
+		{
+			name:          "ssh_desktop",
+			file:          "sandbox.yaml",
+			body:          "id: sandbox\nkind: ssh\ndescription: 试验目录\nworkspace_directory: /srv\nssh:\n  address: devbox\ndesktop:\n  vnc_address: 127.0.0.1:5900\n  vnc_password: vnc-secret\n",
+			wantWorkspace: "/srv",
+			wantKind:      defs.ExecutorKindSSH,
+			wantSSH:       &defs.SSHExecutorConfig{Address: "devbox"},
+			wantDesktop:   &defs.DesktopConfig{VNCAddress: "127.0.0.1:5900", VNCPassword: "vnc-secret"},
+		},
+		{
+			name:    "virtual_desktop_rejected",
+			file:    "sandbox.yaml",
+			body:    "id: sandbox\nkind: virtual\ndescription: 试验目录\ndesktop:\n  vnc_address: 127.0.0.1:5900\n",
+			wantErr: "executor desktop is only supported for local, ssh and envd",
+		},
+		{
+			name:    "desktop_bad_address",
+			file:    "sandbox.yaml",
+			body:    "id: sandbox\nkind: local\ndescription: 试验目录\nworkspace_directory: {{workspace}}\ndesktop:\n  vnc_address: 127.0.0.1\n",
+			wantErr: "desktop vnc_address must be host:port",
 		},
 		{
 			name:          "tilde_workspace",
@@ -1916,6 +1974,16 @@ func TestConfigExecutors(t *testing.T) {
 					t.Fatal("caller modified ssh snapshot")
 				}
 			}
+			if !reflect.DeepEqual(executors[0].Desktop, tt.wantDesktop) {
+				t.Fatalf("desktop = %+v, want %+v", executors[0].Desktop, tt.wantDesktop)
+			}
+			if tt.wantDesktop != nil {
+				// 1. 修改返回的 desktop 段后再查一次，核对保存的配置不变。
+				executors[0].Desktop.VNCAddress = "changed"
+				if cfg.GetExecutors()[0].Desktop.VNCAddress != tt.wantDesktop.VNCAddress {
+					t.Fatal("caller modified desktop snapshot")
+				}
+			}
 			// 2. 修改返回值后再查一次，核对保存的配置不变。
 			executors[0].Description = "changed"
 			if cfg.GetExecutors()[0].Description != "试验目录" {
@@ -1955,8 +2023,8 @@ func TestConfigRuntimeDefinitions(t *testing.T) {
 		{
 			name: "executors_in_order",
 			files: map[string]string{
-				"config.yaml":            "server:\n  workspace_directory: ~/work\n",
-				"executors/ssh-dev.yaml": "id: ssh-dev\nkind: ssh\ndescription: 开发机\nworkspace_directory: /srv/app\nssh:\n  address: me@dev:22\n  identity_file: ~/.ssh/id_ed25519\n",
+				"config.yaml":            "server:\n  workspace_directory: ~/work\n  desktop:\n    vnc_address: 127.0.0.1:5900\n",
+				"executors/ssh-dev.yaml": "id: ssh-dev\nkind: ssh\ndescription: 开发机\nworkspace_directory: /srv/app\nssh:\n  address: me@dev:22\n  identity_file: ~/.ssh/id_ed25519\ndesktop:\n  vnc_address: 127.0.0.1:5901\n  vnc_password: vnc-secret\n",
 				"executors/gpu.yaml":     "id: gpu\nkind: virtual\ndescription: 实验环境\n",
 				".ssh/id_ed25519":        "private key",
 			},
@@ -1973,6 +2041,17 @@ func TestConfigRuntimeDefinitions(t *testing.T) {
 					t.Fatalf("executor ids = %v, want %v", ids, want)
 				}
 				local, builtin, memory, gpu, sshDev := executors[0].GetDefinition(), executors[1].GetDefinition(), executors[2].GetDefinition(), executors[3].GetDefinition(), executors[4].GetDefinition()
+				for i, tc := range []struct {
+					definition *defs.ExecutorDefinition
+					want       []defs.ExecutorCapability
+				}{
+					{local, []defs.ExecutorCapability{defs.ExecutorCapabilityFile, defs.ExecutorCapabilityCommand, defs.ExecutorCapabilityTerminal, defs.ExecutorCapabilityBrowser, defs.ExecutorCapabilityDesktop}}, {builtin, []defs.ExecutorCapability{defs.ExecutorCapabilityFile, defs.ExecutorCapabilityCommand}}, {memory, []defs.ExecutorCapability{defs.ExecutorCapabilityFile}}, {gpu, []defs.ExecutorCapability{defs.ExecutorCapabilityFile, defs.ExecutorCapabilityCommand}}, {sshDev, []defs.ExecutorCapability{defs.ExecutorCapabilityFile, defs.ExecutorCapabilityCommand, defs.ExecutorCapabilityTerminal, defs.ExecutorCapabilityBrowser, defs.ExecutorCapabilityDesktop}},
+				} {
+					if !slices.Equal(tc.definition.Capabilities, tc.want) {
+						t.Fatalf("executor %d capabilities = %v, want %v", i, tc.definition.Capabilities, tc.want)
+					}
+				}
+
 				if local.Kind != defs.ExecutorKindLocal || local.WorkspaceDirectory != filepath.Join(home, "work") || local.Description != prompt.LocalExecutorDescription {
 					t.Fatalf("local = %+v, want local kind, the configured server.workspace_directory and the local description", local)
 				}
@@ -1987,6 +2066,15 @@ func TestConfigRuntimeDefinitions(t *testing.T) {
 				}
 				if sshDev.Kind != defs.ExecutorKindSSH || sshDev.WorkspaceDirectory != "/srv/app" {
 					t.Fatalf("ssh-dev = %+v, want ssh kind in /srv/app", sshDev)
+				}
+				if local.Desktop == nil || *local.Desktop != (defs.DesktopConfig{VNCAddress: "127.0.0.1:5900"}) {
+					t.Fatalf("local desktop = %+v, want server.desktop", local.Desktop)
+				}
+				if sshDev.Desktop == nil || *sshDev.Desktop != (defs.DesktopConfig{VNCAddress: "127.0.0.1:5901", VNCPassword: "vnc-secret"}) {
+					t.Fatalf("ssh-dev desktop = %+v, want the configured desktop", sshDev.Desktop)
+				}
+				if builtin.Desktop != nil || memory.Desktop != nil || gpu.Desktop != nil {
+					t.Fatalf("desktop = %+v, %+v, %+v; want only local and ssh-dev to have one", builtin.Desktop, memory.Desktop, gpu.Desktop)
 				}
 				// 内置文档只在 builtin 的工作区里。
 				const builtinSkillPath = "/skills/openvaala/SKILL.md"
@@ -2135,7 +2223,7 @@ func TestConfigRuntimeDefinitions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			definitions, err := cfg.GetRuntimeDefinitions(t.Context())
+			definitions, err := cfg.GetRuntimeDefinitions(t.Context(), nil)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("GetRuntimeDefinitions() error = %v, want %q", err, tt.wantErr)
@@ -3158,6 +3246,7 @@ func TestLoadConfigServer(t *testing.T) {
 		wantToken  string
 		// wantWorkspaceDirectory 里的 {home} 换成用例的主目录。
 		wantWorkspaceDirectory string
+		wantDesktop            *defs.DesktopConfig
 		wantErr                string
 	}{
 		{
@@ -3218,8 +3307,24 @@ func TestLoadConfigServer(t *testing.T) {
 			file:    "server:\n  workspace_directory: ./work\n",
 			wantErr: "server.workspace_directory must be an absolute path",
 		},
+		{
+			name:        "desktop",
+			file:        "server:\n  desktop:\n    vnc_address: ' 127.0.0.1:5900 '\n    vnc_password: vnc-secret\n",
+			wantListen:  "127.0.0.1:8790",
+			wantDesktop: &defs.DesktopConfig{VNCAddress: "127.0.0.1:5900", VNCPassword: "vnc-secret"},
+		},
+		{
+			name:       "desktop_empty_address",
+			file:       "server:\n  desktop:\n    vnc_address: ' '\n    vnc_password: vnc-secret\n",
+			wantListen: "127.0.0.1:8790",
+		},
+		{
+			name:    "desktop_bad_address",
+			file:    "server:\n  desktop:\n    vnc_address: 127.0.0.1\n",
+			wantErr: "desktop vnc_address must be host:port",
+		},
 	}
-	// 2. 加载配置，比较 listen、token 和 workspace_directory，或核对错误。
+	// 2. 加载配置，比较 listen、token、workspace_directory 和 desktop，或核对错误。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			directory := t.TempDir()
@@ -3246,6 +3351,9 @@ func TestLoadConfigServer(t *testing.T) {
 			wantWorkspaceDirectory := strings.ReplaceAll(tt.wantWorkspaceDirectory, "{home}", directory)
 			if loaded.Server.Listen != tt.wantListen || loaded.Server.Token != tt.wantToken || loaded.Server.WorkspaceDirectory != wantWorkspaceDirectory {
 				t.Fatalf("server = %+v, want listen %q token %q workspace directory %q", loaded.Server, tt.wantListen, tt.wantToken, wantWorkspaceDirectory)
+			}
+			if !reflect.DeepEqual(loaded.Server.Desktop, tt.wantDesktop) {
+				t.Fatalf("server.desktop = %+v, want %+v", loaded.Server.Desktop, tt.wantDesktop)
 			}
 		})
 	}

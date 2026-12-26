@@ -121,17 +121,44 @@ export function AppRouter() {
               <Route path="appearance" element={<AppearanceSettingsPage />} />
               <Route path="archived" element={<ArchivedConversationsPage />} />
               <Route path="providers" element={<ProviderListPage />} />
-              <Route path="providers/new" element={<ProviderCreatePage />} />
-              <Route path="providers/edit" element={<ProviderEditPage />} />
+              <Route path="providers/new" element={<ProviderCreatePage />}>
+                <Route path="model" element={null} />
+                <Route path="add-model" element={null} />
+                <Route path="endpoints" element={null} />
+                <Route path="headers" element={null} />
+              </Route>
+              <Route path="providers/edit" element={<ProviderEditPage />}>
+                <Route path="model" element={null} />
+                <Route path="add-model" element={null} />
+                <Route path="endpoints" element={null} />
+                <Route path="headers" element={null} />
+              </Route>
               <Route path="agents" element={<AgentListPage />} />
-              <Route path="agents/new" element={<AgentCreatePage />} />
-              <Route path="agents/edit" element={<AgentEditPage />} />
+              <Route path="agents/new" element={<AgentCreatePage />}>
+                <Route path="tools" element={null} />
+                <Route path="skills" element={null} />
+                <Route path="mcp" element={null} />
+                <Route path="environment" element={null} />
+              </Route>
+              <Route path="agents/edit" element={<AgentEditPage />}>
+                <Route path="tools" element={null} />
+                <Route path="skills" element={null} />
+                <Route path="mcp" element={null} />
+                <Route path="environment" element={null} />
+              </Route>
               <Route path="executors" element={<ExecutorSettingsPage />} />
               <Route path="executors/new" element={<ExecutorCreatePage />} />
-              <Route path="executors/edit" element={<ExecutorEditPage />} />
+              <Route path="executors/edit" element={<ExecutorEditPage />}>
+                <Route path="commands" element={null} />
+              </Route>
               <Route path="hooks" element={<HookSettingsPage />} />
+              <Route path="hooks/detail" element={<HookSettingsPage />} />
               <Route path="skills" element={<SkillSettingsPage />} />
-              <Route path="world-admin" element={<WorldAdminSettingsPage />} />
+              <Route path="skills/detail" element={<SkillSettingsPage />} />
+              <Route path="world-admin" element={<WorldAdminSettingsPage />}>
+                <Route path="target/:target" element={null} />
+                <Route path="add-target" element={null} />
+              </Route>
             </Route>
           </Route>
         </Route>

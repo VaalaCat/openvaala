@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/VaalaCat/openvaala/internal/config"
-	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
@@ -106,7 +106,7 @@ func TestWorldTUILink(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			link, err := world.FormatRemoteAccessURL(base, world.RemoteAccessTarget{Node: "b", Domain: "home", PublicKey: make([]byte, 32), Entries: worldprotocol.PeerEntries{Relays: []string{"wss://relay.test"}}})
+			link, err := worldpeer.FormatRemoteAccessURL(base, worldpeer.RemoteAccessTarget{Node: "b", Domain: "home", PublicKey: make([]byte, 32), Entries: worldprotocol.PeerEntries{Relays: []string{"wss://relay.test"}}})
 			if err != nil {
 				t.Fatal(err)
 			}

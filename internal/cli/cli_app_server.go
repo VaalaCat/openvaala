@@ -188,8 +188,10 @@ func runAppServerCommand(ctx context.Context, args *AppArgs) (err error) {
 		if !ok {
 			return errors.New("app-server stdout must be closable")
 		}
-		if input, err = getInterruptibleInput(input); err != nil {
-			return err
+		if file, ok := input.(*os.File); ok {
+			if input, err = getInterruptibleInput(file); err != nil {
+				return err
+			}
 		}
 		opt.WithStdio(input, output)
 	case appServerListenUnix:

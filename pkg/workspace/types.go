@@ -48,10 +48,16 @@ type DirectoryFile struct {
 
 // ── Workspace 进程请求 ──
 
-// ProcessRequest 描述一条要启动的 bash 命令。
+// ProcessRequest 描述一条要在工作区启动的命令。
 type ProcessRequest struct {
-	// Command 是交给 bash -c 执行的命令文本。
+	// Command 交给目标 Shell 执行；为空且 TTY 为 true 时启动目标的默认交互 Shell。
 	Command string
+	// Program 非空时以参数列表启动指定程序，优先于 Command。
+	Program string
+	// Args 是传给 Program 的参数列表。
+	Args []string
+	// Env 是附加环境变量，格式为 KEY=VALUE；覆盖工作区里同名的变量。
+	Env []string
 	// Directory 是命令的工作目录，绝对路径。
 	Directory string
 	// TTY 是否在终端里运行命令？在终端里运行时输出全部写入 Stdout。
@@ -59,6 +65,8 @@ type ProcessRequest struct {
 	// Rows、Cols 是 TTY 命令的初始终端行列数；为零时按 24×80。
 	Rows, Cols uint16
 	// Stdin 是非 TTY 命令的一次性输入，nil 时读到空输入；TTY 命令的输入用 Process.WriteTerminalInput，传 Stdin 返回错误。
+	// Windows 本机进程不关闭调用方的 *os.File；Wait 会关闭用于转发的其他 io.Closer 并等待读取结束。
+	// 不可关闭的 Reader 由调用方结束读取；会阻塞的 io.Closer 必须支持通过 Close 中断 Read。
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer

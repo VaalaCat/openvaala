@@ -74,6 +74,10 @@ volumes:
 
 Read the runtime token with `docker compose exec openvaala cat /data/runtime-server.yaml`. Open `http://127.0.0.1:8790/web/v1/#token=<token>` with that token. Keep the volume when recreating the container to retain the token and conversations.
 
+### Connect to a desktop from the container
+
+The image ships `openvaala` without a desktop host or graphical environment. To use **Desktop**, set up another Linux or macOS machine as an [SSH executor](computer-use.md#desktop-panel) and install `openvaala-envd` on that machine. Alternatively, configure a VNC address the container can reach. Inside the container, `127.0.0.1` refers to the container, not its host. Alpine can’t run `openvaala-envd`; use VNC or a different machine for the desktop.
+
 ## HTTPS with Caddy
 
 Point your domain at the host and run Caddy on the host. For the relay or control plane, use this Caddyfile:

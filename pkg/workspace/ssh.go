@@ -13,11 +13,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	posixpath "path"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/pkg/sftp"
 	"github.com/sourcegraph/conc"
@@ -68,7 +70,7 @@ func NewSSHWorkspaceOpt(rootDirectory, address, identityFile string) *SSHWorkspa
 // NewSSHWorkspace 校验根目录并解析 SSH 地址，保存工作区配置。
 func NewSSHWorkspace(opt *SSHWorkspaceOpt) (Workspace, error) {
 	// 1. 要求绝对根目录，解析用户名和端口并清理路径。
-	if opt == nil || !filepath.IsAbs(opt.RootDirectory) {
+	if opt == nil || !posixpath.IsAbs(opt.RootDirectory) {
 		return nil, errors.New("ssh workspace requires an absolute root directory")
 	}
 	userName, hostPort, err := parseSSHAddress(opt.Address)
@@ -76,7 +78,7 @@ func NewSSHWorkspace(opt *SSHWorkspaceOpt) (Workspace, error) {
 		return nil, err
 	}
 	cleaned := *opt
-	cleaned.RootDirectory = filepath.Clean(opt.RootDirectory)
+	cleaned.RootDirectory = posixpath.Clean(opt.RootDirectory)
 	return &sshWorkspaceImpl{
 		opt:      &cleaned,
 		userName: userName,
@@ -84,6 +86,12 @@ func NewSSHWorkspace(opt *SSHWorkspaceOpt) (Workspace, error) {
 		logger:   newSSHLogger(opt.Telemetry, hostPort),
 	}, nil
 }
+
+// GetPathStyle 返回 SSH 工作区的 POSIX 路径写法。
+func (*sshWorkspaceImpl) GetPathStyle() defs.PathStyle { return defs.PathStylePOSIX }
+
+// UsesShellProcessCommand SSH 是否通过远端 shell 启动 stdio 进程？
+func (*sshWorkspaceImpl) UsesShellProcessCommand() bool { return true }
 
 // GetRootDirectory 返回远端工作区根目录。
 func (w *sshWorkspaceImpl) GetRootDirectory() string {
@@ -124,17 +132,29 @@ func (w *sshWorkspaceImpl) ReadFile(ctx context.Context, path string, offset int
 	return readFileContent(file, info.Size(), offset, limit)
 }
 
+// getWritePath 清理远端写入路径并检查它是否在工作区内。
+func (w *sshWorkspaceImpl) getWritePath(target string) (string, error) {
+	// 1. 绝对路径清理后必须等于根目录，或以根目录加分隔符开头。
+	target = posixpath.Clean(target)
+	root := w.opt.RootDirectory
+	if !posixpath.IsAbs(target) || !IsWorkspacePathWithin(w, root, target) {
+		return "", ErrOutsideWorkspace
+	}
+	return target, nil
+}
+
 // WriteFile 写入远端工作区内的完整文件。
 func (w *sshWorkspaceImpl) WriteFile(ctx context.Context, path string, content []byte, mode fs.FileMode, createOnly bool) error {
 	// 1. 检查目标在根目录内，取得连接后以临时文件提交写入。
-	if _, err := getRelativePath(w.opt.RootDirectory, path); err != nil {
+	path, err := w.getWritePath(path)
+	if err != nil {
 		return err
 	}
 	connection, err := w.getConnection(ctx)
 	if err != nil {
 		return err
 	}
-	return connection.writeFileAtomically(filepath.Clean(path), content, mode, createOnly)
+	return connection.writeFileAtomically(path, content, mode, createOnly)
 }
 
 // OpenFileReader 打开远端文件的读取端。
@@ -144,7 +164,7 @@ func (w *sshWorkspaceImpl) OpenFileReader(ctx context.Context, path string) (io.
 	if err != nil {
 		return nil, err
 	}
-	file, err := connection.files.Open(getAbsolutePath(w.opt.RootDirectory, path))
+	file, err := connection.files.Open(getPOSIXAbsolutePath(w.opt.RootDirectory, path))
 	if err != nil {
 		return nil, err
 	}
@@ -158,8 +178,8 @@ func (w *sshWorkspaceImpl) CreateFileWriter(ctx context.Context, path string, mo
 	if err != nil {
 		return nil, err
 	}
-	target := getAbsolutePath(w.opt.RootDirectory, path)
-	if err := connection.files.MkdirAll(filepath.Dir(target)); err != nil {
+	target := getPOSIXAbsolutePath(w.opt.RootDirectory, path)
+	if err := connection.files.MkdirAll(posixpath.Dir(target)); err != nil {
 		return nil, err
 	}
 	file, err := connection.files.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
@@ -177,7 +197,8 @@ func (w *sshWorkspaceImpl) CreateFileWriter(ctx context.Context, path string, mo
 // AppendFile 通过 SFTP 续写文件并返回实际大小。
 func (w *sshWorkspaceImpl) AppendFile(ctx context.Context, path string, offset int64, data []byte) (int64, bool, error) {
 	// 1. 取得 SFTP 连接，只在首片创建父目录和文件。
-	if _, err := getRelativePath(w.opt.RootDirectory, path); err != nil {
+	path, err := w.getWritePath(path)
+	if err != nil {
 		return 0, false, err
 	}
 	connection, err := w.getConnection(ctx)
@@ -186,7 +207,7 @@ func (w *sshWorkspaceImpl) AppendFile(ctx context.Context, path string, offset i
 	}
 	flags := os.O_WRONLY
 	if offset == 0 {
-		if err := connection.files.MkdirAll(filepath.Dir(path)); err != nil {
+		if err := connection.files.MkdirAll(posixpath.Dir(path)); err != nil {
 			return 0, false, err
 		}
 		flags |= os.O_CREATE
@@ -212,10 +233,12 @@ func (w *sshWorkspaceImpl) AppendFile(ctx context.Context, path string, offset i
 // RenameFile 使用 SFTP 在工作区内改名。
 func (w *sshWorkspaceImpl) RenameFile(ctx context.Context, path, destination string) error {
 	// 1. 解析新旧路径，再通过 SFTP 改名。
-	if _, err := getRelativePath(w.opt.RootDirectory, path); err != nil {
+	path, err := w.getWritePath(path)
+	if err != nil {
 		return err
 	}
-	if _, err := getRelativePath(w.opt.RootDirectory, destination); err != nil {
+	destination, err = w.getWritePath(destination)
+	if err != nil {
 		return err
 	}
 	connection, err := w.getConnection(ctx)
@@ -264,7 +287,8 @@ func (w *sshWorkspaceImpl) ReadDirectory(ctx context.Context, path string) ([]*D
 // CreateDirectory 在远端工作区内递归创建目录。
 func (w *sshWorkspaceImpl) CreateDirectory(ctx context.Context, path string) error {
 	// 1. 检查路径在根目录内，取得连接并创建目录。
-	if _, err := getRelativePath(w.opt.RootDirectory, path); err != nil {
+	path, err := w.getWritePath(path)
+	if err != nil {
 		return err
 	}
 	connection, err := w.getConnection(ctx)
@@ -277,7 +301,8 @@ func (w *sshWorkspaceImpl) CreateDirectory(ctx context.Context, path string) err
 // Remove 删除远端工作区内的文件或空目录。
 func (w *sshWorkspaceImpl) Remove(ctx context.Context, path string) error {
 	// 1. 检查路径在根目录内，取得连接并删除目标。
-	if _, err := getRelativePath(w.opt.RootDirectory, path); err != nil {
+	path, err := w.getWritePath(path)
+	if err != nil {
 		return err
 	}
 	connection, err := w.getConnection(ctx)
@@ -319,8 +344,8 @@ func (w *sshWorkspaceImpl) StartProcess(ctx context.Context, request *ProcessReq
 	}
 	// 3. TTY 时按请求行列数申请 xterm-256color 终端，把会话的 StdinPipe 存为终端输入端；非 TTY 使用请求的 Stdin。
 	if request.TTY {
-		size := getTerminalSize(request.Rows, request.Cols)
-		if err := session.RequestPty("xterm-256color", int(size.Rows), int(size.Cols), ssh.TerminalModes{}); err != nil {
+		rows, cols := getTerminalSize(request.Rows, request.Cols)
+		if err := session.RequestPty("xterm-256color", int(rows), int(cols), ssh.TerminalModes{}); err != nil {
 			_ = session.Close()
 			return nil, err
 		}
@@ -544,7 +569,7 @@ func (c *sshConnection) writeFileAtomically(target string, content []byte, mode 
 	if _, err := rand.Read(random); err != nil {
 		return err
 	}
-	temporary := filepath.Join(filepath.Dir(target), ".openvaala-write-"+hex.EncodeToString(random))
+	temporary := posixpath.Join(posixpath.Dir(target), ".openvaala-write-"+hex.EncodeToString(random))
 	file, err := c.files.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
 		return err
@@ -712,8 +737,8 @@ func (p *sshProcessImpl) ResizeTerminal(rows, cols uint16) error {
 	if p.terminalInput == nil {
 		return ErrTTYInputUnsupported
 	}
-	size := getTerminalSize(rows, cols)
-	return p.session.WindowChange(int(size.Rows), int(size.Cols))
+	rows, cols = getTerminalSize(rows, cols)
+	return p.session.WindowChange(int(rows), int(cols))
 }
 
 // WriteTerminalInput 写入远端命令的 TTY 输入端。

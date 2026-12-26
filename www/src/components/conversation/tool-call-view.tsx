@@ -11,7 +11,7 @@ import {
   type ReactNode,
 } from "react"
 import type { ParseKeys } from "i18next"
-import { ImageIcon } from "lucide-react"
+import { ImageIcon, TriangleAlertIcon } from "lucide-react"
 import {
   Bot,
   CircleSlash,
@@ -252,6 +252,14 @@ export function ToolCard({
         />
       )
   const content = result?.content
+  const isDisconnected =
+    name === "list_commands"
+      ? getArrayField(content, "commands").some(
+          (command) => getStringField(command, "status") === "disconnected"
+        )
+      : ["bash", "read_command_output", "write_stdin", "stop_command"].includes(
+          name
+        ) && getStringField(content, "status") === "disconnected"
   const resultSection =
     children ??
     (content != null && (
@@ -312,6 +320,8 @@ export function ToolCard({
     !!resultSummary ||
     !!target ||
     !!error ||
+    !!result?.notice ||
+    isDisconnected ||
     images.length > 0
   return (
     <Collapsible
@@ -344,6 +354,21 @@ export function ToolCard({
       >
         {disclosure?.isChosen && (
           <div className="process-disclosure-content ml-2 flex min-w-0 flex-col gap-3 border-l py-2 pr-2 pl-6">
+            {(isDisconnected || result?.notice) && (
+              <div className="flex min-w-0 flex-col gap-1">
+                {isDisconnected && (
+                  <div className="flex items-center gap-2 text-ui color-warning">
+                    <TriangleAlertIcon className="size-3.5 shrink-0" aria-hidden />
+                    {t("conversation.tool.command.status.disconnected")}
+                  </div>
+                )}
+                {result?.notice && (
+                  <p className="text-caption wrap-anywhere color-muted">
+                    {result.notice}
+                  </p>
+                )}
+              </div>
+            )}
             {resultSummary && (
               <div className="min-w-0 text-ui color-muted">{resultSummary}</div>
             )}

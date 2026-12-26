@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"path"
 	"reflect"
 	"slices"
 	"strconv"
@@ -225,6 +226,35 @@ func newMethodHandler[P any, R any](
 	return newMethodHandlerWithResult[P, R](func(ctx context.Context, connection *serverConnection, params *P) (any, error) {
 		return handle(ctx, connection, params)
 	})
+}
+
+// newDeferredMethodHandler 在请求循环解析参数，随后在连接任务中调用会阻塞的方法。
+func newDeferredMethodHandler[P any, R any](handle func(context.Context, *serverConnection, *P) (R, error)) methodHandler {
+	return newMethodHandlerWithResult[P, R](func(ctx context.Context, connection *serverConnection, params *P) (any, error) {
+		return deferredResponse(func() (any, error) { return handle(ctx, connection, params) }), nil
+	})
+}
+
+// newOrderedMethodHandler 在请求循环解析参数并取键，业务方法在对应队列执行。
+func newOrderedMethodHandler[P any, R any](handle func(context.Context, *serverConnection, *P) (R, error), key func(*P) requestOrderKey) methodHandler {
+	return newMethodHandlerWithResult[P, R](func(ctx context.Context, connection *serverConnection, params *P) (any, error) {
+		return orderedResponse{key: key(params), wait: func() (any, error) { return handle(ctx, connection, params) }}, nil
+	})
+}
+
+// newConversationMethodHandler 按对话排列会改变其状态的请求。
+func newConversationMethodHandler[P any, R any](handle func(context.Context, *serverConnection, *P) (R, error), id func(*P) defs.ConversationID) methodHandler {
+	return newOrderedMethodHandler(handle, func(p *P) requestOrderKey { return requestOrderKey{conversationID: id(p)} })
+}
+
+// getFileRequestOrderKey 生成读写共用的排队键，不修改实际读写路径。
+func getFileRequestOrderKey(location defs.FileLocation) requestOrderKey {
+	// 1. 将路径分隔符、点路径和大小写归一到队列键。
+	return requestOrderKey{
+		conversationID: location.ConversationID,
+		fileExecutorID: location.ExecutorID,
+		filePath:       strings.ToLower(path.Clean(strings.ReplaceAll(location.Path, `\`, "/"))),
+	}
 }
 
 // newMethodHandlerWithResult 登记线上结果类型并在调用处理函数前解析参数。

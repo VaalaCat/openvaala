@@ -1,6 +1,11 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { decodeBrowserFrame, decodeMuxFrame } from "./mux"
+import {
+  decodeBrowserFrame,
+  encodeDesktopStream,
+  decodeMuxFrame,
+  StreamKindDesktop,
+} from "./mux"
 
 const header = [1, 5, 0, 1, 0, 0, 0, 1]
 const jpeg = [0xff, 0xd8, 0xff, 0xd9]
@@ -31,7 +36,7 @@ for (const { name, data, badHeader, badMetadata, seq = 7 } of [
   },
   {
     name: "unknown kind",
-    data: Uint8Array.of(...wire.subarray(0, 3), 2, ...wire.subarray(4)),
+    data: Uint8Array.of(...wire.subarray(0, 3), 4, ...wire.subarray(4)),
     badHeader: true,
   },
   {
@@ -68,3 +73,15 @@ for (const { name, data, badHeader, badMetadata, seq = 7 } of [
     assert.deepEqual(image, { seq, metadata: {}, jpeg: Uint8Array.from(jpeg) })
   })
 }
+
+test("desktop mux bytes match the shared header and preserve nonzero offsets", () => {
+  const bytes = Uint8Array.of(0x23, 0xff, 0x00).subarray(1)
+  const frame = encodeDesktopStream(0x01020304, bytes)
+  assert.deepEqual([...frame], [1, 5, 0, 2, 1, 2, 3, 4, 255, 0])
+  assert.deepEqual(decodeMuxFrame(Uint8Array.of(0, ...frame).subarray(1)), {
+    flags: 5,
+    kind: StreamKindDesktop,
+    streamID: 0x01020304,
+    payload: bytes,
+  })
+})

@@ -1,3 +1,5 @@
+//go:build !windows
+
 package workspace_test
 
 import (
@@ -53,6 +55,46 @@ func TestLocalWorkspaceWaitWithOpenOutput(t *testing.T) {
 			}
 			if stdout.String() != "stdout" || stderr.String() != "stderr" {
 				t.Fatalf("stdout = %q, stderr = %q", stdout.String(), stderr.String())
+			}
+		})
+	}
+}
+
+func TestLocalProcessRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		request workspace.ProcessRequest
+		want    string
+	}{
+		{
+			name: "program arguments and environment",
+			request: workspace.ProcessRequest{
+				Program: "bash",
+				Args:    []string{"-c", `printf '%s|%s' "$TEST_REQUEST" "$1"`, "bash", `a ' & b`},
+				Env:     []string{"TEST_REQUEST=request value"},
+				Command: "exit 3",
+			},
+			want: `request value|a ' & b`,
+		},
+		{
+			name: "empty command without TTY",
+			want: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			ws, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(root).WithEnvironment([]string{"TEST_REQUEST=base"}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var output bytes.Buffer
+			tc.request.Directory, tc.request.Stdout = root, &output
+			p, err := ws.StartProcess(t.Context(), &tc.request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if exit, err := waitProcess(t, p); exit != 0 || err != nil || output.String() != tc.want {
+				t.Fatalf("exit=%d output=%q err=%v", exit, output.String(), err)
 			}
 		})
 	}

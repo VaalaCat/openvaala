@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -35,7 +36,7 @@ func TestDomainLookupResponseDeadline(t *testing.T) {
 				if err != nil {
 					return
 				}
-				accepted, err := AcceptSecureChannel(r.Context(), &directFrameTransport{socket}, peer)
+				accepted, err := worldpeer.AcceptSecureChannel(r.Context(), &worldpeer.WebSocketFrames{Conn: socket}, peer)
 				if err != nil {
 					return
 				}

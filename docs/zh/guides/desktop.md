@@ -1,8 +1,8 @@
 # OpenVaala App {#桌面端}
 
-OpenVaala App 支持 macOS、Linux、Android 和 iOS。本页介绍桌面版的两种界面和手机上的连接方式，安装包和本地构建方式见[安装](../getting-started/install.md)。
+OpenVaala App 支持 macOS、Linux、Windows、Android 和 iOS。本页介绍桌面版的两种界面和手机上的连接方式，安装包和本地构建方式见[安装](../getting-started/install.md)。
 
-在 macOS 和 Linux 上，App 包含完整的命令行工具和两种界面：
+在 macOS、Linux 和 Windows 上，App 包含完整的命令行工具和两种界面：
 
 - **原生界面**（默认）：OpenVaala 自己绘制的界面，多了一些功能，比如内置终端。
 - **WebView**：在原生窗口里显示 [Web 界面](web.md)，用 `--webview` 启动。
@@ -48,6 +48,8 @@ openvaala-app app --webview     # WebView 窗口
 
 桌面端启动的 Runtime 服务在你关掉窗口后会继续运行，直到你执行 `openvaala serve stop`。
 
+用桌面版 App 启动的 Runtime 服务自带桌面服务。如果 App 接上的是由独立 CLI `openvaala` 启动的服务，要在那台机器上[另装 `openvaala-envd`](../getting-started/install.md#desktop-host)，或给 Executor 配置 VNC。仅在查看端安装 App 不会给远端装上桌面服务。
+
 关掉窗口不会停下你已经发出的任何任务：正在运行的 Turn 会继续，可能继续消耗模型 Provider 的额度。原生界面终端面板里打开的终端也会继续运行，下次启动后回到终端面板。
 
 在目标机器的「设置 → World → 远程访问」打开开关，保存并重启。用另一台设备扫码，或在桌面系统上运行 `openvaala app --url '<远程访问链接>'`。即使加了 `--webview`，World 链接也会用原生界面打开。App 会把连接和 Token 保存在服务器列表中。
@@ -68,6 +70,12 @@ openvaala-app app --webview     # WebView 窗口
 
 两种界面都可以在设置里切换中英文、切换浅色和深色主题。原生界面默认是中文，在通用设置的 **语言** 里修改。
 
+## 桌面和浏览器面板
+
+在 MyGo 原生界面中，只要有一台 Executor 能开桌面，标签栏的「+」菜单或标签页抽屉就会显示「桌面」；有多台时可在二级菜单里选，无需更改对话的工作位置。Android 版仅在连接远程 Runtime 服务时显示此入口，使用 App 内置的本机服务时不显示。你可以看画面、点击、拖动、滚动、输入文字和发送组合键。能否同步剪贴板和改分辨率取决于桌面来源。见[本机、SSH 和 VNC 的设置](computer-use.md#desktop-panel)及[打不开怎么办](computer-use.md#desktop-troubleshooting)。
+
+在桌面或浏览器面板的工具栏打开「只读」，就可以只看画面，不向远端发送键鼠输入。两种面板变窄时，都在工具栏的「⋯」菜单里找「只读」。关闭后可以接管操作。这不会停下 Agent 的操作。WebView 的用法见 [Web 界面](web.md)。
+
 ## 平台说明
 
 ### macOS
@@ -82,11 +90,14 @@ openvaala-app app --webview     # WebView 窗口
 - 原生界面需要 GTK 4.14 或更高版本：Debian 和 Ubuntu 上是 `libgtk-4-1`，Fedora 和 Arch Linux 上是 `gtk4`。
 - WebView 界面还需要 WebKitGTK 6.0：Debian 和 Ubuntu 上是 `libwebkitgtk-6.0-4`，Fedora 上是 `webkitgtk6.0`，Arch Linux 上是 `webkitgtk-6.0`，openSUSE 上是 `libwebkitgtk-6_0-4`。如果没装 WebKitGTK，去掉 `--webview` 就能打开原生界面。
 
+### Windows
+
+- 支持 Windows 10 1809 或更高版本和 Windows 11，架构为 x64 或 ARM64。从 [Releases](https://github.com/VaalaCat/openvaala/releases) 下载并运行 `openvaala-setup-<version>-<arch>.exe`。
+- 只有 `--webview` 模式需要 Microsoft Edge WebView2 Runtime。Windows 11 自带；Windows 10 若未安装，可[从微软下载](https://developer.microsoft.com/microsoft-edge/webview2/)。原生界面不需要它。
+
 ### Android 和 iOS
 
 移动版 App 打开原生界面，连接其他机器上的 Runtime 服务。本地构建方式见[移动版 App](../getting-started/install.md#移动版-app)。
-
-不支持 Windows。
 
 ## 从桌面端使用 CLI
 
@@ -96,5 +107,7 @@ openvaala-app app --webview     # WebView 窗口
 # macOS
 /Applications/OpenVaala.app/Contents/MacOS/OpenVaala tui
 ```
+
+在 Windows 上，从安装目录运行 `OpenVaala.exe`，例如在 PowerShell 里运行 `./OpenVaala.exe app --webview`。运行 `tui`、`serve` 等命令也可以直接下载独立的 `openvaala-windows-<arch>.exe`。
 
 如果你还另外装了一个不同版本的 `openvaala`，当正在运行的 Runtime 服务是由另一个可执行文件启动的时候，客户端会给出提示。运行 `openvaala serve stop`，再让你想用的那个重新启动它。

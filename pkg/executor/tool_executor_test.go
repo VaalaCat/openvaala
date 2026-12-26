@@ -11,10 +11,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/openvaala/internal/testprocess"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/hook"
@@ -1781,7 +1781,7 @@ func TestToolExecutorRunUsesTurnRoutes(t *testing.T) {
 			}
 			if tt.killServer {
 				pid := getServerPID(t, toolExecutor, "fake")
-				if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+				if err := testprocess.Kill(pid); err != nil {
 					t.Fatal(err)
 				}
 				deadline := time.Now().Add(5 * time.Second)

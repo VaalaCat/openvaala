@@ -159,7 +159,8 @@ actor ServerListFixtureTransport: RuntimeTransport {
             }
             try reply(request.id, SubscribeConversationResult(title: title, sessions: sessions))
         case "session/subscribe":
-            try reply(request.id, SubscribeSessionResult(lastSavedOrdinal: 59, pendingInputs: SessionPendingInputs()))
+            let params = try JSONDecoder().decode(SessionParams.self, from: JSONEncoder().encode(request.params))
+            try reply(request.id, SubscribeSessionResult(historySource: "native:\(params.sessionID)", lastSavedOrdinal: 59, pendingInputs: SessionPendingInputs()))
         case "session/items/list":
             let params = try JSONDecoder().decode(ListItemsParams.self, from: JSONEncoder().encode(request.params))
             if params.sessionID == "branch", host == "sessions.example.com" || host.hasPrefix("workspace-ui") {
@@ -288,7 +289,7 @@ actor ServerListFixtureTransport: RuntimeTransport {
                 .init(session: session, state: .running, activeTurnID: sideTurn,
                       context: .init(window: 0, tokens: 0, source: .unknown), usage: .init(input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0))]))
         case "session/subscribe" where target == sideID:
-            try reply(request.id, SubscribeSessionResult(lastSavedOrdinal: workspaceSideItems.last?.ordinal ?? 1, pendingInputs: .init()))
+            try reply(request.id, SubscribeSessionResult(historySource: "native:\(sideRoot)", lastSavedOrdinal: workspaceSideItems.last?.ordinal ?? 1, pendingInputs: .init()))
         case "session/items/list" where target == sideID:
             let params = try JSONDecoder().decode(ListItemsParams.self, from: raw)
             let inherited = logged(1, message(id: "side-inherited", text: "旁支不应显示的主对话历史", user: true))
@@ -351,7 +352,7 @@ actor ServerListFixtureTransport: RuntimeTransport {
             return try replyToNewConversationRequest(request)
         case "executor/list":
             try reply(request.id, ListExecutorsResult(defaultExecutorID: "local", executors: [
-                .init(id: "local", kind: .local, workspaceDirectory: repo), .init(id: "staging", kind: .ssh, workspaceDirectory: "/srv/staging")]))
+                .init(id: "local", kind: .local, workspaceDirectory: repo, pathStyle: .posix), .init(id: "staging", kind: .ssh, workspaceDirectory: "/srv/staging", pathStyle: .posix)]))
         case "executor/resolveDirectory":
             let params = try JSONDecoder().decode(ResolveDirectoryParams.self, from: raw)
             try reply(request.id, ResolveDirectoryResult(workspaceDirectory: params.directory.hasPrefix("/") ? params.directory : "/srv/staging/\(params.directory)"))
@@ -421,7 +422,8 @@ actor ServerListFixtureTransport: RuntimeTransport {
             let params = try JSONDecoder().decode(SessionParams.self, from: raw)
             let options = params.sessionID == "parity-worker" ? ExternalOptions(model: .init(kind: "model", id: "model", label: "模型", currentValue: "Studio Review"),
                 thought: .init(kind: "thought", id: "effort", label: "推理强度", currentValue: "适中")) : nil
-            try reply(request.id, SubscribeSessionResult(options: options, lastSavedOrdinal: 99, pendingInputs: .init()))
+            let historySource = params.sessionID == "parity-worker" || params.conversationID == "imported" ? "external:studio:local:" : "native:\(params.sessionID)"
+            try reply(request.id, SubscribeSessionResult(options: options, historySource: historySource, lastSavedOrdinal: 99, pendingInputs: .init()))
         case "session/items/list":
             let params = try JSONDecoder().decode(ListItemsParams.self, from: raw)
             let rows: [LoggedItem]
@@ -499,7 +501,7 @@ actor ServerListFixtureTransport: RuntimeTransport {
             try reply(request.id, ListAgentsResult(agents: [.init(name: "default", type: .native), .init(name: "studio", type: .acp)]))
         case "executor/list":
             try reply(request.id, ListExecutorsResult(defaultExecutorID: "local", executors: [
-                .init(id: "local", kind: .local, workspaceDirectory: "/workspace"), .init(id: "remote", kind: .ssh, workspaceDirectory: "/srv/root")]))
+                .init(id: "local", kind: .local, workspaceDirectory: "/workspace", pathStyle: .posix), .init(id: "remote", kind: .ssh, workspaceDirectory: "/srv/root", pathStyle: .posix)]))
         case "model/list":
             let params = try JSONDecoder().decode(ListModelsParams.self, from: raw)
             let external = params.agentName == "studio"
@@ -590,7 +592,7 @@ actor ServerListFixtureTransport: RuntimeTransport {
             switch request.method {
             case "conversation/open": try reply(request.id, ConversationResult(conversation: record))
             case "conversation/subscribe": try reply(request.id, SubscribeConversationResult(title: "新建结果"))
-            case "session/subscribe": try reply(request.id, SubscribeSessionResult(lastSavedOrdinal: 2, pendingInputs: SessionPendingInputs()))
+            case "session/subscribe": try reply(request.id, SubscribeSessionResult(historySource: "native:\(rootID)", lastSavedOrdinal: 2, pendingInputs: SessionPendingInputs()))
             case "session/items/list": try reply(request.id, ListItemsResult(items: [logged(2, message(id: "new-answer", text: "已收到首条消息")),
                 logged(1, message(id: "new-input", text: text, user: true))]))
             default: try reply(request.id, GetTurnsResult(turns: []))
@@ -660,7 +662,7 @@ actor ServerListFixtureTransport: RuntimeTransport {
         case "conversation/subscribe":
             try reply(request.id, SubscribeConversationResult(title: title))
         case "session/subscribe":
-            try reply(request.id, SubscribeSessionResult(lastSavedOrdinal: Ordinal(count), pendingInputs: SessionPendingInputs()))
+            try reply(request.id, SubscribeSessionResult(historySource: "native:\(sessionID)", lastSavedOrdinal: Ordinal(count), pendingInputs: SessionPendingInputs()))
         case "session/items/list":
             let items = (1...count).reversed().map { n -> LoggedItem in
                 let turn = "timeline-\((n - 1) / 5)"
@@ -689,7 +691,8 @@ actor ServerListFixtureTransport: RuntimeTransport {
         let raw = try JSONEncoder().encode(request.params)
         switch request.method {
         case "session/subscribe":
-            try reply(request.id, SubscribeSessionResult(lastSavedOrdinal: 0, pendingInputs: composerPendingInputs))
+            let params = try JSONDecoder().decode(SessionParams.self, from: raw)
+            try reply(request.id, SubscribeSessionResult(historySource: "native:\(params.sessionID)", lastSavedOrdinal: 0, pendingInputs: composerPendingInputs))
         case "session/items/list":
             try reply(request.id, ListItemsResult(items: []))
         case "attachment/uploadChunk":
@@ -812,7 +815,7 @@ actor ServerListFixtureTransport: RuntimeTransport {
                 usage: TokenUsage(input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0))
             try reply(request.id, SubscribeConversationResult(title: title, sessions: [info]))
         case "session/subscribe":
-            try reply(request.id, SubscribeSessionResult(lastSavedOrdinal: Ordinal(items.count), pendingInputs: SessionPendingInputs()))
+            try reply(request.id, SubscribeSessionResult(historySource: "native:\(sessionID)", lastSavedOrdinal: Ordinal(items.count), pendingInputs: SessionPendingInputs()))
         case "session/items/list":
             try reply(request.id, ListItemsResult(items: Array(items.reversed())))
         case "session/turns/get":
@@ -945,8 +948,8 @@ actor ServerListFixtureTransport: RuntimeTransport {
         let decoder = JSONDecoder()
         switch request.method {
         case "executor/list":
-            let details = settingsExecutors.values.map { ExecutorDetails(id: $0.id, kind: $0.kind, description: $0.description, workspaceDirectory: $0.workspaceDirectory) }
-            try reply(request.id, ListExecutorsResult(defaultExecutorID: "local", executors: [.init(id: "local", kind: .local)] + details))
+            let details = settingsExecutors.values.map { ExecutorDetails(id: $0.id, kind: $0.kind, description: $0.description, workspaceDirectory: $0.workspaceDirectory, pathStyle: .posix) }
+            try reply(request.id, ListExecutorsResult(defaultExecutorID: "local", executors: [.init(id: "local", kind: .local, pathStyle: .posix)] + details))
         case "executor/config/list":
             try reply(request.id, ListExecutorConfigsResult(executors: Array(settingsExecutors.values)))
         case "executor/sshConfigHosts":

@@ -1,6 +1,7 @@
 package runtimeclient
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,15 +17,13 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 )
 
 // ── Client 错误 ──
 
 // ErrConnectionLost 表示请求发出后连接断开，服务端是否执行未知。
 var ErrConnectionLost = errors.New("connection to runtime server lost")
-
-// ErrUnauthorized 表示服务端拒绝了 token；Client.Run 遇到它时返回，不再重连。
-var ErrUnauthorized = errors.New("runtime server rejected the token")
 
 // ErrClientStopped 表示 Client.Run 已返回，不再处理调用。
 var ErrClientStopped = errors.New("runtime client has stopped")
@@ -308,6 +307,11 @@ type SetSessionModelRequest struct {
 // ClientEvent 是 Client 按发生顺序交付给调用方的事件。
 type ClientEvent interface{ isClientEvent() }
 
+// ExecutorStatusChanged 由服务端在已订阅机器的在线状态变化时发出。
+type ExecutorStatusChanged runtimeprotocol.ExecutorStatusUpdatedParams
+
+func (*ExecutorStatusChanged) isClientEvent() {}
+
 // ConnectionState 是 Client 与服务端连接的阶段。
 type ConnectionState string
 
@@ -333,7 +337,7 @@ type ConnectionChanged struct {
 	ServerID   string
 	ServerInfo runtimeprotocol.ServerInfo
 	// WorldRoute 是连通并完成初始化的 World 路径，普通 WebSocket 或未连接时为空。
-	WorldRoute world.PeerRoute
+	WorldRoute worldpeer.PeerRoute
 }
 
 // RunningConversationsChanged 由 Client 在订阅完成、集合变化、连接丢失或订阅失败时交付；未知时不把空切片当成空集合。
@@ -635,17 +639,20 @@ type wireNotification struct {
 
 // wireMessage 是服务端发来的一帧：响应带 ID 与 Result 或 Error，通知只带 Method 与 Params。
 type wireMessage struct {
-	ID     json.RawMessage `json:"id"`
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params"`
-	Result json.RawMessage `json:"result"`
-	Error  *ResponseError  `json:"error"`
+	desktopStream *desktopStream
+	desktopErr    error
+	ID            json.RawMessage `json:"id"`
+	Method        string          `json:"method"`
+	Params        json.RawMessage `json:"params"`
+	Result        json.RawMessage `json:"result"`
+	Error         *ResponseError  `json:"error"`
 }
 
 // pendingClientCall 保存本连接等待回复的请求方法和通道。
 type pendingClientCall struct {
-	method string
-	reply  chan *wireMessage
+	desktopCtx context.Context
+	method     string
+	reply      chan *wireMessage
 }
 
 // notificationParams 汇集各通知可能带的字段，按通知名读取需要的部分。
@@ -731,7 +738,7 @@ type conversationOpenResult struct {
 // connectionReady 由连接任务在拨号并完成 initialize 后触发；serverID 是 initialize 返回的 server_id。
 type connectionReady struct {
 	connection *clientConnection
-	worldRoute world.PeerRoute
+	worldRoute worldpeer.PeerRoute
 	runtimeprotocol.InitializeResult
 }
 

@@ -57,6 +57,7 @@ import {
   renameProjectOptions,
   type ConversationListFilter,
 } from "@/lib/query/conversation"
+import { shouldShowLoadError } from "@/lib/rpc-error"
 import {
   getWorkDirectoryParts,
   getWorkLocationSettings,
@@ -74,6 +75,7 @@ export function ProjectGroup({
   expanded,
   hasRunningConversation,
   onToggle,
+  viewedConversationID,
   viewedConversation,
   inboundThreads,
 }: {
@@ -88,6 +90,7 @@ export function ProjectGroup({
   expanded: boolean
   hasRunningConversation: boolean
   onToggle(): void
+  viewedConversationID?: Conversation["id"]
   viewedConversation?: Conversation
   inboundThreads?: Map<string, WorldThreadBinding>
 }) {
@@ -170,7 +173,7 @@ export function ProjectGroup({
         rootSession={session}
         connection={connection}
         running={running}
-        isOpened={conversation.id === viewedConversation?.id}
+        isOpened={conversation.id === viewedConversationID}
         threadBinding={inboundThreads?.get(conversation.id)}
       />
     )
@@ -405,42 +408,40 @@ function ProjectConversations({
   const query = useInfiniteQuery(
     conversationListOptions(connection, filter, 20)
   )
-  if (!isConnected && !query.data)
-    return (
-      viewedConversation && <ul>{renderConversation(viewedConversation)}</ul>
-    )
+  const viewedRow = viewedConversation && (
+    <ul>{renderConversation(viewedConversation)}</ul>
+  )
   return (
-    <InfiniteList
-      query={query}
-      paused={!isConnected}
-      direction="down"
-      emptyState={
-        viewedConversation ? (
-          <ul>{renderConversation(viewedConversation)}</ul>
-        ) : null
-      }
-      shouldShowError={() => false}
-      getItems={(page) => page.conversations}
-      renderItems={(items) => [
-        ...items.map(({ conversation, root_session }) =>
-          renderConversation(conversation, root_session)
-        ),
-        viewedConversation &&
-        !items.some(
-          ({ conversation }) => conversation.id === viewedConversation.id
-        )
-          ? renderConversation(viewedConversation)
-          : null,
-      ]}
-      renderNextPage={(fetchNextPage, disabled) => (
-        <SidebarMenuButton
-          className="h-8 pl-8 text-caption color-muted"
-          disabled={disabled}
-          onClick={fetchNextPage}
-        >
-          {t("conversationList.directory.showMore")}
-        </SidebarMenuButton>
-      )}
-    />
+    <>
+      {!isConnected && !query.data && viewedRow}
+      <InfiniteList
+        query={query}
+        paused={!isConnected}
+        direction="down"
+        emptyState={viewedRow}
+        shouldShowError={shouldShowLoadError}
+        getItems={(page) => page.conversations}
+        renderItems={(items) => [
+          ...items.map(({ conversation, root_session }) =>
+            renderConversation(conversation, root_session)
+          ),
+          viewedConversation &&
+          !items.some(
+            ({ conversation }) => conversation.id === viewedConversation.id
+          )
+            ? renderConversation(viewedConversation)
+            : null,
+        ]}
+        renderNextPage={(fetchNextPage, disabled) => (
+          <SidebarMenuButton
+            className="h-8 pl-8 text-caption color-muted"
+            disabled={disabled}
+            onClick={fetchNextPage}
+          >
+            {t("conversationList.directory.showMore")}
+          </SidebarMenuButton>
+        )}
+      />
+    </>
   )
 }

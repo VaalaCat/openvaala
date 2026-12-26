@@ -3,7 +3,7 @@ import path from "node:path"
 import {
   expect,
   getMessages,
-  getNewConversationLink,
+  getComposer,
   recordRequests,
   chooseDefaultWorkLocation,
   startConversationAtCurrentLocation,
@@ -32,7 +32,9 @@ test("sidebar_fork_draft_survives_reload_and_copies_history_on_send", async ({
   const sourceID = page.url().split("/c/")[1]
   const messages = getMessages(page)
   await expect(messages.locator('[data-turn-status="completed"]')).toBeVisible()
-  const rows = page.locator(`[data-project-directory="${project}"] [data-conversation-id]`)
+  const rows = page.locator(
+    `[data-project-directory="${project}"] [data-conversation-id]`
+  )
   const sourceRow = rows.filter({
     has: page.getByRole("link", { name: "分叉草稿来源", exact: true }),
   })
@@ -66,15 +68,6 @@ test("sidebar_fork_draft_survives_reload_and_copies_history_on_send", async ({
   await expect(rows).toHaveCount(rowCount)
   expect(draftWrites()).toHaveLength(0)
 
-  await getNewConversationLink(page).click()
-  await expect(page).toHaveURL(/\/s\/[^/?]+$/)
-  await expect(chip.getByText("分叉历史", { exact: true })).toHaveCount(0)
-  await expect(rows).toHaveCount(rowCount)
-  expect(draftWrites()).toHaveLength(0)
-  await sourceRow.getByRole("button", { name: /的更多操作/ }).click()
-  await page.getByRole("menuitem", { name: "分叉", exact: true }).click()
-  await expect(chip.getByText("分叉历史", { exact: true })).toBeVisible()
-
   await startConversationAtCurrentLocation(page, "继续分叉草稿")
   expect(page.url().split("/c/")[1]).not.toBe(sourceID)
   await expect(
@@ -87,4 +80,20 @@ test("sidebar_fork_draft_survives_reload_and_copies_history_on_send", async ({
   expect(draftWrites()).toEqual([
     { method: "conversation/fork", conversationID: sourceID },
   ])
+  const forkedTurn = messages.locator("[data-turn-id]").last()
+  await expect(
+    forkedTurn.locator('[data-turn-status="completed"]')
+  ).toBeVisible()
+  await forkedTurn
+    .getByRole("button", { name: "从这里重来", exact: true })
+    .click()
+  await expect(getComposer(page)).toHaveValue("继续分叉草稿")
+  await expect(chip.getByText("回退到此轮前", { exact: true })).toBeVisible()
+  await startConversationAtCurrentLocation(page, "回退后重新提问")
+  await expect(
+    messages.getByText("来源对话的历史回复", { exact: true })
+  ).toBeVisible()
+  await expect(messages.getByText("继续分叉草稿", { exact: true })).toHaveCount(
+    0
+  )
 })

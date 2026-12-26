@@ -77,6 +77,8 @@ type AgentConfig struct {
 	Description string `yaml:"description,omitempty" json:"description,omitempty"`
 	// Instructions 是原生 Agent 的指令。
 	Instructions string `yaml:"instructions,omitempty" json:"instructions,omitempty"`
+	// RootInstructions 只拼进父会话为空的原生会话的系统提示；子会话不使用。
+	RootInstructions string `yaml:"root_instructions,omitempty" json:"root_instructions,omitempty"`
 	// Model 是 Agent 的主模型；省略时加载后取默认模型，模型目录为空时保持为 nil。
 	Model *AgentModelConfig `yaml:"model,omitempty" json:"model,omitempty"`
 	// CompactModel 是生成上下文摘要使用的模型；省略时使用 Model。

@@ -23,10 +23,10 @@ OpenVaala keeps the agent loop, tool execution and the interfaces apart — a ce
 
 ## Install
 
-OpenVaala runs on Linux and macOS (amd64 and arm64).
+OpenVaala runs on Linux, macOS and Windows (amd64 and arm64).
 
 - **Docker** — `docker pull vaalacat/openvaala` · [Docker deployment guide](https://vaalacat.github.io/openvaala/guides/docker).
-- **GitHub Releases** — download the `openvaala` binary for your platform, which includes the web UI, or a desktop package for macOS or Linux, from [Releases](https://github.com/VaalaCat/openvaala/releases).
+- **GitHub Releases** — download the `openvaala` binary for your platform, which includes the web UI, or a desktop package for macOS, Linux or Windows, from [Releases](https://github.com/VaalaCat/openvaala/releases).
 - **go install** — the command-line tool, or the desktop program (not an app package), from the latest release:
 
   ```bash
@@ -34,7 +34,9 @@ OpenVaala runs on Linux and macOS (amd64 and arm64).
   go install github.com/VaalaCat/openvaala/cmd/openvaala-app@latest
   ```
 
-- **From source** — `script/build.sh` builds the CLI with the web UI (Go 1.27.3+, Node.js 24+, pnpm); `script/build-desktop.sh` builds the desktop app.
+- **From source** — `script/build.sh` builds the CLI with the web UI (Go 1.27.4+, Node.js 24+, pnpm); `script/build-desktop.sh` builds the desktop app.
+
+On Windows, use the `.exe` installer for the desktop app or download `openvaala-windows-<arch>.exe` for the CLI. Only desktop WebView mode needs the WebView2 Runtime.
 
 See [Install](https://vaalacat.github.io/openvaala/getting-started/install) for details.
 

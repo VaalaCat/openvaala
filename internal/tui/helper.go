@@ -482,6 +482,13 @@ func isReplyItem(item *defs.Item) bool {
 	return item.Kind == defs.ItemMessage && item.Message != nil && item.ModelCallID != ""
 }
 
+// isReasoningFinished 推理 Item 是否已完成或中断？
+func isReasoningFinished(item *defs.Item) bool {
+	// 1. 检查推理种类和结束状态。
+	return item.Kind == defs.ItemReasoning && item.Reasoning != nil &&
+		(item.Reasoning.Status == defs.ReasoningCompleted || item.Reasoning.Status == defs.ReasoningInterrupted)
+}
+
 // getFirstLine 返回去掉首尾空白后的第一个非空行。
 func getFirstLine(text string) string {
 	// 1. 依次检查各行，找到非空文字后返回。

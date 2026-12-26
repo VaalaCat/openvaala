@@ -4,6 +4,7 @@ import {
   type QueryClient,
 } from "@tanstack/react-query"
 import type { AgentConfig } from "../api/protocol.gen"
+import { cacheSavedSettings } from "./client"
 import type { ServerConnection } from "../api/server-connection"
 
 export function agentCatalogOptions(connection: ServerConnection) {
@@ -34,14 +35,19 @@ export function agentDefinitionOptions(
 ) {
   return queryOptions({
     queryKey: [connection.getServerID(), "agentDefinitions", name],
+    refetchOnWindowFocus: true,
     queryFn: () => connection.call("agent/get", { name }),
   })
 }
 
-function invalidateAgents(client: QueryClient, connection: ServerConnection) {
+function invalidateAgents(
+  client: QueryClient,
+  connection: ServerConnection,
+  definitionSaved = false
+) {
   for (const segment of [
     "agentCatalog",
-    "agentDefinitions",
+    ...(definitionSaved ? [] : ["agentDefinitions"]),
     "models",
     "agentOptions",
   ]) {
@@ -51,16 +57,24 @@ function invalidateAgents(client: QueryClient, connection: ServerConnection) {
   }
 }
 
-export function setAgentOptions(connection: ServerConnection) {
+export function setAgentOptions(
+  connection: ServerConnection,
+  prepare: (
+    definition: AgentConfig,
+    client: QueryClient
+  ) => Promise<AgentConfig>
+) {
   return mutationOptions({
-    mutationFn: (definition: AgentConfig) =>
-      connection.call("agent/set", { definition }),
-    onSuccess: (_result, definition, _mutation, { client }) => {
-      client.setQueryData(
+    mutationFn: async (draft: AgentConfig, { client }) => {
+      const definition = await prepare(draft, client)
+      const result = await connection.call("agent/set", { definition })
+      await cacheSavedSettings<AgentConfig>(
+        client,
         agentDefinitionOptions(connection, definition.name).queryKey,
-        definition
+        () => definition
       )
-      invalidateAgents(client, connection)
+      invalidateAgents(client, connection, true)
+      return result
     },
   })
 }

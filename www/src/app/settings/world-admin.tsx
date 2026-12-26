@@ -1,6 +1,11 @@
-import { useState } from "react"
+import { useState, type ReactNode } from "react"
 import { ExternalLinkIcon, ServerIcon } from "lucide-react"
-import { useLocation, useNavigate, useSearchParams } from "react-router"
+import {
+  useLocation,
+  useMatch,
+  useNavigate,
+  useSearchParams,
+} from "react-router"
 import { useTranslation } from "react-i18next"
 import { LatticeLoader } from "@/components/base/lattice-loader"
 import { ScrollableTabsList } from "@/components/base/scrollable-tabs-list"
@@ -23,44 +28,70 @@ export function WorldAdminSettingsPage() {
   const { t } = useTranslation()
   const [search, setSearch] = useSearchParams()
   const [restarting, setRestarting] = useState(false)
-  const tab = !restarting && search.get("tab") === "admin" ? "admin" : "local"
-  return (
-    <SettingsLayout section="world-admin">
-      <Tabs
-        value={tab}
-        onValueChange={(v) =>
-          setSearch((previous) => {
-            const next = new URLSearchParams(previous)
-            if (v === "admin") next.set("tab", "admin")
-            else next.delete("tab")
-            return next
-          })
-        }
+  const target = useMatch("/s/:serverID/settings/world-admin/target/:target")
+    ?.params.target
+  const newTarget = !!useMatch("/s/:serverID/settings/world-admin/add-target")
+  const editingTarget = !!target || newTarget
+  const tab =
+    !editingTarget && !restarting && search.get("tab") === "admin"
+      ? "admin"
+      : "local"
+  function renderPage(editor: ReactNode, agentName?: string) {
+    const detailTitle = newTarget
+      ? t("worldSettings.addTarget")
+      : target
+        ? (agentName ?? t("worldSettings.targets"))
+        : undefined
+    return (
+      <SettingsLayout
+        section="world-admin"
+        compactTopBar={tab === "local"}
+        detailTitle={detailTitle}
       >
-        {!restarting && (
-          <ScrollableTabsList>
-            <TabsTrigger className="text-ui" value="local">
-              {t("worldSettings.local")}
-            </TabsTrigger>
-            <TabsTrigger className="text-ui" value="admin">
-              {t("worldSettings.admin")}
-            </TabsTrigger>
-          </ScrollableTabsList>
-        )}
-        <TabsContent value="local" keepMounted>
-          <WorldLocalSettings
-            restarting={restarting}
-            localTabActive={tab === "local"}
-            setRestarting={setRestarting}
-          />
-        </TabsContent>
-        <TabsContent value="admin">
-          <WorldAdmin />
-        </TabsContent>
-      </Tabs>
-    </SettingsLayout>
+        <Tabs
+          className={tab === "local" ? "gap-4" : undefined}
+          value={tab}
+          onValueChange={(v) =>
+            setSearch((previous) => {
+              const next = new URLSearchParams(previous)
+              if (v === "admin") next.set("tab", "admin")
+              else next.delete("tab")
+              return next
+            })
+          }
+        >
+          {!restarting && !editingTarget && (
+            <ScrollableTabsList>
+              <TabsTrigger className="text-ui" value="local">
+                {t("worldSettings.local")}
+              </TabsTrigger>
+              <TabsTrigger className="text-ui" value="admin">
+                {t("worldSettings.admin")}
+              </TabsTrigger>
+            </ScrollableTabsList>
+          )}
+          <TabsContent value="local" keepMounted>
+            {editor}
+          </TabsContent>
+          <TabsContent value="admin">
+            <WorldAdmin />
+          </TabsContent>
+        </Tabs>
+      </SettingsLayout>
+    )
+  }
+  return (
+    <WorldLocalSettings
+      target={target}
+      newTarget={newTarget}
+      restarting={restarting}
+      localTabActive={tab === "local"}
+      setRestarting={setRestarting}
+      renderPage={renderPage}
+    />
   )
 }
+
 function WorldAdmin() {
   const { t } = useTranslation()
   const navigate = useNavigate()
@@ -91,7 +122,7 @@ function WorldAdmin() {
               <Button
                 variant={isLocal ? "secondary" : "ghost"}
                 aria-pressed={isLocal}
-                className="text-ui selection-value"
+                className="selection-value text-ui"
                 onClick={() => setExternal(false)}
               >
                 <ServerIcon data-icon="inline-start" />
@@ -100,7 +131,7 @@ function WorldAdmin() {
               <Button
                 variant={external ? "secondary" : "ghost"}
                 aria-pressed={external}
-                className="text-ui selection-value"
+                className="selection-value text-ui"
                 onClick={() => setExternal(true)}
               >
                 <ExternalLinkIcon data-icon="inline-start" />

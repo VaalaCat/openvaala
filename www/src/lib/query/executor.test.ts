@@ -5,10 +5,39 @@ import type { ServerConnection } from "../api/server-connection"
 import {
   deleteExecutorOptions,
   executorConfigListOptions,
+  getDirectoryCompletion,
+  getDirectorySearch,
   setExecutorOptions,
   sshConfigHostsOptions,
   testSSHExecutorOptions,
 } from "./executor"
+
+test("directory search splits both target path separators", () => {
+  for (const [input, directory, keyword] of [
+    ["  /home/coder/wo  ", "/home/coder/", "wo"],
+    ["wo", ".", "wo"],
+    ["..", "../", ""],
+    ["C:\\Users\\fo", "C:\\Users\\", "fo"],
+    ["C:/Users/fo", "C:/Users/", "fo"],
+    ["c:\\Users/fo", "c:\\Users/", "fo"],
+    ["C:\\Users/", "C:\\Users/", ""],
+    ["C:\\", "C:\\", ""],
+  ]) {
+    assert.deepEqual(getDirectorySearch(input), { directory, keyword }, input)
+  }
+})
+
+test("selecting a child directory keeps completion on the target path", () => {
+  for (const [parent, name, expected] of [
+    ["/home/coder/", "work", "/home/coder/work/"],
+    ["/", "home", "/home/"],
+    ["c:/Users/", "foo", "c:\\Users\\foo\\"],
+    ["C:\\Users/", "foo", "C:\\Users\\foo\\"],
+    ["C:\\", "Users", "C:\\Users\\"],
+  ]) {
+    assert.equal(getDirectoryCompletion(parent, name), expected, parent)
+  }
+})
 
 function createStubConnection() {
   const calls: { method: string; params: unknown }[] = []
@@ -39,10 +68,13 @@ test("executor query and mutation options issue expected RPCs and invalidate cac
   await sshOpt.queryFn!({} as never)
 
   const invalidated: unknown[][] = []
-  queryClient.invalidateQueries = (async (filters: { queryKey?: unknown[] }) => {
+  queryClient.invalidateQueries = (async (filters: {
+    queryKey?: unknown[]
+  }) => {
     if (filters?.queryKey) invalidated.push(filters.queryKey)
   }) as typeof queryClient.invalidateQueries
 
+  queryClient.setQueryData(listOpt.queryKey, { executors: [] })
   const setOpt = setExecutorOptions(connection)
   const executor = {
     id: "dev-box",
@@ -51,19 +83,14 @@ test("executor query and mutation options issue expected RPCs and invalidate cac
     workspace_directory: "/home/coder",
     ssh: { address: "coder@10.0.0.5" },
   }
-  await setOpt.mutationFn!(executor, {} as never)
-  await setOpt.onSuccess!(
-    { pending_conversation_ids: [] },
-    executor,
-    undefined,
-    { client: queryClient } as never
+  await setOpt.mutationFn!(executor, { client: queryClient } as never)
+  assert.deepEqual(queryClient.getQueryData(listOpt.queryKey), {
+    executors: [executor],
+  })
+  assert.deepEqual(
+    new Set(invalidated.map(([, segment]) => segment)),
+    new Set(["executors", "executorConfigs", "workspaceDirectories", "skills"])
   )
-  assert.deepEqual(invalidated, [
-    ["srv-1", "executors"],
-    ["srv-1", "executorConfigs"],
-    ["srv-1", "workspaceDirectories"],
-    ["srv-1", "skills"],
-  ])
 
   const testOpt = testSSHExecutorOptions(connection)
   const testResult = await testOpt.mutationFn!(

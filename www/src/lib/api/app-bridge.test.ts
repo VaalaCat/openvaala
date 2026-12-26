@@ -55,6 +55,87 @@ test("the host can switch to native before bootstrap is ready", async (t) => {
   )
 })
 
+test("root layout follows the bootstrap and host updates", async (t) => {
+  const variables = new Map<string, string>()
+  const attributes = new Map<string, string>()
+  const desktopBootstrap: AppBootstrap = {
+    ...bootstrap,
+    platform: "desktop",
+    titleBar: { height: 36, insetLeft: 72, insetRight: 0 },
+  }
+  let emit!: (state: AppBootstrap) => void
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      mygo: {
+        call: async () => bootstrap,
+        on(name: string, listener: typeof emit) {
+          assert.equal(name, "openvaala:app-state")
+          emit = listener
+        },
+      },
+    },
+  })
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: {
+      documentElement: {
+        style: { setProperty: variables.set.bind(variables) },
+        setAttribute: attributes.set.bind(attributes),
+        removeAttribute: attributes.delete.bind(attributes),
+        toggleAttribute(name: string, present: boolean) {
+          if (present) attributes.set(name, "")
+          else attributes.delete(name)
+        },
+      },
+    },
+  })
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "window")
+    Reflect.deleteProperty(globalThis, "document")
+  })
+
+  const bridge: typeof import("./app-bridge") = await import(
+    "./app-bridge.ts?root-layout" as string
+  )
+  await bridge.getAppBootstrap()
+  assert.equal(attributes.get("data-app-platform"), "mobile")
+  assert.equal(variables.size, 0)
+  for (const [state, height, left, right, visible] of [
+    [desktopBootstrap, "36px", "72px", "0px", true],
+    [{ ...desktopBootstrap, titleBar: undefined }, "36px", "72px", "0px", true],
+    [
+      {
+        ...desktopBootstrap,
+        titleBar: { height: 0, insetLeft: 0, insetRight: 0 },
+      },
+      "0px",
+      "0px",
+      "0px",
+      false,
+    ],
+    [
+      {
+        ...desktopBootstrap,
+        titleBar: { height: 36, insetLeft: 0, insetRight: 144 },
+      },
+      "36px",
+      "0px",
+      "144px",
+      true,
+    ],
+  ] as const) {
+    emit(state)
+    assert.equal(attributes.has("data-app-platform"), false)
+    assert.equal(variables.get("--mygo-titlebar-height"), height)
+    assert.equal(variables.get("--mygo-titlebar-inset-left"), left)
+    assert.equal(variables.get("--mygo-titlebar-inset-right"), right)
+    assert.equal(attributes.has("data-desktop-title-bar"), visible)
+  }
+  emit(bootstrap)
+  assert.equal(attributes.get("data-app-platform"), "mobile")
+})
+
 test("MyGo bootstrap, profile changes and runtime requests share the host state", async (t) => {
   // 1. 在第一次读取网页档案之前注入 MyGo。
   const calls: unknown[][] = []
@@ -362,16 +443,28 @@ test("MyGo bootstrap, profile changes and runtime requests share the host state"
   }
 })
 
-test("host marker waits for late IPC and retries the first rejected bootstrap", async (t) => {
+test("late IPC retries without leaking listeners and applies pushes bundled with bootstrap", async (t) => {
   // 1. 页面头已由宿主标记，桥接在模块加载之后才注入。
   const page = {}
+  const variables = new Map<string, string>()
+  const attributes = new Map<string, string>()
   Object.defineProperty(globalThis, "window", {
     configurable: true,
     value: page,
   })
   Object.defineProperty(globalThis, "document", {
     configurable: true,
-    value: { querySelector: () => ({}) },
+    value: {
+      querySelector: () => ({}),
+      documentElement: {
+        style: { setProperty: variables.set.bind(variables) },
+        removeAttribute: attributes.delete.bind(attributes),
+        toggleAttribute(name: string, present: boolean) {
+          if (present) attributes.set(name, "")
+          else attributes.delete(name)
+        },
+      },
+    },
   })
   t.after(() => {
     Reflect.deleteProperty(globalThis, "window")
@@ -382,16 +475,34 @@ test("host marker waits for late IPC and retries the first rejected bootstrap", 
   )
   assert.equal(bridge.$appBootstrapStatus.get(), "loading")
   let attempts = 0
-  let emit!: (state: AppBootstrap) => void
+  const listenerCounts: number[] = []
+  const listeners = new Set<(state: AppBootstrap) => void>()
+  const windowed: AppBootstrap = {
+    ...bootstrap,
+    platform: "desktop",
+    titleBar: { height: 36, insetLeft: 72, insetRight: 0 },
+  }
+  const fullscreen: AppBootstrap = {
+    ...windowed,
+    titleBar: { height: 0, insetLeft: 0, insetRight: 0 },
+  }
   Object.assign(page, {
     mygo: {
-      async call() {
-        if (++attempts === 1) throw new Error("not ready")
-        return bootstrap
+      call() {
+        listenerCounts.push(listeners.size)
+        if (++attempts === 1) return Promise.reject(new Error("not ready"))
+        // MyGo 在同一轮分发内先完成 RPC，再投递全屏事件。
+        return new Promise<AppBootstrap>((resolve) => {
+          queueMicrotask(() => {
+            resolve(windowed)
+            for (const listener of listeners) listener(fullscreen)
+          })
+        })
       },
-      on(name: string, listener: typeof emit) {
+      on(name: string, listener: (state: AppBootstrap) => void) {
         assert.equal(name, "openvaala:app-state")
-        emit = listener
+        listeners.add(listener)
+        return () => listeners.delete(listener)
       },
     },
   })
@@ -402,6 +513,14 @@ test("host marker waits for late IPC and retries the first rejected bootstrap", 
     })
   )
   assert.equal(attempts, 2)
-  emit({ ...bootstrap, activeServerId: "remote" })
+  assert.equal(variables.get("--mygo-titlebar-height"), "0px")
+  assert.equal(attributes.has("data-desktop-title-bar"), false)
+  assert.equal(await bridge.getAppBootstrap(), fullscreen)
+  assert.deepEqual(listenerCounts, [1, 1])
+  assert.equal(listeners.size, 1)
+  for (const listener of listeners)
+    listener({ ...windowed, activeServerId: "remote" })
   assert.equal(bridge.$appState.get()?.activeServerId, "remote")
+  assert.equal(variables.get("--mygo-titlebar-height"), "36px")
+  assert.equal(attributes.has("data-desktop-title-bar"), true)
 })

@@ -1,19 +1,174 @@
 package app
 
 import (
+	"context"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/mygo/plugins/permissionflow"
 	s "github.com/VaalaCat/mygo/style"
 	"github.com/VaalaCat/mygo/ui"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/externalagent"
-	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
+
+// TestServerQRCode 检查连接码只回填表单，无效二维码不覆盖原输入。
+func TestServerQRCode(t *testing.T) {
+	for _, tc := range []struct {
+		name, code, address, token string
+		valid                      bool
+	}{
+		{"server link", "https://server.example/#token=scanned", "wss://server.example/api/v1/openvaala", "scanned", true},
+		{"web path", "https://server.example/web/v1/", "https://server.example/web/v1/", "", true},
+		{"websocket", "ws://server.example:8790/rpc", "ws://server.example:8790/rpc", "", true},
+		{"invalid", "mailto://unrelated.example", "wss://old.example/rpc", "existing", false},
+		{"plain text", "hello", "wss://old.example/rpc", "existing", false},
+		{"digits", "123456", "wss://old.example/rpc", "existing", false},
+		{"news link", "https://example.com/news", "wss://old.example/rpc", "existing", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			d.serverForm.URL, d.serverForm.Token = "wss://old.example/rpc", "existing"
+			if valid := d.applyServerQRCode(tc.code); valid != tc.valid || d.serverForm.URL != tc.address || d.serverForm.Token != tc.token || len(d.preferences.RemoteServers) != 0 {
+				t.Fatalf("扫码回填不符：valid=%t form=%+v servers=%v", valid, d.serverForm, d.preferences.RemoteServers)
+			}
+		})
+	}
+}
+
+// TestServerQRPermissionDenied 验证系统拒绝相机权限后仍可粘贴服务器链接。
+func TestServerQRPermissionDenied(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, permission := range []permissionflow.Status{permissionflow.Denied, permissionflow.Unknown} {
+		t.Run(permission.String(), func(t *testing.T) {
+			d := testDesktop()
+			window := &testUpdateWindow{updates: make(chan func(), 8)}
+			d.window = window
+			var edited ui.Signal[struct{}]
+			tester := ui.NewTester(func() {
+				d.applyAppearance()
+				ui.Column().Children(func() {
+					d.serverQRScanner(func() {}, func(context.Context, permissionflow.Permission) (permissionflow.Status, error) {
+						return permission, nil
+					})
+					d.serverFormView(&edited)
+				})
+			}, 390, 740)
+			defer tester.Close()
+			if err := tester.Click(d.t("server.scan")); err != nil {
+				t.Fatal(err)
+			}
+			d.tasks.Wait()
+			window.dispatch()
+			tester.Advance(time.Second)
+			if !tester.HasText(d.t("server.scan.permission")) {
+				t.Fatal(tester.Texts())
+			}
+			if err := tester.Click(d.t("server.scan.manual")); err != nil {
+				t.Fatal(err)
+			}
+			tester.Advance(time.Second)
+			if err := tester.Click(d.t("server.address")); err != nil {
+				t.Fatal(err, tester.Texts())
+			}
+			tester.SetClipboard("https://server.example/#token=pasted")
+			tester.Key(ui.Cmd, ui.KeyV)
+			if d.serverForm.Token != "pasted" {
+				t.Fatal("拒绝相机权限后无法粘贴链接", tester.Texts())
+			}
+		})
+	}
+}
+
+// TestServerFormNarrowActions 检查 320/390pt 的服务器表单可以显示全部操作。
+func TestServerFormNarrowActions(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, width := range []int{320, 390} {
+		t.Run(strconv.Itoa(width), func(t *testing.T) {
+			d := testDesktop()
+			d.mobilePlatform = new(true)
+			d.preferences.Language = "en"
+			d.serversDialogOpen = true
+			d.openServerForm(nil)
+			d.serverForm.URL = "https://server.example"
+			tester := ui.NewTester(d.view, float32(width), 780)
+			defer tester.Close()
+			tester.Advance(time.Second)
+			var firstY float32
+			wrapped := false
+			for i, key := range []string{"server.test", "server.back", "server.save.only", "server.save.and.switch"} {
+				button, ok := tester.AccessByRole(ui.RoleButton, d.t(key))
+				bounds, _ := tester.Find(d.t(key))
+				if !ok || bounds.W <= 0 || bounds.X < 0 || bounds.X+bounds.W > float32(width) || button.Disabled {
+					t.Fatalf("%s 超出表单或不可用：%+v %v", key, bounds, tester.Texts())
+				}
+				if i == 0 {
+					firstY = bounds.Y
+				} else {
+					wrapped = wrapped || bounds.Y > firstY
+				}
+			}
+			if !wrapped && width == 320 {
+				t.Fatal("320pt 下四个按钮仍挤在一行")
+			}
+		})
+	}
+}
+
+// TestSidebarServerRowsLive 检查打开的显示设置菜单同步档案与至少一个可见档案的说明。
+func TestSidebarServerRowsLive(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		name  string
+		touch bool
+	}{{"desktop", false}, {"touch", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			d.mobilePlatform = &tc.touch
+			d.preferences.Language = "en"
+			d.profileID = localServerID
+			tester := ui.NewTester(func() {
+				d.applyAppearance()
+				ui.Column().Style(s.Width(s.Fill), s.Align(s.Start), s.Padding(8)).Children(func() {
+					d.sidebarDisplayMenu(ui.Button("Display"), "Archive")
+				})
+			}, 700, 600)
+			defer tester.Close()
+			for _, label := range []string{"Display", d.t("sidebar.servers")} {
+				if err := tester.Click(label); err != nil {
+					t.Fatal(err)
+				}
+				tester.Advance(time.Second)
+			}
+			local, ok := tester.AccessByRole(ui.RoleMenuItem, d.t("server.local"))
+			if !ok || !local.Disabled || !tester.HasText("1 / 1") {
+				t.Fatalf("仅有一个服务器时应禁用：%+v %v", local, tester.Texts())
+			}
+			if !tc.touch {
+				if tester.HasText(d.t("server.keepOne")) {
+					t.Fatal("悬停前即显示了桌面提示")
+				}
+				tester.MoveTo(local.Bounds.Center())
+				tester.Advance(time.Second)
+			}
+			if !tester.HasText(d.t("server.keepOne")) {
+				t.Fatalf("未显示禁用原因：%v", tester.Texts())
+			}
+			d.preferences.RemoteServers = []remoteServer{{ID: "remote", Name: "New server", URL: "wss://remote.test"}}
+			d.sidebarChanged.Notify()
+			tester.Advance(time.Second)
+			local, _ = tester.AccessByRole(ui.RoleMenuItem, d.t("server.local"))
+			if local.Disabled || !tester.HasText("New server") || !tester.HasText("2 / 2") {
+				t.Fatalf("打开的菜单未更新档案和计数：%+v %v", local, tester.Texts())
+			}
+		})
+	}
+}
 
 // TestServerMenusInShortWindow 检查菜单在触发器上下的滚动、焦点和末尾操作。
 func TestServerMenusInShortWindow(t *testing.T) {
@@ -68,7 +223,7 @@ func TestServerMenusInShortWindow(t *testing.T) {
 					if tc.sidebar {
 						d.sidebarDisplayMenu(trigger, archiveLabel)
 					} else {
-						d.serverMenuView(trigger)
+						d.serverMenuPopover(trigger, ui.NewSignal(false))
 					}
 				})
 			}, 520, height)
@@ -183,10 +338,10 @@ func TestServerMenuWorldRoute(t *testing.T) {
 				name, status, host, route, absent string
 				event                             runtimeclient.ConnectionChanged
 			}{
-				{"direct", tc.connected, "studio.lan:8790", tc.direct, tc.relay, runtimeclient.ConnectionChanged{State: runtimeclient.ConnectionConnected, ServerID: "studio-runtime", WorldRoute: world.PeerRoute{URL: "http://studio.lan:8790/deploy"}}},
+				{"direct", tc.connected, "studio.lan:8790", tc.direct, tc.relay, runtimeclient.ConnectionChanged{State: runtimeclient.ConnectionConnected, ServerID: "studio-runtime", WorldRoute: worldpeer.PeerRoute{URL: "http://studio.lan:8790/deploy"}}},
 				{"disconnected", tc.reconnecting, "configured.example", tc.offline, tc.direct, runtimeclient.ConnectionChanged{State: runtimeclient.ConnectionReconnecting}},
-				{"single relay", tc.connected, "edge.example", tc.relay, tc.direct, runtimeclient.ConnectionChanged{State: runtimeclient.ConnectionConnected, ServerID: "studio-runtime", WorldRoute: world.PeerRoute{URL: "wss://edge.example/relay", RelayEntry: "https://edge.example"}}},
-				{"relay instance", tc.connected, "edge-2.example", tc.instance, tc.relay, runtimeclient.ConnectionChanged{State: runtimeclient.ConnectionConnected, ServerID: "studio-runtime", WorldRoute: world.PeerRoute{URL: "wss://edge-2.example/relay", RelayEntry: "https://edge.example"}}},
+				{"single relay", tc.connected, "edge.example", tc.relay, tc.direct, runtimeclient.ConnectionChanged{State: runtimeclient.ConnectionConnected, ServerID: "studio-runtime", WorldRoute: worldpeer.PeerRoute{URL: "wss://edge.example/relay", RelayEntry: "https://edge.example"}}},
+				{"relay instance", tc.connected, "edge-2.example", tc.instance, tc.relay, runtimeclient.ConnectionChanged{State: runtimeclient.ConnectionConnected, ServerID: "studio-runtime", WorldRoute: worldpeer.PeerRoute{URL: "wss://edge-2.example/relay", RelayEntry: "https://edge.example"}}},
 			} {
 				t.Run(step.name, func(t *testing.T) {
 					d.handleClientEvent(server, &step.event)
@@ -219,6 +374,8 @@ func TestServerMenuWorldRoute(t *testing.T) {
 					}
 					tester.MoveTo(ui.Point{X: 400, Y: 300})
 					tester.Key(0, ui.KeyEscape)
+					// 关闭菜单后焦点还在原触发器；下一次悬停前让焦点离开它。
+					tester.Key(0, ui.KeyTab)
 				})
 			}
 		})
@@ -234,8 +391,8 @@ func TestServerMenuProfiles(t *testing.T) {
 		name, configuredHost, host, zh, en string
 		connection                         *serverConnection
 	}{
-		{"Studio", "studio.example", "studio.lan:8790", "已连接\n直连：studio.lan:8790", "Connected\nDirect: studio.lan:8790", &serverConnection{connectionState: runtimeclient.ConnectionConnected, worldRoute: world.PeerRoute{URL: "https://studio.lan:8790"}}},
-		{"Build", "build.example", "edge-2.example", "已连接\n中继：edge-2.example（edge.example）", "Connected\nRelay: edge-2.example (edge.example)", &serverConnection{connectionState: runtimeclient.ConnectionConnected, worldRoute: world.PeerRoute{URL: "wss://edge-2.example", RelayEntry: "https://edge.example"}}},
+		{"Studio", "studio.example", "studio.lan:8790", "已连接\n直连：studio.lan:8790", "Connected\nDirect: studio.lan:8790", &serverConnection{connectionState: runtimeclient.ConnectionConnected, worldRoute: worldpeer.PeerRoute{URL: "https://studio.lan:8790"}}},
+		{"Build", "build.example", "edge-2.example", "已连接\n中继：edge-2.example（edge.example）", "Connected\nRelay: edge-2.example (edge.example)", &serverConnection{connectionState: runtimeclient.ConnectionConnected, worldRoute: worldpeer.PeerRoute{URL: "wss://edge-2.example", RelayEntry: "https://edge.example"}}},
 		{"Retry", "retry.example", "retry.example", "已断开，正在重连\nretry.example", "Disconnected, reconnecting\nretry.example", &serverConnection{connectionState: runtimeclient.ConnectionReconnecting}},
 		{"Standby", "standby.example", "standby.example", "连接中\nstandby.example", "Connecting\nstandby.example", &serverConnection{connectionState: runtimeclient.ConnectionConnecting}},
 		{"Offline", "offline.example", "offline.example", "已断开\noffline.example", "Disconnected\noffline.example", &serverConnection{connectionState: runtimeclient.ConnectionReconnecting, clientStopped: true}},
@@ -327,7 +484,7 @@ func TestMobileLocalRuntimeOnDemand(t *testing.T) {
 // TestServerAddressActions 输入和清空地址时，三个操作立即更新且地址框保留焦点。
 func TestServerAddressActions(t *testing.T) {
 	ui.TakeTurn(t)
-	relay, err := world.FormatRemoteAccessURL("", world.RemoteAccessTarget{Name: "Studio", PublicKey: make([]byte, 32), Entries: worldprotocol.PeerEntries{Relays: []string{"https://relay.test"}}})
+	relay, err := worldpeer.FormatRemoteAccessURL("", worldpeer.RemoteAccessTarget{Name: "Studio", PublicKey: make([]byte, 32), Entries: worldprotocol.PeerEntries{Relays: []string{"https://relay.test"}}})
 	if err != nil {
 		t.Fatal(err)
 	}

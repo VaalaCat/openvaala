@@ -235,6 +235,40 @@ func TestReferenceKeyboardContinuity(t *testing.T) {
 	}
 }
 
+// TestReferenceCommentAlignment 检查短评论与确认按钮居中，多行编辑时确认按钮贴底。
+func TestReferenceCommentAlignment(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct{ name, text string }{
+		{"single line", "Comment"},
+		{"three lines", "First line\nSecond line\nThird line"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			state := referenceActionState{comment: tc.text}
+			tt := ui.NewTester(func() {
+				d.applyAppearance()
+				ui.Column().Children(func() {
+					source := ui.Box()
+					d.referenceComment(source, &state, 300, true, nil, func() {}, func() {}, nil)
+				})
+			}, 390, 200)
+			defer tt.Close()
+			input, foundInput := tt.Find(d.t("reference.comment"))
+			button, foundButton := tt.Find(d.t("reference.confirm"))
+			if !foundInput || !foundButton {
+				t.Fatal(tt.Texts())
+			}
+			if tc.name == "single line" {
+				if input.Center().Y != button.Center().Y {
+					t.Fatalf("输入框与确认按钮应垂直居中：%+v / %+v", input, button)
+				}
+			} else if input.H <= button.H || input.Y+input.H != button.Y+button.H {
+				t.Fatalf("确认按钮应与多行输入底边对齐：%+v / %+v", input, button)
+			}
+		})
+	}
+}
+
 // TestReplyCommentContinuity 历史回复的选区被流式刷新替换后，仍可继续输入并确认原文引用。
 func TestReplyCommentContinuity(t *testing.T) {
 	ui.TakeTurn(t)
@@ -296,6 +330,19 @@ func TestReplyCommentContinuity(t *testing.T) {
 			}
 			tt.Advance(time.Second)
 			label := d.t("reference.comment")
+			if !tc.touch {
+				// 2. 编辑行宽 300pt，输入左内距恒定，窄窗右侧也保留行内距。
+				entry, _ := tt.Find(label)
+				confirm, _ := tt.Find(d.t("reference.confirm"))
+				rowEnd := entry.X - 12 + 300
+				wantInset := float32(0)
+				if tc.name == "narrow" {
+					wantInset = 12
+				}
+				if got := rowEnd - (confirm.X + confirm.W); entry.W == 0 || confirm.W == 0 || got != wantInset {
+					t.Fatalf("评论编辑行右内距 = %v，期望 %v；输入=%+v，确认=%+v", got, wantInset, entry, confirm)
+				}
+			}
 			if tc.touch && !tt.Focused(label) {
 				t.Fatal("添加引用未进入评论编辑")
 			}

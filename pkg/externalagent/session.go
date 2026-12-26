@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -508,9 +507,10 @@ func (launch ExternalSessionLaunch) closeSkillWorkspace(ctx context.Context) {
 func syncExternalSkill(ctx context.Context, ws workspace.Workspace) {
 	// 1. 分别更新两处目录，内容相同时保留原文件。
 	data := []byte(docs.ExternalAgentSkill)
+	style := ws.GetPathStyle()
 	for _, prefix := range []string{".claude", ".agents"} {
-		dir := filepath.Join(ws.GetRootDirectory(), prefix, "skills", "openvaala")
-		path := filepath.Join(dir, "SKILL.md")
+		dir := workspace.JoinPath(style, ws.GetRootDirectory(), prefix, "skills", "openvaala")
+		path := workspace.JoinPath(style, dir, "SKILL.md")
 		existing, err := ws.ReadFile(ctx, path, 0, len(data)+1)
 		if err == nil && existing.EOF && string(existing.Content) == docs.ExternalAgentSkill {
 			continue

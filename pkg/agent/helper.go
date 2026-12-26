@@ -180,6 +180,9 @@ func (d *AgentDefinition) ValidateExecutionType() error {
 	if d.Instructions != "" {
 		fields = append(fields, "instructions")
 	}
+	if d.RootInstructions != "" {
+		fields = append(fields, "root_instructions")
+	}
 	if d.MaxSteps != 0 {
 		fields = append(fields, "max_steps")
 	}
@@ -210,7 +213,7 @@ func ValidateAgentExecutionType(agentType defs.AgentType, acp *defs.ACPCommand, 
 				}
 			}
 		}
-		for _, field := range []string{"model", "compact_model", "instructions", "max_steps"} {
+		for _, field := range []string{"model", "compact_model", "instructions", "root_instructions", "max_steps"} {
 			if slices.Contains(fields, field) {
 				return fmt.Errorf("acp agent must not configure %s", field)
 			}

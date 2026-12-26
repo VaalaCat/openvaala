@@ -16,17 +16,60 @@ import (
 
 type draftModelOptionsClient struct {
 	runtimeclient.Client
-	models runtime.ModelList
-	probes int
+	models  runtime.ModelList
+	probes  int
+	request runtime.AgentOptionsRequest
 }
 
 func (c *draftModelOptionsClient) ListModels(context.Context, *runtime.ListModelsRequest) (runtime.ModelList, error) {
 	return c.models, nil
 }
 
-func (c *draftModelOptionsClient) GetAgentOptions(context.Context, *runtime.AgentOptionsRequest) (defs.ExternalOptions, error) {
+func (c *draftModelOptionsClient) GetAgentOptions(_ context.Context, request *runtime.AgentOptionsRequest) (defs.ExternalOptions, error) {
 	c.probes++
+	c.request = *request
 	return defs.ExternalOptions{Thought: &defs.ExternalOptionGroup{Kind: "config", ID: "effort", CurrentValue: "low", Options: []defs.ExternalOptionChoice{{Value: "low", Label: "Low"}, {Value: "high", Label: "High"}}}}, nil
+}
+
+// TestDraftModelAgentProbe 验证从模型下拉选外部 Agent 后，草稿立即查询对应启动选项。
+func TestDraftModelAgentProbe(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct{ name, model, label, selection string }{
+		{"agent default", "default", "External default", ""}, {"named model", "atlas", "External Atlas", "atlas"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.Language = "en"
+			d.agents = []runtime.AgentInfo{{Name: "default", Type: defs.AgentTypeNative}, {Name: "external", Type: defs.AgentTypeACP}}
+			nativeModel := defs.ModelRef{ProviderID: "native", ModelID: "first"}
+			models := runtime.ModelList{AgentDefaultModel: nativeModel, Models: []*defs.ModelDefinition{{Ref: nativeModel, DisplayName: "First"}, {Ref: defs.ModelRef{ProviderID: "external", ModelID: tc.model}, DisplayName: tc.label}}}
+			client := &draftModelOptionsClient{models: models}
+			win := &testUpdateWindow{updates: make(chan func(), 16)}
+			d.window, d.client = win, client
+			d.draftCatalogLocation = runtime.ExternalAgentLocation{AgentName: d.newAgent, ExecutorID: d.newExecutor}
+			tab := d.getSelectedSessionTab()
+			tab.models = models
+			tester := ui.NewTester(func() { d.applyAppearance(); d.composerView(tab, nil) }, 900, 600)
+			defer tester.Close()
+			for _, label := range []string{d.t("model"), tc.label} {
+				if err := tester.Click(label); err != nil {
+					t.Fatal(err)
+				}
+				tester.Advance(time.Second)
+			}
+			d.tasks.Wait()
+			if client.probes != 1 || client.request.AgentName != "external" || client.request.ExecutorID != "local" {
+				t.Fatalf("探测 %d 次，参数 %+v", client.probes, client.request)
+			}
+			var selection string
+			if len(client.request.Selections) > 0 {
+				selection = client.request.Selections[0].Value
+			}
+			if selection != tc.selection {
+				t.Fatalf("探测使用的模型 = %q，期望 %q", selection, tc.selection)
+			}
+		})
+	}
 }
 
 // TestExternalDraftEffort 验证新对话在本地选择外部推理档位，重开面板仍保留选择。
@@ -47,7 +90,7 @@ func TestExternalDraftEffort(t *testing.T) {
 			tab := d.getSelectedSessionTab()
 			tester := ui.NewTester(func() {
 				d.applyAppearance()
-				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Justify(s.End)).Children(func() { d.composerView(tab) })
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Justify(s.End)).Children(func() { d.composerView(tab, nil) })
 			}, 390, 844)
 			defer tester.Close()
 			drain := func() {
@@ -98,8 +141,8 @@ func TestModelSheetTracksAgent(t *testing.T) {
 		filter                             string
 	}{
 		{"same agent, different provider", "Model B", "second/b", "default", true, ""},
-		{"another native agent", "reviewer", "", "reviewer", false, ""},
-		{"external agent", "External model", "external/c", "default", false, "  EXTERNAL/C "},
+		{"another native agent", "Model B", "second/b", "reviewer", false, "reviewer / second"},
+		{"external agent", "External model", "external/c", "external", false, "  EXTERNAL/C "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// 1. 打开新对话并触摸模型胶囊，Model A 的档位已显示。
@@ -116,7 +159,7 @@ func TestModelSheetTracksAgent(t *testing.T) {
 			}
 			tester := ui.NewTester(func() {
 				d.applyAppearance()
-				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Justify(s.End)).Children(func() { d.composerView(tab) })
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Justify(s.End)).Children(func() { d.composerView(tab, nil) })
 			}, 390, 844)
 			defer tester.Close()
 			tester.Advance(time.Second)
@@ -139,7 +182,7 @@ func TestModelSheetTracksAgent(t *testing.T) {
 				tap(d.t("filter.provider.model"))
 				tester.Type(tc.filter)
 				tester.Advance(time.Second)
-				if tester.HasExactText("Model B") || !tester.HasExactText("external") {
+				if !tester.HasExactText(tc.choice) || tester.HasExactText("first") || tester.HasExactText("reviewer / first") {
 					t.Fatalf("unexpected filtered groups: %v", tester.Texts())
 				}
 			}
@@ -165,6 +208,37 @@ func TestModelSheetTracksAgent(t *testing.T) {
 }
 
 // TestExternalModelPopupScroll 验证长列表在弹层内滚动，搜索输入不会随列表移走。
+func TestDraftModelSelectionIdentifiesAgent(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, name := range []string{"default", "writer"} {
+		t.Run(name, func(t *testing.T) {
+			d := testDesktop()
+			d.preferences.Language = "en"
+			d.newAgent, d.newModel = name, "provider/atlas"
+			d.agents = []runtime.AgentInfo{{Name: "default"}, {Name: "writer"}, {Name: "remote", Type: defs.AgentTypeACP}}
+			tab := d.getSelectedSessionTab()
+			tab.models.Models = []*defs.ModelDefinition{{Ref: defs.ModelRef{ProviderID: "provider", ModelID: "atlas"}, DisplayName: "Atlas"}}
+			tester := ui.NewTester(func() {
+				d.applyAppearance()
+				d.modelOptionsContent(tab, ui.NewSignal(true))
+			}, 460, 720)
+			defer tester.Close()
+			if tester.HasExactText("Agent") || !tester.HasExactText("writer / provider") || !tester.HasExactText("remote") {
+				t.Fatal(tester.Texts())
+			}
+			if err := tester.Click(d.t("filter.provider.model")); err != nil {
+				t.Fatal(err)
+			}
+			tester.Type("writer / provider")
+			tester.Frame()
+			row, ok := tester.AccessNamed("Atlas")
+			if !ok || row.Selected != (name == "writer") {
+				t.Fatalf("%s 的 writer 选中状态：%+v，页面 %v", name, row, tester.Texts())
+			}
+		})
+	}
+}
+
 func TestExternalModelPopupScroll(t *testing.T) {
 	ui.TakeTurn(t)
 	for _, height := range []int{240, 420} {
@@ -173,8 +247,10 @@ func TestExternalModelPopupScroll(t *testing.T) {
 			d := testDesktop()
 			d.preferences.Language = "en"
 			agent := &runtime.AgentInfo{Name: "agy", Type: defs.AgentTypeACP, Icon: "antigravity"}
-			value := ui.NewSignal("agy/default")
-			lastLabel, lastValue := "Orchestrator (Carbon)", "agy/model-17"
+			d.agents = []runtime.AgentInfo{*agent}
+			d.newAgent = agent.Name
+			value := ui.NewSignal(modelChoiceKey(agent.Name, defs.ModelRef{ProviderID: "agy", ModelID: "default"}))
+			lastLabel, lastValue := "Orchestrator (Carbon)", modelChoiceKey(agent.Name, defs.ModelRef{ProviderID: "agy", ModelID: "model-17"})
 			for i := range 18 {
 				id, label := "model-"+strconv.Itoa(i), "Gemini "+strconv.Itoa(i)
 				switch i {
@@ -189,7 +265,10 @@ func TestExternalModelPopupScroll(t *testing.T) {
 			tester := ui.NewTester(func() {
 				d.applyAppearance()
 				theme = kit.GetTheme()
-				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Justify(s.End), s.Padding(8)).Children(func() { d.modelSelect(d.getSelectedSessionTab(), value, agent, true) })
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Justify(s.End), s.Padding(8)).Children(func() {
+					options, _ := getModelOptions(d.getModelChoices(d.getSelectedSessionTab(), false))
+					kit.Select(value, kit.SelectOpt{Options: options, Label: d.t("model"), Searchable: true, SearchPlaceholder: d.t("filter.provider.model")})
+				})
 			}, 480, float32(height))
 			defer tester.Close()
 			if err := tester.Click(d.t("model")); err != nil {
@@ -197,8 +276,8 @@ func TestExternalModelPopupScroll(t *testing.T) {
 			}
 			tester.Advance(time.Second)
 			search, _ := tester.Find(d.t("filter.provider.model"))
-			firstOption, _ := tester.Find(d.t("agent.default"))
-			if search.H == 0 || firstOption.H == 0 || firstOption.Y-(search.Y+search.H) != 4 {
+			firstOption, _ := tester.Find("agy")
+			if search.H == 0 || firstOption.H == 0 || firstOption.Y-(search.Y+search.H) != 4 || tester.HasExactText(d.t("agent.default")) {
 				t.Fatalf("search = %+v, first option = %+v; want a 4pt gap", search, firstOption)
 			}
 			if last, _ := tester.Find(lastLabel); last.H != 0 && last.Y < float32(height) && last.Y+last.H > 0 {

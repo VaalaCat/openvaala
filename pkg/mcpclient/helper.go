@@ -265,10 +265,7 @@ func newToolErrorResult(callID, code string, err error) *defs.ToolResult {
 	// 1. 填入调用 ID、错误码和原因，Content 保持为空。
 	return &defs.ToolResult{
 		CallID: callID,
-		Error: &defs.ToolError{
-			Code:    code,
-			Message: err.Error(),
-		},
+		Error:  defs.NewToolError(code, err),
 	}
 }
 

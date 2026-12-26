@@ -65,28 +65,72 @@ func (d *Desktop) getShownRightPanelID() string {
 }
 
 // panelBody 绘制面板共有的错误行与无对话空状态；emptyTitle 非空表示面板依赖当前对话，没有对话时显示它，为空（RPC）时始终显示内容。
-func (d *Desktop) panelBody(tab *sessionTab, emptyTitle string, body func()) {
+func (d *Desktop) panelBody(tab *sessionTab, panelID, emptyTitle string, body func()) {
 	// 1. 详情读取失败显示在面板顶部，没有对话时显示各面板自己的空状态。
 	t := kit.GetTheme()
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(0), s.Background(t.Colors.Panel)).Children(func() {
-		ui.Dynamic(func() {
-			if tab != nil {
-				tab.contextUsageChanged.Get()
-			} else {
+		// 2. 每项错误只订阅对应读取结果，重试时重新发同一查询。
+		showError := func(server func() *serverConnection, read func() (error, bool), retry func()) {
+			ui.DynamicOn(func() string {
+				d.connectionChanged.Get()
+				err, cached := read()
+				if err != nil && (!cached || shouldShowLoadError(server(), err)) {
+					return err.Error()
+				}
+				return ""
+			}, func(message string) {
+				if message != "" {
+					kit.LoadingState(message, kit.LoadingStateOpt{Inline: true, RetryLabel: d.t("retry"), OnRetry: retry})
+				}
+			})
+		}
+		if tab == nil {
+			showError(func() *serverConnection { return d.serverConnection }, func() (error, bool) {
 				d.rpcChanged.Get()
+				return d.rpcError, d.rpcFrames != nil
+			}, d.loadRPCFrames)
+		} else {
+			server := func() *serverConnection { return tab.workspace.server }
+			switch panelID {
+			case panelTurns:
+				showError(server, func() (error, bool) {
+					tab.readErrorsChanged.Get()
+					return tab.turnRecordsError, len(tab.turns) != 0
+				}, func() { d.loadVisibleTurns(tab) })
+				showError(server, func() (error, bool) {
+					tab.readErrorsChanged.Get()
+					return tab.turnListError, tab.turnIDs != nil
+				}, func() { d.loadTurns(tab, tab.turnListRetryReset) })
+			case panelContext, panelDebug:
+				if panelID == panelContext {
+					showError(server, func() (error, bool) {
+						tab.readErrorsChanged.Get()
+						return tab.contextUsageError, tab.contextUsage != nil
+					}, func() { d.loadContext(tab, false) })
+				}
+				showError(server, func() (error, bool) {
+					tab.readErrorsChanged.Get()
+					return tab.sessionDetailsError, tab.sessionDetails != nil
+				}, func() { d.loadContext(tab, true) })
 			}
-			err := d.rpcError
-			if tab != nil {
-				err = tab.detailsError
-			}
-			if err != nil {
-				d.errorMessageView(err).Style(s.Margin(t.Space(2), t.Space(3), 0, t.Space(3)))
-			}
-		})
+		}
 		if tab != nil && tab.workspace.record.ID == "" {
 			kit.EmptyState(emptyTitle, "")
 			return
 		}
+		ui.Show(func() bool {
+			if tab != nil {
+				if panelID != panelContext && panelID != panelDebug {
+					return false
+				}
+				tab.contextUsageChanged.Get()
+				return tab.contextLoading && tab.contextUsage == nil || tab.sessionDetailsLoading && tab.sessionDetails == nil
+			}
+			d.rpcChanged.Get()
+			return d.rpcLoading && d.rpcFrames == nil
+		}, func() {
+			ui.Column().Style(s.Padding(t.Space(3))).Children(func() { kit.SkeletonBlock() })
+		})
 		body()
 	})
 }
@@ -105,14 +149,14 @@ func (d *Desktop) panelScroll(panelID string, body func()) {
 
 // agentPanel 右 Dock 的 Agent 面板：Session 层级树。
 func (d *Desktop) agentPanel(tab *sessionTab) {
-	d.panelBody(tab, d.t("panel.agent.empty"), func() {
+	d.panelBody(tab, panelAgent, d.t("panel.agent.empty"), func() {
 		panelListViewport(ui.ScrollView().Key(panelAgent), kit.GetTheme().PanelListInset()).Style(s.Gap(0)).Children(func() { d.agentsTreeView(tab) })
 	})
 }
 
 // contextPanel 显示用量摘要或一份可独立滚动的原始数据。
 func (d *Desktop) contextPanel(tab *sessionTab) {
-	d.panelBody(tab, d.t("panel.context.empty"), func() {
+	d.panelBody(tab, panelContext, d.t("panel.context.empty"), func() {
 		t := kit.GetTheme()
 		selected := ui.NewSignal(tab.contextJSONTab)
 		kit.Segmented(selected, []string{d.t("context"), d.t("raw.data"), d.t("settings.executors")}).Style(s.Margin(t.Space(1), t.Space(3))).Style(s.Shrink(0))
@@ -156,12 +200,12 @@ func (d *Desktop) contextPanel(tab *sessionTab) {
 
 // turnsPanel 右 Dock 的 Turn 面板：游标分页的 Turn 历史。
 func (d *Desktop) turnsPanel(tab *sessionTab) {
-	d.panelBody(tab, d.t("panel.turns.empty"), func() { d.turnsView(tab) })
+	d.panelBody(tab, panelTurns, d.t("panel.turns.empty"), func() { d.turnsView(tab) })
 }
 
 // rpcPanel 右 Dock 的 RPC 面板：全局日志，不依赖当前对话。
 func (d *Desktop) rpcPanel() {
-	d.panelBody(nil, "", func() { d.rpcLogView() })
+	d.panelBody(nil, panelRPC, "", func() { d.rpcLogView() })
 }
 
 // debugPanel 在单个阅读器中显示 Item、配对结果或 Turn。
@@ -199,7 +243,7 @@ func (d *Desktop) debugPanel(session *sessionTab) {
 		}
 		return key
 	}, func(_ inspection) {
-		d.panelBody(session, d.t("panel.debug.empty"), func() {
+		d.panelBody(session, panelDebug, d.t("panel.debug.empty"), func() {
 			type debugJSON struct {
 				key, label string
 				data       any
@@ -417,14 +461,16 @@ func (d *Desktop) agentTreeRow(tab *sessionTab, getInfo func() runtime.SessionRu
 			}
 			row = kit.PanelListRow(opt).Key(record.ID).Label("Session " + string(record.ID))
 		} else {
+			actionLayout := t.RowActionLayout(t.Metrics.ControlHeight, 0, t.Metrics.PanelListRadius)
+			actionColumn := func() bool { return len(menu) > 0 || showActionColumn() }
 			actionPadding := s.Dynamic(func() s.Attr {
 				width := float32(0)
-				if showActionColumn() {
-					width = t.Metrics.CompactHeight + t.Space(1)
+				if actionColumn() {
+					width = t.IconButtonStyle(kit.IconButtonRow).Target + t.Space(1)
 				}
 				return s.Padding(0, width, 0, kit.IconSizeLarge+t.Space(2))
 			})
-			row = ui.ButtonBase().Key(record.ID).Style(s.Width(s.Fill), s.Height(t.Metrics.ControlHeight+t.Space(5)), s.Padding(0, t.Space(2), 0, t.Space(3)+float32(depth)*t.Space(4)), s.Justify(s.Start), s.Align(s.Stretch)).Label("Session " + string(record.ID))
+			row = ui.ButtonBase().Key(record.ID).Style(s.Width(s.Fill), s.Height(t.Metrics.ControlHeight+t.Space(5)), s.Padding(0, t.RowInset(), 0, t.RowInset()+float32(depth)*t.Space(4)), s.When(actionColumn, s.PaddingEnd(actionLayout.EndInset)), s.Justify(s.Start), s.Align(s.Stretch)).Label("Session " + string(record.ID))
 			kit.StylePanelListRow(row, selected)
 			hovered := ui.NewSignal(false)
 			row.OnHover(hovered.Set)
@@ -469,10 +515,11 @@ func (d *Desktop) agentTreeRow(tab *sessionTab, getInfo func() runtime.SessionRu
 							})
 						})
 						if len(menu) == 0 {
-							ui.Show(showActionColumn, func() { ui.Box().Style(s.Width(t.Metrics.CompactHeight), s.NoShrink(true)) })
+							ui.Show(showActionColumn, func() { ui.Box().Style(s.Width(t.IconButtonStyle(kit.IconButtonRow).Target), s.NoShrink(true)) })
 						} else {
 							label := d.t("session.actions")
 							action := kit.IconButtonWith(kit.IconEllipsis, label, kit.IconButtonOpt{Size: kit.IconButtonRow, Tooltip: label})
+							actionLayout.StyleButton(action)
 							action.Style(ui.LiveOpacity(func() float32 {
 								if showActions() {
 									return 1
@@ -493,7 +540,7 @@ func (d *Desktop) agentTreeRow(tab *sessionTab, getInfo func() runtime.SessionRu
 				})
 			})
 			// 3. 在面板左侧补充被省略的文字和状态说明。
-			row.Tooltip(func() string {
+			kit.TooltipWith(row, kit.TooltipOpt{Placement: ui.Placement{Side: ui.SideLeft, Align: s.Start}, DynamicText: func() string {
 				var lines []string
 				for _, field := range []struct {
 					text  string
@@ -513,7 +560,7 @@ func (d *Desktop) agentTreeRow(tab *sessionTab, getInfo func() runtime.SessionRu
 					lines = append(lines, d.t("session.detached"))
 				}
 				return strings.Join(lines, "\n")
-			}).TooltipPlacement(ui.Placement{Side: ui.SideLeft, Align: s.Center, Offset: t.Space(2)})
+			}})
 		}
 		// 4. 显示会话菜单或打开选中的会话。
 		if len(menu) > 0 {
@@ -634,7 +681,7 @@ func (d *Desktop) sessionLink(tab *sessionTab, sessionID defs.SessionID) ui.Elem
 	if sessionID == "" {
 		return ui.Element{}
 	}
-	name := d.getSessionName(sessionID)
+	name := d.getSessionName(tab.workspace, sessionID)
 	role := kit.TextUI
 	if name == string(sessionID) {
 		role = kit.TextCode
@@ -648,12 +695,12 @@ func (d *Desktop) sessionLink(tab *sessionTab, sessionID defs.SessionID) ui.Elem
 }
 
 // getSessionName 返回 Session 的显示名：主 Session 是「主 Session」，子 Agent 优先用任务名，否则是 Session ID。
-func (d *Desktop) getSessionName(sessionID defs.SessionID) string {
+func (d *Desktop) getSessionName(workspace *desktopConversation, sessionID defs.SessionID) string {
 	name := string(sessionID)
-	if sessionID == d.workspace.record.RootSessionID {
+	if sessionID == workspace.record.RootSessionID {
 		name = d.t("root.session")
 	}
-	for _, info := range d.workspace.sessionInfos {
+	for _, info := range workspace.sessionInfos {
 		if info.Session.ID == sessionID && info.Session.TaskName != "" {
 			name = info.Session.TaskName
 		}
@@ -663,29 +710,33 @@ func (d *Desktop) getSessionName(sessionID defs.SessionID) string {
 
 // openSession 切换到已订阅的 Session；未订阅时先查询所属对话再打开。
 func (d *Desktop) openSession(workspace *desktopConversation, pane *desktopPane, sessionID defs.SessionID) {
+	// 1. 新点击取代来自同一分屏的等待请求。
+	pane.sessionOpenSeq++
+	sequence := pane.sessionOpenSeq
 	for _, info := range workspace.sessionInfos {
 		if info.Session.ID == sessionID {
 			d.openConversationFromPane(pane, info.Session.ConversationID, sessionID)
 			return
 		}
 	}
+	// 2. 查询陌生 Session，只有原工作台和分屏里的最后一次点击能切换。
 	client := workspace.server.client
 	d.tasks.Go(func() {
 		session, err := client.GetSessionByID(d.ctx, sessionID)
 		d.window.Update(func() {
-			if d.closed || d.workspace != workspace {
+			if d.closed || d.workspace != workspace || pane.sessionOpenSeq != sequence {
 				return
 			}
-			if err != nil {
-				d.showFailure(err)
-				return
-			}
-			// 查询期间来源组可能已收拢，此时不再往其他组加页。
 			for group := range workspace.layout.leaves {
-				if group == pane {
-					d.openConversationFromPane(pane, session.ConversationID, sessionID)
-					break
+				if group != pane {
+					continue
 				}
+				if err != nil {
+					d.showFailure(err)
+					return
+				}
+				d.openConversationFromPane(pane, session.ConversationID, sessionID)
+				return
 			}
 		})
 	})
@@ -700,12 +751,12 @@ func (d *Desktop) loadContext(tab *sessionTab, details bool) {
 	}
 	target, ctx := tab.getReadingTarget(), cmp.Or(tab.readingCtx, d.ctx)
 	if details {
-		tab.sessionDetailsLoading = true
+		tab.sessionDetailsLoading, tab.sessionDetailsError = true, nil
 	} else {
-		tab.contextLoading = true
+		tab.contextLoading, tab.contextUsageError = true, nil
 	}
-	tab.detailsError = nil
 	tab.contextUsageChanged.Notify()
+	tab.readErrorsChanged.Notify()
 	if details {
 		win := d.window
 		d.tasks.Go(func() {
@@ -726,8 +777,8 @@ func (d *Desktop) loadContext(tab *sessionTab, details bool) {
 				return
 			}
 			defer tab.contextUsageChanged.Notify()
-			tab.contextLoading = false
-			tab.detailsError = err
+			tab.contextLoading, tab.contextUsageError = false, err
+			defer tab.readErrorsChanged.Notify()
 			if err == nil {
 				tab.contextUsage = &usage
 			}
@@ -741,8 +792,8 @@ func (tab *sessionTab) handleSessionDetails(target readingTarget, details conver
 	if tab.getReadingTarget() != target {
 		return
 	}
-	tab.sessionDetailsLoading = false
-	tab.detailsError = err
+	tab.sessionDetailsLoading, tab.sessionDetailsError = false, err
+	defer tab.readErrorsChanged.Notify()
 	if err == nil {
 		tab.sessionDetails = &details
 	}
@@ -900,7 +951,8 @@ func (d *Desktop) loadTurns(tab *sessionTab, reset bool) {
 		cursor.ID = ""
 		cursor.UpdatedAt = 0
 	}
-	tab.turnsLoading = true
+	tab.turnsLoading, tab.turnListError = true, nil
+	tab.readErrorsChanged.Notify()
 	tab.itemsChanged.Notify()
 	d.tasks.Go(func() {
 		page, err := client.ListTurns(ctx, &runtimeclient.ListTurnsRequest{ConversationID: target.ConversationID, SessionID: target.SessionID, Cursor: cursor, Limit: 30, Order: storage.Order{Direction: storage.DirectionDesc}})
@@ -909,8 +961,9 @@ func (d *Desktop) loadTurns(tab *sessionTab, reset bool) {
 			if d.closed || ctx.Err() != nil || tab.getReadingTarget() != target {
 				return
 			}
-			tab.turnsLoading = false
-			tab.detailsError = err
+			tab.turnsLoading, tab.turnListError = false, err
+			tab.turnListRetryReset = reset
+			defer tab.readErrorsChanged.Notify()
 			if err != nil {
 				return
 			}
@@ -953,14 +1006,14 @@ func (d *Desktop) turnsView(tab *sessionTab) {
 			section.section = "history"
 		case tab.turnsLoading:
 			section.section = "loading"
-		case tab.detailsError == nil:
+		case tab.turnListError == nil:
 			section.section = "empty"
 		}
 		return section
 	}, func(section historySection) {
 		switch section.section {
 		case "loading":
-			kit.LoadingState(d.t("loading"), kit.LoadingStateOpt{})
+			ui.Column().Style(s.Padding(kit.GetTheme().Space(3))).Children(func() { kit.SkeletonBlock() })
 			return
 		case "empty":
 			kit.EmptyState(d.t("panel.turns.none"), "")
@@ -977,13 +1030,13 @@ func (d *Desktop) turnsView(tab *sessionTab) {
 				return 0
 			})
 		}).NearEnd(2).EndReached(func(int) {
-			if tab.readingRequest == section.request && tab.turnCursor.ID != "" && !tab.turnsLoading && tab.detailsError == nil {
+			if tab.readingRequest == section.request && tab.turnCursor.ID != "" && !tab.turnsLoading && tab.turnListError == nil {
 				d.loadTurns(tab, false)
 			}
 		})
 		tab.turnList = list
 		panelListViewport(list.Element.Key("turn-history").Style(s.Gap(0)), kit.GetTheme().PanelListInset())
-		ui.Show(func() bool { tab.itemsChanged.Get(); return tab.turnsLoading }, func() { kit.LoadingState(d.t("loading"), kit.LoadingStateOpt{Inline: true}) })
+		ui.Show(func() bool { tab.itemsChanged.Get(); return tab.turnsLoading && tab.turnIDs != nil }, func() { kit.LoadingState(d.t("loading"), kit.LoadingStateOpt{Inline: true}) })
 	})
 }
 
@@ -1038,11 +1091,7 @@ func (d *Desktop) turnRow(tab *sessionTab, id defs.TurnID, getNumber func() int)
 		}
 		return hint
 	}
-	if t.Touch {
-		row.Description(hint)
-	} else {
-		row.Tooltip(hint).TooltipPlacement(ui.Placement{Side: ui.SideBottom, Align: s.Center, Offset: t.Space(1)})
-	}
+	kit.TooltipWith(row, kit.TooltipOpt{DynamicText: hint, Placement: ui.Placement{Side: ui.SideLeft, Align: s.Start}})
 	row.OnClick(func() {
 		tab.turnJumpRequested = id
 		tab.itemsChanged.Notify()

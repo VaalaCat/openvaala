@@ -15,6 +15,7 @@ import {
   getServerConnectionPlan,
   getServerIdentityKey,
   getServerDisplay,
+  parseRemoteServerLink,
   parseServerInput,
   removeServer,
   setActiveServerURL,
@@ -23,6 +24,26 @@ import {
   testServerConnection,
   upsertServer,
 } from "./servers"
+
+test("an expired remote token can only be replaced by a link for the same server", () => {
+  const serverKey = Buffer.alloc(32, 1).toString("base64")
+  const differentKey = Buffer.alloc(32, 2).toString("base64")
+  const payload = Buffer.from(
+    JSON.stringify({
+      public_key: serverKey,
+      entries: { direct_urls: ["wss://office.example"] },
+    })
+  ).toString("base64url")
+  const link = `https://office.example/web/v1/#world=${payload}&token=replacement`
+  for (const [value, key, expected] of [
+    [link, serverKey, "replacement"],
+    [link, differentKey, undefined],
+    [link, undefined, "replacement"],
+    ["ws://office.example/#token=replacement", serverKey, undefined],
+  ] as const) {
+    assert.equal(parseRemoteServerLink(value, key)?.token, expected)
+  }
+})
 
 test("the route takes the first pool slot even when not checked", () => {
   const [a, b, c, d] = ["a", "b", "c", "d"].map((url) => ({ url, token: "" }))

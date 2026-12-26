@@ -19,6 +19,7 @@ const serverID = "server-1"
 
 // 记录 call 的连接：每个对话的同步都成功，分叉、终端和读对话记录立即成功
 class FakeConnection {
+  readonly entry = { url: "ws://192.168.1.2:8790/api/v1/openvaala" }
   readonly $state = atom("connected")
   readonly calls: { method: keyof MethodParams; params: unknown }[] = []
   private terminalCount = 0
@@ -26,6 +27,12 @@ class FakeConnection {
   call(method: keyof MethodParams, params: unknown): Promise<unknown> {
     this.calls.push({ method, params })
     switch (method) {
+      case "executor/list":
+        return Promise.resolve({
+          executors: [
+            { id: "local", kind: "local", capabilities: ["terminal"] },
+          ],
+        })
       case "conversation/open": {
         const id = (params as MethodParams["conversation/open"]).conversation_id
         return Promise.resolve({
@@ -87,6 +94,10 @@ class FakeConnection {
   }
 
   notify(): void {}
+
+  listenDesktopBytes(): () => void {
+    return () => {}
+  }
 
   listenBrowserFrames(): () => void {
     return () => {}
@@ -208,7 +219,7 @@ test("open follows the current conversation", () => {
       },
       current: "c2",
       sameInstance: false,
-      opened: ["c2"],
+      opened: ["c1", "c2"],
     },
     {
       name: "leaving",
@@ -219,7 +230,7 @@ test("open follows the current conversation", () => {
       },
       current: undefined,
       sameInstance: true,
-      opened: [] as string[],
+      opened: ["c1"],
     },
   ]
   for (const each of cases) {
@@ -233,7 +244,7 @@ test("open follows the current conversation", () => {
     )
     assert.equal(first === second, each.sameInstance, each.name)
     assert.deepEqual(getTabKinds(second), ["main"], each.name)
-    // getWorkspace 只返回还开着的工作区：没有后台任务的上一条对话已经释放。
+    // 当前和暂停的工作区都可通过 ID 查找。
     for (const id of ["c1", "c2"])
       assert.equal(
         workspaces.getWorkspace(id) !== undefined,
@@ -245,7 +256,7 @@ test("open follows the current conversation", () => {
   }
 })
 
-test("leaving releases a workspace without background work", async () => {
+test("leaving pauses and reuses a workspace without background work", async () => {
   const cases = [
     {
       name: "opening another conversation",
@@ -285,14 +296,14 @@ test("leaving releases a workspace without background work", async () => {
       ["root-c1", "s1"],
       each.name
     )
-    // 2. 回来时是新的工作区，布局照旧，根 Session 和子 Agent 重新订阅，对话级订阅又只有一份。
+    // 2. 回来时复用工作区，根 Session 和子 Agent 重新订阅。
     const subscribed = connection.getCalls(
       "conversation/subscribe",
       "c1"
     ).length
     const reopened = workspaces.open("c1")
     await settle()
-    assert.notEqual(reopened, first, each.name)
+    assert.equal(reopened, first, each.name)
     assert.equal(
       connection.getCalls("conversation/subscribe", "c1").length - subscribed,
       1,
@@ -300,6 +311,72 @@ test("leaving releases a workspace without background work", async () => {
     )
     assert.deepEqual(getTabKinds(reopened), ["main", "sub-agent"], each.name)
     assert.deepEqual(reopened.$tabs.get(), first.$tabs.get(), each.name)
+  }
+})
+
+test("the paused conversation LRU evicts only the least recently visited ordinary workspace", async (t) => {
+  const cases = [
+    {
+      name: "running terminal",
+      async arrange(workspace: TabWorkspace) {
+        await workspace.openTerminal()
+      },
+    },
+    {
+      name: "unsaved file",
+      async arrange(workspace: TabWorkspace) {
+        const tab = workspace.openFile({
+          conversation_id: workspace.conversationID,
+          session_id: "root-background",
+          path: "notes.txt",
+        })
+        const document = workspace.getFileDocument(tab)!
+        document.useDisk({
+          content: "original",
+          revision: "1",
+          cwd: "/work",
+          executor_id: "local",
+          is_binary: false,
+          too_large: false,
+          read_only: false,
+        })
+        document.update(
+          document.editor!.update({
+            changes: { from: 0, insert: "unsaved " },
+          }).state
+        )
+      },
+    },
+  ]
+  for (const { name, arrange } of cases) {
+    await t.test(name, async (t) => {
+      const { workspaces, connection } = createWorkspaces()
+      t.after(() => workspaces.release())
+      const background = workspaces.open("background")
+      await arrange(background)
+      await settle()
+      const first = workspaces.open("ordinary-0")
+      const second = workspaces.open("ordinary-1")
+      const browserTab = second.openBrowser("local", "preview")
+      const release = t.mock.method(second, "release")
+      for (let index = 2; index <= 20; index++)
+        workspaces.open(`ordinary-${index}`)
+
+      // 满容量时，最旧的工作区也能原样取回；再次离开时变成最近访问。
+      assert.equal(workspaces.open("ordinary-0"), first)
+      assert.equal(release.mock.callCount(), 0)
+      workspaces.open("ordinary-21")
+      assert.equal(workspaces.getWorkspace("ordinary-0"), first)
+      assert.equal(workspaces.getWorkspace("ordinary-1"), undefined)
+      assert.equal(second.getBrowserSession(browserTab), undefined)
+      assert.equal(release.mock.callCount(), 1)
+      assert.deepEqual(release.mock.calls[0].arguments, [])
+      assert.equal(workspaces.getWorkspace("background"), background)
+      assert.equal(
+        connection.getCalls("conversation/unsubscribe", "background").length,
+        0
+      )
+    })
   }
 })
 
@@ -678,7 +755,7 @@ test("forget releases and deletes", async () => {
       },
     },
     {
-      name: "a conversation that is only saved",
+      name: "a paused workspace",
       arrange: async (workspaces: ConversationWorkspaces) => {
         workspaces.open("c1").openMain()
         workspaces.open("c2")
@@ -691,6 +768,7 @@ test("forget releases and deletes", async () => {
     const { workspaces, connection, storage } = createWorkspaces()
     const { released, closedTerminals } = await each.arrange(workspaces)
     assert.ok("c1" in readSaved(storage).conversations, each.name)
+    const forgotten = workspaces.getWorkspace("c1")
     const before = connection.calls.length
     workspaces.forget("c1")
     await settle()
@@ -717,7 +795,9 @@ test("forget releases and deletes", async () => {
     )
     // 2. 保存的布局没有它了，之后打开是只有主对话的新工作区。
     assert.ok(!("c1" in readSaved(storage).conversations), each.name)
+    assert.equal(workspaces.getWorkspace("c1"), undefined, each.name)
     assert.deepEqual(getTabKinds(workspaces.open("c1")), ["main"], each.name)
+    assert.notEqual(workspaces.getWorkspace("c1"), forgotten, each.name)
   }
 })
 
@@ -796,11 +876,31 @@ test("browser layout restores only the executor and session without opening Chro
     sessionName: "preview",
   })
   const restored = workspaces.open("c1")
-  assert.notEqual(restored, workspace)
+  assert.equal(restored, workspace)
   assert.ok(restored.getBrowserSession(id))
   assert.equal(restored.openBrowser("ssh", "preview"), id)
   assert.equal(
     connection.calls.some(({ method }) => method.startsWith("browser/")),
+    false
+  )
+  workspaces.release()
+})
+
+test("desktop layout restores only the executor without connecting", () => {
+  const { workspaces, storage, connection } = createWorkspaces()
+  const workspace = workspaces.open("c1")
+  workspace.openMain()
+  const id = workspace.openDesktop("local")
+  workspaces.leave()
+  assert.deepEqual(readSaved(storage).conversations.c1.tabs[id], {
+    kind: "desktop",
+    executorID: "local",
+  })
+  const restored = workspaces.open("c1")
+  assert.ok(restored.getRemoteDesktopSession(id))
+  assert.equal(restored.openDesktop("local"), id)
+  assert.equal(
+    connection.calls.some(({ method }) => method.startsWith("desktop/")),
     false
   )
   workspaces.release()

@@ -178,12 +178,12 @@ func (d *Desktop) attachmentStrip(tab *sessionTab, content []*defs.Content) {
 	if t.Style.FitBubbleContent && t.Style.MessageStyle == kit.MessageStyleBubble {
 		color = t.Colors.Inset
 	}
-	const height = kit.AttachmentThumbnailSize
-	strip := ui.Box().Key("attachment-strip").Style(s.Height(height), s.MinWidth(0), s.Overflow(s.Clip))
+	// 1. 横向滚动区随最高的附件卡片撑开。
+	strip := ui.Box().Key("attachment-strip").Style(s.MinWidth(0), s.Overflow(s.Clip))
 	scroll := ui.NewScrollState()
 
 	strip.Children(func() {
-		scroller := ui.ScrollView().Style(s.Direction(s.Horizontal), s.Overflow(s.ScrollX), s.Width(s.Fill), s.Height(s.Fill)).ScrollbarInsets(s.Pad(0, 0, -16, 0)).TrackScroll(scroll)
+		scroller := ui.ScrollView().Style(s.Direction(s.Horizontal), s.Overflow(s.ScrollX), s.Width(s.Fill)).ScrollbarInsets(s.Pad(0, 0, -16, 0)).TrackScroll(scroll)
 		scroller.OnScroll(func(ev ui.ScrollEvent) bool {
 			if ev.DX != 0 || ev.DY == 0 || scroll.MaxX() == 0 {
 				return false
@@ -237,13 +237,16 @@ func (d *Desktop) attachmentCard(tab *sessionTab, part *defs.Content, draft *con
 	}
 	// 2. 图片打开预览，文件显示上传进度、大小或错误。
 	var hint string
+	var card ui.Element
+	var photo conversationImage
 	if part.Image != nil {
+		photo = conversationImage{attachment: part.Image, source: part.Image.DataURL, alt: part.Image.Alt}
 		opt.Label = cmp.Or(part.Image.Alt, d.t("image.files"))
 		opt.Image = func() ui.ImageSource {
 			return d.getImageResource(tab, part.Image.DataURL, opt.Label).Source
 		}
 		opt.OnOpen = func() {
-			d.openImagePreview(tab, conversationImage{attachment: part.Image, source: part.Image.DataURL, alt: part.Image.Alt}, draft == nil)
+			d.openImagePreview(tab, photo, draft == nil, card)
 		}
 	} else {
 		file := part.File
@@ -272,9 +275,9 @@ func (d *Desktop) attachmentCard(tab *sessionTab, part *defs.Content, draft *con
 			})
 		}
 	}
-	var card ui.Element
 	if part.Image != nil {
 		card = kit.AttachmentThumbnail(opt)
+		d.registerImagePreviewAnchor(tab, photo, card, true)
 	} else {
 		card = kit.ComposerChip(kit.ComposerChipOpt{Label: opt.Label, InBubble: opt.InBubble, Content: opt.Content, OnRemove: opt.OnRemove})
 	}

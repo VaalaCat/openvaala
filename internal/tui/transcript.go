@@ -42,6 +42,8 @@ type transcript struct {
 	streamingItems []*streamingItem
 	// replies 是根 Agent 回复的定稿进度，按 ItemID；回复保存后删除。
 	replies map[defs.ItemID]*replyStream
+	// modelCallsWithReply 记录已经出现助手回复的 Turn 和模型调用。
+	modelCallsWithReply map[turnModelCall]struct{}
 	// now 是 tuiModel 的时钟，运行中的组从它取开始时刻与耗时。
 	now func() time.Time
 	// isLocalServer 读 tuiModel 当前连上的是否本机 serve？Executor 变化一行据此决定 local 目录是否缩写为 ~。
@@ -60,6 +62,8 @@ type transcript struct {
 	reasoningGroups map[defs.ItemID]*stepGroup
 	// history 按首次出现顺序保存历史单元，展开视图读取这些内容。
 	history []historyEntry
+	// historyRevision 在已登记的历史单元被移除或改写时递增。
+	historyRevision uint64
 	// lastPrintedTurnID 是最近一个已登记历史单元所属的非空 Turn。
 	lastPrintedTurnID defs.TurnID
 }
@@ -82,6 +86,7 @@ func newTranscript(renderer *markdownRenderer, styles tuiStyles, statuses *sessi
 		savedItems:           make(map[defs.ItemID]*defs.Item),
 		subagentResults:      make(map[defs.SessionID]string),
 		replies:              make(map[defs.ItemID]*replyStream),
+		modelCallsWithReply:  make(map[turnModelCall]struct{}),
 		now:                  now,
 		isLocalServer:        isLocalServer,
 		getDefaultExecutorID: getDefaultExecutorID,
@@ -143,11 +148,15 @@ func (t *transcript) handleSessionSynced(event *runtimeclient.SessionSynced, act
 	// 1. 记下这次同步时根 Session 正在运行的 Turn，处理已保存 Item。
 	t.activeTurnID = activeTurnID
 	lines := t.handleItemsSaved(event.Items)
-	// 2. 用同步结果里的生成中 Item 替换已登记的 Item，沿用已有回复的定稿进度。
+	// 2. 用同步结果里的未保存 Item 替换已登记的 Item，已结束的推理按完成处理。
 	t.streamingItems = nil
 	streamingItemIDs := make(map[defs.ItemID]bool, len(event.StreamingItems))
 	for _, streaming := range event.StreamingItems {
 		streamingItemIDs[streaming.Item.ID] = true
+		if isReasoningFinished(streaming.Item) {
+			lines = append(lines, t.handleItemFinished(streaming.ItemIndex, streaming.Item)...)
+			continue
+		}
 		lines = append(lines, t.handleItemStarted(streaming.ItemIndex, streaming.Item)...)
 	}
 	// 3. 丢弃既未保存也不在同步结果里的回复；已写出段落的回复补未保存提示。
@@ -215,7 +224,7 @@ func (t *transcript) handleSavedItem(item *defs.Item) []string {
 	case defs.ItemToolResult:
 		return t.setToolResult(item)
 	case defs.ItemReasoning:
-		return t.addReasoning(item, time.Time{})
+		return t.addReasoning(item, time.Time{}, false)
 	case defs.ItemContextSummary:
 		return append(t.closeStepGroup(), t.formatHistoryLine(item.TurnID, styledText{
 			style: t.styles.faint,
@@ -313,6 +322,7 @@ func (t *transcript) handleSavedMessage(item *defs.Item) []string {
 // handleSavedReply 写出已保存回复的剩余内容。
 func (t *transcript) handleSavedReply(item *defs.Item) []string {
 	// 1. 取得回复进度并从生成中回复移除，按完整原文定稿剩余部分。
+	t.recordModelReply(item)
 	text := getMessageText(item.Message)
 	reply, lines := t.loadReplyForText(item, text)
 	delete(t.replies, item.ID)
@@ -387,8 +397,9 @@ func (t *transcript) handleItemStarted(itemIndex int, item *defs.Item) []string 
 	case item.Kind == defs.ItemToolResult:
 		return append(lines, t.setToolResult(item)...)
 	case item.Kind == defs.ItemReasoning:
-		return append(lines, t.addReasoning(item, t.now())...)
+		return append(lines, t.addReasoning(item, t.now(), true)...)
 	case isReplyItem(item):
+		t.recordModelReply(item)
 		text := getMessageText(item.Message)
 		reply, replyLines := t.loadReplyForText(item, text)
 		lines = append(lines, replyLines...)
@@ -431,17 +442,26 @@ func (t *transcript) handleItemFinished(itemIndex int, item *defs.Item) []string
 	case item.Kind == defs.ItemToolResult:
 		return t.setToolResult(item)
 	case item.Kind == defs.ItemReasoning:
-		return t.addReasoning(item, t.now())
+		return t.addReasoning(item, t.now(), false)
 	case !isReplyItem(item):
 		return nil
 	}
 	// 2. 用完整回复替换原文，清空实时尾部并写出剩余内容。
+	t.recordModelReply(item)
 	text := getMessageText(item.Message)
 	reply, lines := t.loadReplyForText(item, text)
 	reply.markdown = newMarkdownStream(text, reply.markdown.getFinalizedLength())
 	reply.setSource(text)
 	reply.liveLines = nil
 	return append(lines, t.formatReplyChunk(reply, reply.markdown.takeRest())...)
+}
+
+// recordModelReply 登记模型回复所属的 Turn 和调用。
+func (t *transcript) recordModelReply(item *defs.Item) {
+	// 1. 只登记有 Turn 和调用 ID 的助手消息。
+	if item.TurnID != "" && item.Message.From != nil && item.Message.From.Kind == defs.IdentityAgent {
+		t.modelCallsWithReply[turnModelCall{item.TurnID, item.ModelCallID}] = struct{}{}
+	}
 }
 
 // handleItemDiscarded 移除中断且不保存的推理或回复。

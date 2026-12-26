@@ -1,5 +1,5 @@
 // Package workspace 定义执行环境工具用的工作区：按路径读写文件、启动进程。
-// 本机实现基于 os、os.Root 和真实 bash；SSH 实现经 SFTP 读写文件、在远端 bash 里运行命令；虚拟实现基于 go-bash 的内存文件系统和解释器。
+// 本机实现基于 os、os.Root 和系统进程；SSH 实现经 SFTP 读写文件、在远端 bash 里运行命令；虚拟实现基于 go-bash 的内存文件系统和解释器。
 // 路径都是工作区里的绝对路径；读取不限范围，WriteFile 等写入只能在工作区根目录之内，命令不受这个限制。
 // 流式的 OpenFileReader、CreateFileWriter 和 CopyFile 还接受相对根目录的路径，写入也不限于根目录。
 package workspace
@@ -16,16 +16,22 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/VaalaCat/openvaala/pkg/defs"
 )
 
 // Workspace 是一个 Executor 的工作区，工具按路径读写文件、启动命令；实现可被多个工具并发调用。
 type Workspace interface {
 	// GetRootDirectory 返回工作区根目录的绝对路径，工具以它为相对路径的基准。
 	GetRootDirectory() string
+	// GetPathStyle 返回工作区所在机器的路径写法。
+	GetPathStyle() defs.PathStyle
 	// GetHomeDirectory 返回工作区所在机器上当前用户的主目录：本机是 serve 进程的用户（os.UserHomeDir），
 	// SSH 是登录用户（SFTP 的初始目录，sftp.Client.Getwd）；virtual 没有主目录，返回 errors.ErrUnsupported。
 	GetHomeDirectory(ctx context.Context) (string, error)
@@ -48,7 +54,7 @@ type Workspace interface {
 	CreateDirectory(ctx context.Context, path string) error
 	// Remove 删除工作区内的一个文件或空目录。
 	Remove(ctx context.Context, path string) error
-	// StartProcess 在 request.Directory 启动一条 bash 命令；ctx 只约束启动，结束命令使用 Process.Terminate。
+	// StartProcess 在 request.Directory 启动命令；结束命令使用 Process.Terminate，Windows 本机进程也会在 ctx 取消时结束。
 	// request.Stdin 非 nil 时，调用方不再写入后要关闭它的写端，命令才能结束读取。
 	StartProcess(ctx context.Context, request *ProcessRequest) (Process, error)
 	// Dial 从工作区所在的机器建立一条网络连接：本机直接连；SSH 经这条 SSH 连接转发，由远端发起，
@@ -60,6 +66,13 @@ type Workspace interface {
 	GetHTTPProxy(request *http.Request) (*url.URL, error)
 	// Close 释放工作区持有的连接等资源，不删除文件，也不关闭远端机器；SSH 关闭后的调用返回 net.ErrClosed。可重复调用。
 	Close() error
+}
+
+// ShellProcessWorkspace 表示通过 shell 命令启动 stdio 进程的工作区。
+type ShellProcessWorkspace interface {
+	Workspace
+	// UsesShellProcessCommand 这个工作区用 shell 命令启动 stdio 进程吗？
+	UsesShellProcessCommand() bool
 }
 
 // AppendableWorkspace 是支持续写和原地改名的本机或 SSH 工作区。
@@ -84,14 +97,26 @@ type Process interface {
 	// ResizeTerminal 修改 TTY 命令的终端行列数；非 TTY 命令返回 ErrTTYInputUnsupported，virtual 命令返回 ErrTTYUnsupported。
 	ResizeTerminal(rows, cols uint16) error
 	// Close 放手这条命令：关闭本地这一端，让 Wait 尽快返回。SSH 关闭命令的会话，不证明远端已停止，Wait 随后返回错误；
-	// 本机和 virtual 等同于 Terminate。只在不能无限等待的收尾路径上、Terminate 失败之后调用。
+	// 本机和 virtual 等同于 Terminate；envd 将停止请求留在队列，不等待确认。
 	Close() error
+}
+
+// CloseProcess 收尾时停止进程；envd 排队停止并立即放开本地管道。
+func CloseProcess(process Process) error {
+	// 1. 本机、SSH 和内存进程先尝试 Terminate，失败时放手；envd 直接放手。
+	if IsEnvdProcess(process) {
+		return process.Close()
+	}
+	if err := process.Terminate(); err != nil {
+		return errors.Join(err, process.Close())
+	}
+	return nil
 }
 
 // CopyFile 跨工作区流式复制普通文件并保留权限。
 func CopyFile(ctx context.Context, source Workspace, sourcePath string, target Workspace, targetPath string) error {
 	// 1. 读取源文件元数据，拒绝非普通文件。
-	metadata, err := source.GetMetadata(ctx, getAbsolutePath(source.GetRootDirectory(), sourcePath), true)
+	metadata, err := source.GetMetadata(ctx, GetWorkspaceAbsolutePath(source, source.GetRootDirectory(), sourcePath), true)
 	if err != nil {
 		return err
 	}
@@ -119,11 +144,12 @@ func CopyFile(ctx context.Context, source Workspace, sourcePath string, target W
 func ListDirectoryFiles(ctx context.Context, source Workspace, root string, skippedNames []string) ([]DirectoryFile, error) {
 	// 1. 逐目录读取条目，跳过 skippedNames；收目录和普通文件，指向文件的符号链接按文件收，指向目录的链接、坏链接和其他特殊文件跳过。
 	var files []DirectoryFile
+	style := source.GetPathStyle()
 	pendingDirectories := []string{""}
 	for len(pendingDirectories) > 0 {
 		relativeDirectory := pendingDirectories[len(pendingDirectories)-1]
 		pendingDirectories = pendingDirectories[:len(pendingDirectories)-1]
-		entries, err := source.ReadDirectory(ctx, filepath.Join(root, relativeDirectory))
+		entries, err := source.ReadDirectory(ctx, JoinPath(style, root, relativeDirectory))
 		if err != nil {
 			return nil, err
 		}
@@ -131,8 +157,8 @@ func ListDirectoryFiles(ctx context.Context, source Workspace, root string, skip
 			if slices.Contains(skippedNames, entry.Name) {
 				continue
 			}
-			relativePath := filepath.Join(relativeDirectory, entry.Name)
-			metadata, err := source.GetMetadata(ctx, filepath.Join(root, relativePath), true)
+			relativePath := path.Join(relativeDirectory, entry.Name)
+			metadata, err := source.GetMetadata(ctx, JoinPath(style, root, relativePath), true)
 			if err != nil && (entry.IsDirectory || entry.IsFile) {
 				return nil, err
 			}
@@ -160,6 +186,24 @@ func ListDirectoryFiles(ctx context.Context, source Workspace, root string, skip
 // CopyDirectory 跨工作区复制完整目录。
 func CopyDirectory(ctx context.Context, source Workspace, sourcePath string,
 	target Workspace, targetPath string, skippedNames []string) error {
+	if remote, ok := target.(*envdWorkspaceImpl); ok {
+		files, err := ListDirectoryFiles(ctx, source, sourcePath, skippedNames)
+		if err != nil {
+			return err
+		}
+		stream, err := remote.openStream(ctx, "copy_directory", EnvdWorkspaceRequest{Path: targetPath}, true)
+		if err != nil {
+			return err
+		}
+		stopReset := context.AfterFunc(ctx, func() { stream.CloseWithError(context.Cause(ctx)) })
+		defer stopReset()
+		writer := &envdFileWriter{Stream: stream}
+		if err := writeDirectoryArchive(ctx, source, sourcePath, files, writer); err != nil {
+			stream.CloseWithError(err)
+			return err
+		}
+		return writer.Close()
+	}
 	// 1. 目标已存在时直接返回，否则列出源目录内容并跳过指定名称。
 	if _, err := target.GetMetadata(ctx, targetPath, true); err == nil {
 		return nil
@@ -167,6 +211,12 @@ func CopyDirectory(ctx context.Context, source Workspace, sourcePath string,
 	files, err := ListDirectoryFiles(ctx, source, sourcePath, skippedNames)
 	if err != nil {
 		return err
+	}
+	if local, ok := target.(*localWorkspaceImpl); ok && local.GetPathStyle() == defs.PathStyleWindows {
+		if err := copyLocalDirectory(ctx, source, sourcePath, local, targetPath, files); err != nil {
+			return fmt.Errorf("copy directory to %s: %w", targetPath, err)
+		}
+		return nil
 	}
 	// 2. 在目标启动 tar 解包到 .partial 目录，再改名；目标机器须有 tar，已出现的目标目录保留。
 	command := "P=" + QuoteShellWord(targetPath+".partial") + "; T=" + QuoteShellWord(targetPath) + "; " +
@@ -206,14 +256,54 @@ func CopyDirectory(ctx context.Context, source Workspace, sourcePath string,
 	return fmt.Errorf("copy directory to %s: tar exited with %d: %s", targetPath, code, strings.TrimSpace(stderr.String()))
 }
 
+// copyLocalDirectory 暂存目标目录，文件全部复制完成后再发布。
+func copyLocalDirectory(ctx context.Context, source Workspace, sourcePath string, target *localWorkspaceImpl, targetPath string, files []DirectoryFile) error {
+	// 1. 在目标旁建立临时目录。
+	targetPath = getAbsolutePath(target.GetRootDirectory(), targetPath)
+	parent := filepath.Dir(targetPath)
+	if err := os.MkdirAll(parent, 0755); err != nil {
+		return err
+	}
+	temporaryPath, err := os.MkdirTemp(parent, filepath.Base(targetPath)+".partial-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(temporaryPath)
+	// 2. 建立子目录及复制文件；出错时丢弃临时目录。
+	for _, file := range files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		path := filepath.Join(temporaryPath, file.RelativePath)
+		if file.IsDirectory {
+			if err := os.MkdirAll(path, file.Mode); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := CopyFile(ctx, source, GetWorkspaceAbsolutePath(source, sourcePath, file.RelativePath), target, path); err != nil {
+			return err
+		}
+	}
+	// 3. 发布目录；已由另一份复制创建的目录保留。
+	if err := os.Rename(temporaryPath, targetPath); err != nil {
+		if info, statErr := os.Stat(targetPath); statErr == nil && info.IsDir() {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
 // writeDirectoryArchive 按列表顺序写入 tar.gz，保留权限和修改时间。
 func writeDirectoryArchive(ctx context.Context, source Workspace, sourcePath string, files []DirectoryFile, writer io.Writer) error {
 	// 1. 创建 gzip 和 tar 写入端。
 	compressor := gzip.NewWriter(writer)
 	archive := tar.NewWriter(compressor)
+	style := source.GetPathStyle()
 	// 2. 逐项读取修改时间，目录写条目，文件写条目和正文。
 	for _, file := range files {
-		path := filepath.Join(sourcePath, file.RelativePath)
+		path := JoinPath(style, sourcePath, file.RelativePath)
 		metadata, err := source.GetMetadata(ctx, path, true)
 		if err != nil {
 			return err

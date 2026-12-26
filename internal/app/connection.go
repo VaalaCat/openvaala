@@ -5,19 +5,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/VaalaCat/mygo"
-	"github.com/VaalaCat/mygo-kit"
-	"github.com/VaalaCat/mygo/ui"
-	"github.com/VaalaCat/openvaala/internal/runtimeclient"
-	"github.com/VaalaCat/openvaala/pkg/dao"
-	"github.com/VaalaCat/openvaala/pkg/defs"
-	"github.com/VaalaCat/openvaala/pkg/runtime"
-	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/VaalaCat/mygo"
+	"github.com/VaalaCat/openvaala/internal/runtimeclient"
+	"github.com/VaalaCat/openvaala/pkg/dao"
+	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/runtime"
+	"github.com/VaalaCat/openvaala/pkg/telemetry"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 )
 
 // getActiveServerTarget 返回当前应当连接的远端服务器档案；isLocal 为 true 时连接本机 serve。
@@ -105,7 +105,7 @@ func (d *Desktop) updateServerConnections() {
 		d.displayConversation(newDesktopConversation(readingTarget{server: d.serverConnections[target.ID], Request: seq}, defs.Conversation{}), d.serverConnections[target.ID])
 		d.installForegroundServer(d.serverConnections[target.ID])
 		if d.serverConnection.connectionState == runtimeclient.ConnectionConnected {
-			d.activateForegroundServer(d.serverConnection, false)
+			d.activateForegroundServer(d.serverConnection)
 		}
 	}
 	if d.sidebarSearchOpen {
@@ -161,6 +161,9 @@ func (d *Desktop) startServerConnection(server *serverConnection, retiring []<-c
 			server.connecting, server.connectionError, server.client = false, err, client
 			if err != nil {
 				server.clientStopped = true
+				if opening := d.opening; opening != nil && opening.tab.workspace.server == server {
+					d.handleReadingFailed(opening.tab.getReadingTarget(), err)
+				}
 				return
 			}
 			server.connectedServer = runtimeEndpoint{URL: runtimeURL, Token: token}
@@ -190,7 +193,7 @@ func (d *Desktop) startServerConnection(server *serverConnection, retiring []<-c
 				if runErr != nil && ctx.Err() == nil {
 					server.connectionError = runErr
 					if opening := d.opening; opening != nil && opening.tab.workspace.server == server {
-						opening.tab.openDone, opening.firstPage, opening.conversationSynced = nil, nil, false
+						d.handleReadingFailed(opening.tab.getReadingTarget(), runErr)
 					}
 				}
 			}
@@ -278,11 +281,6 @@ func (d *Desktop) loadServerIdentity(server *serverConnection) {
 
 // receiveServerLists 在窗口回调中接收本连接的列表；请求期间失效的结果不写入。
 func (d *Desktop) receiveServerLists(server *serverConnection) {
-	defer func() {
-		if d.opening != nil && d.opening.tab.workspace.server == server {
-			d.showOpeningPage(d.opening)
-		}
-	}()
 	select {
 	case result := <-server.agentsRead:
 		defer d.connectionChanged.Notify()
@@ -294,8 +292,6 @@ func (d *Desktop) receiveServerLists(server *serverConnection) {
 			server.agentsError = result.err
 			if result.err == nil {
 				server.agents = result.value
-			} else {
-				d.showFailure(result.err)
 			}
 			if server == d.serverConnection && d.page == "agents" {
 				d.loadAgentSettings()
@@ -314,8 +310,7 @@ func (d *Desktop) receiveServerLists(server *serverConnection) {
 			server.executorsError = result.err
 			if result.err == nil {
 				server.executors = result.value
-			} else {
-				d.showFailure(result.err)
+				d.syncExecutorStatusSubscriptions(server)
 			}
 		}
 	default:
@@ -370,8 +365,7 @@ func (d *Desktop) receiveServerLists(server *serverConnection) {
 }
 
 // activateForegroundServer 加载右侧工作台并登记右侧订阅。
-func (d *Desktop) activateForegroundServer(server *serverConnection, firstPageLoaded bool) {
-	tab := d.workspace.getRootSessionTab()
+func (d *Desktop) activateForegroundServer(server *serverConnection) {
 	// 1. 旧订阅释放后再加载工作台。
 	if server.client == nil {
 		return
@@ -393,21 +387,16 @@ func (d *Desktop) activateForegroundServer(server *serverConnection, firstPageLo
 	}
 	d.loadServerIdentity(server)
 	d.restoreAppConversation()
-	if opening := d.opening; opening != nil && opening.tab.workspace.server == server {
-		d.startOpeningSubscription(opening)
-	}
 	if d.archived {
 		d.loadArchivedConversations(true)
 	}
 	d.loadRecentConversations(server)
 	d.handleRecentConversationsLoaded(server.recentConversations)
-	if !firstPageLoaded {
-		if d.opening == nil {
-			d.loadModels(tab, tab.getReadingTarget())
-		}
-		d.loadExecutors(server)
-		d.loadAgents(server)
+	if tab := d.workspace.getRootSessionTab(); d.opening == nil && !tab.modelLoading {
+		d.loadModels(tab, tab.getReadingTarget())
 	}
+	d.loadExecutors(server)
+	d.loadAgents(server)
 	if d.page == "world" && (!d.isWorldDirty() || d.worldRestarting) {
 		d.loadWorldSettings()
 	}
@@ -424,14 +413,18 @@ func (d *Desktop) activateForegroundServer(server *serverConnection, firstPageLo
 	}
 }
 
-// handleForegroundReleased 在已完成清理的连接上恢复当前阅读。
+// handleForegroundReleased 接收前台退订回执，继续等待新退订或激活服务器。
 func (d *Desktop) handleForegroundReleased(server *serverConnection, request uint64, release <-chan struct{}) {
-	if !d.isForegroundServerRequest(server, request) || server.foregroundRelease != release {
+	// 1. 前台已更换或本次清理已处理时丢弃回执。
+	if !d.isForegroundServerRequest(server, request) || server.foregroundRelease == nil {
 		return
 	}
-	server.foregroundRelease = nil
+	// 2. 只清除已结束的退订；换对话新排入的退订继续由激活流程等待。
+	if server.foregroundRelease == release {
+		server.foregroundRelease = nil
+	}
 	if server.connectionState == runtimeclient.ConnectionConnected {
-		d.activateForegroundServer(server, false)
+		d.activateForegroundServer(server)
 	}
 }
 
@@ -443,10 +436,6 @@ func (d *Desktop) installForegroundServer(server *serverConnection) {
 	previous := d.serverConnection
 	if d.cancelForeground != nil {
 		d.cancelForeground()
-	}
-	if d.cancelWorldSettings != nil {
-		d.cancelWorldSettings()
-		d.cancelWorldSettings = nil
 	}
 	d.resetServerTools()
 	// 2. 新工作台使用独立的前台请求批次；连接池继续持有侧栏订阅。
@@ -507,6 +496,7 @@ func (d *Desktop) switchServer(serverID string) {
 	if d.isProviderDirty() || d.isExecutorDirty() || d.isAgentDirty() || d.isWorldDirty() {
 		d.confirm = confirmation{Kind: "switch-server", ServerID: serverID}
 		d.confirmOpen = true
+		d.dialogsChanged.Notify()
 		return
 	}
 	d.forceSwitchServer(serverID)
@@ -547,11 +537,10 @@ func (d *Desktop) setServerProfile(profileID string) {
 // resetServerTools 离开服务器时清理工作台附属的设置和列表。
 func (d *Desktop) resetServerTools() {
 	// 1. 收起编辑表单。
-	d.worldSaved = nil
-	d.worldChangeOpen, d.worldRestarting, d.worldSaving = false, false, false
+	d.clearWorldSettings()
 	d.newLocationPinned = false
 	// 2. 服务端工具与配置只属于旧服务器。
-	d.locationOpen, d.locationSaving = false, false
+	d.clearWorkLocation()
 	d.titleEditingID = ""
 	d.setNewLocation(defs.LocalExecutorID, "")
 	d.newAgent, d.newModel, d.newEffort = "default", "", ""
@@ -564,17 +553,11 @@ func (d *Desktop) resetServerTools() {
 	d.sshConfigHosts = nil
 	d.sshConfigHostsLoaded = false
 	d.sshImportSelected = ""
-	d.executorDraft = nil
-	d.executorBaseline = nil
+	d.closeExecutorEditor()
 	d.executorSaving = false
 	d.executorError = nil
-	d.executorTesting = false
 	d.executorTestSuccess = ""
 	d.executorTestError = nil
-	d.executorTestRequest++
-	d.directoryError = nil
-	d.directoryRequest++
-	d.directoryListing = directoryListing{}
 	d.skillCatalogs = make(map[skillCatalogKey]*skillCatalog)
 	d.configuredSkills = nil
 	d.rpcError = nil
@@ -584,24 +567,24 @@ func (d *Desktop) resetServerTools() {
 	d.rpcPaused = false
 	d.rpcSelected = 0
 	d.providers = nil
-	d.defaultModel = defs.ModelRef{}
+	d.defaultModel, d.defaultModelSelection = defs.ModelRef{}, defs.ModelRef{}
+	d.defaultModelSaving = false
 	d.modelDefaults = defs.ModelDefaults{}
-	d.agentCommands, d.agentModels, d.agentDraft = nil, nil, nil
+	d.closeSettingsEditor("agents")
+	d.agentModels = nil
+	d.agentSettingsSkills, d.agentSkillsLoading, d.agentSkillsError = nil, false, nil
 	d.agentPresets, d.agentPresetQuery = nil, ""
 	d.agentBaseline = agentSettingsDraft{}
 	d.agentSaving, d.agentError = false, nil
-	d.providerDraft = nil
-	d.providerBaseline = nil
+	d.closeSettingsEditor("providers")
+	d.settingsItemOpen = false
 	d.providerLoading = false
 	d.providerSaving = false
 	d.providerError = nil
 	d.catalogProviders, d.catalogModels = nil, nil
 	d.catalogRequested, d.catalogError, d.modelsFetching = false, nil, false
-	d.selectedCatalog, d.providerModelSearch, d.manualModel = "", "", ""
+	d.selectedCatalog, d.manualModel = "", ""
 	d.hooks = nil
-	d.mcpServers = nil
-	d.mcpLoading = false
-	d.mcpError = nil
 	d.settingsError = nil
 	d.settingsLoading = false
 	d.settingsRequest++
@@ -610,9 +593,9 @@ func (d *Desktop) resetServerTools() {
 // handleServerEvent 按连接的前台身份交付排队事件，侧栏始终接收连接和运行状态。
 func (d *Desktop) handleServerEvent(server *serverConnection, foreground uint64, event runtimeclient.ClientEvent) {
 	switch event.(type) {
-	case *runtimeclient.ConnectionChanged, *runtimeclient.RunningConversationsChanged:
+	case *runtimeclient.ConnectionChanged, *runtimeclient.RunningConversationsChanged, *runtimeclient.ExecutorStatusChanged:
 	case *runtimeclient.BrowserFrameReceived, *runtimeclient.BrowserEventReceived, *runtimeclient.BrowserClosedEvent, *runtimeclient.TerminalsChanged, *runtimeclient.TerminalOutput, *runtimeclient.TerminalExited:
-		// 同服换对话只切换阅读订阅，不改变仍在接收输出的终端。
+		// 同服换对话时，前台的浏览器和终端事件不按阅读批次过滤。
 		if foreground == 0 || server != d.serverConnection {
 			return
 		}
@@ -652,9 +635,10 @@ func (d *Desktop) handleClientEvent(server *serverConnection, event runtimeclien
 				d.startOpeningSubscription(opening)
 			}
 			if server == d.serverConnection {
-				d.activateForegroundServer(server, false)
+				d.activateForegroundServer(server)
 			}
 		} else {
+			server.executorSubscriptions = nil
 			if opening := d.opening; opening != nil && opening.tab.workspace.server == server {
 				// 客户端重连后恢复同一阅读订阅，等待它重新交付首屏位置。
 				opening.firstPage = nil
@@ -684,6 +668,9 @@ func (d *Desktop) handleClientEvent(server *serverConnection, event runtimeclien
 	case *runtimeclient.RunningConversationsChanged:
 		defer d.sidebarChanged.Notify()
 		d.handleSidebarRunning(server, event)
+		return
+	case *runtimeclient.ExecutorStatusChanged:
+		d.handleExecutorStatus(server, event.ExecutorID, event.Status)
 		return
 	}
 	// 2. 后台只接收正在打开的对话事件，不接管前台终端。
@@ -757,6 +744,9 @@ func (d *Desktop) handleConversationEvent(server *serverConnection, event runtim
 		reading.workspace.record = event.Conversation
 		reading.workspace.sessionInfos = event.SessionInfos
 		defer reading.workspace.sessionInfosChanged.Notify()
+		if opening != nil && opening.showLoading {
+			defer d.navigationChanged.Notify()
+		}
 		// 对话配置生效后，订阅会关闭并重新同步对话；此时重读两种技能目录。
 		if server == d.serverConnection {
 			completionKey := skillCatalogKey{ConversationID: event.ConversationID}
@@ -800,7 +790,7 @@ func (d *Desktop) handleConversationEvent(server *serverConnection, event runtim
 		reading.externalOptions, reading.externalCommands, reading.externalCapabilities = event.Options, event.Commands, event.Capabilities
 		reading.setPendingInputs(event.PendingInputs)
 		readPage := !reading.readingReady || reading.displayedHistory != nil || event.HistoryAction == runtimeclient.HistoryReplace
-		if opening != nil {
+		if opening != nil && reading == opening.tab {
 			opening.firstPage = nil
 		} else {
 			reading.historyRestoring = event.HistoryAction == runtimeclient.HistoryWait
@@ -822,17 +812,26 @@ func (d *Desktop) handleConversationEvent(server *serverConnection, event runtim
 				reading.resetHistoryPage()
 				reading.displayedHistory = previous
 				reading.messageList = list
+			} else if reading == opening.tab && reading.workspace == d.workspace && reading.displayedHistory == nil {
+				reading.displayedHistory = reading.items
 			}
 			reading.items = nil
 			clear(reading.toolProgress)
 			clear(reading.turns)
+		}
+		// 首次同步以新快照为基线，上一页只保留在可见缓存中。
+		if opening != nil && reading == opening.tab && reading.workspace == d.workspace || !reading.readingReady && reading.displayedHistory != nil {
+			if reading.displayedHistory == nil {
+				reading.displayedHistory = reading.items
+			}
+			reading.items = nil
 		}
 		reading.mergeSavedItems(event.Items, false)
 		reading.items = slices.DeleteFunc(reading.items, func(view viewItem) bool { return view.Ordinal == 0 })
 		for _, stream := range event.StreamingItems {
 			reading.mergeStreamingItem(stream.Item, stream.ItemIndex)
 		}
-		if opening != nil {
+		if opening != nil && reading == opening.tab {
 			d.loadOpeningPage(opening)
 			return
 		}
@@ -916,7 +915,7 @@ func (d *Desktop) handleConversationEvent(server *serverConnection, event runtim
 		if page != nil {
 			defer page.signalSessionInfo(page.getSessionInfo())
 			old := page.getSessionInfo().Session
-			if old.Model != event.Info.Session.Model || old.AgentName != event.Info.Session.AgentName || (old.External == nil) != (event.Info.Session.External == nil) {
+			if old.Model != event.Info.Session.Model || old.AgentName != event.Info.Session.AgentName || (old.External == nil) != (event.Info.Session.External == nil) || old.DetachedConversationID != event.Info.Session.DetachedConversationID {
 				defer page.optionsChanged.Notify()
 			}
 		}
@@ -957,6 +956,12 @@ func (d *Desktop) handleConversationEvent(server *serverConnection, event runtim
 	case *runtimeclient.ConversationSyncFailed:
 		if event.SessionID != "" {
 			reading = reading.workspace.getSessionTab(event.ConversationID, event.SessionID)
+			if opening != nil && reading == opening.tab {
+				if event.OpenRequest == 0 || event.OpenRequest == reading.readingRequest {
+					d.handleReadingFailed(reading.getReadingTarget(), event.Err)
+				}
+				return
+			}
 			if reading != nil {
 				defer reading.itemsChanged.Notify()
 				defer reading.optionsChanged.Notify()
@@ -964,9 +969,6 @@ func (d *Desktop) handleConversationEvent(server *serverConnection, event runtim
 				reading.readingReady = false
 				reading.historyLoading = false
 				reading.historyRestoring = false
-				if opening != nil && reading == opening.tab {
-					opening.openError = event.Err
-				}
 			}
 			return
 		}
@@ -1083,33 +1085,18 @@ func (tab *sessionTab) getSessionInfo() runtime.SessionRuntimeInfo {
 	return runtime.SessionRuntimeInfo{}
 }
 
+// getModelAgentName 返回模型选择器此刻对应的执行者。
+func (d *Desktop) getModelAgentName(tab *sessionTab) string {
+	// 1. 草稿取工作位置选择，已有会话取服务端记录。
+	if tab.workspace.record.ID == "" {
+		return cmp.Or(d.newAgent, "default")
+	}
+	return cmp.Or(tab.getSessionInfo().Session.AgentName, "default")
+}
+
 // isDisconnected 此服务器是否已经断开或连接失败？
 func (server *serverConnection) isDisconnected() bool {
 	return server.connectionError != nil || server.clientStopped || server.connectionState == runtimeclient.ConnectionReconnecting
-}
-
-// connectionBannerView 显示断线原因、线路摘要和连接操作。
-func (d *Desktop) connectionBannerView(server *serverConnection) {
-	// 1. 从该档案的连接错误生成简介与复制操作。
-	c := ui.Current()
-	isRetrying := server.connecting || server.connectionState == runtimeclient.ConnectionReconnecting
-	kind := kit.CalloutWarning
-	err := server.connectionError
-	if err != nil || server.clientStopped {
-		kind = kit.CalloutError
-	}
-	kit.Callout(kind, d.getConnectionMessage(server), d.getConnectionErrorSummary(err), func() {
-		if err != nil {
-			kit.IconButtonTip(kit.IconCopy, d.t("connection.copyError")).Key("copy-connection-error").OnClick(func() { c.WriteClipboard(err.Error()) })
-		}
-		if isRetrying {
-			kit.Spinner(kit.IconSizeDefault).Label(d.t("reconnecting"))
-		}
-		kit.Button(d.t("retry")).Disabled(server.connecting).OnClick(func() { d.connect(server) })
-		if server.profileID != localServerID {
-			kit.Button(d.t("server.switch.local")).Key("switch-local").OnClick(func() { d.switchServer(localServerID) })
-		}
-	}).Key("connection-banner")
 }
 
 // getConnectionTooltip 返回连接问题的悬停摘要。
@@ -1128,7 +1115,7 @@ func (d *Desktop) getConnectionMessage(server *serverConnection) string {
 		switch {
 		case err == nil:
 			return fmt.Sprintf(d.t("connection.banner.remote.reconnecting"), name)
-		case errors.Is(err, runtimeclient.ErrUnauthorized):
+		case errors.Is(err, worldpeer.ErrUnauthorized):
 			return fmt.Sprintf(d.t("connection.banner.remote.unauthorized"), name)
 		case errors.Is(err, runtimeclient.ErrConnectionLost), errors.Is(err, runtimeclient.ErrClientStopped):
 			return fmt.Sprintf(d.t("connection.banner.remote.lost"), name)
@@ -1138,7 +1125,7 @@ func (d *Desktop) getConnectionMessage(server *serverConnection) string {
 	switch {
 	case err == nil:
 		return d.t("connection.banner.reconnecting")
-	case errors.Is(err, runtimeclient.ErrUnauthorized):
+	case errors.Is(err, worldpeer.ErrUnauthorized):
 		return d.t("error.unauthorized")
 	case strings.Contains(err.Error(), "runtime server exited"):
 		return d.t("connection.banner.exited")

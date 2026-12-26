@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
+	"net/url"
 	"strings"
 	"time"
 
+	"github.com/VaalaCat/openvaala/internal/config"
 	"github.com/VaalaCat/openvaala/pkg/agent"
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/dao"
@@ -22,6 +25,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
@@ -111,105 +115,124 @@ var openvaalaMethods = map[string]methodHandler{
 	"world/admin/getACL":       newMethodHandler(handleWorldAdminGetACL),
 	"world/admin/replaceACL":   newMethodHandler(handleWorldAdminReplaceACL),
 
-	"agent/getOptions":                    newMethodHandler(handleAgentGetOptions),
-	"agent/listSessions":                  newMethodHandler(handleAgentListSessions),
-	"agent/previewSession":                newMethodHandler(handleAgentPreviewSession),
-	"session/setOption":                   newMethodHandler(handleSessionSetOption),
-	"session/reload":                      newMethodHandler(handleSessionReload),
-	"session/import":                      newMethodHandler(handleSessionImport),
-	"session/detach":                      newMethodHandler(handleSessionDetach),
-	"session/spawn":                       newMethodHandler(handleSessionSpawn),
-	"session/send":                        newMethodHandler(handleSessionSend),
-	"session/wait":                        newMethodHandler(handleSessionWait),
-	"session/stop":                        newMethodHandler(handleSessionStop),
-	"session/update":                      newMethodHandler(handleSessionUpdate),
-	"executor/exec":                       newMethodHandler(handleExecutorExec),
-	"executor/tool":                       newMethodHandler(handleExecutorTool),
-	runtimeprotocol.InitializeMethod:      newMethodHandler(handleInitialize),
-	"conversation/create":                 newMethodHandler(handleConversationCreate),
-	"conversation/open":                   newMethodHandler(handleConversationOpen),
-	"conversation/read":                   newMethodHandler(handleConversationRead),
-	"conversation/list":                   newMethodHandler(handleConversationList),
-	"project/list":                        newMethodHandler(handleProjectList),
-	"project/create":                      newMethodHandler(handleProjectCreate),
-	"project/setName":                     newMethodHandler(handleProjectSetName),
-	"project/delete":                      newMethodHandler(handleProjectDelete),
-	"conversation/setTitle":               newMethodHandler(handleConversationSetTitle),
-	"conversation/fork":                   newMethodHandler(handleConversationFork),
-	"conversation/setArchived":            newMethodHandler(handleConversationSetArchived),
-	"conversation/delete":                 newMethodHandler(handleConversationDelete),
-	"conversation/setExecutorSettings":    newMethodHandler(handleConversationSetExecutorSettings),
-	"conversation/submitInput":            newMethodHandler(handleConversationSubmitInput),
-	"attachment/uploadChunk":              newMethodHandler(handleAttachmentUploadChunk),
-	"conversation/steerInput":             newMethodHandler(handleConversationSteerInput),
-	"conversation/interruptTurnWithInput": newMethodHandler(handleConversationInterruptTurnWithInput),
-	"conversation/withdrawInput":          newMethodHandler(handleConversationWithdrawInput),
-	"conversation/appendContextItems":     newMethodHandler(handleConversationAppendContextItems),
-	"conversation/interruptTurn":          newMethodHandler(handleConversationInterruptTurn),
-	"conversation/compact":                newMethodHandler(handleConversationCompact),
+	"agent/getOptions":                 newDeferredMethodHandler(handleAgentGetOptions),
+	"agent/listSessions":               newDeferredMethodHandler(handleAgentListSessions),
+	"agent/previewSession":             newDeferredMethodHandler(handleAgentPreviewSession),
+	"session/setOption":                newConversationMethodHandler(handleSessionSetOption, func(p *runtimeprotocol.SetSessionOptionParams) defs.ConversationID { return p.ConversationID }),
+	"session/reload":                   newConversationMethodHandler(handleSessionReload, func(p *runtimeprotocol.SessionParams) defs.ConversationID { return p.ConversationID }),
+	"session/import":                   newDeferredMethodHandler(handleSessionImport),
+	"session/detach":                   newConversationMethodHandler(handleSessionDetach, func(p *runtimeprotocol.SessionParams) defs.ConversationID { return p.ConversationID }),
+	"session/spawn":                    newConversationMethodHandler(handleSessionSpawn, func(p *runtimeprotocol.SpawnSessionParams) defs.ConversationID { return p.ConversationID }),
+	"session/send":                     newConversationMethodHandler(handleSessionSend, func(p *runtimeprotocol.SendSessionParams) defs.ConversationID { return p.ConversationID }),
+	"session/wait":                     newDeferredMethodHandler(handleSessionWait),
+	"session/stop":                     newConversationMethodHandler(handleSessionStop, func(p *runtimeprotocol.StopSessionParams) defs.ConversationID { return p.ConversationID }),
+	"session/update":                   newConversationMethodHandler(handleSessionUpdate, func(p *runtimeprotocol.UpdateSessionParams) defs.ConversationID { return p.ConversationID }),
+	"executor/exec":                    newDeferredMethodHandler(handleExecutorExec),
+	"executor/tool":                    newDeferredMethodHandler(handleExecutorTool),
+	runtimeprotocol.InitializeMethod:   newMethodHandler(handleInitialize),
+	"conversation/create":              newDeferredMethodHandler(handleConversationCreate),
+	"conversation/open":                newConversationMethodHandler(handleConversationOpen, func(p *runtimeprotocol.OpenConversationParams) defs.ConversationID { return p.ConversationID }),
+	"conversation/read":                newMethodHandler(handleConversationRead),
+	"conversation/list":                newMethodHandler(handleConversationList),
+	"project/list":                     newMethodHandler(handleProjectList),
+	"project/create":                   newMethodHandler(handleProjectCreate),
+	"project/setName":                  newMethodHandler(handleProjectSetName),
+	"project/delete":                   newMethodHandler(handleProjectDelete),
+	"conversation/setTitle":            newConversationMethodHandler(handleConversationSetTitle, func(p *runtimeprotocol.SetConversationTitleParams) defs.ConversationID { return p.ConversationID }),
+	"conversation/fork":                newDeferredMethodHandler(handleConversationFork),
+	"conversation/setArchived":         newConversationMethodHandler(handleConversationSetArchived, func(p *runtimeprotocol.SetConversationArchivedParams) defs.ConversationID { return p.ConversationID }),
+	"conversation/delete":              newConversationMethodHandler(handleConversationDelete, func(p *runtimeprotocol.ConversationParams) defs.ConversationID { return p.ConversationID }),
+	"conversation/setExecutorSettings": newConversationMethodHandler(handleConversationSetExecutorSettings, func(p *runtimeprotocol.SetExecutorSettingsParams) defs.ConversationID { return p.ConversationID }),
+	"conversation/submitInput":         newConversationMethodHandler(handleConversationSubmitInput, func(p *runtimeprotocol.SubmitInputParams) defs.ConversationID { return p.ConversationID }),
+	"attachment/uploadChunk": newOrderedMethodHandler(handleAttachmentUploadChunk, func(p *runtimeprotocol.UploadAttachmentChunkParams) requestOrderKey {
+		return requestOrderKey{conversationID: p.ConversationID, uploadID: p.UploadID}
+	}),
+	"conversation/steerInput":             newConversationMethodHandler(handleConversationSteerInput, func(p *runtimeprotocol.SteerInputParams) defs.ConversationID { return p.ConversationID }),
+	"conversation/interruptTurnWithInput": newConversationMethodHandler(handleConversationInterruptTurnWithInput, func(p *runtimeprotocol.InterruptTurnWithInputParams) defs.ConversationID { return p.ConversationID }),
+	"conversation/withdrawInput":          newConversationMethodHandler(handleConversationWithdrawInput, func(p *runtimeprotocol.WithdrawInputParams) defs.ConversationID { return p.ConversationID }),
+	"conversation/appendContextItems":     newConversationMethodHandler(handleConversationAppendContextItems, func(p *runtimeprotocol.AppendContextItemsParams) defs.ConversationID { return p.ConversationID }),
+	"conversation/interruptTurn":          newConversationMethodHandler(handleConversationInterruptTurn, func(p *runtimeprotocol.ConversationParams) defs.ConversationID { return p.ConversationID }),
+	"conversation/compact":                newConversationMethodHandler(handleConversationCompact, func(p *runtimeprotocol.ConversationParams) defs.ConversationID { return p.ConversationID }),
 	"session/get":                         newMethodHandler(handleSessionGet),
 	"session/list":                        newMethodHandler(handleSessionList),
-	"session/turns/list":                  newMethodHandler(handleSessionTurnsList),
-	"session/turns/get":                   newMethodHandler(handleSessionTurnsGet),
-	"session/items/list":                  newMethodHandler(handleSessionItemsList),
-	"session/history":                     newMethodHandler(handleSessionHistory),
+	"session/turns/list":                  newDeferredMethodHandler(handleSessionTurnsList),
+	"session/turns/get":                   newDeferredMethodHandler(handleSessionTurnsGet),
+	"session/items/list":                  newDeferredMethodHandler(handleSessionItemsList),
+	"session/history":                     newDeferredMethodHandler(handleSessionHistory),
 	"session/contextUsage":                newMethodHandler(handleSessionContextUsage),
-	"session/details":                     newMethodHandler(handleSessionDetails),
-	"session/setAgent":                    newMethodHandler(handleSessionSetAgent),
-	"session/setModel":                    newMethodHandler(handleSessionSetModel),
+	"session/details":                     newDeferredMethodHandler(handleSessionDetails),
+	"session/setAgent":                    newConversationMethodHandler(handleSessionSetAgent, func(p *runtimeprotocol.SetSessionAgentParams) defs.ConversationID { return p.ConversationID }),
+	"session/setModel":                    newConversationMethodHandler(handleSessionSetModel, func(p *runtimeprotocol.SetSessionModelParams) defs.ConversationID { return p.ConversationID }),
 	"model/list":                          newMethodHandler(handleModelList),
 	"agent/list":                          newMethodHandler(handleAgentList),
 	"agent/get":                           newMethodHandler(handleAgentGet),
-	"agent/set":                           newMethodHandler(handleAgentSet),
-	"agent/delete":                        newMethodHandler(handleAgentDelete),
+	"agent/set":                           newMethodHandlerWithResult[runtimeprotocol.SetAgentParams, *runtime.SetDefinitionsResult](handleAgentSet),
+	"agent/delete":                        newMethodHandlerWithResult[runtimeprotocol.AgentNameParams, *runtime.SetDefinitionsResult](handleAgentDelete),
 	"executor/list":                       newMethodHandler(handleExecutorList),
-	"executor/resolveDirectory":           newMethodHandler(handleExecutorResolveDirectory),
-	"file/list":                           newMethodHandler(handleListFiles),
-	"file/read":                           newMethodHandler(handleReadFile),
-	"file/write":                          newMethodHandler(handleWriteFile),
-	"git/status":                          newMethodHandler(handleGetGitStatus),
-	"executor/listDirectories":            newMethodHandler(handleExecutorListDirectories),
-	"executor/config/list":                newMethodHandler(handleExecutorConfigList),
-	"executor/set":                        newMethodHandler(handleExecutorSet),
-	"executor/delete":                     newMethodHandler(handleExecutorDelete),
-	"executor/test":                       newMethodHandler(handleExecutorTest),
-	"executor/sshConfigHosts":             newMethodHandler(handleExecutorSSHConfigHosts),
-	"provider/list":                       newMethodHandler(handleProviderList),
-	"provider/set":                        newMethodHandler(handleProviderSet),
-	"provider/delete":                     newMethodHandler(handleProviderDelete),
-	"provider/fetchModels":                newMethodHandler(handleProviderFetchModels),
-	"config/setDefaultModel":              newMethodHandler(handleConfigSetDefaultModel),
-	"config/getWorld":                     newMethodHandler(handleGetWorld),
-	"config/setWorld":                     newMethodHandler(handleSetWorld),
-	"config/reload":                       newMethodHandler(handleConfigReload),
-	"catalog/providers/list":              newMethodHandler(handleCatalogProvidersList),
-	"catalog/agents/list":                 newMethodHandler(handleAgentPresetsList),
-	"catalog/models/list":                 newMethodHandler(handleCatalogModelsList),
-	"skill/list":                          newMethodHandler(handleSkillList),
-	"skill/get":                           newMethodHandler(handleSkillGet),
-	"skill/setDisabled":                   newMethodHandler(handleSkillSetDisabled),
-	"hook/list":                           newMethodHandler(handleHookList),
-	"mcpServer/list":                      newMethodHandler(handleMCPServerList),
-	"conversation/setClientExecutor":      newMethodHandler(handleConversationSetClientExecutor),
-	"conversation/subscribe":              newMethodHandler(handleConversationSubscribe),
-	"conversation/unsubscribe":            newMethodHandler(handleConversationUnsubscribe),
-	"conversation/running/subscribe":      newMethodHandler(handleRunningConversationsSubscribe),
-	"conversation/running/unsubscribe":    newMethodHandler(handleRunningConversationsUnsubscribe),
-	"session/subscribe":                   newMethodHandler(handleSessionSubscribe),
-	"session/unsubscribe":                 newMethodHandler(handleSessionUnsubscribe),
-	"browser/list":                        newMethodHandler(handleBrowserList),
-	"browser/attach":                      newMethodHandler(handleBrowserAttach),
-	"browser/control":                     newMethodHandler(handleBrowserControl),
-	"browser/pick":                        newMethodHandlerWithResult[runtimeprotocol.BrowserPickParams, *runtime.BrowserElementInfo](handleBrowserPick),
-	"browser/detach":                      newMethodHandler(handleBrowserDetach),
-	"terminal/open":                       newMethodHandler(handleTerminalOpen),
-	"terminal/attach":                     newMethodHandler(handleTerminalAttach),
-	"terminal/input":                      newMethodHandler(handleTerminalInput),
-	"terminal/close":                      newMethodHandler(handleTerminalClose),
-	"terminal/capture":                    newMethodHandler(handleTerminalCapture),
-	"terminal/reset":                      newMethodHandler(handleTerminalReset),
-	"terminal/subscribe":                  newMethodHandler(handleTerminalsSubscribe),
-	"terminal/unsubscribe":                newMethodHandler(handleTerminalsUnsubscribe),
+	"executor/subscribe":                  newMethodHandler(handleExecutorSubscribe),
+	"executor/unsubscribe":                newMethodHandler(handleExecutorUnsubscribe),
+	"executor/resolveDirectory":           newDeferredMethodHandler(handleExecutorResolveDirectory),
+	"file/list":                           newDeferredMethodHandler(handleListFiles),
+	"file/read": newOrderedMethodHandler(handleReadFile, func(p *runtime.ReadFileParams) requestOrderKey {
+		return getFileRequestOrderKey(p.Location)
+	}),
+	"file/write": newOrderedMethodHandler(handleWriteFile, func(p *runtime.WriteFileParams) requestOrderKey {
+		return getFileRequestOrderKey(p.Location)
+	}),
+	"git/status":                       newDeferredMethodHandler(handleGetGitStatus),
+	"executor/listDirectories":         newDeferredMethodHandler(handleExecutorListDirectories),
+	"executor/config/list":             newMethodHandler(handleExecutorConfigList),
+	"executor/getConnectCommands":      newMethodHandler(handleExecutorGetConnectCommands),
+	"executor/set":                     newMethodHandlerWithResult[runtimeprotocol.SetExecutorParams, *runtime.SetDefinitionsResult](handleExecutorSet),
+	"executor/setLocalDesktop":         newMethodHandlerWithResult[runtimeprotocol.SetLocalDesktopParams, *runtime.SetDefinitionsResult](handleExecutorSetLocalDesktop),
+	"executor/delete":                  newMethodHandlerWithResult[runtimeprotocol.DeleteExecutorParams, *runtime.SetDefinitionsResult](handleExecutorDelete),
+	"executor/test":                    newDeferredMethodHandler(handleExecutorTest),
+	"executor/sshConfigHosts":          newMethodHandler(handleExecutorSSHConfigHosts),
+	"provider/list":                    newMethodHandler(handleProviderList),
+	"provider/set":                     newMethodHandlerWithResult[runtimeprotocol.SetProviderParams, *runtime.SetDefinitionsResult](handleProviderSet),
+	"provider/delete":                  newMethodHandlerWithResult[runtimeprotocol.ProviderIDParams, *runtime.SetDefinitionsResult](handleProviderDelete),
+	"provider/fetchModels":             newMethodHandler(handleProviderFetchModels),
+	"config/setDefaultModel":           newMethodHandlerWithResult[runtimeprotocol.SetDefaultModelParams, *runtime.SetDefinitionsResult](handleConfigSetDefaultModel),
+	"config/getWorld":                  newMethodHandler(handleGetWorld),
+	"config/setWorld":                  newMethodHandler(handleSetWorld),
+	"config/reload":                    newMethodHandlerWithResult[runtimeprotocol.EmptyParams, *runtime.SetDefinitionsResult](handleConfigReload),
+	"catalog/providers/list":           newMethodHandler(handleCatalogProvidersList),
+	"catalog/agents/list":              newMethodHandler(handleAgentPresetsList),
+	"catalog/models/list":              newMethodHandler(handleCatalogModelsList),
+	"skill/list":                       newDeferredMethodHandler(handleSkillList),
+	"skill/get":                        newDeferredMethodHandler(handleSkillGet),
+	"skill/setDisabled":                newMethodHandlerWithResult[runtimeprotocol.SetSkillDisabledParams, *runtime.SetDefinitionsResult](handleSkillSetDisabled),
+	"hook/list":                        newMethodHandler(handleHookList),
+	"mcpServer/list":                   newMethodHandler(handleMCPServerList),
+	"conversation/setClientExecutor":   newConversationMethodHandler(handleConversationSetClientExecutor, func(p *runtimeprotocol.SetClientExecutorParams) defs.ConversationID { return p.ConversationID }),
+	"conversation/subscribe":           newMethodHandler(handleConversationSubscribe),
+	"conversation/unsubscribe":         newMethodHandler(handleConversationUnsubscribe),
+	"conversation/running/subscribe":   newMethodHandler(handleRunningConversationsSubscribe),
+	"conversation/running/unsubscribe": newMethodHandler(handleRunningConversationsUnsubscribe),
+	"session/subscribe":                newMethodHandlerWithResult[runtimeprotocol.SessionParams, *runtimeprotocol.SubscribeSessionResult](handleSessionSubscribe),
+	"session/unsubscribe":              newMethodHandler(handleSessionUnsubscribe),
+	"browser/list":                     newDeferredMethodHandler(handleBrowserList),
+	"browser/attach":                   newMethodHandlerWithResult[runtime.AttachBrowserParams, *runtimeprotocol.BrowserAttachResult](handleBrowserAttach),
+	"browser/control":                  newDeferredMethodHandler(handleBrowserControl),
+	"browser/pick":                     newMethodHandlerWithResult[runtimeprotocol.BrowserPickParams, *runtime.BrowserElementInfo](handleBrowserPick),
+	"browser/detach":                   newMethodHandler(handleBrowserDetach),
+	"desktop/attach":                   newMethodHandler(handleDesktopAttach),
+	"desktop/join":                     newMethodHandler(handleDesktopJoin),
+	"desktop/detach":                   newMethodHandler(handleDesktopDetach),
+	"terminal/open":                    newMethodHandlerWithResult[runtimeprotocol.TerminalOpenParams, *runtimeprotocol.TerminalOpenResult](handleTerminalOpen),
+	"terminal/attach":                  newMethodHandler(handleTerminalAttach),
+	"terminal/input": newOrderedMethodHandler(handleTerminalInput, func(p *runtimeprotocol.TerminalInputParams) requestOrderKey {
+		return requestOrderKey{terminalID: p.TerminalID}
+	}),
+	"terminal/close": newOrderedMethodHandler(handleTerminalClose, func(p *runtimeprotocol.TerminalParams) requestOrderKey {
+		return requestOrderKey{terminalID: p.TerminalID}
+	}),
+	"terminal/capture": newMethodHandler(handleTerminalCapture),
+	"terminal/reset": newOrderedMethodHandler(handleTerminalReset, func(p *runtimeprotocol.TerminalParams) requestOrderKey {
+		return requestOrderKey{terminalID: p.TerminalID}
+	}),
+	"terminal/subscribe":   newMethodHandler(handleTerminalsSubscribe),
+	"terminal/unsubscribe": newMethodHandler(handleTerminalsUnsubscribe),
 }
 
 // handleInitialize 检查协议版本并返回服务端身份。
@@ -696,7 +719,7 @@ func handleConversationSetClientExecutor(ctx context.Context, connection *server
 	if params.ConversationID == "" {
 		return nil, newJSONRPCError(runtimeprotocol.ErrorCodeInvalidParams, "conversation_id is required")
 	}
-	registeredID, hasRegistered := connection.clientExecutors[params.ConversationID]
+	registeredID, hasRegistered := connection.clientExecutors.Load(params.ConversationID)
 	executorID := params.ExecutorID
 	isRemoval := len(params.MCPServerIDs) == 0
 	if isRemoval {
@@ -738,9 +761,9 @@ func handleConversationSetClientExecutor(ctx context.Context, connection *server
 		return nil, err
 	}
 	if isRemoval {
-		delete(connection.clientExecutors, params.ConversationID)
+		connection.clientExecutors.Delete(params.ConversationID)
 	} else {
-		connection.clientExecutors[params.ConversationID] = executorID
+		connection.clientExecutors.Store(params.ConversationID, executorID)
 	}
 	return &runtimeprotocol.EmptyResult{}, nil
 }
@@ -841,6 +864,51 @@ func handleExecutorList(ctx context.Context, connection *serverConnection, param
 	return &runtimeprotocol.ListExecutorsResult{Executors: getNonNilSlice(executors)}, nil
 }
 
+// handleExecutorSubscribe 订阅一台机器的在线状态，返回订阅时的状态。
+func handleExecutorSubscribe(ctx context.Context, connection *serverConnection, params *runtimeprotocol.ExecutorStatusParams) (*runtimeprotocol.ExecutorStatusUpdatedParams, error) {
+	// 1. 找到反向连接并登记订阅。
+	machine, ok := connection.runtime.GetEnvdConnections().GetConnection(params.ExecutorID)
+	if !ok {
+		return nil, fmt.Errorf("envd executor %q is not configured", params.ExecutorID)
+	}
+	key := subscriptionKey{kind: subscriptionKindExecutor, executorID: params.ExecutorID}
+	subscriptionCtx, registration, err := connection.registerSubscription(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	initial, initialChanged := machine.GetStatus()
+	// 2. 响应入队后转发在线状态变化。
+	connection.startAfterResponse(func() {
+		defer close(registration.forwarderDone)
+		defer connection.removeSubscription(key, registration)
+		last, changed := initial, initialChanged
+		for {
+			select {
+			case <-subscriptionCtx.Done():
+				return
+			case <-changed:
+			}
+			status, next := machine.GetStatus()
+			changed = next
+			if status != last {
+				event := &runtimeprotocol.ExecutorStatusUpdatedParams{ExecutorID: params.ExecutorID, Status: status}
+				if err := connection.sendNotification("executor/statusUpdated", event); err != nil {
+					return
+				}
+				last = status
+			}
+		}
+	})
+	return &runtimeprotocol.ExecutorStatusUpdatedParams{ExecutorID: params.ExecutorID, Status: initial}, nil
+}
+
+// handleExecutorUnsubscribe 停止一台机器的在线状态订阅。
+func handleExecutorUnsubscribe(ctx context.Context, connection *serverConnection, params *runtimeprotocol.ExecutorStatusParams) (*runtimeprotocol.EmptyResult, error) {
+	// 1. 取消订阅并等待转发停止。
+	connection.cancelSubscription(ctx, subscriptionKey{kind: subscriptionKindExecutor, executorID: params.ExecutorID})
+	return &runtimeprotocol.EmptyResult{}, nil
+}
+
 // handleExecutorResolveDirectory 解析 Executor 上的目录并检查它是目录。
 func handleExecutorResolveDirectory(ctx context.Context, connection *serverConnection, params *runtimeprotocol.ResolveDirectoryParams) (*runtimeprotocol.ResolveDirectoryResult, error) {
 	// 1. 提交 Executor、用户输入目录和基准目录。
@@ -868,41 +936,133 @@ func handleExecutorListDirectories(ctx context.Context, connection *serverConnec
 
 const executorTestTimeout = 10 * time.Second
 
-// handleExecutorConfigList 按 ID 顺序返回 executors/*.yaml 里的原样配置。
+// handleExecutorConfigList 按 ID 顺序返回执行器配置，不发送机器令牌。
 func handleExecutorConfigList(ctx context.Context, connection *serverConnection, _ *runtimeprotocol.EmptyParams) (*runtimeprotocol.ListExecutorConfigsResult, error) {
 	executors, err := connection.configuration.ListExecutorConfigs(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &runtimeprotocol.ListExecutorConfigsResult{Executors: getNonNilSlice(executors)}, nil
+	desktop, err := connection.configuration.GetLocalDesktop(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &runtimeprotocol.ListExecutorConfigsResult{Executors: getNonNilSlice(executors), LocalDesktop: desktop}, nil
+}
+
+// handleExecutorGetConnectCommands 按当前远程访问设置生成机器连接命令。
+func handleExecutorGetConnectCommands(ctx context.Context, c *serverConnection, params *runtimeprotocol.GetExecutorConnectCommandsParams) (*runtimeprotocol.GetExecutorConnectCommandsResult, error) {
+	// 1. 只允许操作员读取机器连接命令。
+	if c.sessionCaller != nil {
+		return nil, errSessionPermissionDenied
+	}
+	executors, err := c.configuration.ListExecutorConfigs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var token string
+	for _, cfg := range executors {
+		if cfg.ID == params.ExecutorID && cfg.Kind == defs.ExecutorKindEnvd && cfg.Envd != nil {
+			token = cfg.Envd.Token
+			break
+		}
+	}
+	if token == "" {
+		return nil, newJSONRPCError(runtimeprotocol.ErrorCodeInvalidParams, "unknown envd executor")
+	}
+	if err := config.ValidateEnvdToken(c.server.opt.TokenSecret.GetToken(), token); err != nil {
+		return nil, err
+	}
+	// 2. 优先使用当前远程访问入口；没有配置时用客户端连接地址。
+	status, err := c.getWorldStatus(ctx, token)
+	if err != nil {
+		return nil, err
+	}
+	link, loopback := status.RemoteAccessURL, false
+	if link == "" {
+		link, loopback, err = getExecutorConnectLink(params.ServerURL, token)
+		if err != nil {
+			return nil, newJSONRPCError(runtimeprotocol.ErrorCodeInvalidParams, err.Error())
+		}
+	}
+	options := defs.GetEnvdConnectOptions(defs.GetBuildVersion(), link)
+	return &runtimeprotocol.GetExecutorConnectCommandsResult{Link: link, IsLoopback: loopback, Options: options}, nil
+}
+
+// getExecutorConnectLink 换入机器令牌；World 地址沿用分享链接的写法。
+func getExecutorConnectLink(raw, token string) (link string, loopback bool, err error) {
+	// 1. 保留 World 分享链接里的公开节点和拨号入口。
+	if page, _, ok := strings.Cut(raw, "#world="); ok {
+		target, err := worldpeer.ParseRemoteAccessURL(raw)
+		if err != nil {
+			return "", false, err
+		}
+		target.Token = token
+		origin, err := url.Parse(page)
+		if err != nil {
+			return "", false, errors.New("invalid server URL")
+		}
+		origin.Path, origin.RawPath, origin.RawQuery = "", "", ""
+		link, err := worldpeer.FormatRemoteAccessURL(origin.String(), target)
+		return link, false, err
+	}
+	// 2. 直连使用 RPC 路径和 fragment，不传播原来的登录令牌。
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		return "", false, errors.New("invalid server URL")
+	}
+	switch u.Scheme {
+	case "ws", "wss", "http", "https":
+	default:
+		return "", false, errors.New("invalid server URL")
+	}
+	if prefix, ok := strings.CutSuffix(strings.TrimSuffix(u.Path, "/"), "/web/v1"); ok {
+		if escapedPrefix, ok := strings.CutSuffix(strings.TrimSuffix(u.EscapedPath(), "/"), "/web/v1"); ok && u.RawPath != "" {
+			u.RawPath = escapedPrefix + "/api/v1/openvaala"
+		} else {
+			u.RawPath = ""
+		}
+		u.Path = prefix + "/api/v1/openvaala"
+	} else if u.Path == "" || u.Path == "/" {
+		u.Path, u.RawPath = "/api/v1/openvaala", ""
+	}
+	values := u.Query()
+	values.Del("token")
+	u.RawQuery, u.Fragment, u.RawFragment = values.Encode(), "", ""
+	return u.String() + "#" + url.Values{"token": {token}}.Encode(), net.ParseIP(u.Hostname()).IsLoopback() || strings.EqualFold(u.Hostname(), "localhost"), nil
+}
+
+// handleExecutorSetLocalDesktop 保存内置 local 的桌面配置并应用新定义。
+func handleExecutorSetLocalDesktop(ctx context.Context, connection *serverConnection, params *runtimeprotocol.SetLocalDesktopParams) (any, error) {
+	// 1. 写配置并重载 Runtime 定义。
+	connection.server.definitionsWriteMu.Lock()
+	defer connection.server.definitionsWriteMu.Unlock()
+	definitions, err := connection.configuration.SetLocalDesktop(ctx, params.Desktop)
+	if err != nil {
+		return nil, err
+	}
+	return connection.server.publishForDeferredApply(ctx, definitions)
 }
 
 // handleExecutorSet 原子写入 Executor 配置并替换 Runtime 定义。
-func handleExecutorSet(ctx context.Context, connection *serverConnection, params *runtimeprotocol.SetExecutorParams) (*runtime.SetDefinitionsResult, error) {
+func handleExecutorSet(ctx context.Context, connection *serverConnection, params *runtimeprotocol.SetExecutorParams) (any, error) {
+	connection.server.definitionsWriteMu.Lock()
+	defer connection.server.definitionsWriteMu.Unlock()
 	definitions, err := connection.configuration.SetExecutor(ctx, params.Executor)
 	if err != nil {
 		return nil, err
 	}
-	result, err := connection.runtime.SetDefinitions(ctx, definitions)
-	if err != nil {
-		return nil, err
-	}
-	result.PendingConversationIDs = getNonNilSlice(result.PendingConversationIDs)
-	return &result, nil
+	return connection.server.publishForDeferredApply(ctx, definitions)
 }
 
 // handleExecutorDelete 删除 Executor 配置并替换 Runtime 定义。
-func handleExecutorDelete(ctx context.Context, connection *serverConnection, params *runtimeprotocol.DeleteExecutorParams) (*runtime.SetDefinitionsResult, error) {
+func handleExecutorDelete(ctx context.Context, connection *serverConnection, params *runtimeprotocol.DeleteExecutorParams) (any, error) {
+	connection.server.definitionsWriteMu.Lock()
+	defer connection.server.definitionsWriteMu.Unlock()
 	definitions, err := connection.configuration.DeleteExecutor(ctx, params.ExecutorID)
 	if err != nil {
 		return nil, err
 	}
-	result, err := connection.runtime.SetDefinitions(ctx, definitions)
-	if err != nil {
-		return nil, err
-	}
-	result.PendingConversationIDs = getNonNilSlice(result.PendingConversationIDs)
-	return &result, nil
+	return connection.server.publishForDeferredApply(ctx, definitions)
 }
 
 // handleExecutorTest 用带 10 秒超时的上下文测试 SSH 连接与远端工作目录，不写入任何文件。
@@ -931,25 +1091,25 @@ func handleAgentGet(ctx context.Context, connection *serverConnection, params *r
 }
 
 // handleAgentSet 保存 Agent 并应用新配置。
-func handleAgentSet(ctx context.Context, connection *serverConnection, params *runtimeprotocol.SetAgentParams) (*runtime.SetDefinitionsResult, error) {
+func handleAgentSet(ctx context.Context, connection *serverConnection, params *runtimeprotocol.SetAgentParams) (any, error) {
+	connection.server.definitionsWriteMu.Lock()
+	defer connection.server.definitionsWriteMu.Unlock()
 	definitions, err := connection.configuration.SetAgent(ctx, params.Definition)
 	if err != nil {
 		return nil, err
 	}
-	result, err := connection.runtime.SetDefinitions(ctx, definitions)
-	result.PendingConversationIDs = getNonNilSlice(result.PendingConversationIDs)
-	return &result, err
+	return connection.server.publishForDeferredApply(ctx, definitions)
 }
 
 // handleAgentDelete 删除 Agent 并应用新配置。
-func handleAgentDelete(ctx context.Context, connection *serverConnection, params *runtimeprotocol.AgentNameParams) (*runtime.SetDefinitionsResult, error) {
+func handleAgentDelete(ctx context.Context, connection *serverConnection, params *runtimeprotocol.AgentNameParams) (any, error) {
+	connection.server.definitionsWriteMu.Lock()
+	defer connection.server.definitionsWriteMu.Unlock()
 	definitions, err := connection.configuration.DeleteAgent(ctx, params.Name)
 	if err != nil {
 		return nil, err
 	}
-	result, err := connection.runtime.SetDefinitions(ctx, definitions)
-	result.PendingConversationIDs = getNonNilSlice(result.PendingConversationIDs)
-	return &result, err
+	return connection.server.publishForDeferredApply(ctx, definitions)
 }
 
 // handleProviderList 返回 Provider 配置、默认模型和模型默认配置。
@@ -971,7 +1131,7 @@ func handleProviderList(ctx context.Context, connection *serverConnection, _ *ru
 }
 
 // handleProviderSet 写入 Provider 配置并替换 Runtime 定义。
-func handleProviderSet(ctx context.Context, connection *serverConnection, params *runtimeprotocol.SetProviderParams) (*runtime.SetDefinitionsResult, error) {
+func handleProviderSet(ctx context.Context, connection *serverConnection, params *runtimeprotocol.SetProviderParams) (any, error) {
 	// 1. 解析可选默认模型，格式不是 provider/model 时返回无效参数且不写文件。
 	var defaultModel defs.ModelRef
 	if params.DefaultModel != "" {
@@ -982,34 +1142,25 @@ func handleProviderSet(ctx context.Context, connection *serverConnection, params
 		defaultModel = ref
 	}
 	// 2. 写入 Provider 和可选默认模型，再加载配置；加载失败时配置服务恢复文件，Runtime 不变。
+	connection.server.definitionsWriteMu.Lock()
+	defer connection.server.definitionsWriteMu.Unlock()
 	definitions, err := connection.configuration.SetProvider(ctx, params.Provider, defaultModel)
 	if err != nil {
 		return nil, err
 	}
-	// 3. 替换 Runtime 定义；替换失败不回滚已写文件，下次启动仍使用新文件。
-	result, err := connection.runtime.SetDefinitions(ctx, definitions)
-	if err != nil {
-		return nil, err
-	}
-	// 4. 返回替换结果，空等待应用对话列表编码为空数组。
-	result.PendingConversationIDs = getNonNilSlice(result.PendingConversationIDs)
-	return &result, nil
+	return connection.server.publishForDeferredApply(ctx, definitions)
 }
 
 // handleProviderDelete 删除 Provider 配置并替换 Runtime 定义。
-func handleProviderDelete(ctx context.Context, connection *serverConnection, params *runtimeprotocol.ProviderIDParams) (*runtime.SetDefinitionsResult, error) {
+func handleProviderDelete(ctx context.Context, connection *serverConnection, params *runtimeprotocol.ProviderIDParams) (any, error) {
 	// 1. 删除 Provider 文件并加载配置；加载失败时恢复文件并返回错误。
+	connection.server.definitionsWriteMu.Lock()
+	defer connection.server.definitionsWriteMu.Unlock()
 	definitions, err := connection.configuration.DeleteProvider(ctx, params.ProviderID)
 	if err != nil {
 		return nil, err
 	}
-	// 2. 替换 Runtime 定义并返回结果，空等待应用对话列表编码为空数组。
-	result, err := connection.runtime.SetDefinitions(ctx, definitions)
-	if err != nil {
-		return nil, err
-	}
-	result.PendingConversationIDs = getNonNilSlice(result.PendingConversationIDs)
-	return &result, nil
+	return connection.server.publishForDeferredApply(ctx, definitions)
 }
 
 // handleProviderFetchModels 查询 Provider 上游模型并补齐目录字段。
@@ -1024,40 +1175,32 @@ func handleProviderFetchModels(ctx context.Context, connection *serverConnection
 }
 
 // handleConfigSetDefaultModel 写入默认模型并替换 Runtime 定义。
-func handleConfigSetDefaultModel(ctx context.Context, connection *serverConnection, params *runtimeprotocol.SetDefaultModelParams) (*runtime.SetDefinitionsResult, error) {
+func handleConfigSetDefaultModel(ctx context.Context, connection *serverConnection, params *runtimeprotocol.SetDefaultModelParams) (any, error) {
 	// 1. 解析 provider/model，格式无效时返回参数错误且不写文件。
 	ref, err := defs.ParseModelRef(params.Model)
 	if err != nil {
 		return nil, newJSONRPCError(runtimeprotocol.ErrorCodeInvalidParams, err.Error())
 	}
 	// 2. 修改默认模型并加载配置。
+	connection.server.definitionsWriteMu.Lock()
+	defer connection.server.definitionsWriteMu.Unlock()
 	definitions, err := connection.configuration.SetDefaultModel(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
-	// 3. 替换 Runtime 定义并返回结果，空等待应用对话列表编码为空数组。
-	result, err := connection.runtime.SetDefinitions(ctx, definitions)
-	if err != nil {
-		return nil, err
-	}
-	result.PendingConversationIDs = getNonNilSlice(result.PendingConversationIDs)
-	return &result, nil
+	return connection.server.publishForDeferredApply(ctx, definitions)
 }
 
 // handleConfigReload 重新加载配置并替换 Runtime 定义。
-func handleConfigReload(ctx context.Context, connection *serverConnection, _ *runtimeprotocol.EmptyParams) (*runtime.SetDefinitionsResult, error) {
+func handleConfigReload(ctx context.Context, connection *serverConnection, _ *runtimeprotocol.EmptyParams) (any, error) {
 	// 1. 读取整份配置，不修改文件，加载失败时 Runtime 不变。
+	connection.server.definitionsWriteMu.Lock()
+	defer connection.server.definitionsWriteMu.Unlock()
 	definitions, err := connection.configuration.Reload(ctx)
 	if err != nil {
 		return nil, err
 	}
-	// 2. 替换 Runtime 定义并返回结果，空等待应用对话列表编码为空数组。
-	result, err := connection.runtime.SetDefinitions(ctx, definitions)
-	if err != nil {
-		return nil, err
-	}
-	result.PendingConversationIDs = getNonNilSlice(result.PendingConversationIDs)
-	return &result, nil
+	return connection.server.publishForDeferredApply(ctx, definitions)
 }
 
 // handleCatalogProvidersList 返回模型目录中的可选服务。
@@ -1158,7 +1301,7 @@ func handleConversationUnsubscribe(ctx context.Context, connection *serverConnec
 }
 
 // handleSessionSubscribe 订阅一个 Session 的内容。
-func handleSessionSubscribe(ctx context.Context, connection *serverConnection, params *runtimeprotocol.SessionParams) (*runtimeprotocol.SubscribeSessionResult, error) {
+func handleSessionSubscribe(ctx context.Context, connection *serverConnection, params *runtimeprotocol.SessionParams) (any, error) {
 	// 1. 为订阅目标创建连接内登记和订阅上下文。
 	key := subscriptionKey{
 		kind:           subscriptionKindTarget,
@@ -1169,31 +1312,34 @@ func handleSessionSubscribe(ctx context.Context, connection *serverConnection, p
 	if err != nil {
 		return nil, err
 	}
-	// 2. 登记 Runtime 订阅，失败时移除连接内登记。
-	subscription, err := connection.runtime.SubscribeSession(subscriptionCtx, &runtime.SubscribeSessionRequest{
-		ConversationID: params.ConversationID,
-		SessionID:      params.SessionID,
-	})
-	if err != nil {
-		connection.removeSubscription(key, registration)
-		return nil, err
-	}
-	// 3. 登记响应入队后启动的转发任务，返回已保存日志位置和生成中 Item；转发任务随后发送内容通知。
-	connection.startAfterResponse(func() {
-		forwardOpenVaalaSubscription(ctx, connection, key, registration, subscription.Events, newOpenVaalaNotification, subscription.GetCloseReason)
-	})
-	result := &runtimeprotocol.SubscribeSessionResult{
-		Restoring:     subscription.Restoring,
-		HistorySource: subscription.HistorySource, LastSavedOrdinal: subscription.LastSavedOrdinal,
-		StreamingItems: toStreamingItems(subscription.StreamingItems),
-		PendingInputs:  subscription.PendingInputs,
-	}
-	if state := subscription.ExternalState; state != nil {
-		result.Options = &state.Options
-		result.Capabilities = &state.Capabilities
-		result.Commands = state.Commands
-	}
-	return result, nil
+	return deferredResponse(func() (any, error) {
+		// 2. 登记 Runtime 订阅，失败时移除连接内登记。
+		subscription, err := connection.runtime.SubscribeSession(subscriptionCtx, &runtime.SubscribeSessionRequest{
+			ConversationID: params.ConversationID,
+			SessionID:      params.SessionID,
+		})
+		if err != nil {
+			connection.removeSubscription(key, registration)
+			close(registration.forwarderDone)
+			return nil, err
+		}
+		// 3. 登记响应入队后启动的转发任务，返回已保存日志位置和生成中 Item；转发任务随后发送内容通知。
+		forward := func() {
+			forwardOpenVaalaSubscription(ctx, connection, key, registration, subscription.Events, newOpenVaalaNotification, subscription.GetCloseReason)
+		}
+		result := &runtimeprotocol.SubscribeSessionResult{
+			Restoring:     subscription.Restoring,
+			HistorySource: subscription.HistorySource, LastSavedOrdinal: subscription.LastSavedOrdinal,
+			StreamingItems: toStreamingItems(subscription.StreamingItems),
+			PendingInputs:  subscription.PendingInputs,
+		}
+		if state := subscription.ExternalState; state != nil {
+			result.Options = &state.Options
+			result.Capabilities = &state.Capabilities
+			result.Commands = state.Commands
+		}
+		return responseWithForwarder{result: result, forward: forward}, nil
+	}), nil
 }
 
 // handleSessionUnsubscribe 取消 Session 内容订阅，等待旧转发任务结束。
@@ -1426,25 +1572,19 @@ func handleSkillGet(ctx context.Context, connection *serverConnection, params *r
 }
 
 // handleSkillSetDisabled 更新 Skill 的禁用状态并应用新定义。
-func handleSkillSetDisabled(ctx context.Context, connection *serverConnection, params *runtimeprotocol.SetSkillDisabledParams) (*runtime.SetDefinitionsResult, error) {
+func handleSkillSetDisabled(ctx context.Context, connection *serverConnection, params *runtimeprotocol.SetSkillDisabledParams) (any, error) {
 	// 1. 校验名称不为空。
 	if strings.TrimSpace(params.Name) == "" {
 		return nil, newJSONRPCError(runtimeprotocol.ErrorCodeInvalidParams, "name is required")
 	}
 	// 2. 串行保存并重载配置。
-	connection.server.skillConfigWriteMu.Lock()
-	defer connection.server.skillConfigWriteMu.Unlock()
+	connection.server.definitionsWriteMu.Lock()
+	defer connection.server.definitionsWriteMu.Unlock()
 	definitions, err := connection.configuration.SetSkillDisabled(ctx, params.Name, params.Disabled)
 	if err != nil {
 		return nil, err
 	}
-	// 3. 应用新定义，等待列表没有对话时返回空数组。
-	result, err := connection.runtime.SetDefinitions(ctx, definitions)
-	if err != nil {
-		return nil, err
-	}
-	result.PendingConversationIDs = getNonNilSlice(result.PendingConversationIDs)
-	return &result, nil
+	return connection.server.publishForDeferredApply(ctx, definitions)
 }
 
 // handleHookList 按配置顺序返回 Hook 目录。
@@ -1530,23 +1670,24 @@ func handleConversationAppendContextItems(ctx context.Context, connection *serve
 }
 
 // handleTerminalOpen 新开一个终端并让本连接接入：在所选 Executor 上新建独立工作区并启动 TTY shell。
-func handleTerminalOpen(ctx context.Context, connection *serverConnection, params *runtimeprotocol.TerminalOpenParams) (*runtimeprotocol.TerminalOpenResult, error) {
-	// 1. 在所属对话打开交互终端。
-	opened, err := openConversationTerminal(ctx, connection.runtime, connection.sessionCaller, params)
-	if err != nil {
-		return nil, err
-	}
-	// 2. 读第一页并登记接入，响应入队之后才启动转发，客户端先拿到 terminal_id 再收到输出。
-	firstOutput, err := opened.Terminal.ReadOutput(ctx, 0, 0)
-	if err != nil {
-		return nil, err
-	}
-	connection.attachTerminal(opened.Terminal, firstOutput)
-	return &runtimeprotocol.TerminalOpenResult{
-		TerminalID: firstOutput.Info.ID,
-		ExecutorID: opened.ExecutorID,
-		Directory:  opened.Directory,
-	}, nil
+func handleTerminalOpen(ctx context.Context, connection *serverConnection, params *runtimeprotocol.TerminalOpenParams) (any, error) {
+	return deferredResponse(func() (any, error) {
+		// 1. 在所属对话打开交互终端。
+		opened, err := openConversationTerminal(ctx, connection.runtime, connection.sessionCaller, params)
+		if err != nil {
+			return nil, err
+		}
+		// 2. 读第一页并登记接入，响应入队之后才启动转发，客户端先拿到 terminal_id 再收到输出。
+		firstOutput, err := opened.Terminal.ReadOutput(ctx, 0, 0)
+		if err != nil {
+			return nil, err
+		}
+		return responseWithForwarder{result: &runtimeprotocol.TerminalOpenResult{
+			TerminalID: firstOutput.Info.ID,
+			ExecutorID: opened.ExecutorID,
+			Directory:  opened.Directory,
+		}, forward: connection.registerTerminalAttachment(opened.Terminal, firstOutput)}, nil
+	}), nil
 }
 
 // handleTerminalAttach 把本连接接入已有终端，从 cursor 起补发输出。
@@ -1564,7 +1705,7 @@ func handleTerminalAttach(ctx context.Context, connection *serverConnection, par
 		return nil, err
 	}
 	// 4. 登记接入，响应入队后启动转发；响应里带 PTY 当前行列。
-	connection.attachTerminal(runtimeTerminal, firstOutput)
+	connection.startAfterResponse(connection.registerTerminalAttachment(runtimeTerminal, firstOutput))
 	return &runtimeprotocol.TerminalAttachResult{
 		ExecutorID: firstOutput.Info.EnvironmentID,
 		Directory:  firstOutput.Info.Directory,
@@ -1827,7 +1968,7 @@ func handleSetWorld(ctx context.Context, c *serverConnection, p *runtimeprotocol
 	var registration *worldprotocol.RegisterNodeResponse
 	var serverURL string
 	if join := p.Join; join != nil {
-		identity, err := world.LoadOrCreateIdentity(c.worldIdentityPath)
+		identity, err := worldpeer.LoadOrCreateIdentity(c.worldIdentityPath)
 		if err != nil {
 			return nil, err
 		}
@@ -1868,7 +2009,7 @@ func getNextRemoteAccessURL(c *serverConnection) (string, error) {
 		return "", nil
 	}
 	// 2. 首次开启时提前保存身份，重启后继续使用同一公钥。
-	identity, err := world.LoadOrCreateIdentity(c.worldIdentityPath)
+	identity, err := worldpeer.LoadOrCreateIdentity(c.worldIdentityPath)
 	if err != nil {
 		return "", err
 	}

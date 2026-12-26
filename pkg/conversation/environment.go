@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io/fs"
 	"net/url"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -241,11 +240,12 @@ func assembleExecutors(ctx context.Context, conversationID defs.ConversationID, 
 	if len(config.environments) > 0 {
 		defaultWorkspace = config.environments[0].GetWorkspace()
 	}
-	skills, err := loadSkills(ctx, getDefaultExecutorID(config.environments), defaultWorkspace, config.definitions.Skills, config.definitions.DisabledSkillNames)
+	skills, skippedOffline, err := loadSkills(ctx, getDefaultExecutorID(config.environments), defaultWorkspace, config.definitions.Skills, config.definitions.DisabledSkillNames)
 	if err != nil {
 		return err
 	}
 	config.skills = skills
+	config.skillsSkippedOffline = skippedOffline
 	return nil
 }
 
@@ -253,12 +253,21 @@ func assembleExecutors(ctx context.Context, conversationID defs.ConversationID, 
 func newExecutionEnvironment(definition *defs.ExecutorDefinition, executorWorkspace workspace.Workspace, maxImageBytes int,
 	usedServers []*mcpclient.ServerDefinition) (executor.ExecutionEnvironment, error) {
 	// 1. 创建文件工具，连同 Agent 用到的 MCP server 定义创建执行环境；执行环境只为分给自己的 server 建连接。
-	workspaceTools, err := newWorkspaceTools(executorWorkspace, maxImageBytes, definition.Kind == defs.ExecutorKindVirtual)
-	if err != nil {
-		return nil, err
+	canRunCommands := definition.IsCapable(defs.ExecutorCapabilityCommand)
+	var workspaceTools []executor.Tool
+	if definition.Kind != defs.ExecutorKindEnvd || definition.IsCapable(defs.ExecutorCapabilityFile) {
+		var err error
+		workspaceTools, err = newWorkspaceTools(executorWorkspace, maxImageBytes, !canRunCommands || definition.Kind == defs.ExecutorKindVirtual || executorWorkspace.GetPathStyle() == defs.PathStyleWindows)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return executor.NewExecutionEnvironment(
-		executor.NewExecutionEnvironmentOpt(definition.ID, definition.Description, executorWorkspace, workspaceTools...).WithMCPServers(usedServers))
+	opt := executor.NewExecutionEnvironmentOpt(definition.ID, definition.Description, executorWorkspace, workspaceTools...)
+	if !canRunCommands {
+		usedServers = slices.DeleteFunc(slices.Clone(usedServers), func(server *mcpclient.ServerDefinition) bool { return server.Command != "" })
+		opt.WithoutCommands()
+	}
+	return executor.NewExecutionEnvironment(opt.WithMCPServers(usedServers))
 }
 
 // newMemoryEnvironment 校验 memory 工作区并创建执行环境：只读写文件，不跑命令，不挂 MCP。
@@ -356,28 +365,43 @@ func checkDefaultExecutor(ctx context.Context, defaultWorkspace workspace.Worksp
 }
 
 // loadSkills 读取并合并对话发现的 Skill，标记禁用项。
-func loadSkills(ctx context.Context, defaultExecutorID string, defaultWorkspace workspace.Workspace, shared []*skill.Skill, disabledNames []string) ([]*skill.Skill, error) {
+func loadSkills(ctx context.Context, defaultExecutorID string, defaultWorkspace workspace.Workspace, shared []*skill.Skill, disabledNames []string) (skills []*skill.Skill, skippedOffline bool, err error) {
 	// 1. 没有默认工作区时只返回共享 Skill，否则检查默认工作区的根目录并取得主目录。
 	if defaultWorkspace == nil {
-		return mergeSkills(disabledNames, shared), nil
+		return mergeSkills(disabledNames, shared), false, nil
 	}
+	allowed, allowedDirectory := workspace.GetWorkspaceFileAccess(defaultWorkspace)
+	if !allowed {
+		return mergeSkills(disabledNames, shared), false, nil
+	}
+	ctx, cancel := workspace.WithEnvdOnline(ctx, defaultWorkspace)
+	defer cancel()
+	defer func() {
+		if context.Cause(ctx) == workspace.ErrEnvdOffline {
+			telemetry.GetLogger(ctx).Warn("skip project skills while executor is offline", "executor_id", defaultExecutorID)
+			skills, skippedOffline, err = mergeSkills(disabledNames, shared), true, nil
+		}
+	}()
 	homeDirectory, err := checkDefaultExecutor(ctx, defaultWorkspace)
 	if err != nil {
-		return nil, fmt.Errorf("executor %q: %w", defaultExecutorID, err)
+		return nil, false, fmt.Errorf("executor %q: %w", defaultExecutorID, err)
+	}
+	if allowedDirectory != "" && !workspace.IsWorkspacePathWithin(defaultWorkspace, allowedDirectory, homeDirectory) {
+		homeDirectory = ""
 	}
 	// 2. 从默认工作区的项目目录和主目录读取 .agents/skills、.claude/skills。
 	projectSkills, err := skill.LoadSkills(ctx, getSkillDirectories(defaultExecutorID, defaultWorkspace, defaultWorkspace.GetRootDirectory()))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var homeSkills []*skill.Skill
 	if homeDirectory != "" {
 		if homeSkills, err = skill.LoadSkills(ctx, getSkillDirectories(defaultExecutorID, defaultWorkspace, homeDirectory)); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	// 3. 按项目、共享、主目录的顺序去重，再排序并标记禁用项。
-	return mergeSkills(disabledNames, projectSkills, shared, homeSkills), nil
+	return mergeSkills(disabledNames, projectSkills, shared, homeSkills), false, nil
 }
 
 // LoadDraftSkills 为草稿对话读取并标记全量 Skill，调用方读取完后关闭临时工作区。
@@ -403,7 +427,7 @@ func LoadDraftSkills(ctx context.Context, settings defs.ExecutorSettings, defini
 	if err != nil {
 		return nil, nil, fmt.Errorf("executor %q: %w", definition.ID, err)
 	}
-	skills, err := loadSkills(ctx, definition.ID, defaultWorkspace, definitions.Skills, definitions.DisabledSkillNames)
+	skills, _, err := loadSkills(ctx, definition.ID, defaultWorkspace, definitions.Skills, definitions.DisabledSkillNames)
 	if err != nil {
 		closeWorkspace(ctx, defaultWorkspace)
 		return nil, nil, err
@@ -524,17 +548,20 @@ func newDirectoryWorkspace(ctx context.Context, executors []executor.Executor, e
 // resolveWorkspaceDirectory 在给定工作区上展开路径并校验目录。
 func resolveWorkspaceDirectory(ctx context.Context, directoryWorkspace workspace.Workspace, directory string) (string, error) {
 	// 1. 按 Executor 所在机器的主目录展开 ~，相对路径接到根目录后面，再清理 . 和 ..，得到绝对路径。
-	switch {
-	case directory == "~" || strings.HasPrefix(directory, "~/"):
+	baseDirectory := directoryWorkspace.GetRootDirectory()
+	windows := directoryWorkspace.GetPathStyle() == defs.PathStyleWindows
+	if directory == "~" || strings.HasPrefix(directory, "~/") || (windows && strings.HasPrefix(directory, `~\`)) {
 		homeDirectory, err := directoryWorkspace.GetHomeDirectory(ctx)
 		if err != nil {
 			return "", err
 		}
-		directory = filepath.Join(homeDirectory, directory[1:])
-	case !filepath.IsAbs(directory):
-		directory = filepath.Join(directoryWorkspace.GetRootDirectory(), directory)
+		baseDirectory = homeDirectory
+		directory = strings.TrimLeft(directory[1:], "/")
+		if windows {
+			directory = strings.TrimLeft(directory, `\`)
+		}
 	}
-	directory = filepath.Clean(directory)
+	directory = workspace.GetWorkspaceAbsolutePath(directoryWorkspace, baseDirectory, directory)
 	// 2. 确认路径存在且是目录；不存在或不是目录时返回 ErrInvalidExecutorSettings，其他访问错误原样返回。
 	metadata, err := directoryWorkspace.GetMetadata(ctx, directory, true)
 	if errors.Is(err, fs.ErrNotExist) || (err == nil && !metadata.IsDirectory) {

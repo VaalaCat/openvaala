@@ -4,8 +4,8 @@ import { setImmediate } from "node:timers/promises"
 import assert from "node:assert/strict"
 import { deflateRawSync, inflateRawSync } from "node:zlib"
 import { randomBytes } from "node:crypto"
-import relayVectors from "../../../../pkg/world/testdata/relay-hrw.json" with { type: "json" }
-import vectors from "../../../../pkg/world/testdata/channel-v3.json" with { type: "json" }
+import relayVectors from "../../../../pkg/world/peer/testdata/relay-hrw.json" with { type: "json" }
+import vectors from "../../../../pkg/world/peer/testdata/channel-v3.json" with { type: "json" }
 import {
   connectionBudget,
   formatWorldConnectionRoute,
@@ -493,6 +493,12 @@ for (const {
         ])
         if (stalled) assert.deepEqual(closedHosts, [stalled])
         if (slowDiscovery) assert.equal(discoveryCancelled, true)
+        const desktop = Uint8Array.of(1, 5, 0, 2, 1, 2, 3, 4, 255, 0)
+        transport.send(desktop)
+        while (transport.bufferedAmount) await setImmediate()
+        const encryptedDesktop = encryptedPayloads.mock.calls.at(-1)!
+          .arguments[2] as Uint8Array
+        assert.deepEqual(encryptedDesktop, Uint8Array.of(0, ...desktop))
         events.emit("drop")
         assert.deepEqual(await closed, [1006, undefined])
       } finally {

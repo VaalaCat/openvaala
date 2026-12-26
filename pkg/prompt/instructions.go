@@ -71,6 +71,9 @@ func FormatExecutorInstructions(executors []ExecutorEntry) string {
 		if named.WorkspaceDirectory != "" {
 			fmt.Fprintf(&instructions, "  workspace: %s\n", named.WorkspaceDirectory)
 		}
+		if named.Shell != "" {
+			fmt.Fprintf(&instructions, "  shell: %s\n", named.Shell)
+		}
 	}
 	return formatXMLBlock("openvaala-executors", instructions.String())
 }

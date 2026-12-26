@@ -165,7 +165,7 @@ func TestChangedFileRowStatus(t *testing.T) {
 			row, hasRow := tester.Find(d.t("files.changes") + ": " + changedPath)
 			status, hasStatus := tester.Find(tc.status)
 			path, hasPath := tester.Find(changedPath)
-			if !hasRow || !hasStatus || !hasPath || status.X != row.X+6 || status.W != 16 || path.X != status.X+status.W+6 {
+			if !hasRow || !hasStatus || !hasPath || status.X != row.X+6 || status.W != 16 || path.X != status.X+status.W+8 {
 				t.Fatalf("unexpected row layout: row=%+v, status=%+v, path=%+v", row, status, path)
 			}
 			marks := 0

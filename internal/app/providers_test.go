@@ -7,7 +7,9 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	s "github.com/VaalaCat/mygo/style"
 	"github.com/VaalaCat/mygo/ui"
@@ -67,16 +69,11 @@ func TestProviderIdentityEditing(t *testing.T) {
 			tester := ui.NewTester(d.view, 1280, 820)
 			tester.Frame()
 			if edit {
-				if err := tester.Click(d.t("provider.id")); err != nil {
-					t.Fatal(err)
-				}
-				tester.Key(ui.Cmd, ui.KeyA)
-				tester.Type("changed")
-				if d.providerDraft.ID != "existing" {
-					t.Fatal("existing provider ID changed")
+				if _, found := tester.AccessByRole(ui.RoleTextField, d.t("provider.id")); found {
+					t.Fatal("existing ID is editable")
 				}
 			} else {
-				if err := tester.Click("应用"); err != nil {
+				if err := tester.Click(d.t("save")); err != nil {
 					t.Fatal(err)
 				}
 				if !tester.HasText("模型服务 ID 已存在") {
@@ -167,13 +164,16 @@ func TestProviderModelDescription(t *testing.T) {
 			ui.TakeTurn(t)
 			tester := ui.NewTester(d.view, 1280, 2400)
 			tester.Frame()
+			if err := tester.Click("model"); err != nil {
+				t.Fatal(err)
+			}
 			if tt.edit {
-				title, found := tester.Find("模型描述")
+				input, found := tester.AccessByRole(ui.RoleTextField, d.t("model.description"))
 				if !found {
 					t.Fatal("model description row missing")
 				}
 				// 设置标题在左，输入框在同一行右侧。
-				tester.ClickAt(ui.Point{X: 907, Y: title.Y + title.H/2})
+				tester.ClickAt(input.Bounds.Center())
 				tester.Key(ui.Cmd, ui.KeyA)
 				tester.Key(0, ui.KeyBackspace)
 				tester.Type(tt.after)
@@ -246,13 +246,11 @@ func TestProviderHeadersForm(t *testing.T) {
 		want   []keyValueDraft
 	}{
 		{"add", func(t *testing.T, tester *ui.Tester) {
-			// 添加行的标题和按钮同名，按钮与删除按钮右对齐、同宽，取删除按钮的横坐标和标题所在行的纵坐标点击。
-			title, found := tester.Find("添加请求头")
-			remove, foundRemove := tester.Find("删除请求头")
-			if !found || !foundRemove {
-				t.Fatalf("add or remove header missing in %q", tester.Texts())
+			add, found := tester.AccessByRole(ui.RoleButton, "添加请求头")
+			if !found {
+				t.Fatalf("missing add-header button in %q", tester.Texts())
 			}
-			tester.ClickAt(ui.Point{X: remove.X + remove.W/2, Y: title.Y + title.H/2})
+			tester.ClickAt(add.Bounds.Center())
 		}, []keyValueDraft{{"X-Title", "MyTool"}, {}}},
 		{"remove", func(t *testing.T, tester *ui.Tester) {
 			if err := tester.Click("删除请求头"); err != nil {
@@ -276,6 +274,9 @@ func TestProviderHeadersForm(t *testing.T) {
 			tester := ui.NewTester(d.view, 1280, 1600)
 			tester.SetLocale("zh-Hans")
 			tester.Frame()
+			if err := tester.Click("请求头"); err != nil {
+				t.Fatal(err)
+			}
 			for _, text := range []string{"请求头", "添加请求头", "值可写 ${OPENVAALA_SESSION_ID} 等变量；值留空表示不发全局同名的 header。"} {
 				if !tester.HasText(text) {
 					t.Fatalf("missing %q in %q", text, tester.Texts())
@@ -372,7 +373,7 @@ func TestProviderDefaultReference(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ref, err := getProviderDefaultModel(draft, defs.ModelRef{ProviderID: "provider", ModelID: "main"})
+			ref, err := getProviderDefaultModel(draft, nil, defs.ModelRef{ProviderID: "provider", ModelID: "main"})
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("error=%v", err)
 			}
@@ -395,6 +396,8 @@ func TestProviderModelReselection(t *testing.T) {
 			d.providerBaseline = cloneProviderDraft(d.providerDraft)
 			d.providerDraft.Models[0].ContextWindow = raw
 			d.providerDraft.Models[0].Thinking = "false"
+			d.selectedCatalog = "catalog"
+			d.providerSubpage = "add"
 			d.catalogModels = map[string]*defs.ProviderModelConfig{"upstream-model": {ContextWindow: 1024}}
 			ui.TakeTurn(t)
 			tester := ui.NewTester(func() {
@@ -429,15 +432,17 @@ func TestProviderUnsavedNavigation(t *testing.T) {
 			d := testDesktop()
 			d.page = "providers"
 			d.providers = []defs.ProviderConfig{{ID: "first"}, {ID: "second"}}
-			d.openProvider(d.providers[0], "first", "")
-			d.providerDraft.BaseURL = "invalid raw url"
+
 			ui.TakeTurn(t)
 			tester := ui.NewTester(d.view, 1280, 820)
 			tester.SetLocale("zh-Hans")
 			tester.Frame()
-			if err := tester.Click("second"); err != nil {
+			if err := tester.Click("first"); err != nil {
 				t.Fatal(err)
 			}
+			d.providerDraft.BaseURL = "invalid raw url"
+			d.settingsDraftChanged.Notify()
+			tester.Key(0, ui.KeyBack)
 			if !tester.HasText("放弃未保存设置？") {
 				t.Fatal("no unsaved confirmation")
 			}
@@ -449,7 +454,7 @@ func TestProviderUnsavedNavigation(t *testing.T) {
 				t.Fatal(err)
 			}
 			if confirm {
-				if d.providerDraft.ID != "second" {
+				if d.providerDraft != nil || !tester.HasText("second") {
 					t.Fatal("did not navigate")
 				}
 			} else if d.providerDraft.ID != "first" || d.providerDraft.BaseURL != "invalid raw url" {
@@ -468,11 +473,11 @@ func TestProvidersPage(t *testing.T) {
 		want    []string
 		missing []string
 	}{
-		{"empty list", func(d *Desktop) {}, []string{"还没有模型服务，请新增服务"}, []string{"Compat Gateway"}},
+		{"empty list", func(d *Desktop) {}, []string{"新增"}, []string{"Compat Gateway"}},
 		{"list rows", func(d *Desktop) {
 			d.providers = []defs.ProviderConfig{{ID: "local", Protocol: "claude", BaseURL: "http://local/v1", Models: map[string]*defs.ProviderModelConfig{"a": {}, "b": {}}}}
 			d.defaultModel = defs.ModelRef{ProviderID: "local", ModelID: "a"}
-		}, []string{"local", "默认", "2 个模型", "Claude", "全局默认模型"}, []string{"Compat Gateway"}},
+		}, []string{"local", "默认", "2 个模型", "默认模型"}, []string{"Compat Gateway"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
@@ -505,7 +510,7 @@ func TestProviderPresetForm(t *testing.T) {
 		preset   defs.CatalogProvider
 	}{
 		{name: "empty configuration", preset: defs.CatalogProvider{ID: "compat", Name: "Compat Gateway", Protocol: "openai_responses", BaseURL: "https://compat.example/v1"}},
-		{name: "many existing providers", existing: 24, preset: defs.CatalogProvider{ID: "claude-preset", Name: "Claude Preset", Protocol: "claude", BaseURL: "https://claude.example"}},
+		{name: "many existing providers", existing: 12, preset: defs.CatalogProvider{ID: "claude-preset", Name: "Claude Preset", Protocol: "claude", BaseURL: "https://claude.example"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
@@ -518,10 +523,10 @@ func TestProviderPresetForm(t *testing.T) {
 			tester := ui.NewTester(d.view, 1280, 800)
 			tester.SetLocale("zh-Hans")
 			tester.Frame()
-			if err := tester.Click("新增服务"); err != nil {
+			if err := tester.Click("新增"); err != nil {
 				t.Fatal(err)
 			}
-			for _, label := range []string{"服务标识", "服务地址", "API 密钥", "从预设填充"} {
+			for _, label := range []string{"ID", "服务地址", "API 密钥", "从目录填充"} {
 				if bounds, found := tester.Find(label); !found || bounds.W <= 0 || bounds.H <= 0 || bounds.Y+bounds.H > 772 {
 					t.Fatalf("%q is not on the first screen: %+v", label, bounds)
 				}
@@ -542,30 +547,49 @@ func TestProviderPresetForm(t *testing.T) {
 	}
 }
 
-// TestProviderFormSwitches 检查服务表单：继承项是带一句说明的开关，关闭后才出现对应输入；应用和撤销在页头。
+// TestProviderFormSwitches 检查继承默认值及切换到自定义后的编辑项。
 func TestProviderFormSwitches(t *testing.T) {
 	d := testDesktop()
-	d.navigate("providers")
-	d.providerDraft = providerToDraft(defs.ProviderConfig{ID: "sample", Protocol: "openai_chat", Models: map[string]*defs.ProviderModelConfig{"model": {}}})
-	d.providerBaseline = cloneProviderDraft(d.providerDraft)
+	d.page = "providers"
+	d.providers = []defs.ProviderConfig{{ID: "sample", Protocol: "openai_chat", Models: map[string]*defs.ProviderModelConfig{"example": {}}}}
 	ui.TakeTurn(t)
 	tester := ui.NewTester(d.view, 1280, 1600)
-	tester.SetLocale("zh-Hans")
-	tester.Frame()
-	for _, text := range []string{"继承推理强度列表", "使用全局的推理强度档位", "继承输入类型", "继承消息合并角色", "应用", "撤销", "OpenAI Chat"} {
-		if !tester.HasText(text) {
-			t.Fatalf("missing %q in %q", text, tester.Texts())
+	for _, label := range []string{"sample", "example"} {
+		if err := tester.Click(label); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if tester.HasText("推理强度（逗号分隔，空白表示不支持）") {
-		t.Fatal("reasoning efforts input shown while inheriting")
+	if tester.HasExactText(d.t("model.reasoning.efforts")) {
+		t.Fatal("custom efforts shown while inheriting")
 	}
-	d.providerDraft.Models[0].InheritReasoning = false
-	d.settingsChanged.Notify()
-	tester.Frame()
-	if !tester.HasText("推理强度（逗号分隔，空白表示不支持）") {
-		t.Fatal("reasoning efforts input missing after turning inheritance off")
+	selectBox, ok := tester.AccessByRole(ui.RolePopUpButton, d.t("model.reasoning.list"))
+	if !ok {
+		t.Fatalf("missing inheritance select: %v", tester.Texts())
 	}
+	tester.ClickAt(selectBox.Bounds.Center())
+	if err := tester.Click(d.t("settings.custom")); err != nil {
+		t.Fatal(err)
+	}
+	if !tester.HasExactText(d.t("model.reasoning.efforts")) {
+		t.Fatal("missing custom efforts input")
+	}
+	tester.Key(0, ui.KeyBack)
+	if d.confirmOpen || d.providerDraft == nil {
+		t.Fatal("return from subpage did not keep draft")
+	}
+	tester.Key(0, ui.KeyBack)
+	if !d.confirmOpen {
+		t.Fatal("leaving dirty editor did not ask for confirmation")
+	}
+}
+
+type defaultModelResultClient struct {
+	settingsEditorTestClient
+	err error
+}
+
+func (c *defaultModelResultClient) SetDefaultModel(context.Context, defs.ModelRef) (runtime.SetDefinitionsResult, error) {
+	return runtime.SetDefinitionsResult{}, c.err
 }
 
 // TestDefaultModelSavedAfterSwitch 检查换服或重新选中同一档案后的旧保存结果不会改变模型或通知。
@@ -584,15 +608,20 @@ func TestDefaultModelSavedAfterSwitch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d := testDesktop()
 			d.preferences.RemoteServers = []remoteServer{{ID: "b", URL: "ws://127.0.0.1:8/api/v1/openvaala"}}
-			server, foreground := d.serverConnection, d.foregroundRequest
+			w := &testUpdateWindow{updates: make(chan func(), 8)}
+			d.window = w
+			client := &defaultModelResultClient{err: tc.err}
+			d.client = client
+			saved := defs.ModelRef{ProviderID: "origin", ModelID: "saved"}
+			d.setDefaultModel(saved.String())
+			d.tasks.Wait()
 			for _, id := range tc.switches {
 				d.forceSwitchServer(id)
 			}
 			model := defs.ModelRef{ProviderID: "other", ModelID: "selected"}
 			d.defaultModel = model
-			saved := defs.ModelRef{ProviderID: "origin", ModelID: "saved"}
 			notices := len(d.pendingToasts)
-			d.handleDefaultModelSaved(server, foreground, saved, runtime.SetDefinitionsResult{}, tc.err)
+			w.dispatch()
 			if tc.wantSaved {
 				model = saved
 				notices++
@@ -619,5 +648,104 @@ func TestProviderDraftKeepsReasoningRejectionKeywords(t *testing.T) {
 				t.Fatalf("provider round-trip = %+v, %v", provider, err)
 			}
 		})
+	}
+}
+
+func TestProviderReviewRoundTrip(t *testing.T) {
+	for _, context := range []string{"all_turns", "current_turn"} {
+		t.Run(context, func(t *testing.T) {
+			draft := providerToDraft(defs.ProviderConfig{ID: "p", Models: map[string]*defs.ProviderModelConfig{"m": {ReasoningContext: context}}})
+			draft.Models[0].DisplayName = "Edited"
+			got, err := draftToProvider(draft, defs.ModelDefaults{})
+			if err != nil || got.Models["m"].ReasoningContext != context {
+				t.Fatalf("hidden reasoning context lost: %+v %v", got.Models["m"], err)
+			}
+		})
+	}
+}
+func TestProviderSearchSurvivesRefresh(t *testing.T) {
+	ui.TakeTurn(t)
+	d := testDesktop()
+	d.page = "providers"
+	d.providerDraft = providerToDraft(defs.ProviderConfig{ID: "p"})
+	d.providerSubpage = "add"
+	d.fetchedModels = map[string]*defs.ProviderModelConfig{"apple": {}, "banana": {}}
+	tt := ui.NewTester(d.view, 1280, 950)
+	defer tt.Close()
+	field, ok := tt.AccessByRole(ui.RoleTextField, d.t("search.model"))
+	if !ok {
+		t.Fatal(tt.Texts())
+	}
+	tt.ClickAt(field.Bounds.Center())
+	tt.Type("banana")
+	d.settingsChanged.Notify()
+	tt.Frame()
+	field, _ = tt.AccessByRole(ui.RoleTextField, d.t("search.model"))
+	if field.Value != "banana" {
+		t.Fatalf("lost search: %q", field.Value)
+	}
+}
+func TestProviderUnchangedDefaultIsNotWritten(t *testing.T) {
+	d := testDesktop()
+	d.page = "providers"
+	client := &settingsEditorTestClient{model: defs.ModelRef{ProviderID: "another", ModelID: "new"}}
+	d.client = client
+	d.serverConnection.client = client
+	w := &testUpdateWindow{updates: make(chan func(), 16)}
+	d.window = w
+	d.defaultModel = defs.ModelRef{ProviderID: "p", ModelID: "old"}
+	d.openProvider(defs.ProviderConfig{ID: "p", Models: map[string]*defs.ProviderModelConfig{"old": {}}}, "p", "")
+	d.defaultModel = client.model
+	d.providerDraft.BaseURL = "https://example.test"
+	d.saveProvider()
+	d.tasks.Wait()
+	if client.model.ProviderID != "another" {
+		t.Fatalf("overwrote another provider's default: %+v", client.model)
+	}
+}
+
+// delayedDefaultModelClient 保留首个保存请求，直到测试释放回执。
+type delayedDefaultModelClient struct {
+	settingsEditorTestClient
+	first, second, release chan struct{}
+	mu                     sync.Mutex
+	saved                  defs.ModelRef
+}
+
+func (c *delayedDefaultModelClient) SetDefaultModel(_ context.Context, model defs.ModelRef) (runtime.SetDefinitionsResult, error) {
+	if model.ModelID == "first" {
+		close(c.first)
+		<-c.release
+	}
+	c.mu.Lock()
+	c.saved = model
+	c.mu.Unlock()
+	if model.ModelID == "second" {
+		close(c.second)
+	}
+	return runtime.SetDefinitionsResult{}, nil
+}
+
+func TestDefaultModelLastSelectionWins(t *testing.T) {
+	d := testDesktop()
+	w := &testUpdateWindow{updates: make(chan func(), 8)}
+	d.window = w
+	c := &delayedDefaultModelClient{first: make(chan struct{}), second: make(chan struct{}), release: make(chan struct{})}
+	d.client = c
+	d.serverConnection.client = c
+	d.setDefaultModel("p/first")
+	<-c.first
+	d.setDefaultModel("p/second")
+	select {
+	case <-c.second: // 旧实现先完成第二个请求，首个请求随后覆盖它。
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(c.release)
+	for range 3 {
+		d.tasks.Wait()
+		w.dispatch()
+	}
+	if c.saved.ModelID != "second" || d.defaultModel.ModelID != "second" {
+		t.Fatalf("last selection lost: server %s, app %s", c.saved, d.defaultModel)
 	}
 }

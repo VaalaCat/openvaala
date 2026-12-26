@@ -12,6 +12,7 @@ import type {
 
 // 最多保存的对话布局数，超过时淘汰 usedAt 最早的
 const maxSavedConversations = 50
+const maxPausedConversations = 20
 
 // 已经打开的工作区和停止保存它的函数
 interface OpenWorkspace {
@@ -20,7 +21,7 @@ interface OpenWorkspace {
 }
 
 // ConversationWorkspaces 持有一个 serve 的全部对话工作区：哪条对话是当前对话、哪些工作区留在后台。
-// 切走时开着旁支或终端的对话留在后台，其余释放；每条对话的布局变化后保存到 storage，刷新后点进去时按保存的布局恢复。
+// 切走时有后台任务的对话保持订阅，其余暂停并按最近访问顺序缓存；布局变化后保存到 storage。
 // 保存的布局归 storage 所有，同一个浏览器的多个页面共用，每次都读出最新内容，只改一条对话的那一项。
 export class ConversationWorkspaces {
   // 当前对话；在新对话页等没有对话的页面时为空
@@ -37,6 +38,7 @@ export class ConversationWorkspaces {
   >
   // 当前对话和留在后台的对话的工作区
   private readonly openWorkspaces = new Map<ConversationID, OpenWorkspace>()
+  private readonly pausedConversationIDs = new Set<ConversationID>()
 
   // notifyInfo 在旁支已经不存在、标签页被去掉时给用户一条提示
   constructor(
@@ -57,18 +59,18 @@ export class ConversationWorkspaces {
     this.$currentConversationID = this.currentConversationID
   }
 
-  // 返回这条对话已经打开的工作区（当前对话，或留在后台的）；没有打开时返回 undefined
+  // 返回当前、后台活跃或暂停缓存的工作区。
   getWorkspace(conversationID: ConversationID): TabWorkspace | undefined {
     return this.openWorkspaces.get(conversationID)?.workspace
   }
 
-  // 切到这条对话并返回它的工作区：已经在后台就直接用，否则按 storage 里保存的布局建一个（没有保存就只有主对话）；
-  // 离开上一条对话时按规则保留或释放
+  // 切到这条对话并返回它的工作区；复用后台工作区或按保存的布局创建。
   open(conversationID: ConversationID): TabWorkspace {
     // 1. 已经是当前对话：直接返回。
     const currentID = this.currentConversationID.get()
     if (currentID === conversationID) return this.getWorkspace(conversationID)!
-    // 2. 离开上一条对话。
+    // 2. 先从暂停队列取出即将打开的对话，再离开上一条对话。
+    const wasPaused = this.pausedConversationIDs.delete(conversationID)
     this.leaveCurrentConversation()
     // 3. 后台留着的直接用，否则按 storage 里的布局新建，之后每次布局变化都保存。
     let opened = this.openWorkspaces.get(conversationID)
@@ -85,12 +87,21 @@ export class ConversationWorkspaces {
       )
       opened = {
         workspace,
-        stopSaving: workspace.$layoutRevision.listen(() =>
+        stopSaving: workspace.$layoutRevision.listen(() => {
+          // 暂停后从服务器接回终端的工作区重新在后台同步。
+          if (
+            this.pausedConversationIDs.has(conversationID) &&
+            workspace.hasBackgroundWork()
+          ) {
+            this.pausedConversationIDs.delete(conversationID)
+            workspace.resume()
+          }
           this.save(conversationID, workspace)
-        ),
+        }),
       }
       this.openWorkspaces.set(conversationID, opened)
     }
+    if (wasPaused) opened.workspace.resume()
     this.currentConversationID.set(conversationID)
     return opened.workspace
   }
@@ -110,6 +121,7 @@ export class ConversationWorkspaces {
     }
     // 2. 清掉打开的工作区和当前对话。
     this.openWorkspaces.clear()
+    this.pausedConversationIDs.clear()
     this.currentConversationID.set(undefined)
   }
 
@@ -127,13 +139,20 @@ export class ConversationWorkspaces {
     this.writeSavedWorkspaces(saved)
   }
 
-  // 离开当前对话：开着旁支或终端的工作区留在后台，其余释放
+  // 离开当前对话：有后台任务则保持订阅，其余暂停并加入缓存。
   private leaveCurrentConversation(): void {
+    // 1. 把刚访问过的普通工作区放到暂停队列末尾。
     const currentID = this.currentConversationID.get()
     if (currentID === undefined) return
     const opened = this.openWorkspaces.get(currentID)!
     if (opened.workspace.hasBackgroundWork()) return
-    this.releaseWorkspace(currentID, opened)
+    opened.workspace.pause()
+    this.pausedConversationIDs.add(currentID)
+    // 2. 超出上限时释放最久未访问的暂停工作区。
+    if (this.pausedConversationIDs.size > maxPausedConversations) {
+      const oldestID = this.pausedConversationIDs.values().next().value!
+      this.releaseWorkspace(oldestID, this.openWorkspaces.get(oldestID)!)
+    }
   }
 
   // 停止保存并释放工作区，从已打开的工作区里移出
@@ -144,6 +163,7 @@ export class ConversationWorkspaces {
     opened.stopSaving()
     opened.workspace.release()
     this.openWorkspaces.delete(conversationID)
+    this.pausedConversationIDs.delete(conversationID)
   }
 
   // 保存这条对话现在的布局，超过上限时淘汰 usedAt 最早的
@@ -305,6 +325,10 @@ function isTabWorkspaceTab(value: unknown): value is TabWorkspaceTab {
             typeof value.change.old_path === "string"))
       )
     }
+    case "desktop":
+      return (
+        typeof value.executorID === "string" && Object.keys(value).length === 2
+      )
     case "browser":
       return (
         typeof value.executorID === "string" &&

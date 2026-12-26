@@ -780,6 +780,45 @@ func summarizeEntries(entries []codexThreadItemEntry) []string {
 	return summary
 }
 
+// TestListThreadItemsTrailingReasoning 检查跨页的推理是否仍按原始顺序过滤。
+func TestListThreadItemsTrailingReasoning(t *testing.T) {
+	for _, tc := range []struct {
+		name, sort, cursor, reasoningTurn, wantCursor string
+		wantCount                                     int
+	}{
+		{name: "ascending", sort: "asc", cursor: "1", reasoningTurn: "t1"},
+		{name: "descending", sort: "desc", reasoningTurn: "t1", wantCursor: "2"},
+		{name: "previous turn reply", sort: "desc", reasoningTurn: "t2", wantCursor: "2", wantCount: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := newHistoryReply("answer", "t1")
+			reasoning := &defs.Item{ID: "reasoning", Kind: defs.ItemReasoning, TurnID: defs.TurnID(tc.reasoningTurn), ModelCallID: reply.ModelCallID,
+				Reasoning: &defs.Reasoning{Status: defs.ReasoningCompleted, Encrypted: "signature"}}
+			connection := newHistoryConnection(newHistoryConversationClient([]*defs.Item{reply, reasoning}))
+			var params codexThreadItemsListParams
+			request := fmt.Sprintf(`{"threadId":%q,"sortDirection":%q,"limit":1`, historyConversationID, tc.sort)
+			if tc.cursor != "" {
+				request += fmt.Sprintf(`,"cursor":%q`, tc.cursor)
+			}
+			if err := decodeCodexParams(json.RawMessage(request+"}"), &params); err != nil {
+				t.Fatal(err)
+			}
+			result, err := connection.listThreadItems(t.Context(), params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			page := result.(codexThreadItemsListResult)
+			var cursor string
+			if page.NextCursor != nil {
+				cursor = *page.NextCursor
+			}
+			if len(page.Data) != tc.wantCount || cursor != tc.wantCursor {
+				t.Fatalf("items = %v, cursor = %q, want %d items, cursor %q", page.Data, cursor, tc.wantCount, tc.wantCursor)
+			}
+		})
+	}
+}
+
 // TestListThreadItems 检查 Item 列表翻译、分页及每页 Turn 记录查询。
 func TestListThreadItems(t *testing.T) {
 	// 1. 准备已完成轮次和执行中调用，列出请求与预期结果。

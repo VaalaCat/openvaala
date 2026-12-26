@@ -108,9 +108,14 @@ func TestDesktopCommand(t *testing.T) {
 			wantOutput: []string{"openvaala app-server"},
 		},
 		{
-			name:      "no desktop alias",
-			arguments: []string{"desktop"},
-			wantError: "unknown command",
+			name:       "built-in desktop help",
+			arguments:  []string{"envd", "desktop", "--help"},
+			wantOutput: []string{"desktop stdio --session-version", "desktop env"},
+		},
+		{
+			name:      "built-in desktop rejects mismatched versions",
+			arguments: []string{"envd", "desktop", "stdio", "--session-version", "999"},
+			wantError: `openvaala-envd-error: {"code":"version_mismatch"`,
 		},
 		{
 			name:      "app rejects positional arguments",

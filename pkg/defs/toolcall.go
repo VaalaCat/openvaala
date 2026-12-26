@@ -54,6 +54,17 @@ type ToolResult struct {
 	Error  *ToolError      `json:"error,omitempty"`
 	// Truncated 工具输出是否超长被截断了？
 	Truncated bool `json:"truncated,omitempty"`
+	// Notice 是附在结果旁边的一句说明，模型和界面都能看到。
+	Notice string `json:"notice,omitempty"`
+}
+
+// NewToolError 保留执行器提供的错误码，其他错误使用调用方的默认错误码。
+func NewToolError(code string, err error) *ToolError {
+	var coded interface{ GetToolError() *ToolError }
+	if errors.As(err, &coded) {
+		return coded.GetToolError()
+	}
+	return &ToolError{Code: code, Message: err.Error()}
 }
 
 // ToolErrorMaxStepsReached 是最后一步的工具拒绝错误码。

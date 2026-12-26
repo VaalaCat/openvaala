@@ -1,13 +1,13 @@
 package app
 
 import (
-	"errors"
 	"path"
 	"strings"
 
 	kit "github.com/VaalaCat/mygo-kit"
 	s "github.com/VaalaCat/mygo/style"
 	"github.com/VaalaCat/mygo/ui"
+	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 )
@@ -30,14 +30,16 @@ func (d *Desktop) refreshFiles(tab *sessionTab) {
 	f.statusRequest++
 	request := f.statusRequest
 	if client == nil {
-		f.statusError = errors.New(d.t("files.disconnected"))
+		f.statusError = runtimeclient.ErrConnectionLost
 		return
 	}
 	d.tasks.Go(func() {
 		result, err := client.GetGitStatus(ctx, &runtime.GitStatusParams{Location: loc})
 		d.window.Update(func() {
 			if !d.closed && request == f.statusRequest {
-				f.status = result
+				if err == nil {
+					f.status = result
+				}
 				f.statusError = err
 				d.filesChanged.Notify()
 			}
@@ -49,9 +51,12 @@ func (d *Desktop) refreshFiles(tab *sessionTab) {
 func (d *Desktop) readDirectory(tab *sessionTab, dir string) {
 	client, ctx := tab.workspace.server.client, d.ctx
 	listing := &fileDirectory{loading: true}
+	if previous := tab.files.directories[dir]; previous != nil {
+		listing.result = previous.result
+	}
 	tab.files.directories[dir] = listing
 	if client == nil {
-		listing.err = errors.New(d.t("files.disconnected"))
+		listing.err = runtimeclient.ErrConnectionLost
 		listing.loading = false
 		return
 	}
@@ -62,7 +67,9 @@ func (d *Desktop) readDirectory(tab *sessionTab, dir string) {
 			if d.closed {
 				return
 			}
-			listing.result = r
+			if err == nil {
+				listing.result = r
+			}
 			listing.err = err
 			listing.loading = false
 			d.filesChanged.Notify()
@@ -83,10 +90,22 @@ func (d *Desktop) filesPanel(tab *sessionTab) {
 	panel.Children(func() {
 		tree := func() {
 			kit.ProjectTreeList(func() {
-				ui.Dynamic(func() { d.filesChanged.Get(); d.directoryRows(tab, "", 0, panel.FocusWithin) })
+				ui.Show(func() bool {
+					d.filesChanged.Get()
+					root := f.directories[""]
+					return root != nil && root.loading && root.result.ExecutorID == ""
+				}, func() {
+					ui.Column().Style(s.Padding(t.Space(3))).Children(func() { kit.SkeletonBlock() })
+				}, func() {
+					ui.Dynamic(func() { d.filesChanged.Get(); d.directoryRows(tab, "", 0, panel.FocusWithin) })
+				})
 			}).Key("tree").Style(s.Width(s.Fill), s.Height(s.Fill))
 		}
-		ui.Show(func() bool { d.filesChanged.Get(); return f.status.IsRepository || f.statusError != nil }, func() {
+		showStatusError := func() bool {
+			d.connectionChanged.Get()
+			return f.statusError != nil && (f.status.ExecutorID == "" || shouldShowLoadError(tab.workspace.server, f.statusError))
+		}
+		ui.Show(func() bool { d.filesChanged.Get(); return f.status.IsRepository || showStatusError() }, func() {
 			if f.treePercent == 0 {
 				f.treePercent = 65
 			}
@@ -110,9 +129,11 @@ func (d *Desktop) filesPanel(tab *sessionTab) {
 					kit.ProjectTreeList(func() {
 						ui.Dynamic(func() {
 							d.filesChanged.Get()
-							if f.statusError != nil {
+							if showStatusError() {
 								d.fileNotice("", f.statusError, func() { d.refreshFiles(tab) })
-								return
+								if f.status.ExecutorID == "" {
+									return
+								}
 							}
 							if len(f.status.Files) == 0 {
 								d.fileNotice(d.t("files.clean"), nil, nil)
@@ -160,11 +181,12 @@ func (d *Desktop) directoryRows(tab *sessionTab, dir string, depth int, focused 
 	if listing == nil {
 		return
 	}
-	if listing.err != nil {
+	d.connectionChanged.Get()
+	cached := listing.result.ExecutorID != ""
+	if listing.err != nil && (!cached || shouldShowLoadError(tab.workspace.server, listing.err)) {
 		d.fileNotice("", listing.err, func() { d.readDirectory(tab, dir); d.filesChanged.Notify() })
-		return
 	}
-	if listing.loading {
+	if listing.loading && !cached {
 		d.fileNotice(d.t("loading"), nil, nil)
 		return
 	}

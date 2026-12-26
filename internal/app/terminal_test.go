@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/VaalaCat/mygo"
@@ -104,6 +105,7 @@ func newTerminalTestDesktop(t *testing.T) (*Desktop, *terminalClient) {
 	client := &terminalClient{}
 	d := testDesktop()
 	openIdleConversation(d, "")
+	d.executors = []conversation.ExecutorDetails{{ID: "local", Capabilities: []defs.ExecutorCapability{defs.ExecutorCapabilityTerminal}}}
 	d.openedConversations = map[draftKey]*desktopConversation{{d.serverID, d.workspace.record.ID}: d.workspace}
 	d.client = client
 	d.window = &mygo.Window{}
@@ -506,6 +508,51 @@ func TestTerminalOutput(t *testing.T) {
 	}
 }
 
+// TestTerminalOutputTitle 验证短时间内只更新一次标题，且屏幕内容即时写入。
+func TestTerminalOutputTitle(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		name, before, after, want string
+	}{
+		{"fish cd", "cd /tmp /work/repo", "/tmp", "/tmp"},
+		{"empty title", "sleep 1 /tmp", "", "repo"},
+		{"running command", "", "sleep 1 /tmp", "sleep 1 /tmp"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d, _ := newTerminalTestDesktop(t)
+				window := &testUpdateWindow{updates: make(chan func(), 2)}
+				d.window = window
+				tab := addTerminalTab(d, "a", terminalRunning)
+				output := func(title string) {
+					d.handleTerminalOutput(d.serverConnection, &runtimeclient.TerminalOutput{TerminalID: "a", Data: []byte("\x1b]0;" + title + "\x07prompt")})
+				}
+				output("old title")
+				time.Sleep(101 * time.Millisecond)
+				synctest.Wait()
+				window.dispatch()
+				output(tc.before)
+				time.Sleep(70 * time.Millisecond)
+				output(tc.after)
+				if got := tab.state.Text(); got != "promptpromptprompt" {
+					t.Fatalf("screen = %q", got)
+				}
+				time.Sleep(99 * time.Millisecond)
+				synctest.Wait()
+				window.dispatch()
+				if got := d.getTerminalTitle(tab); got != "old title" {
+					t.Fatalf("title before quiet period = %q", got)
+				}
+				(<-window.updates)()
+				if got := d.getTerminalTitle(tab); got != tc.want {
+					t.Fatalf("title after quiet period = %q, want %q", got, tc.want)
+				}
+				d.tasks.Wait()
+			})
+		})
+	}
+}
+
 // TestTerminalReplayDropsAutoReplies 检查回放期间终端产生的输入（自动应答）不发给 serve：回放的最后一批输出到达后仍然丢弃，等 100ms 的结束通知回到主线程后才恢复。
 func TestTerminalReplayDropsAutoReplies(t *testing.T) {
 	ui.TakeTurn(t)
@@ -752,6 +799,7 @@ func TestOpenTerminalRequest(t *testing.T) {
 			d, client := newTerminalTestDesktop(t)
 			d.workspace.record.ID = tt.conversationID
 			d.workspace.record.ExecutorSettings = defs.ExecutorSettings{DefaultExecutorID: "ssh-a", WorkspaceDirectories: map[string]string{"ssh-a": "/srv/app"}}
+			d.executors = append(d.executors, conversation.ExecutorDetails{ID: "ssh-a", Capabilities: []defs.ExecutorCapability{defs.ExecutorCapabilityTerminal}})
 			d.openTerminal(d.workspace, d.workspace.selectedPane)
 			d.tasks.Wait()
 			if tt.conversationID == "" {
@@ -805,44 +853,452 @@ func TestResetTerminal(t *testing.T) {
 	}
 }
 
+// TestTouchTerminalKeys 检查触控终端辅助条的输入和键盘焦点。
 func TestTouchTerminalKeys(t *testing.T) {
 	ui.TakeTurn(t)
-	for _, touch := range []bool{false, true} {
-		d, client := newTerminalTestDesktop(t)
-		d.mobilePlatform = &touch
-		w := &testUpdateWindow{updates: make(chan func(), 32)}
-		d.window = w
-		tab := addTerminalTab(d, "a", terminalRunning)
-		tt := ui.NewTester(func() { d.applyAppearance(); d.terminalTabView(tab) }, 390, 400)
-		defer tt.Close()
-		if tt.HasText("Ctrl") {
-			t.Fatal("未聚焦时显示了辅助键条")
-		}
-		tt.ClickAt(ui.Point{X: 100, Y: 100})
-		tt.Frame()
-		if tt.HasText("Ctrl") != touch {
-			t.Fatal(tt.Texts())
-		}
-		if !touch {
-			continue
-		}
-		for _, tc := range []struct{ key, want string }{{"Esc", "\x1b"}, {"Tab", "\t"}, {"↑", "\x1b[A"}, {"↓", "\x1b[B"}, {"←", "\x1b[D"}, {"→", "\x1b[C"}, {"Ctrl", "\x03"}} {
-			if err := tt.Click(tc.key); err != nil {
-				t.Fatal(err)
+	for _, tc := range []struct {
+		name         string
+		touch        bool
+		width        int
+		cursorMode   string
+		cursorPrefix string
+	}{
+		{"desktop", false, 390, "", ""},
+		{"touch normal cursor", true, 320, "", "\x1b["},
+		{"touch application cursor", true, 390, "\x1b[?1h", "\x1bO"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. 触碰终端只在触控模式显示主行，输入客户端接受键盘。
+			d, client := newTerminalTestDesktop(t)
+			d.mobilePlatform = &tc.touch
+			d.preferences.Language = "en"
+			window := &testUpdateWindow{updates: make(chan func(), 32)}
+			d.window = window
+			tab := addTerminalTab(d, "term", terminalRunning)
+			tab.state.Write([]byte(tc.cursorMode))
+			tester := ui.NewTester(func() { d.applyAppearance(); d.terminalTabView(tab) }, float32(tc.width), 400)
+			defer tester.Close()
+			bounds := func(label string) ui.Rect {
+				t.Helper()
+				button, found := tester.AccessByRole(ui.RoleButton, label)
+				if !found {
+					t.Fatalf("missing button %q", label)
+				}
+				return button.Bounds
 			}
-			if tc.key == "Ctrl" {
-				tt.Type("c")
+			tap := func(label string) {
+				t.Helper()
+				center := bounds(label).Center()
+				tester.FingerDown(center)
+				tester.FingerUp(center)
 			}
-			w.dispatch()
-			if !slices.Equal(client.written, []string{"a:" + tc.want}) {
-				t.Fatalf("%s: %q", tc.key, client.written)
+			checkInput := func(want ...string) {
+				t.Helper()
+				window.dispatch()
+				for i, seq := range want {
+					want[i] = "term:" + seq
+				}
+				if !slices.Equal(client.written, want) {
+					t.Fatalf("sent %q, want %q", client.written, want)
+				}
+				client.written = nil
 			}
-			client.written = nil
-		}
-		tt.Type("c")
-		w.dispatch()
-		if !slices.Equal(client.written, []string{"a:c"}) {
-			t.Fatal(client.written)
-		}
+			if tester.HasText("Ctrl") {
+				t.Fatal("未聚焦时显示了辅助键条")
+			}
+			screen := ui.Point{X: 100, Y: 100}
+			tester.FingerDown(screen)
+			tester.FingerUp(screen)
+			if tester.HasText("Ctrl") != tc.touch || !tester.TextInputState().Active {
+				t.Fatalf("focus: %v, buttons: %v", tester.TextInputState().Active, tester.Texts())
+			}
+			if !tc.touch {
+				return
+			}
+
+			// 2. 主行点击和四向滑动分别发键，微抖、单击以及松开后都不发方向键。
+			for _, key := range []struct{ label, output string }{{"Esc", "\x1b"}, {"Tab", "\t"}, {"Enter", "\r"}, {"Ctrl", "\x03"}} {
+				tap(key.label)
+				if key.label == "Ctrl" {
+					tester.Type("c")
+				}
+				checkInput(key.output)
+			}
+			tester.Type("c")
+			checkInput("c")
+			arrow := bounds("Slide for arrow keys").Center()
+			for _, swipe := range []struct {
+				dx, dy float32
+				code   string
+			}{{0, -1, "A"}, {0, 1, "B"}, {1, 0, "C"}, {-1, 0, "D"}} {
+				tester.FingerDown(arrow)
+				tester.Touch(1, ui.TouchBegan, arrow)
+				var end ui.Point
+				for _, distance := range []float32{11, 12, 60, 100} {
+					end = ui.Point{X: arrow.X + swipe.dx*distance, Y: arrow.Y + swipe.dy*distance}
+					tester.Touch(1, ui.TouchMoved, end)
+					tester.FingerMove(end)
+					if distance == 12 {
+						checkInput(tc.cursorPrefix + swipe.code)
+					} else {
+						checkInput()
+					}
+				}
+				tester.Advance(300 * time.Millisecond)
+				checkInput(tc.cursorPrefix + swipe.code)
+				tester.Touch(1, ui.TouchEnded, end)
+				tester.FingerUp(end)
+				tester.Advance(400 * time.Millisecond)
+				checkInput()
+			}
+			// 保持按住时切走标签或断线，回来后要重新落指才能连发。
+			for _, leave := range []struct {
+				name string
+				stop func()
+			}{
+				{"switch tab", func() {
+					pane := tab.workspace.selectedPane
+					index := pane.selectedTabIndex
+					tab.workspace.selectTab(pane, 0)
+					tester.Frame()
+					tab.workspace.selectTab(pane, index)
+				}},
+				{"disconnect", func() {
+					d.handleTerminalsDisconnected(tab.workspace.server)
+					tester.Frame()
+					tab.phase = terminalRunning
+					d.terminalChanged.Notify()
+				}},
+			} {
+				t.Run(leave.name, func(t *testing.T) {
+					end := ui.Point{X: arrow.X + 16, Y: arrow.Y}
+					tester.Touch(1, ui.TouchBegan, arrow)
+					tester.Touch(1, ui.TouchMoved, end)
+					checkInput(tc.cursorPrefix + "C")
+					leave.stop()
+					tester.Frame()
+					tester.Touch(1, ui.TouchMoved, end)
+					tester.Advance(time.Second)
+					checkInput()
+					tester.Touch(1, ui.TouchEnded, end)
+				})
+			}
+
+			// 3. 更多行在主行下方，展开后主行上移，横滑时主行保持不动。
+			enter := bounds("Enter")
+			tap("More terminal keys")
+			openedEnter := bounds("Enter")
+			if home := bounds("Home"); openedEnter.Y+openedEnter.H > home.Y || home.Y != enter.Y || openedEnter.Y >= enter.Y {
+				t.Fatalf("两行位置变化：Home=%v Enter=%v 原 Enter=%v", home, bounds("Enter"), enter)
+			}
+			moreY := bounds("Home").Center().Y
+			for _, key := range []struct{ label, output string }{
+				{"Home", tc.cursorPrefix + "H"}, {"End", tc.cursorPrefix + "F"}, {"Ctrl+C", "\x03"}, {"Ctrl+D", "\x04"}, {"Ctrl+Z", "\x1a"},
+				{"Left arrow", tc.cursorPrefix + "D"}, {"Up arrow", tc.cursorPrefix + "A"}, {"Down arrow", tc.cursorPrefix + "B"}, {"Right arrow", tc.cursorPrefix + "C"},
+				{"PgUp", "\x1b[5~"}, {"PgDn", "\x1b[6~"}, {"Del", "\x1b[3~"}, {"Ctrl+R", "\x12"}, {"Ctrl+L", "\x0c"}, {"Ctrl+U", "\x15"}, {"Ctrl+W", "\x17"},
+				{";", ";"}, {"|", "|"}, {"<", "<"}, {">", ">"}, {"&", "&"}, {"%", "%"}, {":", ":"}, {"*", "*"}, {"/", "/"}, {"-", "-"}, {"~", "~"}, {"$", "$"},
+			} {
+				for range 3 {
+					if r := bounds(key.label); r.W >= 24 {
+						break
+					}
+					start := ui.Point{X: float32(tc.width - 24), Y: moreY}
+					end := ui.Point{X: start.X - 96, Y: moreY}
+					tester.FingerDown(start)
+					tester.FingerMove(end)
+					tester.Advance(150 * time.Millisecond)
+					tester.FingerUp(end)
+					checkInput()
+					if bounds("Enter") != openedEnter || !tester.TextInputState().Active {
+						t.Fatal("更多行横滑移动了主行或导致终端失焦")
+					}
+				}
+				tap(key.label)
+				checkInput(key.output)
+			}
+			if !tester.TextInputState().Active {
+				t.Fatal("辅助键导致终端失焦")
+			}
+			// 4. 向下滑过更多行，不触发经过的按键。
+			arrow = bounds("Slide for arrow keys").Center()
+			below := ui.Point{X: arrow.X, Y: moreY}
+			tester.FingerDown(arrow)
+			tester.Touch(1, ui.TouchBegan, arrow)
+			tester.Touch(1, ui.TouchMoved, below)
+			tester.FingerMove(below)
+			// 5. 不松开继续向上拖入正文，终端仍停在最新输出。
+			tab.state.Write([]byte(strings.Repeat("history\r\n", 80) + "\x1b[H\x1b[44m \x1b[0m\x1b[?25l"))
+			tester.Frame()
+			latest := tester.Image().RGBAAt(5, 5)
+			body := ui.Point{X: below.X, Y: below.Y - 120}
+			tester.Touch(1, ui.TouchMoved, body)
+			tester.FingerMove(body)
+			body.Y += 32
+			tester.Touch(1, ui.TouchMoved, body)
+			tester.FingerMove(body)
+			tester.Touch(1, ui.TouchEnded, body)
+			tester.FingerUp(body)
+			if pixel := tester.Image().RGBAAt(5, 5); pixel != latest {
+				t.Fatalf("方向键拖入正文后触发滚屏：像素 %v，原像素 %v", pixel, latest)
+			}
+			checkInput(tc.cursorPrefix+"B", tc.cursorPrefix+"A")
+			// 从正文开始的下滑仍可回看历史，且不发方向键。
+			start := ui.Point{X: 80, Y: 60}
+			stop := ui.Point{X: 80, Y: 160}
+			tester.FingerDown(start)
+			tester.FingerMove(stop)
+			tester.FingerUp(stop)
+			tester.Advance(400 * time.Millisecond)
+			if pixel := tester.Image().RGBAAt(5, 5); pixel == latest {
+				t.Fatal("从终端正文下滑没有回看历史")
+			}
+			checkInput()
+			// 6. 收起后两行和键盘关闭，重新聚焦不会保留待用 Ctrl。
+			tap("Ctrl")
+			tap("Hide keyboard")
+			if tester.HasText("Ctrl") || tester.HasText("$") || tester.TextInputState().Active {
+				t.Fatal("未同时收起键盘和两行辅助条")
+			}
+			tester.FingerDown(screen)
+			tester.FingerUp(screen)
+			if !tester.HasText("Ctrl") || tester.HasText("Home") || !tester.TextInputState().Active {
+				t.Fatal("重新触碰终端没有恢复输入和主行")
+			}
+			tester.Type("c")
+			checkInput("c")
+			// 7. 鼠标模式下收起软键盘，辅助键不发鼠标字节；再点第一格恢复焦点并点击程序。
+			tab.state.Write([]byte("\x1b[H\x1b[?1000h\x1b[?1006h"))
+			tap("Hide keyboard")
+			firstCell := ui.Point{X: 5, Y: 5}
+			tester.FingerDown(firstCell)
+			tester.FingerUp(firstCell)
+			tab.state.Write([]byte("\x1b[6n"))
+			wantMouse := "\x1b[<0;1;1M\x1b[<0;1;1m\x1b[1;1R"
+			var input strings.Builder
+			for !strings.HasSuffix(input.String(), "R") {
+				select {
+				case update := <-window.updates:
+					update()
+					for _, data := range client.written {
+						input.WriteString(strings.TrimPrefix(data, "term:"))
+					}
+					client.written = nil
+				case <-time.After(time.Second):
+					t.Fatalf("终端未收到光标报告，输入 %q", input.String())
+				}
+			}
+			if !tester.TextInputState().Active || input.String() != wantMouse {
+				t.Fatalf("重新聚焦 %v，输入 %q，期望 %q", tester.TextInputState().Active, input.String(), wantMouse)
+			}
+		})
 	}
+}
+
+// TestTouchTerminalPaste 检查窄屏下的按钮文字、多行粘贴和粘滞 Ctrl 的清除。
+func TestTouchTerminalPaste(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		name, lang, label, mode, clipboard, want string
+		ctrl                                     bool
+	}{
+		{"English", "en", "Paste", "", "first\r\nsecond\nthird", "first\rsecond\rthird", false},
+		{"Chinese bracketed", "zh-CN", "粘贴", "\x1b[?2004h", "first\r\nsecond\nthird", "\x1b[200~first\rsecond\rthird\x1b[201~", false},
+		{"sticky Ctrl", "en", "Paste", "", "c", "c", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. 聚焦移动终端并设置 shell 的粘贴模式。
+			d, client := newTerminalTestDesktop(t)
+			d.mobilePlatform = new(true)
+			d.preferences.Language = tc.lang
+			window := &testUpdateWindow{updates: make(chan func(), 32)}
+			d.window = window
+			tab := addTerminalTab(d, "paste", terminalRunning)
+			tt := ui.NewTester(func() { d.applyAppearance(); d.terminalTabView(tab) }, 320, 400)
+			defer tt.Close()
+			d.handleTerminalOutput(d.serverConnection, &runtimeclient.TerminalOutput{TerminalID: tab.terminalID, Data: []byte(tc.mode)})
+			tt.ClickAt(ui.Point{X: 100, Y: 100})
+			if tc.ctrl {
+				if err := tt.Click("Ctrl"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tt.SetClipboard(tc.clipboard)
+
+			// 2. 点击辅助键，核对终端收到的字节并确认输入焦点仍在终端内。
+			if err := tt.Click(tc.label); err != nil {
+				t.Fatal(err, tt.Texts())
+			}
+			window.dispatch()
+			if !slices.Equal(client.written, []string{tab.terminalID + ":" + tc.want}) || !tab.screen.FocusWithin() {
+				t.Fatalf("终端收到 %q，期望 %q；终端焦点 %v", client.written, tc.want, tab.screen.FocusWithin())
+			}
+			if tc.ctrl {
+				tt.Type("c")
+				window.dispatch()
+				if !slices.Equal(client.written, []string{"paste:c", "paste:c"}) {
+					t.Fatalf("粘贴后不应保留 Ctrl，终端收到 %q", client.written)
+				}
+			}
+
+		})
+	}
+}
+
+// TestDesktopInstallTerminal 检查预填只进入桌面所属执行器的新终端一次。
+func TestDesktopInstallTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		name, command                                     string
+		closeBeforeOpen, replay, rejected                 bool
+		closeWhileWaiting, disconnectWhileWaiting, silent bool
+		userInput                                         string
+		autoReply                                         bool
+	}{
+		{name: "等待连续输出结束", command: "printf install"},
+		{name: "等待时输入", command: "printf install", userInput: "type"},
+		{name: "等待时粘贴", command: "printf install", userInput: "paste"},
+		{name: "自动应答不取消预填", command: "printf install", autoReply: true},
+		{name: "无输出也预填", command: "printf install", silent: true},
+		{name: "等待时关闭", command: "printf install", closeWhileWaiting: true},
+		{name: "等待时断开", command: "printf install", disconnectWhileWaiting: true},
+		{name: "空命令"},
+		{name: "多行命令", command: "printf first\nprintf second"},
+		{name: "打开失败", command: "printf install", rejected: true},
+		{name: "关闭后才打开", command: "printf install", closeBeforeOpen: true},
+		{name: "正在回放", command: "printf install", replay: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. 在对话已改回本机时打开 SSH 桌面的安装终端。
+			d, recorded := newTerminalTestDesktop(t)
+			d.ctx, d.cancel = context.WithCancel(t.Context())
+			window := &testUpdateWindow{updates: make(chan func(), 16)}
+			d.window = window
+			t.Cleanup(func() { d.cancel(); d.tasks.Wait() })
+			client := &desktopInstallTerminalTestClient{terminalClient: recorded}
+			if tc.rejected {
+				client.openErr = errors.New("terminal open rejected")
+			}
+			d.client = client
+			d.executors = []conversation.ExecutorDetails{{ID: "local", WorkspaceDirectory: "/local"}, {ID: "ssh", Kind: defs.ExecutorKindSSH, WorkspaceDirectory: "/ssh/work"}}
+			pane := d.workspace.selectedPane
+			d.workspace.openRemoteDesktop(pane, "ssh")
+			tab := pane.getSelectedTab().(*remoteDesktopTab)
+			d.openDesktopInstallTerminal(tab, pane, tc.command)
+			if tc.command == "" || strings.Contains(tc.command, "\n") {
+				if pane.getSelectedTab() != tab {
+					t.Fatal("无可用命令却打开了终端")
+				}
+				return
+			}
+			term, ok := pane.getSelectedTab().(*terminalTab)
+			if !ok {
+				t.Fatal("未选中新终端")
+			}
+			if tc.closeBeforeOpen {
+				d.closeTerminal(pane, pane.selectedTabIndex, term)
+			}
+			term.isReplaying = tc.replay
+			waitBrowserValue(t, window.updates)()
+			d.tasks.Wait()
+			if len(recorded.opened) != 1 || recorded.opened[0].ExecutorID != "ssh" || recorded.opened[0].Directory != "" {
+				t.Fatalf("打开终端的执行器和目录不对: %+v", recorded.opened)
+			}
+			// 2. 只在首次打开且未回放时写入，无回车；重启不补发。
+			want := []string(nil)
+			if !tc.closeBeforeOpen && !tc.replay && !tc.rejected {
+				if len(recorded.written) != 0 {
+					t.Fatalf("终端刚打开就写入 %q", recorded.written)
+				}
+				opened := time.Now()
+				if !tc.silent {
+					d.handleTerminalOutput(d.serverConnection, &runtimeclient.TerminalOutput{TerminalID: "opened", Data: []byte("banner\r\n")})
+					time.Sleep(150 * time.Millisecond)
+					d.handleTerminalOutput(d.serverConnection, &runtimeclient.TerminalOutput{TerminalID: "opened", Data: []byte("$ ")})
+				}
+				switch {
+				case tc.userInput != "" || tc.autoReply:
+					tester := ui.NewTester(func() { d.themed(func() { d.terminalTabView(term) }) }, 640, 400)
+					defer tester.Close()
+					tester.ClickAt(ui.Point{X: 20, Y: 20})
+					if tc.autoReply {
+						term.state.Write([]byte("\x1b[6n"))
+						waitBrowserValue(t, window.updates)()
+						if len(recorded.written) != 1 || !strings.HasPrefix(recorded.written[0], "opened:\x1b[") {
+							t.Fatalf("未收到自动应答：%q", recorded.written)
+						}
+						want = append(want, recorded.written[0], "opened:printf install")
+						waitBrowserValue(t, window.updates)()
+					} else {
+						if tc.userInput == "paste" {
+							tester.SetClipboard("mine")
+							tester.Key(ui.Ctrl|ui.Shift, ui.KeyV)
+						} else {
+							tester.Type("mine")
+						}
+						waitBrowserValue(t, window.updates)()
+						want = []string{"opened:mine"}
+						// 等过预填原定的安静期，消费可能已经排队的回调。
+						time.Sleep(350 * time.Millisecond)
+						window.dispatch()
+					}
+				case tc.closeWhileWaiting:
+					d.closeTerminal(pane, pane.selectedTabIndex, term)
+					waitBrowserValue(t, window.updates)()
+				case tc.disconnectWhileWaiting:
+					d.handleTerminalsDisconnected(d.serverConnection)
+				default:
+					select {
+					case update := <-window.updates:
+						update()
+					case <-time.After(5 * time.Second):
+						t.Fatal("等待预填超时")
+					}
+					minimum := 450 * time.Millisecond
+					if tc.silent {
+						minimum = 2900 * time.Millisecond
+					}
+					if elapsed := time.Since(opened); elapsed < minimum {
+						t.Fatalf("预填太早：%s", elapsed)
+					}
+					want = []string{"opened:printf install"}
+				}
+			}
+			if !slices.Equal(want, recorded.written) {
+				t.Fatalf("写入 %q，期望 %q", recorded.written, want)
+			}
+			if tc.closeBeforeOpen {
+				if !slices.Equal(recorded.closed, []string{"opened"}) {
+					t.Fatalf("迟到终端未关闭：%v", recorded.closed)
+				}
+				return
+			}
+			if term.phase == terminalRunning || term.phase == terminalReconnecting {
+				if term.phase == terminalRunning {
+					d.handleTerminalsDisconnected(d.serverConnection)
+				}
+				d.attachTerminal(term)
+				waitBrowserValue(t, window.updates)()
+				d.handleTerminalReplayFinished(term)
+				d.setTerminalExited(term, "test", false)
+			}
+			client.openErr = nil
+			d.restartTerminal(term)
+			waitBrowserValue(t, window.updates)()
+			if !slices.Equal(want, recorded.written) {
+				t.Fatalf("重连或重启后重复输入 %q", recorded.written)
+			}
+		})
+	}
+}
+
+type desktopInstallTerminalTestClient struct {
+	*terminalClient
+	openErr error
+}
+
+func (c *desktopInstallTerminalTestClient) OpenTerminal(ctx context.Context, req *runtimeclient.TerminalOpenRequest) (*runtimeprotocol.TerminalOpenResult, error) {
+	result, err := c.terminalClient.OpenTerminal(ctx, req)
+	if c.openErr != nil {
+		return nil, c.openErr
+	}
+	return result, err
 }

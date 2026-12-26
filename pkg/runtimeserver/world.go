@@ -9,10 +9,16 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
 func handleWorldGetStatus(ctx context.Context, connection *serverConnection, _ *runtimeprotocol.EmptyParams) (*world.NodeStatus, error) {
+	return connection.getWorldStatus(ctx, connection.token)
+}
+
+// getWorldStatus 返回 World 状态和为指定令牌生成的远程访问链接。
+func (connection *serverConnection) getWorldStatus(ctx context.Context, token string) (*world.NodeStatus, error) {
 	status := world.NodeStatus{AdminEnabled: connection.worldRunning.ServerEnabled}
 	if connection.worldNode == nil {
 		if connection.worldServer != nil {
@@ -27,13 +33,13 @@ func handleWorldGetStatus(ctx context.Context, connection *serverConnection, _ *
 		}
 		if len(s.remoteTarget.Entries.Relays) > 0 {
 			target := s.remoteTarget
-			target.Token = connection.token
-			link, err := world.FormatRemoteAccessURL(s.opt.RemoteAccessWebURL, target)
+			target.Token = token
+			link, err := worldpeer.FormatRemoteAccessURL(s.opt.RemoteAccessWebURL, target)
 			if err != nil {
 				return nil, err
 			}
 			status.RemoteAccessURL = link
-			status.RemoteAccessLocalOnly = world.IsLocalPageURL(link)
+			status.RemoteAccessLocalOnly = worldpeer.IsLocalPageURL(link)
 			for _, base := range target.Entries.Relays {
 				connected, _ := s.remoteAttachments.Load(base)
 				status.RemoteAccessRelays = append(status.RemoteAccessRelays, world.RelayStatus{URL: base, Connected: connected})
@@ -41,7 +47,7 @@ func handleWorldGetStatus(ctx context.Context, connection *serverConnection, _ *
 		}
 		return &status, nil
 	}
-	status, err := connection.worldNode.GetStatus(ctx, connection.token)
+	status, err := connection.worldNode.GetStatus(ctx, token)
 	status.AdminEnabled = connection.worldRunning.ServerEnabled
 	return &status, worldRPCError(err)
 }

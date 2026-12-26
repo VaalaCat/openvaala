@@ -1,12 +1,14 @@
 import { mutationOptions, queryOptions } from "@tanstack/react-query"
 import type { QueryClient } from "@tanstack/react-query"
 import type { ServerConnection } from "../api/server-connection"
-import type { ProviderConfig, SetProviderParams } from "../api/protocol.gen"
+import { cacheSavedSettings } from "./client"
+import type { ListProvidersResult, ProviderConfig } from "../api/protocol.gen"
 
 // 配置里的全部模型服务和默认模型
 export function providerListOptions(connection: ServerConnection) {
   return queryOptions({
     queryKey: [connection.getServerID(), "providers"],
+    refetchOnWindowFocus: true,
     queryFn: () => connection.call("provider/list", {}),
   })
 }
@@ -29,14 +31,46 @@ function invalidateConfiguration(
 // 改模型服务、设默认模型之后，模型服务列表和各 Agent 能用的模型都过期
 const providerSegments = ["providers", "models"]
 
-// 写入整份 Provider，可同时改默认模型（provider/model）；等列表重新取回才算完成
-export function setProviderOptions(connection: ServerConnection) {
+// 写入前读最新配置；成功后详情先显示真正提交的值（含原文密钥）。
+export function setProviderOptions(
+  connection: ServerConnection,
+  prepare: (
+    latest: ListProvidersResult,
+    draft: ProviderConfig
+  ) => {
+    provider: ProviderConfig
+    defaultModel?: string
+  }
+) {
   return mutationOptions({
-    mutationFn: (params: SetProviderParams) =>
-      connection.call("provider/set", params),
-    // 返回失效的 Promise，编辑页提交新基线时拿到的已是新数据。
-    onSuccess: (_result, _variables, _onMutateResult, context) =>
-      invalidateConfiguration(context.client, connection, providerSegments),
+    mutationFn: async (draft: ProviderConfig, { client }) => {
+      const options = providerListOptions(connection)
+      const latest = await client.fetchQuery(options)
+      const { provider, defaultModel } = prepare(latest, draft)
+      const result = await connection.call("provider/set", {
+        provider,
+        ...(defaultModel ? { default_model: defaultModel } : {}),
+      })
+      await cacheSavedSettings<ListProvidersResult>(
+        client,
+        options.queryKey,
+        (previous) => {
+          const cached = previous ?? latest
+          const providers = cached.providers.filter(
+            ({ id }) => id !== provider.id
+          )
+          return {
+            ...cached,
+            default_model: defaultModel ?? cached.default_model,
+            providers: [...providers, provider].sort((a, b) =>
+              a.id.localeCompare(b.id)
+            ),
+          }
+        }
+      )
+      void invalidateConfiguration(client, connection, ["models"])
+      return result
+    },
   })
 }
 
@@ -57,8 +91,14 @@ export function setDefaultModelOptions(connection: ServerConnection) {
   return mutationOptions({
     mutationFn: (model: string) =>
       connection.call("config/setDefaultModel", { model }),
-    onSuccess: (_result, _variables, _onMutateResult, context) =>
-      invalidateConfiguration(context.client, connection, providerSegments),
+    onSuccess: async (_result, model, _onMutateResult, { client }) => {
+      await cacheSavedSettings<ListProvidersResult>(
+        client,
+        providerListOptions(connection).queryKey,
+        (previous) => previous && { ...previous, default_model: model }
+      )
+      void invalidateConfiguration(client, connection, ["models"])
+    },
   })
 }
 

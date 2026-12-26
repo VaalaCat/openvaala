@@ -10,11 +10,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/VaalaCat/mygo-kit"
+	"github.com/VaalaCat/mygo"
+	kit "github.com/VaalaCat/mygo-kit"
+	"github.com/VaalaCat/mygo/plugins/camera"
+	"github.com/VaalaCat/mygo/plugins/permissionflow"
 	"github.com/VaalaCat/mygo/style"
 	"github.com/VaalaCat/mygo/ui"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
-	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 	"github.com/VaalaCat/openvaala/pkg/worldprotocol"
 )
 
@@ -22,6 +25,8 @@ const serverTestTimeout = 10 * time.Second
 
 // applyStartTarget 把命令行 --url 或 config.yaml 的 client.url 解析成启动远端目标。
 func (d *Desktop) applyStartTarget() {
+	// 1. 先解析启动档案，再核对每条本机授权保存时的地址。
+	defer d.clearMismatchedThisComputerLinks()
 	// 1. 启动参数没有指定远端地址时直接走偏好或本机默认。
 	if strings.TrimSpace(d.opt.StartTarget.URL) == "" {
 		return
@@ -61,49 +66,60 @@ func (d *Desktop) applyStartTarget() {
 	d.defaultRemote = target
 }
 
-// serverMenuView 用单行条目切换服务器，方向键在条目间移动。
-func (d *Desktop) serverMenuView(trigger ui.Element) {
-	// 1. 打开菜单并绘制服务器档案和管理入口。
-	open := ui.NewSignal(d.serverMenuOpen)
-	ui.Watch(open.Get, func(value, _ bool) {
-		if value != d.serverMenuOpen {
-			d.serverMenuOpen = value
-			d.dialogsChanged.Notify()
-		}
-	})
-	serverMenuPopover(trigger, open, 160, func(highlight *ui.Signal[ui.Element]) {
-		var selectedRow ui.Element
-		for _, profile := range d.getServerProfiles() {
-			selected := profile.ID == d.profileID
-			row := d.serverRowView(&profile, selected, highlight).Role(ui.RoleMenuItemRadio)
-			if selected {
-				selectedRow = row
-			}
-			row.OnClick(func() {
-				open.Set(false)
-				d.connectToServer(profile.ID, selected)
-			})
-		}
-		kit.MenuSeparator()
-		kit.ListRow(kit.ListRowOpt{PopoverHighlight: highlight, Title: d.t("server.manage.ellipsis")}).Role(ui.RoleMenuItem).OnClick(func() {
-			open.Set(false)
-			d.openServersDialog()
-		})
-		selectedRow.AutoFocus().ScrollIntoView(ui.ScrollIntoViewOptions{})
-	})
-}
-
 // serverMenuPopover 按触发器两侧的窗口空间限制菜单高度，条目在面板内滚动。
-func serverMenuPopover(trigger ui.Element, open *ui.Signal[bool], minWidth float32, content func(*ui.Signal[ui.Element])) {
+func (d *Desktop) serverMenuPopover(trigger ui.Element, open *ui.Signal[bool]) {
+	// 1. 绑定菜单触发器和滚动容器。
 	show := func() { open.Set(true) }
 	trigger.Expanded(open.Get).OnClick(func() { open.Set(!open.Peek()) }).OnShortcut(0, ui.KeyDown, show).OnShortcut(0, ui.KeyUp, show)
 	kit.Popover(trigger, open, func(panel ui.Element, highlight *ui.Signal[ui.Element]) {
 		height := ui.Current().Size().Get().Height
 		anchor := trigger.Bounds()
-		gap := kit.GetTheme().Space(1)
+		t := kit.GetTheme()
+		gap := t.Space(1)
 		maxHeight := max(0, max(anchor.Y, height-anchor.Y-anchor.H)-2*gap)
-		panel.Role(ui.RoleMenu).FocusGroup(ui.Vertical).Style(style.MinWidth(minWidth), style.MaxHeight(maxHeight))
-		ui.ScrollView().Key("server-menu-scroll").Style(style.Gap(0), style.Shrink(1), style.MinHeight(0)).Children(func() { content(highlight) })
+		panel.Role(ui.RoleMenu).FocusGroup(ui.Vertical).Style(style.MinWidth(t.Space(40)), style.MaxHeight(maxHeight))
+		ui.ScrollView().Key("server-menu-scroll").Style(style.Gap(0), style.Shrink(1), style.MinHeight(0)).Children(func() { d.serverMenuContent(open, highlight) })
+	})
+}
+
+// serverMenuContent 显示前台连接状态、可用档案和管理入口。
+func (d *Desktop) serverMenuContent(open *ui.Signal[bool], highlight *ui.Signal[ui.Element]) {
+	// 1. 当前连接异常时，在列表顶部显示原文及操作。
+	ui.Dynamic(func() {
+		d.connectionChanged.Get()
+		server := d.serverConnection
+		if !server.isDisconnected() {
+			return
+		}
+		err := server.connectionError
+		c := ui.Current()
+		kit.SheetSection(d.getConnectionMessage(server))
+		if err != nil {
+			kit.FieldMessage(kit.MessageError, err.Error())
+			kit.SheetItem(kit.ListRowOpt{Title: d.t("connection.copyError"), Icon: kit.IconCopy, PopoverHighlight: highlight}).Role(ui.RoleMenuItem).Key("copy-connection-error").OnClick(func() { c.WriteClipboard(err.Error()) })
+		}
+		kit.SheetItem(kit.ListRowOpt{Title: d.t("retry"), Icon: kit.IconRefresh, PopoverHighlight: highlight}).Role(ui.RoleMenuItem).Disabled(server.connecting).OnClick(func() { d.connect(server) })
+		if server.profileID != localServerID {
+			kit.SheetItem(kit.ListRowOpt{Title: d.t("server.switch.local"), PopoverHighlight: highlight}).Role(ui.RoleMenuItem).Key("switch-local").OnClick(func() { open.Set(false); d.switchServer(localServerID) })
+		}
+		kit.SheetSeparator()
+	})
+	// 2. 选中连接档案或打开管理页。
+	for _, profile := range d.getServerProfiles() {
+		selected := profile.ID == d.profileID
+		row := d.serverRowView(&profile, selected, highlight).Role(ui.RoleMenuItemRadio)
+		if selected && !d.serverConnection.isDisconnected() {
+			row.AutoFocus().ScrollIntoView(ui.ScrollIntoViewOptions{})
+		}
+		row.OnClick(func() {
+			open.Set(false)
+			d.connectToServer(profile.ID, selected)
+		})
+	}
+	kit.MenuSeparator()
+	kit.SheetItem(kit.ListRowOpt{PopoverHighlight: highlight, Title: d.t("server.manage.ellipsis")}).Role(ui.RoleMenuItem).OnClick(func() {
+		open.Set(false)
+		d.openServersDialog()
 	})
 }
 
@@ -183,10 +199,11 @@ func (d *Desktop) serverRowView(server *remoteServer, selected bool, highlight *
 					ui.Icon(icon).Style(style.Width(kit.IconSizeLarge), style.Height(kit.IconSizeLarge), style.TextColor(t.Colors.TextSecondary))
 				}
 			})
+			checkSize := t.RowIcons().Leading
 			if selected {
-				ui.Icon(kit.IconCheck).Style(style.Width(kit.IconSizeDefault), style.Height(kit.IconSizeDefault), style.NoShrink(true), style.TextColor(t.Colors.TextSecondary))
+				ui.Icon(kit.IconCheck).Style(style.Width(checkSize), style.Height(checkSize), style.NoShrink(true), style.TextColor(t.Colors.TextSecondary))
 			} else {
-				ui.Box().Style(style.Width(kit.IconSizeDefault), style.Height(kit.IconSizeDefault), style.NoShrink(true))
+				ui.Box().Style(style.Width(checkSize), style.Height(checkSize), style.NoShrink(true))
 			}
 		})
 		kit.Tooltip(row, strings.Join(tip, "\n"))
@@ -204,7 +221,7 @@ func (d *Desktop) serverRowView(server *remoteServer, selected bool, highlight *
 }
 
 // formatWorldConnectionRoute 显示实际直连地址，或中继实例及不同的入口。
-func (d *Desktop) formatWorldConnectionRoute(route world.PeerRoute) string {
+func (d *Desktop) formatWorldConnectionRoute(route worldpeer.PeerRoute) string {
 	// 1. 只显示主机和端口；实例与入口相同时只展示一次。
 	if route.URL == "" {
 		return ""
@@ -375,15 +392,21 @@ func (d *Desktop) serverFormView(edited *ui.Signal[struct{}]) {
 	t := kit.GetTheme()
 	// 1. 名称、连接地址与访问令牌。
 	address, name, token := ui.NewSignal(d.serverForm.URL), ui.NewSignal(d.serverForm.Name), ui.NewSignal(d.serverForm.Token)
+	refresh := func() {
+		address.Set(d.serverForm.URL)
+		name.Set(d.serverForm.Name)
+		token.Set(d.serverForm.Token)
+		edited.Notify()
+	}
+	if d.isTouchPlatform() && d.serverForm.EditingID == "" {
+		d.serverQRScanner(refresh, permissionflow.Request)
+	}
 	kit.Field(kit.FieldOpt{Label: d.t("server.address")}, func() ui.Element {
-		return kit.TextInputWith(address, kit.InputOpt{Placeholder: d.t("server.address.placeholder")}).OnChange(func() {
+		return kit.TextInputWith(address, kit.InputOpt{Role: kit.InputRoleField, Placeholder: d.t("server.address.placeholder"), DynamicInvalid: func() bool { edited.Get(); return d.serverForm.URLError != "" }}).OnChange(func() {
 			d.serverForm.URL = address.Peek()
 			d.handleServerAddressChanged()
-			address.Set(d.serverForm.URL)
-			name.Set(d.serverForm.Name)
-			token.Set(d.serverForm.Token)
-			edited.Notify()
-		}).Style(style.Width(style.Fill)).Invalid(func() bool { edited.Get(); return d.serverForm.URLError != "" })
+			refresh()
+		}).Style(style.Width(style.Fill))
 	})
 	ui.Dynamic(func() {
 		edited.Get()
@@ -435,9 +458,123 @@ func (d *Desktop) serverFormView(edited *ui.Signal[struct{}]) {
 	})
 }
 
+// serverQRScanner 打开相机扫描服务器链接，回填后仍由用户保存。
+func (d *Desktop) serverQRScanner(refresh func(), requestPermission func(context.Context, permissionflow.Permission) (permissionflow.Status, error)) {
+	// 1. 申请权限，再挂载当前扫码会话的相机。
+	open := ui.NewSignal(false)
+	status := ui.NewSignal("")
+	permitted := ui.NewSignal(false)
+	var cancel context.CancelFunc
+	var preview *camera.Camera
+	stop := func() {
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+		if preview != nil {
+			preview.Destroy()
+			preview = nil
+		}
+	}
+	ui.OnCleanup(stop)
+	ui.Watch(open.Get, func(visible, _ bool) {
+		if !visible {
+			stop()
+		}
+	})
+	kit.Button(d.t("server.scan")).OnClick(func() {
+		stop()
+		status.Set("")
+		permitted.Set(false)
+		open.Set(true)
+		ctx, cancelRequest := context.WithCancel(d.ctx)
+		cancel = cancelRequest
+		d.tasks.Go(func() {
+			permission, err := requestPermission(ctx, permissionflow.Camera)
+			d.window.Update(func() {
+				if ctx.Err() != nil || !open.Peek() {
+					return
+				}
+				if err != nil || permission != permissionflow.Granted {
+					status.Set(d.t("server.scan.permission"))
+					return
+				}
+				permitted.Set(true)
+			})
+		})
+	})
+	// 2. 扫码或权限错误只影响弹窗，地址栏仍可手动填写或粘贴。
+	kit.Dialog(open, d.t("server.scan"), func() {
+		ui.Show(func() bool { return open.Get() && permitted.Get() }, func() {
+			window, ok := d.window.(*mygo.Window)
+			if !ok {
+				status.Set(d.t("server.scan.unavailable"))
+				return
+			}
+			cam, err := camera.New(window, camera.Options{OnCode: func(code camera.Code) {
+				if !open.Peek() || preview == nil {
+					return
+				}
+				if !d.applyServerQRCode(code.Text) {
+					status.Set(d.t("server.scan.invalid"))
+					return
+				}
+				stop()
+				open.Set(false)
+				refresh()
+			}})
+			if err != nil {
+				status.Set(d.t("server.scan.unavailable"))
+				return
+			}
+			preview = cam
+			t := kit.GetTheme()
+			ui.WebView(cam).Style(style.Width(style.Fill), style.Height(t.Space(52)))
+		})
+		ui.DynamicOn(status.Get, func(message string) {
+			if message != "" {
+				kit.FieldMessage(kit.MessageError, message)
+			} else {
+				kit.FieldMessage(kit.MessageDescription, d.t("server.scan.hint"))
+			}
+		})
+	}, kit.DialogOpt{FooterStart: func() {
+		kit.Button(d.t("server.scan.manual")).OnClick(func() { stop(); open.Set(false) })
+	}})
+}
+
+// applyServerQRCode 将有效二维码写入表单，非法内容不覆盖现有输入。
+func (d *Desktop) applyServerQRCode(text string) bool {
+	// 1. 扫码只接受 WebSocket 地址，或有 OpenVaala 路径、令牌或 World 目标的网页链接。
+	text = strings.TrimSpace(text)
+	address, err := url.Parse(text)
+	if err != nil || address.Hostname() == "" {
+		return false
+	}
+	switch address.Scheme {
+	case "ws", "wss":
+	case "http", "https":
+		path, fragment := address.EscapedPath(), address.EscapedFragment()
+		fragmentQuery, _ := url.ParseQuery(fragment)
+		if path != "/web/v1" && !strings.HasPrefix(path, "/web/v1/") && !strings.HasPrefix(fragment, "world=") && !fragmentQuery.Has("token") && !address.Query().Has("token") {
+			return false
+		}
+	default:
+		return false
+	}
+	// 2. 沿用地址栏的地址、令牌和名称解析。
+	if _, err := parseRemoteServerInput(text, ""); err != nil {
+		return false
+	}
+	d.serverForm.URL = text
+	d.handleServerAddressChanged()
+	return true
+}
+
 // serverFormActions 测试与保存操作固定在表单下方。
 func (d *Desktop) serverFormActions(edited *ui.Signal[struct{}]) {
-	ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(kit.GetTheme().Space(2))).Children(func() {
+	// 1. 按页脚可用宽度排列测试、返回和保存操作。
+	ui.Row().Style(style.Width(style.Fill), style.MinWidth(0), style.Shrink(1), style.Wrap(true), style.Align(style.Center), style.Gap(kit.GetTheme().Space(2))).Children(func() {
 		disabled := func() bool {
 			edited.Get()
 			d.dialogsChanged.Get()
@@ -450,7 +587,6 @@ func (d *Desktop) serverFormActions(edited *ui.Signal[struct{}]) {
 			}
 			kit.Button(d.t("server.test")).Disabled(disabled).OnClick(func() { d.startServerConnectionTest(); d.dialogsChanged.Notify() })
 		})
-		ui.Spacer()
 		kit.Button(d.t("server.back")).OnClick(func() { d.cancelServerTest(); d.serverFormOpen = false; d.dialogsChanged.Notify() })
 		kit.Button(d.t("server.save.only")).Disabled(disabled).OnClick(func() { d.saveServerForm(false); d.dialogsChanged.Notify() })
 		kit.PrimaryButton(d.t("server.save.and.switch")).Disabled(disabled).OnClick(func() { d.saveServerForm(true); d.dialogsChanged.Notify() })
@@ -498,6 +634,8 @@ func (d *Desktop) saveServerForm(switchNow bool) {
 	if index >= 0 {
 		if saved := d.preferences.RemoteServers[index]; saved.URL == server.URL {
 			server.NodeAddr = saved.NodeAddr
+		} else {
+			d.forgetThisComputer(id)
 		}
 		d.preferences.RemoteServers[index] = server
 	} else {
@@ -524,6 +662,7 @@ func (d *Desktop) deleteRemoteServer(id string) {
 		return
 	}
 	removed := d.preferences.RemoteServers[index]
+	d.forgetThisComputer(id)
 	d.preferences.RemoteServers = slices.Delete(d.preferences.RemoteServers, index, index+1)
 	d.preferences.HiddenServers = slices.DeleteFunc(d.preferences.HiddenServers, func(hidden string) bool { return hidden == id })
 	if profiles := d.getServerProfiles(); !slices.ContainsFunc(profiles, func(profile remoteServer) bool { return !slices.Contains(d.preferences.HiddenServers, profile.ID) }) {
@@ -769,46 +908,57 @@ func (d *Desktop) sidebarDisplayItems(archiveAction string) []kit.MenuItem {
 		}})
 	}
 	// 2. 保留至少一个勾选档案；右侧不受隐藏影响。
-	profiles := d.getServerProfiles()
-	visible := func() int {
-		d.sidebarChanged.Get()
-		n := 0
-		for _, p := range profiles {
-			if !slices.Contains(d.preferences.HiddenServers, p.ID) {
-				n++
+	visible := func(profiles []remoteServer) int {
+		count := 0
+		for _, profile := range profiles {
+			if !slices.Contains(d.preferences.HiddenServers, profile.ID) {
+				count++
 			}
 		}
-		return n
+		return count
 	}
 	servers := kit.MenuItem{Title: d.t("sidebar.servers"), State: func() kit.MenuItemState {
-		return kit.MenuItemState{Value: fmt.Sprintf("%d / %d", visible(), len(profiles))}
+		d.sidebarChanged.Get()
+		profiles := d.getServerProfiles()
+		return kit.MenuItemState{Value: fmt.Sprintf("%d / %d", visible(profiles), len(profiles))}
 	}}
-	for _, profile := range profiles {
-		name, _ := getServerDisplay(profile)
-		if server := d.serverConnections[profile.ID]; server != nil {
-			name = d.getServerProfileName(server)
-		}
-		servers.Children = append(servers.Children, kit.MenuItem{Title: name, KeepOpen: true, State: func() kit.MenuItemState {
-			d.sidebarChanged.Get()
-			d.connectionChanged.Get()
+	servers.Children = []kit.MenuItem{{Rows: func() []kit.MenuItem {
+		d.sidebarChanged.Get()
+		profiles := d.getServerProfiles()
+		lastVisible := visible(profiles) == 1
+		rows := make([]kit.MenuItem, 0, len(profiles))
+		for _, profile := range profiles {
+			name, _ := getServerDisplay(profile)
+			if server := d.serverConnections[profile.ID]; server != nil {
+				name = d.getServerProfileName(server)
+			}
 			checked := !slices.Contains(d.preferences.HiddenServers, profile.ID)
-			state := kit.MenuItemState{Checked: checked, Disabled: checked && visible() == 1, Value: d.getSidebarServerStatus(profile)}
-			if state.Disabled && state.Value == "" {
-				state.Description = d.t("server.keepOne")
+			disabled := checked && lastVisible
+			var tooltip, description string
+			if disabled {
+				if d.isTouchPlatform() {
+					description = d.t("server.keepOne")
+				} else {
+					tooltip = d.t("server.keepOne")
+				}
 			}
-			return state
-		}, OnSelect: func() {
-			if !slices.Contains(d.preferences.HiddenServers, profile.ID) {
-				d.preferences.HiddenServers = append(d.preferences.HiddenServers, profile.ID)
-			} else {
-				d.preferences.HiddenServers = slices.DeleteFunc(d.preferences.HiddenServers, func(id string) bool { return id == profile.ID })
-			}
-			d.updateServerConnections()
-			d.scheduleSidebarPages(false, nil, nil)
-			d.savePreferencesWithToast()
-			d.sidebarChanged.Notify()
-		}})
-	}
+			rows = append(rows, kit.MenuItem{Title: name, Tooltip: tooltip, KeepOpen: true, State: func() kit.MenuItemState {
+				d.connectionChanged.Get()
+				return kit.MenuItemState{Checked: checked, Disabled: disabled, Value: d.getSidebarServerStatus(profile), Description: description}
+			}, OnSelect: func() {
+				if checked {
+					d.preferences.HiddenServers = append(d.preferences.HiddenServers, profile.ID)
+				} else {
+					d.preferences.HiddenServers = slices.DeleteFunc(d.preferences.HiddenServers, func(id string) bool { return id == profile.ID })
+				}
+				d.updateServerConnections()
+				d.scheduleSidebarPages(false, nil, nil)
+				d.savePreferencesWithToast()
+				d.sidebarChanged.Notify()
+			}})
+		}
+		return rows
+	}}}
 	return []kit.MenuItem{views, sources, servers, {Title: d.t("sidebar.order.reset"), KeepOpen: true, State: func() kit.MenuItemState {
 		d.sidebarChanged.Get()
 		return kit.MenuItemState{Disabled: len(d.preferences.ProjectManualOrder) == 0}

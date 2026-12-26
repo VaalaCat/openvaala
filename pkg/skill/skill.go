@@ -8,12 +8,13 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"path/filepath"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/VaalaCat/openvaala/docs"
+	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
 	"gopkg.in/yaml.v3"
@@ -68,7 +69,11 @@ func LoadSkills(ctx context.Context, directories []SkillDirectory) ([]*Skill, er
 	// 1. 按优先级依次扫描各工作区目录；目录不存在时跳过，严格目录读取失败时返回错误，其余失败记日志。
 	skillsByName := make(map[string]*Skill)
 	for _, directory := range directories {
-		directory.Path = filepath.Clean(directory.Path)
+		directory.Path = workspace.GetWorkspaceAbsolutePath(directory.Workspace, directory.Workspace.GetRootDirectory(), directory.Path)
+		baseName := path.Base
+		if directory.Workspace.GetPathStyle() == defs.PathStyleWindows {
+			baseName = func(p string) string { return path.Base(strings.ReplaceAll(p, `\`, "/")) }
+		}
 		pendingDirectories := []string{directory.Path}
 		for len(pendingDirectories) > 0 {
 			directoryPath := pendingDirectories[0]
@@ -87,8 +92,8 @@ func LoadSkills(ctx context.Context, directories []SkillDirectory) ([]*Skill, er
 			}
 			// 2. 包含 SKILL.md 时读取该技能，附属目录不再扫描；同名项保留先加载的结果。
 			if slices.ContainsFunc(entries, func(entry *workspace.DirectoryEntry) bool { return entry.Name == "SKILL.md" }) {
-				skillPath := filepath.Join(directoryPath, "SKILL.md")
-				loaded, err := readSkill(ctx, directory, skillPath, filepath.Base(directoryPath))
+				skillPath := workspace.GetWorkspaceAbsolutePath(directory.Workspace, directoryPath, "SKILL.md")
+				loaded, err := readSkill(ctx, directory, skillPath, baseName(directoryPath))
 				if err != nil {
 					if directory.Strict {
 						return nil, fmt.Errorf("skill %s: %w", skillPath, err)
@@ -109,7 +114,7 @@ func LoadSkills(ctx context.Context, directories []SkillDirectory) ([]*Skill, er
 				}
 			}
 			for _, entry := range entries {
-				entryPath := filepath.Join(directoryPath, entry.Name)
+				entryPath := workspace.GetWorkspaceAbsolutePath(directory.Workspace, directoryPath, entry.Name)
 				if entry.IsFile {
 					continue
 				}
@@ -196,17 +201,17 @@ func (s *Skill) GetFileContent(ctx context.Context, file string) (string, error)
 	if file == "" {
 		return s.GetContent(ctx)
 	}
-	relative, err := filepath.Localize(file)
-	if err != nil || relative == "." || strings.Contains(file, "\\") {
+	if !fs.ValidPath(file) || file == "." || strings.Contains(file, "\\") ||
+		(s.workspace != nil && s.workspace.GetPathStyle() == defs.PathStyleWindows && !workspace.IsLocalWindowsPath(file)) {
 		return "", fmt.Errorf("invalid skill file path %q", file)
 	}
 	if s.embeddedContent != "" {
 		data, err := docs.Files.ReadFile(file)
 		return string(data), err
 	}
-	path := filepath.Dir(s.Path)
+	path := workspace.GetWorkspaceParentPath(s.workspace, s.Path)
 	for _, part := range strings.Split(file, "/") {
-		path = filepath.Join(path, part)
+		path = workspace.GetWorkspaceAbsolutePath(s.workspace, path, part)
 		info, err := s.workspace.GetMetadata(ctx, path, false)
 		if err != nil {
 			return "", err

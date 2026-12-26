@@ -7,7 +7,7 @@ import { LatticeLoader } from "@/components/base/lattice-loader"
 import { WorldSendError } from "./message-bubble"
 import { useServerConnection } from "@/components/server-connection-provider"
 import { Button } from "@/components/ui/button"
-import { Checkbox } from "@/components/ui/checkbox"
+import { Checkbox } from "@/components/base/checkbox"
 import {
   Dialog,
   DialogContent,

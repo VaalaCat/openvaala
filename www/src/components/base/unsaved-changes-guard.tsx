@@ -1,4 +1,4 @@
-import { useBlocker, useBeforeUnload } from "react-router"
+import { useBlocker, useBeforeUnload, type Location } from "react-router"
 import { useTranslation } from "react-i18next"
 import {
   AlertDialog,
@@ -10,11 +10,19 @@ import {
 import { Button } from "@/components/ui/button"
 
 // 有未保存的修改时拦住离开：换页面先确认，刷新或关闭标签页由浏览器提示；只改查询参数（页签、筛选）不算离开
-export function UnsavedChangesGuard({ dirty }: { dirty: boolean }) {
+export function UnsavedChangesGuard({
+  dirty,
+  isLeaving,
+}: {
+  dirty: boolean
+  isLeaving?: (nextLocation: Location) => boolean
+}) {
   const { t } = useTranslation()
   const blocker = useBlocker(
     ({ currentLocation, nextLocation }) =>
-      dirty && currentLocation.pathname !== nextLocation.pathname
+      dirty &&
+      (isLeaving?.(nextLocation) ??
+        currentLocation.pathname !== nextLocation.pathname)
   )
   useBeforeUnload((event) => {
     if (dirty) {

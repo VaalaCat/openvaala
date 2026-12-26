@@ -422,6 +422,34 @@ func getMessageText(message *defs.Message) string {
 	return text.String()
 }
 
+// isModelReply Item 是否为带 Turn 和模型调用 ID 的助手回复？
+func isModelReply(item *defs.Item) bool {
+	// 1. 检查消息来源和两个 ID。
+	return item.Kind == defs.ItemMessage && item.Message != nil && item.Message.From != nil &&
+		item.Message.From.Kind == defs.IdentityAgent && item.TurnID != "" && item.ModelCallID != ""
+}
+
+// isReasoningTextEmpty 推理的摘要和正文是否都没有可见文本？
+func isReasoningTextEmpty(reasoning *defs.Reasoning) bool {
+	// 1. 分别拼接摘要和正文并去掉首尾空白。
+	return strings.TrimSpace(strings.Join(reasoning.Summary, "")) == "" &&
+		strings.TrimSpace(strings.Join(reasoning.Content, "")) == ""
+}
+
+// isEmptyEncryptedReasoning Item 是否为已结束、无可见文本的加密推理？
+func isEmptyEncryptedReasoning(item *defs.Item) bool {
+	// 1. 检查结束状态、调用 ID、加密内容和可见文字。
+	return isReasoningFinished(item) && item.ModelCallID != "" &&
+		strings.TrimSpace(item.Reasoning.Encrypted) != "" && isReasoningTextEmpty(item.Reasoning)
+}
+
+// isReasoningFinished 推理 Item 是否已完成或中断？
+func isReasoningFinished(item *defs.Item) bool {
+	// 1. 检查推理种类和结束状态。
+	return item.Kind == defs.ItemReasoning && item.Reasoning != nil &&
+		(item.Reasoning.Status == defs.ReasoningCompleted || item.Reasoning.Status == defs.ReasoningInterrupted)
+}
+
 // isStreamingReply Item 是否是回复或推理？
 func isStreamingReply(item *defs.Item) bool {
 	// 1. 检查非空 Item 的类型。

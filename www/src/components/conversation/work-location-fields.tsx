@@ -6,7 +6,6 @@ import {
 } from "@/components/ui/tooltip"
 import { OverflowTooltip } from "@/components/base/overflow-tooltip"
 import { useId, useRef, useState, type ReactNode } from "react"
-import { useQuery } from "@tanstack/react-query"
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -17,7 +16,6 @@ import {
 import { useTranslation } from "react-i18next"
 import { RequestError } from "@/components/base/request-error"
 import { Skeleton } from "@/components/ui/skeleton"
-import { useServerConnection } from "@/components/server-connection-provider"
 import { Button } from "@/components/ui/button"
 import {
   Combobox,
@@ -52,35 +50,18 @@ import {
   InputGroupInput,
 } from "@/components/ui/input-group"
 import { LatticeLoader } from "@/components/base/lattice-loader"
+import { EnvdStatusLabel } from "@/components/settings/envd-status-label"
 import { useIsDesktop } from "@/hooks/use-is-desktop"
-import type { WorkLocation } from "@/hooks/use-work-location"
+import {
+  getWorkDirectoryError,
+  useWorkDirectoryChoices,
+  type DirectoryChoice,
+  type WorkLocation,
+} from "@/hooks/use-work-location"
 import type { ExecutorDetails } from "@/lib/api/protocol.gen"
-import { recentConversationsOptions } from "@/lib/query/conversation"
-import {
-  getDirectorySearch,
-  workspaceDirectoriesOptions,
-} from "@/lib/query/executor"
-import {
-  getRpcErrorDetail,
-  getRpcErrorMessage,
-  shouldShowLoadError,
-} from "@/lib/rpc-error"
+import { getDirectoryCompletion } from "@/lib/query/executor"
+import { shouldShowLoadError } from "@/lib/rpc-error"
 import { cn } from "@/lib/utils"
-import { getRecentDirectories, recentDirectoryLimit } from "@/lib/work-location"
-
-// 目录下拉里最近用过的一项，值是绝对路径
-interface RecentDirectoryChoice {
-  kind: "recent"
-  directory: string
-}
-
-// 目录下拉里当前层的一个子目录，值是目录名
-interface SubdirectoryChoice {
-  kind: "subdirectory"
-  name: string
-}
-
-type DirectoryChoice = RecentDirectoryChoice | SubdirectoryChoice
 
 // 新对话和对话设置共用 Executor 选择、可手填的目录和目录候选。
 export function WorkLocationFields({
@@ -98,12 +79,7 @@ export function WorkLocationFields({
 }) {
   const { t } = useTranslation()
   const directoryErrorID = useId()
-  const directoryErrorDetail = getRpcErrorDetail(location.directoryError)
-  const directoryErrorText = !location.directoryError
-    ? undefined
-    : directoryErrorDetail
-      ? t("workLocation.directoryInvalid", { detail: directoryErrorDetail })
-      : getRpcErrorMessage(location.directoryError, t)
+  const directoryErrorText = getWorkDirectoryError(location.directoryError, t)
 
   // 1. 手机抽屉纵向排列字段；原横排布局保持不变。
   const executorPicker = executors.length > 0 && (
@@ -161,7 +137,7 @@ export function WorkLocationFields({
           <Button
             type="button"
             variant="outline"
-            className="h-8 w-full justify-between rounded-none text-ui selection-value"
+            className="selection-value h-8 w-full justify-between rounded-none text-ui"
             aria-label={t("workLocation.title")}
             aria-invalid={!!directoryErrorText}
             aria-describedby={directoryErrorText ? directoryErrorID : undefined}
@@ -234,19 +210,17 @@ export function WorkLocationFields({
 }
 
 // Executor 选项共用名称、说明和目录展示。
-export function ExecutorOptionDetails({
-  executor,
-  directory = executor.workspace_directory,
-}: {
-  executor: ExecutorDetails
-  directory?: string
-}) {
+function ExecutorOptionDetails({ executor }: { executor: ExecutorDetails }) {
+  const directory = executor.workspace_directory
   // 1. 名称和目录单行省略，说明最多显示两行。
   return (
     <span className="flex min-w-0 flex-1 flex-col gap-1 text-left text-table">
-      <OverflowTooltip render={<span className="truncate" />}>
-        {executor.id}
-      </OverflowTooltip>
+      <span className="flex min-w-0 items-center gap-2">
+        <OverflowTooltip render={<span className="min-w-0 truncate" />}>
+          {executor.id}
+        </OverflowTooltip>
+        {executor.status === "offline" && <EnvdStatusLabel status="offline" />}
+      </span>
       {executor.description && (
         <span className="line-clamp-2 text-caption wrap-anywhere whitespace-normal color-muted">
           {executor.description}
@@ -281,7 +255,10 @@ function ExecutorPicker({
   const [open, setOpen] = useState(false)
   const [search, setSearch] = useState("")
   // memory 只能当可用的 Executor，不能当默认 Executor
-  const choices = executors.filter((executor) => executor.kind !== "memory")
+  const choices = executors.filter(
+    (executor) =>
+      executor.kind !== "memory" && executor.status !== "never_connected"
+  )
   const filtered = choices.filter((executor) =>
     [executor.id, executor.description, executor.workspace_directory]
       .join(" ")
@@ -312,7 +289,7 @@ function ExecutorPicker({
             <Button
               type="button"
               variant="outline"
-              className="max-w-48 min-w-0 text-ui selection-value"
+              className="selection-value max-w-48 min-w-0 text-ui"
               aria-label={t("workLocation.executor")}
             />
           }
@@ -361,7 +338,7 @@ function ExecutorPicker({
                   key={executor.id}
                   type="button"
                   variant="ghost"
-                  className="h-auto min-h-8 w-full min-w-0 justify-start px-2 py-2 text-table selection-value"
+                  className="selection-value h-auto min-h-8 w-full min-w-0 justify-start px-2 py-2 text-table"
                   aria-pressed={executor.id === location.executorID}
                   onClick={() => {
                     location.chooseExecutor(executor.id)
@@ -437,10 +414,7 @@ function ExecutorPicker({
         </ComboboxEmpty>
         <ComboboxList className="p-1">
           {(executor: ExecutorDetails) => (
-            <ComboboxItem
-              key={executor.id}
-              value={executor}
-            >
+            <ComboboxItem key={executor.id} value={executor}>
               <ExecutorOptionDetails executor={executor} />
             </ComboboxItem>
           )}
@@ -464,43 +438,11 @@ function DirectoryField({
 }) {
   // 1. 以已保存目录为起点查询一个层级，不保留第二份目录缓存。
   const { t } = useTranslation()
-  const connection = useServerConnection()
   const id = useId()
   const input = useRef<HTMLInputElement>(null)
   const [open, setOpen] = useState(false)
-  const { directory, keyword } = getDirectorySearch(location.directory)
-  const directories = useQuery({
-    ...workspaceDirectoriesOptions(connection, {
-      executor_id: location.executorID!,
-      directory,
-      base_directory: location.baseDirectory,
-    }),
-    enabled: (query) =>
-      open &&
-      (query.state.status !== "error" ||
-        !shouldShowLoadError(query.state.error)),
-  })
-  const subdirectoryChoices = (directories.data?.directories ?? [])
-    .filter((name) => name.startsWith(keyword))
-    .map((name): SubdirectoryChoice => ({ kind: "subdirectory", name }))
-  // 2. 最近对话读不到时不显示「最近用过」；用户打过字后才按输入前缀过滤，预填值和点选的值显示全部。
-  const recentConversations = useQuery(recentConversationsOptions(connection))
-  const recentChoices = getRecentDirectories(
-    (recentConversations.data?.conversations ?? []).map(
-      (entry) => entry.conversation
-    ),
-    location.executorID!,
-    recentDirectoryLimit
-  )
-    .filter(
-      (recentDirectory) =>
-        !location.isDirectoryTyped ||
-        recentDirectory.startsWith(location.directory.trim())
-    )
-    .map((recentDirectory): RecentDirectoryChoice => ({
-      kind: "recent",
-      directory: recentDirectory,
-    }))
+  const { directories, recentChoices, subdirectoryChoices } =
+    useWorkDirectoryChoices(location, open)
 
   // 3. 点最近用过的目录直接填入并关闭，点子目录进入下一层；候选失败仍保留输入和局部重试。
   return (
@@ -540,10 +482,7 @@ function DirectoryField({
           }
           if (directories.data)
             location.setDirectory(
-              directories.data.directory.replace(/\/$/, "") +
-                "/" +
-                choice.name +
-                "/"
+              getDirectoryCompletion(directories.data.directory, choice.name)
             )
         }}
       >
@@ -629,10 +568,7 @@ function DirectoryField({
                   {t("workLocation.recentDirectories")}
                 </ComboboxLabel>
                 {recentChoices.map((choice) => (
-                  <ComboboxItem
-                    key={choice.directory}
-                    value={choice}
-                  >
+                  <ComboboxItem key={choice.directory} value={choice}>
                     <OverflowTooltip
                       render={<span className="min-w-0 truncate" />}
                     >
@@ -647,10 +583,7 @@ function DirectoryField({
             )}
             <ComboboxGroup>
               {subdirectoryChoices.map((choice) => (
-                <ComboboxItem
-                  key={choice.name}
-                  value={choice}
-                >
+                <ComboboxItem key={choice.name} value={choice}>
                   <OverflowTooltip
                     render={<span className="min-w-0 truncate" />}
                   >

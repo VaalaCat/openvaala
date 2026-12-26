@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
-	"github.com/VaalaCat/mygo"
-	"github.com/VaalaCat/openvaala/internal/runtimeclient"
-	"github.com/VaalaCat/openvaala/pkg/world"
 	"net/url"
 	"slices"
 	"strings"
+
+	"github.com/VaalaCat/mygo"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 )
 
 // AppServer 提供给宿主页的档案不包含访问令牌。
@@ -38,14 +38,15 @@ type AppServerInput struct {
 
 // AppBootstrap 是两种界面共用的设置和当前阅读位置。
 type AppBootstrap struct {
-	Platform         string      `json:"platform"`
-	UIMode           UIMode      `json:"uiMode"`
-	Language         string      `json:"language"`
-	Theme            string      `json:"theme"`
-	LinkOpenBehavior string      `json:"linkOpenBehavior"`
-	ActiveServerID   string      `json:"activeServerId"`
-	ActiveConvID     string      `json:"activeConversationId,omitempty"`
-	Servers          []AppServer `json:"servers"`
+	Platform         string           `json:"platform"`
+	UIMode           UIMode           `json:"uiMode"`
+	Language         string           `json:"language"`
+	Theme            string           `json:"theme"`
+	LinkOpenBehavior string           `json:"linkOpenBehavior"`
+	ActiveServerID   string           `json:"activeServerId"`
+	ActiveConvID     string           `json:"activeConversationId,omitempty"`
+	Servers          []AppServer      `json:"servers"`
+	TitleBar         *webViewTitleBar `json:"titleBar,omitempty"`
 }
 
 // AppPreferencePatch 只提交改动的偏好。
@@ -90,6 +91,42 @@ func (b *appBridge) GetBootstrap(ctx context.Context) (AppBootstrap, error) {
 		return AppBootstrap{}, err
 	}
 	return result, nil
+}
+
+// GetThisComputer 返回本机在指定服务器上的连接开关，不返回连接凭据。
+func (b *appBridge) GetThisComputer(ctx context.Context, serverID string) (ThisComputerState, error) {
+	var state ThisComputerState
+	err := b.call(ctx, func() error { state = b.d.getThisComputer(serverID); return nil })
+	return state, err
+}
+
+// ConnectThisComputer 在已选服务器上启用本机连接。
+func (b *appBridge) ConnectThisComputer(ctx context.Context, serverID, executorID string) error {
+	done := make(chan error, 1)
+	if err := b.call(ctx, func() error {
+		b.d.connectThisComputer(ctx, serverID, executorID, func(err error) { done <- err })
+		return nil
+	}); err != nil {
+		return err
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.d.ctx.Done():
+		return b.d.ctx.Err()
+	}
+}
+
+// DisconnectThisComputer 关闭指定服务器上的本机连接。
+func (b *appBridge) DisconnectThisComputer(ctx context.Context, serverID string) error {
+	return b.call(ctx, func() error { return b.d.disconnectThisComputer(serverID) })
+}
+
+// SetThisComputerAutoStart 修改 App 登录时启动的系统设置。
+func (b *appBridge) SetThisComputerAutoStart(ctx context.Context, enabled bool) error {
+	return b.call(ctx, func() error { return b.d.setThisComputerAutoStart(enabled) })
 }
 
 // SaveServers 替换完整的远端档案列表。
@@ -143,7 +180,7 @@ func (b *appBridge) SetActiveConversation(ctx context.Context, serverID, convers
 func (d *Desktop) appBootstrap() AppBootstrap {
 	p := &d.preferences
 	target, _ := d.getActiveServerTarget()
-	state := AppBootstrap{Platform: "desktop", UIMode: p.UIMode, Language: p.Language, Theme: p.Theme, LinkOpenBehavior: p.LinkOpenBehavior, ActiveServerID: target.ID}
+	state := AppBootstrap{Platform: "desktop", UIMode: p.UIMode, Language: p.Language, Theme: p.Theme, LinkOpenBehavior: p.LinkOpenBehavior, ActiveServerID: target.ID, TitleBar: d.webViewTitleBar}
 	if d.isMobile() {
 		state.Platform = "mobile"
 	}
@@ -235,6 +272,11 @@ func (d *Desktop) saveAppServers(active string, servers []AppServerInput) error 
 	if active != localServerID && !seen[active] {
 		return errors.New("unknown active server")
 	}
+	for _, old := range d.preferences.RemoteServers {
+		if !slices.ContainsFunc(profiles, func(profile remoteServer) bool { return profile.ID == old.ID && profile.URL == old.URL }) {
+			d.forgetThisComputer(old.ID)
+		}
+	}
 	d.preferences.RemoteServers = profiles
 	d.preferences.HiddenServers = hidden
 	d.setServerProfile(active)
@@ -295,7 +337,7 @@ func parseAppServer(s AppServerInput, old remoteServer) (remoteServerInput, erro
 	if input.Token == "" {
 
 		if old.Token != "" && old.URL != input.URL {
-			prior, e := world.ParseRemoteAccessURL(old.URL)
+			prior, e := worldpeer.ParseRemoteAccessURL(old.URL)
 			if input.WorldTarget == nil || e != nil || !prior.PublicKey.Equal(input.WorldTarget.PublicKey) {
 				return remoteServerInput{}, errors.New("new address requires credentials")
 			}
@@ -309,7 +351,7 @@ func parseAppServer(s AppServerInput, old remoteServer) (remoteServerInput, erro
 // probeAppServer 使用独立客户端验证认证和初始化。
 func probeAppServer(ctx context.Context, input remoteServerInput) AppServerTestResult {
 	if err := testRemoteServerConnection(ctx, input); err != nil {
-		return AppServerTestResult{AuthError: errors.Is(err, runtimeclient.ErrUnauthorized), Error: err.Error()}
+		return AppServerTestResult{AuthError: errors.Is(err, worldpeer.ErrUnauthorized), Error: err.Error()}
 	}
 	return AppServerTestResult{OK: true}
 }

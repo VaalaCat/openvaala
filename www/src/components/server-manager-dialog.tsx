@@ -1,7 +1,12 @@
 import { useState } from "react"
 import { atom } from "nanostores"
 import { useStore } from "@nanostores/react"
-import { AlertCircleIcon, CheckCircle2Icon, PlusIcon } from "lucide-react"
+import {
+  AlertCircleIcon,
+  CheckCircle2Icon,
+  PlusIcon,
+  ScanLineIcon,
+} from "lucide-react"
 import type { ParseKeys } from "i18next"
 import { useTranslation } from "react-i18next"
 import {
@@ -9,6 +14,7 @@ import {
   useSidebarServerPool,
 } from "@/components/server-connection-provider"
 import { ServerListLabel } from "@/components/server-list-label"
+import { ServerQRScanner } from "@/components/server-qr-scanner"
 import { SecretInput } from "@/components/base/secret-input"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -29,6 +35,7 @@ import {
 import { Input } from "@/components/ui/input"
 import type { ServerConnection } from "@/lib/api/server-connection"
 import { Spinner } from "@/components/ui/spinner"
+import { parseServerQRCode } from "@/lib/server-qr-scanner"
 import {
   $activeServerURL,
   getServerDisplay,
@@ -75,7 +82,7 @@ const serverTestErrorKeys = {
   ParseKeys
 >
 
-// 「管理服务器」单弹窗：在同一弹窗内切换列表视图与新增/编辑表单视图，不叠双层弹窗。
+// 在同一弹窗内管理服务器列表、编辑表单和扫码。
 export function ServerManagerDialog({
   open,
   onOpenChange,
@@ -100,7 +107,7 @@ export function ServerManagerDialog({
   const selectServer = useSelectServer()
   const sidebarServers = useSidebarServerPool()
 
-  const [mode, setMode] = useState(initialMode)
+  const [mode, setMode] = useState<"list" | "form" | "scan">(initialMode)
   const [form, setForm] = useState<FormState>(emptyForm)
   const parsed = parseServerInput(form.url, form.token)
   const worldTarget = parsed.ok ? parsed.worldTarget : undefined
@@ -138,9 +145,11 @@ export function ServerManagerDialog({
     setMode("form")
   }
 
-  function handleAddressChange(rawValue: string) {
+  function handleAddressChange(
+    rawValue: string,
+    next = parseServerInput(rawValue)
+  ) {
     setTestResult(null)
-    const next = parseServerInput(rawValue)
     const sameAddress = parsed.ok && next.ok && parsed.url === next.url
     const token = sameAddress ? form.token : ""
     setForm({
@@ -210,11 +219,23 @@ export function ServerManagerDialog({
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="max-h-[90dvh] overflow-y-auto text-body sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle className="text-section">{title}</DialogTitle>
-        </DialogHeader>
-
-        {mode === "list" ? (
+        {mode !== "scan" && (
+          <DialogHeader>
+            <DialogTitle className="text-section">{title}</DialogTitle>
+          </DialogHeader>
+        )}
+        {open && mode === "scan" ? (
+          <ServerQRScanner
+            onScan={(value) => {
+              const parsed = parseServerQRCode(value)
+              if (!parsed) return false
+              handleAddressChange(value, parsed)
+              setMode("form")
+              return true
+            }}
+            onManualEntry={() => setMode("form")}
+          />
+        ) : mode === "list" ? (
           <>
             <div className="divide-y divide-border border border-border">
               {entries.map((server) => {
@@ -326,19 +347,30 @@ export function ServerManagerDialog({
               </Button>
             </DialogFooter>
           </>
-        ) : (
+        ) : mode === "form" ? (
           <>
             <Field data-invalid={urlError ? true : undefined}>
               <FieldLabel className="text-ui" htmlFor="remote-server-url">
                 {t("connection.servers.addressLabel")}
               </FieldLabel>
-              <Input
-                className="text-ui"
-                id="remote-server-url"
-                value={form.url}
-                placeholder={t("connection.servers.addressPlaceholder")}
-                onChange={(e) => handleAddressChange(e.target.value)}
-              />
+              <div className="flex items-center gap-2">
+                <Input
+                  className="text-ui"
+                  id="remote-server-url"
+                  value={form.url}
+                  placeholder={t("connection.servers.addressPlaceholder")}
+                  onChange={(e) => handleAddressChange(e.target.value)}
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="text-ui"
+                  onClick={() => setMode("scan")}
+                >
+                  <ScanLineIcon data-icon="inline-start" />
+                  {t("connection.servers.scan")}
+                </Button>
+              </div>
               {urlError ? (
                 <FieldError className="text-caption">
                   {t(serverAddressErrorKeys[urlError])}
@@ -442,7 +474,7 @@ export function ServerManagerDialog({
               </Button>
             </DialogFooter>
           </>
-        )}
+        ) : null}
       </DialogContent>
     </Dialog>
   )

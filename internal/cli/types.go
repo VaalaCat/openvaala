@@ -11,6 +11,14 @@ import (
 	acp "github.com/coder/acp-go-sdk"
 )
 
+// ── Session 日志记录 ──
+
+// turnModelCall 标识一轮中的一次模型调用。
+type turnModelCall struct {
+	turnID      defs.TurnID
+	modelCallID defs.ModelCallID
+}
+
 // ── CLI 命令行参数 ──
 
 // CLIFlags 保存 Cobra 直接解析的参数；是否显式传入由 Cobra 的 Changed 状态判断。

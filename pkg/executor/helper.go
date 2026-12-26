@@ -18,6 +18,16 @@ import (
 	schemavalidator "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
+// executorDefinitionWithCapabilities 保存执行器的能力；配置了 VNC 时额外开放桌面。
+func executorDefinitionWithCapabilities(definition *defs.ExecutorDefinition, capabilities ...defs.ExecutorCapability) *defs.ExecutorDefinition {
+	configured := *definition
+	configured.Capabilities = capabilities
+	if configured.Desktop != nil && configured.Desktop.VNCAddress != "" && !configured.IsCapable(defs.ExecutorCapabilityDesktop) {
+		configured.Capabilities = append(configured.Capabilities, defs.ExecutorCapabilityDesktop)
+	}
+	return &configured
+}
+
 // IsToolAllowedForProfile 内置工具是否在 Agent 的工具名单或模型的工具套件中？
 func IsToolAllowedForProfile(name string, toolNames []string, profile defs.HarnessToolProfile) bool {
 	// 1. 显式名单优先，否则按套件筛选文件修改工具。
@@ -50,16 +60,17 @@ func GetConversationAttachmentDirectory(ctx context.Context, ws workspace.Worksp
 		if !filepath.IsAbs(root) {
 			return "", errors.New("local attachments require an absolute data directory")
 		}
-	case defs.ExecutorKindSSH:
+		return filepath.Join(root, "attachments", string(conversationID)), nil
+	case defs.ExecutorKindSSH, defs.ExecutorKindEnvd:
 		home, err := ws.GetHomeDirectory(ctx)
 		if err != nil {
 			return "", err
 		}
-		root = filepath.Join(home, ".cache", "openvaala")
+		root = workspace.GetWorkspaceAbsolutePath(ws, home, ".cache/openvaala")
 	default:
 		return "", fmt.Errorf("executor %q does not support attachments", definition.ID)
 	}
-	return filepath.Join(root, "attachments", string(conversationID)), nil
+	return workspace.GetWorkspaceAbsolutePath(ws, root, "attachments/"+string(conversationID)), nil
 }
 
 // dropUndeclaredArguments 删除 schema 未声明的顶层参数。

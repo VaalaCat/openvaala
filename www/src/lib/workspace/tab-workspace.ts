@@ -4,12 +4,10 @@ import {
   Actions,
   DockLocation,
   Model,
-  Orientation,
   TabSetNode,
   type TabNode,
   type IGlobalAttributes,
   type IJsonTabNode,
-  type Node as LayoutNode,
 } from "flexlayout-react"
 import { atom, type ReadableAtom, type WritableAtom } from "nanostores"
 import { getDraft, setDraft } from "../drafts"
@@ -18,6 +16,7 @@ import { i18n } from "../../i18n"
 import { ConversationSync } from "../api/conversation-sync"
 import {
   ErrorCodeConversationNotFound,
+  type ExecutorDetails,
   type ConversationID,
   type FileLocation,
   type GitFileChange,
@@ -28,10 +27,14 @@ import {
   type TerminalItem,
 } from "../api/protocol.gen"
 import type { ServerConnection } from "../api/server-connection"
-import { conversationOptions } from "../query/conversation"
+import {
+  conversationOptions,
+  getCachedConversationListEntry,
+} from "../query/conversation"
 import { getRpcErrorMessage, RpcError } from "../rpc-error"
+import { executorListOptions } from "../query/executor"
 import { getSessionName } from "../session-tree"
-import { getConversationWorkLocation } from "../work-location"
+import { getWorkspaceActionExecutors } from "../work-location"
 import { createTimeOrderedUUID } from "../utils"
 import {
   getSideConversationQuestionPreview,
@@ -40,6 +43,7 @@ import {
 } from "./side-conversation"
 import { FileDocument } from "./file-document"
 import { BrowserSession } from "./browser-session"
+import { RemoteDesktopSession } from "./remote-desktop-session"
 import { TerminalSession } from "./terminal-session"
 import type {
   SavedConversationWorkspace,
@@ -54,11 +58,11 @@ type SideConversationTab = Extract<
 >
 type TerminalTab = Extract<TabWorkspaceTab, { kind: "terminal" }>
 
-// 子 Agent 或旁支标签页正在运行的同步：stop 是 run 返回的停止函数，
+// 子 Agent 或旁支标签页的同步：stop 是运行中的停止函数，
 // stopWatchingEnd 取消旁支结束的监听（子 Agent 标签页没有监听）。
 interface ConversationTabSync {
   sync: ConversationSync
-  stop: () => void
+  stop?: () => void
   stopWatchingEnd: () => void
 }
 
@@ -80,8 +84,7 @@ const layoutGlobalSettings: IGlobalAttributes = {
 }
 
 // TabWorkspace 持有一条对话的标签页布局和全部标签页的运行对象：主对话、子 Agent、旁支和终端。
-// 对话的根 Session 同步由工作区自己持有，主对话标签页显示它，release 才停；主对话标签页不能关掉，
-// 页面卸载只停掉界面更新，关掉其他标签页或 release 才停掉它们的订阅。
+// 主对话标签页显示工作区持有的根 Session 同步；暂停时只停对话订阅，释放时关闭标签页的运行对象。
 export class TabWorkspace {
   readonly conversationID: ConversationID
   // flexlayout 的布局；布局操作在这个 Model 上原地进行
@@ -93,6 +96,7 @@ export class TabWorkspace {
   readonly $lastConversationTabID: ReadableAtom<string>
   // 各终端标签页的标题（标签页 ID → 标题）：shell 设的标题或「Executor 目录名」，重名的从第二个起加「 (n)」
   readonly $terminalTitles: ReadableAtom<Record<string, string>>
+  readonly $browserTitles = atom<Record<string, string>>({})
   // 布局或标签页每变化一次加一，ConversationWorkspaces 据此保存
   readonly $layoutRevision: ReadableAtom<number>
   private readonly connection: ServerConnection
@@ -109,11 +113,15 @@ export class TabWorkspace {
   // 根 Session 的同步，独占这条对话的标题和 Session 运行信息的订阅
   private inputTabID = ""
   private readonly rootSync: ConversationSync
-  private stopRootSync: () => void
+  private stopRootSync: (() => void) | undefined
   // 子 Agent 和旁支标签页的同步
   private readonly conversationSyncs = new Map<string, ConversationTabSync>()
-  private readonly browserSessions = new Map<string, BrowserSession>()
+  private readonly browserSessions = new Map<
+    string,
+    { session: BrowserSession; stopListening: () => void }
+  >()
   private readonly terminalSessions = new Map<string, TerminalTabSession>()
+  private readonly desktopSessions = new Map<string, RemoteDesktopSession>()
   // 进行中的 terminal/open 数量，标签页在等待期间被关掉的也算：回复到达前终端还没有对应的标签页，列表里的它会被误认为没有标签页
   readonly $pendingClose = atom<string | undefined>()
   private readonly fileDocuments = new Map<string, FileDocument>()
@@ -167,6 +175,7 @@ export class TabWorkspace {
         )
       else if (tab.kind === "terminal") this.startTerminalTab(tabID, tab)
       else if (tab.kind === "browser") this.createBrowserSession(tabID, tab)
+      else if (tab.kind === "desktop") this.createDesktopSession(tabID, tab)
       else if (tab.kind === "file")
         this.fileDocuments.set(
           tabID,
@@ -203,8 +212,8 @@ export class TabWorkspace {
     return mainTabID
   }
 
-  // 打开子 Agent 的只读标签页：已经开着就选中，否则放在主对话标签页旁边（规则同旁支）
-  openSubAgent(sessionID: SessionID, isNarrow = false): string {
+  // 选中已有的子 Agent 标签页，或在当前区域打开只读标签页。
+  openSubAgent(sessionID: SessionID): string {
     // 1. 已经开着：选中。
     const subAgentTabID = this.findTabID(
       (tab) => tab.kind === "sub-agent" && tab.sessionID === sessionID
@@ -213,8 +222,8 @@ export class TabWorkspace {
       this.selectTab(subAgentTabID)
       return subAgentTabID
     }
-    // 2. 没开：放在主对话标签页旁边。
-    return this.addTabBesideMain({ kind: "sub-agent", sessionID }, isNarrow)
+    // 2. 没开：在当前区域打开。
+    return this.addTab({ kind: "sub-agent", sessionID })
   }
 
   // 选中已有的浏览器会话，或在指定区域打开新标签页。
@@ -238,21 +247,36 @@ export class TabWorkspace {
     return this.addTab({ kind: "browser", executorID, sessionName }, tabSetID)
   }
 
+  // 选中已有的桌面标签页，或在指定区域打开新标签页。
+  openDesktop(executorID: string, tabSetID?: string): string {
+    // 1. 按执行器查找已打开的标签页。
+    const tabID = this.findTabID(
+      (tab) => tab.kind === "desktop" && tab.executorID === executorID
+    )
+    if (tabID) {
+      this.selectTab(tabID)
+      return tabID
+    }
+    // 2. 没开：在指定区域打开。
+    return this.addTab({ kind: "desktop", executorID }, tabSetID)
+  }
+
   // 在当前对话复用浏览器标签或打开默认会话，再交付本次链接。
   openBrowserLink(executorID: string, url: string): void {
     // 1. 已打开的浏览器优先选用正在显示的接入。
     const sessions = [...this.browserSessions]
     const existing =
-      sessions.find(([, session]) => session.$phase.get() === "connected") ??
-      sessions[0]
+      sessions.find(
+        ([, { session }]) => session.$phase.get() === "connected"
+      ) ?? sessions[0]
     if (existing) {
       this.selectTab(existing[0])
-      existing[1].openLink(url)
+      existing[1].session.openLink(url)
       return
     }
     // 2. 新标签页等待面板可见后处理地址。
     const id = this.openBrowser(executorID, this.getDefaultBrowserSessionName())
-    this.browserSessions.get(id)?.openLink(url)
+    this.getBrowserSession(id)?.openLink(url)
   }
 
   // 按对话 ID 的末尾生成执行器使用的默认浏览器名。
@@ -261,13 +285,14 @@ export class TabWorkspace {
     return `ov-${this.conversationID.replaceAll("-", "").slice(-12)}`
   }
 
-  // 在指定区域（默认当前区域）新开一个终端标签页，location 不是中间时分出新区域放它。位置取本对话的默认 Executor 和它的工作目录；
-  // 读不到对话记录时都留空，由 serve 用 local 的默认目录
+  // 在指定区域新开终端，选取当前对话可用且支持终端的执行器。
   async openTerminal(
     tabSetID?: string,
     location: DockLocation = DockLocation.CENTER
   ): Promise<string> {
-    const { executorID, directory } = await this.getTerminalLocation()
+    const terminal = await this.getTerminalLocation()
+    if (!terminal) return ""
+    const { executorID, directory } = terminal
     return this.addTab(
       { kind: "terminal", executorID, directory },
       tabSetID,
@@ -275,12 +300,17 @@ export class TabWorkspace {
     )
   }
 
-  // 从本对话分出一个旁支标签页并返回它的 ID：临时分叉本对话，写入旁支说明，有问题时提交，再放进工作区。
+  // 在桌面所属执行器开终端，只为这次打开预填安装命令。
+  openDesktopInstallTerminal(executorID: string, command: string): string {
+    // 1. 由 serve 选定执行器的默认目录；命令不记入布局。
+    const tabID = this.addTab({ kind: "terminal", executorID, directory: "" })
+    this.terminalSessions.get(tabID)?.session.prefill(command)
+    return tabID
+  }
+
+  // 临时分叉本对话，写入旁支说明，有问题时提交，再在当前区域打开旁支标签页并返回它的 ID。
   // 任何一步失败都抛错、不开标签页
-  async openSideConversation(
-    question: string,
-    isNarrow = false
-  ): Promise<string> {
+  async openSideConversation(question: string): Promise<string> {
     // 1. 按本对话现在的 Executor 设置临时分叉。
     const { conversation: sourceConversation } =
       await this.queryClient.fetchQuery(
@@ -314,16 +344,13 @@ export class TabWorkspace {
         conversation_id: sideConversation.id,
         content: [{ kind: "text", text: { text: questionText } }],
       })
-    // 4. 放在主对话标签页旁边。
-    return this.addTabBesideMain(
-      {
-        kind: "side-conversation",
-        conversationID: sideConversation.id,
-        boundaryItemID,
-        question: getSideConversationQuestionPreview(question),
-      },
-      isNarrow
-    )
+    // 4. 在当前区域打开旁支标签页。
+    return this.addTab({
+      kind: "side-conversation",
+      conversationID: sideConversation.id,
+      boundaryItemID,
+      question: getSideConversationQuestionPreview(question),
+    })
   }
 
   // 重新启动已结束的终端标签页：在原来的 Executor 和目录打开新的终端
@@ -344,6 +371,7 @@ export class TabWorkspace {
 
   // 重新开始标签页的同步，同步失败后重试用（主对话重试的是根 Session 的同步）；终端标签页和已关掉的标签页不处理
   restartConversationSync(tabID: string): void {
+    if (!this.stopRootSync) return
     if (this.tabs.get()[tabID]?.kind === "main") {
       this.stopRootSync()
       this.stopRootSync = this.rootSync.run()
@@ -351,7 +379,7 @@ export class TabWorkspace {
     }
     const running = this.conversationSyncs.get(tabID)
     if (!running) return
-    running.stop()
+    running.stop?.()
     running.stop = running.sync.run()
   }
 
@@ -543,7 +571,12 @@ export class TabWorkspace {
   // 返回浏览器标签页的接入对象。
   getBrowserSession(tabID: string): BrowserSession | undefined {
     // 1. 已关闭的标签页没有接入对象。
-    return this.browserSessions.get(tabID)
+    return this.browserSessions.get(tabID)?.session
+  }
+
+  // 返回桌面标签页的接入对象；已关闭的标签页没有
+  getRemoteDesktopSession(tabID: string): RemoteDesktopSession | undefined {
+    return this.desktopSessions.get(tabID)
   }
 
   // 返回终端标签页的终端；其他标签页和已关掉的标签页没有
@@ -556,13 +589,31 @@ export class TabWorkspace {
     return this.model.getNodeById(tabID)?.isCloseable() ?? false
   }
 
+  // 返回对话标题：顶栏和主对话标签页共用
+  getConversationTitle(): string {
+    // 1. 先取同步到的标题，再取对话列表缓存；都没有时，首次同步完成前显示加载中，之后显示未命名。
+    return (
+      this.rootSync.$title.get() ||
+      getCachedConversationListEntry(
+        this.queryClient,
+        this.rootSync.serverID,
+        this.conversationID
+      )?.conversation.title ||
+      i18n.t(
+        this.rootSync.hasInitialData()
+          ? "conversationList.untitled"
+          : "common.loading"
+      )
+    )
+  }
+
   // 返回标签页上显示的标题
   getTabTitle(tabID: string): string {
-    // 1. 主对话取同步到的标题，还没有时显示未命名；子 Agent 取它的名字；旁支和终端按各自的信息组成标题。
+    // 1. 主对话取对话标题；子 Agent 取它的名字；旁支和终端按各自的信息组成标题。
     const tab = this.tabs.get()[tabID]
     switch (tab?.kind) {
       case "main":
-        return this.rootSync.$title.get() || i18n.t("conversationList.untitled")
+        return this.getConversationTitle()
       case "sub-agent": {
         const info = this.rootSync.$sessions.get()[tab.sessionID]
         return info
@@ -592,7 +643,11 @@ export class TabWorkspace {
         return title
       }
       case "browser":
-        return `${tab.executorID} ${tab.sessionName}`.trim()
+        return (
+          this.$browserTitles.get()[tabID] || i18n.t("workspace.browser.title")
+        )
+      case "desktop":
+        return i18n.t("workspace.desktop.title")
       case "terminal":
         return (
           this.terminalTitles.get()[tabID] ??
@@ -602,6 +657,20 @@ export class TabWorkspace {
       default:
         return ""
     }
+  }
+
+  // 返回不在对话工作位置上的标签页的执行器后缀。
+  getTabExecutorSuffix(tabID: string, defaultExecutorID?: string): string {
+    const tab = this.tabs.get()[tabID]
+    const executorID =
+      tab?.kind === "file" || tab?.kind === "diff"
+        ? tab.location.executor_id
+        : tab && "executorID" in tab
+          ? tab.executorID
+          : undefined
+    return executorID && defaultExecutorID && executorID !== defaultExecutorID
+      ? `@${executorID}`
+      : ""
   }
 
   // 还开着旁支或没结束的终端吗？有的话离开这条对话后工作区要留在后台；从保存的布局恢复出来、已结束的终端不算
@@ -625,12 +694,33 @@ export class TabWorkspace {
     }
   }
 
+  // 暂停对话订阅，保留同步数据、布局和标签页运行对象。
+  pause(): void {
+    // 1. 停止子会话和根会话订阅，保留原来的同步对象。
+    for (const followed of this.conversationSyncs.values()) {
+      followed.stop?.()
+      followed.stop = undefined
+    }
+    this.stopRootSync?.()
+    this.stopRootSync = undefined
+  }
+
+  // 恢复对话订阅，从上次同步的位置补齐消息。
+  resume(): void {
+    // 1. 先恢复根会话，再恢复各子会话。
+    if (this.isReleased || this.stopRootSync) return
+    this.stopRootSync = this.rootSync.run()
+    for (const followed of this.conversationSyncs.values())
+      followed.stop = followed.sync.run()
+  }
+
   // 释放工作区和标签页的运行对象，保留布局；连接停止时只释放浏览器端。
   release(mode: "close-tabs" | "browser-only" = "close-tabs"): void {
     // 1. 停掉根 Session 的同步和运行中终端列表的订阅。
     this.isReleased = true
     this.stopWatchingRunningTerminals()
-    this.stopRootSync()
+    this.stopRootSync?.()
+    this.stopRootSync = undefined
     // 2. 释放各标签页的运行对象。
     for (const tabID of Object.keys(this.tabs.get()))
       this.releaseTab(tabID, mode)
@@ -666,6 +756,7 @@ export class TabWorkspace {
     const tabID = createTabID()
     if (tab.kind === "terminal") this.startTerminalTab(tabID, tab)
     else if (tab.kind === "browser") this.createBrowserSession(tabID, tab)
+    else if (tab.kind === "desktop") this.createDesktopSession(tabID, tab)
     else if (tab.kind === "file")
       this.fileDocuments.set(
         tabID,
@@ -692,22 +783,6 @@ export class TabWorkspace {
     )
     this.handleLayoutChanged()
     return tabID
-  }
-
-  // 把子 Agent 或旁支标签页放在主对话标签页旁边：宽屏放进主对话所在区域右边的区域（没有就向右分栏），
-  // 窄屏放进主对话所在的区域
-  private addTabBesideMain(
-    tab: SubAgentTab | SideConversationTab,
-    isNarrow: boolean
-  ): string {
-    // 1. 主对话所在的区域是来源区域。
-    const sourceTabSetID = this.getMainTabSetID()
-    // 2. 窄屏放进来源区域；宽屏放进来源右边的区域，没有就向右分栏。
-    if (isNarrow) return this.addTab(tab, sourceTabSetID)
-    const rightTabSetID = this.getRightTabSetID(sourceTabSetID)
-    return rightTabSetID
-      ? this.addTab(tab, rightTabSetID)
-      : this.addTab(tab, sourceTabSetID, DockLocation.RIGHT)
   }
 
   // 返回主对话标签页的 ID；它不能被关掉，构造时已经保证有
@@ -776,7 +851,7 @@ export class TabWorkspace {
         : () => {}
     this.conversationSyncs.set(tabID, {
       sync,
-      stop: sync.run(),
+      stop: this.stopRootSync ? sync.run() : undefined,
       stopWatchingEnd,
     })
   }
@@ -786,7 +861,7 @@ export class TabWorkspace {
     const running = this.conversationSyncs.get(tabID)
     if (!running) return
     running.stopWatchingEnd()
-    running.stop()
+    running.stop?.()
     this.conversationSyncs.delete(tabID)
   }
 
@@ -800,8 +875,17 @@ export class TabWorkspace {
     this.fileDocuments.delete(tabID)
     this.stopConversationSync(tabID)
     // 2. 断开浏览器接入，保留共享会话。
-    this.browserSessions.get(tabID)?.dispose()
-    this.browserSessions.delete(tabID)
+    const browser = this.browserSessions.get(tabID)
+    if (browser) {
+      browser.stopListening()
+      browser.session.dispose()
+      this.browserSessions.delete(tabID)
+      const titles = { ...this.$browserTitles.get() }
+      delete titles[tabID]
+      this.$browserTitles.set(titles)
+    }
+    this.desktopSessions.get(tabID)?.dispose()
+    this.desktopSessions.delete(tabID)
     // 3. 取消终端标题订阅，再释放浏览器端终端或关闭 serve 上的终端。
     const running = this.terminalSessions.get(tabID)
     if (!running) return
@@ -842,37 +926,37 @@ export class TabWorkspace {
     this.notifyInfo(i18n.t("workspace.sideConversationEnded"))
   }
 
-  // 返回指定区域右边的第一个区域；右边没有区域时返回 undefined
-  private getRightTabSetID(tabSetID: string): string | undefined {
-    // 1. 从区域往上走，横向排列的行里它（或它的上级）右边还有兄弟时，取那个兄弟里最靠左上的区域。
-    let node = this.model.getNodeById(tabSetID)
-    let parent = node?.getParent()
-    while (node && parent) {
-      if (parent.getOrientation() === Orientation.HORZ) {
-        const siblings = parent.getChildren()
-        const next = siblings[siblings.indexOf(node) + 1]
-        if (next) return getFirstTabSetID(next)
-      }
-      node = parent
-      parent = parent.getParent()
-    }
-    return undefined
-  }
-
   // 为新建和恢复的浏览器标签页登记接入对象。
   private createBrowserSession(
     tabID: string,
     tab: Extract<TabWorkspaceTab, { kind: "browser" }>
   ): void {
     // 1. 面板首次可见时再查询目标执行器。
-    this.browserSessions.set(
+    const session = new BrowserSession(
+      this.connection,
+      this.conversationID,
+      tab.executorID,
+      tab.sessionName
+    )
+    const stopListening = session.$tabs.listen((pages) => {
+      const page = pages.find(({ active }) => active)
+      if (!page) return
+      const title = page.title.trim() || getBrowserHostname(page.url)
+      const titles = this.$browserTitles.get()
+      if ((titles[tabID] ?? "") !== title)
+        this.$browserTitles.set({ ...titles, [tabID]: title })
+    })
+    this.browserSessions.set(tabID, { session, stopListening })
+  }
+
+  // 为新建和恢复的桌面标签页登记接入对象，面板首次可见时才连接。
+  private createDesktopSession(
+    tabID: string,
+    tab: Extract<TabWorkspaceTab, { kind: "desktop" }>
+  ): void {
+    this.desktopSessions.set(
       tabID,
-      new BrowserSession(
-        this.connection,
-        this.conversationID,
-        tab.executorID,
-        tab.sessionName
-      )
+      new RemoteDesktopSession(this.connection, tab.executorID)
     )
   }
 
@@ -959,20 +1043,30 @@ export class TabWorkspace {
     }
   }
 
-  // 返回新终端的位置：本对话的默认 Executor 和它的工作目录，同桌面端的 getTerminalLocation；
-  // 读不到对话记录时都留空
-  private async getTerminalLocation(): Promise<{
-    executorID: string
-    directory: string
-  }> {
-    // 1. 读对话记录，取默认 Executor（为空时是 local）和它在这个对话里的目录。
+  // 返回新终端的位置；执行器或对话尚不可读时不打开。
+  private async getTerminalLocation(): Promise<
+    | {
+        executorID: string
+        directory: string
+      }
+    | undefined
+  > {
     try {
-      const { conversation } = await this.queryClient.fetchQuery(
-        conversationOptions(this.connection, this.conversationID)
-      )
-      return getConversationWorkLocation(conversation)
+      const [{ conversation }, { executors }] = await Promise.all([
+        this.queryClient.fetchQuery(
+          conversationOptions(this.connection, this.conversationID)
+        ),
+        this.queryClient.fetchQuery(executorListOptions(this.connection)),
+      ])
+      const settings = conversation.executor_settings
+      const { terminal } = getWorkspaceActionExecutors(settings, executors)
+      if (terminal)
+        return {
+          executorID: terminal,
+          directory: settings.workspace_directories?.[terminal] ?? "",
+        }
     } catch {
-      return { executorID: "", directory: "" }
+      return undefined
     }
   }
 
@@ -1028,13 +1122,6 @@ function createLayoutModel(): Model {
   })
 }
 
-// 返回节点里最靠左上的区域的 ID
-function getFirstTabSetID(node: LayoutNode): string {
-  return node.getType() === "tabset"
-    ? node.getId()
-    : getFirstTabSetID(node.getChildren()[0])
-}
-
 // 这是主对话、子 Agent 或旁支标签页吗？
 function isConversationTab(tab: TabWorkspaceTab | undefined): boolean {
   return (
@@ -1042,6 +1129,30 @@ function isConversationTab(tab: TabWorkspaceTab | undefined): boolean {
     tab?.kind === "sub-agent" ||
     tab?.kind === "side-conversation"
   )
+}
+
+// 当前工作位置排第一，其余可用桌面沿用服务端列表顺序。
+export function getDesktopExecutorIDs(
+  executors: Pick<ExecutorDetails, "id" | "capabilities">[],
+  defaultExecutorID?: string
+): string[] {
+  const ids = executors
+    .filter((executor) => executor.capabilities.includes("desktop"))
+    .map(({ id }) => id)
+  return ids.includes(defaultExecutorID ?? "")
+    ? [defaultExecutorID!, ...ids.filter((id) => id !== defaultExecutorID)]
+    : ids
+}
+
+function getBrowserHostname(address: string): string {
+  try {
+    const url = new URL(address)
+    return url.protocol === "chrome:" && url.hostname === "newtab"
+      ? ""
+      : url.hostname
+  } catch {
+    return ""
+  }
 }
 
 // 返回与 titles 等长的标题：第 n 个重复的标题追加「 (n)」，第一个保持原样；已经带后缀的标题也占位，结果互不相同

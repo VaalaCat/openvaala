@@ -29,7 +29,7 @@ import { WorkspaceLayout } from "@/components/workspace/workspace-layout"
 import { WorkspaceTabDrawer } from "@/components/workspace/workspace-tab-drawer"
 import { WorkspaceTopBar } from "@/components/workspace/workspace-top-bar"
 import { useIsDesktop } from "@/hooks/use-is-desktop"
-import { getIsMobile, useIsMobile } from "@/hooks/use-mobile"
+import { useIsMobile } from "@/hooks/use-mobile"
 import { useConversationWorkspaces } from "@/hooks/use-conversation-workspaces"
 import type { ConversationSync } from "@/lib/api/conversation-sync"
 import {
@@ -55,18 +55,17 @@ const rightPanelID = "right-panel"
 export function WorkspacePage() {
   const workspaces = useConversationWorkspaces()
   const conversationID = useParams().conversationID!
-  const currentConversationID = useStore(workspaces.$currentConversationID)
-  useEffect(() => {
-    // 1. 切到这条对话的工作区；换对话或离开页面时离开它，开着旁支或终端的留在后台。
+  const [workspace, setWorkspace] = useState<TabWorkspace>()
+  useLayoutEffect(() => {
+    // 1. 绘制前打开工作区并取得快照；删除对话也会更新当前工作区。
     workspaces.open(conversationID)
-    return () => workspaces.leave()
+    return workspaces.$currentConversationID.subscribe((id) =>
+      setWorkspace(id ? workspaces.getWorkspace(id) : undefined)
+    )
   }, [workspaces, conversationID])
-  // 2. 工作区切过来之前不显示；换对话时整个工作区重新挂载，右栏和抽屉的状态不带到另一条对话。
-  const workspace =
-    currentConversationID === conversationID
-      ? workspaces.getWorkspace(conversationID)
-      : undefined
-  if (!workspace) return null
+  // 2. 换对话由 open 处理，只有离开页面或更换连接时单独 leave。
+  useLayoutEffect(() => () => workspaces.leave(), [workspaces])
+  if (workspace?.conversationID !== conversationID) return null
   return (
     <SessionLinkContext.Provider value={conversationID}>
       <ConversationWorkspace key={conversationID} workspace={workspace} />
@@ -202,6 +201,7 @@ function ConversationWorkspace({ workspace }: { workspace: TabWorkspace }) {
           if (next[rightPanelID] > 0) $conversationLayout.set(next)
         }}
         className="conversation-panel-transition min-h-0 flex-1"
+        style={{ overflow: "clip" }}
       >
         <ResizablePanel
           id={conversationPanelID}
@@ -339,8 +339,7 @@ function useWorkspaceRouteSync(workspace: TabWorkspace) {
     // 2. 地址里的 Session 还不知道是不是根 Session：等根 Session 的 ID 知道后这个 effect 会再跑一次。
     if (isSessionAddressPending) return
     // 3. 子 Agent 地址：打开那个子 Agent；对话地址和根 Session 的地址：选中主对话。
-    if (subAgentSessionID)
-      workspace.openSubAgent(subAgentSessionID, getIsMobile())
+    if (subAgentSessionID) workspace.openSubAgent(subAgentSessionID)
     else workspace.openMain()
   }, [
     workspace,

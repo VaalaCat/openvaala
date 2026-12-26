@@ -16,6 +16,7 @@ description: 用户问 OpenVaala 本身怎么工作、怎么安装、运行或�
 - 终端界面的命令和按键：`guides/terminal.md`
 - Web 界面、远程访问、HTTPS 反向代理、手机上使用：`guides/web.md`
 - 桌面端（原生界面、WebView）：`guides/desktop.md`
+- 让 Agent 操作电脑、使用桌面面板、配置 VNC：`guides/computer-use.md`
 - Zed 等 ACP 编辑器：`guides/editors.md`
 - Codex 终端界面、Codex 桌面版、app-server：`guides/codex.md`
 - 子 Agent、插队和排队、分叉与回退、上下文压缩、对话存储、迁移对话：`guides/conversations.md`

@@ -1,5 +1,4 @@
 import type { ReactNode } from "react"
-import { PlusIcon } from "lucide-react"
 import { motion } from "motion/react"
 import type { ParseKeys } from "i18next"
 import { useTranslation } from "react-i18next"
@@ -33,17 +32,23 @@ const sectionLabelKeys = {
 // 设置页显示分节页签、面包屑和页级操作；配置页提供重新加载配置。
 export function SettingsLayout({
   section,
+  detailTitle,
   actions,
+  compactTopBar = section !== "archived",
   children,
 }: {
   section: SettingsSection
+  detailTitle?: string
   actions?: ReactNode
+  compactTopBar?: boolean
   children: ReactNode
 }) {
   const { t } = useTranslation()
   const connection = useServerConnection()
   const navigate = useNavigate()
   const { search } = useLocation()
+  const sectionTitle = t(sectionLabelKeys[section])
+  const sectionPath = getSettingsPath(connection.getServerID(), section)
   return (
     <Tabs
       value={section}
@@ -56,8 +61,19 @@ export function SettingsLayout({
       className="min-w-0"
     >
       <PageLayout
-        title={t(sectionLabelKeys[section])}
-        parent={{ label: t("settings.title") }}
+        title={detailTitle ?? sectionTitle}
+        compactTopBar={compactTopBar}
+        parents={[
+          { label: t("settings.title") },
+          ...(detailTitle
+            ? [
+                {
+                  label: sectionTitle,
+                  to: sectionPath + getConversationListSearch(search),
+                },
+              ]
+            : []),
+        ]}
         actions={
           <>
             {section !== "general" &&
@@ -68,13 +84,15 @@ export function SettingsLayout({
           </>
         }
         toolbar={
-          <ScrollableTabsList aria-label={t("settings.title")}>
-            {Object.entries(sectionLabelKeys).map(([value, labelKey]) => (
-              <TabsTrigger className="text-ui" key={value} value={value}>
-                {t(labelKey)}
-              </TabsTrigger>
-            ))}
-          </ScrollableTabsList>
+          !detailTitle && (
+            <ScrollableTabsList aria-label={t("settings.title")}>
+              {Object.entries(sectionLabelKeys).map(([value, labelKey]) => (
+                <TabsTrigger className="text-ui" key={value} value={value}>
+                  {t(labelKey)}
+                </TabsTrigger>
+              ))}
+            </ScrollableTabsList>
+          )
         }
       >
         <TabsContent
@@ -107,6 +125,7 @@ export function SettingsDraftActions({
   onRevert,
   revertLabel,
   status,
+  statusTitle,
 }: {
   dirty: boolean
   saving: boolean
@@ -117,17 +136,22 @@ export function SettingsDraftActions({
   onRevert?: () => void
   revertLabel?: string
   status?: string
+  statusTitle?: string
 }) {
   const { t } = useTranslation()
   const disabled = saving || (onRevert !== undefined && !dirty)
   return (
     <PageActions>
       {status && (
-        <span role="status" className="text-caption color-muted">
+        <span
+          role="status"
+          className="text-caption color-muted"
+          title={statusTitle}
+        >
           {status}
         </span>
       )}
-      {onRevert && (
+      {onRevert && dirty && (
         <Button
           className="text-ui"
           type="button"
@@ -150,11 +174,21 @@ export function SettingsDraftActions({
             data-icon="inline-start"
             aria-label={t("common.loading")}
           />
-        ) : (
-          !onRevert && <PlusIcon data-icon="inline-start" />
-        )}
+        ) : null}
         {saveLabel}
       </Button>
     </PageActions>
+  )
+}
+
+// 配置已更新时保留原草稿，提示撤销会载入最新配置。
+export function SettingsStaleDraftNotice({ stale }: { stale: boolean }) {
+  const { t } = useTranslation()
+  return (
+    stale && (
+      <p role="status" className="text-caption color-warning">
+        {t("settings.savedChanged")}
+      </p>
+    )
   )
 }

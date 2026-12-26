@@ -146,7 +146,8 @@ private class AgentDraft(val original: AgentConfig?) {
             val steps = maxSteps.trim().takeIf(String::isNotEmpty)?.let {
                 requireNotNull(it.toLongOrNull()?.takeIf { value -> value >= 0 }) { "最大步数必须为非负整数" }
             }
-            return common.copy(instructions = instructions, model = definition.model, compactModel = definition.compactModel, maxSteps = steps)
+            return common.copy(instructions = instructions, rootInstructions = definition.rootInstructions,
+                model = definition.model, compactModel = definition.compactModel, maxSteps = steps)
         }
         val acp = definition.acp ?: ACPCommand("")
         require(acp.command.isNotBlank()) { "请输入 ACP 命令" }

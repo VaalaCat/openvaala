@@ -47,7 +47,6 @@ var nonWireTypes = []string{
 	packagePrefix + "runtimeprotocol.Method",
 	packagePrefix + "runtimeprotocol.MuxFrame",
 	packagePrefix + "runtimeprotocol.Notification",
-	packagePrefix + "runtimeprotocol.WebSocketMessages",
 }
 
 // ExternalTableTypes 列出方法表直接返回、但 runtimeprotocol 里没有任何字段引用的其他包类型。
@@ -63,7 +62,9 @@ type ExternalTableTypes struct {
 	// BrowserElementInfo 是拾取的网页元素。
 	BrowserElementInfo runtime.BrowserElementInfo
 	// ControlBrowserParams 是浏览器控制参数。
-	ControlBrowserParams         runtime.ControlBrowserParams
+	ControlBrowserParams runtime.ControlBrowserParams
+	// AttachDesktopParams 是桌面接入参数。
+	AttachDesktopParams          runtime.AttachDesktopParams
 	GitStatusParams              runtime.GitStatusParams
 	GitStatusResult              runtime.GitStatusResult
 	ListFilesParams              runtime.ListFilesParams
@@ -234,7 +235,7 @@ func loadProtocolPackages(golang *guts.GoParser) error {
 	// 2. 在同一个文件集里加载所有协议包和引用包。
 	const protocolPackage = packagePrefix + "runtimeprotocol"
 	const generatorPackage = "github.com/VaalaCat/openvaala/internal/protocolgen"
-	paths := []string{protocolPackage, generatorPackage, "github.com/VaalaCat/openvaala/internal/config"}
+	paths := []string{protocolPackage, generatorPackage, "github.com/VaalaCat/openvaala/internal/config", "github.com/VaalaCat/openvaala/internal/desktopwire"}
 	for _, name := range referencedPackages {
 		paths = append(paths, packagePrefix+name)
 	}

@@ -498,13 +498,16 @@ export function getSessionFileSource(
     )
       return
     cwd = turn.executors?.find((e) => e.id === id)?.workspace_directory
+    const configuredCwd =
+      settings.workspace_directories?.[id] || executor.workspace_directory
     if (
-      cwd !==
-      (settings.workspace_directories?.[id] || executor.workspace_directory)
+      !cwd ||
+      !configuredCwd ||
+      normalizeToolDirectory(cwd) !== normalizeToolDirectory(configuredCwd)
     )
       return
   }
-  if (!cwd?.startsWith("/") || cwd.startsWith("//")) return
+  if (!cwd || !isAbsoluteToolPath(cwd)) return
   return {
     cwd,
     absoluteOnly: !!external,
@@ -514,23 +517,49 @@ export function getSessionFileSource(
   }
 }
 
+// 工具路径是 POSIX 绝对路径或 Windows 盘符绝对路径吗？
+function isAbsoluteToolPath(path: string): boolean {
+  // 1. 识别路径根，不把 UNC 或盘符相对路径当成工作区内的路径。
+  return /^\/(?!\/)|^[a-z]:[/\\]/i.test(path)
+}
+
+// 统一 Windows 工作目录的盘符、分隔符和尾部分隔符。
+function normalizeToolDirectory(path: string): string {
+  // 1. 原样保留 POSIX 目录；Windows 盘符根目录保留一个斜杠。
+  if (!/^[a-z]:[/\\]/i.test(path)) return path
+  return (
+    path[0].toLowerCase() +
+    ":/" +
+    path.slice(3).replaceAll("\\", "/").replace(/\/+$/, "")
+  )
+}
+
+// 将工具传来的文件路径转换成相对于会话工作目录的文件位置。
 export function getToolFileLocation(
   source: ReturnType<typeof getToolFileSource>,
   path: string
 ): FileLocation | undefined {
+  // 1. Windows 工作目录统一使用斜杠比较，盘符不区分大小写。
+  if (!source) return
+  const windows = /^[a-z]:/i.test(source.cwd)
+  const filePath = windows ? path.replaceAll("\\", "/") : path
+  const absolute = isAbsoluteToolPath(filePath)
+  const drive = /^[a-z]:(?=\/)/i.exec(filePath)?.[0].toLowerCase()
   if (
-    !source ||
-    !path ||
-    path.includes("\0") ||
-    path.includes("\\") ||
-    path.startsWith("//") ||
-    /^[a-z]:/i.test(path) ||
-    /(?:\/|^\.{1,2}|\/\.{1,2})$/.test(path) ||
-    (source.absoluteOnly && !path.startsWith("/"))
+    !filePath ||
+    filePath.includes("\0") ||
+    filePath.includes("\\") ||
+    filePath.startsWith("//") ||
+    (/^[a-z]:/i.test(filePath) && !drive) ||
+    /(?:\/|^\.{1,2}|\/\.{1,2})$/.test(filePath) ||
+    (source.absoluteOnly && !absolute)
   )
     return
+  // 2. 清理路径中的目录段，再从绝对路径中去掉工作目录前缀。
   const parts: string[] = []
-  for (const part of path.split("/")) {
+  for (const part of (drive ? filePath.slice(drive.length) : filePath).split(
+    "/"
+  )) {
     if (!part || part === ".") continue
     if (part === "..") {
       if (!parts.length) return
@@ -538,11 +567,11 @@ export function getToolFileLocation(
     } else parts.push(part)
   }
   let relative = parts.join("/")
-  if (path.startsWith("/")) {
-    const prefix = source.cwd.replace(/\/+$/, "") + "/"
-    const absolute = "/" + relative
-    if (!absolute.startsWith(prefix)) return
-    relative = absolute.slice(prefix.length)
+  if (absolute) {
+    const prefix = normalizeToolDirectory(source.cwd).replace(/\/+$/, "") + "/"
+    const absolutePath = (drive ?? "") + "/" + relative
+    if (!absolutePath.startsWith(prefix)) return
+    relative = absolutePath.slice(prefix.length)
   }
   if (!relative) return
   return {

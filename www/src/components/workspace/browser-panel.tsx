@@ -22,6 +22,7 @@ import {
   RotateCwIcon,
   GlobeIcon,
   KeyboardIcon,
+  EyeIcon,
   MonitorIcon,
   MoreHorizontalIcon,
   Settings2Icon,
@@ -43,7 +44,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip"
-import { cn,parseURL } from "@/lib/utils"
+import { cn, parseURL } from "@/lib/utils"
 import type { BrowserRect, ImageContent } from "@/lib/api/protocol.gen"
 import {
   getBrowserElementTitle,
@@ -65,6 +66,7 @@ import { Input } from "@/components/ui/input"
 import { Empty, EmptyDescription } from "@/components/ui/empty"
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuGroup,
   DropdownMenuItem,
@@ -77,15 +79,13 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { useIsMobile } from "@/hooks/use-mobile"
-import {
-  isExecutorAvailable,
-  useFileDefaultExecutor,
-} from "@/hooks/use-work-location"
+import { isExecutorAvailable } from "@/hooks/use-work-location"
 import { conversationOptions } from "@/lib/query/conversation"
 import { executorListOptions } from "@/lib/query/executor"
 import { notifyFailure } from "@/lib/notify"
 import type { TabWorkspace } from "@/lib/workspace/tab-workspace"
 import type { TabWorkspaceTab } from "@/lib/workspace/types"
+import { ToolbarButton } from "@/components/workspace/remote-desktop-panel"
 import type {
   BrowserFrame,
   BrowserSession,
@@ -101,18 +101,21 @@ const addressActionClass =
 // 在所在分栏或手机抽屉打开本对话的默认浏览器。
 export function BrowserEntry({
   workspace,
+  executorID,
   tabSetID,
+  retry,
   onOpened,
 }: {
   workspace: TabWorkspace
+  executorID?: string
   tabSetID?: string
+  retry?: () => void
   onOpened?: () => void
 }) {
   // 1. 使用与执行器环境一致的对话尾号，列表由首次显示的面板查询。
   const { t } = useTranslation()
-  const executorID = useFileDefaultExecutor(workspace.conversationID)
   const open = () => {
-    if (!executorID) return
+    if (!executorID) return retry?.()
     workspace.openBrowser(
       executorID,
       workspace.getDefaultBrowserSessionName(),
@@ -125,14 +128,14 @@ export function BrowserEntry({
     <Button
       variant="outline"
       className="flex-1 text-ui"
-      disabled={!executorID}
+      disabled={!executorID && !retry}
       onClick={open}
     >
       <GlobeIcon data-icon="inline-start" />
       {t("workspace.browser.title")}
     </Button>
   ) : (
-    <DropdownMenuItem disabled={!executorID} onClick={open}>
+    <DropdownMenuItem disabled={!executorID && !retry} onClick={open}>
       <GlobeIcon />
       {t("workspace.browser.title")}
     </DropdownMenuItem>
@@ -526,7 +529,7 @@ function useBrowserCanvas(session: BrowserSession) {
     // 3. 触摸按手指组合发送，鼠标只合并连续移动。
     const touches = new Map<number, { x: number; y: number }>()
     const pointer = (event: PointerEvent) => {
-      if (session.$selection.get()) return
+      if (session.$selection.get() || session.$readOnly.get()) return
       const down = event.type === "pointerdown",
         move = event.type === "pointermove"
       const captured = canvas.hasPointerCapture(event.pointerId)
@@ -547,7 +550,8 @@ function useBrowserCanvas(session: BrowserSession) {
         }
       }
       if (event.pointerType === "touch") {
-        if (down || move) touches.set(event.pointerId, position)
+        if (event.type === "pointercancel") touches.clear()
+        else if (down || move) touches.set(event.pointerId, position)
         else touches.delete(event.pointerId)
         session.sendInput({
           type: "input_touch",
@@ -603,6 +607,7 @@ function useBrowserCanvas(session: BrowserSession) {
       }
     }
     const wheel = (event: WheelEvent) => {
+      if (session.$readOnly.get()) return
       cancelMove()
       const coords = point(event)
       if (!coords) return
@@ -679,6 +684,9 @@ function useBrowserCanvas(session: BrowserSession) {
     )
     keyboard.addEventListener("keydown", key, { signal })
     keyboard.addEventListener("keyup", key, { signal })
+    const releaseKeys = () => session.releaseKeys()
+    keyboard.addEventListener("blur", releaseKeys, { signal })
+    window.addEventListener("blur", releaseKeys, { signal })
     keyboard.addEventListener(
       "compositionstart",
       () => {
@@ -704,6 +712,14 @@ function useBrowserCanvas(session: BrowserSession) {
       if (selection) keyboard.blur()
       if (!selection || selection.phase === "ready") void decodeLatestFrame()
     })
+    const stopReadOnly = session.$readOnly.listen((readOnly) => {
+      if (!readOnly) return
+      cancelMove()
+      touches.clear()
+      leftClick = undefined
+      composing = false
+      keyboard.blur()
+    })
     const observer = new ResizeObserver(() => {
       session.setVisible(canvas.clientWidth > 0 && canvas.clientHeight > 0)
       measure()
@@ -713,6 +729,7 @@ function useBrowserCanvas(session: BrowserSession) {
       observer.disconnect()
       events.abort()
       stopSelection()
+      stopReadOnly()
       session.setVisible(false)
       stop()
       cancelMove()
@@ -1034,7 +1051,7 @@ export function BrowserPanel({
   const executors =
     useQuery(executorListOptions(connection)).data?.executors.filter(
       (e) =>
-        (e.kind === "ssh" || e.kind === "local") &&
+        e.capabilities.includes("browser") &&
         isExecutorAvailable(settings, e.id)
     ) ?? []
   const phase = useStore(session.$phase),
@@ -1050,6 +1067,8 @@ export function BrowserPanel({
   const mobile = useIsMobile()
   const { canvas, keyboardRef, screen } = useBrowserCanvas(session)
   const selection = useStore(session.$selection)
+  const readOnly = useStore(session.$readOnly)
+  const readOnlyLabel = t("workspace.desktop.readOnly")
   const [address, setAddress] = useState<string>()
   const [viewport, setViewport] = useState<BrowserViewport>()
   const [keyboard, setKeyboard] = useState(false)
@@ -1072,6 +1091,10 @@ export function BrowserPanel({
         ]
       : []),
   ])
+  const defaultSessionName =
+    result?.default_session_name ?? workspace.getDefaultBrowserSessionName()
+  const displaySessionName = (name: string) =>
+    name === defaultSessionName ? t("workspace.browser.thisConversation") : name
   // 2. 用户选择视口后调整共享浏览器，自适应时合并面板尺寸变化。
   useEffect(() => {
     if (!connected || viewport !== "auto") return
@@ -1246,6 +1269,20 @@ export function BrowserPanel({
     observer.observe(element)
     return () => observer.disconnect()
   }, [])
+  const navigationActions = [
+    ["back", ChevronLeftIcon, t("workspace.browser.back")],
+    ["forward", ChevronRightIcon, t("workspace.browser.forward")],
+    ["reload", RotateCwIcon, t("common.actions.reload")],
+  ] as const
+  const textInputItem = !mobile && (
+    <DropdownMenuItem
+      disabled={!connected || readOnly}
+      onClick={() => setKeyboard(true)}
+    >
+      <KeyboardIcon />
+      {t("workspace.browser.keyboard")}
+    </DropdownMenuItem>
+  )
   // 5. 单行排列导航、地址和更多操作，画布填满剩余区域。
   return (
     <div
@@ -1269,16 +1306,9 @@ export function BrowserPanel({
         ref={toolbar}
         className="flex h-11 shrink-0 items-center gap-1 border-b px-2"
       >
-        <div className="flex items-center color-subtle">
-          {(
-            [
-              ["back", ChevronLeftIcon, t("workspace.browser.back")],
-              ["forward", ChevronRightIcon, t("workspace.browser.forward")],
-              ["reload", RotateCwIcon, t("common.actions.reload")],
-            ] as const
-          )
-            .filter(([action]) => !compact || action === "back")
-            .map(([action, Icon, label]) => (
+        {!compact && (
+          <div className="flex items-center color-subtle">
+            {navigationActions.map(([action, Icon, label]) => (
               <Button
                 key={action}
                 type="button"
@@ -1296,7 +1326,8 @@ export function BrowserPanel({
                 <Icon strokeWidth={1.75} />
               </Button>
             ))}
-        </div>
+          </div>
+        )}
         <form
           className="flex min-w-0 flex-1 items-center"
           onSubmit={(event) => {
@@ -1422,7 +1453,7 @@ export function BrowserPanel({
                   size="icon-sm"
                   className={addressActionClass}
                   aria-label={t("workspace.browser.keyboard")}
-                  disabled={!connected}
+                  disabled={!connected || readOnly}
                   onClick={() => setKeyboard(true)}
                 >
                   <KeyboardIcon />
@@ -1432,6 +1463,21 @@ export function BrowserPanel({
           </InputGroup>
         </form>
         {!compact && <BrowserStreamMenu session={session} />}
+        {!compact && (
+          <ToolbarButton
+            label={readOnlyLabel}
+            tooltip={t(
+              readOnly
+                ? "workspace.desktop.readOnlyOn"
+                : "workspace.desktop.readOnlyOff"
+            )}
+            aria-pressed={readOnly}
+            onClick={() => session.setReadOnly(!readOnly)}
+          >
+            <EyeIcon strokeWidth={1.75} />
+            {readOnly && readOnlyLabel}
+          </ToolbarButton>
+        )}
         <BrowserConsoleButton
           session={session}
           open={consoleOpen}
@@ -1486,15 +1532,12 @@ export function BrowserPanel({
           <DropdownMenuContent align="end" className="w-56">
             {compact && (
               <>
-                <DropdownMenuGroup>
-                  {(
-                    [
-                      ["forward", t("workspace.browser.forward")],
-                      ["reload", t("common.actions.reload")],
-                    ] as const
-                  ).map(([action, label]) => (
+                <DropdownMenuGroup className="grid grid-cols-3">
+                  {navigationActions.map(([action, Icon, label]) => (
                     <DropdownMenuItem
                       key={action}
+                      className="min-h-9 justify-center"
+                      aria-label={label}
                       disabled={!connected}
                       onClick={() =>
                         void session
@@ -1502,9 +1545,12 @@ export function BrowserPanel({
                           .catch((error) => notifyFailure(error, t))
                       }
                     >
-                      {label}
+                      <Icon strokeWidth={1.75} />
                     </DropdownMenuItem>
                   ))}
+                </DropdownMenuGroup>
+                <DropdownMenuSeparator />
+                <DropdownMenuGroup>
                   <DropdownMenuSub>
                     <DropdownMenuSubTrigger disabled={!connected}>
                       {t("workspace.browser.chromeTabs", { total: tabCount })}
@@ -1513,6 +1559,18 @@ export function BrowserPanel({
                       {chromeTabItems}
                     </DropdownMenuSubContent>
                   </DropdownMenuSub>
+                  <DropdownMenuCheckboxItem
+                    checked={readOnly}
+                    closeOnClick
+                    onCheckedChange={(checked) => session.setReadOnly(checked)}
+                  >
+                    <EyeIcon strokeWidth={1.75} />
+                    {readOnlyLabel}
+                  </DropdownMenuCheckboxItem>
+                  {textInputItem}
+                </DropdownMenuGroup>
+                <DropdownMenuSeparator />
+                <DropdownMenuGroup>
                   <DropdownMenuSub>
                     <DropdownMenuSubTrigger disabled={!connected}>
                       {t("workspace.browser.viewport")}
@@ -1530,6 +1588,12 @@ export function BrowserPanel({
                     </DropdownMenuSubContent>
                   </DropdownMenuSub>
                 </DropdownMenuGroup>
+                <DropdownMenuSeparator />
+              </>
+            )}
+            {!compact && !mobile && (
+              <>
+                <DropdownMenuGroup>{textInputItem}</DropdownMenuGroup>
                 <DropdownMenuSeparator />
               </>
             )}
@@ -1563,51 +1627,41 @@ export function BrowserPanel({
                   </DropdownMenuGroup>
                 </DropdownMenuSubContent>
               </DropdownMenuSub>
-            </DropdownMenuGroup>
-            <DropdownMenuSeparator />
-            <DropdownMenuGroup>
-              <div className="flex items-center justify-between">
-                <DropdownMenuLabel>
-                  {t("workspace.browser.session")}
-                </DropdownMenuLabel>
-                <DropdownMenuItem
-                  closeOnClick={false}
-                  aria-label={t("common.actions.reload")}
-                  className="size-7 justify-center p-0"
-                  onClick={retry}
-                >
-                  <RefreshCwIcon />
-                </DropdownMenuItem>
-              </div>
-              {[...names].map((name) => (
-                <DropdownMenuItem
-                  key={name}
-                  disabled={name === tab.sessionName}
-                  onClick={() => switchTab(executor, name)}
-                >
-                  <span className="truncate">{name}</span>
-                  {name === tab.sessionName && (
-                    <CheckIcon className="ml-auto" />
-                  )}
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuGroup>
-            <DropdownMenuSeparator />
-            {!mobile && (
-              <>
-                <DropdownMenuGroup>
-                  <DropdownMenuItem
-                    disabled={!connected}
-                    onClick={() => setKeyboard(true)}
-                  >
-                    <KeyboardIcon />
-                    {t("workspace.browser.keyboard")}
-                  </DropdownMenuItem>
-                </DropdownMenuGroup>
-                <DropdownMenuSeparator />
-              </>
-            )}
-            <DropdownMenuGroup>
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger>
+                  <span className="shrink-0">
+                    {t("workspace.browser.session")}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-right color-muted">
+                    {displaySessionName(tab.sessionName)}
+                  </span>
+                </DropdownMenuSubTrigger>
+                <DropdownMenuSubContent className="w-56">
+                  <DropdownMenuGroup>
+                    {[...names].map((name) => (
+                      <DropdownMenuItem
+                        key={name}
+                        disabled={name === tab.sessionName}
+                        onClick={() => switchTab(executor, name)}
+                      >
+                        <span className="min-w-0 truncate">
+                          {displaySessionName(name)}
+                        </span>
+                        {name === tab.sessionName && (
+                          <CheckIcon className="ml-auto" />
+                        )}
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuGroup>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuGroup>
+                    <DropdownMenuItem closeOnClick={false} onClick={retry}>
+                      <RefreshCwIcon />
+                      {t("workspace.browser.refresh")}
+                    </DropdownMenuItem>
+                  </DropdownMenuGroup>
+                </DropdownMenuSubContent>
+              </DropdownMenuSub>
               <DropdownMenuItem
                 variant="destructive"
                 disabled={!connected}
@@ -1687,7 +1741,7 @@ export function BrowserPanel({
           ref={keyboardRef}
           className="pointer-events-none absolute top-0 left-0 size-px resize-none opacity-0"
           aria-label={`${t("workspace.browser.canvas")} ${t("workspace.browser.keyboard")}`}
-          disabled={!connected}
+          disabled={!connected || readOnly}
           tabIndex={-1}
           autoComplete="off"
           spellCheck={false}
@@ -1754,7 +1808,9 @@ export function BrowserPanel({
       <ConfigurationChangeDialog
         open={confirm}
         onOpenChange={setConfirm}
-        title={t("workspace.browser.confirm", { name: tab.sessionName })}
+        title={t("workspace.browser.confirm", {
+          name: displaySessionName(tab.sessionName),
+        })}
         description={t("workspace.browser.warning")}
         confirmLabel={t("workspace.browser.end")}
         destructive

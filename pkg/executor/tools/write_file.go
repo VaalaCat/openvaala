@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"path/filepath"
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/executor"
@@ -68,7 +67,7 @@ func (t *writeFileToolImpl) Execute(ctx context.Context, call *defs.Item, _ chan
 		return newInvalidArgumentsResult(callID, err)
 	}
 	rootDirectory := t.workspace.GetRootDirectory()
-	relativePath, err := normalizeWritePath(rootDirectory, arguments.Path)
+	relativePath, err := normalizeWritePath(t.workspace, arguments.Path)
 	if err != nil {
 		return newInvalidArgumentsResult(callID, err)
 	}
@@ -77,13 +76,13 @@ func (t *writeFileToolImpl) Execute(ctx context.Context, call *defs.Item, _ chan
 	}
 
 	// 2. 检查目标本身；新建时创建父目录，覆写时保留已有权限。
-	absolutePath := filepath.Join(rootDirectory, relativePath)
+	absolutePath := workspace.GetWorkspaceAbsolutePath(t.workspace, rootDirectory, relativePath)
 	metadata, err := t.workspace.GetMetadata(ctx, absolutePath, false)
 	created := errors.Is(err, fs.ErrNotExist)
 	mode := fs.FileMode(0o644)
 	switch {
 	case created:
-		if parent := filepath.Dir(absolutePath); parent != rootDirectory {
+		if parent := workspace.GetWorkspaceParentPath(t.workspace, absolutePath); parent != rootDirectory {
 			if err := t.workspace.CreateDirectory(ctx, parent); err != nil {
 				return newFileWriteErrorResult(callID, "write_failed", fmt.Errorf("create parent directory for %q: %w", relativePath, err))
 			}

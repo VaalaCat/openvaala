@@ -264,10 +264,12 @@ func assertCodexJoinedMidMessage(t *testing.T, name string, live codexTurnMessag
 
 // TestMultiClientSlowReader 检查慢连接被移除时其他连接仍能收完回复。
 func TestMultiClientSlowReader(t *testing.T) {
+	t.Parallel()
 	// 1. 构建程序，分别在 Unix 和 stdio 模式下运行。
 	binary := buildOpenVaala(t)
 	for _, mode := range []string{"unix", "stdio"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			// 1. 打开两条连接并暂停其中一条的读取，再从另一条发起一轮流式回复。
 			model := newE2EModel(t)
 			config := writeE2EConfig(t, model.server.URL)

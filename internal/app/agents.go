@@ -10,8 +10,8 @@ import (
 	"strings"
 
 	"github.com/VaalaCat/mygo-kit"
-	s "github.com/VaalaCat/mygo/style"
 	"github.com/VaalaCat/mygo/ui"
+	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/agent"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
@@ -49,16 +49,6 @@ func (d *Desktop) loadAgentSettings() {
 	d.settingsLoading = true
 	d.tasks.Go(func() {
 		var err error
-		commands := make(map[string]string)
-		for _, info := range agents {
-			if err == nil && info.Type.IsExternal() {
-				var definition defs.AgentConfig
-				definition, err = client.GetAgent(ctx, info.Name)
-				if err == nil && definition.ACP != nil {
-					commands[info.Name] = definition.ACP.Command
-				}
-			}
-		}
 		var models []*defs.ModelDefinition
 		var presets []agent.AgentPreset
 		if err == nil {
@@ -80,65 +70,55 @@ func (d *Desktop) loadAgentSettings() {
 			}
 			d.settingsLoading, d.settingsError = false, err
 			if err == nil {
-				d.agentCommands, d.agentModels = commands, models
+				d.agentModels = models
 				d.agentPresets = presets
 			}
 		})
 	})
 }
 
-// agentsSettingsView 将新增和编辑表单放在 Agent 列表上方。
+// agentsSettingsView 显示 Agent 列表或当前草稿。
 func (d *Desktop) agentsSettingsView() {
-	if d.agentDraft != nil {
-		d.agentFormView()
+	if draft := d.agentDraft; draft != nil {
+		d.agentFormView(draft)
+		return
 	}
-	kit.SettingSection(d.t("settings.agents"), func() {
+	kit.SettingSection(kit.SettingSectionOpt{}, func() {
 		for _, info := range d.agents {
-			description := d.agentCommands[info.Name]
-			if !info.Type.IsExternal() && info.DefaultModel != (defs.ModelRef{}) {
-				description = info.DefaultModel.String()
+			label := d.t("agent.native")
+			if info.Type.IsExternal() {
+				label = string(info.Type)
+				if info.Type == defs.AgentTypeACP {
+					label = "ACP"
+				}
 			}
-			icon := agentBrandIcon(info.Icon)
-			kit.ListRow(kit.ListRowOpt{Setting: true,
-				Title: info.Name, Description: description, Icon: icon,
-				Selected: d.agentDraft != nil && d.agentDraft.editingName == info.Name,
-			}).Label(info.Name).Style(s.Width(s.Fill)).OnClick(func() {
-				d.openAgentSettings(info.Name)
-				d.settingsChanged.Notify()
-			})
+			kit.FormRow(kit.FormRowOpt{Title: info.Name, Description: info.Description, Open: func() { d.openAgentSettings(info.Name) }, Trailing: func() { kit.SettingValue(label) }}).Key(info.Name)
 		}
-	}, func() {
-		if d.agentDraft == nil || d.agentDraft.editingName != "" {
-			kit.ToolButton(kit.IconPlus, d.t("agent.add"), false).Style(s.AlignSelf(s.Start)).Disabled(d.agentSaving || d.settingsLoading || d.settingsError != nil).OnClick(func() {
-				d.openAgentSettings("")
-				d.settingsChanged.Notify()
-			})
-		}
+		kit.FormRow(kit.FormRowOpt{Title: d.t("settings.add"), Open: func() { d.openAgentSettings("") }, Disabled: func() bool { return d.agentSaving || d.settingsLoading || d.settingsError != nil }})
 	})
 }
 
 // openAgentSettings 打开草稿或读取已保存的配置。
 func (d *Desktop) openAgentSettings(name string) {
-	if d.isAgentDirty() {
-		d.confirm = confirmation{Kind: "select-agent", Name: name}
-		d.confirmOpen = true
-		d.dialogsChanged.Notify()
-		return
-	}
+	d.agentOpenRequest++
+	d.agentSubpage = ""
+	d.agentEditorScroll = nil
+	d.agentSettingsSkills, d.agentSkillsLoading, d.agentSkillsError = nil, false, nil
 	d.settingsError = nil
 	if name == "" {
 		d.setAgentDraft(defs.AgentConfig{Type: defs.AgentTypeNative}, "")
+		d.settingsChanged.Notify()
 		return
 	}
 	if d.client == nil {
 		return
 	}
-	client, request := d.client, d.settingsRequest
+	client, request := d.client, d.agentOpenRequest
 	d.tasks.Go(func() {
 		definition, err := client.GetAgent(d.ctx, name)
 		d.window.Update(func() {
 			defer d.settingsChanged.Notify()
-			if d.closed || d.settingsRequest != request {
+			if d.closed || d.agentOpenRequest != request || d.page != "agents" {
 				return
 			}
 			d.settingsError = err
@@ -151,11 +131,6 @@ func (d *Desktop) openAgentSettings(name string) {
 
 // setAgentDraft 用服务端配置建立可编辑的原文和保存基线。
 func (d *Desktop) setAgentDraft(definition defs.AgentConfig, name string) {
-	if name == "" && d.agentBaseline.editingName != "" {
-		d.agentBeforeAdd = d.agentBaseline
-	} else {
-		d.agentBeforeAdd = agentSettingsDraft{}
-	}
 	d.agentPresetQuery = ""
 	draft := newAgentSettingsDraft(definition, name)
 	d.agentDraft = &draft
@@ -167,7 +142,6 @@ func newAgentSettingsDraft(definition defs.AgentConfig, name string) agentSettin
 	draft := agentSettingsDraft{
 		definition: definition, editingName: name, kind: string(definition.Type),
 		tools: strings.Join(definition.Tools, " "), skills: strings.Join(definition.Skills, " "),
-		mcp: strings.Join(definition.MCPServers, " "),
 	}
 	if draft.kind == "" {
 		draft.kind = string(defs.AgentTypeNative)
@@ -187,121 +161,203 @@ func (d *Desktop) isAgentDirty() bool {
 	return d.agentDraft != nil && !reflect.DeepEqual(*d.agentDraft, d.agentBaseline)
 }
 
-// agentFormView 绘制对应执行类型的 Agent 字段。
-func (d *Desktop) agentFormView() {
-	draft := d.agentDraft
-	title := draft.editingName
-	if title == "" {
-		title = d.t("agent.add")
+// agentFormView 显示原生或外部 Agent 的字段，子页直接编辑草稿。
+func (d *Desktop) agentFormView(draft *agentSettingsDraft) {
+	if d.agentError != nil {
+		d.errorMessageView(d.agentError)
 	}
-	kit.SettingSection(title, func() {
-		if draft.editingName == "" {
+	kind := defs.AgentType(draft.kind)
+	switch d.agentSubpage {
+	case "tools":
+		d.agentCapabilityView(draft, false)
+		return
+	case "skills":
+		d.agentCapabilityView(draft, true)
+		return
+	case "environment":
+		d.keyValueSection("", &draft.env, keyValueSectionOpt{addLabel: d.t("agent.add.env"), removeLabel: d.t("delete")})
+		return
+	}
+	if draft.editingName == "" {
+		kit.SettingSection(kit.SettingSectionOpt{}, func() {
 			d.agentPresetView(draft)
-			kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: d.t("agent.type"), Description: "", Control: func() {
-				d.settingSelectView("agent-type", d.t("agent.type"), &draft.kind, kit.SelectOpt{
-					Options: selectOptions([]string{"native", "acp"}, []string{d.t("agent.native"), "ACP"}),
-				})
-			}})
-		}
-		d.settingInputRow("agent-name", d.t("agent.name"), "", &draft.definition.Name, settingInputOpt{ReadOnly: draft.editingName != ""})
-		d.settingInputRow("agent-description", d.t("agent.description"), "", &draft.definition.Description, settingInputOpt{})
-		kind := defs.AgentType(draft.kind)
-		if kind == defs.AgentTypeACP {
-			d.settingInputRow("agent-command", d.t("agent.command"), "", &draft.command, settingInputOpt{})
-			kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindText, Title: d.t("agent.args"), Description: "", Control: func() {
-				text := ui.NewSignal(draft.args)
-				kit.TextArea(text).OnChange(func() { draft.args = text.Peek(); d.settingsDraftChanged.Notify() }).Label(d.t("agent.args")).Style(s.Height(kit.GetTheme().Space(16)))
-			}})
-		} else if !kind.IsExternal() {
-			d.agentModelRow("agent-model", d.t("agent.model"), &draft.definition.Model)
-			d.agentModelRow("agent-compact-model", d.t("agent.compact.model"), &draft.definition.CompactModel)
-			kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindText, Title: d.t("agent.instructions"), Description: "", Control: func() {
-				text := ui.NewSignal(draft.definition.Instructions)
-				kit.TextArea(text).OnChange(func() { draft.definition.Instructions = text.Peek(); d.settingsDraftChanged.Notify() }).Label(d.t("agent.instructions")).Style(s.Height(kit.GetTheme().Space(24)))
-			}})
-			d.settingInputRow("agent-max-steps", d.t("agent.max.steps"), "", &draft.maxSteps, settingInputOpt{})
-		}
-		tools, skills, hint := d.t("agent.tools"), d.t("agent.skills"), ""
-		if kind.IsExternal() {
-			tools, skills, hint = d.t("agent.external.tools"), d.t("agent.external.skills"), d.t("agent.external.hint")
-		}
-		d.settingInputRow("agent-tools", tools, hint, &draft.tools, settingInputOpt{})
-		d.settingInputRow("agent-skills", skills, hint, &draft.skills, settingInputOpt{})
-		d.settingInputRow("agent-mcp", "MCP", "", &draft.mcp, settingInputOpt{})
-	})
-	if defs.AgentType(draft.kind) == defs.AgentTypeACP {
-		d.keyValueSection(d.t("agent.env"), &draft.env, keyValueSectionOpt{
-			nameWidth: 160, valueWidth: settingInputWidth, addLabel: d.t("agent.add.env"),
-			removeLabel: d.t("delete"), removeIcon: kit.IconX,
+			d.settingChoiceRow(d.t("agent.type"), &draft.kind, kit.SelectOpt{Options: selectOptions([]string{"native", "acp"}, []string{d.t("agent.native"), "ACP"})}).OnChange(d.settingsChanged.Notify)
+			d.settingInputRow("agent-name", d.t("agent.name"), "", &draft.definition.Name, settingInputOpt{})
 		})
 	}
+	kit.SettingSection(kit.SettingSectionOpt{Title: d.t("executor.section.basic")}, func() {
+		d.settingInputRow("agent-description", d.t("agent.description"), "", &draft.definition.Description, settingInputOpt{})
+	})
+	if kind == defs.AgentTypeACP {
+		kit.SettingSection(kit.SettingSectionOpt{Title: d.t("agent.launch")}, func() {
+			d.settingInputRow("agent-command", d.t("agent.command"), "", &draft.command, settingInputOpt{})
+			args := ui.NewSignal(draft.args)
+			kit.FormRow(kit.FormRowOpt{Title: d.t("agent.args"), Multiline: args}).OnChange(func() { draft.args = args.Peek(); d.settingsDraftChanged.Notify() })
+			d.settingsSubpageRow(d.t("agent.env"), d.settingsCount(len(draft.env), "settings.unset"), func() { d.agentSubpage = "environment"; d.settingsChanged.Notify() })
+		})
+	} else if !kind.IsExternal() {
+		kit.SettingSection(kit.SettingSectionOpt{Title: d.t("model")}, func() {
+			d.agentModelRow("agent-model", d.t("default.model"), &draft.definition.Model)
+			d.agentModelRow("agent-compact-model", d.t("agent.compact.model"), &draft.definition.CompactModel)
+			d.settingInputRow("agent-max-steps", d.t("agent.max.steps"), "", &draft.maxSteps, settingInputOpt{Placeholder: d.t("agent.max.steps.placeholder")})
+		})
+		kit.SettingSection(kit.SettingSectionOpt{Title: d.t("agent.instructions")}, func() {
+			d.settingMultilineRow(d.t("agent.instructions"), "", &draft.definition.Instructions).Key("instructions")
+		})
+		kit.SettingSection(kit.SettingSectionOpt{Title: d.t("agent.root.instructions"), Footer: d.t("agent.root.instructions.hint")}, func() {
+			d.settingMultilineRow(d.t("agent.root.instructions"), "", &draft.definition.RootInstructions).Key("root-instructions")
+		})
+	}
+	title, footer := d.t("agent.capabilities"), ""
+	if kind.IsExternal() {
+		title, footer = d.t("agent.external.capabilities"), d.t("agent.external.hint")
+	}
+	kit.SettingSection(kit.SettingSectionOpt{Title: title, Footer: footer}, func() {
+		d.settingsSubpageRow(d.t("agent.tools"), d.agentCapabilitySummary(draft.tools, draft.toolsEmpty), func() { d.agentSubpage = "tools"; d.settingsChanged.Notify() })
+		d.settingsSubpageRow(d.t("agent.skills"), d.agentCapabilitySummary(draft.skills, draft.skillsEmpty), func() { d.agentSubpage = "skills"; d.loadAgentSettingsSkills(); d.settingsChanged.Notify() })
+	})
 	if draft.editingName != "" && draft.editingName != "default" {
-		kit.DangerButton(d.t("agent.delete")).Style(s.AlignSelf(s.Start)).Disabled(func() bool { d.settingsDraftChanged.Get(); return d.isAgentDirty() || d.agentSaving }).OnClick(func() {
+		d.settingsDeleteRow(func() bool { return d.isAgentDirty() || d.agentSaving }, func() {
 			d.confirm = confirmation{Kind: "delete-agent", Name: draft.editingName}
 			d.confirmError = nil
 			d.confirmOpen = true
 			d.dialogsChanged.Notify()
 		})
 	}
-	if d.agentError != nil {
-		d.errorMessageView(d.agentError)
+}
+
+func (d *Desktop) loadAgentSettingsSkills() {
+	if d.client == nil || d.agentSkillsLoading || d.agentSettingsSkills != nil {
+		return
 	}
+	d.agentSkillsLoading, d.agentSkillsError = true, nil
+	client, ctx := d.client, cmp.Or(d.foregroundCtx, d.ctx)
+	request := d.settingsRequest
+	d.tasks.Go(func() {
+		items, err := client.GetSkills(ctx, &runtimeclient.GetSkillsRequest{AgentName: "default", IncludeDisabled: true})
+		d.window.Update(func() {
+			if d.closed || d.settingsRequest != request {
+				return
+			}
+			d.agentSkillsLoading, d.agentSkillsError = false, err
+			d.agentSettingsSkills = items
+			d.settingsChanged.Notify()
+		})
+	})
+}
+
+func (d *Desktop) agentCapabilitySummary(selected string, empty bool) string {
+	if empty {
+		return d.t("settings.no.selection")
+	}
+	return d.settingsCount(len(strings.Fields(selected)), "settings.all")
+}
+
+func (d *Desktop) agentCapabilityView(draft *agentSettingsDraft, skills bool) {
+	value, empty := &draft.tools, &draft.toolsEmpty
+	names := []string{"read_file", "write_file", "edit_file", "apply_patch", "glob", "grep", "bash", "read_command_output", "write_stdin", "stop_command", "list_commands"}
+	if skills {
+		value, empty = &draft.skills, &draft.skillsEmpty
+		names = nil
+		for _, info := range d.agentSettingsSkills {
+			names = append(names, info.Name)
+		}
+	}
+	names = append(names, strings.Fields(*value)...)
+	slices.Sort(names)
+	names = slices.Compact(names)
+	isAll := func() bool { return !*empty && *value == "" }
+	setSelected := func(selected []string, all bool) {
+		slices.Sort(selected)
+		selected = slices.Compact(selected)
+		all = all || !skills && len(names) != 0 && slices.Equal(selected, names)
+		*empty = !all && len(selected) == 0
+		if all {
+			*value = ""
+		} else {
+			*value = strings.Join(selected, " ")
+		}
+		d.settingsDraftChanged.Notify()
+	}
+	kit.SettingSection(kit.SettingSectionOpt{LiveFooter: func() string {
+		d.settingsDraftChanged.Get()
+		if *empty {
+			return d.t("agent.select.at.least.one")
+		}
+		return ""
+	}}, func() {
+		if skills && d.agentSkillsError != nil {
+			kit.FormRow(kit.FormRowOpt{Title: d.t("retry"), Error: d.agentSkillsError.Error(), Action: func() { d.loadAgentSettingsSkills(); d.settingsChanged.Notify() }})
+		}
+		all := ui.NewSignal(isAll())
+		ui.Effect(func() { d.settingsDraftChanged.Get(); all.Set(isAll()) })
+		kit.FormRow(kit.FormRowOpt{Title: d.t("settings.all"), Check: all, CheckMixed: func() bool {
+			d.settingsDraftChanged.Get()
+			return !isAll() && !*empty
+		}}).OnChange(func() { setSelected(nil, all.Peek()) })
+		for _, name := range names {
+			checked := ui.NewSignal(false)
+			ui.Effect(func() {
+				d.settingsDraftChanged.Get()
+				checked.Set(isAll() || slices.Contains(strings.Fields(*value), name))
+			})
+			kit.FormRow(kit.FormRowOpt{Title: name, Check: checked}).OnChange(func() {
+				selected := strings.Fields(*value)
+				if isAll() {
+					selected = slices.Clone(names)
+				}
+				if checked.Peek() {
+					selected = append(selected, name)
+				} else {
+					selected = slices.DeleteFunc(selected, func(item string) bool { return item == name })
+				}
+				setSelected(selected, false)
+			})
+		}
+		if skills {
+			added := ""
+			d.settingAddRow(d.t("agent.skill.name"), "", &added, func() bool { return strings.TrimSpace(added) == "" }, func() {
+				selected := strings.Fields(*value)
+				if isAll() {
+					selected = slices.Clone(names)
+				}
+				setSelected(append(selected, strings.Fields(added)...), false)
+				d.settingsChanged.Notify()
+			})
+		}
+	})
 }
 
 // agentPresetView 展开并搜索带品牌图标的 ACP 预设。
 func (d *Desktop) agentPresetView(draft *agentSettingsDraft) {
-	label := d.t("provider.preset")
-	kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindText, Title: label, Description: "", Control: func() {
-		theme := kit.GetTheme()
-		query := ui.NewSignal(d.agentPresetQuery)
-		picker := ui.ComboboxBase(query)
-		input := picker.Input.Placeholder(d.t("agent.preset.placeholder")).OnChange(func() { d.agentPresetQuery = query.Peek() }).Label(label).Disabled(len(d.agentPresets) == 0 || d.agentSaving)
-		theme.TextRole(input, kit.TextUI).Style(s.Width(settingInputWidth), s.Height(theme.Metrics.ControlHeight), s.Padding(0, theme.Space(2)), s.Background(theme.Colors.Input), s.BorderWidth(1), s.BorderColor(theme.Colors.Border))
-		kit.StyleControlFocus(input)
-		picker.Popup(func(panel ui.Element) {
-			panel.Style(s.Width(settingInputWidth), s.MaxHeight(320), s.Padding(theme.Space(1)), s.Margin(theme.Space(1), 0, 0, 0), s.Background(theme.Colors.Raised), s.BorderWidth(1), s.BorderColor(theme.Colors.Border), s.Radius(theme.Metrics.RadiusLarge))
-			ui.ScrollView().Style(s.MaxHeight(312)).Children(func() {
-				ui.Dynamic(func() {
-					filter := strings.ToLower(picker.Filter())
-					for _, preset := range d.agentPresets {
-						if !strings.Contains(strings.ToLower(preset.DisplayName+" "+preset.Name+" "+preset.Command), filter) {
-							continue
-						}
-						row := picker.Item(preset.Name).Label(preset.DisplayName).Style(s.Height(theme.Metrics.ControlHeight), s.Padding(0, theme.Space(2)), s.Gap(theme.Space(2)), s.Align(s.Center), s.Radius(theme.Metrics.Radius), s.Background(func() s.Color {
-							if name, ok := picker.Highlighted(); ok && name == preset.Name {
-								return theme.Colors.Hover
-							}
-							return s.Transparent
-						}))
-						row.Children(func() {
-							ui.Icon(agentIcons[preset.Icon]).Style(s.Width(kit.IconSizeLarge), s.Height(kit.IconSizeLarge))
-							theme.TextRole(ui.Text(preset.DisplayName).Style(s.SingleLine(true)), kit.TextUI)
-						})
-						row.OnClick(func() {
-							used := make([]string, 0, len(d.agents))
-							for _, info := range d.agents {
-								used = append(used, info.Name)
-							}
-							filled := newAgentSettingsDraft(defs.AgentConfig{
-								Name: agent.GetAgentPresetName(preset.Name, used), Type: defs.AgentTypeACP, Description: preset.Description,
-								ACP: &defs.ACPCommand{Command: preset.Command, Args: preset.Args, Env: preset.Env, EphemeralParamOverwrite: preset.EphemeralParamOverwrite},
-							}, "")
-							draft.definition.Name, draft.definition.Description = filled.definition.Name, filled.definition.Description
-							draft.definition.ACP = filled.definition.ACP
-							draft.kind, draft.command, draft.args, draft.env = filled.kind, filled.command, filled.args, filled.env
-							d.agentPresetQuery = preset.DisplayName
-							d.settingsChanged.Notify()
-						})
-					}
-				})
-			})
-		})
-	}})
+	label := d.t("agent.preset")
+	options := make([]kit.SelectOption, 0, len(d.agentPresets))
+	for _, preset := range d.agentPresets {
+		options = append(options, kit.SelectOption{Value: preset.Name, Label: preset.DisplayName, Icon: agentBrandIcon(preset.Icon)})
+	}
+	picked := ui.NewSignal(d.agentPresetQuery)
+	kit.FormRow(kit.FormRowOpt{Title: label, Select: picked, Choices: kit.SelectOpt{Options: options, Searchable: true, Placeholder: d.t("agent.preset.placeholder")}, Disabled: func() bool { return len(options) == 0 || d.agentSaving }}).OnChange(func() {
+		for _, preset := range d.agentPresets {
+			if preset.Name != picked.Peek() {
+				continue
+			}
+			used := make([]string, 0, len(d.agents))
+			for _, info := range d.agents {
+				used = append(used, info.Name)
+			}
+			filled := newAgentSettingsDraft(defs.AgentConfig{Name: agent.GetAgentPresetName(preset.Name, used), Type: defs.AgentTypeACP, Description: preset.Description, ACP: &defs.ACPCommand{Command: preset.Command, Args: preset.Args, Env: preset.Env, EphemeralParamOverwrite: preset.EphemeralParamOverwrite}}, "")
+			draft.definition.Name, draft.definition.Description, draft.definition.ACP = filled.definition.Name, filled.definition.Description, filled.definition.ACP
+			draft.kind, draft.command, draft.args, draft.env = filled.kind, filled.command, filled.args, filled.env
+			d.agentPresetQuery = preset.Name
+			d.settingsChanged.Notify()
+			break
+		}
+	})
 }
 
 // agentModelRow 使用与其他设置项一致的下拉选择原生模型。
 func (d *Desktop) agentModelRow(key, label string, model **defs.AgentModelConfig) {
-	options := []kit.SelectOption{{Label: d.t("default.badge")}}
+	options := []kit.SelectOption{{Label: d.t("agent.use.default")}}
 	selected := ""
 	if *model != nil {
 		selected = (*model).Provider + "/" + (*model).Model
@@ -310,19 +366,20 @@ func (d *Desktop) agentModelRow(key, label string, model **defs.AgentModelConfig
 		ref := definition.Ref.String()
 		options = append(options, kit.SelectOption{Value: ref, Label: ref})
 	}
-	kit.FormRow(kit.FormRowOpt{Kind: kit.FormKindValue, Title: label, Description: "", Control: func() {
-		d.settingSelectView(key, label, &selected, kit.SelectOpt{Options: options, Searchable: true}).OnChange(func() {
-			*model = nil
-			if selected != "" {
-				ref, _ := defs.ParseModelRef(selected)
-				*model = &defs.AgentModelConfig{Provider: ref.ProviderID, Model: ref.ModelID}
-			}
-		})
-	}})
+	d.settingChoiceRow(label, &selected, kit.SelectOpt{Options: options, Searchable: true}).Key(key).OnChange(func() {
+		*model = nil
+		if selected != "" {
+			ref, _ := defs.ParseModelRef(selected)
+			*model = &defs.AgentModelConfig{Provider: ref.ProviderID, Model: ref.ModelID}
+		}
+	})
 }
 
 // saveAgentSettings 提交完整定义，成功后更新列表与草稿基线。
 func (d *Desktop) saveAgentSettings(draft *agentSettingsDraft) {
+	if d.agentSaving || draft.toolsEmpty || draft.skillsEmpty {
+		return
+	}
 	tab := d.workspace.getRootSessionTab()
 	value := draft.definition
 	value.Type = defs.AgentType(draft.kind)
@@ -332,12 +389,9 @@ func (d *Desktop) saveAgentSettings(draft *agentSettingsDraft) {
 		return
 	}
 	value.Tools, value.Skills = strings.Fields(draft.tools), strings.Fields(draft.skills)
-	value.MCPServers = nil
-	if fields := strings.Fields(draft.mcp); len(fields) > 0 {
-		value.MCPServers = fields
-	}
 	if value.Type == defs.AgentTypeACP {
 		value.Model, value.CompactModel, value.Instructions, value.MaxSteps = nil, nil, "", nil
+		value.RootInstructions = ""
 		command := defs.ACPCommand{Command: strings.TrimSpace(draft.command), Env: keyValueMap(draft.env)}
 		if value.ACP != nil {
 			command.ParamOverwrite = value.ACP.ParamOverwrite
@@ -359,6 +413,12 @@ func (d *Desktop) saveAgentSettings(draft *agentSettingsDraft) {
 			value.MaxSteps = new(steps)
 		}
 	}
+	submitted := *draft
+	submitted.env = nil
+	for _, row := range draft.env {
+		copy := *row
+		submitted.env = append(submitted.env, &copy)
+	}
 	d.agentSaving, d.agentError = true, nil
 	client := d.client
 	server, foreground, ctx := d.serverConnection, d.foregroundRequest, cmp.Or(d.foregroundCtx, d.ctx)
@@ -375,7 +435,11 @@ func (d *Desktop) saveAgentSettings(draft *agentSettingsDraft) {
 			}
 			d.agentSaving, d.agentError = false, err
 			if err == nil {
-				d.setAgentDraft(value, value.Name)
+				if d.agentDraft == draft {
+					submitted.editingName, submitted.definition.Name = value.Name, value.Name
+					draft.editingName, draft.definition.Name = value.Name, value.Name
+					d.agentBaseline = submitted
+				}
 				d.loadAgentSettings()
 				d.loadModels(tab, tab.getReadingTarget())
 				d.showSuccess(d.t("agent.saved"), value.Name)

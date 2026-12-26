@@ -111,7 +111,7 @@ class WorldRPCChannelTest {
 internal fun readWorldTestdata(name: String): String {
     val repoRoot = System.getProperty("openvaala.repoRoot")
         ?: error("openvaala.repoRoot system property is not set")
-    val file = File(repoRoot, "pkg/world/testdata/$name")
+    val file = File(repoRoot, "pkg/world/peer/testdata/$name")
     assertTrue(file.isFile, "Missing Go testdata fixture: ${file.absolutePath}")
     return file.readText()
 }

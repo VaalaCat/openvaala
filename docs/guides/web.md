@@ -35,7 +35,7 @@ The part after `#token=` is the runtime server's access token, and the only cred
   - **RPC** — the raw messages between the page and the runtime server, which you can filter, pause and download.
   - **Debug** — the stored data behind any message or tool call.
 - **Conversation settings** — the conversation's executors and working directories, its MCP servers and their status, and the skills it can use.
-- **Settings** — language (English or Chinese) and appearance; model providers, including fetching a provider's model list; read-only lists of executors, hooks and skills; and **Reload config**.
+- **Settings** — language (English or Chinese) and appearance; model providers, including fetching a provider's model list; executor settings, a read-only hook list, Skill enable/disable switches, and **Reload config**.
 
 There is no first-run wizard in the web UI. If no model is configured, add one under **Settings → Model providers**.
 
@@ -57,6 +57,12 @@ A **terminal** tab opens a shell on the working directory of the conversation it
 A running terminal also appears as a tab on other devices that open the same conversation, and you can type in it from either one. After a lot of output, reloading may leave a full-screen program such as vim looking wrong until you reopen it. If the screen gets garbled, choose **Reset terminal** in the **+** menu (or in the tab list on a narrow screen) to clear the kept output and redraw.
 
 When you switch away from a conversation that still has a side conversation or a running terminal, it stays in the background: the side conversation is not dropped and the terminal keeps running. Other conversations stop receiving updates while you are away, and reconnect with the same tabs and splits when you come back. The tabs and splits of the 50 most recently used conversations are kept in the browser. After a reload, the conversation in the address bar gets its layout back right away and the others when you open them. The page for a new conversation has no tabs; it becomes a normal conversation after you send the first message.
+
+### Desktop and browser panels
+
+When any executor has a desktop available, choose **Desktop** in the tab bar's **+** menu (or the tab drawer on a narrow screen); if several are available, pick a machine from the submenu without changing the conversation's work location. You can watch the screen, click, drag, scroll, type and send key combinations. Clipboard sync and resolution changes depend on the desktop source. The desktop runs on the executor machine, not on the device running your browser. See [local, SSH, and VNC setup](computer-use.md#desktop-panel) and [troubleshooting](computer-use.md#desktop-troubleshooting).
+
+Use **Read-only** to watch without sending mouse or keyboard input. In a narrow browser panel, find it in the toolbar's **⋯** menu. In a narrow desktop panel, **Read-only** stays on the toolbar, while resolution and key combinations move into **⋯**. Turn **Read-only** off to take control again. It applies only to your panel; it does not stop the Agent from working.
 
 ### Ask on the side with /btw
 

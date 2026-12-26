@@ -62,9 +62,23 @@ type codexToolArguments struct {
 }
 
 // getThreadItems 将正序日志转换为 Codex Item 列表。
-func (t *codexItemTranslator) getThreadItems(items []*defs.Item) []codexThreadItemEntry {
-	// 1. 截取 session_fork 之后的内容，按 CallID 配对工具结果。
+func (t *codexItemTranslator) getThreadItems(items []*defs.Item, modelCallsWithReply map[turnModelCall]struct{}) []codexThreadItemEntry {
+	// 1. 截取 session_fork 之后的内容，过滤尾随加密空推理，按 CallID 配对工具结果。
 	items = getItemsAfterSessionFork(items)
+	if modelCallsWithReply == nil {
+		modelCallsWithReply = make(map[turnModelCall]struct{})
+	}
+	visibleItems := make([]*defs.Item, 0, len(items))
+	for _, item := range items {
+		call := turnModelCall{item.TurnID, item.ModelCallID}
+		if isModelReply(item) {
+			modelCallsWithReply[call] = struct{}{}
+		} else if _, seen := modelCallsWithReply[call]; seen && isEmptyEncryptedReasoning(item) {
+			continue
+		}
+		visibleItems = append(visibleItems, item)
+	}
+	items = visibleItems
 	resultsByCall := getToolResultsByCall(items)
 	entries := make([]codexThreadItemEntry, 0, len(items))
 	// 2. 按原始位置转换工具调用或独立 Item，不显示的 Item 和无调用的结果跳过；回复 phase 只按本段后续输出确定，跨页输出不计入。
@@ -145,6 +159,9 @@ func (t *codexItemTranslator) getStandaloneItem(item *defs.Item) codexThreadItem
 	case defs.ItemMessage:
 		return t.getMessageItem(item)
 	case defs.ItemReasoning:
+		if item.Reasoning == nil {
+			return nil
+		}
 		return &codexReasoningItem{
 			Type:    codexItemReasoning,
 			ID:      string(item.ID),

@@ -3,10 +3,8 @@ package cli
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
-	"syscall"
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
@@ -50,8 +48,10 @@ func runACPCommand(ctx context.Context, args *AppArgs) (err error) {
 	}
 	writeRuntimeServerNotice(ctx, args.Stderr, server)
 	// 3. 把管道或 socket 输入改成可中断的，创建 acpAgent。
-	if input, err = getInterruptibleInput(input); err != nil {
-		return err
+	if file, ok := input.(*os.File); ok {
+		if input, err = getInterruptibleInput(file); err != nil {
+			return err
+		}
 	}
 	host := &acpAgent{
 		config:    args.Config,
@@ -67,25 +67,4 @@ func runACPCommand(ctx context.Context, args *AppArgs) (err error) {
 		return nil
 	}
 	return err
-}
-
-// getInterruptibleInput 把管道和 socket 输入改成非阻塞文件，阻塞中的 Read 能被 Close 中断。
-func getInterruptibleInput(input io.ReadCloser) (io.ReadCloser, error) {
-	// 1. 不是文件，或不是管道和 socket 时原样返回。
-	file, ok := input.(*os.File)
-	if !ok {
-		return input, nil
-	}
-	info, err := file.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("inspect stdin: %w", err)
-	}
-	if info.Mode()&(os.ModeNamedPipe|os.ModeSocket) == 0 {
-		return input, nil
-	}
-	// 2. 把描述符设为非阻塞，用同一个描述符新建文件对象返回。
-	if err := syscall.SetNonblock(int(file.Fd()), true); err != nil {
-		return nil, fmt.Errorf("prepare stdin: %w", err)
-	}
-	return os.NewFile(file.Fd(), file.Name()), nil
 }

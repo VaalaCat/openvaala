@@ -12,7 +12,9 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"strings"
 
+	"github.com/VaalaCat/openvaala/pkg/defs"
 	gobash "github.com/mark3labs/go-bash"
 	gobashfs "github.com/mark3labs/go-bash/fs"
 )
@@ -80,6 +82,12 @@ func NewVirtualWorkspace(opt *VirtualWorkspaceOpt) (Workspace, error) {
 	}, nil
 }
 
+// GetPathStyle 返回虚拟文件系统的 POSIX 路径写法。
+func (*virtualWorkspaceImpl) GetPathStyle() defs.PathStyle { return defs.PathStylePOSIX }
+
+// UsesShellProcessCommand 虚拟工作区是否通过解释器启动 stdio 进程？
+func (*virtualWorkspaceImpl) UsesShellProcessCommand() bool { return true }
+
 // GetRootDirectory 返回虚拟工作区根目录。
 func (w *virtualWorkspaceImpl) GetRootDirectory() string {
 	// 1. 读取配置中的根目录。
@@ -139,7 +147,7 @@ func (w *virtualWorkspaceImpl) OpenFileReader(ctx context.Context, filePath stri
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	file, err := w.shell.FS().Open(getAbsolutePath(w.opt.RootDirectory, filePath))
+	file, err := w.shell.FS().Open(getPOSIXAbsolutePath(w.opt.RootDirectory, filePath))
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +160,7 @@ func (w *virtualWorkspaceImpl) CreateFileWriter(ctx context.Context, filePath st
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	target := getAbsolutePath(w.opt.RootDirectory, filePath)
+	target := getPOSIXAbsolutePath(w.opt.RootDirectory, filePath)
 	fileSystem := w.shell.FS()
 	if err := fileSystem.MkdirAll(path.Dir(target), 0o755); err != nil {
 		return nil, err
@@ -262,7 +270,7 @@ func (w *virtualWorkspaceImpl) GetHTTPProxy(*http.Request) (*url.URL, error) {
 func (w *virtualWorkspaceImpl) getWritablePath(target string) (string, error) {
 	// 1. 检查规范路径，再解析已有目标或父目录的符号链接并再次检查范围。
 	cleaned := path.Clean(target)
-	if _, err := getRelativePath(w.opt.RootDirectory, cleaned); err != nil {
+	if _, err := GetWorkspaceRelativePath(w, w.opt.RootDirectory, cleaned); err != nil {
 		return "", err
 	}
 	resolved := cleaned
@@ -271,7 +279,7 @@ func (w *virtualWorkspaceImpl) getWritablePath(target string) (string, error) {
 	} else if parent, err := w.shell.FS().Realpath(path.Dir(cleaned)); err == nil {
 		resolved = path.Join(parent, path.Base(cleaned))
 	}
-	if _, err := getRelativePath(w.opt.RootDirectory, resolved); err != nil {
+	if _, err := GetWorkspaceRelativePath(w, w.opt.RootDirectory, resolved); err != nil {
 		return "", err
 	}
 	return cleaned, nil
@@ -290,8 +298,25 @@ func (p *virtualProcessImpl) run(ctx context.Context, shell *gobash.Bash, reques
 	// 1. 设置结束时的取消和通道关闭，运行解释器并接入输入输出。
 	defer close(p.finished)
 	defer p.cancel()
-	result, err := shell.Exec(ctx, request.Command, gobash.ExecOptions{
+	command := request.Command
+	if request.Program != "" {
+		command = QuoteShellWord(request.Program)
+		for _, arg := range request.Args {
+			command += " " + QuoteShellWord(arg)
+		}
+	}
+	var environment map[string]string
+	if len(request.Env) > 0 {
+		environment = make(map[string]string, len(request.Env))
+		for _, variable := range request.Env {
+			if key, value, ok := strings.Cut(variable, "="); ok {
+				environment[key] = value
+			}
+		}
+	}
+	result, err := shell.Exec(ctx, command, gobash.ExecOptions{
 		Cwd:    request.Directory,
+		Env:    environment,
 		Stdin:  request.Stdin,
 		Stdout: getOutputWriter(request.Stdout),
 		Stderr: getOutputWriter(request.Stderr),

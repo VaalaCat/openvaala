@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/VaalaCat/mygo-kit"
+	kit "github.com/VaalaCat/mygo-kit"
 	"github.com/VaalaCat/mygo/ui"
 	"github.com/VaalaCat/mygo/ui/editor"
 	"github.com/VaalaCat/openvaala/internal/config"
@@ -22,7 +22,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/VaalaCat/openvaala/pkg/storage"
-	"github.com/VaalaCat/openvaala/pkg/world"
+	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
 )
 
 // ---- Session 阅读请求 ----
@@ -67,6 +67,9 @@ type desktopPane struct {
 	first, second    *desktopPane
 	tabs             []desktopTab
 	selectedTabIndex int
+	noticeAnchor     func() ui.Rect
+	// sessionOpenSeq 标记分屏中最近一次打开 Session 的操作。
+	sessionOpenSeq uint64
 }
 
 type desktopTab interface{ isDesktopTab() }
@@ -83,13 +86,14 @@ type messageReadingPosition struct {
 // sessionTab 接收一个会话的订阅、分页结果及阅读操作。
 type sessionTab struct {
 	pinRequested   bool                 // 本次提交的提问行就绪，下一帧滚至顶部。
-	pinnedTurn     string               // 本机提问对应的消息行键。
+	pinnedTurn     string               // 要留屏的提问行键。
 	submittedItems map[defs.ItemID]bool // 等待显示的本机输入，值表示是否排队或插话。
 
 	itemsChanged         ui.Signal[struct{}] // 消息、分页及轮次记录。
 	pendingInputsChanged ui.Signal[struct{}] // 排队条目与允许插话的轮次。
 	activeTurnChanged    ui.Signal[struct{}] // 活动轮或运行状态变化。
 	contextUsageChanged  ui.Signal[struct{}] // 用量和上下文详情。
+	readErrorsChanged    ui.Signal[struct{}] // 右栏的读取错误。
 	queueExpanded        *ui.Signal[bool]    // 随会话保留用户选择。
 	historySource        string              // 重订阅只在切换历史来源时丢弃提问位置。
 	optionsChanged       ui.Signal[struct{}] // 执行 Agent、模型和选项。
@@ -107,6 +111,7 @@ type sessionTab struct {
 	modelRequest         uint64
 	models               runtime.ModelList
 	modelLoading         bool
+	modelError           error // 最近一次读取模型列表失败的错误。
 	modelsLoaded         bool
 	externalMoreOpen     ui.Signal[bool]
 
@@ -124,7 +129,7 @@ type sessionTab struct {
 	historyRestoring      bool
 	historyLoading        bool
 	historyError          error
-	replyJump             *defs.ReferenceContent
+	replyJump             ui.Signal[*defs.ReferenceContent]
 	replyLocated          bool
 	messageList           *ui.ListElement[messageRow, string]
 	messageReading        *messageReadingPosition
@@ -140,7 +145,11 @@ type sessionTab struct {
 	sessionDetailsLoading bool
 	turnsLoading          bool
 	turnList              *ui.ListElement[defs.TurnID, defs.TurnID]
-	detailsError          error
+	turnRecordsError      error // 已显示消息关联轮次的读取错误。
+	turnListError         error // 轮次列表的读取错误。
+	turnListRetryReset    bool  // 重试轮次列表是否应从第一页开始？
+	contextUsageError     error // 上下文用量的读取错误。
+	sessionDetailsError   error // 会话详情的读取错误。
 	sessionDetailsOpen    bool
 	turnCursor            dao.RecordCursor[defs.TurnID]
 	turnIDs               []defs.TurnID
@@ -213,17 +222,27 @@ type conversationOpening struct {
 	conversationSynced bool
 	firstPage          <-chan conversationFirstPage
 	openError          error
+	// showLoading 是否超过首屏等待缓冲？
+	showLoading bool
+	stopLoading context.CancelFunc
 }
 
 // ---- Session 输入区状态 ----
 
+// sessionModelChoice 保存模型目录的一条候选及其目标执行者。
+type sessionModelChoice struct {
+	Agent runtime.AgentInfo
+	Model *defs.ModelDefinition
+}
+
 // sessionControlKey 只记录会改变模型入口、选择内容及可用性的状态。
 type sessionControlKey struct {
-	agent, location, executor, directory                   string
-	external                                               string
-	models                                                 *defs.ModelDefinition
-	count, agents                                          int
-	loading, ready, switching, detached, connected, narrow bool
+	agent, executor, directory                                      string
+	modelFailure                                                    string
+	external, draftExternalModel                                    string
+	models                                                          *defs.ModelDefinition
+	count, agents                                                   int
+	loading, ready, switching, detached, connected, narrow, running bool
 }
 
 // sessionComposer 保存主标签输入区的模型选项和交互状态。
@@ -241,14 +260,10 @@ type sessionComposer struct {
 
 // ---- Conversation 首屏结果 ----
 
-// conversationFirstPage 是根会话的首屏历史与可发送的模型选项。
+// conversationFirstPage 是根会话的首屏历史。
 type conversationFirstPage struct {
 	history    runtimeclient.ListItemsResult
 	historyErr error
-	turns      []defs.Turn
-	models     runtime.ModelList
-	modelErr   error
-	detailsErr error
 }
 
 // ---- Composer 引用编辑 ----
@@ -293,8 +308,9 @@ type draftFile struct {
 // ---- Session 消息行 ----
 
 type replyRow struct {
-	row         ui.ListRow
-	openComment func(ui.Rect, []*defs.ReferenceContent)
+	followedByProcess func() bool
+	row               ui.ListRow
+	openComment       func(ui.Rect, []*defs.ReferenceContent)
 }
 
 type viewItem struct {
@@ -321,10 +337,8 @@ type confirmation struct {
 	ItemID           defs.ItemID
 	TurnID           defs.TurnID
 	ProviderID       string
-	Provider         defs.ProviderConfig
 	ExecutorID       string
 	Executor         defs.ExecutorConfig
-	CatalogID        string
 	Page             string
 	Name             string
 	ServerID         string
@@ -334,15 +348,24 @@ type confirmation struct {
 
 // ---- Executor 编辑原文 ----
 
-// executorDraft 保存设置 → Executor 页中正在编辑的 SSH Executor 表单字段。
+// executorDraft 保存设置 → Executor 页中正在编辑的 local 或 SSH 表单字段。
 type executorDraft struct {
-	EditingID          string
-	ID                 string
-	Description        string
-	Address            string
-	IdentityFile       string
-	WorkspaceDirectory string
-	IDError            string
+	ReadOnly            *conversation.ExecutorDetails
+	Kind                defs.ExecutorKind
+	Capabilities        []defs.ExecutorCapability
+	DefaultCapabilities bool
+	Shell               string
+	OfflineKeep         string
+	OfflineWait         string
+	EditingID           string
+	ID                  string
+	Description         string
+	Address             string
+	IdentityFile        string
+	WorkspaceDirectory  string
+	IDError             string
+	VNCAddress          string
+	VNCPassword         string
 }
 
 // ---- Desktop 远端服务器编辑草稿 ----
@@ -379,28 +402,12 @@ type skillCatalog struct {
 
 // ---- WorkLocation 目录输入 ----
 
-// directoryListing 是目录输入框当前的建议来源：ExecutorID 与 Parent 标识一次 executor/listDirectories 请求。
+// directoryListing 是目录输入框当前的建议来源：Parent 标识一次 executor/listDirectories 请求。
 type directoryListing struct {
-	ExecutorID string
-	Parent     string
-	// Directory 是服务端解析出的绝对上级目录，选中建议时用它拼出完整路径。
-	Directory string
-	Names     []string
-	Loading   bool
-	Err       error
-}
-
-// directoryEditing 是目录输入框的编辑状态：ExecutorID 是开始编辑时目录所属的 Executor。
-type directoryEditing struct {
-	ExecutorID string
-	// IsFocused 记录上一帧输入框是否有焦点，用来发现失焦。
-	IsFocused bool
-	// IsSuggesting 为真时才显示建议：点击输入框或打字之后、选中建议或失焦之前。
-	IsSuggesting bool
-	// IsTyped 为真表示用户在这次聚焦里改过目录；改过之后「最近用过」才按输入前缀过滤。
-	IsTyped bool
-	// IsCaretAtEndRequested 让下一帧把光标放到末尾，选中建议后使用。
-	IsCaretAtEndRequested bool
+	Parent, Directory string
+	Names             []string
+	Loading           bool
+	Err               error
 }
 
 // ---- Desktop 图片资源 ----
@@ -444,27 +451,24 @@ var errInvalidImageDataURL = errors.New("invalid image data URL")
 
 // settingInputOpt 是设置行里输入框的选项；Error 非空时显示在输入框下方并把边线改成危险色。
 type settingInputOpt struct {
-	AutoFocus          bool
-	OnSubmit           func()
-	Password, ReadOnly bool
-	Error, Placeholder string
+	AutoFocus                          bool
+	OnSubmit                           func()
+	Password, ReadOnly, RevealPassword bool
+	Error, Placeholder                 string
 }
 
 // keyValueDraft 保存一行输入原文，名称和值都可以在编辑中留空。
 type keyValueDraft struct{ Name, Value string }
 
-type keyValueSectionOpt struct {
-	nameWidth, valueWidth                    float32
-	addLabel, addTitle, addHint, removeLabel string
-	removeIcon                               *ui.SVG
-}
+type keyValueSectionOpt struct{ addLabel, addHint, removeLabel string }
 
 // ---- Agent 设置 ----
 
 type agentSettingsDraft struct {
-	definition                                                     defs.AgentConfig
-	editingName, kind, command, args, tools, skills, mcp, maxSteps string
-	env                                                            []*keyValueDraft
+	definition                                                defs.AgentConfig
+	editingName, kind, command, args, tools, skills, maxSteps string
+	env                                                       []*keyValueDraft
+	toolsEmpty, skillsEmpty                                   bool
 }
 
 // ---- Provider 编辑原文 ----
@@ -481,6 +485,7 @@ type providerDraft struct {
 }
 
 type providerModelDraft struct {
+	original                                                                                                                                                 defs.ProviderModelConfig
 	HarnessToolProfile                                                                                                                                       string
 	ClearReasoningOnErrors                                                                                                                                   []string
 	Description                                                                                                                                              string
@@ -502,11 +507,14 @@ type toolCallRow struct {
 type messageRow struct {
 	memberResults           []*defs.ToolResult // 组内工具按调用顺序配对的结果。
 	role                    kit.MessageRowRole
+	turn                    defs.TurnID
 	view                    viewItem
 	members                 []viewItem
 	result                  *defs.ToolResult
 	tailStatus              kit.TurnTailStatus
 	running, status, pinned bool
+	processContinuing       bool // 该组仍是运行轮次最后一条可见过程行。
+	showRetry               bool // 错误和中断是否提供本轮重发入口。
 
 	Tail                defs.TurnID // 非空表示本轮固定底栏。
 	Key                 string
@@ -554,13 +562,22 @@ type terminalTab struct {
 	// terminalID 是 serve 返回的终端 ID；打开完成前为空。
 	terminalID string
 	// executorID、directory 是终端所在的 Executor 与起始目录；打开成功后以 serve 返回的为准。
-	executorID    string
-	directory     string
-	screen        ui.Element
-	state         *kit.TerminalState
-	phase         terminalPhase
-	attachRequest uint64
-	attachPending bool
+	executorID string
+	directory  string
+	// initialInput 只在新终端首次打开时预填，不随布局保存。
+	initialInput string
+	// initialInputTimer 等第一段输出后的空闲期，最迟在 initialInputDeadline 触发。
+	initialInputTimer    *time.Timer
+	initialInputDeadline time.Time
+	initialInputDue      time.Time
+	screen               ui.Element
+	state                *kit.TerminalState
+	// displayedTitle 是标签和工具栏正在显示的终端标题；titlePublishAt 为待发布标题的最早显示时间。
+	displayedTitle string
+	titlePublishAt time.Time
+	phase          terminalPhase
+	attachRequest  uint64
+	attachPending  bool
 	// receivedCursor 是已经写进 state 的输出位置；断线重连从这里续读，新屏幕是 0。
 	receivedCursor uint64
 	// isReplaying 是否正在回放接入时已有的输出？回放期间以及结束后的 100ms 内，终端的输入和尺寸变化不发给 serve。
@@ -680,7 +697,7 @@ type serverConnection struct {
 	connectedServer                                         runtimeEndpoint
 	connectionState                                         runtimeclient.ConnectionState
 	connectionError                                         error
-	worldRoute                                              world.PeerRoute
+	worldRoute                                              worldpeer.PeerRoute
 	connecting, clientStopped                               bool
 	connectionRequest                                       uint64
 	projects                                                []runtimeprotocol.Project
@@ -702,24 +719,26 @@ type serverConnection struct {
 	closingTerminalIDs      []string
 
 	// 当前连接的目录及分页。请求返回前保留最近一次成功的内容。
-	agents              []runtime.AgentInfo
-	agentsRead          <-chan serverListResult[[]runtime.AgentInfo]
-	agentsRequested     bool
-	agentsError         error
-	executors           []conversation.ExecutorDetails
-	executorsRead       <-chan serverListResult[[]conversation.ExecutorDetails]
-	executorsRequested  bool
-	executorsError      error
-	recentConversations []defs.Conversation
-	recentRead          <-chan serverListResult[runtimeclient.ListConversationsResult]
-	recentRequested     bool
-	skillSaving         bool
-	conversations       []dao.ConversationListEntry
-	conversationCursor  dao.RecordCursor[defs.ConversationID]
-	conversationError   error
-	archivedRead        <-chan serverListResult[runtimeclient.ListConversationsResult]
-	archivedRequested   bool
-	archivedFromStart   bool
+	agents                      []runtime.AgentInfo
+	agentsRead                  <-chan serverListResult[[]runtime.AgentInfo]
+	agentsRequested             bool
+	agentsError                 error
+	executors                   []conversation.ExecutorDetails
+	executorsRead               <-chan serverListResult[[]conversation.ExecutorDetails]
+	executorsRequested          bool
+	executorsError              error
+	executorSubscriptions       map[string]uint64
+	executorSubscriptionRequest uint64
+	recentConversations         []defs.Conversation
+	recentRead                  <-chan serverListResult[runtimeclient.ListConversationsResult]
+	recentRequested             bool
+	skillSaving                 bool
+	conversations               []dao.ConversationListEntry
+	conversationCursor          dao.RecordCursor[defs.ConversationID]
+	conversationError           error
+	archivedRead                <-chan serverListResult[runtimeclient.ListConversationsResult]
+	archivedRequested           bool
+	archivedFromStart           bool
 }
 
 // serverListResult 将一次目录或分页 RPC 的结果交给窗口线程。
@@ -778,6 +797,8 @@ type browserTab struct {
 	clipboard ui.Clipboard
 	// pageURL 是地址栏草稿之外的实际页面地址。
 	pageURL string
+	// pageTitle 在断开接入后仍保留最后一次活动页的显示标题。
+	pageTitle string
 	// frame 是当前画面的像素及接收时的地址。
 	frame browserFrame
 	// alignFrameTop 触控画布把等比缩放后的网页顶边对齐地址栏。
@@ -818,6 +839,8 @@ type browserTab struct {
 	tabsOpen ui.Signal[bool]
 	// devicesOpen 表示视口菜单已打开。
 	devicesOpen ui.Signal[bool]
+	// customViewportOpen 表示正在编辑自定义视口。
+	customViewportOpen ui.Signal[bool]
 	// streamSettingsOpen 表示画质和帧率菜单已打开。
 	streamSettingsOpen ui.Signal[bool]
 	// moreOpen 表示会话菜单已打开。
@@ -828,7 +851,7 @@ type browserTab struct {
 	confirmEnd ui.Signal[bool]
 	// viewport 是用户主动选择的预设，空值沿用远端视口。
 	viewport string
-	// viewportSize 是最近请求的自适应视口尺寸。
+	// viewportSize 是最近请求的自适应或自定义视口尺寸。
 	viewportSize [2]int
 	// bitmap 是复用纹理的浏览器画面。
 	bitmap *ui.Bitmap
@@ -846,16 +869,31 @@ type browserTab struct {
 	canvas ui.Element
 	// bounds 是画布本地坐标系的绘制区域。
 	bounds ui.Rect
+	// readOnly 阻止此浏览器标签向网页发送输入。
+	readOnly ui.Signal[bool]
 	// move 是尚未发送的最后一次移动。
 	move *ui.PointerEvent
-	// pressed 表示指针在画面内按下。
+	// pressed 表示框选指针在画面内按下。
 	pressed bool
+	// pressedMouse 是远端仍按下的鼠标事件。
+	pressedMouse map[string]any
+	// pressedKeys 保存已按下的键对应的松开事件。
+	pressedKeys map[ui.Key]map[string]any
+	// touchPoints 按落下次序保存远端仍按下的触点。
+	touchPoints []browserTouchPoint
 	// preedit 是输入法尚未提交的文字。
 	preedit string
 	// selection 是组字区域内的选择。
 	selection ui.TextInputRange
 	// caret 是最近一次点击的输入法定位。
 	caret ui.Rect
+}
+
+// browserTouchPoint 保存一个触点的标识和页面坐标。
+type browserTouchPoint struct {
+	ID uint64  `json:"id"`
+	X  float32 `json:"x"`
+	Y  float32 `json:"y"`
 }
 
 // chromeTab 是浏览器上游推送的一个标签页。
