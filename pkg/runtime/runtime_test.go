@@ -7444,8 +7444,12 @@ func TestRuntimeSavedConversationIdleStop(t *testing.T) {
 				})
 				f.unsubscribe()
 				f.requireStaysOpen(t, idleTimeout)
+				// 子任务向根会话汇报期间保持订阅，收到汇总完成后再检查空闲退出。
+				f.subscribe(t)
 				child.reply <- runtimeModelResponse{chunks: []string{"子任务完成"}}
 				f.h.model.receive(t).reply <- runtimeModelResponse{chunks: []string{"已汇总"}}
+				collectUntil(t, f.watcher.Events, isTurnFinished)
+				f.unsubscribe()
 				f.waitClosed(t)
 			},
 		},

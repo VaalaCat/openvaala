@@ -993,12 +993,19 @@ func assertToolText(t *testing.T, d *Desktop, tt *ui.Tester, label, action, argu
 			ref := ui.NewTester(func() {
 				d.applyAppearance()
 				theme := kit.GetTheme()
-				font, size := theme.Typography.Font, theme.Typography.BodySize
-				if part.role == kit.TextCode {
-					font, size = theme.Typography.MonoFont, theme.Typography.CodeSize
-				}
-				layout = ui.Current().ShapeText(part.text, s.Of(s.Font(font), s.FontSize(size), s.FontWeight(400)), 0)
-				ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.RGBA(bg.R, bg.G, bg.B, 1)), s.Align(s.Center), s.Padding(0, 0, 0, float32(phase)/phases)).Children(func() { theme.TextRole(ui.Text(part.text), part.role).Style(s.TextColor(theme.Colors.TextSecondary)) })
+				ty := theme.Typography
+				body := s.Of(s.Font(ty.Font), s.FontSize(ty.BodySize), s.FontWeight(400))
+				ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.RGBA(bg.R, bg.G, bg.B, 1)), s.Align(s.Center), s.Padding(0, 0, 0, float32(phase)/phases)).Children(func() {
+					if part.role == kit.TextCode {
+						// 静止摘要的参数走富文本绘制：行高取界面文字角色，等宽字体和字号在 span 上。
+						spans := []ui.Span{{Text: part.text, Style: s.Of(s.Font(ty.MonoFont), s.FontSize(ty.CodeSize))}}
+						layout = ui.Current().ShapeRichText(spans, body, 0)
+						theme.TextRole(ui.Spans(func() []ui.Span { return spans }), kit.TextUI).Style(s.TextColor(theme.Colors.TextSecondary))
+						return
+					}
+					layout = ui.Current().ShapeText(part.text, body, 0)
+					theme.TextRole(ui.Text(part.text), kit.TextUI).Style(s.TextColor(theme.Colors.TextSecondary))
+				})
 			}, float32(bounds.W), float32(bounds.H))
 			want := ref.Image()
 			ref.Close()
@@ -1035,9 +1042,9 @@ func assertToolText(t *testing.T, d *Desktop, tt *ui.Tester, label, action, argu
 						// 3. 用参考段的字间位置估算最靠左差异落在哪个字。
 						referenceX := float32(ink.Min.X+first) + 0.5 - float32(phase)/phases
 						firstDiffRune = 1
-						for byteIndex := range part.text {
-							caretX, _, _ := layout.Caret(byteIndex)
-							if byteIndex != 0 && caretX <= referenceX {
+						for runeIndex := 1; runeIndex < len(layout.Runes); runeIndex++ {
+							caretX, _, _ := layout.Caret(runeIndex)
+							if caretX <= referenceX {
 								firstDiffRune++
 							}
 						}
@@ -1056,17 +1063,18 @@ func assertToolText(t *testing.T, d *Desktop, tt *ui.Tester, label, action, argu
 			if bestDiff == math.MaxInt {
 				t.Fatalf("%q 字形、颜色或末字不完整：%v；参考文字放不进摘要行的比较区域", part.text, bounds)
 			}
-			// 4. 查找剩余摘要行里最右一个非背景像素的右侧坐标。
-			right := x0
+			// 4. 报告剩余摘要的墨迹宽度及与完整参考等宽时的右对齐起点。
+			left, right := x1, x0
 			for x := x0; x < x1; x++ {
 				for y := y0; y < y1; y++ {
 					if frame.RGBAAt(x, y) != bg {
+						left = min(left, x)
 						right = x + 1
 						break
 					}
 				}
 			}
-			t.Fatalf("%q 字形、颜色或末字不完整：%v；最接近的像素起点=%v（参考相位 %d/%d），不同像素=%d，最左差异 x=%d（约第 %d 字），行内剩余文字右边缘 x=%d，单独绘制墨迹宽度=%d px（对齐后右边缘 x=%d）", part.text, bounds, bestStart, bestPhase, phases, bestDiff, firstDiffX, firstDiffRune, right, referenceWidth, bestStart.X+referenceWidth)
+			t.Fatalf("%q 字形、颜色或末字不完整：%v；剩余墨迹宽度=%d px，完整参考宽度=%d px，按右边缘 x=%d 对齐应从 x=%d 开始；差异最少的位置=%v（参考相位 %d/%d），不同像素=%d，最左差异 x=%d（约第 %d 字）", part.text, bounds, max(0, right-left), referenceWidth, right, right-referenceWidth, bestStart, bestPhase, phases, bestDiff, firstDiffX, firstDiffRune)
 		}
 	}
 }

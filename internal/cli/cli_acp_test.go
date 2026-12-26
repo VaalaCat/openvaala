@@ -389,7 +389,11 @@ func TestACPCommandProcess(t *testing.T) {
 			// 改选 extra Executor 后，检查 bash 工作目录和模型收到的变更说明。
 			name: "executor_option_switches_tools",
 			run: func(t *testing.T, test *acpProcessTest) {
-				first, second := t.TempDir(), t.TempDir()
+				first := t.TempDir()
+				second, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
 				writeTestFiles(t, map[string]string{filepath.Join(filepath.Dir(test.configPath), "executors", "extra.yaml"): "id: extra\ndescription: Second local directory\nkind: local\nworkspace_directory: " + second + "\n"})
 				editor := test.startACPProcess(t, test.binary)
 				editor.wire.initialize(t)
@@ -422,7 +426,11 @@ func TestACPCommandProcess(t *testing.T) {
 			// 使用不存在的客户端路径新建和筛选会话，工具使用映射后的 serve 路径，列表返回客户端路径。
 			name: "path_mappings_new_and_list",
 			run: func(t *testing.T, test *acpProcessTest) {
-				clientRoot, serverRoot := "/openvaala-acp-client/projects", t.TempDir()
+				clientRoot := "/openvaala-acp-client/projects"
+				serverRoot, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
 				appendConfigText(t, test.configPath, fmt.Sprintf("client:\n  path_mappings:\n    - client: %q\n      server: %q\n", clientRoot, serverRoot))
 				clientDirectory, serverDirectory := clientRoot+"/app", filepath.Join(serverRoot, "app")
 				if err := os.Mkdir(serverDirectory, 0700); err != nil {
