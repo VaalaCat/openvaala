@@ -1771,7 +1771,7 @@ func (r *runtimeImpl) newTerminalRequest(ctx context.Context, request *OpenTermi
 	}, nil
 }
 
-// handleTerminalOpenRequested 在 r.tasks 里启动 shell，登记所属对话并唤醒订阅，再回复结果。
+// handleTerminalOpenRequested 在 r.tasks 里启动 shell，登记所属对话并唤醒订阅；对话已删除时返回 ErrConversationNotFound。
 func (r *runtimeImpl) handleTerminalOpenRequested(request *terminalOpenRequested) {
 	r.tasks.Go(func() {
 		// 1. 启动 shell，终端不随调用方的 ctx 取消；启动失败时工作区已由 pkg/terminal 关闭。
@@ -1780,15 +1780,26 @@ func (r *runtimeImpl) handleTerminalOpenRequested(request *terminalOpenRequested
 			request.reply <- terminalOpenReply{err: err}
 			return
 		}
-		// 2. 登记所属对话，清掉已淘汰终端的记录，再唤醒订阅发布新列表。
+		// 2. 先登记所属对话，再查一次对话。删除先删记录、再收集已登记的终端；
+		// 两边总有一方能看到这个终端。查到对话已删除时，关掉刚启动的终端。
 		r.terminalConversations.Store(started.GetInfo().ID, request.conversationID)
+		if request.conversationID != "" {
+			ctx := context.WithoutCancel(request.ctx)
+			_, err := r.GetConversation(ctx, &GetConversationRequest{ConversationID: request.conversationID})
+			if errors.Is(err, ErrConversationNotFound) {
+				r.stopConversationTerminals(ctx, request.conversationID)
+				request.reply <- terminalOpenReply{err: err}
+				return
+			}
+		}
+		// 3. 清掉已淘汰终端的记录，再唤醒订阅发布新列表。
 		for _, terminalID := range r.terminalConversations.Keys() {
 			if _, err := r.interactiveTerminals.GetTerminalByID(terminalID); err != nil {
 				r.terminalConversations.Delete(terminalID)
 			}
 		}
 		signalChanged(r.terminalsChanged)
-		// 3. 回复已启动的终端、实际使用的 Executor 和起始目录。
+		// 4. 回复已启动的终端、实际使用的 Executor 和起始目录。
 		request.reply <- terminalOpenReply{opened: &OpenedTerminal{
 			Terminal:   started,
 			ExecutorID: request.request.EnvironmentID,

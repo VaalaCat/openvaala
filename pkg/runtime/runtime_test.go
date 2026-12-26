@@ -3923,7 +3923,8 @@ func TestRuntimeExecutorProvider(t *testing.T) {
 				opt := newTestRuntimeOpt(store, model)
 				opt.Definitions.Executors = provider
 				h := startTestRuntimeWithOpt(t, store, model, opt)
-				const conversationID = defs.ConversationID("conversation-of-terminal")
+				conversationID := h.create(t).ID
+				provider.conversationIDs.Delete(conversationID)
 				if _, err := h.rt.OpenTerminal(t.Context(), &runtime.OpenTerminalRequest{ConversationID: conversationID, Rows: 24, Cols: 80}); err != nil {
 					t.Fatal(err)
 				}
@@ -6958,48 +6959,59 @@ func TestRuntimeTerminals(t *testing.T) {
 			},
 		},
 		{
-			// OpenTerminal 的 ctx 和打开并发取消：返回 ctx 错误的打开也照常登记，终端带着所属对话出现在列表里，删除对话后全部结束。
-			name: "cancelled_open_stays_registered",
+			name: "cancelled_open_registers_and_delete_stops_late_open",
 			run: func(t *testing.T, f *terminalFixture) {
 				conv := f.createSavedConversation(t)
-				for range 20 {
-					ctx, cancel := context.WithCancel(t.Context())
-					var opened *runtime.OpenedTerminal
-					var openErr error
-					var tasks sync.WaitGroup
-					tasks.Go(func() {
-						opened, openErr = f.h.rt.OpenTerminal(ctx, &runtime.OpenTerminalRequest{ConversationID: conv.ID})
-					})
-					tasks.Go(cancel)
-					tasks.Wait()
-					cancel()
-					if openErr != nil && !errors.Is(openErr, context.Canceled) {
-						t.Fatalf("OpenTerminal() = %v, %v; want success or %v", opened, openErr, context.Canceled)
-					}
+				startup := make(chan chan struct{})
+				definitions := newTestRuntimeOpt(f.h.store, f.h.model).Definitions
+				definitions.Executors = executor.NewConfigExecutorProvider([]executor.Executor{&gatedTerminalExecutor{f.executor, t.Context(), startup}})
+				f.h.setDefinitionsRequest(t, definitions)
+				type openResult struct {
+					opened *runtime.OpenedTerminal
+					err    error
 				}
-				// 等登记全部完成：每次发布的列表里的终端都带着所属对话，一段时间没有新列表后取最后一份。
-				var lastListed []runtime.RunningTerminal
-				for quiet := false; !quiet; {
+				start := func(ctx context.Context) (<-chan openResult, chan struct{}) {
+					result := make(chan openResult, 1)
+					go func() {
+						opened, err := f.h.rt.OpenTerminal(ctx, &runtime.OpenTerminalRequest{ConversationID: conv.ID})
+						result <- openResult{opened, err}
+					}()
 					select {
-					case listed := <-f.subscription.Events:
-						for _, running := range listed {
-							if running.ConversationID != conv.ID {
-								t.Fatalf("listed terminal = %+v, want conversation %q", running, conv.ID)
-							}
-						}
-						lastListed = listed
-					case <-time.After(300 * time.Millisecond):
-						quiet = true
+					case resume := <-startup:
+						return result, resume
+					case result := <-result:
+						t.Fatalf("OpenTerminal returned before startup: %v", result.err)
+					case <-time.After(5 * time.Second):
+						t.Fatal("terminal startup was not reached")
 					}
+					return nil, nil
 				}
+				// 1. 调用方取消后仍登记已接收的终端，且列表带对话 ID。
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				result, resume := start(ctx)
+				cancel()
+				if got := <-result; !errors.Is(got.err, context.Canceled) {
+					t.Fatalf("OpenTerminal() = %+v, want canceled", got)
+				}
+				close(resume)
+				listed := collectUntil(t, f.subscription.Events, func(list []runtime.RunningTerminal) bool { return len(list) == 1 })
+				running := listed[len(listed)-1][0]
+				if running.ConversationID != conv.ID {
+					t.Fatalf("terminal = %+v, want conversation %q", running, conv.ID)
+				}
+				// 2. 第二个终端在删除后才完成启动，打开失败，两个终端都停止。
+				result, resume = start(t.Context())
 				if err := f.h.rt.DeleteConversation(t.Context(), &runtime.DeleteConversationRequest{ConversationID: conv.ID}); err != nil {
 					t.Fatal(err)
 				}
-				if len(lastListed) > 0 {
-					waitRunningTerminals(t, f.subscription.Events, []string{})
+				waitRunningTerminals(t, f.subscription.Events, []string{})
+				close(resume)
+				if got := <-result; !errors.Is(got.err, runtime.ErrConversationNotFound) || got.opened != nil {
+					t.Fatalf("late OpenTerminal() = %+v, want conversation not found", got)
 				}
 				if idle, err := f.h.rt.IsIdle(t.Context()); err != nil || !idle {
-					t.Fatalf("IsIdle() = %v, %v, want true after the conversation is deleted", idle, err)
+					t.Fatalf("IsIdle() = %v, %v, want true after both terminals stop", idle, err)
 				}
 			},
 		},
@@ -7093,6 +7105,45 @@ func TestRuntimeTerminals(t *testing.T) {
 			tt.run(t, &terminalFixture{h: h, executor: local, subscription: subscription})
 		})
 	}
+}
+
+// gatedTerminalExecutor 把终端启动暂停到测试明确放行。
+type gatedTerminalExecutor struct {
+	executor.Executor
+	ctx     context.Context
+	startup chan chan struct{}
+}
+
+// NewWorkspace 打开真实工作区，并让测试控制进程何时启动。
+func (e *gatedTerminalExecutor) NewWorkspace(ctx context.Context, request *executor.NewWorkspaceRequest) (workspace.Workspace, error) {
+	w, err := e.Executor.NewWorkspace(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	return &gatedTerminalWorkspace{w, e.ctx, e.startup}, nil
+}
+
+// gatedTerminalWorkspace 在启动真实进程前等待测试放行。
+type gatedTerminalWorkspace struct {
+	workspace.Workspace
+	ctx     context.Context
+	startup chan chan struct{}
+}
+
+// StartProcess 通知测试已到达启动步骤，放行后启动进程；测试退出时取消等待。
+func (w *gatedTerminalWorkspace) StartProcess(ctx context.Context, request *workspace.ProcessRequest) (workspace.Process, error) {
+	resume := make(chan struct{})
+	select {
+	case w.startup <- resume:
+	case <-w.ctx.Done():
+		return nil, w.ctx.Err()
+	}
+	select {
+	case <-resume:
+	case <-w.ctx.Done():
+		return nil, w.ctx.Err()
+	}
+	return w.Workspace.StartProcess(ctx, request)
 }
 
 // open 在 local Executor 上打开一个 30x100 的终端，所属对话为空时不指定对话。

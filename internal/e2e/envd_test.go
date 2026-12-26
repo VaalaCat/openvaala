@@ -195,7 +195,7 @@ func TestEnvdConnect(t *testing.T) {
 					defer remoteObserver.stop()
 					localObserver := openRuntimeObserver(t, fixture.config, local.ID)
 					defer localObserver.stop()
-					_, err = control.SetExecutor(ctx, defs.ExecutorConfig{ID: id, Kind: defs.ExecutorKindEnvd, Description: "envd test machine", WorkspaceDirectory: root, Envd: &defs.EnvdExecutorConfig{OfflineWait: "600ms"}})
+					_, err = control.SetExecutor(ctx, defs.ExecutorConfig{ID: id, Kind: defs.ExecutorKindEnvd, Description: "envd test machine", WorkspaceDirectory: root, Envd: &defs.EnvdExecutorConfig{OfflineWait: "30s"}})
 					require.NoError(t, err)
 					defer func() {
 						_, err := control.SetExecutor(ctx, defs.ExecutorConfig{ID: id, Kind: defs.ExecutorKindEnvd, Description: "envd test machine", WorkspaceDirectory: root, Envd: &defs.EnvdExecutorConfig{OfflineWait: "200ms"}})
@@ -231,20 +231,18 @@ func TestEnvdConnect(t *testing.T) {
 					rootLocation.Path = ""
 					send(2, "file/list", runtime.ListFilesParams{Location: rootLocation})
 					send(3, "git/status", runtime.GitStatusParams{Location: rootLocation})
-					started := time.Now()
 					send(4, "conversation/read", runtimeprotocol.ConversationParams{ConversationID: local.ID})
 					for index, conversationID := range []defs.ConversationID{record.ID, local.ID} {
 						send(5+index, "conversation/submitInput", runtimeprotocol.SubmitInputParams{ConversationID: conversationID, Content: []*defs.Content{{Kind: defs.ContentText, Text: &defs.TextContent{Text: "while files are offline"}}}})
 					}
+					// 3. 只检查回复顺序：文件与 Git 请求仍在等待远程机器时，对话请求先返回。
 					seen := make(map[string]bool)
 					for range 3 {
 						response := read()
 						id := string(response.ID)
 						require.Contains(t, []string{"4", "5", "6"}, id)
 						require.Nil(t, response.Error)
-						require.Less(t, time.Since(started), 200*time.Millisecond)
 						seen[id] = true
-						t.Logf("RPC %s after offline file/list and git/status: %s", id, time.Since(started))
 					}
 					require.Len(t, seen, 3)
 					resume()

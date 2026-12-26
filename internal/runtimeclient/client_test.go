@@ -1976,12 +1976,16 @@ func TestClientTerminals(t *testing.T) {
 				t.Fatalf("duplicate subscriptions = %d", subscriptions)
 			}
 			// 2. 打开带对话的终端后，列表交付它，并带着打开它的对话。
-			opened, err := h.client.OpenTerminal(t.Context(), &runtimeclient.TerminalOpenRequest{Rows: 24, Cols: 80, ConversationID: "conversation-1"})
+			conversation, err := h.client.CreateConversation(t.Context(), &runtimeclient.CreateConversationRequest{AgentName: "assistant"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			opened, err := h.client.OpenTerminal(t.Context(), &runtimeclient.TerminalOpenRequest{Rows: 24, Cols: 80, ConversationID: conversation.ID})
 			if err != nil {
 				t.Fatal(err)
 			}
 			listed := h.waitTerminals(t, func(terminals []runtimeprotocol.TerminalItem) bool { return hasTerminal(terminals, opened.TerminalID) })
-			if len(listed) != 1 || listed[0].ConversationID != "conversation-1" || listed[0].ExecutorID != defs.LocalExecutorID {
+			if len(listed) != 1 || listed[0].ConversationID != conversation.ID || listed[0].ExecutorID != defs.LocalExecutorID {
 				t.Fatalf("listed = %+v", listed)
 			}
 			if err := h.client.WriteTerminal(opened.TerminalID, []byte("echo hi-$((20+22))\n")); err != nil {

@@ -3941,10 +3941,11 @@ func TestOpenVaalaTerminal(t *testing.T) {
 					t.Fatalf("initial list = %s, want an empty list", response.Result)
 				}
 				requireErrorCode(t, client.call(t, "terminal/subscribe", map[string]any{}), -32600, "already subscribed")
-				terminal := openTerminal(t, client, map[string]any{"conversation_id": "conversation-1"})
+				conversation := client.createConversation(t)
+				terminal := openTerminal(t, client, map[string]any{"conversation_id": conversation.ID})
 				opened := client.waitTerminalList(t, func(list runtimeprotocol.TerminalListResult) bool { return len(list.Terminals) == 1 })
-				if item := opened.Terminals[0]; item.TerminalID != terminal.TerminalID || item.ExecutorID != defs.LocalExecutorID || item.Directory != h.defaultDirectory || item.ConversationID != "conversation-1" || item.StartedAt.IsZero() {
-					t.Fatalf("listed terminal = %+v, want %s in %s for conversation-1", item, terminal.TerminalID, h.defaultDirectory)
+				if item := opened.Terminals[0]; item.TerminalID != terminal.TerminalID || item.ExecutorID != defs.LocalExecutorID || item.Directory != h.defaultDirectory || item.ConversationID != conversation.ID || item.StartedAt.IsZero() {
+					t.Fatalf("listed terminal = %+v, want %s in %s for %s", item, terminal.TerminalID, h.defaultDirectory, conversation.ID)
 				}
 				other := dialInitialized(t, h)
 				var secondList runtimeprotocol.TerminalListResult
