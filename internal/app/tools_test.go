@@ -983,12 +983,21 @@ func assertToolText(t *testing.T, d *Desktop, tt *ui.Tester, label, action, argu
 		role kit.TextRole
 	}{{action, kit.TextUI}, {argument, kit.TextCode}} {
 		matched := false
+		bestDiff := math.MaxInt
+		var bestStart image.Point
+		var bestPhase, firstDiffX, firstDiffRune, referenceWidth int
 		// 整段文字的字距可以是小数；逐个采样起点，仍要求整段字形和颜色逐像素匹配。
 		const phases = 64
 		for phase := range phases {
+			var layout *ui.TextLayout
 			ref := ui.NewTester(func() {
 				d.applyAppearance()
 				theme := kit.GetTheme()
+				font, size := theme.Typography.Font, theme.Typography.BodySize
+				if part.role == kit.TextCode {
+					font, size = theme.Typography.MonoFont, theme.Typography.CodeSize
+				}
+				layout = ui.Current().ShapeText(part.text, s.Of(s.Font(font), s.FontSize(size), s.FontWeight(400)), 0)
 				ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.RGBA(bg.R, bg.G, bg.B, 1)), s.Align(s.Center), s.Padding(0, 0, 0, float32(phase)/phases)).Children(func() { theme.TextRole(ui.Text(part.text), part.role).Style(s.TextColor(theme.Colors.TextSecondary)) })
 			}, float32(bounds.W), float32(bounds.H))
 			want := ref.Image()
@@ -1008,12 +1017,31 @@ func assertToolText(t *testing.T, d *Desktop, tt *ui.Tester, label, action, argu
 			for x := x0; x+ink.Dx() <= x1 && !matched; x++ {
 			next:
 				for y := y0; y+ink.Dy() <= y1; y++ {
+					diff, first := 0, ink.Dx()
 					for j := range ink.Dy() {
 						for i := range ink.Dx() {
 							if frame.RGBAAt(x+i, y+j) != want.RGBAAt(ink.Min.X+i, ink.Min.Y+j) {
-								continue next
+								first = min(first, i)
+								diff++
+								if diff >= bestDiff {
+									continue next
+								}
 							}
 						}
+					}
+					if diff != 0 {
+						bestDiff, bestStart, bestPhase = diff, image.Pt(x, y), phase
+						firstDiffX, referenceWidth = x+first, ink.Dx()
+						// 3. 用参考段的字间位置估算最靠左差异落在哪个字。
+						referenceX := float32(ink.Min.X+first) + 0.5 - float32(phase)/phases
+						firstDiffRune = 1
+						for byteIndex := range part.text {
+							caretX, _, _ := layout.Caret(byteIndex)
+							if byteIndex != 0 && caretX <= referenceX {
+								firstDiffRune++
+							}
+						}
+						continue
 					}
 					matched = true
 					x0 = x + ink.Dx()
@@ -1025,7 +1053,20 @@ func assertToolText(t *testing.T, d *Desktop, tt *ui.Tester, label, action, argu
 			}
 		}
 		if !matched {
-			t.Fatalf("%q 字形、颜色或末字不完整：%v", part.text, bounds)
+			if bestDiff == math.MaxInt {
+				t.Fatalf("%q 字形、颜色或末字不完整：%v；参考文字放不进摘要行的比较区域", part.text, bounds)
+			}
+			// 4. 查找剩余摘要行里最右一个非背景像素的右侧坐标。
+			right := x0
+			for x := x0; x < x1; x++ {
+				for y := y0; y < y1; y++ {
+					if frame.RGBAAt(x, y) != bg {
+						right = x + 1
+						break
+					}
+				}
+			}
+			t.Fatalf("%q 字形、颜色或末字不完整：%v；最接近的像素起点=%v（参考相位 %d/%d），不同像素=%d，最左差异 x=%d（约第 %d 字），行内剩余文字右边缘 x=%d，单独绘制墨迹宽度=%d px（对齐后右边缘 x=%d）", part.text, bounds, bestStart, bestPhase, phases, bestDiff, firstDiffX, firstDiffRune, right, referenceWidth, bestStart.X+referenceWidth)
 		}
 	}
 }
