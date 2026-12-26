@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -915,6 +914,7 @@ func TestToolSummaryTypography(t *testing.T) {
 				call := &defs.ToolCall{CallID: tc.name, Name: tc.name, Status: defs.ToolCallReady, Arguments: tc.args}
 				items = append(items, viewItem{Item: &defs.Item{ID: defs.ItemID(tc.name), Kind: defs.ItemToolCall, ToolCall: call, TurnID: "turn"}})
 			}
+			const windowHeight, summaryHeight = 400, 32
 			tt := ui.NewTester(func() {
 				d.applyAppearance()
 				th := kit.GetTheme()
@@ -931,13 +931,21 @@ func TestToolSummaryTypography(t *testing.T) {
 						return d.getProcessSummary(tab, messageRow{Index: 0, ProcessGroupIndexes: []int{0}}, items, nil)
 					}, Details: func() {}})
 				})
-			}, 680, 360)
+			}, 680, windowHeight)
 			tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 			tt.Frame()
+			defer tt.Close()
 			const command = "go test ./parser/... -run TestMatch"
 			const summary = "执行 1 次工具 执行 " + command
-			if _, ok := tt.AccessNamed(summary); !ok {
+			row, ok := tt.AccessNamed(summary)
+			if !ok {
 				t.Fatal(tt.Texts())
+			}
+			if row.Bounds.Y+summaryHeight > windowHeight || row.Bounds.Y+row.Bounds.H > windowHeight {
+				t.Fatalf("测试窗口放不下这一行：%v，完整行高 %d，窗口高 %d", row.Bounds, summaryHeight, windowHeight)
+			}
+			if row.Bounds.H != summaryHeight {
+				t.Fatalf("摘要行高 = %g，期望 %d", row.Bounds.H, summaryHeight)
 			}
 			assertToolText(t, d, tt, summary, "执行", command)
 			if !tt.HasText("term_0123 最近 40 行") {
@@ -969,31 +977,25 @@ func TestToolSummaryTypography(t *testing.T) {
 const toolTextPhases = 64
 
 // renderToolTextReference 单独渲染摘要文字，返回文字墨迹所在区域。
-func renderToolTextReference(d *Desktop, bounds ui.Rect, bg color.RGBA, text string, role kit.TextRole, phase int, attrs ...s.Attr) (*image.RGBA, image.Rectangle, *ui.TextLayout, s.Color) {
-	var layout *ui.TextLayout
-	var foreground s.Color
+func renderToolTextReference(d *Desktop, bounds ui.Rect, bg color.RGBA, text string, role kit.TextRole, phase int) (*image.RGBA, image.Rectangle) {
 	ref := ui.NewTester(func() {
 		d.applyAppearance()
 		theme := kit.GetTheme()
 		ty := theme.Typography
-		foreground = ui.Current().Theme().Resolve(theme.Colors.TextSecondary)
-		body := s.Of(s.Font(ty.Font), s.FontSize(ty.BodySize), s.FontWeight(400))
 		ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.RGBA(bg.R, bg.G, bg.B, 1)), s.Align(s.Center), s.Padding(0, 0, 0, float32(phase)/toolTextPhases)).Children(func() {
 			var element ui.Element
 			if role == kit.TextCode {
 				spans := []ui.Span{{Text: text, Style: s.Of(s.Font(ty.MonoFont), s.FontSize(ty.CodeSize))}}
-				layout = ui.Current().ShapeRichText(spans, body, 0)
 				element = ui.Spans(func() []ui.Span { return spans })
 			} else {
-				layout = ui.Current().ShapeText(text, body, 0)
 				element = ui.Text(text)
 			}
-			theme.TextRole(element, kit.TextUI).Style(s.TextColor(theme.Colors.TextSecondary)).Style(attrs...)
+			theme.TextRole(element, kit.TextUI).Style(s.TextColor(theme.Colors.TextSecondary))
 		})
 	}, bounds.W, bounds.H)
 	want := ref.Image()
 	ref.Close()
-	return want, toolTextInk(want, want.Bounds(), bg), layout, foreground
+	return want, toolTextInk(want, want.Bounds(), bg)
 }
 
 // toolTextInk 包住矩形内所有非背景像素。
@@ -1006,132 +1008,6 @@ func toolTextInk(frame *image.RGBA, area image.Rectangle, bg color.RGBA) (ink im
 		}
 	}
 	return ink
-}
-
-// diagnoseToolText 比较右对齐附近的排版差异，并截取命令开头。
-func diagnoseToolText(t *testing.T, d *Desktop, tt *ui.Tester, frame *image.RGBA, label, text string, role kit.TextRole, bounds ui.Rect, bg color.RGBA, right, referenceWidth int) string {
-	t.Helper()
-	// 1. 记录原帧及推进一秒后的摘要范围。
-	area := image.Rect(int(math.Floor(float64(bounds.X))), int(math.Floor(float64(bounds.Y))), int(math.Ceil(float64(bounds.X+bounds.W))), int(math.Ceil(float64(bounds.Y+bounds.H)))).Intersect(frame.Bounds())
-	tt.Advance(time.Second)
-	settledFrame := tt.Image()
-	settledArea, settledRight := area, right
-	if row, ok := tt.AccessNamed(label); ok {
-		b := row.Bounds
-		settledArea = image.Rect(int(math.Floor(float64(b.X))), int(math.Floor(float64(b.Y))), int(math.Ceil(float64(b.X+b.W))), int(math.Ceil(float64(b.Y+b.H)))).Intersect(settledFrame.Bounds())
-		if ink := toolTextInk(settledFrame, settledArea, bg); !ink.Empty() {
-			settledRight = ink.Max.X
-		}
-	}
-
-	// 2. 对所有参考相位，仅在预期起点附近横向搜索；全局匹配仍由原断言处理。
-	type comparison struct {
-		differences int
-		start       image.Point
-		reference   *image.RGBA
-		ink         image.Rectangle
-		foreground  s.Color
-	}
-	var best [4]comparison
-	for i := range best {
-		best[i].differences = math.MaxInt
-	}
-	compare := func(result *comparison, actual *image.RGBA, region image.Rectangle, anchor int, reference *image.RGBA, ink image.Rectangle, foreground s.Color) {
-		if ink.Empty() {
-			return
-		}
-		for x := max(region.Min.X, anchor-2); x <= min(region.Max.X-ink.Dx(), anchor+2); x++ {
-			for y := region.Min.Y; y+ink.Dy() <= region.Max.Y; y++ {
-				diff := 0
-				for j := range ink.Dy() {
-					for i := range ink.Dx() {
-						if actual.RGBAAt(x+i, y+j) != reference.RGBAAt(ink.Min.X+i, ink.Min.Y+j) {
-							diff++
-						}
-					}
-				}
-				if diff < result.differences {
-					*result = comparison{diff, image.Pt(x, y), reference, ink, foreground}
-				}
-			}
-		}
-	}
-	singleLine := s.Of(s.SingleLine(true), s.Ellipsis("…"))
-	for i, attrs := range [][]s.Attr{nil, {singleLine}, {singleLine, s.Overflow(s.ClipX), s.Basis(0), s.Grow(1)}} {
-		for phase := range toolTextPhases {
-			ref, ink, _, foreground := renderToolTextReference(d, bounds, bg, text, role, phase, attrs...)
-			compare(&best[i], frame, area, right-referenceWidth, ref, ink, foreground)
-			if i == 0 {
-				compare(&best[3], settledFrame, settledArea, settledRight-referenceWidth, ref, ink, foreground)
-			}
-		}
-	}
-	var diffs [4]int
-	for i, result := range best {
-		diffs[i] = result.differences
-		if result.reference == nil {
-			diffs[i] = -1
-		}
-	}
-	detail := fmt.Sprintf("右对齐±2px 最小像素差 rich=%d singleLineEllipsis=%d clipBasisGrow=%d actualAfter1sVsRich=%d (-1=无可比较区域)", diffs[0], diffs[1], diffs[2], diffs[3])
-	base := best[0]
-	if base.reference == nil {
-		return detail
-	}
-	actualInk := base.ink.Sub(base.ink.Min).Add(base.start)
-	detail += fmt.Sprintf("；彩边像素 actual=%d/%d reference=%d/%d（较前景与背景的 RGB 比例，容许 2 级取整误差）",
-		toolTextColorEdges(frame, actualInk, bg, base.foreground), actualInk.Dx()*actualInk.Dy(),
-		toolTextColorEdges(base.reference, base.ink, bg, base.foreground), base.ink.Dx()*base.ink.Dy())
-
-	// 3. 缩小两张 PNG 的截取宽度，给原始断言和 GitHub 注解标题留出空间。
-	for width := min(60, base.ink.Dx()); width > 0; width /= 2 {
-		var actualPNG, referencePNG bytes.Buffer
-		actualCrop := image.Rect(actualInk.Min.X, actualInk.Min.Y, actualInk.Min.X+width, actualInk.Max.Y)
-		refCrop := image.Rect(base.ink.Min.X, base.ink.Min.Y, base.ink.Min.X+width, base.ink.Max.Y)
-		if err := png.Encode(&actualPNG, frame.SubImage(actualCrop)); err != nil {
-			t.Fatal(err)
-		}
-		if err := png.Encode(&referencePNG, base.reference.SubImage(refCrop)); err != nil {
-			t.Fatal(err)
-		}
-		if base64.StdEncoding.EncodedLen(actualPNG.Len())+base64.StdEncoding.EncodedLen(referencePNG.Len()) <= 2750 {
-			var fragments strings.Builder
-			fmt.Fprintf(&fragments, "%s；命令开头 %dpx（按标签拼接 PNG 片段）", detail, width)
-			// 每行低于 test2json 的输出缓冲大小，并作为断言续行保留。
-			for _, crop := range []struct {
-				name string
-				png  []byte
-			}{{"actualPNG", actualPNG.Bytes()}, {"referencePNG", referencePNG.Bytes()}} {
-				encoded := base64.StdEncoding.EncodeToString(crop.png)
-				for len(encoded) > 0 {
-					n := min(len(encoded), 512)
-					fmt.Fprintf(&fragments, "\n    %s=%s", crop.name, encoded[:n])
-					encoded = encoded[n:]
-				}
-			}
-			return fragments.String()
-		}
-	}
-	return detail
-}
-
-// toolTextColorEdges 统计不能用单一灰度覆盖率解释的 RGB 像素。
-func toolTextColorEdges(frame *image.RGBA, area image.Rectangle, bg color.RGBA, fg s.Color) (count int) {
-	span := [3]int{int(fg.R) - int(bg.R), int(fg.G) - int(bg.G), int(fg.B) - int(bg.B)}
-	for y := area.Min.Y; y < area.Max.Y; y++ {
-		for x := area.Min.X; x < area.Max.X; x++ {
-			p := frame.RGBAAt(x, y)
-			delta := [3]int{int(p.R) - int(bg.R), int(p.G) - int(bg.G), int(p.B) - int(bg.B)}
-			for i := range 3 {
-				j := (i + 1) % 3
-				if math.Abs(float64(delta[i]*span[j]-delta[j]*span[i])) > 2*(math.Abs(float64(span[i]))+math.Abs(float64(span[j]))) {
-					count++
-					break
-				}
-			}
-		}
-	}
-	return count
 }
 
 // assertToolText 在实际摘要行内匹配完整字形，动作使用界面文字，路径或命令使用代码文字。
@@ -1153,12 +1029,11 @@ func assertToolText(t *testing.T, d *Desktop, tt *ui.Tester, label, action, argu
 	}{{action, kit.TextUI}, {argument, kit.TextCode}} {
 		matched := false
 		bestDiff := math.MaxInt
-		var bestStart image.Point
-		var bestPhase, firstDiffX, firstDiffRune, referenceWidth int
+		var referenceWidth int
 		// 整段文字的字距可以是小数；逐个采样起点，仍要求整段字形和颜色逐像素匹配。
 		const phases = toolTextPhases
 		for phase := range phases {
-			want, ink, layout, _ := renderToolTextReference(d, bounds, bg, part.text, part.role, phase)
+			want, ink := renderToolTextReference(d, bounds, bg, part.text, part.role, phase)
 			if ink.Empty() {
 				t.Fatal(part.text)
 			}
@@ -1166,11 +1041,10 @@ func assertToolText(t *testing.T, d *Desktop, tt *ui.Tester, label, action, argu
 			for x := x0; x+ink.Dx() <= x1 && !matched; x++ {
 			next:
 				for y := y0; y+ink.Dy() <= y1; y++ {
-					diff, first := 0, ink.Dx()
+					diff := 0
 					for j := range ink.Dy() {
 						for i := range ink.Dx() {
 							if frame.RGBAAt(x+i, y+j) != want.RGBAAt(ink.Min.X+i, ink.Min.Y+j) {
-								first = min(first, i)
 								diff++
 								if diff >= bestDiff {
 									continue next
@@ -1179,17 +1053,7 @@ func assertToolText(t *testing.T, d *Desktop, tt *ui.Tester, label, action, argu
 						}
 					}
 					if diff != 0 {
-						bestDiff, bestStart, bestPhase = diff, image.Pt(x, y), phase
-						firstDiffX, referenceWidth = x+first, ink.Dx()
-						// 3. 用参考段的字间位置估算最靠左差异落在哪个字。
-						referenceX := float32(ink.Min.X+first) + 0.5 - float32(phase)/phases
-						firstDiffRune = 1
-						for runeIndex := 1; runeIndex < len(layout.Runes); runeIndex++ {
-							caretX, _, _ := layout.Caret(runeIndex)
-							if caretX <= referenceX {
-								firstDiffRune++
-							}
-						}
+						bestDiff, referenceWidth = diff, ink.Dx()
 						continue
 					}
 					matched = true
@@ -1205,19 +1069,8 @@ func assertToolText(t *testing.T, d *Desktop, tt *ui.Tester, label, action, argu
 			if bestDiff == math.MaxInt {
 				t.Fatalf("%q 字形、颜色或末字不完整：%v；参考文字放不进摘要行的比较区域", part.text, bounds)
 			}
-			// 4. 报告剩余摘要的墨迹宽度及与完整参考等宽时的右对齐起点。
-			left, right := x1, x0
-			for x := x0; x < x1; x++ {
-				for y := y0; y < y1; y++ {
-					if frame.RGBAAt(x, y) != bg {
-						left = min(left, x)
-						right = x + 1
-						break
-					}
-				}
-			}
-			detail := diagnoseToolText(t, d, tt, frame, label, part.text, part.role, bounds, bg, right, referenceWidth)
-			t.Fatalf("%q 字形、颜色或末字不完整：%v；剩余墨迹宽度=%d px，完整参考宽度=%d px，按右边缘 x=%d 对齐应从 x=%d 开始；差异最少的位置=%v（参考相位 %d/%d），不同像素=%d，最左差异 x=%d（约第 %d 字）；%s", part.text, bounds, max(0, right-left), referenceWidth, right, right-referenceWidth, bestStart, bestPhase, phases, bestDiff, firstDiffX, firstDiffRune, detail)
+			ink := toolTextInk(frame, image.Rect(x0, y0, x1, y1), bg)
+			t.Fatalf("%q 字形、颜色或末字不完整：%v；剩余墨迹宽度=%d px，完整参考宽度=%d px，最少差异=%d 像素", part.text, bounds, ink.Dx(), referenceWidth, bestDiff)
 		}
 	}
 }
