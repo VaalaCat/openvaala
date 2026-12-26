@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,12 +11,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/openvaala/internal/testprocess"
 	acp "github.com/coder/acp-go-sdk"
 )
 
@@ -500,14 +500,22 @@ func TestACPCommandProcess(t *testing.T) {
 	// 2. 创建独立 HOME、模型服务和服务配置，执行场景后停止 serve 并检查残留进程。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if runtime.GOOS == "windows" && tt.name == "path_mappings_new_and_list" {
+				t.Skip("the server side of client.path_mappings requires a Unix path")
+			}
 			t.Parallel()
 			home := t.TempDir()
 			model := newACPModel(t)
 			configPath := writeACPConfig(t, model.server.URL)
 			// 每个场景有独立的进程名，收尾按可执行文件路径检查残留进程。
-			scenarioBinary := filepath.Join(t.TempDir(), "openvaala"+filepath.Ext(binary))
-			if err := os.Link(binary, scenarioBinary); err != nil {
-				t.Fatal(err)
+			var scenarioBinary string
+			if runtime.GOOS == "windows" {
+				scenarioBinary = copyTestBinary(t, binary)
+			} else {
+				scenarioBinary = filepath.Join(t.TempDir(), "openvaala"+filepath.Ext(binary))
+				if err := os.Link(binary, scenarioBinary); err != nil {
+					t.Fatal(err)
+				}
 			}
 			listen := getFreeServeAddress(t)
 			appendServerConfig(t, configPath, listen, "")
@@ -560,7 +568,7 @@ func (test *acpProcessTest) startACPRawProcess(t *testing.T, binary string, envi
 	// 1. 设置配置路径和叠加环境，建立标准流管道。
 	command := exec.Command(binary, "--config-file", test.configPath, "acp")
 	command.Dir = test.home
-	command.Env = append(command.Environ(), "HOME="+test.home)
+	command.Env = append(command.Environ(), "HOME="+test.home, "USERPROFILE="+test.home)
 	command.Env = append(command.Env, environment...)
 	editor := &acpProcess{done: make(chan error, 1)}
 	command.Stderr = &editor.stderr
@@ -636,7 +644,7 @@ func (test *acpProcessTest) stopServe(ctx context.Context) ([]byte, error) {
 	// 1. 在本场景的环境中执行停止命令。
 	command := exec.CommandContext(ctx, test.binary, "--config-file", test.configPath, "serve", "stop")
 	command.Dir = test.home
-	command.Env = append(command.Environ(), "HOME="+test.home)
+	command.Env = append(command.Environ(), "HOME="+test.home, "USERPROFILE="+test.home)
 	return command.Output()
 }
 
@@ -658,18 +666,16 @@ func requireACPServeReachable(t *testing.T, test *acpProcessTest, want bool) {
 // requireNoServeProcess 检查指定二进制启动的 serve 进程均已退出。
 func requireNoServeProcess(t *testing.T, binaries ...string) {
 	t.Helper()
-	// 1. 逐个二进制轮询 pgrep，最多等待 5 秒，仍有匹配进程则报告失败。
+	// 1. 按测试程序路径查找残留的 serve 进程。
 	for _, binary := range binaries {
-		pattern := "^" + regexp.QuoteMeta(binary) + " .*serve"
 		deadline := time.Now().Add(5 * time.Second)
 		for {
-			output, err := exec.Command("pgrep", "-af", pattern).Output()
-			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-				break
-			}
+			output, err := testprocess.FindServeProcesses(binary)
 			if err != nil {
-				t.Fatalf("pgrep: %v", err)
+				t.Fatalf("list serve processes: %v", err)
+			}
+			if len(output) == 0 {
+				break
 			}
 			if time.Now().After(deadline) {
 				t.Fatalf("serve process left running:\n%s", output)

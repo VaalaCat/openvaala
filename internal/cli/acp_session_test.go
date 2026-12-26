@@ -516,7 +516,11 @@ func TestACPTurnStreaming(t *testing.T) {
 							if *tool.Status == acp.ToolCallStatusCompleted || *tool.Status == acp.ToolCallStatusFailed {
 								toolFinished = true
 								if scenario == "bash_progress" && (len(tool.Content) != 1 || tool.Content[0].Content.Content.Text.Text != "FIRSTSECOND") {
-									t.Fatalf("duplicated tool output: %+v", tool.Content)
+									content, err := json.Marshal(tool.Content)
+									if err != nil {
+										t.Fatal(err)
+									}
+									t.Fatalf("tool output = %s, want one text block with FIRSTSECOND", content)
 								}
 								if (*tool.Status == acp.ToolCallStatusFailed) != (scenario == "tool_failure") {
 									t.Fatalf("tool status = %s", *tool.Status)

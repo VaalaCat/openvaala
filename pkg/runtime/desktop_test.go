@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -170,6 +171,9 @@ func TestRunDesktop(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			// 1. 各分支使用独立配置与上下文。
+			if tt.oldHostOnly && goruntime.GOOS == "windows" {
+				t.Skip("the local SSH fixture uses a POSIX shell and a shebang executable")
+			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			localDefinition := &defs.ExecutorDefinition{ID: defs.LocalExecutorID, Kind: defs.ExecutorKindLocal, WorkspaceDirectory: t.TempDir(), DisableLocalExec: tt.disable}
@@ -289,7 +293,13 @@ func TestRunDesktop(t *testing.T) {
 				require.Equal(t, tt.wantCode, desktopError.Code)
 				if tt.disconnectVNC {
 					// 上游关闭时有未读的画面请求，TCP 也可能返回连接重置。
-					require.Regexp(t, `EOF|connection reset by peer`, desktopError.Message)
+					cause := `EOF|connection reset by peer`
+					if goruntime.GOOS == "windows" {
+						cause = `(?i)EOF|connection reset by peer|forcibly closed by the remote host`
+					}
+					require.Regexp(t, cause, desktopError.Message)
+				} else if tt.wantCause == "connection refused" && goruntime.GOOS == "windows" {
+					require.Regexp(t, `(?i)connection refused|actively refused it`, desktopError.Message)
 				} else if tt.wantCause != "" {
 					require.Contains(t, desktopError.Message, tt.wantCause)
 				}

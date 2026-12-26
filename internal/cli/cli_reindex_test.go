@@ -86,7 +86,7 @@ func TestReindex(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			home := t.TempDir()
-			t.Setenv("HOME", home)
+			setTestCLIHome(t, home)
 			dataDirectory := filepath.Join(home, ".local", "share", "openvaala")
 			arguments := []string{"reindex"}
 			if tt.customDataDirectory {

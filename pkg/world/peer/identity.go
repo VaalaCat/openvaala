@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 
@@ -17,17 +16,10 @@ import (
 
 // LoadOrCreateIdentity 从节点私有目录读取身份，首次启用时原子创建。
 func LoadOrCreateIdentity(path string) (NodeIdentity, error) {
-	// 1. 创建私有目录，检查已有目录权限。
+	// 1. 创建身份目录。
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return NodeIdentity{}, err
-	}
-	info, err := os.Stat(dir)
-	if err != nil {
-		return NodeIdentity{}, err
-	}
-	if info.Mode().Perm() != 0700 {
-		return NodeIdentity{}, fmt.Errorf("world identity directory %q requires mode 0700", dir)
 	}
 
 	// 2. 已有身份直接读取，只在身份文件缺失时生成新密钥。
@@ -79,20 +71,8 @@ func LoadOrCreateIdentity(path string) (NodeIdentity, error) {
 
 // readIdentity 读取本机私钥文件并核对身份。
 func readIdentity(path string) (NodeIdentity, error) {
-	// 1. 确认文件权限后读取完整 JSON。
-	f, err := os.Open(path)
-	if err != nil {
-		return NodeIdentity{}, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return NodeIdentity{}, err
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
-		return NodeIdentity{}, fmt.Errorf("world identity %q requires a regular file with mode 0600", path)
-	}
-	data, err := io.ReadAll(f)
+	// 1. 读取完整 JSON。
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return NodeIdentity{}, err
 	}

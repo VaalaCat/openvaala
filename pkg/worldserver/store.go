@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -66,13 +65,6 @@ func openSQLiteDB(path, domain string, staticACL []worldprotocol.ACLRule) (_ *go
 	dir := filepath.Dir(path)
 	if err = os.MkdirAll(dir, 0o700); err != nil {
 		return nil, nil, err
-	}
-	info, err := os.Stat(dir)
-	if err != nil {
-		return nil, nil, err
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
-		return nil, nil, fmt.Errorf("world database directory %q must have permissions 0700", dir)
 	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {

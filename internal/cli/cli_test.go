@@ -113,7 +113,7 @@ func TestBuildCLIHandlerConfigFlags(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			home := t.TempDir()
-			t.Setenv("HOME", home)
+			setTestCLIHome(t, home)
 			directory, err := filepath.EvalSymlinks(t.TempDir())
 			if err != nil {
 				t.Fatal(err)
@@ -216,7 +216,7 @@ func TestBuildCLIHandlerRuntimeURL(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			home := t.TempDir()
-			t.Setenv("HOME", home)
+			setTestCLIHome(t, home)
 			directory, err := filepath.EvalSymlinks(t.TempDir())
 			if err != nil {
 				t.Fatal(err)
@@ -307,7 +307,7 @@ func TestCodexConfigOverrideCheck(t *testing.T) {
 	// 2. 执行命令并检查错误提示。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			setTestCLIHome(t, t.TempDir())
 			t.Chdir(t.TempDir())
 			command := NewCLI(&CLIOpt{
 				Stdout: io.Discard,
@@ -358,4 +358,11 @@ func TestGetConfigFlagsWithoutLoading(t *testing.T) {
 			}
 		})
 	}
+}
+
+// setTestCLIHome 隔离测试进程和其子进程使用的用户目录。
+func setTestCLIHome(t *testing.T, home string) {
+	t.Helper()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 }

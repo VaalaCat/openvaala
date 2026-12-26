@@ -172,7 +172,7 @@ func TestWriteWebUIResult(t *testing.T) {
 }
 
 func TestWebCommandExplicitTarget(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setTestCLIHome(t, t.TempDir())
 	for _, tt := range []struct {
 		name, address, want string
 		flags               []string
@@ -223,7 +223,7 @@ func TestWebCommandWorldStatus(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// 1. 提供本机连接文件、健康检查和最小的状态 RPC。
 			home := t.TempDir()
-			t.Setenv("HOME", home)
+			setTestCLIHome(t, home)
 			t.Setenv("OPENVAALA_URL", "")
 			t.Setenv("OPENVAALA_TOKEN", "")
 			t.Setenv("OPENVAALA_CLIENT_URL", "")

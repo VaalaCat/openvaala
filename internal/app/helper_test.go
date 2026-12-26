@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -83,6 +84,24 @@ func TestGetErrorMessage(t *testing.T) {
 	d.preferences.Language = "en"
 	if got := d.getErrorMessage(runtimeclient.ErrConnectionLost); !strings.Contains(got, "connection") {
 		t.Fatalf("english message=%q", got)
+	}
+}
+
+func TestGetConnectionErrorSummary(t *testing.T) {
+	d := &Desktop{translations: loadTranslations(), preferences: preferences{Language: "zh-CN"}}
+	for _, tt := range []struct {
+		name string
+		code syscall.Errno
+	}{
+		{"ECONNREFUSED", syscall.ECONNREFUSED},
+		{"WSAECONNREFUSED", 10061},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := &net.OpError{Op: "dial", Net: "tcp", Err: tt.code}
+			if got := d.getConnectionErrorSummary(err); got != "连接被拒绝" {
+				t.Fatalf("summary = %q, want 连接被拒绝", got)
+			}
+		})
 	}
 }
 

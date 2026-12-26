@@ -16,7 +16,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -252,7 +251,7 @@ func (d *Desktop) getDialFailureReason(err error) string {
 		return d.t("connection.routes.version")
 	case errors.Is(err, worldpeer.ErrPeerUnavailable):
 		return d.t("connection.routes.unavailable")
-	case errors.Is(err, syscall.ECONNREFUSED):
+	case runtimeclient.IsConnectionRefused(err):
 		return d.t("connection.routes.refused")
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &network) && network.Timeout():
 		return d.t("connection.routes.timeout")

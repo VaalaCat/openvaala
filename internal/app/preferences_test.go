@@ -5,6 +5,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -444,7 +445,7 @@ func TestAppPreferences(t *testing.T) {
 			if err != nil || json.Unmarshal(data, &saved) != nil || saved["width"] != nil || saved["height"] != nil {
 				t.Fatal(string(data), err)
 			}
-			if st, err := os.Stat(d.preferencesPath); err != nil || st.Mode().Perm() != 0600 {
+			if st, err := os.Stat(d.preferencesPath); err != nil || (runtime.GOOS != "windows" && st.Mode().Perm() != 0600) {
 				t.Fatal(st, err)
 			}
 			if d.getAppearance(false).Metrics.ControlHeight != 36 {

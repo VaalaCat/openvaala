@@ -140,6 +140,8 @@ func TestWindowsCloseBlockedInput(t *testing.T) {
 				result <- err
 			}()
 			<-reading
+			// 裸 os.Pipe 也能复现：Go 的 Close 若先于 ReadFile 调用 CancelIoEx，取消会落空。
+			time.Sleep(100 * time.Millisecond)
 			if err := input.Close(); err != nil {
 				t.Fatal(err)
 			}

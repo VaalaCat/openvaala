@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -55,7 +56,7 @@ func (f *memoryFixture) writeFile(t *testing.T, path, content string) {
 // writeMemoryFile 按 apply_patch 的顺序先建父目录再写新文件。
 func writeMemoryFile(ctx context.Context, work workspace.Workspace, path, content string) error {
 	// 1. 创建父目录，再只写新文件。
-	if err := work.CreateDirectory(ctx, filepath.Dir(path)); err != nil {
+	if err := work.CreateDirectory(ctx, workspace.GetWorkspaceParentPath(work, path)); err != nil {
 		return err
 	}
 	return work.WriteFile(ctx, path, []byte(content), 0o644, true)
@@ -133,7 +134,7 @@ func TestMemoryWorkspaceFiles(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if info.Mode().Perm() != 0o700 {
+				if runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
 					t.Fatalf("project directory mode = %v, want 0700", info.Mode().Perm())
 				}
 			},

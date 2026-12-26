@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -48,21 +49,22 @@ func TestLoadOrCreateIdentity(t *testing.T) {
 			t.Fatal("identity changed between calls")
 		}
 	}
-	// 2. 核对标识生成规则及目录、文件权限。
+	// 2. 核对标识生成规则及非 Windows 平台的创建权限。
 	sum := sha256.Sum256(id.SignPublic)
 	if want := "nd_" + strings.ToLower(base32.StdEncoding.EncodeToString(sum[:])[:16]); id.NodeID != want {
 		t.Fatalf("node ID %q, want %q", id.NodeID, want)
 	}
-	for name, mode := range map[string]os.FileMode{dir: 0700, path: 0600} {
-		info, err := os.Stat(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Mode().Perm() != mode {
-			t.Fatalf("%s: mode %o", name, info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		for name, mode := range map[string]os.FileMode{dir: 0700, path: 0600} {
+			info, err := os.Stat(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != mode {
+				t.Fatalf("%s: mode %o", name, info.Mode().Perm())
+			}
 		}
 	}
-
 }
 
 func TestRejectCorruptIdentity(t *testing.T) {

@@ -92,7 +92,9 @@ func TestAgentsInstructions(t *testing.T) {
 			}
 			var got []string
 			for _, file := range files {
-				relative, _ := filepath.Rel(root, file.Path)
+				relative, err := filepath.Rel(root, file.Path)
+				require.NoError(t, err)
+				relative = filepath.ToSlash(relative)
 				got = append(got, relative)
 				if file.Text != relative {
 					t.Fatalf("wrong source: %+v", file)

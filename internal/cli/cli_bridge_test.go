@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -55,7 +56,7 @@ func TestBridgeCLI(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestBridgeCLIProcess$")
-			cmd.Env = append(os.Environ(), "HOME="+home, "OPENVAALA_TEST_BRIDGE_CONFIG="+path)
+			cmd.Env = append(os.Environ(), "HOME="+home, "USERPROFILE="+home, "OPENVAALA_TEST_BRIDGE_CONFIG="+path)
 			if tc.dataDirectory != "" {
 				cmd.Env = append(cmd.Env, "OPENVAALA_DATA_DIR="+tc.dataDirectory)
 			}
@@ -113,11 +114,19 @@ func TestBridgeCLI(t *testing.T) {
 					t.Fatalf("handshake stdout = %s, err=%v", line, err)
 				}
 			}
-			if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-				t.Fatal(err)
+			shutdown := "SIGTERM"
+			var shutdownErr error
+			if runtime.GOOS == "windows" {
+				shutdown = "stdin EOF"
+				shutdownErr = stdin.Close()
+			} else {
+				shutdownErr = cmd.Process.Signal(syscall.SIGTERM)
+			}
+			if shutdownErr != nil {
+				t.Fatal(shutdownErr)
 			}
 			if err := cmd.Wait(); err != nil {
-				t.Fatalf("bridge did not shut down on SIGTERM: %v, stderr=%s", err, stderr.String())
+				t.Fatalf("bridge did not shut down on %s: %v, stderr=%s", shutdown, err, stderr.String())
 			}
 			if tc.dataDirectory != "" {
 				for _, filename := range []string{"identity.json", "world.db"} {
@@ -153,7 +162,7 @@ func TestBridgeCLIJoinExternalTarget(t *testing.T) {
 		{"single default target", "default", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			setTestCLIHome(t, t.TempDir())
 			listen := getFreeServeAddress(t)
 			base := "http://" + listen
 			path := newServeConfig(t, "http://127.0.0.1:1", listen, serveTestToken)
@@ -172,9 +181,9 @@ func TestBridgeCLIJoinExternalTarget(t *testing.T) {
 				t.Fatal(err)
 			}
 			senderHome := os.Getenv("HOME")
-			t.Setenv("HOME", hostHome)
+			setTestCLIHome(t, hostHome)
 			worldCommandResult(t, hostPath, nil, "join", ticket.Token, "--name", "bridge")
-			t.Setenv("HOME", senderHome)
+			setTestCLIHome(t, senderHome)
 			if err := serve.stop(t); err != nil {
 				t.Fatal(err)
 			}
@@ -184,7 +193,7 @@ func TestBridgeCLIJoinExternalTarget(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestBridgeCLIProcess$")
-			cmd.Env = append(os.Environ(), "HOME="+hostHome, "OPENVAALA_TEST_BRIDGE_CONFIG="+hostPath)
+			cmd.Env = append(os.Environ(), "HOME="+hostHome, "USERPROFILE="+hostHome, "OPENVAALA_TEST_BRIDGE_CONFIG="+hostPath)
 			stdin, err := cmd.StdinPipe()
 			if err != nil {
 				t.Fatal(err)

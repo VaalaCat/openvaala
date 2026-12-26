@@ -3139,7 +3139,11 @@ func readFakeMCPServerPID(t *testing.T, pidPath string) int {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pid, err := strconv.Atoi(string(content))
+	value, complete := strings.CutSuffix(string(content), "\n")
+	if !complete {
+		t.Fatalf("incomplete MCP server PID: %q", content)
+	}
+	pid, err := strconv.Atoi(value)
 	if err != nil {
 		t.Fatal(err)
 	}

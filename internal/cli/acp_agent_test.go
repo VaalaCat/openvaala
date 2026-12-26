@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	goruntime "runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -79,24 +80,20 @@ func newACPWire(t *testing.T, input io.WriteCloser, output io.ReadCloser) *acpWi
 		scanner := bufio.NewScanner(output)
 		scanner.Buffer(make([]byte, 64<<10), 16<<20)
 		for {
-			select {
-			case token := <-wire.readingAllowed:
-				wire.readingAllowed <- token
-			case <-ctx.Done():
-				return
-			}
+			token := <-wire.readingAllowed
+			wire.readingAllowed <- token
 			if !scanner.Scan() {
 				return
 			}
 			select {
 			case wire.messages <- append(json.RawMessage(nil), scanner.Bytes()...):
 			case <-ctx.Done():
-				return
+				// 收尾时继续读到 EOF，不再等待测试消费消息。
 			}
 		}
 	}()
-	// 2. 测试结束时恢复读取、取消读取任务、关闭输出并等任务退出。
-	t.Cleanup(func() { wire.resumeReading(); cancel(); _ = output.Close(); <-done })
+	// 2. 先关闭输入，等 ACP 关闭输出并读到 EOF，再关闭读取端。
+	t.Cleanup(func() { wire.resumeReading(); cancel(); _ = input.Close(); <-done; _ = output.Close() })
 	return wire
 }
 
@@ -435,7 +432,11 @@ func startACPAgent(t *testing.T, cfg *config.Config, server *acpTestServer) *acp
 		version:   "test",
 	}
 	done := make(chan error, 1)
-	go func() { done <- host.Run(ctx) }()
+	go func() {
+		err := host.Run(ctx)
+		_ = output.Close()
+		done <- err
+	}()
 	// 2. 创建测试编辑器，准备 waitHost（最多等 10 秒 Run 返回）和 stop（关闭 stdin、等 Run 正常返回），测试结束时自动 stop。
 	wire := newACPWire(t, clientInput, clientOutput)
 	wire.hostDone = done
@@ -586,7 +587,7 @@ func TestACPProtocolRequests(t *testing.T) {
 	// 1. 逐场景发送请求，检查错误码，再确认 session/list 仍能成功。
 	for _, scenario := range []string{"initialize_required", "invalid_json", "invalid_frame", "invalid_params", "unknown_method", "relative_cwd", "unknown_session", "unknown_load", "notifications"} {
 		t.Run(scenario, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			setTestCLIHome(t, t.TempDir())
 			model := newACPModel(t)
 			cfg, _ := newACPConfig(t, model.server.URL)
 			wire := startACPHost(t, cfg)
@@ -654,7 +655,7 @@ func TestACPNoModelConfigured(t *testing.T) {
 	// 2. 新建草稿，检查首条 prompt 返回 -32603 和配置模型的提示。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			setTestCLIHome(t, t.TempDir())
 			home := t.TempDir()
 			for name, content := range tt.files {
 				path := filepath.Join(home, ".config", "openvaala", name)
@@ -688,7 +689,10 @@ func TestACPListAndDirectories(t *testing.T) {
 	// 2. 逐场景按配置启动 acpAgent 并保存一个会话，检查记录的目录、工具读到的目录、列表筛选或分页结果。
 	for _, scenario := range []string{"new_session_local_directory", "directory_filter", "pagination", "running_directory", "cold_load_keeps_directory", "remote_server_ignores_cwd", "windows_client_mapping", "unix_client_ignores_windows_mapping"} {
 		t.Run(scenario, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			if goruntime.GOOS == "windows" && (scenario == "windows_client_mapping" || scenario == "unix_client_ignores_windows_mapping") {
+				t.Skip("the server side of client.path_mappings requires a Unix path")
+			}
+			setTestCLIHome(t, t.TempDir())
 			model := newACPModel(t)
 			cfg, configPath := newACPConfig(t, model.server.URL)
 			first, second := t.TempDir(), t.TempDir()
@@ -888,7 +892,7 @@ func TestACPTransportStopsTasks(t *testing.T) {
 	// 1. 逐场景启动 acpAgent 并触发传输结束，检查 Run 带着原因返回。
 	for _, scenario := range []string{"eof", "write_failure", "cancel_blocked_writer", "oversized_line", "server_stopped_keeps_host"} {
 		t.Run(scenario, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			setTestCLIHome(t, t.TempDir())
 			model := newACPModel(t)
 			cfg, _ := newACPConfig(t, model.server.URL)
 			if scenario == "server_stopped_keeps_host" {

@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/VaalaCat/openvaala/internal/config"
@@ -460,7 +459,7 @@ func runServeStopCommand(ctx context.Context, args *AppArgs) error {
 		return err
 	}
 	response, err := requestRuntimeServerShutdown(ctx, shutdownURL, file.Token)
-	if errors.Is(err, syscall.ECONNREFUSED) {
+	if runtimeclient.IsConnectionRefused(err) {
 		return writeText(args.Stdout, noRuntimeServerText)
 	}
 	if err != nil {

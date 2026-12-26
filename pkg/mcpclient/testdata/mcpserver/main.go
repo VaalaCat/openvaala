@@ -9,7 +9,7 @@
 //	-hang             读 stdin 但从不回应，stdin 结束时退出
 //	-empty            不注册任何工具
 //	-exit-after-list  回答完 tools/list 后很快结束进程，模拟每次连上就断开的 server
-//	-pidfile <path>   启动时先把进程号写进 path（写临时文件再改名），测试据此确认进程的启停
+//	-pidfile <path>   启动时把进程号及换行写进 path，测试据此确认进程的启停
 package main
 
 import (
@@ -22,7 +22,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -121,11 +120,11 @@ func parseServerOptions(arguments []string) serverOptions {
 
 // exitAfterToolsList 给 MCP 处理函数包一层，回答完 tools/list 后很快杀掉自己的进程。
 func exitAfterToolsList(next mcp.MethodHandler) mcp.MethodHandler {
-	// 1. 调用原处理函数，tools/list 完成后延迟 100 毫秒发送 SIGKILL。
+	// 1. 调用原处理函数，tools/list 完成后延迟 100 毫秒结束进程。
 	return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
 		result, err := next(ctx, method, request)
 		if method == "tools/list" {
-			time.AfterFunc(100*time.Millisecond, func() { _ = syscall.Kill(os.Getpid(), syscall.SIGKILL) })
+			time.AfterFunc(100*time.Millisecond, func() { os.Exit(1) })
 		}
 		return result, err
 	}
@@ -133,13 +132,8 @@ func exitAfterToolsList(next mcp.MethodHandler) mcp.MethodHandler {
 
 // writePIDFile 把进程号写入文件。
 func writePIDFile(path string) {
-	// 1. 先写临时文件，再改名为目标路径。
-	temporary := path + ".tmp"
-	if err := os.WriteFile(temporary, []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-	if err := os.Rename(temporary, path); err != nil {
+	// 1. 直接写入目标文件，读端以换行判断记录是否完整。
+	if err := os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())+"\n"), 0600); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

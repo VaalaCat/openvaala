@@ -41,7 +41,7 @@ func TestAppServerStartupConfig(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			home := t.TempDir()
-			t.Setenv("HOME", home)
+			setTestCLIHome(t, home)
 			// 使用不可访问的 serve 地址查询本地启动配置。
 			t.Setenv("OPENVAALA_CLIENT_URL", "ws://127.0.0.1:1/api/v1/openvaala")
 			var output, stderr bytes.Buffer
@@ -177,11 +177,10 @@ func TestAppServerFlags(t *testing.T) {
 		},
 		{
 			name: "absolute_socket_path_kept",
-			args: []string{"app-server", "--listen", "unix:///run/user/codex.sock"},
-			want: func(string, string) appServerListen {
+			want: func(home, _ string) appServerListen {
 				return appServerListen{
 					Kind:       appServerListenUnix,
-					SocketPath: "/run/user/codex.sock",
+					SocketPath: filepath.Join(home, "codex.sock"),
 				}
 			},
 		},
@@ -277,7 +276,7 @@ func TestAppServerFlags(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			home := t.TempDir()
-			t.Setenv("HOME", home)
+			setTestCLIHome(t, home)
 			directory, err := filepath.EvalSymlinks(t.TempDir())
 			if err != nil {
 				t.Fatal(err)
@@ -301,7 +300,11 @@ func TestAppServerFlags(t *testing.T) {
 				got, err = getAppServerListen(args)
 				return err
 			})
-			root.SetArgs(tt.args)
+			args := tt.args
+			if tt.name == "absolute_socket_path_kept" {
+				args = []string{"app-server", "--listen", "unix://" + filepath.Join(home, "codex.sock")}
+			}
+			root.SetArgs(args)
 			err = root.ExecuteContext(t.Context())
 
 			if tt.want == nil {

@@ -70,7 +70,8 @@ func (f *browserFixture) installCLI(t *testing.T, replies map[string]browserCLIR
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Link(executable, path); err != nil {
+		// Windows 不链接正在运行的测试程序，以免工作区清理时无法删除链接。
+		if goruntime.GOOS == "windows" || os.Link(executable, path) != nil {
 			data, err := os.ReadFile(executable)
 			if err != nil {
 				t.Fatal(err)

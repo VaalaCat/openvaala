@@ -4938,7 +4938,10 @@ func TestWorldSettingsRPC(t *testing.T) {
 			}
 			identityPath := filepath.Join(home, "identity", "identity.json")
 			if tt.brokenIdentity {
-				if err := os.Mkdir(filepath.Dir(identityPath), 0755); err != nil {
+				if err := os.Mkdir(filepath.Dir(identityPath), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(identityPath, []byte(`{"node_id":"invalid"}`), 0600); err != nil {
 					t.Fatal(err)
 				}
 			}

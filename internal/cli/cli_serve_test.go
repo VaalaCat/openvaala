@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -129,7 +130,7 @@ func TestServeListenPrecedence(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			home := t.TempDir()
-			t.Setenv("HOME", home)
+			setTestCLIHome(t, home)
 			if tt.env != "" {
 				t.Setenv("OPENVAALA_SERVER_LISTEN", tt.env)
 			}
@@ -164,7 +165,7 @@ func TestServeListenPrecedence(t *testing.T) {
 
 // TestServeSessionToken 检查未配置令牌时签发的会话 Token 能完成握手并跨重启使用。
 func TestServeSessionToken(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setTestCLIHome(t, t.TempDir())
 	model := newServeTestModel(t)
 	listen := getFreeServeAddress(t)
 	configPath := newServeConfig(t, model.URL, listen, "")
@@ -399,7 +400,7 @@ func TestServe(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if info.Mode().Perm() != check.want {
+					if goruntime.GOOS != "windows" && info.Mode().Perm() != check.want {
 						t.Fatalf("%s mode = %v, want %v", check.path, info.Mode().Perm(), check.want)
 					}
 				}
@@ -764,7 +765,7 @@ func TestServe(t *testing.T) {
 	// 2. 在独立 HOME 和受控模型服务下执行各场景。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			setTestCLIHome(t, t.TempDir())
 			model := newServeTestModel(t)
 			tt.run(t, model.URL)
 		})

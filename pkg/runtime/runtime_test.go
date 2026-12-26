@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -350,6 +351,7 @@ func TestRuntimeCloseConversation(t *testing.T) {
 type isolatedTestExecutor struct {
 	definition defs.ExecutorDefinition
 	closed     atomic.Int64
+	useLocal   bool
 }
 
 // GetDefinition 返回测试执行环境的定义。
@@ -359,8 +361,8 @@ func (e *isolatedTestExecutor) GetDefinition() *defs.ExecutorDefinition { return
 func (e *isolatedTestExecutor) NewWorkspace(_ context.Context, request *executor.NewWorkspaceRequest) (workspace.Workspace, error) {
 	// 1. 创建真实文件工作区并记录关闭通知。
 	w, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(request.RootDirectory))
-	if err != nil {
-		return nil, err
+	if err != nil || e.useLocal {
+		return w, err
 	}
 	return &isolatedTestWorkspace{Workspace: w, closed: &e.closed}, nil
 }
@@ -383,7 +385,10 @@ func (w *isolatedTestWorkspace) Close() error {
 
 // TestRuntimeHookWorkspaceIsolation 检查同名 Executor 的脚本及插件在各工作区分别拷贝。
 func TestRuntimeHookWorkspaceIsolation(t *testing.T) {
-	t.Parallel()
+	// Windows 用真实本机工作区，串行切换 USERPROFILE 指定每个缓存目录。
+	if goruntime.GOOS != "windows" {
+		t.Parallel()
+	}
 	// 1. 编译报告自身路径的 Hook，用同一份可执行文件检查两类缓存。
 	name := "hook path"
 	if goruntime.GOOS == "windows" {
@@ -410,8 +415,9 @@ func TestRuntimeHookWorkspaceIsolation(t *testing.T) {
 				definition.Plugin = &defs.Plugin{Name: "test-plugin", Directory: source}
 				definition.Args = append(definition.Args, "plugin")
 			}
-			first := &isolatedTestExecutor{definition: defs.ExecutorDefinition{ID: "sandbox", Kind: "test", WorkspaceDirectory: t.TempDir()}}
-			second := &isolatedTestExecutor{definition: defs.ExecutorDefinition{ID: "sandbox", Kind: "test", WorkspaceDirectory: t.TempDir()}}
+			useLocal := goruntime.GOOS == "windows"
+			first := &isolatedTestExecutor{definition: defs.ExecutorDefinition{ID: "sandbox", Kind: "test", WorkspaceDirectory: t.TempDir()}, useLocal: useLocal}
+			second := &isolatedTestExecutor{definition: defs.ExecutorDefinition{ID: "sandbox", Kind: "test", WorkspaceDirectory: t.TempDir()}, useLocal: useLocal}
 			opt := newTestRuntimeOpt(store, model)
 			opt.Definitions.Hooks = []*hook.HookDefinition{definition}
 			opt.Definitions.Executors = &recordingExecutorProvider{newExecutors: func(id defs.ConversationID) []executor.Executor {
@@ -425,6 +431,9 @@ func TestRuntimeHookWorkspaceIsolation(t *testing.T) {
 				id          defs.ConversationID
 				environment *isolatedTestExecutor
 			}{{"first", first}, {"second", second}} {
+				if goruntime.GOOS == "windows" {
+					t.Setenv("USERPROFILE", tt.environment.definition.WorkspaceDirectory)
+				}
 				conv, err := h.rt.CreateConversation(t.Context(), &runtime.CreateConversationRequest{ConversationID: tt.id, AgentName: "assistant"})
 				if err != nil {
 					t.Fatal(err)
@@ -434,7 +443,7 @@ func TestRuntimeHookWorkspaceIsolation(t *testing.T) {
 						if err := h.rt.CloseConversation(t.Context(), &runtime.CloseConversationRequest{ConversationID: conv.ID}); err != nil {
 							t.Fatal(err)
 						}
-						if tt.environment.closed.Load() == 0 {
+						if goruntime.GOOS != "windows" && tt.environment.closed.Load() == 0 {
 							t.Fatal("workspace not released")
 						}
 						if err := os.RemoveAll(filepath.Join(tt.environment.definition.WorkspaceDirectory, ".cache")); err != nil {
@@ -2337,8 +2346,8 @@ func (f *mcpRuntimeFixture) waitPID(t *testing.T, name string, previous int) int
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		content, err := os.ReadFile(f.getPIDPath(name))
-		if err == nil {
-			if pid, err := strconv.Atoi(string(content)); err == nil && pid != previous {
+		if value, complete := strings.CutSuffix(string(content), "\n"); err == nil && complete {
+			if pid, err := strconv.Atoi(value); err == nil && pid != previous {
 				return pid
 			}
 		}
@@ -3602,6 +3611,9 @@ func TestRuntimeListAgents(t *testing.T) {
 var buildFakeACPOnce = sync.OnceValues(func() (string, error) {
 	// 1. 将可执行文件保留到整个包运行结束。
 	peer := filepath.Join(runtimeBuildDirectory, "fakeacp")
+	if goruntime.GOOS == "windows" {
+		peer += ".exe"
+	}
 	if output, err := exec.Command("go", "build", "-o", peer, "../../internal/e2e/fakeacp").CombinedOutput(); err != nil {
 		return "", fmt.Errorf("build fakeacp: %w: %s", err, output)
 	}
@@ -5038,7 +5050,7 @@ func TestRuntimeTaskWorkflow(t *testing.T) {
 			if len(tt.files) > 0 {
 				files := make(map[string][]byte)
 				for _, name := range tt.files {
-					path := filepath.Join(root, name)
+					path := path.Join(root, name)
 					files[path] = []byte("file contents: " + name)
 					reads[path] = &runtimeTaskFileRead{
 						entered: make(chan struct{}),
@@ -5101,7 +5113,7 @@ func TestRuntimeTaskWorkflow(t *testing.T) {
 				}
 				for _, name := range tt.files {
 					select {
-					case <-reads[filepath.Join(root, name)].entered:
+					case <-reads[path.Join(root, name)].entered:
 					case <-time.After(5 * time.Second):
 						t.Fatalf("tool reading %s did not start", name)
 					}
@@ -5113,7 +5125,7 @@ func TestRuntimeTaskWorkflow(t *testing.T) {
 						t.Fatalf("InterruptTurn() = %q, %v", interruptedTurnID, err)
 					}
 				} else {
-					close(reads[filepath.Join(root, secondFile)].release)
+					close(reads[path.Join(root, secondFile)].release)
 					events = append(events, collectUntil(t, watcher.Events, func(event conversation.ConversationEvent) bool {
 						sessionEvent, ok := getSessionEvent(event).(*session.SessionAgentEvent)
 						if !ok || sessionEvent.Event.Type != agent.AgentEventItemCompleted {
@@ -5127,7 +5139,7 @@ func TestRuntimeTaskWorkflow(t *testing.T) {
 						t.Fatalf("model called with the first tool still blocked: %v", early.body)
 					default:
 					}
-					close(reads[filepath.Join(root, firstFile)].release)
+					close(reads[path.Join(root, firstFile)].release)
 					request = model.receive(t)
 					if request.body["model"] != "test" {
 						t.Fatalf("model after tools = %v, want test", request.body["model"])
@@ -5164,7 +5176,7 @@ func TestRuntimeTaskWorkflow(t *testing.T) {
 					t.Fatalf("finished Turn %s, want interrupted Turn %s", finished.TurnID, interruptedTurnID)
 				}
 				select {
-				case <-reads[filepath.Join(root, firstFile)].exited:
+				case <-reads[path.Join(root, firstFile)].exited:
 				default:
 					t.Fatal("Turn finished before the tool exited")
 				}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1038,6 +1039,9 @@ func entryOrdinals(entries []storage.LogEntry) []storage.Ordinal {
 // TestLogStorageAppendFailureRemovesBatch 检查追加失败后撤销本批日志。
 func TestLogStorageAppendFailureRemovesBatch(t *testing.T) {
 	// 1. root 用户下跳过；否则先建好日志根目录。
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows os.Chmod cannot remove a directory's read permission")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("directory permissions do not restrict root")
 	}

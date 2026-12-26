@@ -2,10 +2,12 @@ package runtimeclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/agent"
@@ -15,6 +17,13 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/session"
 )
+
+// IsConnectionRefused 连接是否被对端拒绝？
+func IsConnectionRefused(err error) bool {
+	// 1. 匹配 Go 的通用错误码和 Winsock 原生错误码。
+	const wsaConnectionRefused syscall.Errno = 10061
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, wsaConnectionRefused)
+}
 
 // forkBoundarySentinels 是服务端以 -32602 返回、消息里带着原文的分叉截取点错误。
 var forkBoundarySentinels = []error{conversation.ErrForkBoundaryConflict, conversation.ErrForkTurnNotFound}

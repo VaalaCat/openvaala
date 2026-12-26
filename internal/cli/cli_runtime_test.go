@@ -354,7 +354,7 @@ func TestServeRuntimeAssembly(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			home, workspace := t.TempDir(), t.TempDir()
-			t.Setenv("HOME", home)
+			setTestCLIHome(t, home)
 			t.Chdir(workspace)
 			model := &scriptedModel{requests: make(chan map[string]any, 16)}
 			server := httptest.NewServer(model)
@@ -746,7 +746,7 @@ func TestEnsureRuntimeServer(t *testing.T) {
 	// 2. 在独立 HOME 下执行场景，结束时使用独立 context 停止 serve。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			setTestCLIHome(t, t.TempDir())
 			listen := getFreeServeAddress(t)
 			configPath := newServeConfig(t, "http://127.0.0.1:1", listen, "")
 			argv := []string{"--config-file=" + configPath}
@@ -805,7 +805,7 @@ func TestNewRuntimeServerCommandIdleTimeout(t *testing.T) {
 	// 2. 逐场景创建命令，检查完整参数。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			setTestCLIHome(t, t.TempDir())
 			command, err := newRuntimeServerCommand(&RuntimeServerStartOpt{
 				Executable:  "/opt/openvaala",
 				ConfigFlags: []string{"--agent=x"},
@@ -1151,7 +1151,7 @@ func TestGetRuntimeConnection(t *testing.T) {
 	// 2. 按场景写入连接文件和配置，检查选中的地址、令牌及本机标识。
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			setTestCLIHome(t, t.TempDir())
 			t.Setenv("OPENVAALA_URL", tt.environmentURL)
 			t.Setenv("OPENVAALA_TOKEN", tt.environmentToken)
 			t.Setenv("OPENVAALA_CONVERSATION_ID", tt.environmentConversation)
@@ -1200,7 +1200,7 @@ func TestRuntimeCommandSandboxConnectionHint(t *testing.T) {
 		{"wrong token", "", "check OPENVAALA_TOKEN", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			setTestCLIHome(t, t.TempDir())
 			t.Setenv("OPENVAALA_SESSION_ID", tc.sessionID)
 			address := "ws://" + getFreeServeAddress(t) + "/api/v1/openvaala"
 			if tc.unauthorized {
@@ -1347,7 +1347,7 @@ func TestEnsureRuntimeServerTimeout(t *testing.T) {
 	// 2. 持有真实数据目录锁，模拟另一个尚未就绪的启动进程。
 	for _, logFile := range []string{"", "/tmp/openvaala-test.log"} {
 		t.Run(map[bool]string{true: "without_log", false: "with_log"}[logFile == ""], func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			setTestCLIHome(t, t.TempDir())
 			cfg, err := config.LoadConfig(&config.LoadConfigOpt{})
 			if err != nil {
 				t.Fatal(err)
@@ -1361,12 +1361,12 @@ func TestEnsureRuntimeServerTimeout(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer unlock()
-			executable, err := exec.LookPath("true")
+			executable, err := os.Executable()
 			if err != nil {
 				t.Fatal(err)
 			}
 			// 3. 竞争启动进程立即结束但锁仍在，等待期限后返回明确诊断文本。
-			_, err = EnsureRuntimeServer(t.Context(), &RuntimeServerStartOpt{Config: cfg, Executable: executable, LogFile: logFile})
+			_, err = EnsureRuntimeServer(t.Context(), &RuntimeServerStartOpt{Config: cfg, Executable: executable, ConfigFlags: []string{"-test.run=^$"}, LogFile: logFile})
 			want := "run `openvaala serve` to see the error"
 			if logFile != "" {
 				want = "see " + logFile

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -42,7 +43,7 @@ func TestWorldAdminErrorHints(t *testing.T) {
 		{"forbidden", http.StatusForbidden, true, true, []string{"403 Forbidden", "rejected", "check the admin token or node access permissions"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			setTestCLIHome(t, t.TempDir())
 			t.Setenv("OPENVAALA_WORLD_SERVER_ADMIN_TOKEN", "")
 			args := []string{"world", "token", "ls"}
 			if tc.server {
@@ -81,7 +82,7 @@ func TestWorldServeListen(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
-			t.Setenv("HOME", home)
+			setTestCLIHome(t, home)
 			t.Setenv("OPENVAALA_WORLD_SERVER_LISTEN", tc.env)
 			if tc.env == "" {
 				if err := os.Unsetenv("OPENVAALA_WORLD_SERVER_LISTEN"); err != nil {
@@ -132,7 +133,7 @@ func TestWorldServeJoinTokenPublicURL(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
-			t.Setenv("HOME", home)
+			setTestCLIHome(t, home)
 			t.Setenv("OPENVAALA_WORLD_SERVER_PUBLIC_URL", tc.envURL)
 			if tc.envURL == "" {
 				if err := os.Unsetenv("OPENVAALA_WORLD_SERVER_PUBLIC_URL"); err != nil {
@@ -190,7 +191,7 @@ func TestWorldServeTelemetry(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home, directory := t.TempDir(), t.TempDir()
-			t.Setenv("HOME", home)
+			setTestCLIHome(t, home)
 			path := filepath.Join(directory, "config.yaml")
 			writeTestFiles(t, map[string]string{path: fmt.Sprintf("world:\n  server:\n    enabled: true\n    domain: example.test\ntelemetry:\n  log_file: %q\n", tc.logFile)})
 			listen := getFreeServeAddress(t)
@@ -272,7 +273,7 @@ func TestWorldCLI(t *testing.T) {
 		{"disabled", func(t *testing.T) {
 			// 1. 普通 serve 只提供 Runtime 路由和数据目录。
 			home := t.TempDir()
-			t.Setenv("HOME", home)
+			setTestCLIHome(t, home)
 			listen := getFreeServeAddress(t)
 			path := newServeConfig(t, "http://127.0.0.1:1", listen, serveTestToken)
 			startTestServe(t, path, listen)
@@ -292,7 +293,7 @@ func TestWorldCLI(t *testing.T) {
 		}},
 		{"standalone_public_relay", func(t *testing.T) {
 			home := t.TempDir()
-			t.Setenv("HOME", home)
+			setTestCLIHome(t, home)
 			path := filepath.Join(home, "config.yaml")
 			writeTestFiles(t, map[string]string{path: "{}\n"})
 			listen := getFreeServeAddress(t)
@@ -319,7 +320,7 @@ func TestWorldCLI(t *testing.T) {
 func testWorldDelivery(t *testing.T, customDataDirectory bool) {
 	// 1. 从无节点配置开始，独立运行控制面并生成私有管理凭据。
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestCLIHome(t, home)
 	model := &scriptedModel{requests: make(chan map[string]any, 8), reply: func(w http.ResponseWriter, _ map[string]any) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, modelTestResponse)
@@ -382,7 +383,7 @@ func testWorldDelivery(t *testing.T, customDataDirectory bool) {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(path)
-	if err != nil || info.Mode().Perm() != 0600 || cfg.World.Server.AdminToken == "" {
+	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) || cfg.World.Server.AdminToken == "" {
 		t.Fatalf("world admin credential not saved privately: %v", err)
 	}
 	adminToken := cfg.World.Server.AdminToken
@@ -402,17 +403,17 @@ func testWorldDelivery(t *testing.T, customDataDirectory bool) {
 	bobHome := t.TempDir()
 	bobListen := getFreeServeAddress(t)
 	bobConfig := filepath.Join(bobHome, ".config", "openvaala", "config.yaml")
-	t.Setenv("HOME", bobHome)
+	setTestCLIHome(t, bobHome)
 	worldCommandResult(t, "", &bob, "join", ticket.Token, "--name", "bob")
 	appendConfigText(t, bobConfig, fmt.Sprintf("models: {directory: %q}\n", filepath.Join(filepath.Dir(path), "models")))
 	appendServerConfig(t, bobConfig, bobListen, serveTestToken)
-	t.Setenv("HOME", home)
+	setTestCLIHome(t, home)
 	if alice.Domain != "example.test" || alice.NodeID == bob.NodeID {
 		t.Fatal("unexpected registration identities")
 	}
 	for _, directory := range []string{dataDirectory, config.GetDataDirectory(bobHome)} {
 		info, err := os.Stat(filepath.Join(directory, "world", "identity.json"))
-		if err != nil || info.Mode().Perm() != 0600 {
+		if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
 			t.Fatalf("identity permissions: %v", err)
 		}
 	}
@@ -436,7 +437,7 @@ func testWorldDelivery(t *testing.T, customDataDirectory bool) {
 	checkWorldHTTP(t, base+"/api/v1/world/status", http.StatusNotFound)
 	waitWorldHTTP(t, base+"/world/v1/healthz")
 	proc := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestWorldNodeProcess$")
-	proc.Env = append(os.Environ(), "HOME="+bobHome, "OPENVAALA_TEST_WORLD_NODE_CONFIG="+bobConfig)
+	proc.Env = append(os.Environ(), "HOME="+bobHome, "USERPROFILE="+bobHome, "OPENVAALA_TEST_WORLD_NODE_CONFIG="+bobConfig)
 	proc.Stderr = os.Stderr
 	if err := proc.Start(); err != nil {
 		t.Fatal(err)
@@ -647,7 +648,7 @@ func TestWorldServeAdminRoutes(t *testing.T) {
 		{"both enabled", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			setTestCLIHome(t, t.TempDir())
 			listen := getFreeServeAddress(t)
 			base := "http://" + listen
 			configPath := newServeConfig(t, "http://127.0.0.1:1", listen, serveTestToken)
@@ -723,7 +724,7 @@ func TestWorldCommandRPC(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// 1. 捕获命令经 Runtime 连接发出的请求，检查参数和身份。
-			t.Setenv("HOME", t.TempDir())
+			setTestCLIHome(t, t.TempDir())
 			t.Setenv("OPENVAALA_CONVERSATION_ID", "local")
 			t.Setenv("OPENVAALA_SESSION_ID", "local-child")
 			t.Setenv("OPENVAALA_TOKEN", "test-token")
