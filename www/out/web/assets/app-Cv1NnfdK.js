@@ -1,0 +1,1 @@
+import{r as e}from"./clsx--BXv7WzM.js";import{K as t,Zs as n,a as r,rc as i}from"./server-connection-provider-GfdOvgUo.js";var a=e();function o(){let e=r(),{search:o}=i(),s=new URLSearchParams(o),c=s.get(`launch`)===`pwa`;return c&&s.delete(`launch`),(0,a.jsx)(n,{to:{pathname:t(e.getServerID()),search:c?s.toString():o},replace:!0})}export{o as IndexPage};
