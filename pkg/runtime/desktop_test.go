@@ -40,6 +40,9 @@ import (
 )
 
 func TestSSHDesktopHostVersion(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("SSH 桌面只支持 Linux 和 macOS 目标")
+	}
 	for _, shell := range []string{"sh", "bash", "zsh", "fish"} {
 		t.Run(shell, func(t *testing.T) {
 			if _, err := exec.LookPath(shell); err != nil {
