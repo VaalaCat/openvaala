@@ -58,6 +58,18 @@ test("RpcError messages follow the error code table", () => {
       wantNotFound: false,
     },
     {
+      name: "default_model_missing",
+      error: new RpcError(
+        -32000,
+        "configuration: /test/config.yaml: models.default_model: default model foo/bar is not configured; restore it in /test/models/foo.yaml, or change or remove this setting",
+        "provider/list"
+      ),
+      wantMessage: "common.errors.defaultModelMissing",
+      wantDetail:
+        "configuration: /test/config.yaml: models.default_model: default model foo/bar is not configured; restore it in /test/models/foo.yaml, or change or remove this setting",
+      wantNotFound: false,
+    },
+    {
       name: "other_code_shows_original_text",
       error: new RpcError(-32000, "model failed", "m"),
       wantMessage: "model failed",

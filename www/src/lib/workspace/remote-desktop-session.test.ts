@@ -1,115 +1,25 @@
 import assert from "node:assert/strict"
 import { test, type TestContext } from "node:test"
 import { atom } from "nanostores"
-import { $appState, type AppBootstrap } from "../api/app-bridge"
+import {
+  $desktopQuality,
+  $desktopTransferSize,
+} from "../appearance/preferences"
 import type { DesktopAttachResult } from "../api/protocol.gen"
 import type {
   GlobalServerNotification,
   ServerConnection,
 } from "../api/server-connection"
-import {
-  $desktopQuality,
-  $desktopTransferSize,
-} from "../appearance/preferences"
+import type {
+  DesktopViewer,
+  DesktopTransport,
+  ViewerStartOptions,
+} from "../../generated/desktop/desktop-viewer"
 import {
   RemoteDesktopSession,
   getDesktopOutputSize,
   isDesktopOutputChange,
 } from "./remote-desktop-session"
-import type {
-  DesktopWorkerEvent,
-  DesktopWorkerRequest,
-} from "./remote-desktop.worker"
-
-// 用内存 Worker 和连接重放 attach、字节与屏幕事件。
-function createSession(t: TestContext) {
-  const messages: DesktopWorkerRequest[] = []
-  const calls: [string, unknown][] = []
-  const sent: [number, Uint8Array][] = []
-  const stoppedPreviews: string[] = []
-  const workers: TestWorker[] = []
-  let transferCount = 0
-  let subscribe: ((event: GlobalServerNotification) => void) | undefined
-  let inbound:
-    ((id: number, bytes: Uint8Array<ArrayBuffer>) => void) | undefined
-  let reply: ((result: DesktopAttachResult) => void) | undefined
-  class TestWorker {
-    onmessage?: (event: { data: DesktopWorkerEvent }) => void
-    constructor() {
-      workers.push(this)
-    }
-    postMessage(message: DesktopWorkerRequest) {
-      messages.push(message)
-    }
-    terminate() {}
-  }
-  const workerDescriptor = Object.getOwnPropertyDescriptor(globalThis, "Worker")
-  Object.defineProperty(globalThis, "Worker", {
-    configurable: true,
-    value: TestWorker,
-  })
-  const connection = {
-    entry: { url: "ws://192.168.1.2:8790/api/v1/openvaala", token: "" },
-    $state: atom("connected"),
-    async call(method: string, params: unknown, onAttached?: typeof reply) {
-      calls.push([method, params])
-      if (onAttached) reply = onAttached
-      return {}
-    },
-    openDesktopPreview(desktopID: string) {
-      return () => {
-        stoppedPreviews.push(desktopID)
-      }
-    },
-    sendDesktop(id: number, bytes: Uint8Array) {
-      sent.push([id, bytes])
-    },
-    listenServer(fn: NonNullable<typeof subscribe>) {
-      subscribe = fn
-      return () => {
-        subscribe = undefined
-      }
-    },
-    listenDesktopBytes(fn: NonNullable<typeof inbound>) {
-      inbound = fn
-      return () => {
-        inbound = undefined
-      }
-    },
-  }
-  const session = new RemoteDesktopSession(
-    connection as unknown as ServerConnection,
-    "local"
-  )
-  const canvas = {
-    transferControlToOffscreen() {
-      assert.equal(++transferCount, 1)
-      return {}
-    },
-  } as HTMLCanvasElement
-  session.setCanvas(canvas)
-  t.after(() => {
-    session.dispose()
-    if (workerDescriptor)
-      Object.defineProperty(globalThis, "Worker", workerDescriptor)
-    else Reflect.deleteProperty(globalThis, "Worker")
-  })
-  return {
-    session,
-    messages,
-    calls,
-    sent,
-    stoppedPreviews,
-    connection,
-    canvas,
-    event: (data: DesktopWorkerEvent) => workers.at(-1)?.onmessage?.({ data }),
-    notify: (message: GlobalServerNotification) => subscribe?.(message),
-    receive: (id: number, bytes: Uint8Array<ArrayBuffer>) =>
-      inbound?.(id, bytes),
-    attachReply: () => reply!,
-    open: () => messages.findLast((message) => message.kind === "open")!,
-  }
-}
 
 test("desktop automatic size uses physical pixels and zoom, with a 10% threshold", () => {
   const initial = getDesktopOutputSize(
@@ -119,7 +29,6 @@ test("desktop automatic size uses physical pixels and zoom, with a 10% threshold
     1.5
   )!
   assert.deepEqual(initial, {
-    kind: "outputSize",
     percent: 100,
     width: 1200,
     height: 900,
@@ -135,311 +44,478 @@ test("desktop automatic size uses physical pixels and zoom, with a 10% threshold
     )
 })
 
-for (const supported of [false, true]) {
-  test(`desktop picture preferences update on the same read-only stream: capabilities ${supported}`, (t) => {
-    const originalSize = $desktopTransferSize.get(),
-      originalQuality = $desktopQuality.get()
-    $desktopTransferSize.set("auto")
-    $desktopQuality.set("balanced")
-    const h = createSession(t)
-    t.after(() => {
-      $desktopTransferSize.set(originalSize)
-      $desktopQuality.set(originalQuality)
+class FakeViewer extends EventTarget {
+  readonly starts: ViewerStartOptions[] = []
+  readonly calls: unknown[][] = []
+  readonly state = { phase: "idle", inputEnabled: false }
+  readonly inputAvailable = true
+  readonly capabilities = {
+    clipboard: true,
+    displayManagement: true,
+    resize: true,
+    outputSize: true,
+    pictureLatency: true,
+    h264: false,
+  }
+  readonly signals: AbortController[] = []
+  destroyed = false
+  transport?: DesktopTransport
+  private readonly startResult?: Promise<void>
+  constructor(startResult?: Promise<void>) {
+    super()
+    this.startResult = startResult
+  }
+
+  async start(options: ViewerStartOptions) {
+    this.starts.push(options)
+    this.phase("loading")
+    await this.startResult
+  }
+  async attach() {
+    const abort = new AbortController()
+    this.signals.push(abort)
+    return this.starts.at(-1)!.transportFactory!({
+      signal: abort.signal,
+      sessionVersion: 20,
+      abiVersion: 1,
+      protocol: "native",
+      lanes: ["control"],
     })
-    h.session.setVisible(true)
-    const generation = h.open().generation
-    h.event({ generation, kind: "ready", version: 1 })
-    h.attachReply()({ desktop_id: "preview", stream_id: 1 })
-    h.session.$readOnly.set(true)
-    h.session.setOutputView({ width: 400, height: 300 }, 2, 1.5, false)
-    h.event({
-      generation,
-      kind: "screen",
-      width: 1920,
-      height: 1080,
-      canResize: false,
-      canSetOutputSize: supported,
-      canSetPictureLatency: supported,
-    })
-    const controls = () =>
-      h.messages.flatMap((entry) =>
-        entry.kind === "input" ? [entry.input] : []
-      )
-    assert.deepEqual(
-      controls(),
-      supported
-        ? [
-            { kind: "pictureLatency", milliseconds: 120 },
-            { kind: "outputSize", percent: 100, width: 1200, height: 900 },
-          ]
-        : []
-    )
-    $desktopTransferSize.set("50")
-    $desktopQuality.set("clear")
-    assert.deepEqual(
-      controls().slice(2),
-      supported
-        ? [
-            { kind: "outputSize", percent: 50, width: 0, height: 0 },
-            { kind: "pictureLatency", milliseconds: 0 },
-          ]
-        : []
-    )
-    assert.deepEqual(
-      h.calls.map(([method]) => method),
-      ["desktop/attach"]
-    )
-  })
+  }
+  stop() {
+    this.signals.at(-1)?.abort()
+    this.transport?.close()
+    this.phase("disconnected")
+  }
+  destroy() {
+    this.destroyed = true
+  }
+  phase(phase: string, error?: unknown) {
+    this.state.phase = phase
+    if (phase !== "ready") this.state.inputEnabled = false
+    this.emit("state", { ...this.state, error })
+  }
+  emit(type: string, detail?: unknown) {
+    this.dispatchEvent(new CustomEvent(type, { detail }))
+  }
+  getCapabilities() {
+    return this.capabilities
+  }
+  setStatsEnabled() {}
+  setInputEnabled(enabled: boolean) {
+    this.state.inputEnabled = enabled
+    this.calls.push(["input", enabled])
+    this.phase(this.state.phase)
+  }
+  sendClipboard(text: string) {
+    this.calls.push(["clipboard", text])
+    return true
+  }
+  sendKeys(keys: string[]) {
+    this.calls.push(["keys", keys])
+    return true
+  }
+  sendKey(key: string, down: boolean) {
+    this.calls.push(["key", key, down])
+    return true
+  }
+  async setOutputSize(...args: number[]) {
+    this.calls.push(["size", ...args])
+  }
+  async setPictureLatency(ms: number) {
+    this.calls.push(["latency", ms])
+  }
+  async listDisplays() {
+    return [{ ID: "external" }, { ID: "built-in" }]
+  }
+  async switchDisplay(id: string) {
+    this.calls.push(["switch", id])
+  }
+  async displayModes(id: string) {
+    this.calls.push(["modes", id])
+    return [{ ID: "1080p" }]
+  }
 }
 
-test("desktop starts read-only only on this computer's own desktop", (t) => {
-  const { connection } = createSession(t)
-  const local = "ws://127.0.0.1:8790/api/v1/openvaala"
-  const remote = "ws://192.168.1.2:8790/api/v1/openvaala"
-  for (const [url, executorID, want] of [
-    [local, "local", true],
-    ["ws://localhost:8790/api/v1/openvaala", "local", true],
-    ["ws://[::1]:8790/api/v1/openvaala", "local", true],
-    [remote, "local", false],
-    ["wss://127.0.0.1/web/v1/#world=link", "local", false],
-    [local, "lab-ssh", false],
-  ] as const) {
-    connection.entry.url = url
-    const session = new RemoteDesktopSession(
-      connection as unknown as ServerConnection,
-      executorID
-    )
-    assert.equal(session.$readOnly.get(), want, `${url} ${executorID}`)
-    session.dispose()
-  }
-  // App 内嵌页面按宿主档案的 isLocal 判断，不看地址。
-  const windowDescriptor = Object.getOwnPropertyDescriptor(globalThis, "window")
-  Object.defineProperty(globalThis, "window", {
+// 创建内存连接，测试可以在 RPC 回调与 Promise 交付之间投递字节。
+async function createSession(t: TestContext, startResult?: Promise<void>) {
+  const oldDocument = Object.getOwnPropertyDescriptor(globalThis, "document")
+  const document = Object.assign(new EventTarget(), {
+    createElement: () => ({ replaceChildren() {}, setAttribute() {} }),
+  })
+  Object.defineProperty(globalThis, "document", {
+    value: document,
     configurable: true,
-    value: { mygo: {} },
   })
-  t.after(() => {
-    $appState.set(undefined)
-    if (windowDescriptor)
-      Object.defineProperty(globalThis, "window", windowDescriptor)
-    else Reflect.deleteProperty(globalThis, "window")
-  })
-  $appState.set({
-    servers: [{ id: "local", isLocal: true }, { id: "lab" }],
-  } as AppBootstrap)
-  for (const [serverID, want] of [
-    ["local", true],
-    ["lab", false],
-  ] as const) {
-    Object.assign(connection.entry, { url: local, serverID })
-    const session = new RemoteDesktopSession(
-      connection as unknown as ServerConnection,
-      "local"
-    )
-    assert.equal(session.$readOnly.get(), want, serverID)
-    session.dispose()
+  const viewers: FakeViewer[] = []
+  const detaches: number[] = []
+  const previewStops: string[] = []
+  let rejectDetach = false
+  let notify: ((event: GlobalServerNotification) => void) | undefined
+  let receive:
+    ((id: number, bytes: Uint8Array<ArrayBuffer>) => void) | undefined
+  let previewReceive: ((bytes: Uint8Array<ArrayBuffer>) => void) | undefined
+  let attached: ((result: DesktopAttachResult) => void) | undefined
+  let rejectAttach: ((error: unknown) => void) | undefined
+  const connection = {
+    entry: { url: "ws://192.168.1.2" },
+    $state: atom("connected"),
+    call(
+      method: string,
+      params: { stream_id: number; protocol_version: number },
+      onReply?: (result: DesktopAttachResult) => void
+    ) {
+      if (method === "desktop/detach") {
+        detaches.push(params.stream_id)
+        return rejectDetach
+          ? Promise.reject(new Error("connection lost"))
+          : Promise.resolve({})
+      }
+      assert.equal(params.protocol_version, 20)
+      return new Promise((resolve, reject) => {
+        rejectAttach = reject
+        attached = (result) => {
+          onReply!(result)
+          resolve(result)
+        }
+      })
+    },
+    listenServer(handler: NonNullable<typeof notify>) {
+      notify = handler
+      return () => {
+        notify = undefined
+      }
+    },
+    listenDesktopBytes(handler: NonNullable<typeof receive>) {
+      receive = handler
+      return () => {
+        receive = undefined
+      }
+    },
+    openDesktopPreview(
+      id: string,
+      handler: NonNullable<typeof previewReceive>
+    ) {
+      previewReceive = handler
+      return () => {
+        previewStops.push(id)
+        previewReceive = undefined
+      }
+    },
   }
-})
-
-test("desktop encoding reopens with the chosen offer and retains the picture", (t) => {
-  const h = createSession(t)
-  h.session.setVisible(true)
-  h.event({
-    ...{ generation: h.open().generation },
-    kind: "screen",
-    width: 640,
-    height: 400,
-    canResize: false,
-  })
-  const originalScreen = h.session.$screen.get()
-  for (const [encoding, offer] of [
-    ["h265", { video: true, codec: "h265" }],
-    ["off", { video: false }],
-    ["auto", { video: true }],
-  ] as const) {
-    const previous = h.open().generation
-    h.session.setEncoding(encoding)
-    const { generation, ...request } = h.open()
-    assert.ok(generation > previous)
-    assert.deepEqual(request, { kind: "open", ...offer })
-    assert.equal(h.session.$screen.get(), originalScreen)
-    assert.equal(h.session.$hasPicture.get(), true)
-  }
-})
-
-test("desktop forwards immediate bytes and preserves structured close details", (t) => {
-  const h = createSession(t)
-  h.session.setVisible(true)
-  const { generation } = h.open()
-  const bytes = Uint8Array.of(0xff, 1)
-  h.event({ generation, kind: "ready", version: 2 })
-  h.event({ generation, kind: "bytes", data: bytes })
-  assert.deepEqual(h.calls, [
-    ["desktop/attach", { executor_id: "local", protocol_version: 2 }],
-  ])
-  h.attachReply()({ desktop_id: "preview", stream_id: 1 })
-  h.receive(1, bytes)
-  assert.deepEqual(h.sent, [[1, bytes]])
-  assert.deepEqual(h.messages.at(-1), {
-    generation,
-    kind: "bytes",
-    data: bytes,
-  })
-  const error = {
-    code: "envd_missing",
-    message: "missing",
-    install_command: "install gd",
-  } as const
-  h.notify({ method: "desktop/closed", params: { stream_id: 1, error } })
-  h.event({
-    generation,
-    kind: "screen",
-    width: 640,
-    height: 400,
-    canResize: false,
-  })
-  assert.deepEqual(h.session.$error.get(), error)
-  assert.equal(h.session.$phase.get(), "disconnected")
-  assert.equal(h.calls.length, 1)
-})
-
-test("desktop session falls back once and does not transfer the canvas twice", (t) => {
-  const h = createSession(t)
-  h.session.setVisible(true)
-  const { generation } = h.open()
-  h.event({ generation, kind: "ready", version: 1 })
-  h.attachReply()({ desktop_id: "preview", stream_id: 1 })
-  h.event({
-    generation,
-    kind: "screen",
-    width: 640,
-    height: 400,
-    canResize: false,
-  })
-  h.event({ generation, kind: "videoError", message: "decode failed" })
-  const fallback = h.open()
-  assert.equal(fallback.video, false)
-  assert.notEqual(fallback.generation, generation)
-  assert.deepEqual(h.session.$screen.get(), {
-    width: 640,
-    height: 400,
-    canResize: false,
-  })
-  assert.equal(h.session.$phase.get(), "attaching")
-  h.event({ generation, kind: "error", message: "stale" })
-  h.event({
-    generation: fallback.generation,
-    kind: "videoError",
-    message: "retry failed",
-  })
-  assert.equal(h.session.$error.get()?.message, "retry failed")
-  assert.equal(h.messages.filter((m) => m.kind === "open").length, 2)
-  assert.equal(h.messages.filter((m) => m.kind === "init").length, 1)
-  assert.deepEqual(h.calls.at(-1), ["desktop/detach", { stream_id: 1 }])
-})
-
-test("desktop detaches only its stale attach reply and suppresses read-only input", (t) => {
-  const h = createSession(t)
-  h.session.setVisible(true)
-  h.event({ generation: h.open().generation, kind: "ready", version: 1 })
-  const lateReply = h.attachReply()
-  h.session.setVisible(false)
-  h.session.setVisible(true)
-  const { generation } = h.open()
-  h.event({ generation, kind: "ready", version: 1 })
-  h.attachReply()({ desktop_id: "preview", stream_id: 2 })
-  lateReply({ desktop_id: "preview", stream_id: 1 })
-  assert.deepEqual(h.calls.at(-1), ["desktop/detach", { stream_id: 1 }])
-  h.event({ generation, kind: "screen", width: 6, height: 4, canResize: true })
-  h.session.send({ kind: "key", key: "Control", down: true })
-  h.session.$readOnly.set(true)
-  h.session.send({ kind: "text", text: "ignored" })
-  assert.deepEqual(
-    h.messages.filter((m) => m.kind === "input").map((m) => m.input),
-    [
-      { kind: "key", key: "Control", down: true },
-      { kind: "key", key: "Control", down: false },
-    ]
+  const session = new RemoteDesktopSession(
+    connection as unknown as ServerConnection,
+    "local",
+    async () => {
+      const viewer = new FakeViewer(startResult)
+      viewers.push(viewer)
+      return { viewer: viewer as unknown as DesktopViewer, assets: {} }
+    }
   )
-})
+  t.after(() => {
+    session.dispose()
+    if (oldDocument) Object.defineProperty(globalThis, "document", oldDocument)
+    else Reflect.deleteProperty(globalThis, "document")
+  })
+  session.setVisible(true)
+  await Promise.resolve()
+  const viewer = viewers[0]
+  const reply = (id: number) =>
+    attached!({ desktop_id: `desktop-${id}`, stream_id: id })
+  return {
+    session,
+    viewer,
+    viewers,
+    detaches,
+    previewStops,
+    dropConnection: () => {
+      rejectDetach = true
+      connection.$state.set("disconnected")
+    },
+    reply,
+    reject: (error: unknown) => rejectAttach!(error),
+    close: (
+      id: number,
+      error: Extract<
+        GlobalServerNotification,
+        { method: "desktop/closed" }
+      >["params"]["error"]
+    ) =>
+      notify!({ method: "desktop/closed", params: { stream_id: id, error } }),
+    receive: (id: number, value: number) => receive?.(id, Uint8Array.of(value)),
+    preview: (value: number) => previewReceive?.(Uint8Array.of(value)),
+    connect: async (id = 1) => {
+      const attaching = viewer.attach()
+      reply(id)
+      viewer.transport = await attaching
+      viewer.phase("ready")
+      viewer.emit("frame", { width: 640, height: 400 })
+    },
+  }
+}
 
-for (const change of [
-  "none",
-  "blur",
-  "reconnect",
-  "release Control",
-  "read rejected",
+for (const outcome of [
+  "stop",
+  "abort before reply",
+  "server closed",
+  "connection lost",
 ] as const) {
-  test(`async desktop paste after ${change}`, async (t) => {
-    const h = createSession(t)
-    const connect = () => {
-      const { generation } = h.open()
-      h.event({ generation, kind: "ready", version: 1 })
-      h.attachReply()({ desktop_id: "preview", stream_id: generation })
-      h.event({
-        generation,
-        kind: "screen",
-        width: 6,
-        height: 4,
-        canResize: false,
-      })
-      h.session.setFocused(true)
-      h.session.send({ kind: "key", key: "Control", down: true })
+  test(`desktop transport: ${outcome}`, async (t) => {
+    const h = await createSession(t)
+    const transport = h.viewer.attach()
+    if (outcome === "abort before reply") h.session.setVisible(false)
+    h.reply(4)
+    h.receive(4, 5)
+    h.preview(7)
+    h.receive(4, 9)
+    h.viewer.transport = await transport
+    const bytes: unknown[] = []
+    if (outcome === "server closed") {
+      const error = {
+        code: "envd_missing",
+        message: "envd",
+        install_command: "install",
+      } as const
+      h.close(4, error)
+      assert.equal(h.session.$error.get(), error)
     }
-    h.session.setVisible(true)
-    connect()
-    let resolve!: (text: string) => void
-    let reject!: (error: Error) => void
-    const readText = () =>
-      new Promise<string>((res, rej) => {
-        resolve = res
-        reject = rej
-      })
-    const pasted = h.session.pasteFromClipboard("v", readText)
-    if (change === "blur") h.session.setFocused(false)
-    if (change === "reconnect") {
-      h.session.reconnect()
-      connect()
-    }
-    if (change === "release Control")
-      h.session.send({ kind: "key", key: "Control", down: false })
-    if (change === "read rejected") reject(new Error("clipboard unavailable"))
-    else resolve("new text")
-    await pasted
-    const otherInputs = h.messages.flatMap((message) =>
-      message.kind === "input" && message.input.kind !== "key"
-        ? [message.input]
-        : []
-    )
+    h.viewer.transport.onData((lane, data) => bytes.push([lane, ...data]))
+    if (outcome === "connection lost") h.dropConnection()
+    else if (outcome !== "server closed") h.session.setVisible(false)
     assert.deepEqual(
-      otherInputs,
-      change === "none"
-        ? [{ kind: "paste", text: "new text", key: "v" }]
-        : change === "read rejected"
-          ? [{ kind: "paste", text: undefined, key: "v" }]
-          : []
+      bytes,
+      outcome === "abort before reply" || outcome === "server closed"
+        ? []
+        : [
+            ["control", 5],
+            ["preview", 7],
+            ["control", 9],
+          ]
+    )
+    assert.deepEqual(h.detaches, outcome === "server closed" ? [] : [4])
+    assert.deepEqual(
+      h.previewStops,
+      outcome === "abort before reply" ? [] : ["desktop-4"]
     )
   })
 }
 
-test("desktop hide detaches without queuing undeliverable releases", (t) => {
-  const h = createSession(t)
-  h.session.setVisible(true)
-  const { generation } = h.open()
-  h.event({ generation, kind: "ready", version: 1 })
-  h.attachReply()({ desktop_id: "preview", stream_id: 1 })
-  h.event({ generation, kind: "screen", width: 6, height: 4, canResize: false })
-  h.session.send({ kind: "key", key: "Shift", down: true })
-  assert.deepEqual(h.stoppedPreviews, [])
-  h.session.setVisible(false)
-  assert.deepEqual(h.stoppedPreviews, ["preview"])
-  assert.deepEqual(h.messages.slice(-2), [
-    {
-      kind: "input",
-      generation,
-      input: { kind: "key", key: "Shift", down: true },
-    },
-    { kind: "close", generation },
-  ])
-  assert.deepEqual(h.calls.at(-1), ["desktop/detach", { stream_id: 1 }])
+test("desktop attach preserves the original error", async (t) => {
+  const h = await createSession(t)
+  const error = Object.assign(new Error("attach failed"), {
+    code: -32602,
+    data: { reason: "version_mismatch" },
+  })
+  const attaching = h.viewer.attach()
+  h.reject(error)
+  await assert.rejects(attaching, (received) => received === error)
+  h.viewer.phase("error", { code: "failed", message: error.message })
+  assert.equal(h.session.$error.get(), error)
+  assert.equal(h.session.$phase.get(), "disconnected")
 })
+
+test("desktop reconnects after video fallback without a disconnected panel", async (t) => {
+  const h = await createSession(t)
+  h.viewer.capabilities.h264 = true
+  await h.connect()
+  h.viewer.emit("codecs", { codecs: ["h264", "av1"] })
+  const phases: string[] = []
+  h.session.$phase.listen((phase) => phases.push(phase))
+  h.viewer.emit("videoerror")
+  h.viewer.stop()
+  h.viewer.capabilities.h264 = false
+  assert.equal(h.session.$hasPicture.get(), true)
+  await h.connect(2)
+  assert.deepEqual(phases, ["attaching", "connected"])
+  assert.equal(h.session.$error.get(), undefined)
+  for (const reset of ["encoding", "retry"] as const) {
+    h.session.setVisible(false)
+    h.session.setVisible(true)
+    assert.equal(h.viewer.starts.at(-1)?.codecs, "none")
+    await h.connect()
+    assert.equal(h.session.$videoAvailable.get(), true)
+    assert.deepEqual(h.session.$codecs.get(), ["h264", "av1"])
+    if (reset === "encoding") {
+      h.session.setEncoding("av1")
+      assert.equal(h.viewer.starts.at(-1)?.codecs, "av1")
+      h.viewer.capabilities.h264 = true
+      await h.connect()
+      h.viewer.emit("videoerror")
+      h.viewer.stop()
+      h.viewer.capabilities.h264 = false
+      await h.connect()
+    } else {
+      h.session.reconnect()
+      await Promise.resolve()
+      assert.equal(h.viewers.at(-1)?.starts.at(-1)?.codecs, "av1")
+    }
+  }
+})
+
+test("desktop reports an asynchronous start failure once", async (t) => {
+  let rejectStart!: (error: Error) => void
+  const start = new Promise<void>((_, reject) => {
+    rejectStart = reject
+  })
+  const h = await createSession(t, start)
+  const phases: string[] = []
+  h.session.$phase.listen((phase) => phases.push(phase))
+  const errors: unknown[] = []
+  h.session.$error.listen((error) => errors.push(error))
+  const error = { code: "worker-init-failed", message: "Worker failed" }
+  h.viewer.phase("error", error)
+  rejectStart(new Error(error.message))
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(phases, ["disconnected"])
+  assert.deepEqual(errors, [error])
+})
+
+test("desktop reuses the Viewer when hidden but replaces it on retry", async (t) => {
+  const h = await createSession(t)
+  await h.connect()
+  h.session.setVisible(false)
+  h.session.setVisible(true)
+  assert.equal(h.viewers.length, 1)
+  assert.equal(h.viewer.starts.length, 2)
+  h.session.reconnect()
+  await Promise.resolve()
+  assert.equal(h.viewer.destroyed, true)
+  assert.equal(h.viewers.length, 2)
+})
+
+for (const action of ["paste", "display", "release"] as const) {
+  test(`desktop Viewer input: ${action}`, async (t) => {
+    const h = await createSession(t)
+    await h.connect()
+    h.viewer.calls.length = 0
+    if (action === "paste") {
+      const input = { kind: "paste", text: "你好", key: "v" } as const
+      h.session.send(input)
+      h.session.send(input)
+      assert.deepEqual(h.viewer.calls, [
+        ["clipboard", "你好"],
+        ["keys", ["v"]],
+        ["keys", ["v"]],
+      ])
+      h.viewer.emit("operationerror", {
+        code: "input-rejected",
+        message: "rejected",
+      })
+      assert.equal(h.session.$operationError.get()?.operation, "clipboard")
+      h.session.send(input)
+      assert.deepEqual(h.viewer.calls.slice(-2), [
+        ["clipboard", "你好"],
+        ["keys", ["v"]],
+      ])
+      assert.equal(h.session.$operationError.get(), undefined)
+    } else if (action === "display") {
+      const modes = new Promise<string>((resolve) => {
+        h.session.$displayModes.listen((result) => {
+          if (result) resolve(result.id)
+        })
+      })
+      h.session.send({ kind: "display", id: "external" })
+      assert.equal(await modes, "external")
+      assert.equal(h.session.$selectedDisplayID.get(), "external")
+      assert.deepEqual(h.viewer.calls, [
+        ["switch", "external"],
+        ["modes", "external"],
+      ])
+    } else {
+      const originalQuality = $desktopQuality.get()
+      t.after(() => $desktopQuality.set(originalQuality))
+      const quality = originalQuality === "clear" ? "smooth" : "clear"
+      h.session.setFocused(false)
+      h.session.$readOnly.set(true)
+      h.session.send({ kind: "key", key: "x", down: true })
+      $desktopQuality.set(quality)
+      h.session.$readOnly.set(false)
+      assert.deepEqual(h.viewer.calls, [
+        ["input", false],
+        ["input", true],
+        ["input", false],
+        ["latency", quality === "smooth" ? 60 : 0],
+        ["input", true],
+      ])
+    }
+  })
+}
+
+for (const interruptedBy of ["tab hidden", "Ctrl released"] as const) {
+  test(`desktop discards a pending paste when ${interruptedBy}`, async (t) => {
+    const h = await createSession(t)
+    await h.connect()
+    h.session.setFocused(true)
+    h.session.send({ kind: "key", key: "Control", down: true })
+    let finishReading: ((text: string) => void) | undefined
+    const pasted = h.session.pasteFromClipboard("v", () => {
+      return new Promise<string>((resolve) => {
+        finishReading = resolve
+      })
+    })
+    assert.ok(finishReading)
+    if (interruptedBy === "tab hidden") {
+      h.session.setVisible(false)
+      h.session.setVisible(true)
+      await h.connect(2)
+      h.session.send({ kind: "key", key: "Control", down: true })
+    } else h.session.send({ kind: "key", key: "Control", down: false })
+    h.viewer.calls.length = 0
+    finishReading("过期的文字")
+    await pasted
+    assert.deepEqual(h.viewer.calls, [])
+  })
+}
+
+test("desktop clears the local cursor image when the remote cursor disappears", async (t) => {
+  const h = await createSession(t)
+  await h.connect()
+  Object.defineProperty(globalThis, "ImageData", {
+    configurable: true,
+    value: class {},
+  })
+  t.after(() => Reflect.deleteProperty(globalThis, "ImageData"))
+  h.viewer.emit("cursor", {
+    shapeChanged: true,
+    visible: true,
+    pixels: Uint8Array.of(0, 0, 0, 255),
+    width: 1,
+    height: 1,
+    x: 10,
+    y: 20,
+  })
+  assert.ok(h.session.$cursor.get()?.image)
+  h.viewer.emit("cursor", { shapeChanged: true, visible: false, x: 10, y: 20 })
+  assert.equal(h.session.$cursor.get(), undefined)
+  assert.equal(h.session.$pointer.get(), undefined)
+})
+
+for (const [changes, final] of [
+  [[95, 90, 85], 85],
+  [[40, 60, "auto"], "auto"],
+] as const) {
+  test(`desktop transfers only the last selected size: ${final}`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const original = $desktopTransferSize.get()
+    t.after(() => $desktopTransferSize.set(original))
+    $desktopTransferSize.set(100)
+    const h = await createSession(t)
+    h.session.setOutputView({ width: 400, height: 300 }, 1, 1, false)
+    await h.connect()
+    const sizeRequests = () =>
+      h.viewer.calls.filter(([kind]) => kind === "size")
+    assert.deepEqual(sizeRequests(), [["size", 100, 0, 0]])
+    for (const choice of changes) {
+      $desktopTransferSize.set(choice)
+      t.mock.timers.tick(100)
+    }
+    t.mock.timers.tick(199)
+    assert.equal(sizeRequests().length, 1)
+    t.mock.timers.tick(1)
+    assert.deepEqual(
+      sizeRequests().at(-1),
+      final === "auto" ? ["size", 100, 400, 300] : ["size", final, 0, 0]
+    )
+    assert.equal(sizeRequests().length, 2)
+  })
+}

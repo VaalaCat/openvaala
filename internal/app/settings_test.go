@@ -1179,7 +1179,7 @@ func TestAgentSaveKeepsLaterDraft(t *testing.T) {
 
 func TestAgentCapabilitySelection(t *testing.T) {
 	ui.TakeTurn(t)
-	for _, tc := range []struct{ page, one, two string }{{"tools", "bash", "grep"}, {"skills", "demo-one", "demo-two"}} {
+	for _, tc := range []struct{ page, one, two string }{{"tools", "bash", "grep"}, {"skills", "demo-one", "demo-two"}, {"mcp", "docs", "search"}} {
 		t.Run(tc.page, func(t *testing.T) {
 			d := testDesktop()
 			d.page = "agents"
@@ -1214,6 +1214,52 @@ func TestAgentCapabilitySelection(t *testing.T) {
 				}
 			}
 			all := d.t("settings.all")
+			if tc.page == "mcp" {
+				win := &testUpdateWindow{updates: make(chan func(), 12)}
+				fixture := &settingsEditorTestClient{agent: defs.AgentConfig{Name: "sample", MCPServers: defs.OptionalStringList{tc.one}}}
+				d.window, d.client = win, fixture
+				d.setAgentDraft(fixture.agent, "sample")
+				d.agentSubpage = ""
+				d.settingsChanged.Notify()
+				tt.Frame()
+				click("MCP")
+				check(all, false, true)
+				click(tc.one)
+				check(all, false, false)
+				if !tt.HasText("不使用 MCP。") {
+					t.Fatal(tt.Texts())
+				}
+				save := func(want string) {
+					t.Helper()
+					click(d.t("save"))
+					for range 4 {
+						d.tasks.Wait()
+						win.dispatch()
+					}
+					tt.Frame()
+					data, err := json.Marshal(fixture.agent)
+					var fields map[string]json.RawMessage
+					if err != nil || json.Unmarshal(data, &fields) != nil || string(fields["mcp_servers"]) != want {
+						t.Fatalf("submitted mcp_servers = %s, want %q", fields["mcp_servers"], want)
+					}
+				}
+				save(`[]`)
+				click(d.t("agent.mcp.name"))
+				tt.Type(tc.two)
+				click(d.t("settings.add.item"))
+				check(tc.two, true, false)
+				click(tc.two)
+				tt.Key(0, ui.KeyBack)
+				click("MCP")
+				check(tc.two, false, false)
+				click(tc.two)
+				check(all, false, true)
+				save(`["search"]`)
+				click(all)
+				check(all, true, false)
+				save("")
+				return
+			}
 			check(all, true, false)
 			check(tc.one, true, false)
 			check(tc.two, true, false)

@@ -184,6 +184,7 @@ type Desktop struct {
 	modelDefaults                 defs.ModelDefaults
 	agentPresets                  []agent.AgentPreset
 	agentPresetQuery              string
+	mcpAddedNames                 []string
 	agentModels                   []*defs.ModelDefinition
 	agentDraft                    *agentSettingsDraft
 	agentBaseline                 agentSettingsDraft
@@ -921,7 +922,7 @@ func (d *Desktop) isUnsavedWorkPresent() bool {
 // getErrorText 返回本地化的错误说明；没有对应说明的错误在「操作失败」后附上原文，表单校验、终端屏幕这类没有详情位置的地方才看得到原因。
 func (d *Desktop) getErrorText(err error) string {
 	text := d.getErrorMessage(err)
-	if text == d.t("error.operation.failed") || errors.Is(err, runtimeclient.ErrExternalSessionRestore) {
+	if text == d.t("error.operation.failed") || text == d.t("error.default.model.missing") || errors.Is(err, runtimeclient.ErrExternalSessionRestore) {
 		text = fmt.Sprintf(d.t("label.detail"), text, err.Error())
 	}
 	return text

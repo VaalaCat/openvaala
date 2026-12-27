@@ -1,21 +1,20 @@
+import type { DisplayMode } from "../../generated/desktop/go-desktop"
+
 export type DesktopInput =
   | ({
       kind: "mouse"
       buttons: number
       wheel_x?: number
       wheel_y?: number
-    } & FramedPoint)
+    } & Point)
   | { kind: "key"; key: string; down: boolean }
   | { kind: "text"; text: string }
   | { kind: "paste"; key: string; text?: string }
   | ({ kind: "resize" } & Size)
   | { kind: "display"; id: string }
   | { kind: "displayMode"; id: string; modeID: string }
-  | { kind: "touch"; id: number; phase: 1 | 2; point: FramedPoint }
-  | { kind: "touch"; id: number; phase: 3 }
-  | { kind: "cancelTouches" }
-  | ({ kind: "outputSize"; percent: number } & Size)
-  | { kind: "pictureLatency"; milliseconds: number }
+  | { kind: "touch"; id: number; phase: 1 | 2; point: Point }
+  | { kind: "touch"; id: number; phase: 3 | 4; point?: never }
 
 export type Size = { width: number; height: number }
 export type Point = { x: number; y: number }
@@ -30,37 +29,27 @@ export const leftButton = 1
 export const middleButton = 2
 export const rightButton = 4
 
-const desktopKeysyms = new Map(
-  Object.entries({
-    Enter: 0xff0d,
-    Escape: 0xff1b,
-    Tab: 0xff09,
-    Backspace: 0xff08,
-    Delete: 0xffff,
-    Insert: 0xff63,
-    Home: 0xff50,
-    End: 0xff57,
-    PageUp: 0xff55,
-    PageDown: 0xff56,
-    ArrowLeft: 0xff51,
-    ArrowUp: 0xff52,
-    ArrowRight: 0xff53,
-    ArrowDown: 0xff54,
-    Shift: 0xffe1,
-    Control: 0xffe3,
-    Alt: 0xffe9,
-    Meta: 0xffeb,
-  }).concat(Array.from({ length: 12 }, (_, i) => [`F${i + 1}`, 0xffbe + i]))
-)
-
-// 把键名换成 SDK 接收的 X11 keysym。
-export function desktopKeysym(key: string): number {
-  const named = desktopKeysyms.get(key)
-  if (named !== undefined) return named
-  const code = key.codePointAt(0)
-  if (code === undefined || [...key].length !== 1) return 0
-  return code <= 0xff ? code : 0x01000000 | code
-}
+const desktopNamedKeys = new Set([
+  "Enter",
+  "Escape",
+  "Tab",
+  "Backspace",
+  "Delete",
+  "Insert",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+  "ArrowLeft",
+  "ArrowUp",
+  "ArrowRight",
+  "ArrowDown",
+  "Shift",
+  "Control",
+  "Alt",
+  "Meta",
+  ...Array.from({ length: 12 }, (_, i) => `F${i + 1}`),
+])
 
 // 手指移动超过这么多 CSS 像素才算移动。
 const touchSlop = 8
@@ -105,7 +94,7 @@ export function getDesktopPoint(
 // 返回要按键名发送的按键；普通可见字符和不认识的键返回 undefined。
 export function getDesktopKey(event: KeyboardEvent): string | undefined {
   // 1. 功能键和修饰键直接用名字。
-  if (desktopKeysyms.has(event.key)) return event.key
+  if (desktopNamedKeys.has(event.key)) return event.key
   if (!event.ctrlKey && !event.altKey && !event.metaKey) return
   // 2. 快捷键的字母数字按物理键取，Shift 按下时保留大写字母。
   const code = /^(?:Key([A-Z])|Digit([0-9]))$/.exec(event.code)
@@ -237,9 +226,10 @@ const clamp = (n: number, min: number, max: number) =>
   Math.min(max, Math.max(min, n))
 const fitScale = ({ view, screen }: DesktopView) =>
   Math.min(view.width / screen.width, view.height / screen.height)
-const mouse = (point: FramedPoint, buttons: number): DesktopInput => ({
+const mouse = ({ x, y }: Point, buttons: number): DesktopInput => ({
   kind: "mouse",
-  ...point,
+  x,
+  y,
   buttons,
 })
 
@@ -297,10 +287,9 @@ export class TouchGestures {
     this.pointer = undefined
     this.gesture = "consumed"
     const inputs = this.releaseButton()
-    if (this.nativeTouchIDs.size) {
-      this.nativeTouchIDs.clear()
-      inputs.push({ kind: "cancelTouches" })
-    }
+    for (const id of this.nativeTouchIDs)
+      inputs.push({ kind: "touch", id, phase: 4 })
+    this.nativeTouchIDs.clear()
     return inputs
   }
 
@@ -339,7 +328,14 @@ export class TouchGestures {
         this.lastClick = at
         this.nativeTouchIDs.add(pointerId)
       }
-      return [{ kind: "touch", id: pointerId, phase: down ? 1 : 2, point: at }]
+      return [
+        {
+          kind: "touch",
+          id: pointerId,
+          phase: down ? 1 : 2,
+          point: { x: at.x, y: at.y },
+        },
+      ]
     }
     if (type === "pointerdown") {
       // 1. 第一指开始时同步远端光标；第二指加入时先松开拖拽。
@@ -577,7 +573,16 @@ export class TouchGestures {
     this.wheel.x -= wheel_x
     this.wheel.y -= wheel_y
     return point
-      ? [{ kind: "mouse", ...point, buttons: 0, wheel_x, wheel_y }]
+      ? [
+          {
+            kind: "mouse",
+            x: point.x,
+            y: point.y,
+            buttons: 0,
+            wheel_x,
+            wheel_y,
+          },
+        ]
       : []
   }
 
@@ -755,5 +760,63 @@ export class TouchGestures {
     this.buttonPoint = undefined
     this.buttonModifiers = []
     return inputs
+  }
+}
+
+// 合并相同像素尺寸，并划分常用分辨率和更多分辨率。
+export function getDesktopResolutionChoices(
+  modes: readonly (DisplayMode & {
+    LogicalSize?: { X: number; Y: number }
+    RefreshMilliHz?: number
+  })[]
+) {
+  // 1. 同尺寸优先保留当前模式、相同缩放，再看刷新率。
+  type ResolutionMode = (typeof modes)[number]
+  const scale = (
+    { PixelSize, LogicalSize }: ResolutionMode,
+    axis: "X" | "Y"
+  ) => (LogicalSize?.[axis] ? PixelSize[axis] / LogicalSize[axis] : 1)
+  const selected = modes.find((mode) => mode.Current)
+  const bySize = new Map<string, ResolutionMode>()
+  const priority = (mode: ResolutionMode) =>
+    mode.Current
+      ? 2
+      : selected &&
+          scale(mode, "X") === scale(selected, "X") &&
+          scale(mode, "Y") === scale(selected, "Y")
+        ? 1
+        : 0
+  for (const mode of modes) {
+    const { X, Y } = mode.PixelSize
+    const key = `${X}×${Y}`
+    const previous = bySize.get(key)
+    if (
+      !previous ||
+      priority(mode) > priority(previous) ||
+      (priority(mode) === priority(previous) &&
+        (mode.RefreshMilliHz ?? 0) > (previous.RefreshMilliHz ?? 0))
+    )
+      bySize.set(key, mode)
+  }
+  // 2. 按面积排序，保留常用宽屏尺寸及当前尺寸。
+  const sorted = [...bySize.values()].sort(
+    (a, b) =>
+      b.PixelSize.X * b.PixelSize.Y - a.PixelSize.X * a.PixelSize.Y ||
+      b.PixelSize.X - a.PixelSize.X ||
+      b.PixelSize.Y - a.PixelSize.Y
+  )
+  if (sorted.length <= 6) return { common: sorted, more: [] }
+  const common = new Set(
+    sorted
+      .filter(({ PixelSize: { X, Y } }) => {
+        const long = Math.max(X, Y)
+        return long >= 1280 && long >= Math.min(X, Y) * 1.5
+      })
+      .slice(0, 6)
+  )
+  if (selected) common.add(selected)
+  return {
+    common: sorted.filter((mode) => common.has(mode)),
+    more: sorted.filter((mode) => !common.has(mode)),
   }
 }

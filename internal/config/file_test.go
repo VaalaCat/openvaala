@@ -678,7 +678,7 @@ func TestConfigFiles(t *testing.T) {
 			act: func(t *testing.T, _ string, files *config.ConfigFiles) configFilesResult {
 				return newResult(files.SetProvider(ctx, newConfigFilesProvider("p", "a"), defs.ModelRef{}))
 			},
-			wantLoadErr: "models.default_model: model p/b is not configured",
+			wantLoadErr: `models.default_model: default model p/b is not configured`,
 			wantFiles: map[string]string{
 				"config.yaml":   "# keep\nmodels:\n  default_model: p/b\n",
 				"models/p.yaml": newConfigFilesProviderYAML("p", "a", "b"),
@@ -1109,7 +1109,7 @@ func TestConfigFiles(t *testing.T) {
 					ModelID:    "gone",
 				}))
 			},
-			wantLoadErr: "models.default_model: model p/gone is not configured",
+			wantLoadErr: `models.default_model: default model p/gone is not configured`,
 			wantFiles: map[string]string{
 				"config.yaml":   "# keep\nmodels:\n  default_model: p/a\n",
 				"models/p.yaml": newConfigFilesProviderYAML("p", "a"),
@@ -1125,7 +1125,7 @@ func TestConfigFiles(t *testing.T) {
 					ModelID:    "gone",
 				}))
 			},
-			wantLoadErr: "models.default_model: model p/gone is not configured",
+			wantLoadErr: `models.default_model: default model p/gone is not configured`,
 			wantFiles:   map[string]string{"models/p.yaml": newConfigFilesProviderYAML("p", "a")},
 		},
 		{

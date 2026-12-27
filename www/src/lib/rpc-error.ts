@@ -50,29 +50,31 @@ const codeMessageKeys: Record<number, ParseKeys> = {
   [ErrorCodeInvalidParams]: "common.errors.invalidParams",
 }
 
-function getCodeMessageKey(error: unknown): ParseKeys | undefined {
+function getMessageKey(error: unknown): ParseKeys | undefined {
   if (!(error instanceof RpcError)) return undefined
   if (
     error.code === rpcConnectionLostCode &&
     error.method === "conversation/submitInput"
   )
     return "common.errors.inputResultUnconfirmed"
+  if (error.message.includes("models.default_model: default model "))
+    return "common.errors.defaultModelMissing"
   return codeMessageKeys[error.code]
 }
 
 export function getRpcErrorMessage(error: unknown, t: TFunction): string {
-  const key = getCodeMessageKey(error)
+  const key = getMessageKey(error)
   if (key) return t(key)
   return error instanceof Error
     ? error.message
     : t("common.errors.requestFailed")
 }
 
-// 标题被错误码文案替换时，serve 的原文放在标题下方；连接断开的原文是客户端自己写的，不重复显示
+// 标题显示本地化文案时，serve 的原文放在详情里；不重复显示客户端的断线原文。
 export function getRpcErrorDetail(error: unknown): string | undefined {
   if (!(error instanceof RpcError) || error.code === rpcConnectionLostCode)
     return undefined
-  return getCodeMessageKey(error) ? error.message : undefined
+  return getMessageKey(error) ? error.message : undefined
 }
 
 // 请求的对话或 Session 不存在

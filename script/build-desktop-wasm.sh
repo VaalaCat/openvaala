@@ -18,7 +18,8 @@ go build -trimpath -o "$temp_dir/desktop.wasm" "$desktop_module/cmd/go-desktop-b
 desktop_dir=$(go list -m -f '{{.Dir}}' "$desktop_module")
 go_root=$(go env GOROOT)
 gzip -n -c "$temp_dir/desktop.wasm" > "$temp_dir/go-desktop-browser.wasm.gz"
-cp -- "$go_root/lib/wasm/wasm_exec.js" "$desktop_dir/examples/browser/go-desktop.d.ts" "$temp_dir/"
+sdk_files=(go-desktop.d.ts desktop-viewer.js desktop-viewer.d.ts desktop-worker.js input.js input.d.ts)
+cp -- "$go_root/lib/wasm/wasm_exec.js" "${sdk_files[@]/#/$desktop_dir/web/}" "$temp_dir/"
 
 # 3. 将生成的 SDK 文件移入输出目录。
-mv -f -- "$temp_dir/go-desktop-browser.wasm.gz" "$temp_dir/wasm_exec.js" "$temp_dir/go-desktop.d.ts" "$output_dir/"
+mv -f -- "$temp_dir/go-desktop-browser.wasm.gz" "$temp_dir/wasm_exec.js" "${sdk_files[@]/#/$temp_dir/}" "$output_dir/"

@@ -6,7 +6,7 @@ import {
   parseAppearance,
 } from "./preferences"
 import { useTestStorageEngine, setTestStorageKey } from "@nanostores/persistent"
-import { $browserStream } from "./preferences"
+import { $browserStream, $desktopTransferSize } from "./preferences"
 
 for (const scenario of [
   { name: "broken JSON", saved: "{broken", expected: defaultAppearance },
@@ -128,5 +128,25 @@ for (const { name, saved, isMobile, expected } of [
       isMobile
     )
     assert.deepEqual([fontSize, lineHeight, paddingX, paddingY], expected)
+  })
+}
+
+for (const [stored, expected] of [
+  ["original", "auto"],
+  ["auto", "auto"],
+  ["", "auto"],
+  ["50", 50],
+  ["75", 75],
+  ["20", 20],
+  ["100", 100],
+  ["19", "auto"],
+  ["101", "auto"],
+  ["55.5", "auto"],
+  ["63", 63],
+] as const) {
+  test(`saved desktop transfer size: ${JSON.stringify(stored)}`, () => {
+    useTestStorageEngine()
+    setTestStorageKey("openvaala.desktopTransferSize", stored)
+    assert.equal($desktopTransferSize.get(), expected)
   })
 }

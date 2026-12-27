@@ -132,6 +132,7 @@ func (d *Desktop) openAgentSettings(name string) {
 // setAgentDraft 用服务端配置建立可编辑的原文和保存基线。
 func (d *Desktop) setAgentDraft(definition defs.AgentConfig, name string) {
 	d.agentPresetQuery = ""
+	d.mcpAddedNames = nil
 	draft := newAgentSettingsDraft(definition, name)
 	d.agentDraft = &draft
 	d.agentBaseline = newAgentSettingsDraft(definition, name)
@@ -141,7 +142,6 @@ func (d *Desktop) setAgentDraft(definition defs.AgentConfig, name string) {
 func newAgentSettingsDraft(definition defs.AgentConfig, name string) agentSettingsDraft {
 	draft := agentSettingsDraft{
 		definition: definition, editingName: name, kind: string(definition.Type),
-		tools: strings.Join(definition.Tools, " "), skills: strings.Join(definition.Skills, " "),
 	}
 	if draft.kind == "" {
 		draft.kind = string(defs.AgentTypeNative)
@@ -161,6 +161,12 @@ func (d *Desktop) isAgentDirty() bool {
 	return d.agentDraft != nil && !reflect.DeepEqual(*d.agentDraft, d.agentBaseline)
 }
 
+// isCapabilitySelectionInvalid 工具或 Skill 的名单是否明确一个也不选？
+func (draft *agentSettingsDraft) isCapabilitySelectionInvalid() bool {
+	tools, skills := draft.definition.Tools, draft.definition.Skills
+	return tools != nil && len(tools) == 0 || skills != nil && len(skills) == 0
+}
+
 // agentFormView 显示原生或外部 Agent 的字段，子页直接编辑草稿。
 func (d *Desktop) agentFormView(draft *agentSettingsDraft) {
 	if d.agentError != nil {
@@ -168,11 +174,8 @@ func (d *Desktop) agentFormView(draft *agentSettingsDraft) {
 	}
 	kind := defs.AgentType(draft.kind)
 	switch d.agentSubpage {
-	case "tools":
-		d.agentCapabilityView(draft, false)
-		return
-	case "skills":
-		d.agentCapabilityView(draft, true)
+	case "tools", "skills", "mcp":
+		d.agentCapabilityView(draft, d.agentSubpage)
 		return
 	case "environment":
 		d.keyValueSection("", &draft.env, keyValueSectionOpt{addLabel: d.t("agent.add.env"), removeLabel: d.t("delete")})
@@ -213,8 +216,9 @@ func (d *Desktop) agentFormView(draft *agentSettingsDraft) {
 		title, footer = d.t("agent.external.capabilities"), d.t("agent.external.hint")
 	}
 	kit.SettingSection(kit.SettingSectionOpt{Title: title, Footer: footer}, func() {
-		d.settingsSubpageRow(d.t("agent.tools"), d.agentCapabilitySummary(draft.tools, draft.toolsEmpty), func() { d.agentSubpage = "tools"; d.settingsChanged.Notify() })
-		d.settingsSubpageRow(d.t("agent.skills"), d.agentCapabilitySummary(draft.skills, draft.skillsEmpty), func() { d.agentSubpage = "skills"; d.loadAgentSettingsSkills(); d.settingsChanged.Notify() })
+		d.settingsSubpageRow(d.t("agent.tools"), d.agentCapabilitySummary(draft.definition.Tools, "settings.no.selection"), func() { d.agentSubpage = "tools"; d.settingsChanged.Notify() })
+		d.settingsSubpageRow(d.t("agent.skills"), d.agentCapabilitySummary(draft.definition.Skills, "settings.no.selection"), func() { d.agentSubpage = "skills"; d.loadAgentSettingsSkills(); d.settingsChanged.Notify() })
+		d.settingsSubpageRow(d.t("agent.mcp"), d.agentCapabilitySummary(draft.definition.MCPServers, "agent.mcp.disabled"), func() { d.agentSubpage = "mcp"; d.settingsChanged.Notify() })
 	})
 	if draft.editingName != "" && draft.editingName != "default" {
 		d.settingsDeleteRow(func() bool { return d.isAgentDirty() || d.agentSaving }, func() {
@@ -246,66 +250,78 @@ func (d *Desktop) loadAgentSettingsSkills() {
 	})
 }
 
-func (d *Desktop) agentCapabilitySummary(selected string, empty bool) string {
-	if empty {
-		return d.t("settings.no.selection")
+func (d *Desktop) agentCapabilitySummary(selected []string, emptyLabel string) string {
+	if selected == nil {
+		return d.t("settings.all")
 	}
-	return d.settingsCount(len(strings.Fields(selected)), "settings.all")
+	return d.settingsCount(len(selected), emptyLabel)
 }
 
-func (d *Desktop) agentCapabilityView(draft *agentSettingsDraft, skills bool) {
-	value, empty := &draft.tools, &draft.toolsEmpty
-	names := []string{"read_file", "write_file", "edit_file", "apply_patch", "glob", "grep", "bash", "read_command_output", "write_stdin", "stop_command", "list_commands"}
-	if skills {
-		value, empty = &draft.skills, &draft.skillsEmpty
-		names = nil
+// agentCapabilityView 共用工具、Skill 和 MCP 的选择行。
+func (d *Desktop) agentCapabilityView(draft *agentSettingsDraft, capability string) {
+	// 1. 从目录、草稿和编辑时添加的名称整理选项。
+	var selection *[]string
+	var names []string
+	var addLabel, emptyHint string
+	emptyHint = "agent.select.at.least.one"
+	switch capability {
+	case "tools":
+		selection = &draft.definition.Tools
+		names = []string{"read_file", "write_file", "edit_file", "apply_patch", "glob", "grep", "bash", "read_command_output", "write_stdin", "stop_command", "list_commands"}
+	case "skills":
+		selection, addLabel = &draft.definition.Skills, "agent.skill.name"
 		for _, info := range d.agentSettingsSkills {
 			names = append(names, info.Name)
 		}
+	case "mcp":
+		selection, addLabel, emptyHint = (*[]string)(&draft.definition.MCPServers), "agent.mcp.name", "agent.mcp.disabled.hint"
+		names = slices.Concat(d.agentBaseline.definition.MCPServers, d.mcpAddedNames)
 	}
-	names = append(names, strings.Fields(*value)...)
+	names = append(names, (*selection)...)
 	slices.Sort(names)
 	names = slices.Compact(names)
-	isAll := func() bool { return !*empty && *value == "" }
-	setSelected := func(selected []string, all bool) {
-		slices.Sort(selected)
-		selected = slices.Compact(selected)
-		all = all || !skills && len(names) != 0 && slices.Equal(selected, names)
-		*empty = !all && len(selected) == 0
-		if all {
-			*value = ""
-		} else {
-			*value = strings.Join(selected, " ")
+	isAll := func() bool { return *selection == nil }
+	getSelected := func() []string {
+		if isAll() {
+			return slices.Clone(names)
 		}
+		return slices.Clone(*selection)
+	}
+	setSelected := func(selected []string, all bool) {
+		next := append([]string{}, selected...)
+		slices.Sort(next)
+		next = slices.Compact(next)
+		if all || capability == "tools" && len(names) != 0 && slices.Equal(next, names) {
+			next = nil
+		}
+		*selection = next
 		d.settingsDraftChanged.Notify()
 	}
+	// 2. 画全选和名称行；只有 MCP 可以保存空名单。
 	kit.SettingSection(kit.SettingSectionOpt{LiveFooter: func() string {
 		d.settingsDraftChanged.Get()
-		if *empty {
-			return d.t("agent.select.at.least.one")
+		if !isAll() && len(*selection) == 0 {
+			return d.t(emptyHint)
 		}
 		return ""
 	}}, func() {
-		if skills && d.agentSkillsError != nil {
+		if capability == "skills" && d.agentSkillsError != nil {
 			kit.FormRow(kit.FormRowOpt{Title: d.t("retry"), Error: d.agentSkillsError.Error(), Action: func() { d.loadAgentSettingsSkills(); d.settingsChanged.Notify() }})
 		}
 		all := ui.NewSignal(isAll())
 		ui.Effect(func() { d.settingsDraftChanged.Get(); all.Set(isAll()) })
 		kit.FormRow(kit.FormRowOpt{Title: d.t("settings.all"), Check: all, CheckMixed: func() bool {
 			d.settingsDraftChanged.Get()
-			return !isAll() && !*empty
+			return len(*selection) != 0
 		}}).OnChange(func() { setSelected(nil, all.Peek()) })
 		for _, name := range names {
 			checked := ui.NewSignal(false)
 			ui.Effect(func() {
 				d.settingsDraftChanged.Get()
-				checked.Set(isAll() || slices.Contains(strings.Fields(*value), name))
+				checked.Set(isAll() || slices.Contains(*selection, name))
 			})
 			kit.FormRow(kit.FormRowOpt{Title: name, Check: checked}).OnChange(func() {
-				selected := strings.Fields(*value)
-				if isAll() {
-					selected = slices.Clone(names)
-				}
+				selected := getSelected()
 				if checked.Peek() {
 					selected = append(selected, name)
 				} else {
@@ -314,14 +330,18 @@ func (d *Desktop) agentCapabilityView(draft *agentSettingsDraft, skills bool) {
 				setSelected(selected, false)
 			})
 		}
-		if skills {
+		if addLabel != "" {
 			added := ""
-			d.settingAddRow(d.t("agent.skill.name"), "", &added, func() bool { return strings.TrimSpace(added) == "" }, func() {
-				selected := strings.Fields(*value)
-				if isAll() {
-					selected = slices.Clone(names)
+			d.settingAddRow(d.t(addLabel), "", &added, func() bool {
+				name := strings.TrimSpace(added)
+				return name == "" || capability == "mcp" && slices.Contains(names, name)
+			}, func() {
+				addedNames := strings.Fields(added)
+				if capability == "mcp" {
+					addedNames = []string{strings.TrimSpace(added)}
+					d.mcpAddedNames = append(d.mcpAddedNames, addedNames...)
 				}
-				setSelected(append(selected, strings.Fields(added)...), false)
+				setSelected(append(getSelected(), addedNames...), false)
 				d.settingsChanged.Notify()
 			})
 		}
@@ -377,7 +397,7 @@ func (d *Desktop) agentModelRow(key, label string, model **defs.AgentModelConfig
 
 // saveAgentSettings 提交完整定义，成功后更新列表与草稿基线。
 func (d *Desktop) saveAgentSettings(draft *agentSettingsDraft) {
-	if d.agentSaving || draft.toolsEmpty || draft.skillsEmpty {
+	if d.agentSaving || draft.isCapabilitySelectionInvalid() {
 		return
 	}
 	tab := d.workspace.getRootSessionTab()
@@ -388,7 +408,6 @@ func (d *Desktop) saveAgentSettings(draft *agentSettingsDraft) {
 		d.agentError = fmt.Errorf(d.t("agent.name.already.exists"), value.Name)
 		return
 	}
-	value.Tools, value.Skills = strings.Fields(draft.tools), strings.Fields(draft.skills)
 	if value.Type == defs.AgentTypeACP {
 		value.Model, value.CompactModel, value.Instructions, value.MaxSteps = nil, nil, "", nil
 		value.RootInstructions = ""

@@ -352,40 +352,162 @@ func TestRemoteDesktopTouchMenuStaysOpen(t *testing.T) {
 func TestRemoteDesktopResolutionMenu(t *testing.T) {
 	ui.TakeTurn(t)
 	for _, tc := range []struct {
-		name      string
-		compact   bool
-		canResize bool
+		name                       string
+		compact, display, transfer bool
 	}{
-		{"宽栏支持", false, true}, {"宽栏不支持", false, false},
-		{"窄栏支持", true, true}, {"窄栏不支持", true, false},
+		{"wide display only", false, true, false}, {"wide both", false, true, true},
+		{"compact both", true, true, true}, {"wide transfer only", false, false, true},
+		{"compact none", true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := testDesktop()
-			tab := &remoteDesktopTab{attached: true, screen: image.Rect(0, 0, 640, 480), sendQueue: &remoteDesktopInputQueue{}}
-			tab.canResize.Set(tc.canResize)
+			tab := &remoteDesktopTab{attached: true, canSetOutputSize: tc.transfer, screen: image.Rect(0, 0, 640, 480), sendQueue: &remoteDesktopInputQueue{}}
+			tab.canResize.Set(tc.display)
 			width := float32(640)
 			if tc.compact {
 				width = 390
 			}
-			tester := ui.NewTester(func() {
-				d.themed(func() { d.remoteDesktopToolbar(tab, false, nil) })
-			}, width, 480)
-			tester.Frame()
+			tt := ui.NewTester(func() { d.themed(func() { d.remoteDesktopToolbar(tab, false, nil) }) }, width, 480)
+			tt.Frame()
+			defer tt.Close()
+			click := func(label string) { t.Helper(); require.NoError(t, tt.Click(label)); tt.Advance(time.Second) }
+			resolution, remoteDisplay, transfer := d.t("desktop.resolution"), d.t("desktop.remoteDisplay"), d.t("desktop.transferSize")
 			if tc.compact {
-				if err := tester.Click(d.t("desktop.more")); err != nil {
-					t.Fatal(err)
+				click(d.t("desktop.more"))
+				require.False(t, tt.HasText(resolution))
+			} else {
+				click(resolution)
+			}
+			if tc.compact || tc.display && tc.transfer {
+				require.Equal(t, tc.display, tt.HasText(remoteDisplay))
+				require.Equal(t, tc.transfer, tt.HasText(transfer))
+				if tc.display {
+					click(remoteDisplay)
+				} else if tc.transfer {
+					click(transfer)
 				}
 			}
-			if _, ok := tester.Find(d.t("desktop.resolution")); ok != tc.canResize {
-				t.Fatalf("分辨率入口可见 = %t；期望 %t", ok, tc.canResize)
-			}
-			if tc.canResize {
-				custom := d.t("desktop.customResolution")
-				require.False(t, tester.HasText(custom), "自定义选项不应平铺在一级菜单")
-				require.NoError(t, tester.Click(d.t("desktop.resolution")))
-				require.NoError(t, tester.Click(custom))
+			if tc.display {
+				click(d.t("desktop.customResolution"))
 				require.True(t, tab.resolutionOpen.Peek())
+			} else if tc.transfer {
+				require.True(t, tt.HasText(d.t("desktop.transferAutomatic")))
 			}
+		})
+	}
+}
+
+func TestSelectRemoteDesktopModes(t *testing.T) {
+	mode := func(id string, w, h int) desktop.DisplayMode {
+		return desktop.DisplayMode{ID: id, PixelSize: image.Pt(w, h)}
+	}
+	current := mode("current 4:3", 1600, 1200)
+	current.Current = true
+	portrait := mode("portrait", 1440, 2560)
+	hidpi := mode("active 2x", 2560, 1600)
+	hidpi.LogicalSize, hidpi.Current = image.Pt(1280, 800), true
+	activeFast := hidpi
+	activeFast.ID, activeFast.RefreshMilliHz, activeFast.Current = "not active", 144000, false
+	regular := mode("1x fast", 1920, 1080)
+	regular.RefreshMilliHz = 144000
+	scaled := regular
+	scaled.ID, scaled.RefreshMilliHz, scaled.LogicalSize = "2x slow", 60000, image.Pt(960, 540)
+	fast := scaled
+	fast.ID, fast.RefreshMilliHz = "2x fast", 120000
+	for _, tc := range []struct {
+		name       string
+		modes      []desktop.DisplayMode
+		main, more []string
+	}{
+		{"small set includes old sizes", []desktop.DisplayMode{mode("VGA", 640, 480), portrait, mode("4:3", 800, 600)}, []string{"portrait", "4:3", "VGA"}, nil},
+		{"refresh without current", []desktop.DisplayMode{regular, scaled, fast}, []string{"1x fast"}, nil},
+		{"current then same scale then refresh", []desktop.DisplayMode{activeFast, regular, scaled, fast, hidpi}, []string{"active 2x", "2x fast"}, nil},
+		{"large set inserts current, includes portrait and puts excess in More", []desktop.DisplayMode{mode("4K", 3840, 2160), portrait, current, mode("1440p", 2560, 1440), mode("1080p", 1920, 1080), mode("900p", 1600, 900), mode("720p", 1280, 720), mode("small 16:9", 1024, 576), mode("4:3", 1024, 768)}, []string{"4K", "1440p", "portrait", "1080p", "current 4:3", "900p", "720p"}, []string{"4:3", "small 16:9"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ids := func(modes []desktop.DisplayMode) []string {
+				var out []string
+				for _, m := range modes {
+					out = append(out, m.ID)
+				}
+				return out
+			}
+			main, more := selectRemoteDesktopModes(tc.modes)
+			require.Equal(t, tc.main, ids(main))
+			require.Equal(t, tc.more, ids(more))
+		})
+	}
+}
+
+func TestRemoteDesktopTransferSize(t *testing.T) {
+	for _, tc := range []struct {
+		choice string
+		want   int
+	}{{"", 0}, {"original", 0}, {"20", 20}, {"61", 61}, {"100", 100}, {"19", 0}, {"101", 0}, {"75.0", 0}, {"60%", 0}} {
+		t.Run(tc.choice, func(t *testing.T) {
+			require.Equal(t, tc.want, parseRemoteDesktopTransferSize(tc.choice))
+			size := getRemoteDesktopOutputSize(tc.choice, ui.Size{Width: 600, Height: 400}, 2, 1)
+			if tc.want == 0 {
+				require.Equal(t, remoteDesktopOutputSize{percent: 100, limit: image.Pt(1200, 800)}, size)
+			} else {
+				require.Equal(t, remoteDesktopOutputSize{percent: tc.want}, size)
+			}
+		})
+	}
+}
+
+func TestRemoteDesktopTransferSlider(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, touch := range []bool{false, true} {
+		t.Run(fmt.Sprint("touch=", touch), func(t *testing.T) {
+			d := testDesktop()
+			d.mobilePlatform = &touch
+			tab := &remoteDesktopTab{visible: true, attached: true, canSetOutputSize: true, screen: image.Rect(0, 0, 1920, 1080), remotePictureSize: image.Pt(1920, 1080), sendQueue: &remoteDesktopInputQueue{}, viewScale: 1, outputViewSize: ui.Size{Width: 640, Height: 360}}
+			width := float32(900)
+			if touch {
+				width = 390
+			}
+			tt := ui.NewTester(func() {
+				d.themed(func() {
+					tab.viewContext = ui.Current()
+					d.remoteDesktopToolbar(tab, touch, nil)
+					d.updateRemoteDesktopOutputSize(tab, true)
+				})
+			}, width, 600)
+			defer tt.Close()
+			inputs := func() []remoteDesktopInput { events := tab.sendQueue.inputs; tab.sendQueue.inputs = nil; return events }
+			require.Len(t, inputs(), 1, "first request is immediate")
+			if touch {
+				require.NoError(t, tt.Click(d.t("desktop.more")))
+				tt.Advance(time.Second)
+				require.NoError(t, tt.Click(d.t("desktop.transferSize")))
+			} else {
+				require.NoError(t, tt.Click(d.t("desktop.resolution")))
+			}
+			tt.Advance(time.Second)
+			slider, ok := tt.AccessByRole(ui.RoleSlider, d.t("desktop.transferRatio"))
+			require.True(t, ok)
+			p := slider.Bounds.Center()
+			tt.FingerDown(p)
+			tt.FingerMove(ui.Point{X: p.X + 12, Y: p.Y})
+			tt.FingerMove(p)
+			tt.Advance(400 * time.Millisecond)
+			require.Empty(t, inputs())
+			require.Empty(t, d.preferences.DesktopTransferSize)
+			require.True(t, tt.HasText("60%  1152×648"), tt.Texts())
+			tt.FingerUp(p)
+			require.Equal(t, "60", d.preferences.DesktopTransferSize)
+			require.Empty(t, inputs())
+			tt.Advance(310 * time.Millisecond)
+			require.Equal(t, []remoteDesktopInput{{Kind: "outputSize", OutputSize: remoteDesktopOutputSize{percent: 60}}}, inputs())
+			tt.Key(0, ui.KeyLeft)
+			tt.Advance(120 * time.Millisecond)
+			tt.Key(0, ui.KeyLeft)
+			tt.Advance(120 * time.Millisecond)
+			tt.Key(0, ui.KeyRight)
+			require.Empty(t, inputs())
+			tt.Advance(310 * time.Millisecond)
+			require.Equal(t, []remoteDesktopInput{{Kind: "outputSize", OutputSize: remoteDesktopOutputSize{percent: 55}}}, inputs())
 		})
 	}
 }
@@ -925,7 +1047,8 @@ func TestRemoteDesktopAppControls(t *testing.T) {
 				require.NoError(t, tester.Click(d.t("desktop.more")))
 				tester.Advance(250 * time.Millisecond)
 				require.False(t, tester.HasText(d.t("desktop.customResolution")), tester.Texts())
-				require.True(t, tester.HasText(d.t("desktop.resolution")), tester.Texts())
+				require.True(t, tester.HasText(d.t("desktop.remoteDisplay")), tester.Texts())
+				require.False(t, tester.HasText(d.t("desktop.resolution")), tester.Texts())
 			} else {
 				require.NoError(t, tester.Click(d.t("desktop.display")))
 			}

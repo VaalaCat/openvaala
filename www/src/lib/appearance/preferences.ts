@@ -319,16 +319,20 @@ export const $desktopTouchMode = persistentAtom<"touchpad" | "direct" | "">(
 )
 
 // 保存新开浏览器的画质与接入帧率。
-export type DesktopTransferSize = "auto" | "original" | "75" | "50"
+export type DesktopTransferSize = "auto" | number
 export type DesktopQuality = "balanced" | "smooth" | "clear"
 
 export const $desktopTransferSize = persistentAtom<DesktopTransferSize>(
   "openvaala.desktopTransferSize",
   "auto",
   {
-    encode: (size) => size,
-    decode: (size) =>
-      size === "original" || size === "75" || size === "50" ? size : "auto",
+    encode: String,
+    decode: (saved) => {
+      const percent = Number(saved)
+      return Number.isInteger(percent) && percent >= 20 && percent <= 100
+        ? percent
+        : "auto"
+    },
   }
 )
 

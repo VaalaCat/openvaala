@@ -6,6 +6,7 @@ import {
   type DesktopKeyboardEvent,
   type DesktopKeyboardState,
   getDesktopPoint,
+  getDesktopResolutionChoices,
   TouchGestures,
   type DesktopInput,
 } from "./remote-desktop-input"
@@ -223,7 +224,6 @@ const mouse = (
   x,
   y,
   buttons,
-  frameSize: screen,
   ...(wheel_y !== undefined && { wheel_x: 0, wheel_y }),
 })
 
@@ -571,3 +571,81 @@ for (const { name, afterKeyboard, want, y } of [
     assert.equal(zoom.y, y)
   })
 }
+
+const resolution = (
+  ID: string,
+  X: number,
+  Y: number,
+  Current = false,
+  RefreshMilliHz = 60000,
+  scale = 1
+) => ({
+  ID,
+  PixelSize: { X, Y },
+  LogicalSize: { X: X / scale, Y: Y / scale },
+  Current,
+  RefreshMilliHz,
+})
+const wideModes = [
+  resolution("4k", 3840, 2160),
+  resolution("1440p", 2560, 1440),
+  resolution("1080p", 1920, 1080),
+  resolution("portrait", 1080, 1920),
+  resolution("1050p", 1680, 1050),
+  resolution("900p", 1600, 900),
+  resolution("720p", 1280, 720),
+]
+for (const { name, modes, common, more } of [
+  {
+    name: "at most six including portrait and 4:3",
+    modes: [
+      resolution("small", 800, 600),
+      resolution("portrait", 600, 800),
+      resolution("wide", 1280, 720),
+    ],
+    common: ["wide", "small", "portrait"],
+    more: [],
+  },
+  {
+    name: "current and refresh rate win within matching sizes",
+    modes: [
+      resolution("current", 1920, 1080, true),
+      resolution("faster-current-size", 1920, 1080, false, 120000),
+      resolution("slow", 1280, 720),
+      resolution("fast", 1280, 720, false, 120000),
+    ],
+    common: ["current", "fast"],
+    more: [],
+  },
+  {
+    name: "HiDPI matching scale wins before refresh rate",
+    modes: [
+      resolution("current", 1920, 1080, true, 60000, 2),
+      resolution("fast", 1280, 720, false, 120000),
+      resolution("hidpi", 1280, 720, false, 60000, 2),
+    ],
+    common: ["current", "hidpi"],
+    more: [],
+  },
+  {
+    name: "current 4:3 stays among sorted wide and portrait modes",
+    modes: [
+      ...wideModes,
+      resolution("current", 2400, 1800, true),
+      resolution("small", 640, 480),
+    ],
+    common: ["4k", "current", "1440p", "1080p", "portrait", "1050p", "900p"],
+    more: ["720p", "small"],
+  },
+])
+  test(`desktop resolutions: ${name}`, () => {
+    const choices = getDesktopResolutionChoices(modes)
+    assert.deepEqual(
+      choices.common.map(({ ID }) => ID),
+      common
+    )
+    assert.deepEqual(
+      choices.more.map(({ ID }) => ID),
+      more
+    )
+  })

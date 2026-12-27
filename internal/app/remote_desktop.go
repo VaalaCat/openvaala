@@ -659,6 +659,7 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 			}
 			tab.canvasDirty = tab.canvasDirty || len(changed) != 0
 			tab.canvasSequence = visual.Sequence()
+			previousPictureSize := tab.remotePictureSize
 			if tab.lastOutputSize == (remoteDesktopOutputSize{}) || tab.lastOutputSize == (remoteDesktopOutputSize{percent: 100}) {
 				tab.remotePictureSize = bounds.Size()
 			} else if resized && tab.remotePictureSize != (image.Point{}) {
@@ -666,6 +667,9 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 				if err != nil || viewport.Output != bounds.Size() {
 					tab.remotePictureSize = image.Point{}
 				}
+			}
+			if tab.remotePictureSize != previousPictureSize {
+				tab.statusChanged.Notify()
 			}
 			if sequence == 0 {
 				d.updateRemoteDesktopOutputSize(tab, true)
@@ -1108,51 +1112,7 @@ func (d *Desktop) remoteDesktopToolbar(tab *remoteDesktopTab, isCompact bool, na
 		tab.statusChanged.Get()
 		return tab.readOnly.Get() || !tab.attached || tab.sendQueue == nil || tab.screen.Empty()
 	}
-	resolutionItems := []kit.MenuItem{{Rows: func() []kit.MenuItem {
-		tab.statusChanged.Get()
-		var rows []kit.MenuItem
-		if tab.canResize.Get() || len(tab.displayModes.Get()) != 0 {
-			rows = append(rows, kit.MenuItem{Section: d.t("desktop.remoteDisplay")})
-		}
-		displayID := tab.displayID.Get()
-		for _, mode := range tab.displayModes.Get() {
-			size := mode.PixelSize
-			label := fmt.Sprintf("%d×%d", size.X, size.Y)
-			if mode.RefreshMilliHz != 0 {
-				label += fmt.Sprintf(" (%g Hz)", float64(mode.RefreshMilliHz)/1000)
-			}
-			rows = append(rows, kit.MenuItem{Title: label, State: func() kit.MenuItemState { return kit.MenuItemState{Checked: mode.Current, Disabled: disabled()} }, OnSelect: func() {
-				tab.sendInput(remoteDesktopInput{Kind: "displayMode", DisplayID: displayID, ModeID: mode.ID})
-			}})
-		}
-		if tab.canResize.Get() {
-			rows = append(rows, kit.MenuItem{Title: d.t("desktop.customResolution"), State: func() kit.MenuItemState { return kit.MenuItemState{Disabled: disabled()} }, OnSelect: func() { tab.resolutionOpen.Set(true) }})
-		}
-		if tab.canSetOutputSize {
-			if len(rows) != 0 {
-				rows = append(rows, kit.MenuItem{Separator: true})
-			}
-			rows = append(rows, kit.MenuItem{Section: d.t("desktop.transferSize")})
-			size := tab.getRemoteDisplaySize()
-			for _, option := range []struct {
-				value, title string
-				percent      int
-			}{
-				{"", d.t("desktop.transferAutomatic"), 0}, {"original", d.t("desktop.transferOriginal"), 0},
-				{"75", "75%", 75}, {"50", "50%", 50},
-			} {
-				item := kit.MenuItem{Title: option.title, Checked: d.preferences.DesktopTransferSize == option.value,
-					OnSelect: func() { d.setRemoteDesktopPicturePreference(tab, true, option.value) }}
-				if option.percent != 0 && size != (image.Point{}) {
-					if viewport, err := frame.NewScaledViewport(size, option.percent, image.Point{}); err == nil {
-						item.Value = fmt.Sprintf("%d×%d", viewport.Output.X, viewport.Output.Y)
-					}
-				}
-				rows = append(rows, item)
-			}
-		}
-		return rows
-	}}}
+	resolutionItems, sizeMenus, availability := d.remoteDesktopSizeMenus(tab, disabled)
 	displayItems := []kit.MenuItem{{Rows: func() []kit.MenuItem {
 		var rows []kit.MenuItem
 		for _, display := range tab.displays.Get() {
@@ -1164,10 +1124,7 @@ func (d *Desktop) remoteDesktopToolbar(tab *remoteDesktopTab, isCompact bool, na
 		}
 		return rows
 	}}}
-	isResolutionAvailable := func() bool {
-		tab.statusChanged.Get()
-		return tab.canSetOutputSize || tab.canResize.Get() || len(tab.displayModes.Get()) != 0
-	}
+	isResolutionAvailable := func() bool { return availability.Get() != 0 }
 	var keyItems []kit.MenuItem
 	for _, combination := range remoteDesktopKeyCombinations {
 		keyItems = append(keyItems, kit.MenuItem{Title: combination.label, OnSelect: func() { tab.sendRemoteDesktopChord(combination.keys) }})
@@ -1213,18 +1170,9 @@ func (d *Desktop) remoteDesktopToolbar(tab *remoteDesktopTab, isCompact bool, na
 		if len(tab.displays.Get()) > 1 {
 			rows = append(rows, displayItems[0].Rows()...)
 		}
-		if isResolutionAvailable() {
-			rows = append(rows, kit.MenuItem{Title: resolutionLabel, Icon: kit.IconJSONTaller, Children: resolutionItems, State: func() kit.MenuItemState {
-				tab.statusChanged.Get()
-				size := tab.getRemoteDisplaySize()
-				if size == (image.Point{}) {
-					return kit.MenuItemState{}
-				}
-				return kit.MenuItemState{Value: fmt.Sprintf("%d×%d", size.X, size.Y)}
-			}})
-		}
+
 		return rows
-	}}, kit.MenuItem{Title: viewLabel, Icon: kit.IconActivity, Children: viewItems})
+	}}, kit.MenuItem{Rows: sizeMenus}, kit.MenuItem{Title: viewLabel, Icon: kit.IconActivity, Children: viewItems})
 	// 3. 按实际宽度切换入口；弹层信号与标签同寿命。
 	draw := func() {
 		row := ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Justify(s.End), s.Gap(t.Space(1)))
@@ -1247,7 +1195,7 @@ func (d *Desktop) remoteDesktopToolbar(tab *remoteDesktopTab, isCompact bool, na
 				display := kit.IconButtonWith(kit.IconMonitor, displayLabel, kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: d.t("desktop.switchDisplay")}).Disabled(disabled).
 					Hidden(func() bool { return compact.Get() || len(tab.displays.Get()) < 2 })
 				kit.MenuButtonWith(display, &tab.displayOpen, displayItems)
-				resolution := kit.IconButtonWith(kit.IconJSONTaller, resolutionLabel, kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: d.t("desktop.changeResolution")}).Disabled(func() bool { return disabled() && !tab.canSetOutputSize }).
+				resolution := kit.IconButtonWith(kit.IconJSONTaller, resolutionLabel, kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: d.t("desktop.changeResolution")}).Disabled(func() bool { return disabled() && availability.Get()&desktopSizeTransfer == 0 }).
 					Hidden(func() bool { return compact.Get() || !isResolutionAvailable() })
 				kit.MenuButtonWith(resolution, &tab.presetsOpen, resolutionItems)
 				view := kit.IconButtonWith(kit.IconActivity, viewLabel, kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: viewLabel}).Hidden(compact.Get)
@@ -1311,20 +1259,190 @@ func (d *Desktop) setRemoteDesktopTouchpad(tab *remoteDesktopTab, touchpad bool)
 	d.savePreferencesWithToast()
 }
 
+const (
+	desktopSizeDisplay = 1 << iota
+	desktopSizeTransfer
+)
+
+// remoteDesktopSizeMenus 准备工具栏与紧凑菜单共用的分辨率项，值在原位更新。
+func (d *Desktop) remoteDesktopSizeMenus(tab *remoteDesktopTab, disabled func() bool) ([]kit.MenuItem, func() []kit.MenuItem, *ui.Memo[int]) {
+	availability := ui.NewMemo(func() int {
+		tab.statusChanged.Get()
+		var available int
+		if tab.canResize.Get() || len(tab.displayModes.Get()) != 0 {
+			available |= desktopSizeDisplay
+		}
+		if tab.canSetOutputSize {
+			available |= desktopSizeTransfer
+		}
+		return available
+	})
+	displayLabel, transferLabel := d.t("desktop.remoteDisplay"), d.t("desktop.transferSize")
+	autoLabel, ratioLabel := d.t("desktop.transferAutomatic"), d.t("desktop.transferRatio")
+	formatSize := func(size image.Point) string {
+		if size == (image.Point{}) {
+			return ""
+		}
+		return fmt.Sprintf("%d×%d", size.X, size.Y)
+	}
+	displayItems := []kit.MenuItem{{Rows: func() []kit.MenuItem {
+		main, more := selectRemoteDesktopModes(tab.displayModes.Get())
+		displayID := tab.displayID.Get()
+		rowsFor := func(modes []desktop.DisplayMode) []kit.MenuItem {
+			var rows []kit.MenuItem
+			for _, mode := range modes {
+				rows = append(rows, kit.MenuItem{Title: formatSize(mode.PixelSize), State: func() kit.MenuItemState {
+					return kit.MenuItemState{Checked: mode.Current, Disabled: disabled()}
+				}, OnSelect: func() { tab.sendInput(remoteDesktopInput{Kind: "displayMode", DisplayID: displayID, ModeID: mode.ID}) }})
+			}
+			return rows
+		}
+		rows := rowsFor(main)
+		if len(more) > 0 {
+			rows = append(rows, kit.MenuItem{Title: d.t("desktop.more"), Children: rowsFor(more), State: func() kit.MenuItemState { return kit.MenuItemState{Disabled: disabled()} }})
+		}
+		if tab.canResize.Get() {
+			rows = append(rows, kit.MenuItem{Title: d.t("desktop.customResolution"), State: func() kit.MenuItemState { return kit.MenuItemState{Disabled: disabled()} }, OnSelect: func() { tab.resolutionOpen.Set(true) }})
+		}
+		return rows
+	}}}
+	percent := ui.NewMemo(func() int {
+		tab.statusChanged.Get()
+		return parseRemoteDesktopTransferSize(d.preferences.DesktopTransferSize)
+	})
+	dragging := ui.NewSignal(false)
+	sliderValue := ui.NewSignal(100.0)
+	ui.Effect(func() {
+		value := percent.Get()
+		if !dragging.Get() {
+			if value == 0 {
+				value = 100
+			}
+			sliderValue.Set(float64(value))
+		}
+	})
+	manual := func() bool { return dragging.Get() || percent.Get() != 0 }
+	commit := func(value float64) { d.setRemoteDesktopPicturePreference(tab, true, strconv.Itoa(int(value))) }
+	transferItems := []kit.MenuItem{
+		{Title: autoLabel, KeepOpen: true, State: func() kit.MenuItemState { return kit.MenuItemState{Checked: !manual()} }, OnSelect: func() { d.setRemoteDesktopPicturePreference(tab, true, "") }},
+		{Title: ratioLabel, KeepOpen: true, State: func() kit.MenuItemState {
+			tab.statusChanged.Get()
+			value := int(sliderValue.Get())
+			label := fmt.Sprintf("%d%%", value)
+			if size := tab.getRemoteDisplaySize(); size != (image.Point{}) {
+				if viewport, err := frame.NewScaledViewport(size, value, image.Point{}); err == nil {
+					label += "  " + formatSize(viewport.Output)
+				}
+			}
+			return kit.MenuItemState{Checked: manual(), Value: label}
+		}, OnSelect: func() { commit(sliderValue.Peek()) }},
+		{Title: ratioLabel, Slider: &kit.MenuSlider{Value: sliderValue, Dragging: dragging, Min: 20, Max: 100, Step: 5, OnCommit: commit}},
+	}
+	sizeMenus := func() []kit.MenuItem {
+		var items []kit.MenuItem
+		available := availability.Get()
+		if available&desktopSizeDisplay != 0 {
+			items = append(items, kit.MenuItem{Title: displayLabel, Icon: kit.IconMonitor, Children: displayItems, State: func() kit.MenuItemState {
+				tab.statusChanged.Get()
+				return kit.MenuItemState{Value: formatSize(tab.getRemoteDisplaySize()), Disabled: disabled()}
+			}})
+		}
+		if available&desktopSizeTransfer != 0 {
+			items = append(items, kit.MenuItem{Title: transferLabel, Icon: kit.IconJSONTaller, Children: transferItems, State: func() kit.MenuItemState {
+				if value := percent.Get(); value != 0 {
+					return kit.MenuItemState{Value: fmt.Sprintf("%d%%", value)}
+				}
+				return kit.MenuItemState{Value: autoLabel}
+			}})
+		}
+		return items
+	}
+	return []kit.MenuItem{{Rows: func() []kit.MenuItem {
+		switch availability.Get() {
+		case desktopSizeDisplay:
+			return displayItems
+		case desktopSizeTransfer:
+			return transferItems
+		default:
+			return sizeMenus()
+		}
+	}}}, sizeMenus, availability
+}
+
+// selectRemoteDesktopModes 按像素大小合并模式，再分出常用项及「更多」。
+func selectRemoteDesktopModes(modes []desktop.DisplayMode) (main, more []desktop.DisplayMode) {
+	var current desktop.DisplayMode
+	for _, m := range modes {
+		if m.Current {
+			current = m
+			break
+		}
+	}
+	logical := func(m desktop.DisplayMode) image.Point {
+		if m.LogicalSize.X > 0 && m.LogicalSize.Y > 0 {
+			return m.LogicalSize
+		}
+		return m.PixelSize
+	}
+	matchesScale := func(m desktop.DisplayMode) bool {
+		p, l, c, cl := m.PixelSize, logical(m), current.PixelSize, logical(current)
+		return current.Current && int64(p.X)*int64(cl.X) == int64(c.X)*int64(l.X) && int64(p.Y)*int64(cl.Y) == int64(c.Y)*int64(l.Y)
+	}
+	bySize := make(map[image.Point]int)
+	var unique []desktop.DisplayMode
+	for _, m := range modes {
+		i, found := bySize[m.PixelSize]
+		if !found {
+			bySize[m.PixelSize] = len(unique)
+			unique = append(unique, m)
+			continue
+		}
+		prev := unique[i]
+		if m.Current && !prev.Current || m.Current == prev.Current && (matchesScale(m) && !matchesScale(prev) || matchesScale(m) == matchesScale(prev) && m.RefreshMilliHz > prev.RefreshMilliHz) {
+			unique[i] = m
+		}
+	}
+	slices.SortStableFunc(unique, func(a, b desktop.DisplayMode) int {
+		x, y := a.PixelSize, b.PixelSize
+		return cmp.Or(cmp.Compare(int64(y.X)*int64(y.Y), int64(x.X)*int64(x.Y)), cmp.Compare(y.X, x.X), cmp.Compare(y.Y, x.Y))
+	})
+	if len(unique) <= 6 {
+		return unique, nil
+	}
+	shortlisted := 0
+	for _, m := range unique {
+		long, short := max(m.PixelSize.X, m.PixelSize.Y), min(m.PixelSize.X, m.PixelSize.Y)
+		selected := shortlisted < 6 && long >= 1280 && int64(long)*2 >= int64(short)*3
+		if selected {
+			shortlisted++
+		}
+		if selected || m.Current {
+			main = append(main, m)
+		} else {
+			more = append(more, m)
+		}
+	}
+	return main, more
+}
+
 type remoteDesktopOutputSize struct {
 	percent int
 	limit   image.Point
 }
 
+// parseRemoteDesktopTransferSize 返回保存的百分比；零表示自动。
+func parseRemoteDesktopTransferSize(choice string) int {
+	percent, err := strconv.Atoi(choice)
+	if err != nil || percent < 20 || percent > 100 {
+		return 0
+	}
+	return percent
+}
+
 // getRemoteDesktopOutputSize 计算当前设备的传输尺寸请求。
 func getRemoteDesktopOutputSize(choice string, view ui.Size, density, zoom float32) remoteDesktopOutputSize {
-	switch choice {
-	case "original":
-		return remoteDesktopOutputSize{percent: 100}
-	case "75":
-		return remoteDesktopOutputSize{percent: 75}
-	case "50":
-		return remoteDesktopOutputSize{percent: 50}
+	if percent := parseRemoteDesktopTransferSize(choice); percent != 0 {
+		return remoteDesktopOutputSize{percent: percent}
 	}
 	if view.Width <= 0 || view.Height <= 0 {
 		return remoteDesktopOutputSize{}
@@ -1349,8 +1467,8 @@ func (tab *remoteDesktopTab) stopOutputSizeTimer() {
 	}
 }
 
-// updateRemoteDesktopOutputSize 在面板静止后更新自动尺寸，手选档位立即发出。
-func (d *Desktop) updateRemoteDesktopOutputSize(tab *remoteDesktopTab, manual bool) {
+// updateRemoteDesktopOutputSize 首次连接立即请求传输尺寸，后续合并为静止后的最后一次请求。
+func (d *Desktop) updateRemoteDesktopOutputSize(tab *remoteDesktopTab, initial bool) {
 	tab.stopOutputSizeTimer()
 	if !tab.visible || !tab.canSetOutputSize || tab.sendQueue == nil || tab.screen.Empty() {
 		return
@@ -1375,7 +1493,7 @@ func (d *Desktop) updateRemoteDesktopOutputSize(tab *remoteDesktopTab, manual bo
 		tab.lastOutputSize = next
 		tab.sendQueue.enqueue(remoteDesktopInput{Kind: "outputSize", OutputSize: next})
 	}
-	if manual || !auto {
+	if initial || tab.lastOutputSize == (remoteDesktopOutputSize{}) {
 		send()
 	} else if tab.viewContext != nil {
 		tab.outputSizeTimer = tab.viewContext.After(300*time.Millisecond, send)
@@ -1418,7 +1536,7 @@ func (d *Desktop) setRemoteDesktopPicturePreference(tab *remoteDesktopTab, trans
 	*preference = value
 	apply := func(tab *remoteDesktopTab) {
 		if transfer {
-			d.updateRemoteDesktopOutputSize(tab, true)
+			d.updateRemoteDesktopOutputSize(tab, false)
 		} else {
 			d.sendRemoteDesktopQuality(tab)
 		}

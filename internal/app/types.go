@@ -465,10 +465,9 @@ type keyValueSectionOpt struct{ addLabel, addHint, removeLabel string }
 // ---- Agent 设置 ----
 
 type agentSettingsDraft struct {
-	definition                                                defs.AgentConfig
-	editingName, kind, command, args, tools, skills, maxSteps string
-	env                                                       []*keyValueDraft
-	toolsEmpty, skillsEmpty                                   bool
+	definition                                 defs.AgentConfig
+	editingName, kind, command, args, maxSteps string
+	env                                        []*keyValueDraft
 }
 
 // ---- Provider 编辑原文 ----

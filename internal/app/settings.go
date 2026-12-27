@@ -212,6 +212,7 @@ func (d *Desktop) closeSettingsEditor(page string) {
 		d.selectedCatalog, d.manualModel = "", ""
 	case "agents":
 		d.agentDraft = nil
+		d.mcpAddedNames = nil
 		d.agentSubpage = ""
 		d.agentEditorScroll = nil
 		d.agentError = nil
@@ -250,6 +251,8 @@ func (d *Desktop) settingsContentTitle() string {
 				return d.t("agent.tools")
 			case "skills":
 				return d.t("agent.skills")
+			case "mcp":
+				return d.t("agent.mcp")
 			case "environment":
 				return d.t("agent.env")
 			}
@@ -508,6 +511,7 @@ func (d *Desktop) revertSettings() {
 			draft.env = append(draft.env, &copy)
 		}
 		d.agentDraft = &draft
+		d.mcpAddedNames = nil
 		if page != "environment" || d.agentDraft.kind == "acp" {
 			d.agentSubpage = page
 		}
@@ -564,7 +568,7 @@ func (d *Desktop) settingsActionsView(nav *kit.NavBarOpt) {
 	case "agents":
 		editing = d.agentDraft != nil
 		changed, saving = d.isAgentDirty(), d.agentSaving
-		invalid = editing && (d.agentDraft.toolsEmpty || d.agentDraft.skillsEmpty)
+		invalid = editing && d.agentDraft.isCapabilitySelectionInvalid()
 	case "executors":
 		editing = d.executorDraft != nil && d.executorDraft.ReadOnly == nil && !d.envdCommandsOpen.Get()
 		changed, saving = d.isExecutorDirty(), d.executorSaving
@@ -1214,7 +1218,7 @@ func (d *Desktop) handleConfirmationWriteResult(server *serverConnection, reques
 	d.confirmOpen = false
 	d.showConfirmationSuccess(request)
 	if request.Kind == "delete-agent" {
-		d.agentDraft = nil
+		d.closeSettingsEditor("agents")
 		if d.newAgent == request.Name {
 			d.newAgent = "default"
 		}

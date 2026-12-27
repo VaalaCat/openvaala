@@ -50,10 +50,10 @@ const key = (Keysym: number, IsDown: boolean) =>
 test("click_and_type", async ({ page, fixture, context }) => {
   await fixture.openApp(page)
   await startConversation(page, "桌面键鼠和输入法")
-  const canvas = await openDesktop(page)
+  const surface = await openDesktop(page)
   await allowControl(page)
   const inputs = collectDesktopInputs(fixture)
-  await canvas.click()
+  await surface.click()
   await page.keyboard.press("Control+c")
   const cdp = await context.newCDPSession(page)
   await cdp.send("Input.imeSetComposition", {
@@ -99,8 +99,8 @@ test.describe("desktop phone", () => {
       .getByRole("dialog", { name: "标签页", exact: true })
       .getByRole("button", { name: "桌面", exact: true })
       .click()
-    const canvas = page.getByRole("img", { name: "local 的桌面画面" })
-    await expect(canvas).toBeVisible()
+    const surface = page.getByRole("img", { name: "local 的桌面画面" })
+    await expect(surface).toBeVisible()
     await allowControl(page)
     const inputs = collectDesktopInputs(fixture)
     await page.getByRole("button", { name: "文本输入", exact: true }).tap()

@@ -279,6 +279,8 @@ func (d *Desktop) getErrorMessage(err error) string {
 	}
 	text := err.Error()
 	switch {
+	case strings.Contains(text, "models.default_model: default model "):
+		return d.t("error.default.model.missing")
 	case isNoModelError(err):
 		return d.t("error.no.model")
 	case strings.Contains(text, "executor") && (strings.Contains(text, "not configured") || strings.Contains(text, "not found")):

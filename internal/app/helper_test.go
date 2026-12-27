@@ -68,6 +68,7 @@ func TestGetErrorMessage(t *testing.T) {
 		want string
 	}{
 		{"no model", &runtimeclient.ResponseError{Code: -32000, Message: "no model is configured; run openvaala to set up a model provider"}, "还没有模型服务"},
+		{"default model missing", &runtimeclient.ResponseError{Code: -32000, Message: `configuration: /test/config.yaml: models.default_model: default model foo/bar is not configured; restore it in /test/models/foo.yaml, or change or remove this setting`}, "默认模型找不到了。请恢复它所在的服务配置文件，或者改掉 config.yaml 里的 models.default_model，然后重试"},
 		{"executor not found", &runtimeclient.ResponseError{Code: -32000, Message: `executor "ssh" is not configured; available: local`}, "找不到这个 Executor，请检查工作位置"},
 		{"conversation not found", fmt.Errorf("conversation/archive: %w", runtime.ErrConversationNotFound), "对话不存在，可能已在别处被删除"},
 		{"session busy", fmt.Errorf("x: %w", session.ErrSessionBusy), "对话正在运行，请稍后再试"},

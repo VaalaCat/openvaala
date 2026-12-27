@@ -122,7 +122,9 @@ type Config struct {
 		CaptureContent bool `mapstructure:"capture_content" yaml:"capture_content" default:"true"`
 	} `mapstructure:"telemetry" yaml:"telemetry"`
 	// home 是加载这份配置用的用户主目录，加载后只读。
-	home             string
+	home string
+	// configPath 是加载这份配置时使用的绝对文件路径。
+	configPath       string
 	disableLocalExec bool
 	// httpHeaders 是 http.headers 合并内置默认后的结果，加载后只读。
 	httpHeaders map[string]string
@@ -207,11 +209,12 @@ type LoadConfigOpt struct {
 // LoadConfig 加载应用设置，再加载各类运行定义。
 func LoadConfig(opt *LoadConfigOpt) (*Config, error) {
 	// 1. 按默认值、文件、环境变量、显式 flag 逐级覆盖设置。
-	cfg, _, err := LoadConfigSettings(opt)
+	cfg, path, err := LoadConfigSettings(opt)
 	if err != nil {
 		return nil, err
 	}
 	// 2. 加载 Agent、模型、Executor、MCP、hook 和插件定义。
+	cfg.configPath = path
 	if err := cfg.loadDefinitions(cfg.home); err != nil {
 		return nil, err
 	}
@@ -613,7 +616,9 @@ func (cfg *Config) getDefaultModel() (*defs.AgentModelConfig, error) {
 			return nil, fmt.Errorf("models.default_model: %w", err)
 		}
 		if _, found := cfg.models[ref]; !found {
-			return nil, fmt.Errorf("models.default_model: model %s is not configured", ref)
+			return nil, &Error{Path: cfg.configPath, Field: "models.default_model", Reason: fmt.Sprintf(
+				"default model %s is not configured; restore it in %s, or change or remove this setting",
+				ref, filepath.Join(cfg.Models.Directory, ref.ProviderID+".yaml"))}
 		}
 		return &defs.AgentModelConfig{
 			Provider: ref.ProviderID,

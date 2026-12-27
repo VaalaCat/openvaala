@@ -1629,7 +1629,7 @@ func TestConfigDefaultAgent(t *testing.T) {
 				"config.yaml":   "models:\n  default_model: a/missing\n",
 				"models/a.yaml": providerA,
 			},
-			wantErr: "models.default_model: model a/missing is not configured",
+			wantErr: `configuration: CONFIG: models.default_model: default model a/missing is not configured; restore it in PROVIDER, or change or remove this setting`,
 		},
 		{
 			name: "default_model_malformed_rejected",
@@ -1642,7 +1642,7 @@ func TestConfigDefaultAgent(t *testing.T) {
 		{
 			name:    "default_model_without_providers_rejected",
 			files:   map[string]string{"config.yaml": "models:\n  default_model: a/m1\n"},
-			wantErr: "models.default_model: model a/m1 is not configured",
+			wantErr: `configuration: CONFIG: models.default_model: default model a/m1 is not configured; restore it in PROVIDER, or change or remove this setting`,
 		},
 		{
 			name:  "no_providers_leaves_default_agent_without_model",
@@ -1716,8 +1716,10 @@ func TestConfigDefaultAgent(t *testing.T) {
 				Path: filepath.Join(directory, "config.yaml"),
 			})
 			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("LoadConfig = %v, want error containing %q", err, tt.wantErr)
+				configPath := filepath.Join(directory, "config.yaml")
+				wantErr := strings.NewReplacer("CONFIG", configPath, "PROVIDER", filepath.Join(directory, "models", "a.yaml")).Replace(tt.wantErr)
+				if err == nil || !strings.Contains(err.Error(), wantErr) {
+					t.Fatalf("LoadConfig = %v, want error containing %q", err, wantErr)
 				}
 				return
 			}

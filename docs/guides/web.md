@@ -62,7 +62,9 @@ When you switch away from a conversation that still has a side conversation or a
 
 When any executor has a desktop available, choose **Desktop** in the tab bar's **+** menu (or the tab drawer on a narrow screen); if several are available, pick a machine from the submenu without changing the conversation's work location. You can watch the screen, click, drag, scroll, type and send key combinations. Clipboard sync and resolution changes depend on the desktop source. The desktop runs on the executor machine, not on the device running your browser. See [local, SSH, and VNC setup](computer-use.md#desktop-panel) and [troubleshooting](computer-use.md#desktop-troubleshooting).
 
-Use **Read-only** to watch without sending mouse or keyboard input. In a narrow browser panel, find it in the toolbar's **⋯** menu. In a narrow desktop panel, **Read-only** stays on the toolbar, while resolution and key combinations move into **⋯**. Turn **Read-only** off to take control again. It applies only to your panel; it does not stop the Agent from working.
+Use **Read-only** to watch without sending mouse or keyboard input. In a narrow browser panel, find it in the toolbar's **⋯** menu. In a narrow desktop panel, **Read-only** stays on the toolbar, while **Remote display**, **Transfer size**, and key combinations move into **⋯**. Turn **Read-only** off to take control again. It applies only to your panel; it does not stop the Agent from working.
+
+**Remote display** changes the remote screen’s resolution. **Transfer size** only changes the picture sent to your browser: choose **Automatic** or **Scale** (20–100%, with 100% sending the original size). Drag the slider to preview the dimensions and release it to apply.
 
 ### Ask on the side with /btw
 
