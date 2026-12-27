@@ -1633,6 +1633,79 @@ func TestRemoteDesktopTouchpadCursor(t *testing.T) {
 	}
 }
 
+// TestRemoteDesktopTouchpadCursorFallback 检查仅触摸板预测光标会替换看不清的图案。
+func TestRemoteDesktopTouchpadCursorFallback(t *testing.T) {
+	bg := color.RGBA{R: 37, G: 54, B: 75, A: 255}
+	opaque := color.NRGBA{R: 250, G: 130, B: 150, A: 255}
+	for _, tc := range []struct {
+		name                  string
+		shape                 image.Point
+		transparent, separate bool
+		mode, want            string
+	}{
+		{"small", image.Pt(8, 8), false, true, "touchpad", "arrow"},
+		{"transparent", image.Pt(20, 20), true, true, "touchpad", "arrow"},
+		{"normal", image.Pt(15, 16), false, true, "touchpad", "bitmap"},
+		{"no-shape", image.Point{}, false, true, "touchpad", "arrow"},
+		{"direct-touch", image.Pt(8, 8), false, true, "direct", "bitmap"},
+		{"physical-mouse", image.Pt(8, 8), false, true, "mouse", "bitmap"},
+		{"read-only", image.Pt(8, 8), false, true, "readonly", "bitmap"},
+		{"embedded-cursor", image.Pt(8, 8), false, false, "touchpad", "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, tab, client, window := newRemoteDesktopTestWindow(t)
+			touch := true
+			d.mobilePlatform = &touch
+			tab.touchpad = tc.mode != "direct"
+			tab.setReadOnly(tc.mode == "readonly")
+			tt := ui.NewTester(func() { d.themed(func() { d.remoteDesktopView(tab) }) }, 390, 844)
+			defer tt.Close()
+			var shape *image.NRGBA
+			if tc.shape != (image.Point{}) {
+				shape = image.NewNRGBA(image.Rectangle{Max: tc.shape})
+				if !tc.transparent {
+					// 图案从透明像素开始，末尾包含一枚可见像素。
+					shape.SetNRGBA(tc.shape.X-1, tc.shape.Y-1, opaque)
+				}
+			}
+			position := image.Pt(194, 124)
+			source := &remoteDesktopCursorSource{Desktop: newRemoteDesktopTestSource(t), cursor: desktop.Cursor{Shape: shape, ShapeID: 1, Visible: shape != nil, Position: position}, updated: make(chan struct{})}
+			require.NoError(t, source.PublishOwned(remoteDesktopSolidFrame(t, image.Pt(390, 250), bg)))
+			startRemoteDesktopTestVisualSession(t, client, source, nil, session.ServerConfig{TrustedStream: true, AllowInput: true, DisableCursor: !tc.separate})
+			for tab.screen.Empty() || tc.separate && tab.cursorShapeID != 1 {
+				waitBrowserValue(t, window.updates)()
+			}
+			tt.Frame()
+			if tc.mode == "touchpad" {
+				tt.Touch(1, ui.TouchBegan, ui.Point{X: 170, Y: 400})
+				if shape == nil {
+					position = image.Pt(195, 125)
+				}
+			} else if tc.mode == "mouse" {
+				tt.MoveTo(ui.Point{X: float32(position.X), Y: float32(position.Y + 297)})
+			}
+			img := tt.Image()
+			x, y := position.X, position.Y+297
+			hasArrowTail := false
+			for cy := y + 10; cy < y+24; cy++ {
+				for cx := x; cx < x+16; cx++ {
+					hasArrowTail = hasArrowTail || img.RGBAAt(cx, cy) != bg
+				}
+			}
+			switch tc.want {
+			case "arrow":
+				require.True(t, hasArrowTail, "默认箭头应超过小图案的高度")
+			case "bitmap":
+				r, g, b, a := opaque.RGBA()
+				require.Equal(t, color.RGBA{R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(b >> 8), A: uint8(a >> 8)}, img.RGBAAt(x+tc.shape.X-1, y+tc.shape.Y-1))
+			case "none":
+				require.False(t, hasArrowTail)
+				require.Equal(t, bg, img.RGBAAt(x+7, y+7))
+			}
+		})
+	}
+}
+
 // remoteDesktopCursorSource 允许测试在画面和输入事件之外单独发布光标。
 type remoteDesktopCursorSource struct {
 	*memory.Desktop
@@ -1661,8 +1734,8 @@ func TestRemoteDesktopTouchpadCursorUpdates(t *testing.T) {
 	tab.touchpad = true
 	tt := ui.NewTester(func() { d.themed(func() { d.remoteDesktopView(tab) }) }, 200, 200)
 	defer tt.Close()
-	shape := image.NewNRGBA(image.Rect(0, 0, 4, 4))
-	draw.Draw(shape, shape.Bounds(), image.White, image.Point{}, draw.Src)
+	shape := image.NewNRGBA(image.Rect(0, 0, 16, 16))
+	draw.Draw(shape, image.Rect(0, 0, 4, 4), image.White, image.Point{}, draw.Src)
 	source := &remoteDesktopCursorSource{Desktop: newRemoteDesktopTestSource(t), cursor: desktop.Cursor{Shape: shape, ShapeID: 1, Visible: true, Position: image.Pt(80, 90)}, updated: make(chan struct{})}
 	bg := color.RGBA{B: 180, A: 255}
 	fg := color.RGBA{255, 255, 255, 255}

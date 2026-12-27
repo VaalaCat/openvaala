@@ -64,6 +64,7 @@ type remoteDesktopTab struct {
 	canvasSequence, displayedSequence      uint64
 	view                                   ui.Element
 	cursor                                 *ui.Bitmap
+	cursorHardToSee                        bool
 	cursorShapeID                          uint64
 	cursorHotspot                          image.Point
 	pointer                                *image.Point
@@ -537,6 +538,7 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 							tab.cursor = nil
 							if cursor.Shape != nil {
 								tab.cursor = ui.NewBitmap(cursor.Shape)
+								tab.cursorHardToSee = isRemoteDesktopCursorHardToSee(cursor.Shape)
 							}
 						}
 						tab.view.Repaint()
@@ -1068,6 +1070,23 @@ func (d *Desktop) remoteDesktopView(tab *remoteDesktopTab) {
 
 var remoteDesktopDefaultCursor = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M1 1v11l3-3 3 6 2-1-3-6h5z" fill="black" stroke="white" stroke-linejoin="round"/></svg>`))
 
+// isRemoteDesktopCursorHardToSee 图案是否短于 16 像素或完全透明？
+func isRemoteDesktopCursorHardToSee(shape *image.NRGBA) bool {
+	// 1. 新图案按最长边和可见像素判断。
+	bounds := shape.Bounds()
+	if max(bounds.Dx(), bounds.Dy()) < 16 {
+		return true
+	}
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		for x := bounds.Min.X; x < bounds.Max.X; x++ {
+			if shape.NRGBAAt(x, y).A != 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // drawRemoteDesktopCursor 在本地鼠标或远端报告的位置画光标。
 func (tab *remoteDesktopTab) drawRemoteDesktopCursor(p *ui.Painter, view, screen ui.Rect) {
 	// 1. 只读时由系统显示本地鼠标，画布只处理远端的独立光标。
@@ -1076,6 +1095,7 @@ func (tab *remoteDesktopTab) drawRemoteDesktopCursor(p *ui.Painter, view, screen
 		return
 	}
 	var x, y float32
+	var useDefault bool
 	if point := tab.localPointer; point != nil && !readOnly {
 		x, y = view.X+point.X, view.Y+point.Y
 	} else if point := tab.touchpadCursor; tab.touchpad && point != nil && !readOnly {
@@ -1084,6 +1104,7 @@ func (tab *remoteDesktopTab) drawRemoteDesktopCursor(p *ui.Painter, view, screen
 		}
 		x = screen.X + point.X*screen.W/float32(tab.screen.Dx())
 		y = screen.Y + point.Y*screen.H/float32(tab.screen.Dy())
+		useDefault = tab.cursorHardToSee
 	} else if point := tab.pointer; point != nil {
 		x = screen.X + float32(point.X)*screen.W/float32(tab.screen.Dx())
 		y = screen.Y + float32(point.Y)*screen.H/float32(tab.screen.Dy())
@@ -1095,7 +1116,7 @@ func (tab *remoteDesktopTab) drawRemoteDesktopCursor(p *ui.Painter, view, screen
 	if inside && !tab.separateCursor {
 		return
 	}
-	if tab.cursor == nil || !inside {
+	if tab.cursor == nil || useDefault || !inside {
 		side := float32(kit.IconSizeLarge)
 		p.Image(remoteDesktopDefaultCursor, ui.Rect{X: x - side/16, Y: y - side/16, W: side, H: side}, ui.Contain)
 		return

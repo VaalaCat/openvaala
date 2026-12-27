@@ -360,7 +360,13 @@ export function RemoteDesktopPanel({
         : operationError.operation === "clipboard"
           ? t("workspace.desktop.clipboardRejected")
           : t("workspace.desktop.inputRejected", executor))
-  // 3. 仅在远端提供独立光标时叠画。
+  // 3. 独立光标缺失、太小或透明时，触摸板在本地点击位置画默认箭头。
+  const showDefaultCursor =
+    screen?.separateCursor &&
+    !readOnly &&
+    touchpadPointer &&
+    !cursorImage?.readableOnTouchpad
+  const overlayCursor = showDefaultCursor ? undefined : cursorImage
   const fit =
     screen &&
     Math.min(viewSize.width / screen.width, viewSize.height / screen.height) *
@@ -369,7 +375,7 @@ export function RemoteDesktopPanel({
     showsScreen &&
     (readOnly || !isPointerInside) &&
     displayedPointer &&
-    cursorImage &&
+    (overlayCursor || showDefaultCursor) &&
     fit
       ? {
           x:
@@ -399,10 +405,10 @@ export function RemoteDesktopPanel({
         ref={viewRef}
         className="relative min-h-0 flex-1 overflow-hidden bg-muted/30"
         onPointerEnter={(event) => {
-          setPointerInside(event.pointerType !== "touch")
+          setPointerInside(event.pointerType === "mouse")
         }}
         onPointerMove={(event) =>
-          setPointerInside(event.pointerType !== "touch")
+          setPointerInside(event.pointerType === "mouse")
         }
         onPointerLeave={() => setPointerInside(false)}
       >
@@ -435,18 +441,33 @@ export function RemoteDesktopPanel({
             <DesktopStreamInfo session={session} screen={screen} />
           </div>
         )}
-        {remotePointer && cursorImage && (
+        {remotePointer && overlayCursor ? (
           <img
-            src={cursorImage.url}
+            src={overlayCursor.url}
             alt=""
             data-remote-pointer
             className="pointer-events-none absolute max-w-none"
             style={{
-              left: remotePointer.x - cursorImage.hotX,
-              top: remotePointer.y - cursorImage.hotY,
+              left: remotePointer.x - overlayCursor.hotX,
+              top: remotePointer.y - overlayCursor.hotY,
             }}
           />
-        )}
+        ) : remotePointer && showDefaultCursor ? (
+          <svg
+            aria-hidden="true"
+            data-remote-pointer
+            viewBox="0 0 16 16"
+            className="pointer-events-none absolute size-6"
+            style={{ left: remotePointer.x - 1.5, top: remotePointer.y - 1.5 }}
+          >
+            <path
+              d="M1 1v11l3-3 3 6 2-1-3-6h5z"
+              fill="black"
+              stroke="white"
+              strokeLinejoin="round"
+            />
+          </svg>
+        ) : null}
         <textarea
           ref={keyboardRef}
           className="pointer-events-none absolute top-0 left-0 size-px resize-none text-title opacity-0"
@@ -638,6 +659,7 @@ function useCursorImage(session: RemoteDesktopSession) {
     hotX: number
     hotY: number
     fits: boolean
+    readableOnTouchpad: boolean
   }>()
   useEffect(
     () =>
@@ -652,6 +674,7 @@ function useCursorImage(session: RemoteDesktopSession) {
           hotX: cursor.hotX,
           hotY: cursor.hotY,
           fits: canvas.width <= 128 && canvas.height <= 128,
+          readableOnTouchpad: cursor.readableOnTouchpad,
         })
       }),
     [session]

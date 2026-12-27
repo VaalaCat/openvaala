@@ -23,6 +23,7 @@ const videoCodecs = ["h264", "h265", "av1"] as const
 export type DesktopEncoding = "auto" | "off" | (typeof videoCodecs)[number]
 type DesktopScreen = Size & {
   canResize: boolean
+  separateCursor: boolean
   nativeTouch: boolean
   canSetOutputSize: boolean
   canSetPictureLatency: boolean
@@ -34,7 +35,12 @@ type DesktopStreamInfo = {
   bytes: number
   totalBytes: number
 }
-type RemoteCursor = { image: ImageData; hotX: number; hotY: number }
+type RemoteCursor = {
+  image: ImageData
+  hotX: number
+  hotY: number
+  readableOnTouchpad: boolean
+}
 type DesktopSessionError =
   Error | DesktopError | { code: string; message: string }
 type DesktopOperation = "resize" | "display" | "clipboard"
@@ -448,6 +454,9 @@ export class RemoteDesktopSession {
                 ),
                 hotX: hotspotX,
                 hotY: hotspotY,
+                readableOnTouchpad:
+                  Math.max(width, height) >= 16 &&
+                  pixels.some((alpha, index) => index % 4 === 3 && alpha !== 0),
               }
             : undefined
         )
@@ -522,7 +531,7 @@ export class RemoteDesktopSession {
       screen.height === size.height
     )
       return
-    const { resize, outputSize, touch, pictureLatency } =
+    const { cursor, resize, outputSize, touch, pictureLatency } =
       viewer.getCapabilities()
     const { width, height } = size
     const knownSize = this.$remotePictureSize.get()
@@ -543,6 +552,7 @@ export class RemoteDesktopSession {
       width,
       height,
       canResize: resize,
+      separateCursor: cursor,
       nativeTouch: touch,
       canSetOutputSize: outputSize,
       canSetPictureLatency: pictureLatency,

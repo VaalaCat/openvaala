@@ -51,6 +51,7 @@ class FakeViewer extends EventTarget {
   readonly inputAvailable = true
   readonly capabilities = {
     clipboard: true,
+    cursor: false,
     displayManagement: true,
     resize: true,
     outputSize: true,
@@ -464,6 +465,47 @@ for (const interruptedBy of ["tab hidden", "Ctrl released"] as const) {
     finishReading("过期的文字")
     await pasted
     assert.deepEqual(h.viewer.calls, [])
+  })
+}
+
+for (const cursor of [false, true]) {
+  test(`desktop exposes independent cursor support (${cursor}) before any cursor event`, async (t) => {
+    const h = await createSession(t)
+    h.viewer.capabilities.cursor = cursor
+    await h.connect()
+    assert.equal(h.session.$screen.get()?.separateCursor, cursor)
+    assert.equal(h.session.$cursor.get(), undefined)
+  })
+}
+
+for (const [width, height, alpha, readable] of [
+  [4, 4, 255, false],
+  [15, 15, 255, false],
+  [12, 16, 255, true],
+  [24, 24, 0, false],
+] as const) {
+  test(`desktop reports touchpad cursor readability: ${width}×${height} alpha=${alpha}`, async (t) => {
+    const h = await createSession(t)
+    await h.connect()
+    Object.defineProperty(globalThis, "ImageData", {
+      configurable: true,
+      value: class {},
+    })
+    t.after(() => Reflect.deleteProperty(globalThis, "ImageData"))
+    const pixels = new Uint8Array(width * height * 4).fill(127)
+    for (let i = 3; i < pixels.length; i += 4) pixels[i] = 0
+    pixels[pixels.length - 1] = alpha
+    h.viewer.emit("cursor", {
+      shapeChanged: true,
+      visible: true,
+      pixels,
+      width,
+      height,
+      x: 10,
+      y: 20,
+    })
+    assert.equal(h.session.$cursor.get()?.readableOnTouchpad, readable)
+    assert.deepEqual(h.session.$pointer.get(), { x: 10, y: 20 })
   })
 }
 
