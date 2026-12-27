@@ -492,8 +492,20 @@ func (tab *remoteDesktopTab) setReadOnly(readOnly bool) {
 	if readOnly {
 		tab.closeRemoteDesktopKeyboard()
 		tab.resolutionOpen.Set(false)
+	} else if tab.readOnly.Peek() {
+		tab.releaseInputs()
+	}
+	if tab.readOnly.Peek() != readOnly {
+		tab.touchpadCursor = nil
 	}
 	tab.readOnly.Set(readOnly)
+}
+
+// clearRemoteDesktopInputRejection 清除上次按下留下的输入拒绝提示，保留其他操作的提示。
+func (tab *remoteDesktopTab) clearRemoteDesktopInputRejection() {
+	if tab.inputNotice.Peek() == "desktop.inputRejected" {
+		tab.inputNotice.Set("")
+	}
 }
 
 // handleRemotePointer 移动本地光标并按节奏发送远端鼠标事件。
@@ -501,6 +513,9 @@ func (tab *remoteDesktopTab) handleRemotePointer(c *ui.Context, event ui.Pointer
 	// 1. 真实触点只走手势路径；鼠标在黑边上仍画本地箭头。
 	if event.Pointer == ui.PointerTouch {
 		return
+	}
+	if event.Kind == ui.PointerPress {
+		tab.clearRemoteDesktopInputRejection()
 	}
 	tab.localPointer = &ui.Point{X: event.X, Y: event.Y}
 	tab.view.Repaint()
@@ -832,6 +847,9 @@ func (tab *remoteDesktopTab) handleRemoteTouch(c *ui.Context, event ui.Touch, no
 	if tab.screen.Empty() || tab.viewSize.Width <= 0 || tab.viewSize.Height <= 0 {
 		return
 	}
+	if event.Phase == ui.TouchBegan {
+		tab.clearRemoteDesktopInputRejection()
+	}
 	if tab.nativeTouch && !tab.touchpad && !tab.readOnly.Peek() {
 		tab.handleNativeTouch(event)
 		return
@@ -851,7 +869,9 @@ func (tab *remoteDesktopTab) handleRemoteTouch(c *ui.Context, event ui.Touch, no
 			}
 			tab.wheel = ui.Point{}
 			if tab.touchpad {
+				tab.localPointer = nil
 				tab.seedTouchpadCursor()
+				tab.view.Repaint()
 			}
 		} else if !tab.touchpad {
 			if tab.gesture == remoteDesktopDrag {
@@ -1086,12 +1106,15 @@ func (tab *remoteDesktopTab) handleRemoteDesktopPair(previous ui.Point, finger, 
 	}
 }
 
-// seedTouchpadCursor 以远端最新位置开始手势；未报告过位置时从可见画面中心开始。
+// seedTouchpadCursor 初始化本地光标；只读时每次按下都重新取远端位置。
 func (tab *remoteDesktopTab) seedTouchpadCursor() {
-	// 1. 没有独立位置回报的桌面继承上次本地位置。
+	// 1. 可操作时保留本地位置。没有远端坐标时从可见画面中心开始。
+	if tab.touchpadCursor != nil && !tab.readOnly.Peek() {
+		return
+	}
 	if point := tab.pointer; point != nil {
 		tab.touchpadCursor = &ui.Point{X: float32(point.X), Y: float32(point.Y)}
-	} else if tab.touchpadCursor == nil {
+	} else {
 		view := ui.Rect{W: tab.viewSize.Width, H: tab.viewSize.Height}
 		r := tab.getRemoteScreenRect(view)
 		tab.touchpadCursor = &ui.Point{

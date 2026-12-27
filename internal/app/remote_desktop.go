@@ -330,6 +330,7 @@ func (d *Desktop) connectRemoteDesktop(tab *remoteDesktopTab, keepFrame bool) {
 					tab.inputNotice.Set("")
 					clear(tab.previewTiles)
 					tab.cursor, tab.cursorShapeID, tab.cursorHotspot, tab.pointer = nil, 0, image.Point{}, nil
+					tab.touchpadCursor = nil
 					tab.statusChanged.Notify()
 					tab.view.Repaint()
 				}
@@ -530,9 +531,6 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 						tab.pointer = nil
 						if cursor.Visible {
 							tab.pointer = &cursor.Position
-						}
-						if len(tab.touches) == 0 {
-							tab.touchpadCursor = nil
 						}
 						if cursor.ShapeID != tab.cursorShapeID || tab.cursor == nil && cursor.Shape != nil {
 							tab.cursorShapeID, tab.cursorHotspot = cursor.ShapeID, cursor.Hotspot
@@ -912,16 +910,6 @@ func (d *Desktop) remoteDesktopView(tab *remoteDesktopTab) {
 			})
 		})
 	})
-	ui.DynamicOn(tab.inputNotice.Get, func(notice string) {
-		if notice == "" {
-			return
-		}
-		text := d.t(notice)
-		if notice != "desktop.clipboardRejected" {
-			text = fmt.Sprintf(text, executor)
-		}
-		t.TextRole(ui.Text(text).Style(s.TextAlign(s.Center), s.TextColor(t.Colors.TextSecondary), s.Padding(t.Space(1))), kit.TextUI)
-	})
 	// 2. 在画面上接收焦点、指针和输入法。
 	c := ui.Current()
 	view := ui.Box().Key("remote-desktop-screen").Label(fmt.Sprintf(d.t("desktop.canvas"), executor)).
@@ -1027,7 +1015,19 @@ func (d *Desktop) remoteDesktopView(tab *remoteDesktopTab) {
 		d.updateRemoteDesktopOutputSize(tab, false)
 	})
 	d.remoteDesktopDialogs(tab)
-	view.Children(func() { d.remoteDesktopStreamInfo(tab) })
+	view.Children(func() {
+		d.remoteDesktopStreamInfo(tab)
+		ui.DynamicOn(tab.inputNotice.Get, func(notice string) {
+			if notice == "" {
+				return
+			}
+			text := d.t(notice)
+			if notice != "desktop.clipboardRejected" {
+				text = fmt.Sprintf(text, executor)
+			}
+			kit.Banner(text)
+		})
+	})
 	if d.isTouchPlatform() {
 		ui.Show(tab.keyboardFocused.Get, func() { d.remoteDesktopKeyboardBar(tab) })
 	}

@@ -395,14 +395,6 @@ export function RemoteDesktopPanel({
           setKeyboardOpen(true)
         }}
       />
-      {operationMessage && phase === "connected" && (
-        <p
-          role="status"
-          className="shrink-0 border-b px-3 py-2 text-caption wrap-anywhere color-destructive"
-        >
-          {operationMessage}
-        </p>
-      )}
       <div
         ref={viewRef}
         className="relative min-h-0 flex-1 overflow-hidden bg-muted/30"
@@ -430,7 +422,19 @@ export function RemoteDesktopPanel({
                 : "default",
           }}
         />
-        {showsScreen && <DesktopStreamInfo session={session} screen={screen} />}
+        {showsScreen && (
+          <div className="pointer-events-none absolute inset-x-2 top-2 z-10 flex items-start gap-2">
+            {operationMessage && phase === "connected" && (
+              <p
+                role="status"
+                className="min-w-0 border bg-background px-3 py-2 text-caption wrap-anywhere color-destructive"
+              >
+                {operationMessage}
+              </p>
+            )}
+            <DesktopStreamInfo session={session} screen={screen} />
+          </div>
+        )}
         {remotePointer && cursorImage && (
           <img
             src={cursorImage.url}
@@ -729,11 +733,15 @@ function useDesktopInput(
       syncTouch()
     }
     const stopTouchMode = $desktopTouchMode.listen(changeTouchMode)
-    const stopReadOnly = session.$readOnly.listen((enabled) => {
-      if (enabled) cancelTouch()
+    const stopReadOnly = session.$readOnly.listen(() => {
+      gestures.pointer = undefined
+      cancelTouch()
     })
     const stopPhase = session.$phase.listen((phase) => {
-      if (phase !== "connected") cancelTouch()
+      if (phase !== "connected") {
+        gestures.pointer = undefined
+        cancelTouch()
+      }
     })
     const stopScreen = session.$screen.listen((screen, before) => {
       if (!before || !screen || !gestures.pointer) return
@@ -838,8 +846,11 @@ function useDesktopInput(
       (buttons & 2 ? rightButton : 0)
     const pointer = (event: PointerEvent) => {
       const down = event.type === "pointerdown"
-      if (down) pressedPointers.add(event.pointerId)
-      else if (event.type !== "pointermove")
+      if (down) {
+        pressedPointers.add(event.pointerId)
+        const error = session.$operationError.get()
+        if (error && !error.operation) session.$operationError.set(undefined)
+      } else if (event.type !== "pointermove")
         pressedPointers.delete(event.pointerId)
       if (event.type !== "pointermove") reportOutputView()
       if (event.pointerType === "touch" || event.pointerType === "pen") {
@@ -1130,7 +1141,7 @@ function DesktopStreamInfo({
       : t("workspace.desktop.lossless")
   const kbps = (info.bytes * 8) / 1000
   return (
-    <div className="pointer-events-none absolute top-2 right-2 bg-background/85 px-2 py-1 text-caption tabular-nums">
+    <div className="ms-auto shrink-0 bg-background/85 px-2 py-1 text-caption tabular-nums">
       <div>{mode}</div>
       <div>
         {screen.width}×{screen.height}

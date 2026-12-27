@@ -493,6 +493,30 @@ for (const {
     want: [mouse(320, 200, 1), mouse(320, 200, 0)],
   },
   {
+    name: "tap after a swipe keeps the local position",
+    steps: [
+      "down 1 100 100 0",
+      "move 1 120 100 20",
+      "up 1 120 100 40",
+      "down 1 100 100 50",
+      "up 1 100 100 70",
+      "expire 270",
+    ],
+    want: [mouse(350, 200, 0), mouse(350, 200, 1), mouse(350, 200, 0)],
+  },
+  {
+    name: "cancelled swipe keeps the local position for the next tap",
+    steps: [
+      "down 1 100 100 0",
+      "move 1 120 100 20",
+      "cancel 1 120 100 40",
+      "down 2 100 100 50",
+      "up 2 100 100 70",
+      "expire 270",
+    ],
+    want: [mouse(350, 200, 0), mouse(350, 200, 1), mouse(350, 200, 0)],
+  },
+  {
     name: "cancel releases once and ignores the remaining touch",
     steps: [
       "down 1 100 100 0",
@@ -514,6 +538,56 @@ for (const {
       }),
       { inputs: want, zoom }
     )
+  })
+}
+
+for (const { name, spread, wantZoom } of [
+  { name: "zoom out after enabling read-only", spread: 100, wantZoom: fitted },
+  {
+    name: "read-only pinch follows the latest remote pointer",
+    spread: 250,
+    wantZoom: { scale: 2.5, x: 480, y: 300 },
+  },
+]) {
+  test(`touchpad: ${name}`, () => {
+    let readOnly = false
+    let remote = { x: 540, y: 350 }
+    const gestures = new TouchGestures(
+      () => ({
+        view: { left: 0, top: 0, width: 640, height: 400 } as DOMRect,
+        screen,
+      }),
+      { mode: "touchpad", getPointer: () => remote, isReadOnly: () => readOnly }
+    )
+    let now = 0
+    const finger = (type: string, pointerId: number, clientX: number) =>
+      gestures.handle(
+        {
+          type: `pointer${type}`,
+          pointerId,
+          clientX,
+          clientY: 200,
+        } as PointerEvent,
+        (now += 10)
+      )
+    const pinch = (before: number, after: number) => {
+      finger("down", 1, 320 - before)
+      finger("down", 2, 320 + before)
+      finger("move", 1, 320 - after)
+      finger("move", 2, 320 + after)
+      finger("up", 1, 320 - after)
+      finger("up", 2, 320 + after)
+    }
+    pinch(100, 200)
+    assert.deepEqual(gestures.zoom, { scale: 2, x: -320, y: -200 })
+    readOnly = true
+    gestures.pointer = undefined
+    gestures.cancel()
+    finger("down", 1, 320)
+    finger("up", 1, 320)
+    remote = { x: 100, y: 50 }
+    pinch(200, spread)
+    assert.deepEqual(gestures.zoom, wantZoom)
   })
 }
 

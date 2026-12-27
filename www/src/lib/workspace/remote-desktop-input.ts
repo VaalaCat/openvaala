@@ -265,6 +265,7 @@ export class TouchGestures {
     if (this.touchMode === mode) return []
     const inputs = this.cancel()
     this.touchMode = mode
+    this.pointer = undefined
     this.lastClick = undefined
     const view = this.getView()
     if (mode === "touchpad" && view) {
@@ -284,7 +285,6 @@ export class TouchGestures {
 
   cancel(): DesktopInput[] {
     this.touches.clear()
-    this.pointer = undefined
     this.gesture = "consumed"
     const inputs = this.releaseButton()
     for (const id of this.nativeTouchIDs)
@@ -338,7 +338,7 @@ export class TouchGestures {
       ]
     }
     if (type === "pointerdown") {
-      // 1. 第一指开始时同步远端光标；第二指加入时先松开拖拽。
+      // 1. 第一指开始时初始化触摸板光标；第二指加入时先松开拖拽。
       const inputs = this.expireTap(now)
       if (!this.touches.size) {
         this.gesture =
@@ -642,6 +642,7 @@ export class TouchGestures {
   }
 
   private seedPointer(target: DesktopView): void {
+    if (this.pointer && !this.options.isReadOnly?.()) return
     const remote = this.options.getPointer?.()
     if (remote) this.pointer = remote
     else if (!this.pointer) {

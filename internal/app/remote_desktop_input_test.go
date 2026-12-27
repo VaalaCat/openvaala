@@ -810,6 +810,80 @@ func TestRemoteDesktopTouchpad(t *testing.T) {
 	}
 }
 
+// TestRemoteDesktopTouchpadNextTap 检查下次轻点的位置不被迟到的远端坐标覆盖。
+func TestRemoteDesktopTouchpadNextTap(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		interrupt func(*remoteDesktopTab)
+		want      image.Point
+	}{
+		{"迟到的旧坐标", nil, image.Pt(110, 90)},
+		{"失焦", (*remoteDesktopTab).releaseInputs, image.Pt(110, 90)},
+		{"切换只读再恢复", func(tab *remoteDesktopTab) { tab.setReadOnly(true); tab.setReadOnly(false) }, image.Pt(60, 70)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var c *ui.Context
+			tt := ui.NewTester(func() { c = ui.Current(); ui.Box() }, 200, 200)
+			defer tt.Close()
+			pointer := image.Pt(80, 90)
+			tab := &remoteDesktopTab{touchpad: true, pointer: &pointer, screen: image.Rect(0, 0, 200, 200), viewSize: ui.Size{Width: 200, Height: 200}, zoom: 1, sendQueue: &remoteDesktopInputQueue{}}
+			start := tt.Now()
+			tab.handleRemoteTouch(c, ui.Touch{ID: 1, X: 40, Y: 80, Phase: ui.TouchBegan}, start)
+			tab.handleRemoteTouch(c, ui.Touch{ID: 1, X: 60, Y: 80, Phase: ui.TouchMoved}, start.Add(20*time.Millisecond))
+			tab.handleRemoteTouch(c, ui.Touch{ID: 1, X: 60, Y: 80, Phase: ui.TouchCanceled}, start.Add(40*time.Millisecond))
+			late := image.Pt(60, 70)
+			tab.pointer = &late
+			if tc.interrupt != nil {
+				tc.interrupt(tab)
+			}
+			tab.handleRemoteTouch(c, ui.Touch{ID: 2, X: 40, Y: 80, Phase: ui.TouchBegan}, start.Add(60*time.Millisecond))
+			tab.handleRemoteTouch(c, ui.Touch{ID: 2, X: 40, Y: 80, Phase: ui.TouchEnded}, start.Add(80*time.Millisecond))
+			tt.Advance(250 * time.Millisecond)
+			assertRemoteDesktopInputs(t, tab.sendQueue, []remoteDesktopInput{
+				{Kind: "mouse", X: 110, Y: 90},
+				{Kind: "mouse", X: tc.want.X, Y: tc.want.Y, Buttons: 1},
+				{Kind: "mouse", X: tc.want.X, Y: tc.want.Y},
+			})
+		})
+	}
+}
+
+// TestRemoteDesktopInputNoticePress 检查只有画面上的新按下会清理输入拒绝提示。
+func TestRemoteDesktopInputNoticePress(t *testing.T) {
+	for _, tc := range []struct {
+		name, notice, want string
+		press              func(*remoteDesktopTab)
+	}{
+		{"鼠标", "desktop.inputRejected", "", func(tab *remoteDesktopTab) {
+			tab.handleRemotePointer(nil, ui.PointerEvent{Kind: ui.PointerPress, X: 20, Y: 20})
+		}},
+		{"触摸", "desktop.inputRejected", "", func(tab *remoteDesktopTab) {
+			tab.handleRemoteTouch(nil, ui.Touch{ID: 1, Phase: ui.TouchBegan, X: 20, Y: 20}, time.Now())
+		}},
+		{"系统原生触摸", "desktop.inputRejected", "", func(tab *remoteDesktopTab) {
+			tab.nativeTouch = true
+			tab.handleRemoteTouch(nil, ui.Touch{ID: 1, Phase: ui.TouchBegan, X: 20, Y: 20}, time.Now())
+		}},
+		{"分辨率提示", "desktop.resolutionRejected", "desktop.resolutionRejected", func(tab *remoteDesktopTab) {
+			tab.handleRemotePointer(nil, ui.PointerEvent{Kind: ui.PointerPress, X: 20, Y: 20})
+		}},
+		{"显示器提示", "desktop.displayRejected", "desktop.displayRejected", func(tab *remoteDesktopTab) {
+			tab.handleRemotePointer(nil, ui.PointerEvent{Kind: ui.PointerPress, X: 20, Y: 20})
+		}},
+		{"剪贴板提示", "desktop.clipboardRejected", "desktop.clipboardRejected", func(tab *remoteDesktopTab) {
+			tab.handleRemoteTouch(nil, ui.Touch{ID: 1, Phase: ui.TouchBegan, X: 20, Y: 20}, time.Now())
+		}},
+		{"键盘不清", "desktop.inputRejected", "desktop.inputRejected", func(tab *remoteDesktopTab) { tab.handleRemoteKey(ui.KeyEvent{Key: ui.KeyEnter}, false) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tab := &remoteDesktopTab{screen: image.Rect(0, 0, 200, 200), viewSize: ui.Size{Width: 200, Height: 200}, sendQueue: &remoteDesktopInputQueue{}}
+			tab.inputNotice.Set(tc.notice)
+			tc.press(tab)
+			require.Equal(t, tc.want, tab.inputNotice.Peek())
+		})
+	}
+}
+
 // TestRemoteDesktopTouchpadPan 检查光标居中、贴边以及图像窄轴的显示位置。
 func TestRemoteDesktopTouchpadPan(t *testing.T) {
 	for _, tc := range []struct {

@@ -657,7 +657,7 @@ func TestEnvdConnect(t *testing.T) {
 				require.Contains(t, diagnostic.String(), "this machine was removed from serve")
 				require.NotContains(t, diagnostic.String(), machineToken)
 				require.NotContains(t, diagnostic.String(), link.String())
-			case <-time.After(time.Second):
+			case <-ctx.Done():
 				t.Fatalf("envd did not exit: %s", diagnostic.String())
 			}
 		})

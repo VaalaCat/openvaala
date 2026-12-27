@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1628,6 +1629,123 @@ func TestRemoteDesktopTouchpadCursor(t *testing.T) {
 				tt.Touch(1, ui.TouchMoved, ui.Point{X: 60, Y: 40})
 				require.Equal(t, bg, tt.Image().RGBAAt(122, 52))
 			}
+		})
+	}
+}
+
+// remoteDesktopCursorSource 允许测试在画面和输入事件之外单独发布光标。
+type remoteDesktopCursorSource struct {
+	*memory.Desktop
+	mu      sync.Mutex
+	cursor  desktop.Cursor
+	updated chan struct{}
+}
+
+func (s *remoteDesktopCursorSource) CursorSnapshot(context.Context) (desktop.Cursor, <-chan struct{}, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cursor, s.updated, nil
+}
+
+func (s *remoteDesktopCursorSource) moveCursor(position image.Point) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cursor.Position = position
+	close(s.updated)
+	s.updated = make(chan struct{})
+}
+
+// TestRemoteDesktopTouchpadCursorUpdates 检查迟到的 GDS1 光标回报不会移动本地光标或改变点击位置。
+func TestRemoteDesktopTouchpadCursorUpdates(t *testing.T) {
+	d, tab, client, window := newRemoteDesktopTestWindow(t)
+	tab.touchpad = true
+	tt := ui.NewTester(func() { d.themed(func() { d.remoteDesktopView(tab) }) }, 200, 200)
+	defer tt.Close()
+	shape := image.NewNRGBA(image.Rect(0, 0, 4, 4))
+	draw.Draw(shape, shape.Bounds(), image.White, image.Point{}, draw.Src)
+	source := &remoteDesktopCursorSource{Desktop: newRemoteDesktopTestSource(t), cursor: desktop.Cursor{Shape: shape, ShapeID: 1, Visible: true, Position: image.Pt(80, 90)}, updated: make(chan struct{})}
+	bg := color.RGBA{B: 180, A: 255}
+	fg := color.RGBA{255, 255, 255, 255}
+	require.NoError(t, source.PublishOwned(remoteDesktopSolidFrame(t, image.Pt(200, 200), bg)))
+	startRemoteDesktopTestVisualSession(t, client, source, nil, session.ServerConfig{TrustedStream: true, AllowInput: true})
+	waitForCursor := func(want image.Point) {
+		t.Helper()
+		for tab.screen.Empty() || tab.pointer == nil || *tab.pointer != want {
+			waitBrowserValue(t, window.updates)()
+		}
+		tt.Frame()
+	}
+	waitForCursor(image.Pt(80, 90))
+	tt.Touch(1, ui.TouchBegan, ui.Point{X: 40, Y: 80})
+	tt.Touch(1, ui.TouchMoved, ui.Point{X: 60, Y: 80})
+	tt.Touch(1, ui.TouchEnded, ui.Point{X: 60, Y: 80})
+	require.Equal(t, desktop.Event{Kind: desktop.Pointer, Position: image.Pt(110, 90), FrameSize: image.Pt(200, 200)}, waitBrowserValue(t, source.Events()))
+	source.moveCursor(image.Pt(60, 70))
+	waitForCursor(image.Pt(60, 70))
+	require.Equal(t, fg, tt.Image().RGBAAt(111, 91))
+	require.Equal(t, bg, tt.Image().RGBAAt(61, 71))
+	// 画面像素尺寸变化后，同一相对位置仍可见，发送新像素坐标。
+	require.NoError(t, source.PublishOwned(remoteDesktopSolidFrame(t, image.Pt(400, 400), bg)))
+	for tab.screen.Dx() != 400 {
+		waitBrowserValue(t, window.updates)()
+	}
+	tt.Frame()
+	require.Equal(t, fg, tt.Image().RGBAAt(111, 91))
+	p := ui.Point{X: 40, Y: 80}
+	tt.Touch(2, ui.TouchBegan, p)
+	tt.Touch(2, ui.TouchEnded, p)
+	require.Equal(t, desktop.Event{Kind: desktop.Pointer, Position: image.Pt(220, 180), FrameSize: image.Pt(400, 400), Buttons: 1}, waitBrowserValue(t, source.Events()))
+	tt.Advance(250 * time.Millisecond)
+	require.Equal(t, desktop.Event{Kind: desktop.Pointer, Position: image.Pt(220, 180), FrameSize: image.Pt(400, 400)}, waitBrowserValue(t, source.Events()))
+	// 只读时观察远端的新位置，恢复操作后从最后报告的位置开始。
+	tab.setReadOnly(true)
+	for _, x := range []int{40, 60} {
+		remote := image.Pt(x, 100)
+		source.moveCursor(remote)
+		waitForCursor(remote)
+		tt.Touch(3, ui.TouchBegan, p)
+		require.Equal(t, fg, tt.Image().RGBAAt(x/2, 50))
+		require.Equal(t, remote, tab.getTouchpadPixel())
+		tt.Touch(3, ui.TouchEnded, p)
+		require.Empty(t, source.Events())
+	}
+	tab.setReadOnly(false)
+	tt.Touch(4, ui.TouchBegan, p)
+	tt.Touch(4, ui.TouchEnded, p)
+	require.Equal(t, desktop.Event{Kind: desktop.Pointer, Position: image.Pt(60, 100), FrameSize: image.Pt(400, 400), Buttons: 1}, waitBrowserValue(t, source.Events()))
+}
+
+// TestRemoteDesktopInputNoticeLayout 检查提示不移动画面、不拦截指针。
+func TestRemoteDesktopInputNoticeLayout(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, notice := range []string{"desktop.inputRejected", "desktop.clipboardRejected", "desktop.resolutionRejected"} {
+		t.Run(notice, func(t *testing.T) {
+			d := testDesktop()
+			tab := &remoteDesktopTab{workspace: d.workspace, executorID: "local", attached: true, screen: image.Rect(0, 0, 390, 500), sendQueue: &remoteDesktopInputQueue{}}
+			tt := ui.NewTester(func() { d.themed(func() { d.remoteDesktopView(tab) }) }, 390, 500)
+			defer tt.Close()
+			label := fmt.Sprintf(d.t("desktop.canvas"), "local")
+			before, ok := tt.Find(label)
+			require.True(t, ok)
+			tab.inputNotice.Set(notice)
+			tt.Advance(time.Second)
+			after, ok := tt.Find(label)
+			require.True(t, ok)
+			require.Equal(t, before, after)
+			text := d.t(notice)
+			if notice != "desktop.clipboardRejected" {
+				text = fmt.Sprintf(text, "local")
+			}
+			bounds, ok := tt.Find(text)
+			require.True(t, ok)
+			p := bounds.Center()
+			tt.PressButton(p, 0, 1)
+			tt.ReleaseButton(p, 0)
+			require.Len(t, tab.sendQueue.inputs, 2)
+			require.Equal(t, image.Pt(int(p.X-before.X), int(p.Y-before.Y)), image.Pt(tab.sendQueue.inputs[0].X, tab.sendQueue.inputs[0].Y))
+			cleared, ok := tt.Find(label)
+			require.True(t, ok)
+			require.Equal(t, before, cleared)
 		})
 	}
 }
