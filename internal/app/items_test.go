@@ -2623,7 +2623,7 @@ func TestMessageSelectionAction(t *testing.T) {
 			if !ok {
 				t.Fatal("选区释放后未显示引用按钮", tt.Texts())
 			}
-			wantAnchor := ui.Rect{X: release.X, Y: release.Y}
+			wantAnchor := bounds
 			if test.touch {
 				wantAnchor = button
 				if test.right {

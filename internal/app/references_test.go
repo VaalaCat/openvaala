@@ -331,16 +331,15 @@ func TestReplyCommentContinuity(t *testing.T) {
 			tt.Advance(time.Second)
 			label := d.t("reference.comment")
 			if !tc.touch {
-				// 2. 编辑行宽 300pt，输入左内距恒定，窄窗右侧也保留行内距。
+				// 2. 桌面评论贴齐被引用文字，窄窗面板保留两侧的内距。
 				entry, _ := tt.Find(label)
 				confirm, _ := tt.Find(d.t("reference.confirm"))
-				rowEnd := entry.X - 12 + 300
-				wantInset := float32(0)
-				if tc.name == "narrow" {
-					wantInset = 12
+				start, end := entry.X, confirm.X+confirm.W
+				if entry.W == 0 || confirm.W == 0 || end > tc.width {
+					t.Fatalf("评论输入或确认超出可用宽度：%+v / %+v", entry, confirm)
 				}
-				if got := rowEnd - (confirm.X + confirm.W); entry.W == 0 || confirm.W == 0 || got != wantInset {
-					t.Fatalf("评论编辑行右内距 = %v，期望 %v；输入=%+v，确认=%+v", got, wantInset, entry, confirm)
+				if tc.name == "desktop" && start != r.X {
+					t.Fatalf("评论文字与正文不对齐：%v / %v", start, r.X)
 				}
 			}
 			if tc.touch && !tt.Focused(label) {

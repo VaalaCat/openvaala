@@ -7,6 +7,7 @@ import {
   type DesktopKeyboardState,
   getDesktopPoint,
   getDesktopResolutionChoices,
+  getDesktopTextInputs,
   TouchGestures,
   type DesktopInput,
 } from "./remote-desktop-input"
@@ -48,6 +49,57 @@ for (const [key, ordinary, withPending] of [
       })
     })
   }
+}
+
+for (const { name, keys, text, pauseShift } of [
+  { name: "plain letter", keys: [], text: "a", pauseShift: false },
+  { name: "CapsLock", keys: [], text: "A", pauseShift: false },
+  {
+    name: "left Shift and letter",
+    keys: [["ShiftLeft", "Shift"]],
+    text: "A",
+    pauseShift: true,
+  },
+  {
+    name: "right Shift and digit",
+    keys: [["ShiftRight", "Shift"]],
+    text: "!",
+    pauseShift: true,
+  },
+  {
+    name: "both Shift keys and IME commit",
+    keys: [
+      ["ShiftLeft", "Shift"],
+      ["ShiftRight", "Shift"],
+    ],
+    text: "中",
+    pauseShift: true,
+  },
+  {
+    name: "another held key",
+    keys: [
+      ["ShiftLeft", "Shift"],
+      ["ControlLeft", "Control"],
+    ],
+    text: "A",
+    pauseShift: false,
+  },
+] as const) {
+  test(`desktop text while holding ${name}`, () => {
+    const heldKeys = new Map<string, string>(keys)
+    const textInput = { kind: "text", text }
+    assert.deepEqual(
+      getDesktopTextInputs(text, heldKeys),
+      pauseShift
+        ? [
+            { kind: "key", key: "Shift", down: false },
+            textInput,
+            { kind: "key", key: "Shift", down: true },
+          ]
+        : [textInput]
+    )
+    assert.deepEqual([...heldKeys], keys)
+  })
 }
 
 test("desktop Android 229 dispatches each of three backspaces once", () => {

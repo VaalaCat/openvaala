@@ -73,6 +73,7 @@ import {
   type DesktopKeyboardState,
   getDesktopPoint,
   getDesktopResolutionChoices,
+  getDesktopTextInputs,
   leftButton,
   middleButton,
   rightButton,
@@ -1003,7 +1004,8 @@ function useDesktopInput(
       } else if (action.kind === "tap") sendKeys([action.value])
       else {
         pendingModifiers.set([])
-        session.send({ kind: "text", text: action.value })
+        for (const textInput of getDesktopTextInputs(action.value, heldKeys))
+          session.send(textInput)
       }
     }
     const key = (event: KeyboardEvent) => {
@@ -1014,6 +1016,7 @@ function useDesktopInput(
         if (!name) return
         event.preventDefault()
         heldKeys.delete(event.code)
+        if ([...heldKeys.values()].includes(name)) return
         session.send({ kind: "key", key: name, down: false })
         // macOS 按着 Command 时其他键没有松开事件。
         if (isMac && name === "Meta") {
@@ -1239,6 +1242,7 @@ function DesktopToolbar({
         canResize: boolean
         canSetOutputSize?: boolean
         canSetPictureLatency?: boolean
+        canSetColorDepth?: boolean
       })
     | undefined
   onOpenKeyboard(): void
@@ -1282,6 +1286,7 @@ function DesktopToolbar({
   const showStreamInfo = useStore(session.$showStreamInfo)
   const transferSize = useStore($desktopTransferSize)
   const quality = useStore($desktopQuality)
+  const colorDepth = useStore(session.$colorDepth)
   const unscaledSize = useStore(session.$remotePictureSize)
   const viewItems = (
     <>
@@ -1315,6 +1320,30 @@ function DesktopToolbar({
               <DropdownMenuRadioItem value="clear">
                 {t("workspace.desktop.qualityClear")}
               </DropdownMenuRadioItem>
+            </DropdownMenuRadioGroup>
+          </DropdownMenuGroup>
+        </>
+      )}
+      {screen?.canSetColorDepth && (
+        <>
+          <DropdownMenuSeparator />
+          <DropdownMenuGroup>
+            <DropdownMenuLabel>{t("workspace.desktop.color")}</DropdownMenuLabel>
+            <DropdownMenuRadioGroup value={String(colorDepth)}>
+              {([
+                [32, "workspace.desktop.colorOriginal"],
+                [16, "workspace.desktop.color16"],
+                [8, "workspace.desktop.colorOffice"],
+                [4, "workspace.desktop.colorEconomy"],
+              ] as const).map(([depth, label]) => (
+                <DropdownMenuRadioItem
+                  key={depth}
+                  value={String(depth)}
+                  onClick={() => session.setColorDepth(depth)}
+                >
+                  {t(label)}
+                </DropdownMenuRadioItem>
+              ))}
             </DropdownMenuRadioGroup>
           </DropdownMenuGroup>
         </>

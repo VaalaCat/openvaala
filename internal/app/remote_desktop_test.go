@@ -132,23 +132,27 @@ func TestRemoteDesktopEntry(t *testing.T) {
 	}
 }
 
-// TestRemoteDesktopDefaultReadOnly 验证只有打开本机自己的桌面时默认只读。
+// TestRemoteDesktopDefaultReadOnly 验证新桌面标签默认只读，不继承旧标签的控制权。
 func TestRemoteDesktopDefaultReadOnly(t *testing.T) {
 	ui.TakeTurn(t)
 	for _, tc := range []struct {
 		name, profileID, executorID string
-		want                        bool
 	}{
-		{"本机服务器的本机执行器", localServerID, defs.LocalExecutorID, true},
-		{"远端服务器的本机执行器", "remote", defs.LocalExecutorID, false},
-		{"本机服务器的 SSH 执行器", localServerID, "lab-ssh", false},
+		{"本机服务器的本机执行器", localServerID, defs.LocalExecutorID},
+		{"远端服务器的本机执行器", "remote", defs.LocalExecutorID},
+		{"本机服务器的 SSH 执行器", localServerID, "lab-ssh"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := testDesktop()
 			openIdleConversation(d, "")
-			d.profileID = tc.profileID
+			d.workspace.server.profileID = tc.profileID
 			d.workspace.openRemoteDesktop(d.workspace.selectedPane, tc.executorID)
-			require.Equal(t, tc.want, d.workspace.selectedPane.getSelectedTab().(*remoteDesktopTab).readOnly.Peek())
+			tab := d.workspace.selectedPane.getSelectedTab().(*remoteDesktopTab)
+			require.True(t, tab.readOnly.Peek())
+			tab.setReadOnly(false)
+			d.workspace.openRemoteDesktop(d.workspace.selectedPane, tc.executorID)
+			require.False(t, d.workspace.selectedPane.getSelectedTab().(*remoteDesktopTab).readOnly.Peek())
+			require.True(t, newRemoteDesktopTab(d.workspace, tc.executorID).readOnly.Peek())
 		})
 	}
 }
@@ -330,24 +334,20 @@ func TestRemoteDesktopTouchMenuStaysOpen(t *testing.T) {
 			d.mobilePlatform = &touch
 			openIdleConversation(d, "")
 			d.workspace.openRemoteDesktop(d.workspace.selectedPane, defs.LocalExecutorID)
-			// 这条用例用菜单开启只读，先关掉本机桌面的默认只读。
-			d.workspace.selectedPane.getSelectedTab().(*remoteDesktopTab).setReadOnly(false)
 			tester := ui.NewTester(d.view, 390, 720)
 			more, readOnly := d.t("desktop.more"), d.t("desktop.readOnly")
 			if err := tester.Click(more); err != nil {
 				t.Fatal(err)
 			}
-			if !tester.HasText(readOnly) {
-				t.Fatal("未打开桌面操作菜单", tester.Texts())
+			_, duplicate := tester.AccessByRole(ui.RoleMenuItemCheckBox, readOnly)
+			if !tester.HasText(d.t("desktop.touchMode")) || duplicate {
+				t.Fatal("桌面菜单应有触摸模式，不应重复列出工具栏上的只读", tester.Texts())
 			}
 			tc.refresh(d.workspace)
 			tester.Advance(250 * time.Millisecond)
-			if err := tester.Click(readOnly); err != nil {
-				t.Fatal("刷新后菜单不能继续操作：", err)
-			}
-			if !d.workspace.selectedPane.getSelectedTab().(*remoteDesktopTab).readOnly.Peek() {
-				t.Fatal("刷新后菜单项没有开启只读")
-			}
+			require.NoError(t, tester.Click(d.t("desktop.touchMode")))
+			tester.Advance(250 * time.Millisecond)
+			require.True(t, tester.HasText(d.t("desktop.directTouch")))
 		})
 	}
 }
@@ -1017,7 +1017,11 @@ func TestRemoteDesktopAppControls(t *testing.T) {
 		locale, lang, theme string
 		width, height       int
 		touch               bool
-	}{{"zh-Hans", "zh-CN", "light", 1280, 820, false}, {"en", "en", "dark", 390, 844, true}} {
+	}{
+		{"zh-Hans", "zh-CN", "light", 1280, 820, false},
+		{"en", "en", "dark", 390, 844, true},
+		{"en", "en", "dark", 320, 844, true},
+	} {
 		t.Run(tc.locale, func(t *testing.T) {
 			// 1. 截取真实 GDS1 首屏上的操作菜单，窄屏入口在「更多」。
 			d, tab, client, window := newRemoteDesktopTestWindow(t)
@@ -1025,6 +1029,10 @@ func TestRemoteDesktopAppControls(t *testing.T) {
 			d.openedConversations = map[draftKey]*desktopConversation{{d.serverID, d.workspace.record.ID}: d.workspace}
 			d.preferences.Language, d.preferences.Theme = tc.lang, tc.theme
 			d.mobilePlatform = &tc.touch
+			if tc.width == 320 {
+				d.translations = loadTranslations()
+				d.translations[tc.lang]["desktop.title"] = "Remote desktop with an unusually long title"
+			}
 			tester := ui.NewTester(d.view, float32(tc.width), float32(tc.height))
 			tester.SetLocale(tc.locale)
 			save := func(name string) {
@@ -1047,6 +1055,19 @@ func TestRemoteDesktopAppControls(t *testing.T) {
 			}
 			tester.Frame()
 			if tc.touch {
+				tab.setReadOnly(true)
+				save("touch-readonly")
+				eye, ok := tester.AccessByRole(ui.RoleButton, d.t("desktop.readOnly"))
+				require.True(t, ok)
+				keyboard, ok := tester.AccessByRole(ui.RoleButton, d.t("desktop.keyboard"))
+				require.True(t, ok)
+				require.True(t, eye.Checked)
+				require.Equal(t, keyboard.Bounds.W, eye.Bounds.W)
+				require.Equal(t, keyboard.Bounds.H, eye.Bounds.H)
+				require.NoError(t, tester.Click(d.t("desktop.readOnly")))
+				require.False(t, tab.readOnly.Peek())
+				tester.MoveTo(ui.Point{X: 40, Y: 100})
+				save("touch-control")
 				require.NoError(t, tester.Click(d.t("desktop.more")))
 				tester.Advance(250 * time.Millisecond)
 				require.False(t, tester.HasText(d.t("desktop.customResolution")), tester.Texts())
@@ -1059,13 +1080,7 @@ func TestRemoteDesktopAppControls(t *testing.T) {
 			save("app-toolbar")
 			tester.Key(0, ui.KeyEscape)
 			tester.Advance(250 * time.Millisecond)
-			if tc.touch {
-				require.NoError(t, tester.Click(d.t("desktop.more")))
-			}
 			require.NoError(t, tester.Click(d.t("desktop.readOnly")))
-			if tc.touch {
-				require.NoError(t, tester.Click(d.t("desktop.more")))
-			}
 			require.True(t, tab.readOnly.Peek())
 			save("app-readonly")
 			// 2. 检查授权错误页和实际握手的安装入口，再点击安装按钮打开终端。
@@ -1553,7 +1568,8 @@ func TestRemoteDesktopTouchModeMenu(t *testing.T) {
 			require.True(t, desktopMore)
 			require.False(t, dockMore, "手机桌面顶栏不应另有面板按钮")
 			require.NoError(t, tt.Click(d.t("desktop.more")))
-			require.True(t, tt.HasText(d.t("desktop.readOnly")))
+			_, duplicate := tt.AccessByRole(ui.RoleMenuItemCheckBox, d.t("desktop.readOnly"))
+			require.False(t, duplicate)
 			require.True(t, tt.HasText(d.t("mobile.panels")))
 			require.NoError(t, tt.Click(d.t("desktop.touchMode")))
 			tt.Advance(time.Second)
@@ -1890,4 +1906,79 @@ func TestRemoteDesktopHostVersionNoticeLayout(t *testing.T) {
 			require.False(t, tester.HasText(message))
 		})
 	}
+}
+
+// TestRemoteDesktopFirstPictureColor 验证重连首帧使用标签在断开期间选定的档位。
+func TestRemoteDesktopFirstPictureColor(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		depth   frame.ColorDepth
+		reduced bool
+	}{
+		{"32 位", frame.ColorDepthOriginal, false}, {"8 位", frame.ColorDepthOffice, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, tab, client, window := newRemoteDesktopTestWindow(t)
+			d.hideRemoteDesktop(tab)
+			tab.colorDepth = tc.depth
+			d.syncRemoteDesktopVisibility()
+			waitBrowserValue(t, client.attaches)
+			show := func() uint64 {
+				pixels, err := frame.New(64, 48, 0)
+				require.NoError(t, err)
+				for i := 0; i < len(pixels.Pix); i += 4 {
+					p := i / 4
+					copy(pixels.Pix[i:], []byte{byte(p), byte(p / 8), byte(p / 16), 255})
+				}
+				capture, err := memory.NewOwned(pixels)
+				require.NoError(t, err)
+				t.Cleanup(func() { capture.Close() })
+				source := &remoteDesktopColorTestSource{Desktop: capture, original: pixels, firstColors: make(chan int, 1)}
+				before := tab.streamBytes.Load()
+				startRemoteDesktopTestVisualSession(t, client, source, nil, session.ServerConfig{TrustedStream: true})
+				for tab.canvas == nil {
+					waitBrowserValue(t, window.updates)()
+				}
+				n := waitBrowserValue(t, source.firstColors)
+				require.Equal(t, tc.reduced, n <= 256)
+				received := tab.streamBytes.Load() - before
+				t.Logf("首帧源色数 %d，收到 %d 字节（含握手）", n, received)
+				return received
+			}
+			first := show()
+			d.hideRemoteDesktop(tab)
+			d.syncRemoteDesktopVisibility()
+			waitBrowserValue(t, client.attaches)
+			require.Equal(t, first, show())
+		})
+	}
+}
+
+type remoteDesktopColorTestSource struct {
+	*memory.Desktop
+	original    *frame.Buffer
+	firstColors chan int
+	first       sync.Once
+}
+
+func (s *remoteDesktopColorTestSource) SetColorDepth(_ context.Context, depth frame.ColorDepth) error {
+	pixels, err := depth.ReduceColors(s.original)
+	if err != nil {
+		return err
+	}
+	return s.PublishOwned((frame.PixelFrame{Buffer: pixels}).Materialize().Buffer)
+}
+
+func (s *remoteDesktopColorTestSource) Snapshot(ctx context.Context) (frame.Frame, <-chan struct{}, error) {
+	picture, updated, err := s.Desktop.Snapshot(ctx)
+	if err == nil {
+		s.first.Do(func() {
+			colors := map[[4]byte]struct{}{}
+			for i := 0; i < len(picture.Buffer.Pix); i += 4 {
+				colors[[4]byte(picture.Buffer.Pix[i:])] = struct{}{}
+			}
+			s.firstColors <- len(colors)
+		})
+	}
+	return picture, updated, err
 }

@@ -1639,6 +1639,9 @@ func (d *Desktop) replyMarkdown(tab *sessionTab, reply replyRow, itemID defs.Ite
 			OnActivate: func(origin ui.Point, button ui.Rect) {
 				if !d.isTouchPlatform() {
 					button = ui.Rect{X: origin.X, Y: origin.Y}
+					if selected := body.SelectedTexts(); len(selected) != 0 {
+						button = selected[0].Element.Bounds()
+					}
 				}
 				reply.openComment(button, capture())
 			},

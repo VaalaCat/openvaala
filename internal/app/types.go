@@ -255,6 +255,8 @@ type sessionComposer struct {
 	composerRequestedCaret int
 	composerCaretRequested bool
 	composerHandle         ui.Element
+	composerSelection      func() (int, int)
+	composerClock          func() time.Time
 	focusOnMount           bool // 切到尚未挂载的主标签时，仅在挂载时聚焦一次。
 }
 
@@ -291,7 +293,11 @@ type conversationDraft struct {
 	Content []*defs.Content
 	Files   map[*defs.Content]*draftFile
 	Pending bool
-	Error   string
+	// resumeSelection 记录草稿换页后首次挂载时要恢复的选区。
+	resumeSelection *[2]int
+	// 提交时刻随草稿迁移；回执时刻只供发送按钮过渡使用。
+	sendStarted, sendAcknowledged time.Time
+	Error                         string
 	// NeedsProvider 为真时 Error 是「还没有模型服务」，输入区在它旁边给出「添加模型服务」入口。
 	NeedsProvider bool
 }

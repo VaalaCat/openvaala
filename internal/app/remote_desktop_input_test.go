@@ -107,6 +107,22 @@ func TestRemoteDesktopKeyboard(t *testing.T) {
 	ui.TakeTurn(t)
 	shift := ui.KeyEvent{Code: ui.CodeShiftLeft, Mods: ui.Shift}
 	control := ui.KeyEvent{Code: ui.CodeControlLeft, Mods: ui.Ctrl}
+	shiftedText := func(key ui.KeyEvent, text string, releaseShiftFirst bool) func(*remoteDesktopTab, *ui.Tester) {
+		return func(tab *remoteDesktopTab, tester *ui.Tester) {
+			tab.handleRemoteKey(shift, false)
+			tab.handleRemoteKey(key, false)
+			tester.Type(text)
+			if releaseShiftFirst {
+				tab.handleRemoteKey(shift, true)
+				key.Mods = 0
+				tab.handleRemoteKey(key, true)
+			} else {
+				tab.handleRemoteKey(key, true)
+				tab.handleRemoteKey(shift, true)
+			}
+		}
+	}
+	shiftDown, shiftUp := remoteDesktopInput{Kind: "key", Key: "Shift", Down: true}, remoteDesktopInput{Kind: "key", Key: "Shift"}
 	for _, tc := range []struct {
 		name string
 		do   func(*remoteDesktopTab, *ui.Tester)
@@ -118,14 +134,19 @@ func TestRemoteDesktopKeyboard(t *testing.T) {
 			tester.Type("，中")
 			tester.Key(0, ui.KeyEnter)
 		}, []remoteDesktopInput{{Kind: "text", Text: "a"}, {Kind: "text", Text: "，中"}, {Kind: "key", Key: "Enter", Down: true}, {Kind: "key", Key: "Enter"}}},
+		{"Shift 加字母，先松字母", shiftedText(ui.KeyEvent{Key: ui.KeyA, Physical: ui.KeyA, Code: ui.CodeKeyA, Mods: ui.Shift}, "A", false),
+			[]remoteDesktopInput{shiftDown, shiftUp, {Kind: "text", Text: "A"}, shiftDown, shiftUp}},
+		{"Shift 加数字，先松 Shift", shiftedText(ui.KeyEvent{Key: ui.KeyUnknown, Physical: ui.Key1, Code: ui.CodeDigit1, Mods: ui.Shift}, "!", true),
+			[]remoteDesktopInput{shiftDown, shiftUp, {Kind: "text", Text: "!"}, shiftDown, shiftUp}},
+		{"CapsLock 大写", func(_ *remoteDesktopTab, tester *ui.Tester) { tester.Type("A") },
+			[]remoteDesktopInput{{Kind: "text", Text: "A"}}},
 		{"组字时松 Shift", func(tab *remoteDesktopTab, tester *ui.Tester) {
 			tab.handleRemoteKey(shift, false)
-			tester.Type("A")
 			tester.Compose("zhong", 5)
 			tab.handleRemoteKey(shift, true)
 			tester.Type("中")
 			tab.UnmarkText()
-		}, []remoteDesktopInput{{Kind: "key", Key: "Shift", Down: true}, {Kind: "text", Text: "A"}, {Kind: "key", Key: "Shift"}, {Kind: "text", Text: "中"}}},
+		}, []remoteDesktopInput{shiftDown, shiftUp, {Kind: "text", Text: "中"}}},
 		{"先结束预编辑再提交", func(tab *remoteDesktopTab, tester *ui.Tester) {
 			tester.Compose("zhong", 5)
 			tab.UnmarkText()
@@ -162,10 +183,14 @@ func TestRemoteDesktopKeyboard(t *testing.T) {
 			{Kind: "key", Key: "Control", Down: true}, {Kind: "paste", Key: "v", Text: "X"},
 			{Kind: "key", Key: "Shift", Down: true}, {Kind: "paste", Key: "V", Text: "X"}, {Kind: "key", Key: "Shift"}, {Kind: "key", Key: "Control"},
 		}},
-		{"快捷键松开沿用原大写", func(tab *remoteDesktopTab, _ *ui.Tester) {
+		{"Ctrl+Shift+C 松开沿用原大写", func(tab *remoteDesktopTab, _ *ui.Tester) {
+			tab.handleRemoteKey(control, false)
+			tab.handleRemoteKey(shift, false)
 			tab.handleRemoteKey(ui.KeyEvent{Code: ui.CodeKeyC, Key: ui.KeyC, Mods: ui.Ctrl | ui.Shift}, false)
-			tab.handleRemoteKey(ui.KeyEvent{Code: ui.CodeKeyC, Key: ui.KeyC}, true)
-		}, []remoteDesktopInput{{Kind: "key", Key: "C", Down: true}, {Kind: "key", Key: "C"}}},
+			tab.handleRemoteKey(shift, true)
+			tab.handleRemoteKey(ui.KeyEvent{Code: ui.CodeKeyC, Key: ui.KeyC, Mods: ui.Ctrl}, true)
+			tab.handleRemoteKey(control, true)
+		}, []remoteDesktopInput{{Kind: "key", Key: "Control", Down: true}, shiftDown, {Kind: "key", Key: "C", Down: true}, shiftUp, {Kind: "key", Key: "C"}, {Kind: "key", Key: "Control"}}},
 		{"窗口失焦松键", func(tab *remoteDesktopTab, tester *ui.Tester) {
 			tab.handleRemoteKey(shift, false)
 			tester.SetFocused(false)

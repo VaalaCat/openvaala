@@ -13,6 +13,7 @@ import (
 
 	"path"
 
+	"github.com/VaalaCat/go-desktop/frame"
 	kit "github.com/VaalaCat/mygo-kit"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
@@ -44,6 +45,7 @@ type preferences struct {
 	DesktopDirectTouch       bool                     `json:"desktop_direct_touch,omitempty"`
 	DesktopTransferSize      string                   `json:"desktop_transfer_size,omitempty"`
 	DesktopQuality           string                   `json:"desktop_quality,omitempty"`
+	DesktopColorDepth        frame.ColorDepth         `json:"desktop_color_depth,omitempty"`
 	LinkOpenBehavior         string                   `json:"link_open_behavior"`
 	Language                 string                   `json:"language"`
 	Theme                    string                   `json:"theme"`

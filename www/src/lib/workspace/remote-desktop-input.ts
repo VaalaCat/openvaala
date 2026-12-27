@@ -188,6 +188,24 @@ export function getDesktopKeyboardAction(
   }
 }
 
+// 用面板记录的实体键生成一次文本提交的操作序列。
+export function getDesktopTextInputs(
+  text: string,
+  heldKeys: ReadonlyMap<string, string>
+): DesktopInput[] {
+  // 1. 只按住 Shift 时临时松开，发完文本恢复同一个远端键。
+  const textInput: DesktopInput = { kind: "text", text }
+  if (!heldKeys.size) return [textInput]
+  for (const key of heldKeys.values()) {
+    if (key !== "Shift") return [textInput]
+  }
+  return [
+    { kind: "key", key: "Shift", down: false },
+    textInput,
+    { kind: "key", key: "Shift", down: true },
+  ]
+}
+
 export type DesktopTouchMode = "touchpad" | "direct"
 
 type Touch = {

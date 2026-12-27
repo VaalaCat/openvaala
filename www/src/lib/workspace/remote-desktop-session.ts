@@ -1,5 +1,4 @@
 import { atom } from "nanostores"
-import { $appState, isOpenVaalaAppHost } from "../api/app-bridge"
 import type {
   DesktopError,
   DesktopHostVersionMismatchParams,
@@ -7,18 +6,19 @@ import type {
 import type { ServerConnection } from "../api/server-connection"
 import type { Display, DisplayMode } from "../../generated/desktop/go-desktop"
 import type {
+  DesktopColorDepth,
   DesktopViewer,
   ViewerStartOptions,
   ViewerState,
 } from "../../generated/desktop/desktop-viewer"
 import {
+  $desktopColorDepth,
   $desktopQuality,
   $desktopTransferSize,
   type DesktopTransferSize,
 } from "../appearance/preferences"
 import type { DesktopInput, Size } from "./remote-desktop-input"
 import { attachDesktopTransport } from "./remote-desktop-transport"
-import { parseURL } from "../utils"
 
 export type RemoteDesktopPhase =
   "idle" | "attaching" | "connected" | "disconnected"
@@ -30,6 +30,7 @@ type DesktopScreen = Size & {
   nativeTouch: boolean
   canSetOutputSize: boolean
   canSetPictureLatency: boolean
+  canSetColorDepth: boolean
 }
 type DesktopStreamInfo = {
   mode: "lossless" | "jpeg" | "video" | "partialVideo"
@@ -141,19 +142,6 @@ export function isDesktopOutputChange(
   )
 }
 
-// 页面所在的电脑就是运行 serve 的电脑吗？App 内按宿主档案判断，网页按 serve 地址是否回环地址判断，World 链接不算。
-function isSameMachine(entry: ServerConnection["entry"]): boolean {
-  if (isOpenVaalaAppHost())
-    return !!$appState.get()?.servers.find(({ id }) => id === entry.serverID)
-      ?.isLocal
-  return (
-    !entry.url.includes("#world=") &&
-    /^(localhost|\[::1\]|127(\.\d+){3})$/.test(
-      parseURL(entry.url)?.hostname ?? ""
-    )
-  )
-}
-
 // 一个桌面标签页持有画布和 Viewer；面板可见时接入服务端。
 export class RemoteDesktopSession {
   readonly $phase = atom<RemoteDesktopPhase>("idle")
@@ -167,7 +155,8 @@ export class RemoteDesktopSession {
   readonly $selectedDisplayID = atom<string | undefined>(undefined)
   readonly $cursor = atom<RemoteCursor | undefined>(undefined)
   readonly $pointer = atom<{ x: number; y: number } | undefined>(undefined)
-  readonly $readOnly = atom(false)
+  readonly $readOnly = atom(true)
+  readonly $colorDepth = atom($desktopColorDepth.get())
   readonly $encoding = atom<DesktopEncoding>("auto")
   readonly $codecs = atom<(typeof videoCodecs)[number][]>([])
   readonly $videoAvailable = atom(false)
@@ -214,9 +203,6 @@ export class RemoteDesktopSession {
     this.connection = connection
     this.executorID = executorID
     this.createViewer = loadViewer
-    this.$readOnly.set(
-      executorID === "local" && isSameMachine(connection.entry)
-    )
     this.stopListening = [
       connection.$state.listen(this.updateVisibility),
       this.$readOnly.listen(() => {
@@ -259,6 +245,20 @@ export class RemoteDesktopSession {
   dismissHostVersionMismatch(): void {
     this.hostVersionNoticeDismissed = true
     this.$hostVersionMismatch.set(undefined)
+  }
+
+  // 只修改这个桌面标签，并记作新标签的默认颜色。
+  setColorDepth(depth: DesktopColorDepth): void {
+    const viewer = this.viewer
+    if (
+      !viewer ||
+      !this.$screen.get()?.canSetColorDepth ||
+      depth === this.$colorDepth.get()
+    )
+      return
+    this.$colorDepth.set(depth)
+    $desktopColorDepth.set(depth)
+    this.reportRejection(viewer.setColorDepth(depth))
   }
 
   // 切换编码，保留最后一帧到新画面到达。
@@ -349,6 +349,7 @@ export class RemoteDesktopSession {
         maxQueuedBytes: 16 << 20,
         timeoutMs: 120_000,
         keepPicture,
+        initialColorDepth: this.$colorDepth.get(),
         codecs:
           this.videoFailed || encoding === "off"
             ? "none"
@@ -552,7 +553,7 @@ export class RemoteDesktopSession {
       screen.height === size.height
     )
       return
-    const { cursor, resize, outputSize, touch, pictureLatency } =
+    const { cursor, resize, outputSize, touch, pictureLatency, colorDepth } =
       viewer.getCapabilities()
     const { width, height } = size
     const knownSize = this.$remotePictureSize.get()
@@ -577,6 +578,7 @@ export class RemoteDesktopSession {
       nativeTouch: touch,
       canSetOutputSize: outputSize,
       canSetPictureLatency: pictureLatency,
+      canSetColorDepth: colorDepth,
     })
     this.$hasPicture.set(true)
     this.$phase.set("connected")

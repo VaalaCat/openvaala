@@ -655,24 +655,7 @@ func (d *Desktop) paneLeafView(conversation *desktopConversation, pane *desktopP
 			reading.Children(func() {
 				switch tab := selected.(type) {
 				case *sessionTab:
-					// 首屏就绪前只有正文换成骨架或错误。
-					type openingBody struct {
-						opening *conversationOpening
-						failed  bool
-					}
-					ui.DynamicOn(func() openingBody {
-						d.navigationChanged.Get()
-						if open := d.getVisibleConversationOpening(); open != nil && open.tab == tab {
-							return openingBody{open, open.openError != nil}
-						}
-						return openingBody{}
-					}, func(state openingBody) {
-						if state.opening != nil {
-							d.conversationOpeningView(state.opening)
-							return
-						}
-						d.sessionTabView(tab)
-					})
+					d.sessionTabView(tab)
 				case *fileTab:
 					d.fileView(tab)
 				case *diffTab:
@@ -812,7 +795,9 @@ func paneSplitDrop(body ui.Element, conversation *desktopConversation, pane *des
 // displayConversation 提交已就绪的布局，已有对话的草稿随根标签保留。
 func (d *Desktop) displayConversation(workspace *desktopConversation, server *serverConnection) {
 	old := d.workspace.getRootSessionTab()
-	old.composer.focusOnMount = false
+	if d.workspace != workspace {
+		old.composer.focusOnMount = false
+	}
 	if d.workspace != workspace {
 		d.clearWorkLocation()
 		if d.workspace.record.ID == "" && old.composer.draft != nil {

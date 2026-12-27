@@ -267,7 +267,7 @@ func TestWorkLocationDisplay(t *testing.T) {
 			d.newExecutor, d.newDirectory = "target", tc.dir
 			d.executors = []conversation.ExecutorDetails{{ID: "target", Kind: tc.kind, Description: tc.description, WorkspaceDirectory: "/fallback"}}
 			d.projects = []runtimeprotocol.Project{{ExecutorID: "other", Directory: tc.dir, Name: "Other"}, {ExecutorID: "target", Directory: tc.dir, Name: tc.project}}
-			label, host, icon := d.getWorkLocationDisplay()
+			label, host, icon := d.getWorkLocationDisplay(d.getVisibleConversation().record)
 			if label != tc.label || host != tc.host || (icon == kit.IconFiles) != tc.temporary || !tc.temporary && icon != kit.IconFolder {
 				t.Fatalf("目录=%q，机器=%q，临时空间=%t", label, host, icon == kit.IconFiles)
 			}

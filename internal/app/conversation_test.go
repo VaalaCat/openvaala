@@ -1460,12 +1460,7 @@ func TestConversationComposerStaysAtBottom(t *testing.T) {
 			}
 			view := ui.NewTester(d.view, 1280, 820)
 			input, ok := view.Find("消息输入")
-			if tc.opening {
-				if ok {
-					t.Fatalf("composer shown during opening: %+v", input)
-				}
-				return
-			}
+
 			if !ok || input.Y < 600 {
 				t.Fatalf("composer is not near the bottom: %+v in %v", input, view.Texts())
 			}
@@ -2059,14 +2054,24 @@ func TestOpeningConversation(t *testing.T) {
 			if !tt.HasText("Displayed A") || d.isDraftTargetReady(d.getSelectedSessionTab(), draftKey{d.serverID, d.workspace.record.ID}) {
 				t.Fatal("old conversation changed or accepted a submission")
 			}
+			var openingEditor ui.AccessInfo
 			if tc.openFailure {
 				d.handleReadingFailed(b, fmt.Errorf("offline"))
 				tt.Frame()
 				if tt.HasText("Displayed A") || !tt.HasText("Title B") || !tt.HasText("Retry") || !strings.Contains(strings.Join(tt.Texts(), "\n"), "offline") {
 					t.Fatal(tt.Texts())
 				}
+				var ok bool
+				openingEditor, ok = tt.AccessByRole(ui.RoleTextField, d.t("message"))
+				send, sends := tt.AccessByRole(ui.RoleButton, d.t("send"))
+				if !ok || !sends || !send.Disabled {
+					t.Fatal("打开失败时输入框应保留，发送应禁用")
+				}
 				if err := tt.Click("Retry"); err != nil {
 					t.Fatal(err)
+				}
+				if editor, ok := tt.AccessByRole(ui.RoleTextField, d.t("message")); !ok || editor.ID != openingEditor.ID || editor.Bounds != openingEditor.Bounds {
+					t.Fatalf("重试时输入框变化：%v -> %v", openingEditor, editor)
 				}
 				b = d.getSelectedReadingTarget()
 			}
@@ -2104,6 +2109,11 @@ func TestOpeningConversation(t *testing.T) {
 			tab := d.getSelectedSessionTab()
 			if d.opening != nil || tab.getReadingTarget() != target || len(tab.items) != 2 || tab.items[0].Ordinal != 1 || !tt.HasText("B history") || !tt.HasText("live") || tt.HasText(d.t("loading.history")) {
 				t.Fatalf("wrong first page while model listing is independent: %q", tt.Texts())
+			}
+			if tc.openFailure {
+				if editor, ok := tt.AccessByRole(ui.RoleTextField, d.t("message")); !ok || editor.ID != openingEditor.ID || editor.Bounds != openingEditor.Bounds {
+					t.Fatalf("首屏完成时输入框变化：%v -> %v", openingEditor, editor)
+				}
 			}
 			close(modelRelease)
 			d.tasks.Wait()
@@ -3014,7 +3024,8 @@ func TestCrossServerOpeningCannotSendPreviousDraft(t *testing.T) {
 				}
 			}
 			view.Advance(time.Second)
-			if view.HasText(d.t("message")) || view.HasText("Previous server conversation") || !view.HasText(conv.Title) || !view.HasText(want) {
+			send, hasSend := view.AccessByRole(ui.RoleButton, d.t("send"))
+			if !view.HasText(d.t("message")) || !hasSend || !send.Disabled || view.HasText("keep my previous draft") || view.HasText("Previous server conversation") || !view.HasText(conv.Title) || !view.HasText(want) {
 				t.Fatalf("incorrect opening view: %q", view.Texts())
 			}
 			d.submitDraft(tab, draftKey{d.serverID, d.workspace.record.ID}, session.SessionInputModeNormal)
@@ -3022,6 +3033,68 @@ func TestCrossServerOpeningCannotSendPreviousDraft(t *testing.T) {
 			if len(oldClient.operations) != 0 || draftText(tab.composer.draft.Content) != "keep my previous draft" {
 				t.Fatal("opening sent or discarded the old draft")
 			}
+		})
+	}
+}
+
+// TestOpeningConversationKeepsDraft 验证切走尚未就绪的对话后，能从原来的光标位置继续编辑。
+func TestOpeningConversationKeepsDraft(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		name    string
+		failure bool
+		between []defs.ConversationID
+	}{
+		{name: "loading", between: []defs.ConversationID{"C"}},
+		{name: "failed", failure: true, between: []defs.ConversationID{"C"}},
+		{name: "rapid switches", between: []defs.ConversationID{"C", "D"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			d.ctx = t.Context()
+			d.preferences.Language = "en"
+			view := ui.NewTester(d.view, 1280, 820)
+			defer view.Close()
+			open := func(id defs.ConversationID) {
+				d.openSidebarConversation(d.serverConnection, defs.Conversation{ID: id, RootSessionID: defs.SessionID(id), Title: "Conversation " + string(id)})
+				view.Frame()
+				if !view.HasText("Conversation " + string(id)) {
+					t.Fatal(view.Texts())
+				}
+			}
+			label := d.t("message")
+			editor := func(want string) {
+				t.Helper()
+				if got, ok := view.AccessByRole(ui.RoleTextField, label); !ok || got.Value != want {
+					t.Fatalf("input value = %q, want %q", got.Value, want)
+				}
+			}
+			open("B")
+			if tc.failure {
+				d.handleReadingFailed(d.getSelectedReadingTarget(), fmt.Errorf("history unavailable"))
+				view.Frame()
+				if !view.HasText(d.t("retry")) {
+					t.Fatal(view.Texts())
+				}
+			}
+			if err := view.Click(label); err != nil {
+				t.Fatal(err)
+			}
+			view.Type("ABCD")
+			view.Key(0, ui.KeyLeft)
+			view.Key(0, ui.KeyLeft)
+			editor("ABCD")
+			for _, id := range tc.between {
+				open(id)
+				editor("")
+			}
+			open("B")
+			editor("ABCD")
+			if err := view.Focus(label); err != nil {
+				t.Fatal(err)
+			}
+			view.Type("!")
+			editor("AB!CD")
 		})
 	}
 }

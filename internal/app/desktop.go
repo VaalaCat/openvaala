@@ -552,7 +552,7 @@ func (d *Desktop) workspaceView() {
 		d.navigationChanged.Get()
 		d.connectionChanged.Get()
 		d.workspace.getRootSessionTab().optionsChanged.Get()
-		_, name, _ := d.getWorkLocationDisplay()
+		_, name, _ := d.getWorkLocationDisplay(d.getVisibleConversation().record)
 		return name
 	})
 	opt := kit.WorkspaceOpt{Settings: func() bool { d.navigationChanged.Get(); return d.page != "" },

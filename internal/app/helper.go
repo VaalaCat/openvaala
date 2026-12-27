@@ -422,10 +422,10 @@ func joinTargetPath(dir, name string) string {
 }
 
 // getWorkLocationDisplay 将已选择的目录和机器分开，未选目录不借用执行器的默认路径。
-func (d *Desktop) getWorkLocationDisplay() (label, host string, icon *ui.SVG) {
+func (d *Desktop) getWorkLocationDisplay(record defs.Conversation) (label, host string, icon *ui.SVG) {
 	id, dir := d.newExecutor, d.newDirectory
-	if d.workspace.record.ID != "" {
-		id, dir = getWorkLocation(d.workspace.record)
+	if record.ID != "" {
+		id, dir = getWorkLocation(record)
 	}
 	// 1. 只使用已加载的执行器类型；列表到达前不猜机器身份。
 	for _, executor := range d.executors {

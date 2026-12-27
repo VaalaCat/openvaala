@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/VaalaCat/go-desktop/desktop"
+	"github.com/VaalaCat/go-desktop/frame"
 	"github.com/VaalaCat/go-desktop/protocol/session"
 	"github.com/VaalaCat/mygo/ui"
 )
@@ -111,6 +112,7 @@ type remoteDesktopInput struct {
 	FrameSize                           image.Point
 	OutputSize                          remoteDesktopOutputSize
 	PictureLatency                      time.Duration
+	ColorDepth                          frame.ColorDepth
 	TouchID                             uint64
 	TouchPhase                          desktop.ContactPhase
 	touchMoves                          *remoteDesktopTouchMoves
@@ -382,6 +384,8 @@ func (i remoteDesktopInput) write(ctx context.Context, peer *session.Client, que
 		return peer.SetOutputSize(ctx, i.OutputSize.percent, i.OutputSize.limit)
 	case "pictureLatency":
 		return peer.SetPictureLatency(ctx, i.PictureLatency)
+	case "colorDepth":
+		return peer.SetColorDepth(ctx, i.ColorDepth)
 	}
 	return nil
 }
@@ -788,7 +792,21 @@ func (tab *remoteDesktopTab) ReplaceText(replace *ui.TextInputRange, text string
 		}
 		tab.keyboardModifiers.Set(0)
 	}
+	// 3. 只按住实体 Shift 时，临时松开远端 Shift，提交文本后恢复。
+	onlyShiftHeld := len(tab.heldKeys) > 0
+	for _, key := range tab.heldKeys {
+		if key != "Shift" {
+			onlyShiftHeld = false
+			break
+		}
+	}
+	if onlyShiftHeld {
+		tab.sendInput(remoteDesktopInput{Kind: "key", Key: "Shift"})
+	}
 	tab.sendInput(remoteDesktopInput{Kind: "text", Text: text})
+	if onlyShiftHeld {
+		tab.sendInput(remoteDesktopInput{Kind: "key", Key: "Shift", Down: true})
+	}
 }
 
 // SetMarkedText 保存输入法的预编辑和选区。

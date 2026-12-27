@@ -328,7 +328,9 @@ func (d *Desktop) beginConversationReading(server *serverConnection, conversatio
 	d.commitTitleEdit()
 	d.readingSequence = max(d.readingSequence, d.getSelectedReadingTarget().Request) + 1
 	sequence := d.readingSequence
-	d.cancelOpeningConversation()
+	previousOpening := d.opening
+	reuseOpening := previousOpening != nil && previousOpening.tab.workspace.server == server && previousOpening.tab.workspace.record.ID == conversationID
+	d.cancelOpeningConversation(!reuseOpening)
 	if previous := d.workspace.record; previous.ID != "" && previous.ID != conversationID && server == d.serverConnection {
 		d.previousConversation = previous
 	}
@@ -343,10 +345,14 @@ func (d *Desktop) beginConversationReading(server *serverConnection, conversatio
 	}
 	workspace := d.prepareConversationReading(server, conversationID, sequence)
 	cached := workspace != nil
-	if !cached {
+	if !cached && reuseOpening {
+		workspace = previousOpening.tab.workspace
+		previousOpening.tab.readingRequest = sequence
+	}
+	if workspace == nil {
 		workspace = newDesktopConversation(rootTarget, selected)
 		// 列表已经知道根会话绑定了外部 Agent 时先用上，加载中就显示品牌图标。
-		if root := d.getSidebarEntry(server, conversationID).RootSession; root.External != nil {
+		if root := d.getSidebarEntry(server, conversationID).RootSession; root.ID != "" {
 			workspace.sessionInfos = []runtime.SessionRuntimeInfo{{Session: root}}
 		}
 	}
@@ -361,7 +367,14 @@ func (d *Desktop) beginConversationReading(server *serverConnection, conversatio
 		d.loadModels(tab, target)
 		return
 	}
-	opening := &conversationOpening{tab: workspace.getRootSessionTab()}
+	// 已停放的草稿在目标输入框挂载前移回对应的根标签。
+	tab := workspace.getRootSessionTab()
+	key := draftKey{cmp.Or(server.serverID, server.profileID), conversationID}
+	if draft := d.parkedDrafts[key]; draft != nil {
+		tab.composer.draft = draft
+		delete(d.parkedDrafts, key)
+	}
+	opening := &conversationOpening{tab: tab}
 	if sessionID != "" && sessionID != selected.RootSessionID {
 		opening.requestedSessionID = sessionID
 	}
@@ -505,9 +518,21 @@ func (d *Desktop) startOpeningSubscription(opening *conversationOpening) {
 }
 
 // cancelOpeningConversation 取消准备中的首屏，并退订后台服务器上借用的阅读内容。
-func (d *Desktop) cancelOpeningConversation() {
+func (d *Desktop) cancelOpeningConversation(parkDraft bool) {
 	// 1. 取消正在准备的阅读并归还其订阅。
 	if opening := d.opening; opening != nil {
+		// 未提交的工作台不会进入缓存；此处交还草稿及选区。
+		tab := opening.tab
+		if draft := tab.composer.draft; parkDraft && tab.workspace != d.workspace && draft != nil {
+			if tab.composer.composerHandle.Valid() {
+				start, end := tab.composer.composerSelection()
+				draft.resumeSelection = &[2]int{start, end}
+			}
+			server := tab.workspace.server
+			key := draftKey{cmp.Or(server.serverID, server.profileID), tab.workspace.record.ID}
+			d.parkedDrafts[key] = draft
+			tab.composer.draft = nil
+		}
 		if opening.stopLoading != nil {
 			opening.stopLoading()
 		}
@@ -559,7 +584,7 @@ func (d *Desktop) handleReadingFailed(target readingTarget, err error) {
 	}
 	if opening := d.opening; opening != nil {
 		if opening.tab.readingRequest == target.Request && opening.tab.workspace.server == target.server {
-			d.cancelOpeningConversation()
+			d.cancelOpeningConversation(false)
 			tab := opening.tab
 			if tab.workspace == d.workspace {
 				tab.readingReady, tab.historyLoading, tab.historySyncing = false, false, false
@@ -1007,7 +1032,23 @@ func (d *Desktop) sessionTabView(tab *sessionTab) {
 	reading := func(composerInset func() float32) {
 		body = ui.Column().Key("session-body").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
 			if tab.workspace.record.ID != "" {
-				d.itemsView(tab, composerInset)
+				type openingBody struct {
+					opening *conversationOpening
+					failed  bool
+				}
+				ui.DynamicOn(func() openingBody {
+					d.navigationChanged.Get()
+					if open := d.getVisibleConversationOpening(); open != nil && open.tab == tab {
+						return openingBody{open, open.openError != nil}
+					}
+					return openingBody{}
+				}, func(state openingBody) {
+					if state.opening != nil {
+						d.conversationOpeningView(state.opening)
+						return
+					}
+					d.itemsView(tab, composerInset)
+				})
 				return
 			}
 			ui.DynamicOn(func() string {
@@ -1339,6 +1380,9 @@ func (d *Desktop) sessionControls(tab *sessionTab, narrow bool, sheet *ui.Signal
 					model = tab.models.AgentDefaultModel.String()
 				}
 				if model == "" {
+					if !ready {
+						return d.t("model")
+					}
 					return d.t("mobile.auto")
 				}
 				for _, choice := range d.getModelChoices(tab, true) {
@@ -1687,11 +1731,11 @@ func (d *Desktop) workLocationButton(tab *sessionTab, narrow func() bool) {
 	}
 	button := kit.ComposerChoiceButton(func() *ui.SVG {
 		readLocation()
-		_, _, icon := d.getWorkLocationDisplay()
+		_, _, icon := d.getWorkLocationDisplay(tab.workspace.record)
 		return icon
 	}, d.t("workspace"), func() string {
 		readLocation()
-		label, _, _ := d.getWorkLocationDisplay()
+		label, _, _ := d.getWorkLocationDisplay(tab.workspace.record)
 		return label
 	}, func() string { return "" })
 	open := &d.newWorkLocationOpen
@@ -1707,7 +1751,7 @@ func (d *Desktop) workLocationButton(tab *sessionTab, narrow func() bool) {
 	// 2. 已有对话打开设置；新对话将表单挂到目录按钮。
 	button.OnClick(func() { d.openWorkLocationFor(!open.Peek()) })
 	if tab.workspace.record.ID != "" {
-		button.Hidden(narrow)
+		button.Hidden(narrow).Disabled(func() bool { return d.isConversationOpening(tab.workspace) })
 		return
 	}
 	button.Expanded(open)

@@ -1,4 +1,4 @@
-import {parseURL} from "@/lib/utils"
+import { parseURL } from "@/lib/utils"
 import {
   Tooltip,
   TooltipContent,
@@ -272,7 +272,7 @@ export function ReferenceCard({
                   <ReferenceComment comment={comment} onChange={onChange} />
                 ) : (
                   comment && (
-                    <span className="text-caption break-words whitespace-pre-wrap">
+                    <span className="border border-transparent px-2 py-1 text-ui wrap-break-word whitespace-pre-wrap">
                       {comment}
                     </span>
                   )

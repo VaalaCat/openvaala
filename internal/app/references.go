@@ -259,10 +259,11 @@ func (d *Desktop) referenceEditor(source ui.Element, label string, w *desktopCon
 	var commentEditor referenceActionState
 	closeEditor := func() { editing.Set(false) }
 	kit.AdaptivePopover(editing, kit.AdaptivePopoverOpt{
-		AnchorRect: anchorRect.Get,
-		Placement:  ui.Placement{Side: ui.SideTop},
-		Title:      label,
-		SheetBelow: composerFoldWidth,
+		AnchorRect:        anchorRect.Get,
+		AlignContentStart: true,
+		Placement:         ui.Placement{Side: ui.SideTop, Align: style.Start, Offset: kit.GetTheme().Space(2)},
+		Title:             label,
+		SheetBelow:        composerFoldWidth,
 	}, func(sheet bool, panel ui.Element, _ *ui.Signal[ui.Element]) {
 		// 3. 窄窗的模态面板退出后，再把键盘交给已确认的草稿。
 		var confirmed bool
@@ -295,7 +296,7 @@ func (d *Desktop) referenceEditor(source ui.Element, label string, w *desktopCon
 	return func(origin ui.Rect, refs []*defs.ReferenceContent) {
 		pendingRefs = refs
 		commentEditor.comment = ""
-		anchorRect.Set(ui.Rect{X: origin.X, Y: origin.Y, W: anchorSize, H: anchorSize})
+		anchorRect.Set(ui.Rect{X: origin.X, Y: origin.Y, W: anchorSize, H: max(anchorSize, origin.H)})
 		editing.Set(true)
 	}
 }
@@ -589,9 +590,7 @@ func (d *Desktop) referenceComment(source ui.Element, state *referenceActionStat
 
 	inset := t.Space(1)
 	panel := ui.Row().Key(source.ID()).Role(ui.RoleGroup).Style(style.Width(entryWidth), style.Align(style.End), style.Gap(inset))
-	if anchoredPopover {
-		panel.Style(style.PaddingStart(t.RowInset()))
-	} else {
+	if !anchoredPopover {
 		panel.Style(style.Padding(0, t.RowInset()))
 	}
 	if place != nil {

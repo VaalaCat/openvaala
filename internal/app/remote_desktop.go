@@ -78,6 +78,8 @@ type remoteDesktopTab struct {
 	hostVersionMismatch                    ui.Signal[*runtimeprotocol.DesktopHostVersionMismatchParams]
 	hostVersionNoticeDismissed             bool
 	canSetOutputSize, canSetPictureLatency bool
+	canSetColorDepth                       bool
+	colorDepth                             frame.ColorDepth
 	remotePictureSize                      image.Point
 	lastOutputSize                         remoteDesktopOutputSize
 	outputSizeTimer                        func()
@@ -123,10 +125,10 @@ type remoteDesktopTab struct {
 
 func (*remoteDesktopTab) isDesktopTab() {}
 
-// newRemoteDesktopTab 创建执行器的桌面标签；本机 App 打开本机桌面时默认只读。
+// newRemoteDesktopTab 创建默认只读的执行器桌面标签。
 func newRemoteDesktopTab(w *desktopConversation, executorID string) *remoteDesktopTab {
 	tab := &remoteDesktopTab{workspace: w, executorID: executorID}
-	tab.readOnly.Set(w.server.profileID == localServerID && executorID == defs.LocalExecutorID)
+	tab.readOnly.Set(true)
 	return tab
 }
 
@@ -224,7 +226,7 @@ func (d *Desktop) hideRemoteDesktop(tab *remoteDesktopTab) {
 	tab.previewTiles = nil
 	tab.canvasSequence, tab.displayedSequence, tab.nativeTouch = 0, 0, false
 	tab.remotePictureSize, tab.lastOutputSize = image.Point{}, remoteDesktopOutputSize{}
-	tab.canSetOutputSize, tab.canSetPictureLatency = false, false
+	tab.canSetOutputSize, tab.canSetPictureLatency, tab.canSetColorDepth = false, false, false
 	tab.cursor, tab.cursorShapeID, tab.cursorHotspot, tab.pointer = nil, 0, image.Point{}, nil
 	tab.localPointer, tab.touchpadCursor, tab.canvasDirty = nil, nil, false
 	tab.zoom, tab.pan = 1, ui.Point{}
@@ -247,9 +249,15 @@ func (d *Desktop) attachRemoteDesktop(tab *remoteDesktopTab) {
 func (d *Desktop) connectRemoteDesktop(tab *remoteDesktopTab, keepFrame bool) {
 	// 1. 每次接入使用独立上下文，旧接入不能再更新本标签。
 	client, generation, executorID := tab.workspace.server.client, tab.generation, tab.executorID
-	tab.offeredVideo = false
+	tab.offeredVideo, tab.canSetColorDepth = false, false
+	if !tab.colorDepth.Valid() {
+		tab.colorDepth = d.preferences.DesktopColorDepth
+		if !tab.colorDepth.Valid() {
+			tab.colorDepth = frame.ColorDepthOriginal
+		}
+	}
 	clear(tab.previewTiles)
-	encoding, provider := tab.encoding, tab.videoProvider
+	encoding, provider, colorDepth := tab.encoding, tab.videoProvider, tab.colorDepth
 	if provider == nil {
 		provider = newRemoteDesktopVideoDecoder()
 	}
@@ -320,10 +328,11 @@ func (d *Desktop) connectRemoteDesktop(tab *remoteDesktopTab, keepFrame bool) {
 			codecs = []media.Codec{encoding}
 		}
 		// 4. 解码失败时保留画面，只重连一次且不再声明视频。
-		err := d.runRemoteDesktopSession(ctx, client, tab, generation, executorID, provider, codecs, decodeCodecs, keepFrame, permissionTimer)
+		err := d.runRemoteDesktopSession(ctx, client, tab, generation, executorID, provider, codecs, decodeCodecs, &colorDepth, keepFrame, permissionTimer)
 		if errors.Is(err, errRemoteDesktopVideoDecode) && len(codecs) != 0 && ctx.Err() == nil {
 			d.window.Update(func() {
 				if tab.generation == generation {
+					tab.canSetColorDepth = false
 					tab.resolutionPending.Set(false)
 					tab.resolutionOpen.Set(false)
 					tab.sendQueue = nil
@@ -341,7 +350,7 @@ func (d *Desktop) connectRemoteDesktop(tab *remoteDesktopTab, keepFrame bool) {
 					tab.view.Repaint()
 				}
 			})
-			err = d.runRemoteDesktopSession(ctx, client, tab, generation, executorID, provider, nil, decodeCodecs, true, permissionTimer)
+			err = d.runRemoteDesktopSession(ctx, client, tab, generation, executorID, provider, nil, decodeCodecs, &colorDepth, true, permissionTimer)
 		}
 		if err != nil {
 			showFailure(err)
@@ -350,7 +359,7 @@ func (d *Desktop) connectRemoteDesktop(tab *remoteDesktopTab, keepFrame bool) {
 }
 
 // runRemoteDesktopSession 建立一次接入并管理同一条流上的画面和输入。
-func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimeclient.Client, tab *remoteDesktopTab, generation uint64, executorID string, provider video.Provider, codecs, decodeCodecs []media.Codec, keepFrame bool, permissionTimer *time.Timer) error {
+func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimeclient.Client, tab *remoteDesktopTab, generation uint64, executorID string, provider video.Provider, codecs, decodeCodecs []media.Codec, colorDepth *frame.ColorDepth, keepFrame bool, permissionTimer *time.Timer) error {
 	// 1. 建立独立的桌面流，等远端完成握手。
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -368,14 +377,25 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 			session.FeatureCursor | session.FeatureResize | session.FeatureFrameCopy | session.FeatureFrameFill | session.FeatureFrameGradient |
 			session.FeatureHybridVisual | session.FeatureVisualRaster | session.FeatureRegionVisual | session.FeatureRetainedExact |
 			session.FeatureDisplays | session.FeatureDisplayManagement | session.FeatureTouch |
-			session.FeatureOutputSize | session.FeaturePictureLatency,
+			session.FeatureOutputSize | session.FeaturePictureLatency | session.FeatureColorDepth,
 	})
 	if err != nil {
 		return err
 	}
 
-	// 2. 声明本标签的输入队列；输入、操作失败和远端状态各自持续读取。
+	// 2. 请求首帧前应用标签的颜色档位。
 	features := peer.Features()
+	if *colorDepth != frame.ColorDepthOriginal && features.Has(session.FeatureColorDepth) {
+		setup, stopSetup := context.WithTimeout(ctx, 120*time.Second)
+		err := peer.SetColorDepth(setup, *colorDepth)
+		stopSetup()
+		if err != nil {
+			_ = peer.Close()
+			return err
+		}
+	}
+
+	// 3. 声明本标签的输入队列；输入、操作失败和远端状态各自持续读取。
 	queue := &remoteDesktopInputQueue{wake: make(chan struct{}, 1), done: make(chan struct{})}
 	attachControls := func() {
 		if tab.generation == generation {
@@ -390,6 +410,7 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 			tab.canSetPictureLatency = features.Has(session.FeaturePictureLatency)
 			tab.lastOutputSize = remoteDesktopOutputSize{}
 			d.sendRemoteDesktopQuality(tab)
+			tab.canSetColorDepth = features.Has(session.FeatureColorDepth)
 			tab.statusChanged.Notify()
 		}
 	}
@@ -434,6 +455,8 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 			}
 			notice := "desktop.inputRejected"
 			switch input.Kind {
+			case "colorDepth":
+				*colorDepth = input.ColorDepth
 			case "displays":
 				displays, _ = peer.ListDisplays(ctx)
 				// 多屏时只在切换确认后记录选中项。
@@ -565,7 +588,7 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 	})
 	defer func() { cancel(); _ = peer.Close(); tasks.Wait() }()
 
-	// 3. 顺序合成画面；窗口线程收下当前变化后才取下一帧。
+	// 4. 顺序合成画面；窗口线程收下当前变化后才取下一帧。
 	var decoder *session.CodecDecoder
 	if len(codecs) != 0 && peer.VideoCodec() != "" {
 		decoder = &session.CodecDecoder{Provider: provider}
@@ -1227,7 +1250,6 @@ func (d *Desktop) remoteDesktopToolbar(tab *remoteDesktopTab, isCompact bool, na
 		ws := &d.preferences.Workspace
 		moreItems = append(moreItems, kit.MenuItem{Title: d.t("mobile.panels"), Icon: kit.IconPanelRight, OnSelect: func() { ws.ToggleDock(&ws.Right) }}, kit.MenuItem{Separator: true})
 	}
-	moreItems = append(moreItems, kit.MenuItem{Title: readOnlyLabel, Icon: kit.IconEye, OnSelect: toggleReadOnly, State: func() kit.MenuItemState { return kit.MenuItemState{Checked: tab.readOnly.Get()} }})
 	if d.isTouchPlatform() {
 		choices := make([]kit.MenuItem, 0, 2)
 		for _, choice := range []struct {
@@ -1253,7 +1275,12 @@ func (d *Desktop) remoteDesktopToolbar(tab *remoteDesktopTab, isCompact bool, na
 	}}, kit.MenuItem{Rows: sizeMenus}, kit.MenuItem{Title: viewLabel, Icon: kit.IconActivity, Children: viewItems})
 	// 3. 按实际宽度切换入口；弹层信号与标签同寿命。
 	draw := func() {
-		row := ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Justify(s.End), s.Gap(t.Space(1)))
+		row := ui.Row().Style(s.Align(s.Center), s.Justify(s.End), s.Gap(t.Space(1)))
+		if nav != nil {
+			row.Style(s.NoShrink(true))
+		} else {
+			row.Style(s.Grow(1), s.MinWidth(0))
+		}
 		size := row.Size()
 		compact := ui.NewMemo(func() bool {
 			w := size.Get().Width
@@ -1267,9 +1294,13 @@ func (d *Desktop) remoteDesktopToolbar(tab *remoteDesktopTab, isCompact bool, na
 			tab.displayOpen.Set(false)
 		})
 		row.Children(func() {
+			readOnlyButton := kit.IconButtonOpt{Size: kit.IconButtonToolbar, ActiveFunc: tab.readOnly.Get}
+			if !d.isTouchPlatform() {
+				readOnlyButton.ActiveLabel = readOnlyLabel
+			}
+			eye := kit.IconButtonWith(kit.IconEye, readOnlyLabel, readOnlyButton).Checked(&tab.readOnly).OnClick(toggleReadOnly)
+			kit.TooltipWith(eye, kit.TooltipOpt{DynamicText: readOnlyTip})
 			if !isCompact {
-				eye := kit.IconButtonWith(kit.IconEye, readOnlyLabel, kit.IconButtonOpt{Size: kit.IconButtonToolbar, ActiveFunc: tab.readOnly.Get, ActiveLabel: readOnlyLabel}).Checked(&tab.readOnly).Hidden(compact.Get).OnClick(toggleReadOnly)
-				kit.TooltipWith(eye, kit.TooltipOpt{DynamicText: readOnlyTip})
 				display := kit.IconButtonWith(kit.IconMonitor, displayLabel, kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: d.t("desktop.switchDisplay")}).Disabled(disabled).
 					Hidden(func() bool { return compact.Get() || len(tab.displays.Get()) < 2 })
 				kit.MenuButtonWith(display, &tab.displayOpen, displayItems)
@@ -1293,8 +1324,8 @@ func (d *Desktop) remoteDesktopToolbar(tab *remoteDesktopTab, isCompact bool, na
 	}
 	if nav != nil {
 		nav.Center = func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(t.Space(1))).Children(func() {
-				t.TextRole(ui.Text(d.t("desktop.title")).Style(s.SingleLine(true), s.Ellipsis("…"), s.MinWidth(0), s.Shrink(1)), kit.TextNavTitle)
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(t.Space(1))).Children(func() {
+				t.TextRole(ui.Text(d.t("desktop.title")).Style(s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.Basis(0), s.MinWidth(0)), kit.TextNavTitle)
 				draw()
 			})
 		}
@@ -1700,6 +1731,30 @@ func (d *Desktop) remoteDesktopViewMenu(tab *remoteDesktopTab) []kit.MenuItem {
 			for _, option := range []struct{ value, label string }{{"", "desktop.qualityBalanced"}, {"smooth", "desktop.qualitySmooth"}, {"clear", "desktop.qualityClear"}} {
 				rows = append(rows, kit.MenuItem{Title: d.t(option.label), Checked: d.preferences.DesktopQuality == option.value,
 					OnSelect: func() { d.setRemoteDesktopPicturePreference(tab, false, option.value) }})
+			}
+		}
+		if tab.canSetColorDepth {
+			rows = append(rows, kit.MenuItem{Separator: true}, kit.MenuItem{Section: d.t("desktop.color")})
+			for _, option := range []struct {
+				depth frame.ColorDepth
+				label string
+			}{
+				{frame.ColorDepthOriginal, "desktop.colorOriginal"},
+				{frame.ColorDepthRGB565, "desktop.color16"},
+				{frame.ColorDepthOffice, "desktop.colorOffice"},
+				{frame.ColorDepthEconomy, "desktop.colorEconomy"},
+			} {
+				rows = append(rows, kit.MenuItem{Title: d.t(option.label), Checked: tab.colorDepth == option.depth,
+					OnSelect: func() {
+						if tab.sendQueue == nil || !tab.canSetColorDepth || tab.colorDepth == option.depth {
+							return
+						}
+						tab.colorDepth = option.depth
+						tab.sendQueue.enqueue(remoteDesktopInput{Kind: "colorDepth", ColorDepth: option.depth})
+						tab.statusChanged.Notify()
+						d.preferences.DesktopColorDepth = option.depth
+						d.savePreferencesWithToast()
+					}})
 			}
 		}
 		if len(tab.decodeCodecs) == 0 || tab.encoding == "" && !tab.offeredVideo {

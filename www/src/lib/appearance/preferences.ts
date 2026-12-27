@@ -6,6 +6,7 @@ import {
 import { persistentAtom } from "@nanostores/persistent"
 import { atom, onSet } from "nanostores"
 import { getIsMobile } from "../../hooks/use-mobile"
+import type { DesktopColorDepth } from "../../generated/desktop/desktop-viewer"
 
 export type AppearanceMode = "light" | "dark" | "system"
 export type AppearancePreferences = {
@@ -332,6 +333,19 @@ export const $desktopTransferSize = persistentAtom<DesktopTransferSize>(
       return Number.isInteger(percent) && percent >= 20 && percent <= 100
         ? percent
         : "auto"
+    },
+  }
+)
+
+// 新打开的桌面继承本机上次选择；已打开的标签各自保留颜色。
+export const $desktopColorDepth = persistentAtom<DesktopColorDepth>(
+  "openvaala.desktopColorDepth",
+  32,
+  {
+    encode: String,
+    decode: (saved) => {
+      const depth = Number(saved)
+      return depth === 4 || depth === 8 || depth === 16 ? depth : 32
     },
   }
 )

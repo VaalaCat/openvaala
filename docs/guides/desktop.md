@@ -76,7 +76,7 @@ Both interfaces can switch between English and Chinese and between light and dar
 
 In the MyGo native interface, **Desktop** appears in the tab bar **+** menu or tab drawer whenever any executor has a desktop available; if several do, choose one from the submenu without changing the conversation’s work location. On Android, this entry is available only when connected to a remote runtime server, not the app's built-in local server. You can watch the screen, click, drag, scroll, type and send key combinations. Clipboard sync and resolution changes depend on the desktop source. See [local, SSH, and VNC setup](computer-use.md#desktop-panel) and [troubleshooting](computer-use.md#desktop-troubleshooting).
 
-In either panel, turn on **Read-only** in the toolbar to watch without sending mouse or keyboard input. In a narrow desktop or browser panel, find it in the toolbar's **⋯** menu instead. Turn it off to take control. This does not stop the Agent from working. In WebView, see [Web UI](web.md).
+New remote desktop tabs open in **Read-only** mode in both the native and web interfaces. Turn it off in the toolbar to take control. The tab keeps your choice when you switch away or reconnect; closing it and opening a new one starts in read-only mode again. The native toolbar keeps the **Read-only** button in narrow panels and on touch screens. The browser panel still lets you turn on **Read-only** manually; when narrow, find it in the toolbar's **⋯** menu. Read-only mode does not stop the Agent from working. In WebView, see [Web UI](web.md).
 
 ## Platform notes
 

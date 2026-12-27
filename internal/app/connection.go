@@ -63,7 +63,7 @@ func (d *Desktop) updateServerConnections() {
 	if replaceForeground {
 		d.readingSequence = max(d.readingSequence, d.getSelectedReadingTarget().Request) + 1
 		seq = d.readingSequence
-		d.cancelOpeningConversation()
+		d.cancelOpeningConversation(true)
 	}
 	for id, server := range d.serverConnections {
 		if !keep[id] {
@@ -506,7 +506,7 @@ func (d *Desktop) switchServer(serverID string) {
 func (d *Desktop) forceSwitchServer(profileID string) {
 	// 1. 档案菜单显式切换服务器，未指定阅读目标。
 	if d.opening != nil && d.opening.tab.workspace.server.profileID != profileID {
-		d.cancelOpeningConversation()
+		d.cancelOpeningConversation(true)
 	}
 	d.setServerProfile(profileID)
 	d.updateServerConnections()

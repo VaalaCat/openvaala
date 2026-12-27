@@ -7,11 +7,11 @@ require (
 	charm.land/bubbletea/v2 v2.1.0
 	charm.land/glamour/v2 v2.0.1
 	charm.land/lipgloss/v2 v2.0.6
-	github.com/VaalaCat/go-desktop v0.2.1
-	github.com/VaalaCat/go-desktop/codec/video/hwcodec v0.2.1
+	github.com/VaalaCat/go-desktop v0.2.2
+	github.com/VaalaCat/go-desktop/codec/video/hwcodec v0.2.2
 	github.com/VaalaCat/llmkit v0.0.2
 	github.com/VaalaCat/mygo v1.0.0-beta.15.vaala.1
-	github.com/VaalaCat/mygo-kit v0.0.0-20261227060319-67a8262a7082
+	github.com/VaalaCat/mygo-kit v0.0.0-20261227174957-f3634f0cbcac
 	github.com/bmatcuk/doublestar/v4 v4.10.4
 	github.com/charmbracelet/colorprofile v0.4.3
 	github.com/charmbracelet/x/ansi v0.12.2
@@ -72,7 +72,7 @@ require (
 	github.com/JohannesKaufmann/dom v0.3.1 // indirect
 	github.com/JohannesKaufmann/html-to-markdown/v2 v2.5.2 // indirect
 	github.com/ProtonMail/go-crypto v1.4.1 // indirect
-	github.com/VaalaCat/go-desktop/codec/h264/hwcodec v0.2.1 // indirect
+	github.com/VaalaCat/go-desktop/codec/h264/hwcodec v0.2.2 // indirect
 	github.com/aiwaki/makc v0.4.0 // indirect
 	github.com/alecthomas/chroma/v2 v2.14.0 // indirect
 	github.com/atotto/clipboard v0.1.4 // indirect

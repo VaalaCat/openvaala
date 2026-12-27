@@ -21,6 +21,8 @@ import (
 	"image/draw"
 	"image/png"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -1061,12 +1063,38 @@ type draftSubmissionClient struct {
 	sidebarInvalidationClient
 	creates, uploads int
 	inputs           []runtimeclient.SubmitInputRequest
+	createStarted    chan struct{}
+	createResult     chan error
+	submitResult     *error
 }
 
-func (c *draftSubmissionClient) CreateConversation(context.Context, *runtimeclient.CreateConversationRequest) (defs.Conversation, error) {
+func (c *draftSubmissionClient) CreateConversation(ctx context.Context, _ *runtimeclient.CreateConversationRequest) (defs.Conversation, error) {
 	c.creates++
-	return defs.Conversation{ID: "conversation", RootSessionID: "root"}, nil
+	if c.createResult != nil {
+		select {
+		case c.createStarted <- struct{}{}:
+		case <-ctx.Done():
+			return defs.Conversation{}, ctx.Err()
+		}
+		select {
+		case err := <-c.createResult:
+			if err != nil {
+				return defs.Conversation{}, err
+			}
+		case <-ctx.Done():
+			return defs.Conversation{}, ctx.Err()
+		}
+	}
+	return defs.Conversation{ID: "conversation", RootSessionID: "root", Title: "Created conversation"}, nil
 }
+
+func (*draftSubmissionClient) ListModels(context.Context, *runtime.ListModelsRequest) (runtime.ModelList, error) {
+	return runtime.ModelList{}, nil
+}
+func (*draftSubmissionClient) OpenConversationSession(_ context.Context, req *runtimeclient.OpenConversationRequest) (defs.Conversation, error) {
+	return defs.Conversation{ID: req.ConversationID, RootSessionID: req.SessionID}, nil
+}
+func (*draftSubmissionClient) CloseConversation(context.Context) error { return nil }
 
 func (c *draftSubmissionClient) UploadAttachmentChunk(_ context.Context, params *runtimeprotocol.UploadAttachmentChunkParams) (runtimeprotocol.UploadAttachmentChunkResult, error) {
 	c.uploads++
@@ -1075,6 +1103,9 @@ func (c *draftSubmissionClient) UploadAttachmentChunk(_ context.Context, params 
 
 func (c *draftSubmissionClient) SubmitInput(_ context.Context, request *runtimeclient.SubmitInputRequest) (defs.ItemID, error) {
 	c.inputs = append(c.inputs, *request)
+	if c.submitResult != nil {
+		return "accepted", *c.submitResult
+	}
 	if len(c.inputs) == 1 {
 		return "", runtimeclient.ErrConnectionLost
 	}
@@ -1087,14 +1118,23 @@ func TestComposerDraftRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name                                        string
 		first, editBeforeFailure, editBeforeSuccess bool
+		returnBeforeCreate                          bool
+		createError, submitError                    error
 	}{
 		{name: "first input with staged file", first: true},
 		{name: "existing conversation"},
 		{name: "edit while creating", first: true, editBeforeFailure: true},
 		{name: "edit before error", editBeforeFailure: true},
 		{name: "append before success", editBeforeSuccess: true},
+		{name: "return to new page before create then submit succeeds", returnBeforeCreate: true},
+		{name: "return to new page before create then submit fails", returnBeforeCreate: true, submitError: runtimeclient.ErrConnectionLost},
+		{name: "return to new page before create then create fails", returnBeforeCreate: true, createError: runtimeclient.ErrConnectionLost},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.returnBeforeCreate {
+				testDraftReturnBeforeCreate(t, tc.createError, tc.submitError)
+				return
+			}
 			// 1. 发送原稿，在 UI 收到失败回执前编辑或离开新建页。
 			d := testDesktop()
 			window := &testUpdateWindow{updates: make(chan func(), 16)}
@@ -1176,6 +1216,216 @@ func TestComposerDraftRetry(t *testing.T) {
 			d.tasks.Wait()
 			if len(client.inputs) != 3 || client.inputs[2].InputID == "" || client.inputs[2].InputID == retry.InputID {
 				t.Fatalf("new submission: %+v", client.inputs)
+			}
+		})
+	}
+}
+
+// testDraftReturnBeforeCreate 模拟首次创建还在等待时离开新建页再回来。
+func testDraftReturnBeforeCreate(t *testing.T, createError, submitError error) {
+	d := testDesktop()
+	d.ctx = t.Context()
+	d.preferences.Language = "en"
+	window := &testUpdateWindow{updates: make(chan func(), 32)}
+	client := &draftSubmissionClient{createStarted: make(chan struct{}, 4), createResult: make(chan error, 4), submitResult: &submitError}
+	d.window, d.client = window, client
+	view := ui.NewTester(d.view, 1100, 660)
+	defer view.Close()
+	const text = "First unsent message"
+	field, send, sending := d.t("message"), d.t("send"), d.t("sending")
+	failure := d.t("result.not.confirmed.check.the.latest.conversation.before.sending.again")
+	check := func(value, action string, disabled, failed bool) {
+		t.Helper()
+		editor, _ := view.AccessByRole(ui.RoleTextField, field)
+		button, ok := view.AccessByRole(ui.RoleButton, action)
+		if editor.Value != value || !ok || button.Disabled != disabled || view.HasText(failure) != failed {
+			t.Errorf("editor=%q; %q exists=%v disabled=%v, texts=%q", editor.Value, action, ok, button.Disabled, view.Texts())
+		}
+	}
+	if err := view.Focus(field); err != nil {
+		t.Fatal(err)
+	}
+	view.Type(text)
+	view.Key(0, ui.KeyEnter)
+	select {
+	case <-client.createStarted:
+	case <-time.After(time.Second):
+		t.Fatal("create did not start")
+	}
+	draft := d.workspace.getRootSessionTab().composer.draft
+	d.displayConversation(newDesktopConversation(readingTarget{server: d.serverConnection, ConversationID: "other", Request: 1}, defs.Conversation{Title: "Other conversation"}), d.serverConnection)
+	view.Frame()
+	d.openConversation("", "")
+	view.Frame()
+	check(text, sending, true, false)
+	view.Key(0, ui.KeyEnter)
+	// 多放行一条以便错误实现若发出重复请求也能退出并报告次数。
+	client.createResult <- createError
+	client.createResult <- createError
+	d.tasks.Wait()
+	window.dispatch()
+	view.Advance(time.Second)
+	wantSubmits := 1
+	if createError != nil {
+		wantSubmits = 0
+		check(text, send, false, true)
+		if d.workspace.getRootSessionTab().composer.draft != draft || d.parkedDrafts[draftKey{d.serverID, "conversation"}] != nil {
+			t.Error("failed create moved the original draft")
+		}
+	} else {
+		check("", send, true, false)
+		if d.workspace.record.ID != "" || d.getSelectedReadingTarget().ConversationID != "" || d.workspace.getRootSessionTab().composer.draft == draft {
+			t.Error("creation reclaimed the route or left its draft on the new page")
+		}
+		if err := view.Focus(field); err != nil {
+			t.Fatal(err)
+		}
+		view.Key(0, ui.KeyEnter)
+		d.tasks.Wait()
+		window.dispatch()
+		destination := newDesktopConversation(readingTarget{server: d.serverConnection, ConversationID: "conversation", SessionID: "root"}, defs.Conversation{Title: "Created conversation", RootSessionID: "root"})
+		destination.getRootSessionTab().readingReady = true
+		d.displayConversation(destination, d.serverConnection)
+		view.Frame()
+		value := ""
+		if submitError != nil {
+			value = text
+		}
+		check(value, send, submitError == nil, submitError != nil)
+		if destination.getRootSessionTab().composer.draft != draft || d.parkedDrafts[draftKey{ServerID: d.serverID}] == draft || d.parkedDrafts[draftKey{d.serverID, "conversation"}] == draft {
+			t.Error("the created conversation does not exclusively hold the original draft")
+		}
+	}
+	if client.creates != 1 || len(client.inputs) != wantSubmits || wantSubmits == 1 && client.inputs[0].ConversationID != "conversation" {
+		t.Fatalf("creates=%d, submits=%+v", client.creates, client.inputs)
+	}
+}
+
+// composerOpeningClient 记录输入框所请求的附件、技能和停止操作。
+type composerOpeningClient struct {
+	draftSubmissionClient
+	requests chan string
+}
+
+func (c *composerOpeningClient) UploadAttachmentChunk(_ context.Context, req *runtimeprotocol.UploadAttachmentChunkParams) (runtimeprotocol.UploadAttachmentChunkResult, error) {
+	c.requests <- "attachment:" + string(req.ConversationID)
+	return runtimeprotocol.UploadAttachmentChunkResult{Attachment: &defs.FileRef{Name: req.FileName, Path: "/uploaded"}}, nil
+}
+
+func (c *composerOpeningClient) GetSkills(_ context.Context, req *runtimeclient.GetSkillsRequest) ([]skill.SkillInfo, error) {
+	c.requests <- "skills:" + string(req.ConversationID)
+	return []skill.SkillInfo{{Name: "verify"}}, nil
+}
+
+func (c *composerOpeningClient) InterruptTurn(_ context.Context, id defs.ConversationID) (defs.TurnID, error) {
+	c.requests <- "stop:" + string(id)
+	return "running", nil
+}
+
+// TestOpeningComposerOnlyEditsText 检查首屏等待时只编辑文字，就绪后操作只发往新目标。
+func TestOpeningComposerOnlyEditsText(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		name        string
+		crossServer bool
+	}{{"same server", false}, {"another server", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			d.ctx = t.Context()
+			d.preferences.Language = "en"
+			clientA := &composerOpeningClient{requests: make(chan string, 16)}
+			clientB := &composerOpeningClient{requests: make(chan string, 16)}
+			serverA := d.serverConnection
+			serverA.client = clientA
+			serverB, targetClient := serverA, clientA
+			if tc.crossServer {
+				serverB = &serverConnection{profileID: "other", serverID: "other-server", connectionState: runtimeclient.ConnectionConnected, client: clientB}
+				targetClient = clientB
+			}
+			window := &testUpdateWindow{updates: make(chan func(), 32)}
+			d.window = window
+			view := ui.NewTester(d.view, 1100, 660)
+			defer view.Close()
+			const id = "target"
+			d.beginConversationReading(serverB, id, "root", defs.Conversation{ID: id, RootSessionID: "root", Title: "Target conversation"})
+			tab := d.opening.tab
+			tab.workspace.sessionInfos = []runtime.SessionRuntimeInfo{{Session: defs.Session{ID: "root", AgentName: "default"}, ActiveTurnID: "running"}}
+			view.Frame()
+			field, add := d.t("message"), d.t("add.files")
+			editor, present := view.AccessByRole(ui.RoleTextField, field)
+			attach, hasAttach := view.AccessByRole(ui.RoleButton, add)
+			send, hasSend := view.AccessByRole(ui.RoleButton, d.t("send"))
+			if !present || !hasAttach || !attach.Disabled || !hasSend || !send.Disabled || view.HasText(d.t("stop")) {
+				t.Errorf("waiting state should offer only text editing: %q", view.Texts())
+			}
+			path := filepath.Join(t.TempDir(), "attachment.txt")
+			if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if view.DragFiles(editor.Bounds.Center()) {
+				t.Error("waiting editor accepted the drag")
+			}
+			view.DragFilesOut()
+			if view.DropFiles(editor.Bounds.Center(), path) {
+				t.Error("waiting editor accepted the attachment")
+			}
+			if err := view.Focus(field); err != nil {
+				t.Fatal(err)
+			}
+			view.Key(0, ui.KeyEscape)
+			view.SetClipboard("/ve")
+			view.Command("paste")
+			if got, _ := view.AccessByRole(ui.RoleTextField, field); got.Value != "/ve" {
+				t.Errorf("plain paste = %q", got.Value)
+			}
+			if view.HasText("/verify") {
+				t.Error("opening editor displayed skill candidates")
+			}
+			for _, client := range []*composerOpeningClient{clientA, clientB} {
+				select {
+				case got := <-client.requests:
+					t.Errorf("waiting editor sent %s", got)
+				default:
+				}
+			}
+			// 模拟首屏可显示且服务器已经交接，保持同一个输入框。
+			d.displayConversation(tab.workspace, serverB)
+			d.serverConnection, d.opening, tab.readingReady = serverB, nil, true
+			d.navigationChanged.Notify()
+			tab.optionsChanged.Notify()
+			view.Frame()
+			if got, _ := view.AccessByRole(ui.RoleTextField, field); got.Value != "/ve" || got.ID != editor.ID {
+				t.Errorf("editor not preserved at handover: %+v", got)
+			}
+			if got, _ := view.AccessByRole(ui.RoleButton, add); got.Disabled || got.Bounds != attach.Bounds {
+				t.Errorf("attachment button did not resume in place: %v -> %v", attach.Bounds, got.Bounds)
+			}
+			want := map[string]bool{"attachment:target": true, "skills:target": true, "stop:target": true}
+			if err := view.Focus(field); err != nil {
+				t.Fatal(err)
+			}
+			view.Type("r")
+			view.Key(ui.Cmd, ui.KeyA)
+			view.Key(0, ui.KeyBackspace)
+			view.Key(0, ui.KeyEscape)
+			if !view.DropFiles(editor.Bounds.Center(), path) {
+				t.Fatal("ready editor did not accept the attachment")
+			}
+			for range len(want) {
+				select {
+				case got := <-targetClient.requests:
+					delete(want, got)
+				case <-time.After(time.Second):
+					t.Fatalf("missing target requests: %v", want)
+				}
+			}
+			if len(want) != 0 {
+				t.Errorf("missing target requests: %v", want)
+			}
+			d.tasks.Wait()
+			window.dispatch()
+			if tc.crossServer && len(clientA.requests) != 0 {
+				t.Fatal("previous server received an operation after handover")
 			}
 		})
 	}

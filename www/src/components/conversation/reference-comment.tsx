@@ -29,8 +29,11 @@ export function ReferenceComment({
 }) {
   const { t } = useTranslation()
   const input = useRef<HTMLTextAreaElement>(null)
+  const focusOnMount = useRef(!!onConfirm)
   useLayoutEffect(() => {
-    if (input.current) fitComment(input.current)
+    if (!input.current) return
+    fitComment(input.current)
+    if (focusOnMount.current) input.current.focus({ preventScroll: true })
   }, [])
   return (
     <ReferenceActions
@@ -52,10 +55,9 @@ export function ReferenceComment({
     >
       <textarea
         ref={input}
-        autoFocus={!!onConfirm}
         defaultValue={comment}
         rows={1}
-        className="max-h-[4lh] min-w-0 flex-1 resize-none self-center overflow-y-auto bg-transparent px-1 py-0 text-ui outline-none"
+        className="max-h-[4lh] min-w-0 flex-1 resize-none self-center overflow-y-auto bg-transparent p-0 text-ui outline-none"
         onInput={(e) => {
           const field = e.currentTarget
           fitComment(field)
@@ -97,7 +99,7 @@ export function ReferenceActions({
       role="group"
       aria-label={label}
       className={cn(
-        "flex min-h-8 items-end rounded-none border bg-popover p-1 text-popover-foreground",
+        "flex min-h-8 items-end rounded-none border bg-popover px-2 py-1 text-popover-foreground",
         className
       )}
     >

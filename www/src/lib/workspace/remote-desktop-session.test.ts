@@ -405,12 +405,22 @@ test("desktop reports an asynchronous start failure once", async (t) => {
 test("desktop reuses the Viewer when hidden but replaces it on retry", async (t) => {
   const h = await createSession(t)
   await h.connect()
+  assert.equal(h.session.$readOnly.get(), true)
+  assert.equal(h.viewer.state.inputEnabled, false)
+  h.session.send({ kind: "key", key: "x", down: true })
+  assert.equal(h.viewer.calls.some(([kind]) => kind === "key"), false)
+  h.session.$readOnly.set(false)
+  h.session.send({ kind: "key", key: "x", down: true })
+  assert.deepEqual(h.viewer.calls.at(-1), ["key", "x", true])
   h.session.setVisible(false)
   h.session.setVisible(true)
+  await h.connect(2)
+  assert.equal(h.viewer.state.inputEnabled, true)
   assert.equal(h.viewers.length, 1)
   assert.equal(h.viewer.starts.length, 2)
   h.session.reconnect()
   await Promise.resolve()
+  assert.equal(h.session.$readOnly.get(), false)
   assert.equal(h.viewer.destroyed, true)
   assert.equal(h.viewers.length, 2)
 })
@@ -419,6 +429,7 @@ for (const action of ["paste", "display", "release"] as const) {
   test(`desktop Viewer input: ${action}`, async (t) => {
     const h = await createSession(t)
     await h.connect()
+    h.session.$readOnly.set(false)
     h.viewer.calls.length = 0
     if (action === "paste") {
       const input = { kind: "paste", text: "你好", key: "v" } as const
@@ -477,6 +488,7 @@ for (const interruptedBy of ["tab hidden", "Ctrl released"] as const) {
   test(`desktop discards a pending paste when ${interruptedBy}`, async (t) => {
     const h = await createSession(t)
     await h.connect()
+    h.session.$readOnly.set(false)
     h.session.setFocused(true)
     h.session.send({ kind: "key", key: "Control", down: true })
     let finishReading: ((text: string) => void) | undefined

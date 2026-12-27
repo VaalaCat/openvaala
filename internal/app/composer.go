@@ -25,6 +25,9 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
+
+	"github.com/VaalaCat/openvaala/pkg/runtime"
 )
 
 // getDraft 取得主输入区的草稿，首次编辑时创建。
@@ -39,41 +42,53 @@ func (c *sessionComposer) getDraft() *conversationDraft {
 // composerView 编辑完整 Content 草稿，保留材料、图片及异步提交归属。
 func (d *Desktop) composerView(tab *sessionTab, availableHeight func() float32) {
 	// 1. 草稿按服务器和对话只保存一份，文本是本次构建的临时编辑值。
-	key := draftKey{cmp.Or(d.serverID, d.profileID), tab.workspace.record.ID}
-	draft := tab.composer.getDraft()
-	t := kit.GetTheme()
-	// 2. 输入卡只持有视图，附件和补全写入同一份草稿。
-	kit.Composer(kit.ComposerOpt{
-		Recessed: tab.workspace.referenceOpen.Get,
-		Pending: func(_, _ float32, _ s.Color) {
-			d.pendingInputsView(tab)
-		},
-		OnFileDrop: func(files []string) {
-			executorID, _ := d.getWorkLocationExecutor()
-			d.addDraftFiles(key, draft, executorID, files)
-			draft.draftChanged.Notify()
-		},
-		Content: func(composer, content ui.Element) {
-			text := draftText(draft.Content)
-			d.attachmentsView(tab, draft)
-			input := d.composerInput(tab, key, draft, &text)
-			completionAnchor := kit.ComposerInput(composer, content, input, availableHeight)
-			d.slashCompletionView(tab, completionAnchor, input, draft)
-			ui.Dynamic(func() {
-				draft.draftChanged.Get()
-				if draft.Error != "" {
-					ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(t.Space(2)), s.Padding(0, t.Space(1))).Children(func() {
-						kit.FieldMessage(kit.MessageError, draft.Error).Style(s.Width(s.Fill), s.MinWidth(0))
-						if draft.NeedsProvider {
-							kit.PrimaryButton(d.t("onboarding.add")).Style(s.AlignSelf(s.Start), s.MaxWidth(s.Fill)).OnClick(func() {
-								d.openProviderOnboarding()
-							})
-						}
-					})
-				}
-			})
-			d.composerToolbar(tab, composer, key, draft)
-		},
+	server := cmp.Or(tab.workspace.server, d.serverConnection)
+	key := draftKey{cmp.Or(server.serverID, server.profileID), tab.workspace.record.ID}
+	if tab.composer.draft == nil {
+		tab.composer.draft = d.parkedDrafts[key]
+		delete(d.parkedDrafts, key)
+	}
+	// 新建页草稿创建后迁出；只在草稿对象更换时重绑视图。
+	ui.DynamicOn(func() *conversationDraft {
+		draft := tab.composer.getDraft()
+		draft.draftChanged.Get()
+		return draft
+	}, func(draft *conversationDraft) {
+		t := kit.GetTheme()
+		// 2. 输入卡只持有视图，附件和补全写入同一份草稿。
+		kit.Composer(kit.ComposerOpt{
+			Recessed:         tab.workspace.referenceOpen.Get,
+			FileDropDisabled: func() bool { return !d.canUseComposerActions(tab) },
+			Pending: func(_, _ float32, _ s.Color) {
+				d.pendingInputsView(tab)
+			},
+			OnFileDrop: func(files []string) {
+				executorID, _ := d.getWorkLocationExecutor()
+				d.addDraftFiles(key, draft, executorID, files)
+				draft.draftChanged.Notify()
+			},
+			Content: func(composer, content ui.Element) {
+				text := draftText(draft.Content)
+				d.attachmentsView(tab, draft)
+				input := d.composerInput(tab, key, draft, &text)
+				completionAnchor := kit.ComposerInput(composer, content, input, availableHeight)
+				d.slashCompletionView(tab, completionAnchor, input, draft)
+				ui.Dynamic(func() {
+					draft.draftChanged.Get()
+					if draft.Error != "" {
+						ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(t.Space(2)), s.Padding(0, t.Space(1))).Children(func() {
+							kit.FieldMessage(kit.MessageError, draft.Error).Style(s.Width(s.Fill), s.MinWidth(0))
+							if draft.NeedsProvider {
+								kit.PrimaryButton(d.t("onboarding.add")).Style(s.AlignSelf(s.Start), s.MaxWidth(s.Fill)).OnClick(func() {
+									d.openProviderOnboarding()
+								})
+							}
+						})
+					}
+				})
+				d.composerToolbar(tab, composer, key, draft)
+			},
+		})
 	})
 }
 
@@ -156,6 +171,12 @@ func (d *Desktop) composerInput(tab *sessionTab, key draftKey, draft *conversati
 	value := ui.NewSignal(*text)
 	input := kit.TextAreaWith(value, kit.InputOpt{Role: kit.InputRoleEmbedded, Placeholder: d.t("message.skill")})
 	input.Key("composer-text").Label(d.t("message")).Ref(&tab.composer.composerHandle)
+	tab.composer.composerSelection = input.TextSelection
+	tab.composer.composerClock = ui.Current().Now
+	if selection := draft.resumeSelection; selection != nil {
+		draft.resumeSelection = nil
+		input.SetTextSelection(selection[0], selection[1])
+	}
 	if tab.composer.focusOnMount {
 		tab.composer.focusOnMount = false
 		input.AutoFocus()
@@ -174,6 +195,9 @@ func (d *Desktop) composerInput(tab *sessionTab, key draftKey, draft *conversati
 		}
 	})
 	input.OnPaste(func(_ string) bool {
+		if !d.canUseComposerActions(tab) {
+			return false
+		}
 		defer draft.draftChanged.Notify()
 		if files, _ := mygo.Clipboard.ReadFiles(); len(files) > 0 {
 			executorID, _ := d.getWorkLocationExecutor()
@@ -217,7 +241,7 @@ func (d *Desktop) composerInput(tab *sessionTab, key draftKey, draft *conversati
 			d.submitDraft(tab, key, session.SessionInputModeNormal)
 			return true
 		// 2. 有运行中的 Turn 且输入框为空时，Escape 停止它。
-		case k.Key == ui.KeyEscape && k.Mods == 0 && tab.getSessionInfo().ActiveTurnID != "" && !isContentPresent(draft.Content):
+		case k.Key == ui.KeyEscape && k.Mods == 0 && d.canUseComposerActions(tab) && tab.getSessionInfo().ActiveTurnID != "" && !isContentPresent(draft.Content):
 			d.interruptTurn(key.ConversationID)
 			return true
 		// 3. 输入框为空或内容还是上次取回的原样时，Up 取回更早的一条自己发的消息。
@@ -252,6 +276,10 @@ func (d *Desktop) slashCompletionView(tab *sessionTab, anchor ui.Element, input 
 	// 1. 只在输入框有焦点且光标所在的词以 / 开头时打开，同一来源的技能只请求一次。
 	var matches []skill.SkillInfo
 	kit.CompletionMenu(anchor, input, func() kit.CompletionOpt {
+		if !d.canUseComposerActions(tab) {
+			matches = nil
+			return kit.CompletionOpt{}
+		}
 		draft.draftChanged.Get()
 		tab.optionsChanged.Get()
 		tab.activeTurnChanged.Get()
@@ -301,6 +329,9 @@ func (d *Desktop) slashCompletionView(tab *sessionTab, anchor ui.Element, input 
 		// 3. 选中的技能替换光标所在的词，下一帧把光标放到补全后的空格后。
 		return opt
 	}, func(selected int) {
+		if !d.canUseComposerActions(tab) {
+			return
+		}
 		text := draftText(draft.Content)
 		if selected < 0 || selected >= len(matches) {
 			return
@@ -315,13 +346,14 @@ func (d *Desktop) slashCompletionView(tab *sessionTab, anchor ui.Element, input 
 
 // composerToolbar 绘制输入区底部：添加附件在左，会话控件、排队和发送（或停止）在右。
 func (d *Desktop) composerToolbar(tab *sessionTab, composer ui.Element, key draftKey, draft *conversationDraft) {
+	tab.composer.composerClock = ui.Current().Now
 	sheet := ui.NewSignal(false)
 	// 组件形态选择：触控面板独立于会随通知重绘的触发器。
 	if d.isTouchPlatform() {
 		kit.BottomSheet(sheet, d.t("model"), func() { d.modelOptionsContent(tab, sheet) })
 	}
 	kit.ComposerToolbar(func() {
-		add := kit.IconButtonTip(kit.IconPlus, d.t("add.files"))
+		add := kit.IconButtonTip(kit.IconPlus, d.t("add.files")).Disabled(func() bool { return !d.canUseComposerActions(tab) })
 		add.OnClick(func() {
 			d.chooseFiles(key, draft)
 		})
@@ -366,7 +398,7 @@ func (d *Desktop) composerToolbar(tab *sessionTab, composer ui.Element, key draf
 			CanSubmit:  canSubmit.Get,
 			CanStop: func() bool {
 				d.connectionChanged.Get()
-				return d.connectionState == runtimeclient.ConnectionConnected
+				return d.connectionState == runtimeclient.ConnectionConnected && d.canUseComposerActions(tab)
 			},
 			Primary: func() kit.ComposerPrimaryAction {
 				draft.draftChanged.Get()
@@ -374,14 +406,14 @@ func (d *Desktop) composerToolbar(tab *sessionTab, composer ui.Element, key draf
 				tab.activeTurnChanged.Get()
 				action := kit.ComposerPrimaryAction{Label: d.t("send"), Hint: fmt.Sprintf(d.t("send.hint"), "Enter")}
 				switch {
+				case draft.Pending:
+					action = kit.ComposerPrimaryAction{Label: d.t("sending"), Hint: d.t("sending"), Sending: true}
+				case !d.canUseComposerActions(tab):
+					action.Hint = d.t("loading.history")
 				case running.Get() && !isContentPresent(draft.Content):
 					action = kit.ComposerPrimaryAction{Label: d.t("stop"), Hint: fmt.Sprintf(d.t("stop.hint"), "Esc"), Stopping: true}
-				case draft.Pending:
-					action.Label = d.t("sending")
-					action.Hint = action.Label
-				case !d.isDraftTargetReady(tab, key):
-					action.Hint = d.t("loading.history")
 				}
+				action.SendStarted, action.SendAcknowledged = draft.sendStarted, draft.sendAcknowledged
 				if d.connectionState != runtimeclient.ConnectionConnected {
 					action.Hint = d.t("connecting")
 				}
@@ -405,13 +437,17 @@ func (d *Desktop) composerToolbar(tab *sessionTab, composer ui.Element, key draf
 	})
 }
 
+// canUseComposerActions 当前输入区的服务器操作是否可用？首屏打开及服务器交接期间只编辑文字。
+func (d *Desktop) canUseComposerActions(tab *sessionTab) bool {
+	d.navigationChanged.Get()
+	return tab.workspace == d.workspace && tab.workspace.server == d.serverConnection && d.getVisibleConversationOpening() == nil &&
+		(d.opening == nil || d.opening.tab.workspace.server != d.serverConnection)
+}
+
 // isDraftTargetReady 草稿能否发往新对话或已订阅的会话？外部历史恢复期间输入照常入队。
 func (d *Desktop) isDraftTargetReady(tab *sessionTab, key draftKey) bool {
-	// 1. 只向仍显示输入框的工作台发消息。
-	if tab.workspace != d.workspace || d.getVisibleConversationOpening() != nil {
-		return false
-	}
-	return (d.opening == nil || d.opening.tab.workspace.server != d.serverConnection) && key.ConversationID == tab.workspace.record.ID && (key.ConversationID == "" || tab.readingReady || tab.historyRestoring)
+	return d.canUseComposerActions(tab) && key.ConversationID == tab.workspace.record.ID &&
+		(key.ConversationID == "" || tab.readingReady || tab.historyRestoring)
 }
 
 // submitDraft 提交原草稿快照，成功只移除实际发送部分。
@@ -437,7 +473,12 @@ func (d *Desktop) submitDraft(tab *sessionTab, key draftKey, mode session.Sessio
 		draft.Error = ""
 		return
 	}
+	clock := tab.composer.composerClock
+	if clock == nil {
+		clock = time.Now
+	}
 	draft.Pending = true
+	draft.sendStarted, draft.sendAcknowledged = clock(), time.Time{}
 	queued := tab.getRunningTurnID() != ""
 	draft.Error, draft.NeedsProvider = "", false
 	if draft.InputID == "" {
@@ -502,11 +543,32 @@ func (d *Desktop) submitDraft(tab *sessionTab, key draftKey, mode session.Sessio
 					if tab.composer.draft == draft {
 						tab.composer.draft = nil
 					}
+					if d.workspace.record.ID == "" {
+						composer := d.workspace.getRootSessionTab().composer
+						if composer.draft == draft {
+							composer.draft = nil
+							composer.focusOnMount = composer.composerHandle.Focused()
+						}
+					}
 					if d.parkedDrafts[key] == draft {
 						delete(d.parkedDrafts, key)
 					}
 					if d.serverConnection == server && d.getSelectedReadingTarget().Request == requestID {
+						focused := tab.composer.composerHandle.Focused()
+						if tab.composer.composerHandle.Valid() {
+							start, end := tab.composer.composerSelection()
+							draft.resumeSelection = &[2]int{start, end}
+						}
 						d.openConversation(created.ID, created.RootSessionID, created)
+						opened := d.opening.tab
+						record := defs.Session{ID: created.RootSessionID, ConversationID: created.ID, AgentName: create.AgentName, Model: create.Model}
+						if agent := d.getExternalAgent(tab); agent != nil {
+							record.External = &defs.ExternalSession{AgentType: agent.Type}
+							opened.externalOptions = tab.externalOptions
+						}
+						opened.workspace.sessionInfos = []runtime.SessionRuntimeInfo{{Session: record}}
+						opened.models, opened.modelsLoaded = tab.models, tab.modelsLoaded
+						opened.composer.focusOnMount = focused
 					}
 				})
 			}
@@ -549,6 +611,7 @@ func (d *Desktop) submitDraft(tab *sessionTab, key draftKey, mode session.Sessio
 				return
 			}
 			draft.Pending = false
+			draft.sendAcknowledged = clock()
 			if err != nil {
 				draft.Error, draft.NeedsProvider = d.getErrorMessage(err), isNoModelError(err)
 				if resolveFailed {

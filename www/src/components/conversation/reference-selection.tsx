@@ -239,6 +239,36 @@ export function ReferenceSelection({
       const { width, height } = el.getBoundingClientRect()
       const { x, y, touch } = offer.point
       const gap = touch ? 24 : 8
+      // 选区所在段落或列表项决定文字起点，面板只在可用空间内向外留白。
+      if (editing && !editor) {
+        const range = offer.ranges[0]
+        const node = range?.startContainer
+        const paragraph = (
+          node instanceof Element ? node : node?.parentElement
+        )?.closest("p, li, pre, blockquote, h1, h2, h3, h4, h5, h6")
+        const selected = range?.getBoundingClientRect()
+        const textStart = paragraph?.getBoundingClientRect().left ?? bounds.left
+        const inputLeft = el
+          .querySelector("textarea")
+          ?.getBoundingClientRect().left
+        const inset =
+          inputLeft === undefined
+            ? 0
+            : inputLeft - el.getBoundingClientRect().left
+        const safeStart = getIsMobile()
+          ? Math.max(left, clip?.left ?? left)
+          : left + gap
+        const panelStart =
+          textStart - inset >= safeStart ? textStart - inset : textStart
+        const above = (selected?.top ?? y) - gap - height
+        const below = (selected?.bottom ?? y) + gap
+        const topEdge = above >= top + gap ? above : below
+        el.style.left =
+          Math.max(safeStart, Math.min(panelStart, end - width)) + "px"
+        el.style.top =
+          Math.max(top + gap, Math.min(topEdge, bottom - gap - height)) + "px"
+        return
+      }
       const leftEdge = editing
         ? x
         : x + 8 + width <= end
