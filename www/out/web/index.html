@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN" data-page-role="runtime">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <link rel="manifest" href="/web/v1/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/web/v1/icons/apple-touch-icon.png" />
+    <meta name="theme-color" content="" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="OpenVaala" />
+    <title>OpenVaala</title>
+    <script>
+      // 白屏时等同源页面重新可达，再为这个历史条目刷新一次。
+      async function recoverPageModules() {
+        if (document.querySelector("#root main") || history.state?.retriedModules) return
+        history.replaceState({ ...history.state, retriedModules: true }, "")
+        for (let delay = 1000; ; delay = Math.min(delay * 2, 10000)) {
+          await new Promise((resolve) => setTimeout(resolve, delay))
+          if (document.querySelector("#root main")) return
+          const reachable = await fetch(location.pathname, {
+            cache: "no-store",
+          }).then((response) => response.ok, () => false)
+          if (reachable) {
+            if (!document.querySelector("#root main")) location.reload()
+            return
+          }
+        }
+      }
+      addEventListener("error", (event) => {
+        if (event.target instanceof HTMLScriptElement && event.target.type === "module")
+          recoverPageModules()
+      }, true)
+    </script>
+    <script type="module" crossorigin src="/web/v1/assets/index-BfVfNQSm.js"></script>
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/rolldown-runtime-XKyaHtl9.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/clsx--BXv7WzM.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/preload-helper-SuSd5vB7.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/server-connection-provider-foL9jFcZ.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/request-error-CGg7fL-S.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/world-DrV6G6II.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/relative-time-DyM8ln7r.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/use-page-navigation-CMOjQ-We.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/drafts-DGANaupv.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/executor-BQybB69S.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/work-location-4RYmyeYj.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/dist-B3XtK2ju.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/dist-DtXO97lw.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/terminal-session-DC3AnPBY.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/use-conversation-workspaces-by9Bs1ws.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/search-C33tluBu.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/skeleton-DDSNQBol.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/configuration-change-dialog-BngXpGjY.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/conversation-actions-DyiG_B8T.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/empty-BqcAWfn0.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/list-empty-DNbbzahc.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/region-BjECuWZR-wEKcg1Cv.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/message-bubble-helpers-Cfo3wFJc.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/contact-list-DZZAK0kb.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/chevron-down-B7WmSuAH.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/breadcrumb-CDEFko54.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/users-Cs7s91RY.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/page-layout-CoZ6jByM.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/agent-settings-DH9iVZg0.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/infinite-list-hyaR7tgj.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/conversation-display-BeNfQpd4.js">
+    <link rel="modulepreload" crossorigin href="/web/v1/assets/popover-C_nUMPth.js">
+    <link rel="stylesheet" crossorigin href="/web/v1/assets/index-wKcmc_92.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>

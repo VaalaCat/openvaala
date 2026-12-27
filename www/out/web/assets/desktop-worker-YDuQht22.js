@@ -1,0 +1,1 @@
+var e=`/web/v1/assets/desktop-worker-CkzJf2n-.js`;export{e as default};
