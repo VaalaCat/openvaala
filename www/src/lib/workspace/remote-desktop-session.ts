@@ -1,6 +1,9 @@
 import { atom } from "nanostores"
 import { $appState, isOpenVaalaAppHost } from "../api/app-bridge"
-import type { DesktopError } from "../api/protocol.gen"
+import type {
+  DesktopError,
+  DesktopHostVersionMismatchParams,
+} from "../api/protocol.gen"
 import type { ServerConnection } from "../api/server-connection"
 import type { Display, DisplayMode } from "../../generated/desktop/go-desktop"
 import type {
@@ -155,6 +158,9 @@ function isSameMachine(entry: ServerConnection["entry"]): boolean {
 export class RemoteDesktopSession {
   readonly $phase = atom<RemoteDesktopPhase>("idle")
   readonly $error = atom<DesktopSessionError | undefined>(undefined)
+  readonly $hostVersionMismatch = atom<
+    DesktopHostVersionMismatchParams | undefined
+  >(undefined)
   readonly $screen = atom<DesktopScreen | undefined>(undefined)
   readonly $remotePictureSize = atom<Size | undefined>(undefined)
   readonly $hasPicture = atom(false)
@@ -184,6 +190,7 @@ export class RemoteDesktopSession {
   private panelVisible = false
   private disposed = false
   private generation = 0
+  private hostVersionNoticeDismissed = false
   private transportSignal?: AbortSignal
   private videoFailed = false
   private focused = false
@@ -246,6 +253,12 @@ export class RemoteDesktopSession {
     this.videoFailed = false
     this.$error.set(undefined)
     this.updateVisibility()
+  }
+
+  // 本标签关闭前不再显示版本提示。
+  dismissHostVersionMismatch(): void {
+    this.hostVersionNoticeDismissed = true
+    this.$hostVersionMismatch.set(undefined)
   }
 
   // 切换编码，保留最后一帧到新画面到达。
@@ -344,12 +357,20 @@ export class RemoteDesktopSession {
               : encoding,
         transportFactory: async (ctx) => {
           this.transportSignal = ctx.signal
+          this.$hostVersionMismatch.set(undefined)
           try {
             return await attachDesktopTransport(
               this.connection,
               this.executorID,
               ctx,
-              (error) => this.fail(error)
+              (error) => this.fail(error),
+              (mismatch) => {
+                if (
+                  !this.hostVersionNoticeDismissed &&
+                  this.generation === generation
+                )
+                  this.$hostVersionMismatch.set(mismatch)
+              }
             )
           } catch (error) {
             if (!ctx.signal.aborted && this.generation === generation)

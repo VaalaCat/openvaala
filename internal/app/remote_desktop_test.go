@@ -34,24 +34,26 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
+	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/stretchr/testify/require"
 )
 
 // remoteDesktopTestClient 让应用通过 net.Pipe 接入真实的 GDS1 服务端。
 type remoteDesktopTestClient struct {
 	runtimeclient.Client
-	attaches chan string
-	streams  chan io.ReadWriteCloser
+	attaches            chan string
+	streams             chan io.ReadWriteCloser
+	hostVersionMismatch chan runtimeprotocol.DesktopHostVersionMismatchParams
 }
 
-func (c *remoteDesktopTestClient) AttachDesktop(ctx context.Context, executorID string, _ *atomic.Uint64) (session.Lanes, error) {
+func (c *remoteDesktopTestClient) AttachDesktop(ctx context.Context, executorID string, _ *atomic.Uint64) (runtimeclient.DesktopAttachment, error) {
 	// 1. 记录请求，等待交给本次接入的流或取消。
 	c.attaches <- executorID
 	select {
 	case stream := <-c.streams:
-		return session.Lanes{Control: stream}, nil
+		return runtimeclient.DesktopAttachment{Lanes: session.Lanes{Control: stream}, HostVersionMismatch: c.hostVersionMismatch}, nil
 	case <-ctx.Done():
-		return session.Lanes{}, ctx.Err()
+		return runtimeclient.DesktopAttachment{}, ctx.Err()
 	}
 }
 
@@ -1346,7 +1348,7 @@ func TestRemoteDesktopReadOnlyCursor(t *testing.T) {
 	}
 }
 
-// TestRemoteDesktopStreamView 检查菜单、统计采样和取消勾选后的消失。
+// TestRemoteDesktopStreamView 检查统计菜单、采样和与桌面提示的排布。
 func TestRemoteDesktopStreamView(t *testing.T) {
 	ui.TakeTurn(t)
 	for _, tc := range []struct {
@@ -1364,7 +1366,7 @@ func TestRemoteDesktopStreamView(t *testing.T) {
 			d := testDesktop()
 			d.preferences.Theme = tc.theme
 			d.mobilePlatform = &tc.compact
-			tab := &remoteDesktopTab{workspace: d.workspace, visible: true, attached: true, sendQueue: &remoteDesktopInputQueue{}, screen: image.Rect(0, 0, int(tc.width), 464), decodeCodecs: []media.Codec{media.H264, media.AV1}, offeredVideo: true, streamMode: session.VisualVideo, streamCodec: media.H264}
+			tab := &remoteDesktopTab{workspace: d.workspace, executorID: defs.LocalExecutorID, visible: true, attached: true, sendQueue: &remoteDesktopInputQueue{}, screen: image.Rect(0, 0, int(tc.width), 464), decodeCodecs: []media.Codec{media.H264, media.AV1}, offeredVideo: true, streamMode: session.VisualVideo, streamCodec: media.H264}
 			pixels := image.NewRGBA(tab.screen)
 			draw.Draw(pixels, pixels.Bounds(), image.NewUniform(tc.background), image.Point{}, draw.Src)
 			// 固定背景按生产画块尺寸切分。
@@ -1412,8 +1414,30 @@ func TestRemoteDesktopStreamView(t *testing.T) {
 			require.True(t, tt.HasText("3.1 Mbps"), tt.Texts())
 			require.True(t, tt.HasText("28 帧/秒"), tt.Texts())
 			save("-info")
+			statsTitle := fmt.Sprintf(d.t("desktop.streamVideo"), "H.264")
+			standalone, ok := tt.Find(statsTitle)
+			require.True(t, ok)
+			// 3. 同时显示提示，检查统计排在两条提示下方，取消提示后回到原位。
+			tab.inputNotice.Set("desktop.inputRejected")
+			tab.hostVersionMismatch.Set(&runtimeprotocol.DesktopHostVersionMismatchParams{UpgradeCommand: "echo upgrade"})
+			tt.Frame()
+			stats, ok := tt.Find(statsTitle)
+			require.True(t, ok)
+			for _, label := range []string{fmt.Sprintf(d.t("desktop.inputRejected"), tab.executorID), fmt.Sprintf(d.t("desktop.hostVersionNotice"), tab.executorID), d.t("desktop.copyUpgradeCommand"), d.t("desktop.dismissHostVersionNotice")} {
+				notice, ok := tt.Find(label)
+				require.True(t, ok, label)
+				require.Less(t, notice.Y+notice.H, stats.Y, label)
+			}
+			save("-info-with-notices")
 			tt.Advance(time.Second)
 			require.True(t, tt.HasText("0 帧/秒"))
+			tab.inputNotice.Set("")
+			tab.hostVersionMismatch.Set(nil)
+			tt.Frame()
+			stats, ok = tt.Find(statsTitle)
+			require.True(t, ok)
+			require.Equal(t, standalone.Y, stats.Y)
+			// 4. 取消勾选后隐藏统计。
 			open()
 			require.NoError(t, tt.Click(d.t("desktop.streamInfo")))
 			tt.Advance(time.Second)
@@ -1819,6 +1843,51 @@ func TestRemoteDesktopInputNoticeLayout(t *testing.T) {
 			cleared, ok := tt.Find(label)
 			require.True(t, ok)
 			require.Equal(t, before, cleared)
+		})
+	}
+}
+
+func TestRemoteDesktopHostVersionNoticeLayout(t *testing.T) {
+	for _, test := range []struct {
+		name, theme, language string
+		width, height         int
+		touch                 bool
+	}{
+		{"desktop", "light", "zh-CN", 1280, 800, false},
+		{"phone", "dark", "en", 390, 844, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			d, tab, client, window := newRemoteDesktopTestWindow(t)
+			d.mobilePlatform = &test.touch
+			d.preferences.Theme, d.preferences.Language = test.theme, test.language
+			tester := ui.NewTester(d.view, float32(test.width), float32(test.height))
+			defer tester.Close()
+			client.hostVersionMismatch = make(chan runtimeprotocol.DesktopHostVersionMismatchParams, 1)
+			client.hostVersionMismatch <- runtimeprotocol.DesktopHostVersionMismatchParams{EnvdVersion: "v0.11.5", ServeVersion: "v0.11.6", UpgradeCommand: "echo upgrade"}
+			capture, err := memory.NewOwned(remoteDesktopPattern(t, image.Pt(960, 600), 7))
+			require.NoError(t, err)
+			defer capture.Close()
+			startRemoteDesktopTestSession(t, client, capture, nil)
+			for tab.screen.Empty() || tab.hostVersionMismatch.Peek() == nil {
+				waitBrowserValue(t, window.updates)()
+			}
+			tab.inputNotice.Set("desktop.inputRejected")
+			tester.Frame()
+			message := fmt.Sprintf(d.t("desktop.hostVersionNotice"), "local")
+			versionBounds, ok := tester.Find(message)
+			require.True(t, ok)
+			operationBounds, ok := tester.Find(fmt.Sprintf(d.t("desktop.inputRejected"), "local"))
+			require.True(t, ok)
+			require.LessOrEqual(t, operationBounds.Y+operationBounds.H, versionBounds.Y)
+			if out := os.Getenv("OPENVAALA_DESKTOP_TEST_CAPTURE"); out != "" {
+				file, err := os.Create(filepath.Join(out, "native-"+test.name+"-version.png"))
+				require.NoError(t, err)
+				require.NoError(t, png.Encode(file, tester.Image()))
+				require.NoError(t, file.Close())
+			}
+			require.NoError(t, tester.Click(d.t("desktop.dismissHostVersionNotice")))
+			require.Nil(t, tab.hostVersionMismatch.Peek())
+			require.False(t, tester.HasText(message))
 		})
 	}
 }

@@ -24,7 +24,7 @@ func TestDesktopForwardCommand(t *testing.T) {
 	if os.Getenv("OPENVAALA_TEST_DESKTOP_FORWARD") == "1" {
 		command := NewDesktopForwardCommand()
 		command.SilenceErrors, command.SilenceUsage = true, true
-		command.SetArgs([]string{"stdio", "--session-version", "1", "two words", "--", "-literal"})
+		command.SetArgs([]string{os.Getenv("OPENVAALA_TEST_DESKTOP_MODE"), "--session-version", "1", "two words", "--", "-literal"})
 		if err := command.ExecuteContext(t.Context()); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -45,13 +45,14 @@ func TestDesktopForwardCommand(t *testing.T) {
 		{"sibling wins", []string{"sibling", "PATH", "home"}, "sibling"},
 		{"PATH fallback", []string{"PATH", "home"}, "PATH"},
 		{"home fallback", []string{"home"}, "home"},
+		{"no version probe outside stdio", []string{"sibling"}, "sibling"},
 		{"reject current directory from PATH", []string{"PATH", "home"}, "home"},
 		{"envd missing", nil, ""},
 		{"envd points to self", nil, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
-			directories := map[string]string{"sibling": filepath.Join(root, "app dir"), "PATH": filepath.Join(root, "path bin"), "home": filepath.Join(root, "home dir", ".local", "bin")}
+			directories := map[string]string{"sibling": filepath.Join(root, "app's dir"), "PATH": filepath.Join(root, "path bin"), "home": filepath.Join(root, "home dir", ".local", "bin")}
 			for _, dir := range directories {
 				if err := os.MkdirAll(dir, 0700); err != nil {
 					t.Fatal(err)
@@ -68,6 +69,9 @@ func TestDesktopForwardCommand(t *testing.T) {
 			}
 			for _, location := range tc.locations {
 				script := "#!/bin/sh\nprintf '%s\\n' '" + location + "' \"$@\"\nexit 37\n"
+				if location == "sibling" {
+					script = "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'openvaala-envd version v0.11.5'; exit 0; fi\n" + strings.TrimPrefix(script, "#!/bin/sh\n")
+				}
 				if err := os.WriteFile(filepath.Join(directories[location], "openvaala-envd"), []byte(script), 0700); err != nil {
 					t.Fatal(err)
 				}
@@ -78,7 +82,11 @@ func TestDesktopForwardCommand(t *testing.T) {
 				cmd.Dir = path
 				path = "."
 			}
-			cmd.Env = append(os.Environ(), "GODEBUG=execerrdot=1", "OPENVAALA_TEST_DESKTOP_FORWARD=1", "HOME="+filepath.Join(root, "home dir"), "PATH="+path)
+			mode := "stdio"
+			if tc.name == "no version probe outside stdio" {
+				mode = "env"
+			}
+			cmd.Env = append(os.Environ(), "GODEBUG=execerrdot=1", "OPENVAALA_TEST_DESKTOP_FORWARD=1", "OPENVAALA_TEST_DESKTOP_MODE="+mode, "HOME="+filepath.Join(root, "home dir"), "PATH="+path)
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
 			var exit *exec.ExitError
@@ -86,7 +94,19 @@ func TestDesktopForwardCommand(t *testing.T) {
 				t.Fatalf("expected child exit: %v", err)
 			}
 			if tc.want != "" {
-				if exit.ExitCode() != 37 || stdout.String() != tc.want+"\nenvd\ndesktop\nstdio\n--session-version\n1\ntwo words\n--\n-literal\n" || stderr.Len() != 0 {
+				var report string
+				if mode == "stdio" {
+					version := ""
+					if tc.want == "sibling" {
+						version = "v0.11.5"
+					}
+					host, err := filepath.EvalSymlinks(filepath.Join(directories[tc.want], "openvaala-envd"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					report = desktopwire.ProcessVersionPrefix + version + "\t" + host + "\n"
+				}
+				if exit.ExitCode() != 37 || stdout.String() != tc.want+"\nenvd\ndesktop\n"+mode+"\n--session-version\n1\ntwo words\n--\n-literal\n" || stderr.String() != report {
 					t.Fatalf("exit=%d stdout=%q stderr=%q", exit.ExitCode(), stdout.String(), stderr.String())
 				}
 				return

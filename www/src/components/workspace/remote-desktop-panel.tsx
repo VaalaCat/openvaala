@@ -18,6 +18,7 @@ import {
   RefreshCwIcon,
   ScreenShareIcon,
   TerminalIcon,
+  XIcon,
 } from "lucide-react"
 import { LatticeLoader } from "@/components/base/lattice-loader"
 import { useServerConnection } from "@/components/server-connection-provider"
@@ -217,6 +218,7 @@ export function RemoteDesktopPanel({
   const screen = useStore(session.$screen)
   const hasPicture = useStore(session.$hasPicture)
   const operationError = useStore(session.$operationError)
+  const hostVersionMismatch = useStore(session.$hostVersionMismatch)
   const readOnly = useStore(session.$readOnly)
   const mobile = useIsMobile()
   const [keyboardOpen, setKeyboardOpen] = useState(false)
@@ -349,6 +351,17 @@ export function RemoteDesktopPanel({
     error.install_command
   const installCommand =
     command && command.trim() && !/\p{Cc}/u.test(command) ? command : undefined
+  const upgradeCommand = hostVersionMismatch?.upgrade_command
+  const canUpgrade = upgradeCommand && !/\p{Cc}/u.test(upgradeCommand)
+  const prepareDesktopCommand = (command: string) => {
+    if (canOpenTerminal)
+      workspace.openDesktopInstallTerminal(executorID, command)
+    else
+      void copyText(command).then(
+        () => notifySuccess(t("common.copy.success")),
+        (error) => notifyFailure(error, t)
+      )
+  }
   const workerLoadFailed =
     code === "worker-init-failed" || code === "wasm-load-failed"
   const operationMessage =
@@ -430,14 +443,50 @@ export function RemoteDesktopPanel({
         />
         {showsScreen && (
           <div className="pointer-events-none absolute inset-x-2 top-2 z-10 flex items-start gap-2">
-            {operationMessage && phase === "connected" && (
-              <p
-                role="status"
-                className="min-w-0 border bg-background px-3 py-2 text-caption wrap-anywhere color-destructive"
-              >
-                {operationMessage}
-              </p>
-            )}
+            <div className="flex min-w-0 flex-col items-start gap-2">
+              {operationMessage && phase === "connected" && (
+                <p
+                  role="status"
+                  className="min-w-0 border bg-background px-3 py-2 text-caption wrap-anywhere color-destructive"
+                >
+                  {operationMessage}
+                </p>
+              )}
+              {hostVersionMismatch && (
+                <div className="flex max-w-full items-start gap-2 border bg-background py-1 pr-1 pl-3">
+                  <div className="flex min-w-0 flex-wrap items-start gap-x-2">
+                    <p
+                      role="status"
+                      className="min-w-0 flex-1 basis-[min(32ch,100%)] py-2.5 text-ui wrap-anywhere"
+                    >
+                      {canUpgrade
+                        ? t("workspace.desktop.hostVersionNotice", executor)
+                        : t("workspace.desktop.hostVersionManual", executor)}
+                    </p>
+                    {canUpgrade && (
+                      <Button
+                        variant="secondary"
+                        className="pointer-events-auto h-10 shrink-0 rounded-none text-ui"
+                        onClick={() => prepareDesktopCommand(upgradeCommand)}
+                      >
+                        {canOpenTerminal
+                          ? t("workspace.desktop.upgradeHost")
+                          : t("workspace.desktop.copyUpgradeCommand")}
+                      </Button>
+                    )}
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="pointer-events-auto size-10 shrink-0 rounded-none"
+                    aria-label={t("workspace.desktop.dismissHostVersionNotice")}
+                    onClick={() => session.dismissHostVersionMismatch()}
+                  >
+                    <XIcon />
+                  </Button>
+                </div>
+              )}
+            </div>
             <DesktopStreamInfo session={session} screen={screen} />
           </div>
         )}
@@ -513,19 +562,7 @@ export function RemoteDesktopPanel({
                     {installCommand && "install" in errorCopy && (
                       <Button
                         className="text-ui"
-                        onClick={() => {
-                          if (canOpenTerminal) {
-                            workspace.openDesktopInstallTerminal(
-                              executorID,
-                              installCommand
-                            )
-                          } else {
-                            void copyText(installCommand).then(
-                              () => notifySuccess(t("common.copy.success")),
-                              (error) => notifyFailure(error, t)
-                            )
-                          }
-                        }}
+                        onClick={() => prepareDesktopCommand(installCommand)}
                       >
                         {canOpenTerminal ? (
                           <TerminalIcon data-icon="inline-start" />

@@ -44,7 +44,8 @@ func RunProcess(ctx context.Context, ws workspace.Workspace, request workspace.P
 	}
 	stdoutReader, stdoutWriter := io.Pipe()
 	logger := telemetry.GetLogger(ctx)
-	stderr := &desktopProcessStderr{logger: logger}
+	versionReporter, _ := stream.(desktopwire.DesktopHostVersionReporter)
+	stderr := &desktopProcessStderr{logger: logger, versionReporter: versionReporter}
 	startupClosed := make(chan struct{})
 	stopStartupClose := context.AfterFunc(ctx, func() {
 		defer close(startupClosed)
@@ -192,10 +193,11 @@ func RunProcess(ctx context.Context, ws workspace.Workspace, request workspace.P
 
 // desktopProcessStderr 逐行接收 stderr 并保存进程报告的桌面错误；进程 Wait 后才读取结果。
 type desktopProcessStderr struct {
-	logger       *slog.Logger
-	partialLine  []byte
-	discardLine  bool
-	desktopError *desktopwire.DesktopError
+	logger          *slog.Logger
+	versionReporter desktopwire.DesktopHostVersionReporter
+	partialLine     []byte
+	discardLine     bool
+	desktopError    *desktopwire.DesktopError
 }
 
 // Write 处理完整的 stderr 行，保留不足一行的字节到下一次写入。
@@ -224,9 +226,17 @@ func (s *desktopProcessStderr) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// handleLine 保存 envd 报告的错误，其余内容记入日志。
+// handleLine 交付宿主版本、保存桌面错误，其余内容记入日志。
 func (s *desktopProcessStderr) handleLine(line []byte) {
-	// 1. 保留有错误码的结构化行及原文，只接受产品提供的安装命令。
+	// 1. 每次接入只交付第一条版本信息。
+	if data, ok := bytes.CutPrefix(line, []byte(desktopwire.ProcessVersionPrefix)); ok {
+		if version, path, ok := bytes.Cut(data, []byte{'\t'}); ok && s.versionReporter != nil {
+			s.versionReporter.ReportDesktopHostVersion(string(version), string(path))
+			s.versionReporter = nil
+		}
+		return
+	}
+	// 2. 保留有错误码的结构化行及原文，只接受产品提供的安装命令。
 	if data, ok := bytes.CutPrefix(line, []byte(desktopwire.ProcessErrorPrefix)); ok {
 		var desktopErr desktopwire.DesktopError
 		if json.Unmarshal(data, &desktopErr) == nil && desktopErr.Code != "" {

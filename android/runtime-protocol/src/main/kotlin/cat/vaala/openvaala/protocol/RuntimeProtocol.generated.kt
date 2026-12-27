@@ -260,6 +260,10 @@ sealed interface ServerNotification {
         override val method: String get() = "desktop/closed"
     }
 
+    data class DesktopHostVersionMismatch(val params: cat.vaala.openvaala.protocol.DesktopHostVersionMismatchParams) : ServerNotification {
+        override val method: String get() = "desktop/host_version_mismatch"
+    }
+
     data class ExecutorStatusUpdated(val params: cat.vaala.openvaala.protocol.ExecutorStatusUpdatedParams) : ServerNotification {
         override val method: String get() = "executor/statusUpdated"
     }
@@ -371,6 +375,7 @@ sealed interface ServerNotification {
                 "conversation/runningClosed" -> ConversationRunningClosed(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.RunningConversationsClosedParams.serializer(), fields["params"] ?: JsonNull))
                 "conversation/titleUpdated" -> ConversationTitleUpdated(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.ConversationTitleUpdatedParams.serializer(), fields["params"] ?: JsonNull))
                 "desktop/closed" -> DesktopClosed(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.DesktopClosedParams.serializer(), fields["params"] ?: JsonNull))
+                "desktop/host_version_mismatch" -> DesktopHostVersionMismatch(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.DesktopHostVersionMismatchParams.serializer(), fields["params"] ?: JsonNull))
                 "executor/statusUpdated" -> ExecutorStatusUpdated(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.ExecutorStatusUpdatedParams.serializer(), fields["params"] ?: JsonNull))
                 "hook/completed" -> HookCompleted(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.HookRunParams.serializer(), fields["params"] ?: JsonNull))
                 "hook/started" -> HookStarted(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.HookRunParams.serializer(), fields["params"] ?: JsonNull))
@@ -410,6 +415,7 @@ sealed interface ServerNotification {
                 is ConversationRunningClosed -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.RunningConversationsClosedParams.serializer(), value.params)
                 is ConversationTitleUpdated -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.ConversationTitleUpdatedParams.serializer(), value.params)
                 is DesktopClosed -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.DesktopClosedParams.serializer(), value.params)
+                is DesktopHostVersionMismatch -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.DesktopHostVersionMismatchParams.serializer(), value.params)
                 is ExecutorStatusUpdated -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.ExecutorStatusUpdatedParams.serializer(), value.params)
                 is HookCompleted -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.HookRunParams.serializer(), value.params)
                 is HookStarted -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.HookRunParams.serializer(), value.params)
@@ -2277,6 +2283,14 @@ data class DesktopClosedParams(
 @Serializable
 data class DesktopDetachParams(
     @SerialName("stream_id") val streamID: @Serializable(with = ULongAsJsonNumberSerializer::class) ULong,
+)
+
+@Serializable
+data class DesktopHostVersionMismatchParams(
+    @SerialName("stream_id") val streamID: @Serializable(with = ULongAsJsonNumberSerializer::class) ULong,
+    @SerialName("envd_version") val envdVersion: String,
+    @SerialName("serve_version") val serveVersion: String,
+    @SerialName("upgrade_command") @EncodeDefault(EncodeDefault.Mode.NEVER) val upgradeCommand: String? = null,
 )
 
 @Serializable

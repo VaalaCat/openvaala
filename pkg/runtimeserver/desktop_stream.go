@@ -2,8 +2,10 @@ package runtimeserver
 
 import (
 	"context"
+	"strings"
 
 	"github.com/VaalaCat/openvaala/internal/desktopwire"
+	"github.com/VaalaCat/openvaala/pkg/defs"
 
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 )
@@ -21,6 +23,30 @@ type desktopStream struct {
 	unread []byte
 	// outgoing 是连接的 P2 发送队列，由连接的 writer 消费。
 	outgoing chan<- outgoingFrame
+}
+
+// ReportDesktopHostVersion 比较采集端和 serve 的版本并尽力发送提示。
+func (s *desktopStream) ReportDesktopHostVersion(envdVersion, envdPath string) {
+	// 1. 取 serve 构建版本，开发构建和相同版本不提示。
+	serveVersion := defs.GetBuildVersion()
+	if !isDesktopHostVersionMismatch(serveVersion, envdVersion) || s.ctx.Err() != nil {
+		return
+	}
+	// 2. 有发送空位才交付通知，不等待连接。
+	params := runtimeprotocol.DesktopHostVersionMismatchParams{
+		StreamID: s.streamID, EnvdVersion: envdVersion, ServeVersion: serveVersion,
+		UpgradeCommand: defs.GetEnvdUpgradeCommand(serveVersion, envdPath),
+	}
+	select {
+	case s.outgoing <- outgoingFrame{message: &runtimeprotocol.JSONRPCMessage{Method: "desktop/host_version_mismatch", Params: params}}:
+	default:
+	}
+}
+
+// isDesktopHostVersionMismatch 两端忽略构建的 dirty 标记后是否仍不一致？
+func isDesktopHostVersionMismatch(serveVersion, envdVersion string) bool {
+	// 1. 开发构建不参与比较。
+	return strings.TrimSuffix(serveVersion, "+dirty") != "dev" && strings.TrimSuffix(serveVersion, "+dirty") != strings.TrimSuffix(envdVersion, "+dirty")
 }
 
 const desktopStreamInboundCapacity = 64

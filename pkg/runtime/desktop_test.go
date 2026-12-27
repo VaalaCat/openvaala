@@ -1,9 +1,11 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/pem"
 	"errors"
@@ -13,6 +15,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
 	"sync"
@@ -35,6 +38,42 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/ssh"
 )
+
+func TestSSHDesktopHostVersion(t *testing.T) {
+	for _, shell := range []string{"sh", "bash", "zsh", "fish"} {
+		t.Run(shell, func(t *testing.T) {
+			if _, err := exec.LookPath(shell); err != nil {
+				t.Skipf("%s not installed", shell)
+			}
+			for _, tc := range []struct{ name, probe, version string }{
+				{"new envd", "echo 'openvaala-envd version v0.11.5'; exit 0", "v0.11.5"},
+				{"old envd", "echo 'unknown flag: --version' >&2; exit 1", ""},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					home := filepath.Join(t.TempDir(), "the user's home")
+					path := filepath.Join(home, ".local", "bin", "openvaala-envd")
+					require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
+					require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\nif [ \"$1\" = --version ]; then "+tc.probe+"; fi\nprintf '%s\\n' \"$@\"\n"), 0700))
+					request, err := getDesktopProcessRequest(defs.ExecutorKindSSH, 20)
+					require.NoError(t, err)
+					// SSH 登录 shell 解析外层命令，内层命令由 Bash 解析。
+					script := "bash -c " + workspace.QuoteShellWord(request.Command)
+					encoded := base64.StdEncoding.EncodeToString([]byte(script))
+					cmd := exec.CommandContext(t.Context(), shell, "-lc", "bash -c 'eval \"$(echo "+encoded+" | base64 -d)\"'")
+					cmd.Env = append(os.Environ(), "HOME="+home)
+					var stderr bytes.Buffer
+					cmd.Stderr = &stderr
+					out, err := cmd.Output()
+					require.NoError(t, err, stderr.String())
+					require.Equal(t, "envd\ndesktop\nstdio\n--session-version\n20\n", string(out))
+					resolved, err := filepath.EvalSymlinks(path)
+					require.NoError(t, err)
+					require.Equal(t, desktopwire.ProcessVersionPrefix+tc.version+"\t"+resolved+"\n", stderr.String())
+				})
+			}
+		})
+	}
+}
 
 // desktopDialWorkspace 只接受拨 address，实际连到 target。
 type desktopDialWorkspace struct {

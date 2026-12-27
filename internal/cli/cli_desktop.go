@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/VaalaCat/openvaala/internal/desktopwire"
 
@@ -61,7 +64,11 @@ func NewDesktopForwardCommand() *cobra.Command {
 				}}
 			}
 
-			// 2. 让桌面宿主继承标准流、参数和退出状态。
+			// 2. stdio 接入报告该宿主的版本和实际路径。
+			if len(args) > 0 && args[0] == "stdio" {
+				reportDesktopHostVersion(cmd.Context(), host, os.Stderr)
+			}
+			// 3. 让桌面宿主继承标准流、参数和退出状态。
 			if err := forwardDesktopProcess(cmd.Context(), host, append([]string{"envd", "desktop"}, args...)); err != nil {
 				var exit *exec.ExitError
 				if errors.As(err, &exit) {
@@ -72,4 +79,23 @@ func NewDesktopForwardCommand() *cobra.Command {
 			return nil
 		},
 	}
+}
+
+// reportDesktopHostVersion 查询选中的宿主并输出一行版本信息。
+func reportDesktopHostVersion(ctx context.Context, host string, stderr io.Writer) {
+	// 1. 读取版本，查询失败或输出格式不符时保留空版本。
+	var version string
+	if output, err := exec.CommandContext(ctx, host, "--version").Output(); err == nil {
+		if value, ok := strings.CutPrefix(strings.TrimSpace(string(output)), "openvaala-envd version "); ok {
+			version = value
+		}
+	}
+	// 2. 在支持替换的系统上取绝对路径并解析符号链接。
+	var path string
+	if runtime.GOOS != "windows" {
+		if absolute, err := filepath.Abs(host); err == nil {
+			path, _ = filepath.EvalSymlinks(absolute)
+		}
+	}
+	fmt.Fprintf(stderr, "%s%s\t%s\n", desktopwire.ProcessVersionPrefix, version, path)
 }

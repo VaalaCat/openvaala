@@ -67,13 +67,14 @@ type clientConnection struct {
 
 // desktopStream 接收同一连接上按流号分发的桌面字节。
 type desktopStream struct {
-	connection *clientConnection
-	id         uint32
-	desktopID  string
-	preview    *desktopPreview
-	ctx        context.Context
-	cancel     context.CancelCauseFunc
-	inbound    chan []byte
+	connection          *clientConnection
+	id                  uint32
+	desktopID           string
+	preview             *desktopPreview
+	ctx                 context.Context
+	cancel              context.CancelCauseFunc
+	inbound             chan []byte
+	hostVersionMismatch chan runtimeprotocol.DesktopHostVersionMismatchParams
 	// unread 只由 Read 持有，保存上一段还未交付的字节。
 	unread []byte
 }
@@ -257,7 +258,8 @@ func (c *clientConnection) Run() error {
 				continue
 			}
 			c.observeRPCFrame(RPCReceived, message.Method, frame)
-			if message.Method == "desktop/closed" {
+			switch message.Method {
+			case "desktop/closed":
 				var closed runtimeprotocol.DesktopClosedParams
 				if json.Unmarshal(message.Params, &closed) == nil {
 					if stream, ok := c.desktopStreams.LoadAndDelete(closed.StreamID); ok {
@@ -266,6 +268,17 @@ func (c *clientConnection) Run() error {
 							err = &closed.Error
 						}
 						stream.cancel(err)
+					}
+				}
+				continue
+			case "desktop/host_version_mismatch":
+				var mismatch runtimeprotocol.DesktopHostVersionMismatchParams
+				if json.Unmarshal(message.Params, &mismatch) == nil {
+					if stream, ok := c.desktopStreams.Load(mismatch.StreamID); ok {
+						select {
+						case stream.hostVersionMismatch <- mismatch:
+						default:
+						}
 					}
 				}
 				continue
@@ -303,7 +316,7 @@ func (c *clientConnection) Run() error {
 						message.desktopErr = errors.New("invalid desktop stream ID")
 					} else {
 						streamCtx, cancel := context.WithCancelCause(ctx)
-						stream := &desktopStream{connection: c, id: result.StreamID, desktopID: result.DesktopID, ctx: streamCtx, cancel: cancel, inbound: make(chan []byte, 64)}
+						stream := &desktopStream{connection: c, id: result.StreamID, desktopID: result.DesktopID, ctx: streamCtx, cancel: cancel, inbound: make(chan []byte, 64), hostVersionMismatch: make(chan runtimeprotocol.DesktopHostVersionMismatchParams, 1)}
 						if _, loaded := c.desktopStreams.LoadOrStore(result.StreamID, stream); loaded {
 							cancel(nil)
 							message.desktopErr = errors.New("duplicate desktop stream ID")

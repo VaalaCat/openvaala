@@ -234,6 +234,15 @@ async function createSession(t: TestContext, startResult?: Promise<void>) {
       connection.$state.set("disconnected")
     },
     reply,
+    reportHostVersionMismatch: (id: number) =>
+      notify!({
+        method: "desktop/host_version_mismatch",
+        params: {
+          stream_id: id,
+          envd_version: "v0.11.5",
+          serve_version: "v0.11.6",
+        },
+      }),
     reject: (error: unknown) => rejectAttach!(error),
     close: (
       id: number,
@@ -253,6 +262,28 @@ async function createSession(t: TestContext, startResult?: Promise<void>) {
       viewer.emit("frame", { width: 640, height: 400 })
     },
   }
+}
+
+for (const scenario of ["dismissed", "upgraded"] as const) {
+  test(`desktop host version notice on reconnect: ${scenario}`, async (t) => {
+    const h = await createSession(t)
+    await h.connect(1)
+    h.reportHostVersionMismatch(2)
+    assert.equal(h.session.$hostVersionMismatch.get(), undefined)
+    h.reportHostVersionMismatch(1)
+    assert.equal(h.session.$hostVersionMismatch.get()?.envd_version, "v0.11.5")
+    assert.equal(h.session.$phase.get(), "connected")
+    if (scenario === "dismissed") {
+      h.session.dismissHostVersionMismatch()
+      assert.equal(h.session.$hostVersionMismatch.get(), undefined)
+    }
+    h.session.setVisible(false)
+    h.session.setVisible(true)
+    await h.connect(3)
+    if (scenario === "dismissed") h.reportHostVersionMismatch(3)
+    assert.equal(h.session.$hostVersionMismatch.get(), undefined)
+    assert.equal(h.session.$phase.get(), "connected")
+  })
 }
 
 for (const outcome of [

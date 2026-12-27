@@ -170,7 +170,7 @@ type Client interface {
 	// SendBrowser 通过单向通知发送浏览器输入或帧确认。
 	SendBrowser(ctx context.Context, params *runtimeprotocol.BrowserMessageParams) (err error)
 	// AttachDesktop 打开 Executor 的双向桌面流，调用方用 Close 断开。
-	AttachDesktop(ctx context.Context, executorID string, previewBytes *atomic.Uint64) (lanes session.Lanes, err error)
+	AttachDesktop(ctx context.Context, executorID string, previewBytes *atomic.Uint64) (attachment DesktopAttachment, err error)
 	// OpenTerminal 调 terminal/open，在 Executor 上新开一个终端并返回它的 ID、实际 Executor 和起始目录，本连接自动接入。
 	// 输出和结束分别经 Events 交付 TerminalOutput 与 TerminalExited；终端属于 serve，连接断开后继续运行，
 	// 重连后用 AttachTerminal 从已收到的位置接回。virtual Executor 不支持终端，返回错误。
@@ -798,19 +798,25 @@ func (c *clientImpl) SendBrowser(ctx context.Context, params *runtimeprotocol.Br
 	return c.notify(ctx, "browser/send", params)
 }
 
+// DesktopAttachment 提供一次桌面接入的通道和可能收到的版本提示。
+type DesktopAttachment struct {
+	session.Lanes
+	HostVersionMismatch <-chan runtimeprotocol.DesktopHostVersionMismatchParams
+}
+
 // AttachDesktop 打开 Executor 的 GDS1 流，连接切换时本流结束。
-func (c *clientImpl) AttachDesktop(ctx context.Context, executorID string, previewBytes *atomic.Uint64) (session.Lanes, error) {
+func (c *clientImpl) AttachDesktop(ctx context.Context, executorID string, previewBytes *atomic.Uint64) (DesktopAttachment, error) {
 	// 1. 在当前连接发送接入请求，返回读循环已登记的流。
 	connection, err := c.getConnection(ctx, !c.opt.FailRequestsWhenDisconnected)
 	if err != nil {
-		return session.Lanes{}, err
+		return DesktopAttachment{}, err
 	}
 	var stream *desktopStream
 	if err := connection.call(ctx, "desktop/attach", &runtime.AttachDesktopParams{ExecutorID: executorID, ProtocolVersion: session.Version}, &stream); err != nil {
-		return session.Lanes{}, err
+		return DesktopAttachment{}, err
 	}
 	stream.preview = c.startDesktopPreview(stream.ctx, stream.desktopID, previewBytes)
-	return session.Lanes{Control: stream, Preview: stream.preview}, nil
+	return DesktopAttachment{Lanes: session.Lanes{Control: stream, Preview: stream.preview}, HostVersionMismatch: stream.hostVersionMismatch}, nil
 }
 
 // OpenTerminal 请求 serve 为本连接新开一个终端。

@@ -66,6 +66,8 @@ Go 1.27.4 or later is required.
 
 ## Install the desktop host {#desktop-host}
 
+Upgrade `openvaala-envd` whenever you upgrade `openvaala`. The desktop panel warns if their versions don’t match.
+
 Check the [releases page](https://github.com/VaalaCat/openvaala/releases) for `openvaala-envd` in the same release as `openvaala`. Older releases don’t include it. The Linux and macOS files are `openvaala-envd-linux-amd64`, `openvaala-envd-linux-arm64`, `openvaala-envd-darwin-amd64`, and `openvaala-envd-darwin-arm64`.
 
 On Windows, download `openvaala-envd-windows-amd64.exe` or `openvaala-envd-windows-arm64.exe`, rename it to `openvaala-envd.exe`, and place it beside `openvaala.exe`. The NSIS App already includes the desktop host. Windows desktop capture works with a local or reverse-connected envd executor running in a signed-in graphical session. Capturing a Windows desktop through an SSH executor is not supported. Windows builds have been verified by cross-compilation only, not on a Windows machine.

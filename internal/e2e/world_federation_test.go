@@ -3028,7 +3028,7 @@ func TestWorldDesktopPreview(t *testing.T) {
 			defer lanes.Control.Close()
 			counted := &worldDesktopStream{ReadWriteCloser: lanes.Control, firstChunk: make(chan struct{}), resume: make(chan struct{}), ctx: ctx}
 			lanes.Control = counted
-			peer, err := gosession.ConnectLanes(ctx, lanes, gosession.ClientConfig{TrustedStream: true, Requested: gosession.FeatureFrames | gosession.FeatureInput})
+			peer, err := gosession.ConnectLanes(ctx, lanes.Lanes, gosession.ClientConfig{TrustedStream: true, Requested: gosession.FeatureFrames | gosession.FeatureInput})
 			require.NoError(t, err)
 			defer peer.Close()
 			require.NoError(t, peer.Input(ctx, desktop.Event{Kind: desktop.Key, Keysym: 'a', Down: true}))

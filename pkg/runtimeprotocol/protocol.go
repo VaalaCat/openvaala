@@ -225,6 +225,7 @@ var ServerNotifications = []Notification{
 	NewNotification[BrowserMessageParams]("browser/event"),
 	NewNotification[BrowserClosedParams]("browser/closed"),
 	NewNotification[DesktopClosedParams]("desktop/closed"),
+	NewNotification[DesktopHostVersionMismatchParams]("desktop/host_version_mismatch"),
 	NewNotification[TerminalOutputParams]("terminal/output"),
 	NewNotification[TerminalExitedParams]("terminal/exited"),
 	NewNotification[TerminalListResult]("terminal/listChanged"),

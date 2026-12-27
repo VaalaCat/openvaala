@@ -107,7 +107,7 @@ func checkDesktopPictureControls(t *testing.T, ctx context.Context, client runti
 	lanes, err := client.AttachDesktop(ctx, "local", nil)
 	require.NoError(t, err)
 	defer lanes.Control.Close()
-	peer, err := session.ConnectLanes(ctx, lanes, session.ClientConfig{TrustedStream: true,
+	peer, err := session.ConnectLanes(ctx, lanes.Lanes, session.ClientConfig{TrustedStream: true,
 		Requested: session.FeatureFrames | session.FeatureVisualRaster | session.FeatureHybridVisual | session.FeatureOutputSize | session.FeaturePictureLatency,
 	})
 	require.NoError(t, err)
@@ -143,7 +143,7 @@ func setupDesktopTouchHost(t *testing.T, config string) string {
 	require.NoError(t, os.MkdirAll(bin, 0700))
 	testBin, err := os.Executable()
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(bin, "openvaala-envd"), []byte("#!/bin/sh\nOV_E2E_TOUCH_HOST=1 exec "+workspace.QuoteShellWord(testBin)+" -test.run '^TestRemoteDesktopServe$'\n"), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "openvaala-envd"), []byte("#!/bin/sh\n[ \"$1\" != --version ] || exit 1\nOV_E2E_TOUCH_HOST=1 exec "+workspace.QuoteShellWord(testBin)+" -test.run '^TestRemoteDesktopServe$'\n"), 0700))
 	path := filepath.Join(filepath.Dir(config), "executors", "desktop-touch.yaml")
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
 	require.NoError(t, os.WriteFile(path, fmt.Appendf(nil, "id: desktop-touch\nkind: ssh\ndescription: Touch fixture\nworkspace_directory: %q\nssh:\n  address: %q\n  identity_file: %q\n", home, address, identity), 0600))
@@ -156,7 +156,7 @@ func checkDesktopTouchFrames(t *testing.T, ctx context.Context, client runtimecl
 	lanes, err := client.AttachDesktop(ctx, "desktop-touch", nil)
 	require.NoError(t, err)
 	defer lanes.Control.Close()
-	peer, err := session.ConnectLanes(ctx, lanes, session.ClientConfig{TrustedStream: true, Requested: session.FeatureFrames | session.FeatureTouch | session.FeatureInput | session.FeatureHybridVisual})
+	peer, err := session.ConnectLanes(ctx, lanes.Lanes, session.ClientConfig{TrustedStream: true, Requested: session.FeatureFrames | session.FeatureTouch | session.FeatureInput | session.FeatureHybridVisual})
 	require.NoError(t, err)
 	defer peer.Close()
 	visual, err := peer.NextVisual(ctx)
@@ -271,7 +271,7 @@ func connectDesktopE2E(ctx context.Context, client runtimeclient.Client, id stri
 	if err != nil {
 		return nil, err
 	}
-	return session.ConnectLanes(ctx, lanes, session.ClientConfig{TrustedStream: true, HandshakeTimeout: 30 * time.Second, Requested: session.FeatureFrames | session.FeatureInput | session.FeatureTypeText | session.FeatureClipboard | session.FeatureResize})
+	return session.ConnectLanes(ctx, lanes.Lanes, session.ClientConfig{TrustedStream: true, HandshakeTimeout: 30 * time.Second, Requested: session.FeatureFrames | session.FeatureInput | session.FeatureTypeText | session.FeatureClipboard | session.FeatureResize})
 }
 
 // checkDesktopReattach 检查帧、普通 RPC 与重新接入共享同一个客户端连接。

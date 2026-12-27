@@ -192,7 +192,7 @@ func Run(ctx context.Context, dialURL, token string, target *peer.RemoteAccessTa
 			session.close(errors.New("envd offline keep expired"))
 			session = nil
 		}
-		hello := envdlink.Hello{ProtocolVersion: envdlink.ProtocolVersion, Machine: machine}
+		hello := envdlink.Hello{ProtocolVersion: envdlink.ProtocolVersion, Machine: machine, BuildVersion: defs.GetBuildVersion()}
 		if session != nil {
 			hello.LinkID, hello.Received = session.id, session.link.GetReceived()
 		}

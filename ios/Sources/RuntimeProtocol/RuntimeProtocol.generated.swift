@@ -199,6 +199,7 @@ public enum ServerNotification: Codable, Sendable {
     case conversationRunningClosed(RunningConversationsClosedParams)
     case conversationTitleUpdated(ConversationTitleUpdatedParams)
     case desktopClosed(DesktopClosedParams)
+    case desktopHostVersionMismatch(DesktopHostVersionMismatchParams)
     case executorStatusUpdated(ExecutorStatusUpdatedParams)
     case hookCompleted(HookRunParams)
     case hookStarted(HookRunParams)
@@ -242,6 +243,7 @@ public enum ServerNotification: Codable, Sendable {
         case "conversation/runningClosed": self = .conversationRunningClosed(try fields.decode(RunningConversationsClosedParams.self, forKey: .params))
         case "conversation/titleUpdated": self = .conversationTitleUpdated(try fields.decode(ConversationTitleUpdatedParams.self, forKey: .params))
         case "desktop/closed": self = .desktopClosed(try fields.decode(DesktopClosedParams.self, forKey: .params))
+        case "desktop/host_version_mismatch": self = .desktopHostVersionMismatch(try fields.decode(DesktopHostVersionMismatchParams.self, forKey: .params))
         case "executor/statusUpdated": self = .executorStatusUpdated(try fields.decode(ExecutorStatusUpdatedParams.self, forKey: .params))
         case "hook/completed": self = .hookCompleted(try fields.decode(HookRunParams.self, forKey: .params))
         case "hook/started": self = .hookStarted(try fields.decode(HookRunParams.self, forKey: .params))
@@ -300,6 +302,9 @@ public enum ServerNotification: Codable, Sendable {
             try fields.encode(params, forKey: .params)
         case .desktopClosed(let params):
             try fields.encode("desktop/closed", forKey: .method)
+            try fields.encode(params, forKey: .params)
+        case .desktopHostVersionMismatch(let params):
+            try fields.encode("desktop/host_version_mismatch", forKey: .method)
             try fields.encode(params, forKey: .params)
         case .executorStatusUpdated(let params):
             try fields.encode("executor/statusUpdated", forKey: .method)
@@ -5378,6 +5383,27 @@ public struct DesktopDetachParams: Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case streamID = "stream_id"
+    }
+}
+
+public struct DesktopHostVersionMismatchParams: Codable, Sendable {
+    public var streamID: UInt32
+    public var envdVersion: String
+    public var serveVersion: String
+    public var upgradeCommand: String?
+
+    public init(streamID: UInt32, envdVersion: String, serveVersion: String, upgradeCommand: String? = nil) {
+        self.streamID = streamID
+        self.envdVersion = envdVersion
+        self.serveVersion = serveVersion
+        self.upgradeCommand = upgradeCommand
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case streamID = "stream_id"
+        case envdVersion = "envd_version"
+        case serveVersion = "serve_version"
+        case upgradeCommand = "upgrade_command"
     }
 }
 

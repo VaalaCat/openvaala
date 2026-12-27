@@ -31,6 +31,7 @@ import (
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 )
 
 const remoteDesktopTileSize = 256
@@ -74,6 +75,8 @@ type remoteDesktopTab struct {
 	displayModes                           ui.Signal[[]desktop.DisplayMode]
 	displayID                              ui.Signal[string]
 	inputNotice                            ui.Signal[string]
+	hostVersionMismatch                    ui.Signal[*runtimeprotocol.DesktopHostVersionMismatchParams]
+	hostVersionNoticeDismissed             bool
 	canSetOutputSize, canSetPictureLatency bool
 	remotePictureSize                      image.Point
 	lastOutputSize                         remoteDesktopOutputSize
@@ -253,6 +256,7 @@ func (d *Desktop) connectRemoteDesktop(tab *remoteDesktopTab, keepFrame bool) {
 	ctx, cancel := context.WithCancel(d.ctx)
 	tab.cancelSession = cancel
 	tab.failureCause, tab.waitingPermission = nil, false
+	tab.hostVersionMismatch.Set(nil)
 	tab.statusChanged.Notify()
 	d.tasks.Go(func() {
 		defer cancel()
@@ -329,6 +333,7 @@ func (d *Desktop) connectRemoteDesktop(tab *remoteDesktopTab, keepFrame bool) {
 					tab.displayModes.Set(nil)
 					tab.displayID.Set("")
 					tab.inputNotice.Set("")
+					tab.hostVersionMismatch.Set(nil)
 					clear(tab.previewTiles)
 					tab.cursor, tab.cursorShapeID, tab.cursorHotspot, tab.pointer = nil, 0, image.Point{}, nil
 					tab.touchpadCursor = nil
@@ -350,13 +355,13 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	attachCtx, stopAttach := context.WithTimeout(ctx, 120*time.Second)
-	lanes, err := client.AttachDesktop(attachCtx, executorID, &tab.streamBytes)
+	attachment, err := client.AttachDesktop(attachCtx, executorID, &tab.streamBytes)
 	stopAttach()
 	if err != nil {
 		return err
 	}
-	lanes.Control = remoteDesktopCountedStream{lanes.Control, &tab.streamBytes}
-	peer, err := session.ConnectLanes(ctx, lanes, session.ClientConfig{
+	attachment.Control = remoteDesktopCountedStream{attachment.Control, &tab.streamBytes}
+	peer, err := session.ConnectLanes(ctx, attachment.Lanes, session.ClientConfig{
 		TrustedStream: true, HandshakeTimeout: 120 * time.Second, VideoCodecs: codecs,
 		PictureWindow: 8, PictureBytesTarget: 256 << 10,
 		Requested: session.FeatureFrames | session.FeatureInput | session.FeatureTypeText | session.FeatureClipboard |
@@ -403,6 +408,17 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 		}
 	}
 	var tasks sync.WaitGroup
+	tasks.Go(func() {
+		select {
+		case mismatch := <-attachment.HostVersionMismatch:
+			d.window.Update(func() {
+				if ctx.Err() == nil && tab.generation == generation && !tab.hostVersionNoticeDismissed {
+					tab.hostVersionMismatch.Set(&mismatch)
+				}
+			})
+		case <-ctx.Done():
+		}
+	})
 	if features.Has(session.FeatureTouch) {
 		queue.digitizerWake = make(chan struct{}, 1)
 		tasks.Go(func() { queue.runDigitizer(ctx, peer) })
@@ -807,6 +823,24 @@ func (d *Desktop) remoteDesktopView(tab *remoteDesktopTab) {
 	t := kit.GetTheme()
 	viewContext := ui.Current()
 	executor := tab.executorID
+	canPrepareCommand := func() bool {
+		return slices.ContainsFunc(tab.workspace.server.executors, func(item conversation.ExecutorDetails) bool {
+			return item.ID == executor && slices.Contains(item.Capabilities, defs.ExecutorCapabilityTerminal)
+		})
+	}
+	prepareCommand := func(command string, canOpenTerminal bool) {
+		if !canOpenTerminal {
+			viewContext.WriteClipboard(command)
+			d.showSuccess(d.t("executor.envd.copied"), "")
+			return
+		}
+		for pane := range tab.workspace.layout.leaves {
+			if slices.Contains(pane.tabs, desktopTab(tab)) {
+				d.openDesktopInstallTerminal(tab, pane, command)
+				return
+			}
+		}
+	}
 	ui.DynamicOn(func() string {
 		tab.statusChanged.Get()
 		d.connectionChanged.Get()
@@ -860,9 +894,7 @@ func (d *Desktop) remoteDesktopView(tab *remoteDesktopTab) {
 			if command == "" || strings.ContainsFunc(command, unicode.IsControl) {
 				install = ""
 			}
-			canOpenTerminal := slices.ContainsFunc(tab.workspace.server.executors, func(item conversation.ExecutorDetails) bool {
-				return item.ID == executor && slices.Contains(item.Capabilities, defs.ExecutorCapabilityTerminal)
-			})
+			canOpenTerminal := canPrepareCommand()
 			if install != "" {
 				hint = fmt.Sprintf(d.t("desktop.installHint"), executor)
 				if !canOpenTerminal {
@@ -892,19 +924,7 @@ func (d *Desktop) remoteDesktopView(tab *remoteDesktopTab) {
 						}
 					})
 				} else {
-					kit.PrimaryButton(d.t(install)).OnClick(func() {
-						if !canOpenTerminal {
-							viewContext.WriteClipboard(command)
-							d.showSuccess(d.t("executor.envd.copied"), "")
-							return
-						}
-						for pane := range tab.workspace.layout.leaves {
-							if slices.Contains(pane.tabs, desktopTab(tab)) {
-								d.openDesktopInstallTerminal(tab, pane, command)
-								return
-							}
-						}
-					})
+					kit.PrimaryButton(d.t(install)).OnClick(func() { prepareCommand(command, canOpenTerminal) })
 				}
 				ui.Box().Style(s.Background(t.Colors.Raised), s.BorderWidth(1), s.BorderColor(t.Colors.Border), s.Radius(t.Metrics.Radius)).Children(func() {
 					kit.Button(retry).OnClick(func() { d.attachRemoteDesktop(tab) })
@@ -1018,16 +1038,53 @@ func (d *Desktop) remoteDesktopView(tab *remoteDesktopTab) {
 	})
 	d.remoteDesktopDialogs(tab)
 	view.Children(func() {
-		d.remoteDesktopStreamInfo(tab)
-		ui.DynamicOn(tab.inputNotice.Get, func(notice string) {
-			if notice == "" {
-				return
-			}
-			text := d.t(notice)
-			if notice != "desktop.clipboardRejected" {
-				text = fmt.Sprintf(text, executor)
-			}
-			kit.Banner(text)
+		gap := t.Space(2)
+		ui.Column().Style(s.Position(s.Absolute), s.Left(gap), s.Right(gap), s.Top(gap), s.Align(s.End), s.Gap(gap)).PassThrough(true).Children(func() {
+			ui.DynamicOn(tab.inputNotice.Get, func(notice string) {
+				if notice == "" {
+					return
+				}
+				text := d.t(notice)
+				if notice != "desktop.clipboardRejected" {
+					text = fmt.Sprintf(text, executor)
+				}
+				ui.Box().Style(s.Padding(t.Space(1), gap), s.Background(t.Colors.Raised), s.BorderWidth(1), s.BorderColor(t.Colors.Border)).PassThrough(true).Children(func() {
+					t.TextRole(ui.Text(text), kit.TextCaption).PassThrough(true)
+				})
+			})
+			ui.DynamicOn(tab.hostVersionMismatch.Get, func(mismatch *runtimeprotocol.DesktopHostVersionMismatchParams) {
+				if mismatch == nil {
+					return
+				}
+				command := mismatch.UpgradeCommand
+				message, action := "desktop.hostVersionManual", ""
+				canOpenTerminal := canPrepareCommand()
+				if command != "" && !strings.ContainsFunc(command, unicode.IsControl) {
+					message, action = "desktop.hostVersionNotice", "desktop.copyUpgradeCommand"
+					if canOpenTerminal {
+						action = "desktop.upgradeHost"
+					}
+				}
+				ui.Row().Style(s.MinWidth(0), s.Padding(t.Space(1), gap), s.Gap(gap), s.Align(s.Start), s.Background(t.Colors.Raised), s.BorderWidth(1), s.BorderColor(t.Colors.Border)).PassThrough(true).Children(func() {
+					textInset := (t.Metrics.ControlHeight - t.Typography.UILineHeight) / 2
+					ui.Row().Style(s.Shrink(1), s.MinWidth(0), s.Wrap(true), s.Gap(gap), s.Align(s.Start)).PassThrough(true).Children(func() {
+						t.TextRole(ui.Text(fmt.Sprintf(d.t(message), executor)).Style(s.MinWidth(0), s.PaddingY(textInset)), kit.TextUI).PassThrough(true)
+						if action != "" {
+							label := d.t(action)
+							ui.Box().Style(s.NoShrink(true), s.Background(t.Colors.ComposerControl), s.Radius(t.Metrics.Radius)).PassThrough(true).Children(func() {
+								kit.SurfaceButton(label).OnClick(func() { prepareCommand(command, canOpenTerminal) }).Children(func() {
+									t.TextRole(ui.Text(label), kit.TextUI)
+								})
+							})
+						}
+					})
+					kit.IconButton(kit.IconX, d.t("desktop.dismissHostVersionNotice")).OnClick(func() {
+						tab.hostVersionNoticeDismissed = true
+						tab.hostVersionMismatch.Set(nil)
+					})
+				})
+			})
+			d.remoteDesktopStreamInfo(tab)
 		})
 	})
 	if d.isTouchPlatform() {
@@ -1731,7 +1788,7 @@ func (d *Desktop) remoteDesktopStreamInfo(tab *remoteDesktopTab) {
 		cancel = c.After(time.Second, sample)
 		ui.OnCleanup(func() { cancel() })
 		// 2. 五行用等宽小字，不挡住远端指针操作。
-		ui.Column().Style(s.Position(s.Absolute), s.Top(theme.Space(2)), s.Right(theme.Space(2)), s.Padding(theme.Space(1), theme.Space(2)), s.Radius(theme.Metrics.Radius), s.Background(theme.Colors.Raised.Alpha(.88))).PassThrough(true).Children(func() {
+		ui.Column().Style(s.Padding(theme.Space(1), theme.Space(2)), s.Radius(theme.Metrics.Radius), s.Background(theme.Colors.Raised.Alpha(.88))).PassThrough(true).Children(func() {
 			lines := []func() string{
 				func() string {
 					value := sampleValue.Get()

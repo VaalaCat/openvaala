@@ -24,12 +24,13 @@ const RemovedMessage = "this machine was removed from serve"
 // ErrMachineRemoved 表示配置已不再接收这台机器。
 var ErrMachineRemoved = errors.New(RemovedMessage)
 
-// Hello 报告拨号方的机器信息和上次收包位置。
+// Hello 报告拨号方的机器信息、构建版本和上次收包位置。
 type Hello struct {
 	ProtocolVersion int
 	LinkID          string
 	Received        uint64
 	Machine         defs.EnvdMachineInfo
+	BuildVersion    string `json:",omitempty"`
 	DesktopID       string
 	PreviewLane     uint8 `json:",omitempty"`
 }
@@ -103,6 +104,7 @@ type envdConnectionsImpl struct {
 
 type envdConnectionImpl struct {
 	mu              sync.Mutex
+	buildVersion    string
 	config          EnvdConnectionConfig
 	link            *linkImpl
 	linkID          string
@@ -313,6 +315,7 @@ func (c *envdConnectionImpl) Run(ctx context.Context, conn Conn, token string, s
 	err = link.run(transportCtx, conn, hello.Received, func() {
 		registered = true
 		c.cancelTransport = cancelTransport
+		c.buildVersion = hello.BuildVersion
 		if !c.connected {
 			c.connected, c.hasConnected = true, true
 			c.signalChanged()

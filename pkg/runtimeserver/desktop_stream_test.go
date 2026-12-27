@@ -13,6 +13,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDesktopHostVersionMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name, serve, envd string
+		mismatch          bool
+	}{
+		{"same", "v0.11.6", "v0.11.6", false},
+		{"different", "v0.11.6", "v0.11.5", true},
+		{"unknown", "v0.11.6", "", true},
+		{"only dirty", "v0.11.6+dirty", "v0.11.6", false},
+		{"development serve", "dev", "v0.11.6", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.mismatch, isDesktopHostVersionMismatch(tc.serve, tc.envd))
+		})
+	}
+}
+
 // TestDesktopStreamIO 检查桌面流保序、分段和取消时的读写行为。
 func TestDesktopStreamIO(t *testing.T) {
 	const chunkSize = runtimeprotocol.MaxDesktopStreamPayload

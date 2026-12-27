@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/VaalaCat/llmkit"
 )
@@ -658,12 +659,30 @@ var envdReleaseVersion = regexp.MustCompile(`^v\d+\.\d+\.\d+$`)
 
 // GetEnvdInstallCommand 返回在桌面所在机器上安装 envd 的单行命令。
 func GetEnvdInstallCommand(version string) string {
+	// 1. 下载到默认的用户安装目录。
+	return `mkdir -p ~/.local/bin && curl -fL -o ~/.local/bin/openvaala-envd ` + getEnvdDownloadURL(version) + ` && chmod +x ~/.local/bin/openvaala-envd`
+}
+
+// GetEnvdUpgradeCommand 返回在桌面所在机器上原地替换 envd 的单行命令。
+func GetEnvdUpgradeCommand(version, envdPath string) string {
+	// 1. 只为正式发布版和无控制字符的绝对路径生成命令。
+	if !envdReleaseVersion.MatchString(version) || !strings.HasPrefix(envdPath, "/") || strings.ContainsFunc(envdPath, unicode.IsControl) {
+		return ""
+	}
+	// 2. 在目标旁下载并设置可执行权限，再替换原文件。
+	quote := strings.NewReplacer("'", `'\''`, `\`, `'\\'`)
+	script := "envd='" + quote.Replace(envdPath) + `'; temp=$(mktemp "$envd.upgrade.XXXXXX") && trap 'rm -f "$temp"' EXIT && curl -fL -o "$temp" ` + getEnvdDownloadURL(version) + ` && chmod +x "$temp" && mv -f "$temp" "$envd"`
+	return "sh -c '" + quote.Replace(script) + "'"
+}
+
+// getEnvdDownloadURL 生成按发布版本、系统和架构选择的下载地址。
+func getEnvdDownloadURL(version string) string {
 	// 1. 正式版本下载同名发布包，其他构建使用最新发布包。
 	release := "latest/download"
 	if envdReleaseVersion.MatchString(version) {
 		release = "download/" + version
 	}
-	return `mkdir -p ~/.local/bin && curl -fL -o ~/.local/bin/openvaala-envd "https://github.com/VaalaCat/openvaala/releases/` + release + `/openvaala-envd-$(uname -s | tr A-Z a-z)-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')" && chmod +x ~/.local/bin/openvaala-envd`
+	return `"https://github.com/VaalaCat/openvaala/releases/` + release + `/openvaala-envd-$(uname -s | tr A-Z a-z)-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"`
 }
 
 // GetEnvdConnectOptions 返回各安装方式的安装和连接命令。

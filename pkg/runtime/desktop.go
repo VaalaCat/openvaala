@@ -176,7 +176,10 @@ func getDesktopProcessRequest(kind defs.ExecutorKind, version uint32) (workspace
 	case defs.ExecutorKindLocal:
 		return desktophost.LocalProcessRequest(version)
 	case defs.ExecutorKindSSH:
-		return workspace.ProcessRequest{Command: `export PATH="$HOME/.local/bin:$HOME/go/bin:/usr/local/bin:$PATH"; test -x "$(command -v openvaala-envd)" || exit 127; exec openvaala-envd` + args}, nil
+		// 2. SSH 工作区在远端用 Bash 执行这条命令。
+		return workspace.ProcessRequest{Command: `export PATH="$HOME/.local/bin:$HOME/go/bin:/usr/local/bin:$PATH"; host=$(command -v openvaala-envd); test -x "$host" || exit 127; ` +
+			`version=$("$host" --version 2>/dev/null); ` +
+			`printf '%s%s\t%s\n' '` + desktopwire.ProcessVersionPrefix + `' "${version#openvaala-envd version }" "$(realpath "$host" 2>/dev/null)" >&2; exec "$host"` + args}, nil
 	default:
 		return workspace.ProcessRequest{}, &desktopwire.DesktopError{Code: desktopwire.DesktopErrorNotSupported, Message: "executor does not support desktop access"}
 	}

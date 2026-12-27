@@ -8,6 +8,15 @@ import (
 
 const ProcessErrorPrefix = "openvaala-envd-error: "
 
+// ProcessVersionPrefix 标记启动方写出的版本和路径，两者用制表符分隔。
+const ProcessVersionPrefix = "openvaala-envd-version: "
+
+// DesktopHostVersionReporter 接收一次内置桌面采集的版本信息。
+type DesktopHostVersionReporter interface {
+	// ReportDesktopHostVersion 交付版本和支持原地升级的路径；未知时为空。
+	ReportDesktopHostVersion(envdVersion, envdPath string)
+}
+
 // ── Desktop 接入错误 ──
 
 // DesktopError 是桌面打不开或中途断开的原因，面板按 Code 选择文案和按钮。

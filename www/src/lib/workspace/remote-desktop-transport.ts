@@ -1,4 +1,7 @@
-import type { DesktopError } from "../api/protocol.gen"
+import type {
+  DesktopError,
+  DesktopHostVersionMismatchParams,
+} from "../api/protocol.gen"
 import type { ServerConnection } from "../api/server-connection"
 import type {
   DesktopTransport,
@@ -11,7 +14,8 @@ export async function attachDesktopTransport(
   connection: ServerConnection,
   executorID: string,
   { signal, sessionVersion }: DesktopTransportContext,
-  onClosed: (error: DesktopError) => void
+  onClosed: (error: DesktopError) => void,
+  onHostVersionMismatch: (mismatch: DesktopHostVersionMismatchParams) => void
 ): Promise<DesktopTransport> {
   // 1. 在 attach 回复内同步登记接收回调。
   signal.throwIfAborted()
@@ -31,13 +35,17 @@ export async function attachDesktopTransport(
     if (id === streamID) deliver("control", bytes)
   })
   const stopNotifications = connection.listenServer((event) => {
-    if (
-      event.method !== "desktop/closed" ||
-      event.params.stream_id !== streamID
-    )
-      return
-    streamID = undefined
-    onClosed(event.params.error)
+    switch (event.method) {
+      case "desktop/closed":
+        if (event.params.stream_id !== streamID) return
+        streamID = undefined
+        onClosed(event.params.error)
+        break
+      case "desktop/host_version_mismatch":
+        if (streamID !== undefined && event.params.stream_id === streamID)
+          onHostVersionMismatch(event.params)
+        break
+    }
   })
   const close = () => {
     signal.removeEventListener("abort", close)

@@ -66,6 +66,8 @@ openvaala-app app --webview     # WebView 窗口
 
 ## 安装桌面服务 {#desktop-host}
 
+升级 `openvaala` 时，把 `openvaala-envd` 一起换成同一版本。版本不一致时，桌面面板会提示。
+
 先到[发布页](https://github.com/VaalaCat/openvaala/releases)看看和 `openvaala` 同版本的发布是否已经提供 `openvaala-envd`。旧版本没有这个文件。Linux 和 macOS 的文件名分别是 `openvaala-envd-linux-amd64`、`openvaala-envd-linux-arm64`、`openvaala-envd-darwin-amd64`、`openvaala-envd-darwin-arm64`。
 
 Windows 上下载 `openvaala-envd-windows-amd64.exe` 或 `openvaala-envd-windows-arm64.exe`，改名为 `openvaala-envd.exe`，放到 `openvaala.exe` 旁。NSIS 安装的 App 已内置桌面服务。本机 Executor 和反向连接的 envd Executor 都可以采集 Windows 桌面，运行进程必须在已登录的图形会话中。SSH Executor 不支持采集 Windows 桌面。目前仅验证了交叉编译，未在 Windows 真机运行。

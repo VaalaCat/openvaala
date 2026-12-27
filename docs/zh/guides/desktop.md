@@ -50,6 +50,8 @@ openvaala-app app --webview     # WebView 窗口
 
 用桌面版 App 启动的 Runtime 服务自带桌面服务。如果 App 接上的是由独立 CLI `openvaala` 启动的服务，要在那台机器上[另装 `openvaala-envd`](../getting-started/install.md#desktop-host)，或给 Executor 配置 VNC。仅在查看端安装 App 不会给远端装上桌面服务。
 
+升级 `openvaala` 时，把单独安装的 `openvaala-envd` 一起换成同一版本。版本不一致时，桌面面板会提示。
+
 关掉窗口不会停下你已经发出的任何任务：正在运行的 Turn 会继续，可能继续消耗模型 Provider 的额度。原生界面终端面板里打开的终端也会继续运行，下次启动后回到终端面板。
 
 在目标机器的「设置 → World → 远程访问」打开开关，保存并重启。用另一台设备扫码，或在桌面系统上运行 `openvaala app --url '<远程访问链接>'`。即使加了 `--webview`，World 链接也会用原生界面打开。App 会把连接和 Token 保存在服务器列表中。

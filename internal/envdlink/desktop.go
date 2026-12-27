@@ -45,8 +45,12 @@ func (c *envdConnectionImpl) RunDesktop(ctx context.Context, version uint32, app
 		return &desktopwire.DesktopError{Code: desktopwire.DesktopErrorConnectFailed, Message: "desktop machine is offline"}
 	}
 	link := c.link
+	buildVersion := c.buildVersion
 	stream := link.OpenStream(StreamOpt{Priority: P2, IsResumable: false})
 	c.mu.Unlock()
+	if reporter, ok := app.(desktopwire.DesktopHostVersionReporter); ok {
+		reporter.ReportDesktopHostVersion(buildVersion, "")
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(stream.GetResetContext(), cancel)
 	defer stop()

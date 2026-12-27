@@ -1067,6 +1067,14 @@ type DesktopClosedParams struct {
 	Error    desktopwire.DesktopError `json:"error"`
 }
 
+// DesktopHostVersionMismatchParams 由服务端在内置桌面采集版本不一致时发给所属连接。
+type DesktopHostVersionMismatchParams struct {
+	StreamID       uint32 `json:"stream_id"`
+	EnvdVersion    string `json:"envd_version"`
+	ServeVersion   string `json:"serve_version"`
+	UpgradeCommand string `json:"upgrade_command,omitempty"`
+}
+
 // ExecutorStatusParams 选择要订阅或退订的 envd Executor。
 type ExecutorStatusParams struct {
 	ExecutorID string `json:"executor_id"`

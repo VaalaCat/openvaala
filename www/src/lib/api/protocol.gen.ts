@@ -1004,6 +1004,17 @@ export interface DesktopError {
  */
 export type DesktopErrorCode = "connect_failed" | "connection_lost" | "envd_missing" | "environment_missing" | "not_supported" | "password_rejected" | "permission_required" | "version_mismatch";
 
+// From runtimeprotocol/types.go
+/**
+ * DesktopHostVersionMismatchParams 由服务端在内置桌面采集版本不一致时发给所属连接。
+ */
+export interface DesktopHostVersionMismatchParams {
+    stream_id: number;
+    envd_version: string;
+    serve_version: string;
+    upgrade_command?: string;
+}
+
 // From storage/page.go
 /**
  * Direction 是 Record 与 Log 读取的方向。
@@ -4694,6 +4705,7 @@ export interface NotificationParams {
     "browser/event": BrowserMessageParams;
     "browser/closed": BrowserClosedParams;
     "desktop/closed": DesktopClosedParams;
+    "desktop/host_version_mismatch": DesktopHostVersionMismatchParams;
     "terminal/output": TerminalOutputParams;
     "terminal/exited": TerminalExitedParams;
     "terminal/listChanged": TerminalListResult;

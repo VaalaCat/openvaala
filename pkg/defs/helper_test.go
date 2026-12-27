@@ -1,13 +1,72 @@
 package defs
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func TestEnvdUpgradeCommand(t *testing.T) {
+	for _, tc := range []struct{ version, path string }{
+		{"dev", "/opt/openvaala-envd"},
+		{"v0.11.6+dirty", "/opt/openvaala-envd"},
+		{"v0.11.6", "./openvaala-envd"},
+		{"v0.11.6", "/opt/unsafe\npath"},
+	} {
+		if command := GetEnvdUpgradeCommand(tc.version, tc.path); command != "" {
+			t.Errorf("generated upgrade command for %q, %q", tc.version, tc.path)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX update command")
+	}
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.ReadFile(sleep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const replacement = "#!/bin/sh\necho upgraded\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/VaalaCat/openvaala/releases/download/v0.11.6/openvaala-envd-") {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(replacement))
+	}))
+	defer server.Close()
+	for _, shell := range []string{"sh", "bash", "zsh", "fish"} {
+		t.Run(shell, func(t *testing.T) {
+			if _, err := exec.LookPath(shell); err != nil {
+				t.Skipf("%s not installed", shell)
+			}
+			path := filepath.Join(t.TempDir(), `openvaala envd's\binary`)
+			if err := os.WriteFile(path, original, 0700); err != nil {
+				t.Fatal(err)
+			}
+			process := exec.CommandContext(t.Context(), path, "60")
+			if err := process.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = process.Process.Kill(); _ = process.Wait() }()
+			command := strings.Replace(GetEnvdUpgradeCommand("v0.11.6", path), "https://github.com", server.URL, 1)
+			if out, err := exec.CommandContext(t.Context(), shell, "-c", command).CombinedOutput(); err != nil {
+				t.Fatalf("upgrade: %v: %s", err, out)
+			}
+			if out, err := exec.CommandContext(t.Context(), path).Output(); err != nil || string(out) != "upgraded\n" {
+				t.Fatalf("new executable: %v: %q", err, out)
+			}
+		})
+	}
+}
 
 func TestEnvdConnectCommands(t *testing.T) {
 	for _, tc := range []struct{ version, docker, module, release string }{

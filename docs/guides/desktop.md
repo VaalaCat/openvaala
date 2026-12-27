@@ -50,6 +50,8 @@ A runtime server started by the desktop app keeps running after you close the wi
 
 A runtime server started by the desktop App has a desktop host built in. If the App connects to a server started by the standalone `openvaala` CLI, [install `openvaala-envd` separately](../getting-started/install.md#desktop-host) on the server or configure VNC for the executor. Installing the App on the viewing device doesn’t install the host on the remote machine.
 
+When you upgrade `openvaala`, upgrade any separately installed `openvaala-envd` to the same version. The desktop panel warns if the versions don’t match.
+
 Closing a window does not stop anything you have sent: running turns continue and may keep using your model provider's quota. Terminals opened in the native interface's terminal panel keep running too, and come back in the terminal panel the next time you start the app.
 
 On the target machine, enable **Settings → World → Remote access**, then save and restart. Scan the QR code on another device or run `openvaala app --url '<remote access link>'` on a desktop. World links always open in the native interface, even with `--webview`. The app saves the connection and token in the server list.
