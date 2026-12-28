@@ -1,0 +1,1 @@
+var e=`/web/v1/assets/go-desktop-browser.wasm-DGtKvVCZ.gz`;export{e as default};

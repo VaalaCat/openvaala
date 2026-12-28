@@ -1,0 +1,27 @@
+{
+  "id": "./",
+  "name": "OpenVaala",
+  "short_name": "OpenVaala",
+  "start_url": "./?launch=pwa",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#878787",
+  "icons": [
+    {
+      "src": "icons/openvaala-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "icons/openvaala-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "icons/openvaala-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
