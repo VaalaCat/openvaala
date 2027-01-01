@@ -32,9 +32,10 @@ type remoteServer struct {
 type UIMode string
 
 const (
-	UIModeNative   UIMode = "native"
-	UIModeWebView  UIMode = "webview"
-	desktopMinSize        = 240
+	UIModeNative             UIMode = "native"
+	UIModeWebView            UIMode = "webview"
+	desktopMinSize                  = 240
+	defaultDesktopColorDepth        = frame.ColorDepthRGB565
 )
 
 type preferences struct {
@@ -43,6 +44,8 @@ type preferences struct {
 	ActiveConversationServer string                   `json:"active_conversation_server,omitempty"`
 	BrowserStream            browserStreamPreferences `json:"browser_stream"`
 	DesktopDirectTouch       bool                     `json:"desktop_direct_touch,omitempty"`
+	DesktopRemoteIME         bool                     `json:"desktop_remote_ime,omitempty"`
+	DesktopReverseScroll     bool                     `json:"desktop_reverse_scroll,omitempty"`
 	DesktopTransferSize      string                   `json:"desktop_transfer_size,omitempty"`
 	DesktopQuality           string                   `json:"desktop_quality,omitempty"`
 	DesktopColorDepth        frame.ColorDepth         `json:"desktop_color_depth,omitempty"`
@@ -58,6 +61,7 @@ type preferences struct {
 	TerminalFontSize         int                      `json:"terminal_font_size"`
 	BodyFont                 string                   `json:"body_font"`
 	TitleFont                string                   `json:"title_font"`
+	TrajectoryDetailWidth    float32                  `json:"trajectory_detail_width,omitempty"`
 	JSONWrap                 bool                     `json:"json_wrap,omitempty"`
 	ProcessAggregation       processAggregation       `json:"process_aggregation"`
 	// NotifyOnFinish 为真时，窗口不在前台的对话完成后发系统通知。
@@ -67,14 +71,16 @@ type preferences struct {
 	WindowPinned   bool               `json:"window_pinned,omitempty"`
 	Workspace      kit.WorkspaceState `json:"workspace"`
 	// ActiveServer 为空或 "local" 表示连接本机 serve，否则为 RemoteServers 中的服务器 ID。
-	ActiveServer        string                                                     `json:"active_server,omitempty"`
-	RemoteServers       []remoteServer                                             `json:"remote_servers,omitempty"`
-	ThisComputer        map[string]thisComputerLink                                `json:"this_computer,omitempty"`
-	SidebarView         string                                                     `json:"sidebar_view,omitempty"`
-	HiddenServers       []string                                                   `json:"hidden_servers,omitempty"`
-	ProjectExpanded     map[string]bool                                            `json:"project_expanded,omitempty"`
-	ProjectManualOrder  []string                                                   `json:"project_manual_order,omitempty"`
-	ConversationLayouts map[string]map[defs.ConversationID]savedConversationLayout `json:"conversation_layouts,omitempty"`
+	ActiveServer         string                                                     `json:"active_server,omitempty"`
+	RemoteServers        []remoteServer                                             `json:"remote_servers,omitempty"`
+	ThisComputer         map[string]thisComputerLink                                `json:"this_computer,omitempty"`
+	AgentCreatedOrder    bool                                                       `json:"agent_created_order,omitempty"`
+	ShowBackgroundAgents bool                                                       `json:"show_background_agents,omitempty"`
+	SidebarView          string                                                     `json:"sidebar_view,omitempty"`
+	HiddenServers        []string                                                   `json:"hidden_servers,omitempty"`
+	ProjectExpanded      map[string]bool                                            `json:"project_expanded,omitempty"`
+	ProjectManualOrder   []string                                                   `json:"project_manual_order,omitempty"`
+	ConversationLayouts  map[string]map[defs.ConversationID]savedConversationLayout `json:"conversation_layouts,omitempty"`
 }
 
 // browserStreamPreferences 保存新开浏览器的画质和接入帧率。
@@ -125,13 +131,12 @@ const (
 	panelFiles   = "files"
 	panelAgent   = "agent"
 	panelContext = "context"
-	panelTurns   = "turns"
 	panelRPC     = "rpc"
 	panelDebug   = "debug"
 )
 
 // 右 Dock 的面板 ID 按状态栏按钮顺序排列。
-var rightPanelIDs = []string{panelAgent, panelContext, panelTurns, panelRPC, panelDebug, panelFiles}
+var rightPanelIDs = []string{panelAgent, panelContext, panelRPC, panelDebug, panelFiles}
 
 func defaultPreferences() preferences {
 	return preferences{
@@ -194,6 +199,9 @@ func (d *Desktop) loadPreferences() error {
 	}
 	if d.isMobile() {
 		p.Width, p.Height = defaults.Width, defaults.Height
+	}
+	if !slices.Contains(rightPanelIDs, p.Workspace.Right.ActivePanel) {
+		p.Workspace.Right.ActivePanel = panelAgent
 	}
 	if p.Width < desktopMinSize || p.Height < desktopMinSize || p.Width > 16384 || p.Height > 16384 || !isValidWorkspace(p.Workspace) || (p.Theme != "system" && p.Theme != "light" && p.Theme != "dark") || (p.Language != "zh-CN" && p.Language != "en") {
 		d.preferencesBroken = true

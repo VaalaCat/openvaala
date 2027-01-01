@@ -83,7 +83,7 @@ Agent 能在不同对话之间记住事情，比如「这个项目的测试用 t
 
 ## MCP server
 
-`~/.config/openvaala/mcp_servers/` 里每个文件声明一个 [Model Context Protocol](https://modelcontextprotocol.io) server。它的工具在模型看来名字是 `mcp__<id>__<tool>`。
+`~/.config/openvaala/mcp_servers/` 里每个文件声明一个 [Model Context Protocol](https://modelcontextprotocol.io) server。它的工具名是 `mcp__<id>__<tool>`。[Code Mode](../guides/conversations.md#code-mode) 可用时，模型按需查找这些工具，它们不直接出现在模型的工具列表里。
 
 ```yaml
 # mcp_servers/serena.yaml：本机进程

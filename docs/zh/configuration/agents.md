@@ -37,6 +37,7 @@ max_steps: 50                        # 可选；默认 0，不限
 - `model`：用哪个模型：`provider` 是 `models/` 里的 Provider id，`model` 是这个 Provider 里的模型 id（默认 `default`）。不写时用 `models.default_model`，见[选择模型](models.md#选择模型)。
 - `compact_model`：上下文快满时总结对话的模型。默认和 `model` 相同。它的上下文窗口不能比主模型小。用一个更便宜、窗口大的模型很合适。
 - `tools`：这个 Agent 能用的文件和命令工具。不写表示全部能用。见[限制 Agent 能用的工具](tools.md#限制-agent-能用的工具)。
+- `code_mode`：启用此原生 Agent 的 [Code Mode](../guides/conversations.md#code-mode)。默认 `true`，设为 `false` 可关闭。不适用于外部 Agent。
 - `skills`：这个 Agent 能用的 skill，按名字写（插件里的 skill 写成 `<plugin>:<skill>`）。不写表示全部能用。
 - `mcp_servers`：这个 Agent 能用的 MCP server id。不写表示全部能用，包括编辑器提供的；写 `[]` 表示都不用。每个 id 都必须在 `mcp_servers/` 或某个插件里存在（disabled 的也算）。
 - `max_steps`：一轮最多调用几次模型。默认 `0` 表示不限，不能为负数。到最后一次调用时，Agent 不能再用工具，模型会总结已经做完的和还剩下的。这一轮正常结束，你说继续就开始新的一轮。

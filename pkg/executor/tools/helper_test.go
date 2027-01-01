@@ -1,8 +1,34 @@
 package tools
 
 import (
+	"encoding/json"
+	"os"
+	"slices"
 	"testing"
 )
+
+func TestGetCodeModeToolNames(t *testing.T) {
+	data, err := os.ReadFile("testdata/code_mode_previews.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tests []struct {
+		Name, Arguments string
+		Names           []string
+		SearchUsed      bool
+	}
+	if err := json.Unmarshal(data, &tests); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range tests {
+		t.Run(tt.Name, func(t *testing.T) {
+			names, searchUsed := GetCodeModeToolNames(tt.Arguments)
+			if !slices.Equal(names, tt.Names) || searchUsed != tt.SearchUsed {
+				t.Fatalf("工具名 = %v, 使用搜索 = %v；预期 %v, %v", names, searchUsed, tt.Names, tt.SearchUsed)
+			}
+		})
+	}
+}
 
 // TestIsExtensionGroupPattern 验证只有未转义、不在方括号里的 (? 才算扩展分组。
 func TestIsExtensionGroupPattern(t *testing.T) {

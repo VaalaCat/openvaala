@@ -537,6 +537,12 @@ func (e *testToolExecutor) GetToolsForEnvironments(ctx context.Context, _ []exec
 	return e.GetTools(ctx)
 }
 
+func (*testToolExecutor) SearchCodeModeTools(string, int) []*defs.ToolDefinition { return nil }
+
+func (*testToolExecutor) CallCodeModeTool(context.Context, *defs.Item) *executor.ExecutionFinishedEvent {
+	panic("unexpected script tool call")
+}
+
 // GetDefinition 返回 lookup 工具的名称和参数定义。
 func (e *testToolExecutor) GetDefinition() *defs.ToolDefinition {
 	// 1. 填写查询工具名、说明和对象参数结构。

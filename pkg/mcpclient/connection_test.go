@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/openvaala/internal/envdlink"
 	"github.com/VaalaCat/openvaala/internal/testprocess"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
@@ -374,6 +375,28 @@ func TestConnection(t *testing.T) {
 				}
 				if state := fixture.connection.GetInfo().State; state != ConnectionStateConnected {
 					t.Fatalf("state = %q, want connected", state)
+				}
+			},
+		},
+		{
+			name: "envd offline wait ends with server unavailable",
+			run: func(t *testing.T, _ *connectionTestFixture) {
+				connections := envdlink.NewEnvdConnections()
+				connections.SetEnvdConnections([]envdlink.EnvdConnectionConfig{{ExecutorID: "remote", HasMachine: true, OfflineWait: time.Millisecond}})
+				envd, _ := connections.GetConnection("remote")
+				opt := workspace.NewEnvdWorkspaceOpt("/work", envd)
+				opt.Machine.PathStyle = defs.PathStylePOSIX
+				ws, err := workspace.NewEnvdWorkspace(opt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				connection, err := NewConnection(NewConnectionOpt(newFakeServerDefinition(binary), ws))
+				if err != nil {
+					t.Fatal(err)
+				}
+				result := callTool(t.Context(), connection, "mcp__fake__echo", "{}")
+				if result.Error == nil || result.Error.Code != "mcp_server_unavailable" || !strings.Contains(result.Error.Message, "remote is offline") {
+					t.Fatalf("offline tool call = %+v, want mcp_server_unavailable with offline details", result.Error)
 				}
 			},
 		},

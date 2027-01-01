@@ -1290,7 +1290,7 @@ func TestSessionTabDelayedReply(t *testing.T) {
 			tester.Frame()
 			tester.Advance(time.Second)
 			if !tester.HasText(want) || tester.HasText("Child message") {
-				t.Fatalf("根页 open=%t details=%+v：%s", root.sessionDetailsOpen, root.sessionDetails, tester.Texts())
+				t.Fatalf("根页 open=%t details=%+v：%s", root.contextPage == contextSessionPage, root.sessionDetails, tester.Texts())
 			}
 		})
 	}

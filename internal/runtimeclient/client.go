@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/VaalaCat/openvaala/pkg/workspace"
 	"slices"
 	"strings"
 	"sync"
@@ -101,6 +102,8 @@ type Client interface {
 	GetGitStatus(ctx context.Context, params *runtime.GitStatusParams) (runtime.GitStatusResult, error)
 	// Exec 在选定 Executor 上执行命令。
 	Exec(ctx context.Context, params *runtime.ExecutorExecRequest) (runtime.ExecutorExecResult, error)
+	// CopyExecutorFile 请求 Runtime 在两个 Executor 之间复制文件。
+	CopyExecutorFile(ctx context.Context, params *runtime.ExecutorCopyFileRequest) (workspace.FileCopyResult, error)
 	// CaptureTerminal 读取近期终端纯文本。
 	CaptureTerminal(ctx context.Context, params *runtimeprotocol.TerminalCaptureParams) (runtimeprotocol.TerminalCaptureResult, error)
 	// GetSkill 读取 Skill 正文。
@@ -801,6 +804,7 @@ func (c *clientImpl) SendBrowser(ctx context.Context, params *runtimeprotocol.Br
 // DesktopAttachment 提供一次桌面接入的通道和可能收到的版本提示。
 type DesktopAttachment struct {
 	session.Lanes
+	DesktopID           string
 	HostVersionMismatch <-chan runtimeprotocol.DesktopHostVersionMismatchParams
 }
 
@@ -816,7 +820,7 @@ func (c *clientImpl) AttachDesktop(ctx context.Context, executorID string, previ
 		return DesktopAttachment{}, err
 	}
 	stream.preview = c.startDesktopPreview(stream.ctx, stream.desktopID, previewBytes)
-	return DesktopAttachment{Lanes: session.Lanes{Control: stream, Preview: stream.preview}, HostVersionMismatch: stream.hostVersionMismatch}, nil
+	return DesktopAttachment{Lanes: session.Lanes{Control: stream, Preview: stream.preview}, DesktopID: stream.desktopID, HostVersionMismatch: stream.hostVersionMismatch}, nil
 }
 
 // OpenTerminal 请求 serve 为本连接新开一个终端。
@@ -2105,6 +2109,13 @@ func (c *clientImpl) handleNotificationReceived(ctx context.Context, input *noti
 	if input.connection != c.connection {
 		return
 	}
+	if input.message.Method == "executor/copyFileProgress" {
+		var progress ExecutorCopyFileProgress
+		if json.Unmarshal(input.message.Params, &progress) == nil {
+			c.emit(ctx, &progress)
+		}
+		return
+	}
 	if input.message.Method == "executor/statusUpdated" {
 		var update ExecutorStatusChanged
 		if err := json.Unmarshal(input.message.Params, &update); err != nil {
@@ -2523,6 +2534,12 @@ func (c *clientImpl) UploadAttachmentChunk(ctx context.Context, params *runtimep
 // Exec 在选定 Executor 上执行命令。
 func (c *clientImpl) Exec(ctx context.Context, params *runtime.ExecutorExecRequest) (runtime.ExecutorExecResult, error) {
 	return callResult[runtime.ExecutorExecResult](ctx, c, "executor/exec", params)
+}
+
+// CopyExecutorFile 请求 Runtime 在两个 Executor 之间复制文件。
+func (c *clientImpl) CopyExecutorFile(ctx context.Context, params *runtime.ExecutorCopyFileRequest) (workspace.FileCopyResult, error) {
+	// 1. 提交复制请求并等待最终结果。
+	return callResult[workspace.FileCopyResult](ctx, c, "executor/copyFile", params)
 }
 
 // CaptureTerminal 读取近期终端纯文本。

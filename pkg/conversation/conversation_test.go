@@ -1373,7 +1373,7 @@ func TestConversationClientExecutorChanges(t *testing.T) {
 			finishTurn(addedInput, receiveModelRequest(t, model), true)
 
 			details, err := c.GetSessionDetails(t.Context(), c.GetRootSessionID())
-			if err != nil || len(details.Executors) != 1 || details.Executors[0].ID != "local" || !slices.Contains(details.Tools, "mcp__desk__ping") {
+			if err != nil || len(details.Executors) != 1 || details.Executors[0].ID != "local" || !slices.ContainsFunc(details.Tools, func(tool defs.ToolDefinition) bool { return tool.Name == "mcp__desk__ping" }) {
 				t.Fatalf("Session details = %+v, %v", details, err)
 			}
 			registration.Servers = nil
@@ -1704,7 +1704,11 @@ func TestConversationExtraTools(t *testing.T) {
 				if got := slices.Sorted(slices.Values(requestToolNames(request))); !slices.Equal(got, wantTools) {
 					t.Fatalf("model tools = %v; want %v", got, wantTools)
 				}
-				if got := slices.Sorted(slices.Values(details.Tools)); !slices.Equal(got, wantTools) {
+				var detailNames []string
+				for _, tool := range details.Tools {
+					detailNames = append(detailNames, tool.Name)
+				}
+				if got := slices.Sorted(slices.Values(detailNames)); !slices.Equal(got, wantTools) {
 					t.Fatalf("Session details tools = %v; want %v", got, wantTools)
 				}
 				if toolName != "" {
@@ -3661,6 +3665,7 @@ func TestConversationListSessionInfos(t *testing.T) {
 
 // TestConversationGetSessionDetails 检查 GetSessionDetails 返回的模型、Executor、工具和 Skill，以及它不等 MCP 连接、不请求模型。
 func TestConversationGetSessionDetails(t *testing.T) {
+	localDiskTools := slices.Concat(allLocalToolNames, []string{"copy_file"})
 	// 1. 准备模型、工具、Skill、MCP 连接和不在对话里的 Session 的详情预期。
 	tests := []struct {
 		name          string
@@ -3745,7 +3750,7 @@ func TestConversationGetSessionDetails(t *testing.T) {
 			wantModel:   "test/test",
 			wantCompact: "test/compact-model",
 			wantWindow:  8000,
-			wantTools:   allLocalToolNames,
+			wantTools:   localDiskTools,
 			wantSkills:  []string{"alpha", "beta"},
 		},
 		{
@@ -3755,7 +3760,7 @@ func TestConversationGetSessionDetails(t *testing.T) {
 			wantModel:    "test/test",
 			wantCompact:  "test/compact-model",
 			wantWindow:   8000,
-			wantTools:    allLocalToolNames,
+			wantTools:    localDiskTools,
 			wantSkills:   []string{"alpha", "beta"},
 		},
 		{
@@ -3765,7 +3770,7 @@ func TestConversationGetSessionDetails(t *testing.T) {
 			wantModel:    "test/test",
 			wantCompact:  "test/compact-model",
 			wantWindow:   8000,
-			wantTools:    allLocalToolNames,
+			wantTools:    localDiskTools,
 			wantSkills:   []string{"alpha", "beta"},
 		},
 		{
@@ -3775,7 +3780,7 @@ func TestConversationGetSessionDetails(t *testing.T) {
 			wantModel:    "test/test",
 			wantCompact:  "test/compact-model",
 			wantWindow:   8000,
-			wantTools:    allLocalToolNames,
+			wantTools:    localDiskTools,
 			wantSkills:   []string{"alpha", "beta"},
 		},
 		{
@@ -3786,7 +3791,7 @@ func TestConversationGetSessionDetails(t *testing.T) {
 			wantModel:    "test/test",
 			wantCompact:  "test/compact-model",
 			wantWindow:   8000,
-			wantTools:    allLocalToolNames,
+			wantTools:    localDiskTools,
 			wantSkills:   []string{"alpha", "beta"},
 		},
 		{
@@ -4004,7 +4009,14 @@ func TestConversationGetSessionDetails(t *testing.T) {
 				}
 			}
 			wantTools = slices.Sorted(slices.Values(wantTools))
-			if gotTools := slices.Sorted(slices.Values(got.Tools)); !slices.Equal(gotTools, wantTools) {
+			var detailNames []string
+			for _, tool := range got.Tools {
+				detailNames = append(detailNames, tool.Name)
+				if tool.Description == "" || !json.Valid(tool.InputSchema) {
+					t.Fatalf("invalid tool definition: %s", tool.Name)
+				}
+			}
+			if gotTools := slices.Sorted(slices.Values(detailNames)); !slices.Equal(gotTools, wantTools) {
 				t.Fatalf("tools = %v, want %v", gotTools, wantTools)
 			}
 			requireNoModelRequest(t, model)

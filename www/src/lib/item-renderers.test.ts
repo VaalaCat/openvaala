@@ -151,6 +151,32 @@ test("getToolCallState covers the five card states", () => {
       want: "interrupted",
     },
     {
+      name: "canceled_result_overrides_command_failure",
+      call: call("ready"),
+      result: {
+        call_id: "c1",
+        content: { status: "failed", exit_code: 130 },
+        error: { code: "canceled", message: "Canceled" },
+      },
+      isStreaming: false,
+      isTurnRunning: false,
+      want: "interrupted",
+    },
+    {
+      name: "unknown_outcome_is_interrupted",
+      call: call("ready"),
+      result: {
+        call_id: "c1",
+        content: {
+          code: "outcome_unknown",
+          message: "执行结果未知，请先检查现场，不要直接重复原操作",
+        },
+      },
+      isStreaming: false,
+      isTurnRunning: false,
+      want: "interrupted",
+    },
+    {
       name: "turn_ended_without_result",
       call: call("ready"),
       isStreaming: false,
@@ -1804,5 +1830,135 @@ test("agent change only displays the old and new agent names", async (t) => {
     )
     assert.ok(html.includes(label))
     assert.ok(!html.includes("PRIVATE-HISTORY"))
+  }
+})
+
+test("copy file shows size after the route and errors only in expanded details", async (t) => {
+  Object.assign(globalThis, { React: await import("react") })
+  t.after(() => Reflect.deleteProperty(globalThis, "React"))
+  const { createElement } = await import("react")
+  const { renderToStaticMarkup } = await import("react-dom/server")
+  const { I18nextProvider } = await import("react-i18next")
+  const { QueryClient } = await import("@tanstack/react-query")
+  const { ConversationSync } = await import("./api/conversation-sync")
+  const { ItemDisclosureContext } = await import("./item-renderers")
+  const { ToolCallView } =
+    await import("../components/conversation/tool-call-view")
+  const i18n = createInstance()
+  await i18n.init({ lng: "en", resources: { en: { translation: en } } })
+  const value = {
+    source_executor: "local",
+    source_path: "/build/setup.exe",
+    target_path: "Downloads/setup.exe",
+    executor: "vaadesk",
+  }
+  const raw = JSON.stringify(value)
+  const call = { call_id: "c1", name: "copy_file", arguments: raw }
+  const reason = "fixture destination unavailable"
+  const error = { code: "copy_failed", message: reason }
+  const cases = [
+    { name: "running before first progress", running: true },
+    {
+      name: "whole MB",
+      running: true,
+      progress: [117 * 1024 ** 2, 191 * 1024 ** 2],
+      format: "117 / 191 MB",
+    },
+    {
+      name: "fractional MB",
+      running: true,
+      progress: [3.2 * 1024 ** 2, 8 * 1024 ** 2],
+      format: "3.2 / 8.0 MB",
+    },
+    {
+      name: "fractional GB",
+      running: true,
+      progress: [1.2 * 1024 ** 3, 3.4 * 1024 ** 3],
+      format: "1.2 / 3.4 GB",
+    },
+    {
+      name: "success",
+      content: { bytes: 8192 },
+      size: true,
+      progress: [4096, 8192],
+    },
+    { name: "no byte count" },
+    { name: "failure collapsed", error, content: { bytes: 8192 } },
+    { name: "failure expanded", error, open: true },
+  ]
+  const sync = new ConversationSync(
+    { getServerID: () => "server" } as ConstructorParameters<
+      typeof ConversationSync
+    >[0],
+    new QueryClient(),
+    "conversation"
+  )
+  for (const {
+    name,
+    error,
+    content,
+    open = false,
+    size = false,
+    running = false,
+    progress,
+    format,
+  } of cases) {
+    sync.$toolProgress.set(
+      progress
+        ? {
+            [call.call_id]: {
+              call_id: call.call_id,
+              stream: "file_copy",
+              content: { bytes: progress[0], total: progress[1] },
+            },
+          }
+        : {}
+    )
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nextProvider,
+        { i18n },
+        createElement(
+          ItemDisclosureContext,
+          {
+            value: { open, isChosen: open, onOpenChange: () => {} },
+          },
+          createElement(ToolCallView, {
+            call,
+            arguments: { ok: true, value },
+            result: running
+              ? undefined
+              : {
+                  call_id: call.call_id,
+                  executor: "vaadesk",
+                  error,
+                  content,
+                },
+            viewKey: "copy",
+            sync,
+            isStreaming: false,
+            isTurnRunning: running,
+          })
+        )
+      )
+    )
+    const route = html.indexOf("local:setup.exe → vaadesk")
+    const bytes = html.indexOf("8 kB")
+    assert.ok(route >= 0, name)
+    assert.equal(bytes >= 0, size, name)
+    if (size) assert.ok(route < bytes, name)
+    assert.equal(html.includes('aria-label="Failed"'), !!error, name)
+    assert.equal(html.includes(reason), open, name)
+    assert.equal(html.includes('role="progressbar"'), !!format, name)
+    assert.equal(
+      html.includes('aria-label="Running"'),
+      running && !format,
+      name
+    )
+    if (format) {
+      assert.ok(html.includes(`aria-valuetext="${format}"`), name)
+      assert.ok(html.includes(`aria-valuenow="${progress?.[0]}"`), name)
+      assert.ok(html.includes(`aria-valuemax="${progress?.[1]}"`), name)
+    }
   }
 })

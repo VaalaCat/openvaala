@@ -19,10 +19,10 @@ func TestNormalizeACPToolCallNames(t *testing.T) {
 		{name: "openvaala:custom_tool", want: "openvaala:custom_tool"},
 	} {
 		t.Run(tt.want+"/"+tt.title, func(t *testing.T) {
-			call := &protocolToolCall{name: tt.name, title: tt.title, input: "input", rawOutput: "output"}
-			name, input, output := normalizeACPToolCall(call, sdk.ToolCallStatusCompleted, nil)
-			if name != tt.want || input != call.input || output != call.rawOutput {
-				t.Fatalf("normalized call = (%q, %v, %v), want (%q, %v, %v)", name, input, output, tt.want, call.input, call.rawOutput)
+			call := &protocolToolCall{name: tt.name, title: tt.title, input: "input"}
+			name, input, _ := normalizeACPToolCall(call)
+			if name != tt.want || input != call.input {
+				t.Fatalf("normalized call = (%q, %v), want (%q, %v)", name, input, tt.want, call.input)
 			}
 		})
 	}
@@ -63,6 +63,18 @@ func TestNormalizeACPToolCallArguments(t *testing.T) {
 			title:     "MCP Tool get_skill",
 			inputJSON: `{"ServerName":"openvaala","ToolName":"get_skill","Arguments":{"name":"working","file":"references/go.md"}}`,
 			wantJSON:  `{"name":"working","file":"references/go.md"}`,
+		},
+		{
+			name:      "copy_file",
+			title:     "MCP Tool copy_file",
+			inputJSON: `{"ServerName":"openvaala","ToolName":"copy_file","Arguments":{"source_executor":"local","source_path":"/dist/setup.exe","target_path":"Downloads/setup.exe","executor":"vaadesk"}}`,
+			wantJSON:  `{"source_executor":"local","source_path":"/dist/setup.exe","target_path":"Downloads/setup.exe","executor":"vaadesk"}`,
+		},
+		{
+			name:      "code_exec",
+			title:     "MCP Tool code_exec",
+			inputJSON: `{"ServerName":"openvaala","ToolName":"code_exec","Arguments":{"code":"return 42"}}`,
+			wantJSON:  `{"code":"return 42"}`,
 		},
 		{
 			name:      "flat Claude Code input",
@@ -116,7 +128,7 @@ func TestNormalizeACPToolCallArguments(t *testing.T) {
 				title: tt.title,
 				input: input,
 			}
-			_, arguments, _ := normalizeACPToolCall(call, sdk.ToolCallStatusCompleted, nil)
+			_, arguments, _ := normalizeACPToolCall(call)
 			if !reflect.DeepEqual(arguments, want) {
 				t.Fatalf("arguments = %#v, want %#v", arguments, want)
 			}

@@ -9,14 +9,13 @@ import {
   type IGlobalAttributes,
   type IJsonTabNode,
 } from "flexlayout-react"
-import { atom, type ReadableAtom, type WritableAtom } from "nanostores"
+import { atom, map, type ReadableAtom, type WritableAtom } from "nanostores"
 import { getDraft, setDraft } from "../drafts"
 import { checkAttachmentBudget, getImageBytes } from "../attachments"
 import { i18n } from "../../i18n"
 import { ConversationSync } from "../api/conversation-sync"
 import {
   ErrorCodeConversationNotFound,
-  type ExecutorDetails,
   type ConversationID,
   type FileLocation,
   type GitFileChange,
@@ -32,9 +31,7 @@ import {
   getCachedConversationListEntry,
 } from "../query/conversation"
 import { getRpcErrorMessage, RpcError } from "../rpc-error"
-import { executorListOptions } from "../query/executor"
 import { getSessionName } from "../session-tree"
-import { getWorkspaceActionExecutors } from "../work-location"
 import { createTimeOrderedUUID } from "../utils"
 import {
   getSideConversationQuestionPreview,
@@ -49,6 +46,7 @@ import type {
   SavedConversationWorkspace,
   SplitDirection,
   TabWorkspaceTab,
+  TrajectoryViewport,
 } from "./types"
 
 type SubAgentTab = Extract<TabWorkspaceTab, { kind: "sub-agent" }>
@@ -97,6 +95,7 @@ export class TabWorkspace {
   // 各终端标签页的标题（标签页 ID → 标题）：shell 设的标题或「Executor 目录名」，重名的从第二个起加「 (n)」
   readonly $terminalTitles: ReadableAtom<Record<string, string>>
   readonly $browserTitles = atom<Record<string, string>>({})
+  readonly $trajectoryTabs = map<Record<string, boolean>>({})
   // 布局或标签页每变化一次加一，ConversationWorkspaces 据此保存
   readonly $layoutRevision: ReadableAtom<number>
   private readonly connection: ServerConnection
@@ -122,6 +121,7 @@ export class TabWorkspace {
   >()
   private readonly terminalSessions = new Map<string, TerminalTabSession>()
   private readonly desktopSessions = new Map<string, RemoteDesktopSession>()
+  private readonly conversationWorkspaces?: import("./conversation-workspaces").ConversationWorkspaces
   // 进行中的 terminal/open 数量，标签页在等待期间被关掉的也算：回复到达前终端还没有对应的标签页，列表里的它会被误认为没有标签页
   readonly $pendingClose = atom<string | undefined>()
   private readonly fileDocuments = new Map<string, FileDocument>()
@@ -139,13 +139,15 @@ export class TabWorkspace {
     queryClient: QueryClient,
     runningTerminals: ReadableAtom<TerminalItem[] | undefined>,
     saved: SavedConversationWorkspace | undefined,
-    notifyInfo: (message: string) => void
+    notifyInfo: (message: string) => void,
+    conversationWorkspaces?: import("./conversation-workspaces").ConversationWorkspaces
   ) {
     this.conversationID = conversationID
     this.connection = connection
     this.queryClient = queryClient
     this.runningTerminals = runningTerminals
     this.notifyInfo = notifyInfo
+    this.conversationWorkspaces = conversationWorkspaces
     // 1. 开始根 Session 的同步。
     this.rootSync = new ConversationSync(
       connection,
@@ -285,19 +287,27 @@ export class TabWorkspace {
     return `ov-${this.conversationID.replaceAll("-", "").slice(-12)}`
   }
 
-  // 在指定区域新开终端，选取当前对话可用且支持终端的执行器。
+  // 在指定区域和执行器新开终端，沿用对话里为这台执行器保存的目录。
   async openTerminal(
+    executorID: string,
     tabSetID?: string,
     location: DockLocation = DockLocation.CENTER
   ): Promise<string> {
-    const terminal = await this.getTerminalLocation()
-    if (!terminal) return ""
-    const { executorID, directory } = terminal
-    return this.addTab(
-      { kind: "terminal", executorID, directory },
-      tabSetID,
-      location
-    )
+    // 1. 对话还不可读时不打开；未保存目录时由 serve 决定。
+    try {
+      const { conversation } = await this.queryClient.fetchQuery(
+        conversationOptions(this.connection, this.conversationID)
+      )
+      const directory =
+        conversation.executor_settings.workspace_directories?.[executorID] ?? ""
+      return this.addTab(
+        { kind: "terminal", executorID, directory },
+        tabSetID,
+        location
+      )
+    } catch {
+      return ""
+    }
   }
 
   // 在桌面所属执行器开终端，只为这次打开预填安装命令。
@@ -396,8 +406,13 @@ export class TabWorkspace {
   }
 
   // 在指定区域的右边或下边分出一个新区域，里面开一个新终端
-  split(tabSetID: string, direction: SplitDirection): Promise<string> {
-    return this.openTerminal(tabSetID, DockLocation[direction])
+  split(
+    tabSetID: string,
+    direction: SplitDirection,
+    executorID: string
+  ): Promise<string> {
+    // 1. 用调用方已选定的当前工作位置创建终端。
+    return this.openTerminal(executorID, tabSetID, DockLocation[direction])
   }
 
   // 返回区域菜单里最大化一项的动作：区域已经最大化时是还原；工作区只有一个区域时没有这一项
@@ -503,12 +518,21 @@ export class TabWorkspace {
       )
       if (id) this.selectTab(id)
     }
-    if (id) this.getReplyTarget(id).set({ itemID, excerpt })
+    if (id) this.revealConversationItem(id, itemID, excerpt)
+  }
+
+  revealConversationItem(tabID: string, itemID: string, excerpt = "") {
+    this.$trajectoryTabs.setKey(tabID, undefined)
+    this.getReplyTarget(tabID).set({ itemID, excerpt })
   }
   // 定位请求只活在目标标签中，不随工作区布局保存。
   getReplyTarget(tabID: string): WritableAtom<ReplyTarget | undefined> {
     const tab = this.model.getNodeById(tabID) as TabNode
     return (tab.getExtraData().replyTarget ??= atom<ReplyTarget | undefined>())
+  }
+  getTrajectoryViewport(tabID: string): TrajectoryViewport {
+    const tab = this.model.getNodeById(tabID) as TabNode
+    return (tab.getExtraData().trajectoryViewport ??= {})
   }
   openFileAt(
     location: FileLocation,
@@ -735,6 +759,7 @@ export class TabWorkspace {
     )
     for (const tabID of removedTabIDs) {
       this.releaseTab(tabID)
+      this.$trajectoryTabs.setKey(tabID, undefined)
       delete tabs[tabID]
     }
     if (removedTabIDs.length > 0) this.tabs.set(tabs)
@@ -956,7 +981,12 @@ export class TabWorkspace {
   ): void {
     this.desktopSessions.set(
       tabID,
-      new RemoteDesktopSession(this.connection, tab.executorID)
+      new RemoteDesktopSession(
+        this.connection,
+        tab.executorID,
+        undefined,
+        this.conversationWorkspaces
+      )
     )
   }
 
@@ -1043,33 +1073,6 @@ export class TabWorkspace {
     }
   }
 
-  // 返回新终端的位置；执行器或对话尚不可读时不打开。
-  private async getTerminalLocation(): Promise<
-    | {
-        executorID: string
-        directory: string
-      }
-    | undefined
-  > {
-    try {
-      const [{ conversation }, { executors }] = await Promise.all([
-        this.queryClient.fetchQuery(
-          conversationOptions(this.connection, this.conversationID)
-        ),
-        this.queryClient.fetchQuery(executorListOptions(this.connection)),
-      ])
-      const settings = conversation.executor_settings
-      const { terminal } = getWorkspaceActionExecutors(settings, executors)
-      if (terminal)
-        return {
-          executorID: terminal,
-          directory: settings.workspace_directories?.[terminal] ?? "",
-        }
-    } catch {
-      return undefined
-    }
-  }
-
   // 按布局顺序重算各终端标签页的标题，重名的从第二个起加「 (n)」
   private updateTerminalTitles(): void {
     // 1. 布局里的终端标签页，按区域顺序、区域内的标签页顺序。
@@ -1129,19 +1132,6 @@ function isConversationTab(tab: TabWorkspaceTab | undefined): boolean {
     tab?.kind === "sub-agent" ||
     tab?.kind === "side-conversation"
   )
-}
-
-// 当前工作位置排第一，其余可用桌面沿用服务端列表顺序。
-export function getDesktopExecutorIDs(
-  executors: Pick<ExecutorDetails, "id" | "capabilities">[],
-  defaultExecutorID?: string
-): string[] {
-  const ids = executors
-    .filter((executor) => executor.capabilities.includes("desktop"))
-    .map(({ id }) => id)
-  return ids.includes(defaultExecutorID ?? "")
-    ? [defaultExecutorID!, ...ids.filter((id) => id !== defaultExecutorID)]
-    : ids
 }
 
 function getBrowserHostname(address: string): string {

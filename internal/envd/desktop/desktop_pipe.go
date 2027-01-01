@@ -8,14 +8,13 @@ import (
 	"io"
 	"sync"
 
-	"github.com/VaalaCat/go-desktop/desktop"
 	"github.com/VaalaCat/go-desktop/protocol/session"
 	"github.com/VaalaCat/go-desktop/transport/stdio"
 	"github.com/VaalaCat/openvaala/internal/desktopwire"
 )
 
 // runDesktopPipe 同时接收控制段和额度，发送清晰画面和小图，采集结束时关闭管道。
-func runDesktopPipe(ctx context.Context, server *session.Server, source desktop.Source, stdin io.ReadCloser, stdout io.WriteCloser) error {
+func runDesktopPipe(ctx context.Context, server *session.Server, stdin io.ReadCloser, stdout io.WriteCloser) error {
 	stream, err := stdio.New(stdin, stdout)
 	if err != nil {
 		return err
@@ -75,21 +74,10 @@ func runDesktopPipe(ctx context.Context, server *session.Server, source desktop.
 			}
 		}
 	})
-	tasks.Go(func() {
-		for ctx.Err() == nil {
-			_, changed, err := desktop.ReadPixels(ctx, source)
-			if err != nil {
-				cancel(err)
-				return
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-changed:
-			}
-		}
-	})
 	err = server.ServeLanes(ctx, session.Lanes{Control: control, Preview: preview})
+	if errors.Is(err, session.ErrProtocol) {
+		return err
+	}
 	if cause := context.Cause(ctx); cause != nil {
 		return cause
 	}

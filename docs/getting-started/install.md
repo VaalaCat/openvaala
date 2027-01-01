@@ -32,6 +32,8 @@ Each [release](https://github.com/VaalaCat/openvaala/releases) has:
 
 - **OpenVaala App packages** for macOS (a universal `.dmg` for Apple silicon and Intel, macOS 13 or later) Linux (`.deb` or `.tar.gz`), and Windows (`openvaala-setup-<version>-<arch>.exe`). These packages also contain the full command-line tool. See [OpenVaala App](../guides/desktop.md) for platform dependencies and how to run the bundled CLI.
 
+  On macOS, quit the old version before replacing it. After upgrading, grant Screen Recording and Accessibility permissions again. If OpenVaala previously started at login, remove the old entry in System Settings → General → Login Items and enable login startup again in OpenVaala.
+
   On Linux, download `install.sh` and `openvaala-<version>-linux-<arch>.tar.gz` for your architecture from the same release and put them in the same directory. Run the script there without `sudo`:
 
   ```sh
@@ -66,7 +68,7 @@ Go 1.27.4 or later is required.
 
 ## Install the desktop host {#desktop-host}
 
-Upgrade `openvaala-envd` whenever you upgrade `openvaala`. The desktop panel warns if their versions don’t match.
+Use `openvaala-envd` v0.11.6 or later. The desktop panel warns if the host reports an older release.
 
 Check the [releases page](https://github.com/VaalaCat/openvaala/releases) for `openvaala-envd` in the same release as `openvaala`. Older releases don’t include it. The Linux and macOS files are `openvaala-envd-linux-amd64`, `openvaala-envd-linux-arm64`, `openvaala-envd-darwin-amd64`, and `openvaala-envd-darwin-arm64`.
 
@@ -113,7 +115,7 @@ On Linux, **Connect automatically at startup** adds `--install`, which installs 
 ~/.local/bin/openvaala-envd envd connect --uninstall
 ```
 
-In the desktop App, use **Add this computer** on a remote server to connect without a separate process. Closing the window leaves the connection in the system tray. You can disconnect from the tray or enable login startup in the Executor's settings.
+In the desktop app, select a remote server and turn on **Executor → This computer → Allow remote use of this computer**. No separate process is needed. Closing the window keeps the connection running in the system tray, where you can stop remote use. The **Turn on automatically at startup** setting resumes your enabled remote connections in the background after you sign in. No need to open OpenVaala.
 
 ## From source
 
@@ -146,6 +148,8 @@ To package OpenVaala App for macOS, Linux or Windows:
 script/build-desktop.sh                          # macOS universal; Linux and Windows, amd64 and arm64
 script/build-desktop.sh --platform windows/amd64,windows/arm64
 ```
+
+Use `--version v0.11.7` to set the desktop package and runtime versions. By default, the script uses the nearest reachable `release/v*` tag, or `v0.0.0+dev.<short-commit>` if no such tag exists.
 
 The results are in `dist/desktop/`. A macOS `.dmg`, code signing and notarization need a macOS machine and the matching credentials; on other hosts the script still builds the `.app` and skips those steps (`--skip-dmg` and `--skip-notarize` skip them explicitly).
 

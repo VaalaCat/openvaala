@@ -944,21 +944,27 @@ func TestTouchTabSheetCloseFrames(t *testing.T) {
 	}
 }
 
-// TestPaneBrowserUsesLatestExecutor 验证已经打开的菜单按最新工作位置创建浏览器标签。
-func TestPaneBrowserUsesLatestExecutor(t *testing.T) {
+// TestPaneBrowserUsesSelectedExecutor 验证菜单按工作位置排序，并打开用户选定的浏览器。
+func TestPaneBrowserUsesSelectedExecutor(t *testing.T) {
 	for _, executor := range []string{"remote", "workspace"} {
 		t.Run(executor, func(t *testing.T) {
 			d := testDesktop()
 			openIdleConversation(d, "")
 			pane := d.workspace.selectedPane
 			caps := []defs.ExecutorCapability{defs.ExecutorCapabilityBrowser, defs.ExecutorCapabilityTerminal}
-			d.executors = []conversation.ExecutorDetails{{ID: "local", Capabilities: caps}, {ID: executor, Capabilities: caps}}
-			actions := d.getPaneActions(d.workspace, d.getPaneActionKey(d.workspace, pane))
+			d.executors = []conversation.ExecutorDetails{{ID: "local", Capabilities: caps}, {ID: executor, Capabilities: caps}, {ID: "unavailable", Capabilities: caps}}
 			d.workspace.record.ExecutorSettings.DefaultExecutorID = executor
-			actions[1].OnSelect()
+			d.workspace.record.ExecutorSettings.ExecutorIDs = []string{"local", executor}
+			actions := d.getPaneActions(d.workspace, d.getPaneActionKey(d.workspace, pane))
+			for _, action := range actions {
+				if len(action.Children) != 2 || action.Children[0].Title != executor || action.Children[1].Title != "local" {
+					t.Fatalf("%s 的机器列表顺序不正确：%+v", action.Title, action.Children)
+				}
+			}
+			actions[1].Children[1].OnSelect()
 			browser, ok := pane.getSelectedTab().(*browserTab)
-			if !ok || browser.executorID != executor {
-				t.Fatalf("浏览器未使用最新执行器 %q：%+v", executor, browser)
+			if !ok || browser.executorID != "local" {
+				t.Fatalf("浏览器未使用选中的执行器 local：%+v", browser)
 			}
 		})
 	}

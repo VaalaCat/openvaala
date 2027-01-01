@@ -69,7 +69,7 @@ func (d *Desktop) touchWorkspaceHeader(host string, tabsOpen, settingsOpen, serv
 	if opening == nil {
 		switch tab := w.selectedPane.getSelectedTab().(type) {
 		case *browserTab:
-			d.browserToolbarContent(w.selectedPane, tab, true, &opt)
+			d.browserToolbarContent(w.selectedPane, tab, func() browserToolbarLayout { return browserToolbarNarrow }, &opt)
 			return
 		case *remoteDesktopTab:
 			d.remoteDesktopToolbar(tab, true, &opt)
@@ -94,73 +94,80 @@ func (d *Desktop) touchNavigationSheets(tabsOpen, settingsOpen *ui.Signal[bool])
 		kit.SheetItem(kit.ListRowOpt{Title: d.t("server.manage"), Icon: kit.IconServer}).OnClick(func() { settingsOpen.Set(false); d.openServersDialog() })
 	})
 	kit.BottomSheet(tabsOpen, d.t("mobile.tabs"), func() {
-		// 1. 按标签对象更新列表，关闭回调按对象查找最新下标。
-		type tabSheetRow struct {
-			tab                               desktopTab
-			pane                              *desktopPane
-			title, suffix, description, close string
-			icon                              *ui.SVG
-			selected                          bool
-		}
-		w := d.workspace
-		ui.For(func() []tabSheetRow {
-			w.tabListChanged.Get()
-			w.sessionInfosChanged.Get()
-			w.getRootSessionTab().optionsChanged.Get()
-			d.filesChanged.Get()
-			d.terminalChanged.Get()
-			var rows []tabSheetRow
-			for pane := range w.layout.leaves {
-				for i, tab := range d.getPaneTabs(w, pane, false) {
-					rows = append(rows, tabSheetRow{pane.tabs[i], pane, tab.Title, tab.TitleSuffix, tab.DirtyLabel, tab.CloseLabel, tab.Icon, pane == w.selectedPane && tab.Selected})
-				}
-			}
-			return rows
-		}, func(row tabSheetRow) desktopTab { return row.tab }, func(tab tabSheetRow) {
-			row := kit.ListRowOpt{Title: tab.title, TitleSuffix: tab.suffix, Description: tab.description, Icon: tab.icon, Selected: tab.selected}
-			if tab.close != "" {
-				row.Buttons = []kit.IconAction{{Icon: kit.IconX, Label: tab.close, OnClick: func() {
-					if i := slices.Index(tab.pane.tabs, tab.tab); i >= 0 {
-						d.closePaneTab(w, tab.pane, i)
-					}
-				}}}
-			}
-			item := kit.SheetItem(row).OnClick(func() {
-				if i := slices.Index(tab.pane.tabs, tab.tab); i >= 0 {
-					tabsOpen.Set(false)
-					w.selectTab(tab.pane, i)
-				}
-			})
-			if tab.close != "" {
-				item.Style(kit.SheetRowTransition())
-			}
-		})
-		// 2. 新建操作跟随选中的分栏和工作位置。
-		kit.SheetSeparator()
-		kit.SheetItem(kit.ListRowOpt{Icon: kit.IconPlus, Title: d.t("new.conversation")}).OnClick(func() { tabsOpen.Set(false); d.startNewConversation() })
-		keys := ui.NewMemoFunc(func() paneActionKey {
-			w.tabListChanged.Get()
-			w.getRootSessionTab().optionsChanged.Get()
-			d.connectionChanged.Get()
-			return d.getPaneActionKey(w, w.selectedPane)
-		}, paneActionKey.isEqual)
-		ui.Dynamic(func() {
-			for _, action := range d.getPaneActions(w, keys.Get()) {
-				opt := kit.ListRowOpt{Icon: action.Icon, Title: action.Title}
-				if action.Value != "" {
-					opt.Trailing = func() { kit.RowDescription(action.Value) }
-				}
-				row := kit.SheetItem(opt)
-				if len(action.Children) != 0 {
-					for i, child := range action.Children {
-						action.Children[i].OnSelect = func() { tabsOpen.Set(false); child.OnSelect() }
-					}
-					kit.MenuButton(row, action.Children)
+		d.touchWorkspaceTabRows(d.workspace, nil, tabsOpen)
+	})
+}
+
+// touchWorkspaceTabRows 列出工作区标签和新建入口，可排除已在当前面板显示的标签。
+func (d *Desktop) touchWorkspaceTabRows(w *desktopConversation, excluded desktopTab, sheetOpen *ui.Signal[bool]) {
+	// 1. 按标签对象更新列表，关闭回调按对象查找最新下标。
+	type tabSheetRow struct {
+		tab                               desktopTab
+		pane                              *desktopPane
+		title, suffix, description, close string
+		icon                              *ui.SVG
+		selected                          bool
+	}
+	ui.For(func() []tabSheetRow {
+		w.tabListChanged.Get()
+		w.sessionInfosChanged.Get()
+		w.getRootSessionTab().optionsChanged.Get()
+		d.filesChanged.Get()
+		d.terminalChanged.Get()
+		var rows []tabSheetRow
+		for pane := range w.layout.leaves {
+			for i, tab := range d.getPaneTabs(w, pane, false) {
+				if pane.tabs[i] == excluded {
 					continue
 				}
-				row.OnClick(func() { tabsOpen.Set(false); action.OnSelect() })
+				rows = append(rows, tabSheetRow{pane.tabs[i], pane, tab.Title, tab.TitleSuffix, tab.DirtyLabel, tab.CloseLabel, tab.Icon, pane == w.selectedPane && tab.Selected})
+			}
+		}
+		return rows
+	}, func(row tabSheetRow) desktopTab { return row.tab }, func(tab tabSheetRow) {
+		row := kit.ListRowOpt{Title: tab.title, TitleSuffix: tab.suffix, Description: tab.description, Icon: tab.icon, Selected: tab.selected}
+		if tab.close != "" {
+			row.Buttons = []kit.IconAction{{Icon: kit.IconX, Label: tab.close, OnClick: func() {
+				if i := slices.Index(tab.pane.tabs, tab.tab); i >= 0 {
+					d.closePaneTab(w, tab.pane, i)
+				}
+			}}}
+		}
+		item := kit.SheetItem(row).OnClick(func() {
+			if i := slices.Index(tab.pane.tabs, tab.tab); i >= 0 {
+				sheetOpen.Set(false)
+				w.selectTab(tab.pane, i)
 			}
 		})
+		if tab.close != "" {
+			item.Style(kit.SheetRowTransition())
+		}
+	})
+	// 2. 新建操作跟随选中的分栏和工作位置。
+	kit.SheetSeparator()
+	kit.SheetItem(kit.ListRowOpt{Icon: kit.IconPlus, Title: d.t("new.conversation")}).OnClick(func() { sheetOpen.Set(false); d.startNewConversation() })
+	keys := ui.NewMemoFunc(func() paneActionKey {
+		w.tabListChanged.Get()
+		w.getRootSessionTab().optionsChanged.Get()
+		d.connectionChanged.Get()
+		return d.getPaneActionKey(w, w.selectedPane)
+	}, paneActionKey.isEqual)
+	ui.Dynamic(func() {
+		for _, action := range d.getPaneActions(w, keys.Get()) {
+			opt := kit.ListRowOpt{Icon: action.Icon, Title: action.Title}
+			if action.Value != "" {
+				opt.Trailing = func() { kit.RowDescription(action.Value) }
+			}
+			row := kit.SheetItem(opt)
+			if len(action.Children) != 0 {
+				for i, child := range action.Children {
+					action.Children[i].OnSelect = func() { sheetOpen.Set(false); child.OnSelect() }
+				}
+				kit.MenuButton(row, action.Children)
+				continue
+			}
+			row.OnClick(func() { sheetOpen.Set(false); action.OnSelect() })
+		}
 	})
 }
 

@@ -1,3 +1,4 @@
+import { memo } from "react"
 import { useTranslation } from "react-i18next"
 import { Button } from "@/components/ui/button"
 import {
@@ -15,7 +16,7 @@ import { formatFullInteger, formatNumberUnit } from "@/lib/number-unit"
 import { cn } from "@/lib/utils"
 
 // 展示紧凑 token 数量，通过键盘或触摸展开完整整数。
-export function TokenNumberValue({
+export const TokenNumberValue = memo(function TokenNumberValue({
   value,
   prefix = "",
   interactive = true,
@@ -52,7 +53,10 @@ export function TokenNumberValue({
         render={
           <Button
             variant="ghost"
-            className={cn("h-5 p-0 text-token text-help selection-value", className)}
+            className={cn(
+              "selection-value h-5 text-help p-0 text-token",
+              className
+            )}
           />
         }
       >
@@ -66,4 +70,4 @@ export function TokenNumberValue({
       </PopoverContent>
     </Popover>
   )
-}
+})

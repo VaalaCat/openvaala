@@ -4,7 +4,7 @@ Open **Desktop** in a conversation in the [web UI](web.md) or [OpenVaala App](de
 
 ## Connect the Desktop panel {#desktop-panel}
 
-Set the conversation’s default executor, then choose **Desktop** from the tab bar’s **+** menu (or the tab drawer on a narrow screen). On Android, this entry is available only when connected to a remote runtime server.
+Choose **Desktop** from the tab bar’s **+** menu (or the workspace tab drawer on a phone). If there are several machines, choose one there without changing the conversation’s default executor. On Android, this entry is available only when connected to a remote runtime server.
 
 1. **Local**: Choose `local`. A runtime server started by the App has a desktop host built in. If you started the server with the CLI, [install `openvaala-envd` separately](../getting-started/install.md#desktop-host) on the machine running `openvaala`. Leave the VNC address blank.
 2. **SSH**: Add and select an [SSH executor](../configuration/executors.md#ssh-executors). Sign in to the target machine as the configured SSH user and install `openvaala-envd` in that user’s `~/.local/bin` or on their `PATH`. You don’t need `openvaala` or the App on the SSH machine. To share an existing desktop, use an account that can access that session.

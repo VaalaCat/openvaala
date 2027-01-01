@@ -18,7 +18,8 @@ import {
 } from "lucide-react"
 import { ReferenceComment } from "./reference-comment"
 import {
-  getBrowserElementTitle,
+  getReferenceLineRange,
+  getReferenceSourceTitle,
   getBrowserLogLocation,
 } from "@/lib/workspace/browser-session"
 import { OverflowTooltip } from "@/components/base/overflow-tooltip"
@@ -43,6 +44,7 @@ export function ReferenceCard({
   const workspace = scope?.workspace
   const { source, excerpt, comment } = reference
   const loc = source.location
+  const lines = getReferenceLineRange(source)
   const element = source.browser_element
   const browserLog = source.kind === "browser_log"
   const logLocation = browserLog ? getBrowserLogLocation(source) : undefined
@@ -50,22 +52,16 @@ export function ReferenceCard({
     element && source.uri ? parseURL(source.uri)?.pathname : undefined
   const popup = useRef<HTMLDivElement>(null)
   const [boundary, setBoundary] = useState<HTMLElement | null>(null)
-  const lines =
-    source.start_line === source.end_line
-      ? String(source.start_line)
-      : `${source.start_line}-${source.end_line}`
   const snippet =
     loc || element || browserLog
       ? []
       : Array.from(excerpt.trim().replace(/\s+/g, " "))
-  const label = browserLog
-    ? excerpt.split(/\r?\n/, 1)[0].trim() || t("workspace.browser.console")
-    : element
-      ? getBrowserElementTitle(element, excerpt)
-      : loc
-        ? `${loc.path.split("/").at(-1)}:${lines}`
-        : snippet.slice(0, 16).join("").trimEnd() +
-            (snippet.length > 16 ? "…" : "") || t("reference.quoteSelection")
+  const label =
+    getReferenceSourceTitle(reference) ||
+    (browserLog
+      ? t("workspace.browser.console")
+      : snippet.slice(0, 16).join("").trimEnd() +
+          (snippet.length > 16 ? "…" : "") || t("reference.quoteSelection"))
   const Icon = browserLog
     ? TerminalIcon
     : element

@@ -395,6 +395,10 @@ func getSessionDetailSections(details conversation.SessionDetails, styles tuiSty
 			value: orDash(value),
 		})
 	}
+	toolNames := make([]string, len(details.Tools))
+	for index, tool := range details.Tools {
+		toolNames[index] = tool.Name
+	}
 	environment = append(environment,
 		panelField{
 			label: "Skills",
@@ -402,7 +406,7 @@ func getSessionDetailSections(details conversation.SessionDetails, styles tuiSty
 		},
 		panelField{
 			label: "工具",
-			value: orDash(strings.Join(details.Tools, ", ")),
+			value: orDash(strings.Join(toolNames, ", ")),
 		},
 	)
 	// 2. 组合对话（标题、ID、Session）、模型（主模型、压缩模型）和执行环境三节。

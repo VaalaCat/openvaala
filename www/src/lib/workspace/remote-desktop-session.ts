@@ -1,4 +1,7 @@
+import { i18n } from "../../i18n"
+import { dismissNotice, notifyTransient } from "../notify"
 import { atom } from "nanostores"
+import { $appState } from "../api/app-bridge"
 import type {
   DesktopError,
   DesktopHostVersionMismatchParams,
@@ -6,6 +9,7 @@ import type {
 import type { ServerConnection } from "../api/server-connection"
 import type { Display, DisplayMode } from "../../generated/desktop/go-desktop"
 import type {
+  DesktopClipboardContent,
   DesktopColorDepth,
   DesktopViewer,
   ViewerStartOptions,
@@ -13,11 +17,21 @@ import type {
 } from "../../generated/desktop/desktop-viewer"
 import {
   $desktopColorDepth,
+  $desktopInputMethod,
   $desktopQuality,
+  $desktopScrollDirection,
   $desktopTransferSize,
   type DesktopTransferSize,
 } from "../appearance/preferences"
-import type { DesktopInput, Size } from "./remote-desktop-input"
+import {
+  type DesktopInput,
+  type DesktopPaste,
+  type DesktopPasteContent,
+  type DesktopScroll,
+  type Point,
+  type Size,
+  type ViewZoom,
+} from "./remote-desktop-input"
 import { attachDesktopTransport } from "./remote-desktop-transport"
 
 export type RemoteDesktopPhase =
@@ -25,6 +39,7 @@ export type RemoteDesktopPhase =
 const videoCodecs = ["h264", "h265", "av1"] as const
 export type DesktopEncoding = "auto" | "off" | (typeof videoCodecs)[number]
 type DesktopScreen = Size & {
+  physicalKeys: boolean
   canResize: boolean
   separateCursor: boolean
   nativeTouch: boolean
@@ -47,7 +62,112 @@ type RemoteCursor = {
 }
 type DesktopSessionError =
   Error | DesktopError | { code: string; message: string }
-type DesktopOperation = "resize" | "display" | "clipboard"
+const desktopNotices = {
+  input: "workspace.desktop.inputRejected",
+  resize: "workspace.desktop.resolutionRejected",
+  display: "workspace.desktop.displayRejected",
+  clipboard: "workspace.desktop.clipboardRejected",
+  readClipboard: "workspace.desktop.clipboardReadFailed",
+  sendImage: "workspace.desktop.clipboardImageSendFailed",
+  copyImageFailed: "workspace.desktop.clipboardImageCopyFailed",
+  remoteIME: "workspace.desktop.remoteIMEUnavailable",
+  sending: "workspace.desktop.clipboardSendingImage",
+  tooLarge: "workspace.desktop.clipboardImageTooLarge",
+  files: "workspace.desktop.clipboardFilesUnsupported",
+  copyImage: "workspace.desktop.clipboardCopyImagePrompt",
+} as const
+const maxClipboardBytes = 8 * 1024 * 1024
+let desktopToastScope = 0
+
+function equalClipboard(
+  a: DesktopClipboardContent,
+  b?: DesktopClipboardContent
+) {
+  return (
+    b !== undefined &&
+    (a.text || "") === (b.text || "") &&
+    (a.png?.length ?? 0) === (b.png?.length ?? 0) &&
+    (!a.png || a.png.every((byte, i) => byte === b.png?.[i]))
+  )
+}
+
+async function encodeClipboardPNG(image: Blob): Promise<Blob> {
+  if (image.type === "image/png") return image
+  const bitmap = await createImageBitmap(image)
+  try {
+    if (bitmap.width * bitmap.height > 32 * 1024 * 1024)
+      throw new RangeError("Clipboard image dimensions exceed the limit")
+    const canvas = document.createElement("canvas")
+    canvas.width = bitmap.width
+    canvas.height = bitmap.height
+    canvas.getContext("2d")!.drawImage(bitmap, 0, 0)
+    return await new Promise((resolve, reject) => {
+      canvas.toBlob(
+        (blob) =>
+          blob ? resolve(blob) : reject(new Error("PNG encoding failed")),
+        "image/png"
+      )
+    })
+  } finally {
+    bitmap.close()
+  }
+}
+
+async function readDesktopClipboard(): Promise<DesktopPasteContent> {
+  const clipboard = navigator.clipboard
+  if (!clipboard?.read) return { text: await clipboard?.readText() }
+  const items = await clipboard.read()
+  let text: string | undefined
+  let image: Blob | undefined
+  for (const item of items) {
+    const imageType = item.types.includes("image/png")
+      ? "image/png"
+      : item.types.find((type) => type.startsWith("image/"))
+    if (imageType) {
+      try {
+        const blob = await item.getType(imageType)
+        if (!blob.size) return { clipboardError: "readClipboard" }
+        image ??= blob
+      } catch {
+        return { clipboardError: "readClipboard" }
+      }
+    } else if (
+      item.types.some((type) => /^(application|audio|video)\//.test(type))
+    ) {
+      return { clipboardError: "files" }
+    }
+    if (item.types.includes("text/plain") && text === undefined)
+      text = await item
+        .getType("text/plain")
+        .then((blob) => blob.text())
+        .catch(() => undefined)
+    if (!imageType && item.types.includes("text/uri-list")) {
+      const uris = await item
+        .getType("text/uri-list")
+        .then((blob) => blob.text())
+        .catch(() => "")
+      if (/^file:/im.test(uris)) return { clipboardError: "files" }
+    }
+  }
+  return { text, image }
+}
+async function writeDesktopClipboard(
+  content: DesktopClipboardContent
+): Promise<void> {
+  if (!content.png?.length)
+    return navigator.clipboard.writeText(content.text ?? "")
+  await navigator.clipboard.write([
+    new ClipboardItem({
+      "image/png": new Blob([new Uint8Array(content.png)], {
+        type: "image/png",
+      }),
+      ...(content.text
+        ? { "text/plain": new Blob([content.text], { type: "text/plain" }) }
+        : {}),
+    }),
+  ])
+}
+
 type CreateViewer = (canvases: {
   canvas: HTMLCanvasElement
   previewCanvas: HTMLCanvasElement
@@ -156,15 +276,13 @@ export class RemoteDesktopSession {
   readonly $cursor = atom<RemoteCursor | undefined>(undefined)
   readonly $pointer = atom<{ x: number; y: number } | undefined>(undefined)
   readonly $readOnly = atom(true)
+  readonly $viewZoom = atom<ViewZoom>({ scale: 1, x: 0, y: 0 })
   readonly $colorDepth = atom($desktopColorDepth.get())
   readonly $encoding = atom<DesktopEncoding>("auto")
   readonly $codecs = atom<(typeof videoCodecs)[number][]>([])
   readonly $videoAvailable = atom(false)
   readonly $showStreamInfo = atom(false)
   readonly $streamInfo = atom<DesktopStreamInfo | undefined>(undefined)
-  readonly $operationError = atom<
-    { message: string; operation?: DesktopOperation } | undefined
-  >(undefined)
   readonly $displays = atom<Display[]>([])
   readonly $displayModes = atom<
     { id: string; modes: DisplayMode[] } | undefined
@@ -172,20 +290,37 @@ export class RemoteDesktopSession {
   private readonly connection: ServerConnection
   private readonly executorID: string
   private readonly createViewer: CreateViewer
+  private readonly conversationWorkspaces?: import("./conversation-workspaces").ConversationWorkspaces
   private readonly stopListening: (() => void)[]
   private surface?: HTMLDivElement
   private viewer?: DesktopViewer
   private viewerAssets?: ViewerStartOptions
   private panelVisible = false
+  private pausedUntil?: ReturnType<typeof setTimeout>
+  private pendingResumeID?: number
+  private drawnResumeID = 0
+  private visualPauseRequest = 0
   private disposed = false
   private generation = 0
   private hostVersionNoticeDismissed = false
   private transportSignal?: AbortSignal
+  private startup?: {
+    startedAt: number
+    desktopID?: string
+    attachedAt?: number
+    handshakeAt?: number
+    receivedAt?: number
+  }
   private videoFailed = false
   private focused = false
-  private controlDown = false
-  private syncedClipboardText?: string
-  private clipboardWriteQueued = false
+  private scrollRemainder: Point = { x: 0, y: 0 }
+  private scrollUnit?: number
+  private scrollPoint?: Point
+  private confirmedClipboard?: DesktopClipboardContent
+  private runningPaste?: { upload?: DesktopClipboardContent }
+  private queuedInputs: DesktopInput[] = []
+  private remoteIMEWarned = false
+  private readonly toastScope = ++desktopToastScope
   private beforeKeyboardInput?: () => void
   private outputViewSize: Size = { width: 0, height: 0 }
   private outputDensity = 1
@@ -193,21 +328,38 @@ export class RemoteDesktopSession {
   private outputPointerDown = false
   private lastOutputSize?: OutputSize
   private outputSizeTimer?: ReturnType<typeof setTimeout>
+  private visualResumeTimer?: ReturnType<typeof setTimeout>
   private streamInfoTimer?: ReturnType<typeof setInterval>
 
   constructor(
     connection: ServerConnection,
     executorID: string,
-    loadViewer = createViewer
+    loadViewer = createViewer,
+    conversationWorkspaces?: import("./conversation-workspaces").ConversationWorkspaces
   ) {
     this.connection = connection
     this.executorID = executorID
     this.createViewer = loadViewer
+    this.conversationWorkspaces = conversationWorkspaces
     this.stopListening = [
       connection.$state.listen(this.updateVisibility),
-      this.$readOnly.listen(() => {
-        this.controlDown = false
-        this.updateInput()
+      $appState.listen((state, previous) => {
+        if (state?.webViewHidden !== previous?.webViewHidden)
+          this.updateVisibility()
+      }),
+      this.$readOnly.listen((readOnly) => {
+        if (readOnly) this.releaseAll()
+        else this.updateInput()
+      }),
+      $desktopInputMethod.listen(() => {
+        this.releaseAll()
+        this.warnRemoteIME()
+      }),
+      $desktopScrollDirection.listen(() => {
+        const point = this.scrollPoint
+        this.scrollPoint = undefined
+        this.scrollRemainder = { x: 0, y: 0 }
+        if (point) this.viewer?.sendScroll(point.x, point.y, 1, 0, 0, true)
       }),
       this.$showStreamInfo.listen(() => this.updateStreamInfo()),
       $desktopTransferSize.listen(() => this.updateOutputSize(false)),
@@ -228,7 +380,81 @@ export class RemoteDesktopSession {
   setVisible(visible: boolean): void {
     if (this.disposed || this.panelVisible === visible) return
     this.panelVisible = visible
+    const viewer = this.viewer
+    if (
+      !visible &&
+      viewer?.state.phase === "ready" &&
+      this.$phase.get() === "connected" &&
+      !this.isPageHidden() &&
+      viewer.getCapabilities().visualPause
+    ) {
+      this.pendingResumeID = 0
+      this.focused = false
+      this.releaseAll()
+      clearTimeout(this.outputSizeTimer)
+      this.conversationWorkspaces?.keepPausedDesktop(this)
+      this.pausedUntil = setTimeout(() => this.disconnectPaused(), 120_000)
+      this.setVisualPaused(viewer, true)
+      return
+    }
+    if (visible && viewer && this.pausedUntil !== undefined) {
+      clearTimeout(this.pausedUntil)
+      this.pausedUntil = undefined
+      this.conversationWorkspaces?.releasePausedDesktop(this)
+      this.setVisualPaused(viewer, false)
+      return
+    }
     this.updateVisibility()
+  }
+
+  // 离开页面、保留期结束或另一个桌面离开时断开。
+  disconnectPaused(): void {
+    if (this.pausedUntil !== undefined) this.stop()
+  }
+
+  // 两个面板换位时先恢复已显示的桌面，不释放它的接入。
+  resumeMountedDesktop(): void {
+    const parent = this.surface?.parentElement
+    if (
+      this.pausedUntil !== undefined &&
+      parent?.isConnected &&
+      parent.clientWidth &&
+      parent.clientHeight
+    )
+      this.setVisible(true)
+  }
+
+  private setVisualPaused(viewer: DesktopViewer, paused: boolean): void {
+    const request = ++this.visualPauseRequest
+    const generation = this.generation
+    clearTimeout(this.visualResumeTimer)
+    const reconnect = () => {
+      if (this.generation !== generation || this.visualPauseRequest !== request)
+        return
+      this.stop()
+      this.updateVisibility()
+    }
+    if (!paused) this.visualResumeTimer = setTimeout(reconnect, 10_000)
+    void viewer.setVisualPaused(paused).then((resumeID) => {
+      if (
+        this.generation !== generation ||
+        this.visualPauseRequest !== request ||
+        paused
+      )
+        return
+      this.pendingResumeID = resumeID
+      this.handleVisualConfirmed(this.drawnResumeID)
+    }, reconnect)
+  }
+
+  private handleVisualConfirmed(resumeID: number): void {
+    if (!this.panelVisible || !resumeID) return
+    this.drawnResumeID = resumeID
+    if (this.pendingResumeID !== resumeID) return
+    clearTimeout(this.visualResumeTimer)
+    this.pendingResumeID = undefined
+    this.updateInput()
+    this.updateOutputSize(false)
   }
 
   // 重新建立 Viewer 并接入桌面。
@@ -288,14 +514,26 @@ export class RemoteDesktopSession {
 
   // 面板和页面是否同时可见？
   private isVisible(): boolean {
+    return this.panelVisible && !this.isPageHidden()
+  }
+
+  // 网页或所在的 App 窗口是否已隐藏？
+  private isPageHidden(): boolean {
     return (
-      this.panelVisible && globalThis.document?.visibilityState !== "hidden"
+      globalThis.document?.visibilityState === "hidden" ||
+      $appState.get()?.webViewHidden === true
     )
   }
 
   // 连接恢复后接回桌面；有明确失败原因时等待用户重试。
   private updateVisibility = (): void => {
     // 1. 隐藏或离线时结束桌面流。
+    if (
+      this.pausedUntil !== undefined &&
+      !this.isPageHidden() &&
+      this.connection.$state.get() === "connected"
+    )
+      return
     if (!this.isVisible() || this.connection.$state.get() !== "connected") {
       this.stop()
       if (this.isVisible()) this.$phase.set("disconnected")
@@ -358,6 +596,29 @@ export class RemoteDesktopSession {
               : encoding,
         transportFactory: async (ctx) => {
           this.transportSignal = ctx.signal
+          const startup: NonNullable<RemoteDesktopSession["startup"]> = {
+            startedAt: performance.now(),
+          }
+          this.startup = startup
+          const waiting = setTimeout(() => {
+            if (this.startup !== startup || ctx.signal.aborted) return
+            console.info("desktop startup waiting", {
+              client: "web",
+              desktop_id: startup.desktopID,
+              stage:
+                startup.receivedAt !== undefined
+                  ? "draw"
+                  : startup.handshakeAt !== undefined
+                    ? "first_frame"
+                    : startup.attachedAt !== undefined
+                      ? "handshake"
+                      : "attach",
+              elapsed_ms: Math.round(performance.now() - startup.startedAt),
+            })
+          }, 10_000)
+          ctx.signal.addEventListener("abort", () => clearTimeout(waiting), {
+            once: true,
+          })
           this.$hostVersionMismatch.set(undefined)
           try {
             return await attachDesktopTransport(
@@ -371,6 +632,10 @@ export class RemoteDesktopSession {
                   this.generation === generation
                 )
                   this.$hostVersionMismatch.set(mismatch)
+              },
+              (desktopID) => {
+                startup.desktopID = desktopID
+                startup.attachedAt = performance.now()
               }
             )
           } catch (error) {
@@ -398,7 +663,14 @@ export class RemoteDesktopSession {
   // 停止本次接入并清理流相关的状态。
   private stop(keepScreen = false): void {
     ++this.generation
+    clearTimeout(this.pausedUntil)
+    clearTimeout(this.visualResumeTimer)
+    this.pausedUntil = this.pendingResumeID = undefined
+    this.drawnResumeID = 0
+    this.conversationWorkspaces?.releasePausedDesktop(this)
+    this.releaseAll(false)
     this.transportSignal = undefined
+    this.startup = undefined
     this.$phase.set(this.$error.get() ? "disconnected" : "idle")
     this.viewer?.stop()
     this.clearAttachedState(keepScreen)
@@ -406,9 +678,13 @@ export class RemoteDesktopSession {
 
   // 清除已结束接入的输入和画面元数据。
   private clearAttachedState(keepScreen: boolean): void {
-    this.controlDown = false
-    this.syncedClipboardText = undefined
-    this.clipboardWriteQueued = false
+    this.scrollRemainder = { x: 0, y: 0 }
+    this.scrollUnit = undefined
+    this.scrollPoint = undefined
+    this.confirmedClipboard = this.runningPaste = undefined
+    this.queuedInputs = []
+    dismissNotice(`desktop-${this.toastScope}-copyImage`)
+    this.remoteIMEWarned = false
     clearTimeout(this.outputSizeTimer)
     this.lastOutputSize = undefined
     this.$remotePictureSize.set(undefined)
@@ -418,11 +694,14 @@ export class RemoteDesktopSession {
     this.$displays.set([])
     this.$displayModes.set(undefined)
     this.$selectedDisplayID.set(undefined)
-    this.$operationError.set(undefined)
     this.updateStreamInfo()
   }
 
   private fail(error: DesktopSessionError): void {
+    if (this.pausedUntil !== undefined) {
+      this.disconnectPaused()
+      return
+    }
     this.$error.set(error)
     this.stop()
   }
@@ -437,10 +716,35 @@ export class RemoteDesktopSession {
       if (!isAttached()) return
       const firstReady = detail.phase === "ready" && !wasReady
       wasReady = detail.phase === "ready"
+      if (firstReady && this.startup)
+        this.startup.handshakeAt = performance.now()
       this.handleViewerState(viewer, detail, firstReady)
     })
+    viewer.addEventListener("firstvisual", ({ detail }) => {
+      if (isAttached() && this.startup)
+        this.startup.receivedAt = detail.receivedAt
+    })
+    viewer.addEventListener("visualconfirmed", ({ detail }) => {
+      if (isAttached()) this.handleVisualConfirmed(detail.resumeID)
+    })
     viewer.addEventListener("frame", ({ detail }) => {
-      if (isAttached()) this.handleFrame(viewer, detail)
+      if (!isAttached()) return
+      const startup = this.startup
+      if (startup) {
+        this.startup = undefined
+        const elapsed = (at?: number) =>
+          at === undefined ? undefined : Math.round(at - startup.startedAt)
+        console.debug("desktop startup complete", {
+          client: "web",
+          desktop_id: startup.desktopID,
+          attach_ms: elapsed(startup.attachedAt),
+          handshake_ms: elapsed(startup.handshakeAt),
+          first_frame_ms: elapsed(startup.receivedAt),
+          draw_ms: elapsed(performance.now()),
+        })
+      }
+      this.handleFrame(viewer, detail)
+      this.handleVisualConfirmed(detail.resumeID)
     })
     viewer.addEventListener("videoerror", () => {
       if (!isAttached()) return
@@ -484,27 +788,12 @@ export class RemoteDesktopSession {
         )
       this.$pointer.set(visible ? { x, y } : undefined)
     })
-    viewer.addEventListener("clipboard", ({ detail: { text } }) => {
-      if (!isAttached() || !this.focused || !text) return
-      const signal = this.transportSignal
-      void navigator.clipboard?.writeText(text).then(
-        () => {
-          if (signal === this.transportSignal && !signal?.aborted) {
-            this.syncedClipboardText = text
-            this.clipboardWriteQueued = false
-          }
-        },
-        () => undefined
-      )
+    viewer.addEventListener("clipboard", ({ detail: { text, png } }) => {
+      if (isAttached()) void this.receiveClipboard({ text, png })
     })
     viewer.addEventListener("operationerror", ({ detail }) => {
-      if (!isAttached() || detail.code === "digitizer-stale") return
-      const operation = this.clipboardWriteQueued ? "clipboard" : undefined
-      if (operation) {
-        this.clipboardWriteQueued = false
-        this.syncedClipboardText = undefined
-      }
-      this.reportOperation(detail, operation)
+      if (isAttached() && detail.code !== "digitizer-stale")
+        this.reportOperation("input")
     })
   }
 
@@ -514,8 +803,19 @@ export class RemoteDesktopSession {
     state: ViewerState,
     firstReady: boolean
   ): void {
+    if (
+      this.pausedUntil !== undefined &&
+      (state.phase === "disconnected" || state.phase === "error")
+    ) {
+      this.disconnectPaused()
+      return
+    }
     // 1. 回退的断开只替换传输，保持旧画面，不显示错误。
     if (state.phase === "disconnected") {
+      clearTimeout(this.visualResumeTimer)
+      this.pendingResumeID = undefined
+      this.drawnResumeID = 0
+      ++this.visualPauseRequest
       this.$phase.set("attaching")
       this.clearAttachedState(true)
       return
@@ -553,8 +853,15 @@ export class RemoteDesktopSession {
       screen.height === size.height
     )
       return
-    const { cursor, resize, outputSize, touch, pictureLatency, colorDepth } =
-      viewer.getCapabilities()
+    const {
+      cursor,
+      resize,
+      outputSize,
+      touch,
+      pictureLatency,
+      colorDepth,
+      physicalKeys,
+    } = viewer.getCapabilities()
     const { width, height } = size
     const knownSize = this.$remotePictureSize.get()
     const output = this.lastOutputSize
@@ -574,6 +881,7 @@ export class RemoteDesktopSession {
       width,
       height,
       canResize: resize,
+      physicalKeys,
       separateCursor: cursor,
       nativeTouch: touch,
       canSetOutputSize: outputSize,
@@ -584,6 +892,7 @@ export class RemoteDesktopSession {
     this.$phase.set("connected")
     // 2. 把当前画质、传输尺寸和统计偏好应用到新流。
     if (connecting) {
+      this.warnRemoteIME()
       this.sendQuality()
       this.updateOutputSize(true)
       this.updateStreamInfo()
@@ -609,6 +918,8 @@ export class RemoteDesktopSession {
     const viewer = this.viewer
     if (
       !viewer ||
+      !this.isVisible() ||
+      this.pendingResumeID !== undefined ||
       this.$phase.get() !== "connected" ||
       !this.$screen.get()?.canSetOutputSize
     )
@@ -651,9 +962,9 @@ export class RemoteDesktopSession {
 
   private reportRejection(request: Promise<void>): void {
     const signal = this.transportSignal
-    void request.catch((error: unknown) => {
+    void request.catch(() => {
       if (!signal?.aborted && signal === this.transportSignal)
-        this.reportOperation(error)
+        this.reportOperation("input")
     })
   }
 
@@ -705,67 +1016,96 @@ export class RemoteDesktopSession {
   private updateInput(): void {
     const viewer = this.viewer
     if (viewer?.state.phase !== "ready") return
-    const enabled = !this.$readOnly.get() && viewer.inputAvailable
+    const enabled =
+      this.isVisible() &&
+      this.pendingResumeID === undefined &&
+      !this.$readOnly.get() &&
+      viewer.inputAvailable
     if (viewer.state.inputEnabled !== enabled) viewer.setInputEnabled(enabled)
   }
 
   // 释放 Viewer 管理的已按下输入，保留只读状态。
-  releaseAll(): void {
-    this.controlDown = false
-    if (!this.viewer?.state.inputEnabled) return
-    this.viewer.setInputEnabled(false)
-    this.updateInput()
+  releaseAll(restoreInput = true): void {
+    const viewer = this.viewer
+    const queued = this.queuedInputs
+    this.runningPaste = undefined
+    this.queuedInputs = []
+    if (viewer)
+      for (const input of queued) {
+        if (
+          input.kind === "resize" ||
+          input.kind === "display" ||
+          input.kind === "displayMode"
+        )
+          this.sendInput(viewer, input)
+      }
+    const point = this.scrollPoint
+    this.scrollPoint = undefined
+    this.scrollRemainder = { x: 0, y: 0 }
+    if (!viewer?.state.inputEnabled) return
+    if (point) viewer.sendScroll(point.x, point.y, 1, 0, 0, true)
+    viewer.setInputEnabled(false)
+    if (restoreInput) this.updateInput()
+  }
+
+  usesRemoteIME(): boolean {
+    return (
+      $desktopInputMethod.get() === "remote" &&
+      this.$screen.get()?.physicalKeys === true
+    )
   }
 
   // 把本地输入转发到 Viewer，首帧前不发送。
   send(input: DesktopInput, source?: "touch"): void {
     // 1. 按只读和当前画面状态判断是否接收输入。
     const viewer = this.viewer
-    if (!viewer || this.$phase.get() !== "connected" || this.$readOnly.get())
+    if (
+      !viewer ||
+      !this.isVisible() ||
+      this.pendingResumeID !== undefined ||
+      this.$phase.get() !== "connected" ||
+      this.$readOnly.get()
+    )
       return
     if (
       source !== "touch" &&
-      (input.kind === "key" || input.kind === "text" || input.kind === "paste")
+      (input.kind === "key" ||
+        input.kind === "physicalKey" ||
+        input.kind === "text" ||
+        input.kind === "paste")
     )
       this.beforeKeyboardInput?.()
-    // 2. 转发键鼠、触点、剪贴板或显示器操作。
+    // 2. 粘贴确认之前，后续操作在同一入口排队。
+    if (this.runningPaste) {
+      if (this.queuedInputs.length >= 1024)
+        return this.fail(new Error("Desktop input queue is full"))
+      this.queuedInputs.push(input)
+      return
+    }
+    this.sendInput(viewer, input)
+  }
+
+  private sendInput(viewer: DesktopViewer, input: DesktopInput): void {
     switch (input.kind) {
       case "key":
-        if (viewer.sendKey(input.key, input.down) && input.key === "Control")
-          this.controlDown = input.down
+        viewer.sendKey(input.key, input.down)
+        break
+      case "physicalKey":
+        viewer.sendPhysicalKey(input.usage, input.down)
         break
       case "text":
         viewer.typeText(input.text)
         break
       case "paste":
-        if (input.text && input.text !== this.syncedClipboardText) {
-          if (
-            !viewer.getCapabilities().clipboard ||
-            !viewer.sendClipboard(input.text)
-          ) {
-            this.clipboardWriteQueued = false
-            this.syncedClipboardText = undefined
-            this.reportOperation("Desktop clipboard was rejected", "clipboard")
-            return
-          }
-          this.syncedClipboardText = input.text
-          this.clipboardWriteQueued = true
-        }
-        if (
-          viewer.sendKeys([input.key]) &&
-          this.$operationError.get()?.operation === "clipboard"
-        )
-          this.$operationError.set(undefined)
+        void this.sendPaste(viewer, input, (this.runningPaste = {}))
         break
       case "mouse": {
-        const { x, y, buttons, wheel_x = 0, wheel_y = 0 } = input
-        if (!wheel_x && !wheel_y) viewer.sendPointer(x, y, buttons)
-        for (let i = 0; i < Math.abs(wheel_x); i++)
-          viewer.sendPointer(x, y, buttons, wheel_x < 0 ? 32 : 64)
-        for (let i = 0; i < Math.abs(wheel_y); i++)
-          viewer.sendPointer(x, y, buttons, wheel_y < 0 ? 8 : 16)
+        viewer.sendPointer(input.x, input.y, input.buttons)
         break
       }
+      case "scroll":
+        this.sendScroll(viewer, input)
+        break
       case "touch":
         viewer.sendTouch(
           input.id,
@@ -783,29 +1123,201 @@ export class RemoteDesktopSession {
     }
   }
 
-  // 读取本机剪贴板；仍在同一次有焦点的接入且按着 Ctrl 才粘贴。
-  async pasteFromClipboard(
-    key: string,
-    readText: () => Promise<string> | undefined
-  ): Promise<void> {
-    // 1. 保存本次接入并读取剪贴板。
-    if (!this.focused || !this.controlDown || this.$readOnly.get()) return
-    const signal = this.transportSignal
-    let text: string | undefined
-    try {
-      text = await readText()
-    } catch {
-      /* 沿用远端剪贴板。 */
+  // 按协商单位转发两个轴；旧端只收整格，未到一格的量留给下一次。
+  private sendScroll(viewer: DesktopViewer, input: DesktopScroll): void {
+    const { x, y, buttons, end, pixelsPerDetent } = input
+    const caps = viewer.scrollCapabilities
+    const unit = caps & input.unit ? input.unit : caps & 2 ? 2 : 0
+    const residue = this.scrollRemainder
+    if (this.scrollUnit !== unit) {
+      if (this.scrollPoint)
+        viewer.sendScroll(this.scrollPoint.x, this.scrollPoint.y, 1, 0, 0, true)
+      this.scrollPoint = undefined
+      this.scrollUnit = unit
+      residue.x = residue.y = 0
     }
-    // 2. 焦点、Ctrl 或接入变化时作废粘贴。
+    const perDetent = input.unit === 1 ? pixelsPerDetent : 120
+    const factor =
+      unit === input.unit
+        ? 1
+        : (unit === 1 ? pixelsPerDetent : unit === 2 ? 120 : 1) / perDetent
+    const direction = $desktopScrollDirection.get() === "reverse" ? -1 : 1
+    residue.x += input.dx * factor * direction
+    residue.y += input.dy * factor * direction
+    const limit = unit ? 32767 : 20
+    const dx = Math.max(-limit, Math.min(limit, Math.trunc(residue.x)))
+    const dy = Math.max(-limit, Math.min(limit, Math.trunc(residue.y)))
+    if (unit) {
+      const finish = unit === 1 && !!end && (!!this.scrollPoint || !!dx || !!dy)
+      if (!dx && !dy && !finish) return
+      if (!viewer.sendScroll(x, y, unit, dx, dy, finish)) return
+      residue.x -= dx
+      residue.y -= dy
+      this.scrollPoint = !finish && unit === 1 ? { x, y } : undefined
+    } else {
+      for (const [axis, n, up, down] of [
+        ["x", dx, 32, 64],
+        ["y", dy, 8, 16],
+      ] as const)
+        for (let i = 0; i < Math.abs(n); i++) {
+          if (!viewer.sendPointer(x, y, buttons, n < 0 ? up : down)) break
+          residue[axis] -= Math.sign(n)
+        }
+    }
+  }
+
+  // 在触发手势中读取剪贴板，并把读取和发送排在后续输入之前。
+  pasteFromClipboard(
+    key: string,
+    button: boolean,
+    held: readonly (string | number)[] = [],
+    modifiers?: readonly string[]
+  ): void {
     if (
-      signal !== this.transportSignal ||
-      signal?.aborted ||
-      !this.focused ||
-      !this.controlDown
+      this.$readOnly.get() ||
+      this.$phase.get() !== "connected" ||
+      !this.isVisible()
     )
       return
-    this.send({ kind: "paste", key, text })
+    this.send({
+      kind: "paste",
+      key,
+      button,
+      physical: this.usesRemoteIME(),
+      control:
+        button &&
+        !held.some((key) => key === "Control" || key === 224 || key === 228),
+      textModifiers: modifiers,
+      read: readDesktopClipboard().catch(() => ({})),
+    })
+  }
+
+  private async sendPaste(
+    viewer: DesktopViewer,
+    input: DesktopPaste,
+    paste: { upload?: DesktopClipboardContent }
+  ): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let failure: keyof typeof desktopNotices = "readClipboard"
+    try {
+      const { text, image, clipboardError } = input.read
+        ? await input.read
+        : input
+      if (this.runningPaste !== paste) return
+      if (clipboardError) return this.reportOperation(clipboardError)
+      if (image?.size === 0 || (input.button && !text && !image))
+        return this.reportOperation("readClipboard")
+      if (input.button && !input.physical && text && !image) {
+        const mods = input.textModifiers ?? []
+        if (mods.length && /^[\x20-\x7e]$/.test(text))
+          viewer.sendKeys([...new Set([...mods, text])])
+        else viewer.typeText(text)
+        return
+      }
+      if (text || image) {
+        if (image)
+          timer = setTimeout(() => {
+            if (this.runningPaste === paste) this.reportOperation("sending")
+          }, 500)
+        const textBytes = text ? new TextEncoder().encode(text).length : 0
+        if (textBytes + (image?.size ?? 0) > maxClipboardBytes)
+          return this.reportOperation(image ? "tooLarge" : "clipboard")
+        const png = image && (await encodeClipboardPNG(image))
+        if (this.runningPaste !== paste) return
+        if (png && textBytes + png.size > maxClipboardBytes)
+          return this.reportOperation("tooLarge")
+        const content = {
+          text,
+          png: png && new Uint8Array(await png.arrayBuffer()),
+        }
+        if (this.runningPaste !== paste) return
+        if (!equalClipboard(content, this.confirmedClipboard)) {
+          failure = image ? "sendImage" : "clipboard"
+          this.confirmedClipboard = undefined
+          paste.upload = content
+          await viewer.setClipboardContent(content)
+          if (this.runningPaste !== paste) return
+          // 等待期间的通知是远端实际内容，不由同一次上传回执覆盖。
+          this.confirmedClipboard ??= content
+        }
+      }
+      failure = "input"
+      if (!input.physical) {
+        if (
+          !viewer.sendKeys(input.control ? ["Control", input.key] : [input.key])
+        )
+          this.reportOperation("input")
+      } else {
+        if (input.control && !viewer.sendPhysicalKey(224, true))
+          return this.reportOperation("input")
+        const sent =
+          viewer.sendPhysicalKey(25, true) && viewer.sendPhysicalKey(25, false)
+        const released = !input.control || viewer.sendPhysicalKey(224, false)
+        if (!sent || !released) this.reportOperation("input")
+      }
+    } catch (error) {
+      if (this.runningPaste === paste)
+        this.reportOperation(error instanceof RangeError ? "tooLarge" : failure)
+    } finally {
+      clearTimeout(timer)
+      if (this.runningPaste === paste) {
+        this.runningPaste = undefined
+        while (!this.runningPaste && this.queuedInputs.length)
+          this.sendInput(viewer, this.queuedInputs.shift()!)
+      }
+    }
+  }
+
+  private async receiveClipboard(
+    content: DesktopClipboardContent
+  ): Promise<void> {
+    const echo =
+      equalClipboard(content, this.confirmedClipboard) ||
+      equalClipboard(content, this.runningPaste?.upload)
+    this.confirmedClipboard = content
+    if (echo || !this.focused || !this.isVisible()) return
+    const signal = this.transportSignal
+    try {
+      await writeDesktopClipboard(content)
+    } catch {
+      if (
+        !content.png?.length ||
+        signal !== this.transportSignal ||
+        !this.isVisible()
+      )
+        return
+      this.reportOperation("copyImage", {
+        label: i18n.t("workspace.desktop.copyImage"),
+        onClick: () => {
+          const latest = this.confirmedClipboard
+          if (
+            signal !== this.transportSignal ||
+            signal?.aborted ||
+            !this.isVisible() ||
+            !latest?.png?.length
+          )
+            return
+          void writeDesktopClipboard(latest).catch(() => {
+            if (signal === this.transportSignal)
+              this.reportOperation("copyImageFailed")
+          })
+        },
+      })
+    }
+  }
+
+  // 自定义分辨率由对话框显示失败，不经即时操作提示。
+  async submitResolution(size: Size): Promise<boolean> {
+    const viewer = this.viewer
+    const signal = this.transportSignal
+    if (!viewer || !signal || signal.aborted || this.$readOnly.get())
+      return false
+    return this.changeDisplay(
+      viewer,
+      signal,
+      { kind: "resize", ...size },
+      false
+    )
   }
 
   // 读取显示器，单屏时一并读取分辨率。
@@ -819,8 +1331,8 @@ export class RemoteDesktopSession {
       this.$displays.set(displays)
       if (displays.length === 1)
         await this.readDisplayModes(viewer, signal, displays[0].ID)
-    } catch (error) {
-      if (!signal.aborted) this.reportOperation(error)
+    } catch {
+      if (!signal.aborted) this.reportOperation("input")
     }
   }
 
@@ -828,10 +1340,13 @@ export class RemoteDesktopSession {
   private async changeDisplay(
     viewer: DesktopViewer,
     signal: AbortSignal,
-    input: Extract<DesktopInput, { kind: "display" | "displayMode" | "resize" }>
-  ): Promise<void> {
+    input: Extract<
+      DesktopInput,
+      { kind: "display" | "displayMode" | "resize" }
+    >,
+    notify = true
+  ): Promise<boolean> {
     // 1. 请求远端改屏。
-    this.$operationError.set(undefined)
     this.$remotePictureSize.set(undefined)
     try {
       switch (input.kind) {
@@ -845,16 +1360,13 @@ export class RemoteDesktopSession {
           await viewer.resizeDesktop(input.width, input.height)
           break
       }
-    } catch (error) {
-      if (!signal.aborted)
-        this.reportOperation(
-          error,
-          input.kind === "display" ? "display" : "resize"
-        )
-      return
+    } catch {
+      if (notify && !signal.aborted)
+        this.reportOperation(input.kind === "display" ? "display" : "resize")
+      return false
     }
     // 2. 更新所选显示器，读取该屏最新支持的分辨率。
-    if (signal.aborted) return
+    if (signal.aborted) return false
     if (input.kind === "display") this.$selectedDisplayID.set(input.id)
     const id =
       input.kind === "resize"
@@ -867,6 +1379,7 @@ export class RemoteDesktopSession {
       if (input.kind !== "display") this.$displayModes.set({ id, modes: [] })
       await this.readDisplayModes(viewer, signal, id)
     }
+    return true
   }
 
   private async readDisplayModes(
@@ -877,17 +1390,43 @@ export class RemoteDesktopSession {
     let modes: DisplayMode[] = []
     try {
       modes = await viewer.displayModes(id)
-    } catch (error) {
-      if (!signal.aborted) this.reportOperation(error)
+    } catch {
+      if (!signal.aborted) this.reportOperation("input")
     }
     if (!signal.aborted) this.$displayModes.set({ id, modes })
   }
 
-  private reportOperation(error: unknown, operation?: DesktopOperation): void {
-    const message =
-      typeof error === "object" && error && "message" in error
-        ? String(error.message)
-        : String(error)
-    this.$operationError.set({ message, operation })
+  private warnRemoteIME(): void {
+    if (
+      this.remoteIMEWarned ||
+      this.$phase.get() !== "connected" ||
+      $desktopInputMethod.get() !== "remote" ||
+      this.usesRemoteIME()
+    )
+      return
+    this.remoteIMEWarned = true
+    this.reportOperation("remoteIME")
+  }
+
+  private reportOperation(
+    operation: keyof typeof desktopNotices,
+    action?: { label: string; onClick(): void }
+  ): void {
+    if (
+      this.$phase.get() !== "connected" ||
+      this.transportSignal?.aborted ||
+      this.connection.$state.get() !== "connected"
+    )
+      return
+    notifyTransient(
+      `desktop-${this.toastScope}-${operation}`,
+      i18n.t(desktopNotices[operation], { executor: this.executorID }),
+      operation === "sending" ||
+        operation === "remoteIME" ||
+        operation === "copyImage"
+        ? "info"
+        : "error",
+      action
+    )
   }
 }

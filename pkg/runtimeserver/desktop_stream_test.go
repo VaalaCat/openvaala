@@ -13,19 +13,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestDesktopHostVersionMismatch(t *testing.T) {
+func TestDesktopHostOutdated(t *testing.T) {
 	for _, tc := range []struct {
 		name, serve, envd string
-		mismatch          bool
+		outdated          bool
 	}{
 		{"same", "v0.11.6", "v0.11.6", false},
-		{"different", "v0.11.6", "v0.11.5", true},
-		{"unknown", "v0.11.6", "", true},
-		{"only dirty", "v0.11.6+dirty", "v0.11.6", false},
-		{"development serve", "dev", "v0.11.6", false},
+		{"app at minimum", "v0.11.6", "0.11.6", false},
+		{"older app", "v0.11.6", "0.11.5", true},
+		{"newer app", "v0.11.6", "0.12.0", false},
+		{"minimum with newer serve", "v0.12.0", "v0.11.6", false},
+		{"newer than serve", "v0.11.6", "v0.11.10", false},
+		{"older than minimum", "v0.12.0", "v0.11.5", true},
+		{"minimum prerelease", "v0.11.6", "v0.11.6-rc.1", true},
+		{"missing version on release serve", "v0.11.6", "", true},
+		{"missing version on development serve", "dev", "", false},
+		{"unknown", "v0.11.6", "unknown", false},
+		{"development envd", "v0.11.6", "v0.0.0", false},
+		{"pseudo-version", "v0.11.6", "v0.0.0-20261224000000-abcdef123456", false},
+		{"dirty", "v0.11.6", "v0.11.5+dirty", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.mismatch, isDesktopHostVersionMismatch(tc.serve, tc.envd))
+			require.Equal(t, tc.outdated, isDesktopHostOutdated(tc.serve, tc.envd))
 		})
 	}
 }

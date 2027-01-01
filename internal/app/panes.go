@@ -3,6 +3,7 @@ package app
 import (
 	"cmp"
 	"context"
+	"errors"
 	"github.com/VaalaCat/mygo-kit"
 	s "github.com/VaalaCat/mygo/style"
 	"github.com/VaalaCat/mygo/ui"
@@ -387,110 +388,136 @@ func (d *Desktop) getPaneTabs(conversation *desktopConversation, pane *desktopPa
 
 // paneActionKey 是决定新建标签菜单结构的分栏与执行器能力。
 type paneActionKey struct {
-	pane             *desktopPane
-	hasTerminal      bool
-	hasBrowser       bool
-	executorsLoading bool
-	executorsFailed  bool
-	desktopSuffix    string
-	desktopExecutors []string
+	pane              *desktopPane
+	defaultExecutor   string
+	terminalExecutors []string
+	browserExecutors  []string
+	executorsLoading  bool
+	executorsFailed   bool
+	desktopExecutors  []string
 }
 
 // isEqual 比较两次的新建菜单是否需要替换？
 func (key paneActionKey) isEqual(other paneActionKey) bool {
 	// 1. 比较分栏及按显示顺序排列的入口。
-	return key.pane == other.pane && key.hasTerminal == other.hasTerminal && key.hasBrowser == other.hasBrowser && key.executorsLoading == other.executorsLoading && key.executorsFailed == other.executorsFailed && key.desktopSuffix == other.desktopSuffix && slices.Equal(key.desktopExecutors, other.desktopExecutors)
+	return key.pane == other.pane && key.defaultExecutor == other.defaultExecutor && key.executorsLoading == other.executorsLoading && key.executorsFailed == other.executorsFailed && slices.Equal(key.terminalExecutors, other.terminalExecutors) && slices.Equal(key.browserExecutors, other.browserExecutors) && slices.Equal(key.desktopExecutors, other.desktopExecutors)
 }
 
-// getActionExecutor 优先返回支持操作的默认执行器，否则选对话可用的第一项。
-func (w *desktopConversation) getActionExecutor(capability defs.ExecutorCapability) string {
+// getActionExecutors 返回支持操作的可用执行器，工作位置优先，其余沿用服务端顺序。
+func (w *desktopConversation) getActionExecutors(capability defs.ExecutorCapability, conversationOnly bool) []string {
+	// 1. 按入口能力筛选，终端和浏览器同时受对话范围限制。
 	preferred, _ := getWorkLocation(w.record)
-	var first string
+	var ids []string
 	for _, e := range w.server.executors {
-		if !w.record.ExecutorSettings.IsExecutorAvailable(e.ID) || !slices.Contains(e.Capabilities, capability) {
+		if !slices.Contains(e.Capabilities, capability) || conversationOnly && !w.record.ExecutorSettings.IsExecutorAvailable(e.ID) {
 			continue
 		}
 		if e.ID == preferred {
-			return preferred
-		}
-		if first == "" {
-			first = e.ID
+			ids = slices.Insert(ids, 0, e.ID)
+		} else {
+			ids = append(ids, e.ID)
 		}
 	}
-	return first
+	return ids
+}
+
+// openTerminalWithoutExecutorChoice 用默认或唯一可用的机器打开终端。
+func (d *Desktop) openTerminalWithoutExecutorChoice(w *desktopConversation, pane *desktopPane) {
+	// 1. 没有可用机器时保持当前分栏；有多台且不含默认机器时提示选择。
+	if w.record.ID == "" {
+		return
+	}
+	ids := w.getActionExecutors(defs.ExecutorCapabilityTerminal, true)
+	if len(ids) == 0 {
+		return
+	}
+	executorID, _ := getWorkLocation(w.record)
+	if len(ids) == 1 {
+		executorID = ids[0]
+	} else if !slices.Contains(ids, executorID) {
+		d.showFailure(errors.New(d.t("terminal.choose.executor")))
+		return
+	}
+	// 2. 在选定的机器上打开终端。
+	d.openTerminal(w, pane, executorID)
 }
 
 // getPaneActionKey 读取分栏的新建动作条件。
 func (d *Desktop) getPaneActionKey(w *desktopConversation, pane *desktopPane) paneActionKey {
+	// 1. 读取入口状态，内置移动服务仍不提供桌面入口。
 	if w.record.ID == "" {
 		return paneActionKey{}
 	}
 	executorID, _ := getWorkLocation(w.record)
 	embeddedMobile := d.isMobile() && w.server.profileID == localServerID
 	key := paneActionKey{pane: pane,
-		hasTerminal:      w.getActionExecutor(defs.ExecutorCapabilityTerminal) != "",
-		hasBrowser:       w.getActionExecutor(defs.ExecutorCapabilityBrowser) != "",
-		executorsLoading: w.server.executors == nil && w.server.executorsError == nil,
-		executorsFailed:  w.server.executors == nil && w.server.executorsError != nil,
+		defaultExecutor:   executorID,
+		terminalExecutors: w.getActionExecutors(defs.ExecutorCapabilityTerminal, true),
+		browserExecutors:  w.getActionExecutors(defs.ExecutorCapabilityBrowser, true),
+		executorsLoading:  w.server.executors == nil && w.server.executorsError == nil,
+		executorsFailed:   w.server.executors == nil && w.server.executorsError != nil,
 	}
-	for _, e := range w.server.executors {
-		if !embeddedMobile && slices.Contains(e.Capabilities, defs.ExecutorCapabilityDesktop) {
-			if e.ID == executorID {
-				key.desktopExecutors = slices.Insert(key.desktopExecutors, 0, e.ID)
-			} else {
-				key.desktopExecutors = append(key.desktopExecutors, e.ID)
-			}
-		}
-	}
-	if len(key.desktopExecutors) == 1 {
-		key.desktopSuffix = w.executorSuffix(key.desktopExecutors[0])
+	if !embeddedMobile {
+		key.desktopExecutors = w.getActionExecutors(defs.ExecutorCapabilityDesktop, false)
 	}
 	return key
 }
 
 // getPaneActions 按工作位置生成标签栏与触控面板共用的新建动作。
 func (d *Desktop) getPaneActions(w *desktopConversation, key paneActionKey) []kit.MenuItem {
+	// 1. 列表尚未取得时，保留终端和浏览器的禁用与重试入口。
 	var actions []kit.MenuItem
-	retryExecutors := func() bool {
+	retryExecutors := func() {
 		if w.server.executors != nil || w.server.executorsError == nil {
-			return false
+			return
 		}
 		d.showFailure(w.server.executorsError)
 		if w.server.executorsRead == nil {
 			w.server.executorsRequested = false
 			d.loadExecutors(w.server)
 		}
-		return true
 	}
-	if key.executorsLoading || key.executorsFailed || key.hasTerminal {
-		actions = append(actions, kit.MenuItem{Title: d.t("terminal"), Shortcut: shortcutHint(ui.Ctrl|ui.Shift, "`"), Icon: kit.IconTerminal, Disabled: key.executorsLoading, OnSelect: func() {
-			if !retryExecutors() {
-				d.openTerminal(w, key.pane)
-			}
-		}})
-	}
-	if key.executorsLoading || key.executorsFailed || key.hasBrowser {
-		actions = append(actions, kit.MenuItem{Title: d.t("browser.new"), Icon: kit.IconGlobe, Disabled: key.executorsLoading, OnSelect: func() {
-			if retryExecutors() {
+	// 2. 一台直接打开，多台从子菜单选；只标记非默认执行器。
+	add := func(item kit.MenuItem, ids []string, pending bool, open func(string)) {
+		switch len(ids) {
+		case 0:
+			if !pending || !key.executorsLoading && !key.executorsFailed {
 				return
 			}
-			if executorID := w.getActionExecutor(defs.ExecutorCapabilityBrowser); executorID != "" {
-				w.openBrowser(key.pane, executorID, w.record.ID.GetBrowserSessionName())
+			item.Disabled, item.OnSelect = key.executorsLoading, retryExecutors
+		case 1:
+			id := ids[0]
+			if id != key.defaultExecutor {
+				item.Value = "@" + id
+				if pending {
+					if label, truncated := getMessagePreviewText(item.Value, 1, 32); truncated {
+						item.Value, item.Tooltip = label+"…", item.Value
+					}
+				}
 			}
-		}})
-	}
-	if ids := key.desktopExecutors; len(ids) != 0 {
-		desktop := kit.MenuItem{Title: d.t("desktop.title"), Icon: kit.IconScreenShare}
-		if len(ids) == 1 {
-			desktop.Value = key.desktopSuffix
-			desktop.OnSelect = func() { w.openRemoteDesktop(key.pane, ids[0]) }
-		} else {
+			item.OnSelect = func() { open(id) }
+		default:
 			for _, id := range ids {
-				desktop.Children = append(desktop.Children, kit.MenuItem{Title: id, OnSelect: func() { w.openRemoteDesktop(key.pane, id) }})
+				child := kit.MenuItem{Title: id, OnSelect: func() { open(id) }}
+				if pending {
+					if label, truncated := getMessagePreviewText(id, 1, 32); truncated {
+						child.Title, child.Tooltip = label+"…", id
+					}
+				}
+				item.Children = append(item.Children, child)
 			}
 		}
-		actions = append(actions, desktop)
+		actions = append(actions, item)
 	}
+	add(kit.MenuItem{Title: d.t("terminal"), Shortcut: shortcutHint(ui.Ctrl|ui.Shift, "`"), Icon: kit.IconTerminal}, key.terminalExecutors, true, func(id string) {
+		d.openTerminal(w, key.pane, id)
+	})
+	add(kit.MenuItem{Title: d.t("browser.new"), Icon: kit.IconGlobe}, key.browserExecutors, true, func(id string) {
+		w.openBrowser(key.pane, id, w.record.ID.GetBrowserSessionName())
+	})
+	add(kit.MenuItem{Title: d.t("desktop.title"), Icon: kit.IconScreenShare}, key.desktopExecutors, false, func(id string) {
+		w.openRemoteDesktop(key.pane, id)
+	})
 	return actions
 }
 
@@ -603,14 +630,16 @@ func (d *Desktop) paneLeafView(conversation *desktopConversation, pane *desktopP
 		}
 		body.Children(func() {
 			ui.Show(hasToolbar, func() {
+				if tab, ok := selected.(*browserTab); ok {
+					d.browserToolbar(pane, tab)
+					return
+				}
 				// 图片预览已有同一行的路径和缩放操作。
 				drawToolbar := func() {
 					switch tab := selected.(type) {
 					case *sessionTab:
 						d.sessionTabTitle(tab)
 						d.sessionTabActions(tab)
-					case *browserTab:
-						d.browserToolbar(pane, tab)
 					case *remoteDesktopTab:
 						d.remoteDesktopToolbar(tab, false, nil)
 					case *terminalTab:
@@ -637,9 +666,8 @@ func (d *Desktop) paneLeafView(conversation *desktopConversation, pane *desktopP
 				if conversation.record.ID == "" {
 					kit.PageTopBar(drawToolbar).Style(s.TextColor(t.Colors.TextSecondary))
 				} else {
-					_, browser := selected.(*browserTab)
 					_, remoteDesktop := selected.(*remoteDesktopTab)
-					toolbar := paneToolbar(browser || remoteDesktop, drawToolbar)
+					toolbar := paneToolbar(remoteDesktop, drawToolbar)
 					if island {
 						toolbar.Style(s.Background(surface))
 					}
@@ -1003,7 +1031,7 @@ func (d *Desktop) splitSelectedTab(w *desktopConversation, pane *desktopPane, di
 			item = view
 			pane.tabs = append(pane.tabs, item)
 		default:
-			d.openTerminal(w, pane)
+			d.openTerminalWithoutExecutorChoice(w, pane)
 			if len(pane.tabs) == 1 {
 				return
 			}

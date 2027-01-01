@@ -151,6 +151,10 @@ workspace_directory: ~/notes
 
 子 Agent 和对话共用同一批 Executor。想让一个对话只在一台机器上工作，就只让那个 Executor 可用。
 
+## 在 Executor 之间复制文件
+
+Agent 可用 `copy_file` 把一个文件从 `source_executor` 复制到 `executor`（目标），例如把 `local` 的 `dist/setup.exe` 送到 `buildbox` 的 `incoming/setup.exe`。支持本机、SSH 和有文件权限的 envd。读写范围分别同 `read_file`、`write_file`，默认不覆盖。目录请先打包；中断本轮可停止复制，文件内容不会发给模型。也可用 [`openvaala cp`](../reference/cli.md#cp)。
+
 ## 哪些有限制，哪些没有
 
 OpenVaala 运行工具前不会征求确认。请据此规划你的环境：

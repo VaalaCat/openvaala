@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react"
 import { ArrowDownIcon } from "lucide-react"
 import { motion } from "motion/react"
@@ -66,10 +67,14 @@ interface VirtualMessageListProps<Row> {
     content?(retry: () => void): ReactNode
   }
   resetKey: unknown
-  reveal?: { index: number; onMounted(row: HTMLElement): void }
+  reveal?: {
+    index: number
+    onMounted(row: HTMLElement, scroller: HTMLElement): HTMLElement | undefined
+  }
   scrollToBottomKey?: string
   fadeInRows?: boolean
   alignBottom?: boolean
+  settleKeyboard?: RefObject<((height: number) => void) | null>
 }
 
 // 虚拟渲染消息行，管理贴底跟随、向前分页和阅读锚点。
@@ -86,6 +91,7 @@ export function VirtualMessageList<Row>({
   scrollToBottomKey,
   fadeInRows = false,
   alignBottom = false,
+  settleKeyboard,
 }: VirtualMessageListProps<Row>) {
   const { t } = useTranslation()
   const { hasMore, canLoad, load, content: earlierContent } = earlier ?? {}
@@ -111,12 +117,34 @@ export function VirtualMessageList<Row>({
     state: stickState,
   } = useStickToBottom({ initial: "instant", resize: "smooth" })
   const messagesRef = useRef<HTMLElement>(null)
+  useLayoutEffect(() => {
+    if (!settleKeyboard) return
+    const scroller = scrollRef.current!
+    let settled = 0
+    settleKeyboard.current = (height) => {
+      if (height === settled) return
+      const previous = scroller.scrollTop
+      const oldExtent = scroller.scrollHeight
+      scroller.style.setProperty("--message-keyboard-tail", `${height}px`)
+      messagesRef.current?.style.setProperty(
+        "--message-keyboard-tail",
+        `${height}px`
+      )
+      if (stickState.isAtBottom && scroller.clientHeight)
+        stickState.scrollTop = previous + scroller.scrollHeight - oldExtent
+      settled = height
+    }
+    return () => {
+      settleKeyboard.current = null
+    }
+  }, [scrollRef, settleKeyboard, stickState])
   // 最近一次可见时的滚动位置：隐藏（display:none）时浏览器丢掉位置、尺寸变成 0，重新显示时放回去
   const visiblePositionRef = useRef<
     { scrollTop: number; isNearBottom: boolean } | undefined
   >(undefined)
   const anchorRef = useRef<ScrollAnchor | undefined>(undefined)
   const anchorFrameRef = useRef<number | undefined>(undefined)
+  const pendingReveal = useRef(reveal)
 
   // 虚拟列表：只挂载视口附近、最近几行和锚点所在的行；滚动位置只由贴底跟随和锚点校正改动。
   const rowListRef = useRef<HTMLDivElement>(null)
@@ -134,12 +162,18 @@ export function VirtualMessageList<Row>({
     const instance = virtualizerRef.current!
     const rowBounds = instance.measurementsCache
     const viewHeight = instance.scrollRect?.height ?? 0
-    const scrollOffset = instance.scrollOffset ?? 0
-    const isFollowing = instance.scrollElement?.clientHeight !== 0 && isAtBottom
+    const visible = !!instance.scrollElement?.clientHeight
+    const scrollOffset = visible
+      ? instance.scrollElement!.scrollTop
+      : (instance.scrollOffset ?? 0)
+    const isFollowing =
+      !reveal && visible && isAtBottom && stickState.isAtBottom
     const anchor = isFollowing ? undefined : anchorRef.current
     const anchorRowIndex = anchor && rowIndexByKey.get(anchor.rowKey)
     let viewTop = scrollOffset
-    if (isFollowing)
+    if (reveal && rowBounds[reveal.index])
+      viewTop = rowBounds[reveal.index].start - viewHeight / 2
+    else if (isFollowing)
       viewTop = Math.max(
         instance.options.scrollMargin,
         rowBounds[rowBounds.length - 1].end - viewHeight
@@ -155,8 +189,9 @@ export function VirtualMessageList<Row>({
       overscan: rowOverscan,
       pinnedRecentRowCount,
       anchorRowIndex,
+      revealRowIndex: reveal?.index,
     })
-  }, [rowIndexByKey, isAtBottom])
+  }, [rowIndexByKey, stickState, isAtBottom, reveal])
   // 项目没有启用 React Compiler；TanStack Virtual 返回的实例会变，Compiler 跳过这个组件
   // eslint-disable-next-line react-hooks/incompatible-library
   const virtualizer = useVirtualizer({
@@ -174,19 +209,37 @@ export function VirtualMessageList<Row>({
   virtualizerRef.current = virtualizer
   // 滚动补偿只由 keepAnchorInPlace 和 use-stick-to-bottom 做
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = () => false
-  useLayoutEffect(() => {
-    if (!reveal) return
-    stopScroll()
-    virtualizer.scrollToIndex(reveal.index, { align: "center" })
-  }, [reveal, virtualizer, stopScroll])
   const virtualRows = virtualizer.getVirtualItems()
   useLayoutEffect(() => {
-    if (!reveal) return
+    pendingReveal.current = reveal
+    const scroller = scrollRef.current
+    if (!reveal || !scroller?.clientHeight) return
     const row = virtualizer.elementsCache.get(getRowKey(rows[reveal.index]))
     if (!row) return
-    const frame = requestAnimationFrame(() => reveal.onMounted(row))
-    return () => cancelAnimationFrame(frame)
-  }, [reveal, virtualRows, virtualizer, getRowKey, rows])
+    // 定位只滚自己的视口，新位置取代隐藏前的阅读位置。
+    stopScroll()
+    anchorRef.current = undefined
+    const element = reveal.onMounted(row, scroller)
+    const content = contentRef.current
+    if (!element || !content) return
+    anchorRef.current = getScrollAnchor(
+      element,
+      scroller,
+      content,
+      virtualizer.measurementsCache
+    )
+    // 定位已经建立了锚点；重新显示时不能再用旧像素坐标覆盖锚点校正。
+    visiblePositionRef.current = undefined
+  }, [
+    reveal,
+    virtualRows,
+    virtualizer,
+    getRowKey,
+    rows,
+    scrollRef,
+    contentRef,
+    stopScroll,
+  ])
   // 首批可见行量好后确定本列表的未测行估高；后续实测只更新各行自己。
   useLayoutEffect(() => {
     if (viewState.initialRowHeight || !scrollRef.current?.clientHeight) return
@@ -319,6 +372,7 @@ export function VirtualMessageList<Row>({
       rowIndexByKey.has(scrollToBottomKey)
     ) {
       scrollRequestRef.current.handled = true
+      anchorRef.current = undefined
       visiblePositionRef.current = undefined
       void scrollToBottom({ animation: "instant" })
     }
@@ -332,9 +386,9 @@ export function VirtualMessageList<Row>({
     const content = contentRef.current
     if (!scroller || !content) return
     // 隐藏时（尺寸 0）不记位置，也不让隐藏造成的尺寸变化改动滚动状态；重新显示时再放回去
-    let isHidden = scroller.clientHeight === 0
+    let viewportHeight = scroller.clientHeight
     const handleScroll = () => {
-      if (!isHidden && scroller.clientHeight > 0)
+      if (viewportHeight && scroller.clientHeight)
         visiblePositionRef.current = {
           scrollTop: scroller.scrollTop,
           isNearBottom:
@@ -345,6 +399,7 @@ export function VirtualMessageList<Row>({
     }
     // 隐藏前贴着底部的回到底部继续跟随新输出；在中间阅读的放回原来的位置，不再跟随
     const restoreVisiblePosition = () => {
+      if (pendingReveal.current) return
       const position = visiblePositionRef.current
       if (!position) return
       if (position.isNearBottom) {
@@ -358,26 +413,30 @@ export function VirtualMessageList<Row>({
     const observer = new ResizeObserver(() => {
       updateRowListTop()
       updateAnchor()
+      measureKeyboardGap()
     })
+    const measureKeyboardGap = () => {
+      const messages = messagesRef.current
+      if (settleKeyboard && messages && scroller.clientHeight)
+        messages.style.setProperty(
+          "--message-keyboard-gap",
+          `${Math.max(0, scroller.clientHeight - content.offsetHeight)}px`
+        )
+    }
+    measureKeyboardGap()
     observer.observe(content)
     // 窗口高度或手机键盘改变消息区高度时，贴底阅读继续停在最底部。
-    let viewportHeight = scroller.clientHeight
     const viewportObserver = new ResizeObserver(() => {
-      // 1. 隐藏时只记下隐藏了；滚动库会把尺寸归零当成「贴底」，重新显示时按隐藏前的位置恢复。
-      if (scroller.clientHeight === 0) {
-        isHidden = true
-        viewportHeight = 0
-        return
-      }
-      if (isHidden) {
-        isHidden = false
-        viewportHeight = scroller.clientHeight
+      const previous = viewportHeight
+      viewportHeight = scroller.clientHeight
+      if (!viewportHeight) return
+      measureKeyboardGap()
+      if (!previous) {
         restoreVisiblePosition()
         return
       }
       // 2. 和内容尺寸变化一样记下高度差，浏览器随之收回滚动位置不算用户上滚。
-      const difference = viewportHeight - scroller.clientHeight
-      viewportHeight = scroller.clientHeight
+      const difference = previous - viewportHeight
       if (difference === 0) return
       stickState.resizeDifference = difference
       requestAnimationFrame(() => {
@@ -411,6 +470,7 @@ export function VirtualMessageList<Row>({
     updateAnchor,
     stopScroll,
     stickState,
+    settleKeyboard,
   ])
 
   // 回到底部：离底部超过两屏时先瞬间跳到底部往上一屏，再平滑滚完最后一屏
@@ -428,12 +488,27 @@ export function VirtualMessageList<Row>({
     // 3. 平滑滚到底部，恢复贴底跟随。
     void scrollToBottom({ animation: "smooth" })
   }
+  const followAtEnd = () => {
+    // 到底后的继续下滚不会派发 scroll，但也是恢复正常跟随的操作。
+    if (
+      stickState.scrollTop >= stickState.targetScrollTop &&
+      !stickState.isAtBottom
+    )
+      void scrollToBottom({ animation: "instant" })
+  }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="relative flex min-h-0 flex-1 flex-col">
       <div
         ref={scrollRef}
         data-slot="message-scroller"
+        data-keyboard-follow={
+          settleKeyboard && stickState.isAtBottom ? "" : undefined
+        }
+        onWheel={(event) => {
+          if (event.deltaY > 0) followAtEnd()
+        }}
+        onTouchEnd={followAtEnd}
         // 滚动锚定由第 3 步做，关掉浏览器自己的，避免补两次；relative 让 sr-only 这类绝对定位的文字随消息滚动、在这里裁剪；
         // 滚到头时不把滚动交给外层，回弹只在消息区里
         className="relative min-h-0 flex-1 [scrollbar-gutter:stable] overflow-y-auto overscroll-y-contain [overflow-anchor:none]"
@@ -449,6 +524,14 @@ export function VirtualMessageList<Row>({
           <section
             ref={messagesRef}
             tabIndex={0}
+            onKeyDown={(event) => {
+              if (
+                event.target === event.currentTarget &&
+                ["ArrowDown", "PageDown", "End", " "].includes(event.key) &&
+                !event.shiftKey
+              )
+                followAtEnd()
+            }}
             aria-label={ariaLabel}
             className={cn("flex min-w-0 flex-col gap-4", alignBottom && "grow")}
           >
@@ -503,7 +586,15 @@ export function VirtualMessageList<Row>({
       </div>
       {/* 输入区在滚动容器外面，消息区回弹时它不动；消息列和这里各自保留滚动条槽，同列宽对齐。
           槽用独立占位元素保留，输入区外面不设 overflow，斜杠补全列表和回到底部按钮才不会被裁掉 */}
-      <div className="flex shrink-0 bg-background">
+      <div
+        data-message-dock={settleKeyboard ? "" : undefined}
+        className={cn(
+          "flex shrink-0",
+          footer
+            ? "bg-background"
+            : "pointer-events-none absolute inset-x-0 bottom-0 z-10"
+        )}
+      >
         <div className="relative z-10 min-w-0 flex-1">
           <motion.div
             initial={false}
@@ -519,6 +610,7 @@ export function VirtualMessageList<Row>({
             aria-hidden={isAtBottom}
             className={cn(
               "absolute bottom-full left-1/2 mb-4 -translate-x-1/2",
+              !isAtBottom && "pointer-events-auto",
               isAtBottom && "pointer-events-none"
             )}
           >
@@ -543,12 +635,11 @@ export function VirtualMessageList<Row>({
               </TooltipContent>
             </Tooltip>
           </motion.div>
-          <div
-            data-message-footer
-            className="mx-auto w-full max-w-3xl px-3 pb-3 md:px-6 [&:has(>[data-docked])>:not([data-docked])]:hidden"
-          >
-            {footer}
-          </div>
+          {footer && (
+            <div className="mx-auto w-full max-w-3xl px-3 pb-3 md:px-6">
+              {footer}
+            </div>
+          )}
         </div>
         <div
           aria-hidden
@@ -661,6 +752,15 @@ function keepAnchorInPlace(
     return
   }
   // 3. 保存锚点 DOM、阅读位置、所在行和所属折叠摘要。
+  anchorRef.current = getScrollAnchor(element, scroller, content, rowBounds)
+}
+
+function getScrollAnchor(
+  element: HTMLElement,
+  scroller: HTMLElement,
+  content: HTMLElement,
+  rowBounds: readonly VirtualItem[]
+): ScrollAnchor {
   const fallbacks: HTMLElement[] = []
   let parent: HTMLElement | null = element
   while (parent && parent !== content) {
@@ -673,9 +773,11 @@ function keepAnchorInPlace(
     parent = parent.parentElement
   }
   const row = element.closest<HTMLElement>("[data-row-key]")!
-  anchorRef.current = {
+  return {
     element,
-    viewportTop: element.getBoundingClientRect().top - scrollerTop,
+    viewportTop:
+      element.getBoundingClientRect().top -
+      scroller.getBoundingClientRect().top,
     knownScrollTop: scroller.scrollTop,
     fallbacks,
     rowKey: row.dataset.rowKey!,

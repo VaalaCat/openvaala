@@ -77,6 +77,8 @@ type Runtime interface {
 	GetGitStatus(ctx context.Context, params *GitStatusParams) (*GitStatusResult, error)
 	// Exec 在指定 Executor 的工作区运行命令并等待其退出。
 	Exec(context.Context, *ExecutorExecRequest) (ExecutorExecResult, error)
+	// CopyExecutorFile 在同一 Runtime 的两个 Executor 之间复制文件。
+	CopyExecutorFile(ctx context.Context, request *ExecutorCopyFileRequest, progress func(copied, total int64)) (workspace.FileCopyResult, error)
 	// Run 运行到上下文结束，停止并等待全部对话和交互终端后返回；只能调用一次。需要运行实例的方法在 Run 启动前等待，Run 返回后返回 ErrRuntimeStopped。
 	Run(ctx context.Context) error
 	// IsIdle 全部已打开对话是否都没有运行中的 Turn 或后台命令，也没有没结束的交互终端？包括子 Agent；Runtime 已停止时返回 ErrRuntimeStopped。
@@ -2553,35 +2555,12 @@ func (r *runtimeImpl) Exec(ctx context.Context, p *ExecutorExecRequest) (Executo
 	if p.Command == "" || p.ExecutorID == "" {
 		return result, errors.New("executor/exec requires executor_id and command")
 	}
-	// 1. 借用对话已装配的工作区，独立执行时创建并关闭临时工作区。
-	var ws workspace.Workspace
-	if p.ConversationID != "" {
-		run, err := r.getOrOpenConversation(ctx, &OpenConversationRequest{ConversationID: p.ConversationID})
-		if err != nil {
-			return result, err
-		}
-		var release func()
-		ws, ctx, release, err = run.conversation.BorrowExecutorWorkspace(ctx, p.ExecutorID, false)
-		if err != nil {
-			return result, err
-		}
-		defer release()
-	} else {
-		executors, err := r.definitions.Load().conversationDefinitions.Executors.GetExecutors(ctx, "")
-		if err != nil {
-			return result, err
-		}
-		i := slices.IndexFunc(executors, func(e executor.Executor) bool { return e.GetDefinition().ID == p.ExecutorID })
-		if i < 0 {
-			return result, fmt.Errorf("unavailable executor %q", p.ExecutorID)
-		}
-		selected := executors[i]
-		ws, err = selected.NewWorkspace(ctx, &executor.NewWorkspaceRequest{RootDirectory: selected.GetDefinition().WorkspaceDirectory})
-		if err != nil {
-			return result, err
-		}
-		defer ws.Close()
+	// 1. 借用或创建所选 Executor 的工作区。
+	ws, ctx, release, err := r.borrowExecutorWorkspace(ctx, p.ConversationID, p.ExecutorID)
+	if err != nil {
+		return result, err
 	}
+	defer release()
 	// 2. 按目标工作区解析目录并启动指定程序。
 	directory := workspace.GetWorkspaceAbsolutePath(ws, ws.GetRootDirectory(), p.Cwd)
 	var stdout, stderr bytes.Buffer
@@ -2600,6 +2579,53 @@ func (r *runtimeImpl) Exec(ctx context.Context, p *ExecutorExecRequest) (Executo
 		return result, ctx.Err()
 	}
 	return ExecutorExecResult{ExitCode: code, Stdout: stdout.String(), Stderr: stderr.String()}, err
+}
+
+// CopyExecutorFile 取得来源和目标工作区，并复制一个文件。
+func (r *runtimeImpl) CopyExecutorFile(ctx context.Context, p *ExecutorCopyFileRequest, progress func(int64, int64)) (workspace.FileCopyResult, error) {
+	// 1. 取得两端工作区，复制结束后解除借用。
+	source, ctx, releaseSource, err := r.borrowExecutorWorkspace(ctx, p.ConversationID, p.SourceExecutor)
+	if err != nil {
+		return workspace.FileCopyResult{}, err
+	}
+	defer releaseSource()
+	target, ctx, releaseTarget, err := r.borrowExecutorWorkspace(ctx, p.ConversationID, p.TargetExecutor)
+	if err != nil {
+		return workspace.FileCopyResult{}, err
+	}
+	defer releaseTarget()
+	// 2. 按命令行路径规则流式复制。
+	return workspace.CopyRegularFile(ctx, source, p.SourcePath, target, p.TargetPath, workspace.FileCopyOpt{
+		CommandPaths: true, SameExecutor: p.SourceExecutor == p.TargetExecutor,
+		Cwd: p.Cwd, Overwrite: p.Overwrite, Progress: progress,
+	})
+}
+
+// borrowExecutorWorkspace 借用对话工作区，或按 Runtime 配置创建独立工作区。
+func (r *runtimeImpl) borrowExecutorWorkspace(ctx context.Context, conversationID defs.ConversationID, executorID string) (workspace.Workspace, context.Context, func(), error) {
+	// 1. 对话调用使用其已装配的工作区。
+	if conversationID != "" {
+		run, err := r.getOrOpenConversation(ctx, &OpenConversationRequest{ConversationID: conversationID})
+		if err != nil {
+			return nil, ctx, nil, err
+		}
+		return run.conversation.BorrowExecutorWorkspace(ctx, executorID, false)
+	}
+	// 2. 独立调用按 Executor 定义创建本次工作区。
+	executors, err := r.definitions.Load().conversationDefinitions.Executors.GetExecutors(ctx, "")
+	if err != nil {
+		return nil, ctx, nil, err
+	}
+	index := slices.IndexFunc(executors, func(e executor.Executor) bool { return e.GetDefinition().ID == executorID })
+	if index < 0 {
+		return nil, ctx, nil, fmt.Errorf("unavailable executor %q", executorID)
+	}
+	selected := executors[index]
+	work, err := selected.NewWorkspace(ctx, &executor.NewWorkspaceRequest{RootDirectory: selected.GetDefinition().WorkspaceDirectory})
+	if err != nil {
+		return nil, ctx, nil, err
+	}
+	return work, ctx, func() { _ = work.Close() }, nil
 }
 
 // SetSessionAgent 在所属对话中切换单个会话，外部模型作为启动选项传入。

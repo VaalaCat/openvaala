@@ -495,7 +495,11 @@ func TestCollaborationToolsHarnessToolProfile(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if got := fileMutationToolNames(details.Tools); !slices.Equal(got, tt.want) {
+				var detailNames []string
+				for _, tool := range details.Tools {
+					detailNames = append(detailNames, tool.Name)
+				}
+				if got := fileMutationToolNames(detailNames); !slices.Equal(got, tt.want) {
 					t.Fatalf("Session details tools = %v, want %v", got, tt.want)
 				}
 				opening.reply <- modelResponse{calls: []llmkit.ToolCall{{ID: "list", Name: "list_executors", Arguments: `{}`}}}

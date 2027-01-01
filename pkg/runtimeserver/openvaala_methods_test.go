@@ -890,7 +890,7 @@ func TestOpenVaalaMethods(t *testing.T) {
 						Description        string `json:"description"`
 						WorkspaceDirectory string `json:"workspace_directory"`
 					} `json:"executors"`
-					Tools []string `json:"tools"`
+					Tools []defs.ToolDefinition `json:"tools"`
 				}
 				if err := json.Unmarshal(response.Result, &view); err != nil {
 					t.Fatal(err)
@@ -900,8 +900,19 @@ func TestOpenVaalaMethods(t *testing.T) {
 					ModelID:    "test",
 				}) || len(view.Executors) != 2 || view.Executors[0].ID != "local" ||
 					view.Executors[0].Description != "本机" || view.Executors[0].WorkspaceDirectory != h.defaultDirectory ||
-					!containsAll(view.Tools, "read_file", "spawn_agent") || string(details["skills"]) != `["`+filepath.Base(h.defaultDirectory)+`"]` {
+					string(details["skills"]) != `["`+filepath.Base(h.defaultDirectory)+`"]` {
 					t.Fatalf("details = %s", response.Result)
+				}
+				for _, name := range []string{"read_file", "spawn_agent"} {
+					index := slices.IndexFunc(view.Tools, func(tool defs.ToolDefinition) bool { return tool.Name == name })
+					if index < 0 {
+						t.Fatalf("details tools missing %q", name)
+					}
+					tool := view.Tools[index]
+					var schema map[string]json.RawMessage
+					if strings.TrimSpace(tool.Description) == "" || json.Unmarshal(tool.InputSchema, &schema) != nil || len(schema) == 0 {
+						t.Fatalf("details tool %q: description = %q, input_schema = %s", name, tool.Description, tool.InputSchema)
+					}
 				}
 				// 默认测试模型没有推理强度，model 和 compact_model 都应输出 [] 而不是 null。
 				if strings.Count(string(response.Result), `"reasoning_efforts":[]`) != 2 {

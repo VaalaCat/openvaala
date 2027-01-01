@@ -831,6 +831,7 @@ func (d *Desktop) handleConversationEvent(server *serverConnection, event runtim
 		for _, stream := range event.StreamingItems {
 			reading.mergeStreamingItem(stream.Item, stream.ItemIndex)
 		}
+		reading.rebuildTrajectory()
 		if opening != nil && reading == opening.tab {
 			d.loadOpeningPage(opening)
 			return
@@ -868,6 +869,10 @@ func (d *Desktop) handleConversationEvent(server *serverConnection, event runtim
 		}
 		if reading.turns[event.TurnID].Status != defs.TurnStatusRunning {
 			defer reading.activeTurnChanged.Notify()
+		}
+		if reading.turnIDs != nil && !slices.Contains(reading.turnIDs, event.TurnID) {
+			reading.turnIDs = slices.Insert(reading.turnIDs, 0, event.TurnID)
+			reading.trajectoryTurnsChanged.Notify()
 		}
 		reading.turns[event.TurnID] = defs.Turn{ID: event.TurnID, Status: defs.TurnStatusRunning}
 	case *runtimeclient.TurnFinished:
@@ -1025,22 +1030,25 @@ func (d *Desktop) handleConversationFinished(server *serverConnection, conversat
 		body = d.t("completed")
 	}
 	notification := mygo.NewNotification(mygo.NotificationOptions{ID: "conversation-" + server.profileID + "-" + string(conversationID), Title: conversationTitle(conv), Body: body})
-	notification.OnClick(func() {
-		d.window.Update(func() {
-			if !d.isPooledServer(server) {
-				return
-			}
-			d.window.Restore()
-			d.window.Show()
-			d.window.Focus()
-			d.openSidebarConversation(server, conv)
-		})
-	})
+	notification.OnClick(func() { d.handleConversationNotificationClick(server, conv) })
 	// 3. 系统通知是辅助提示，不可用或被拒绝时不打扰用户。
 	d.tasks.Go(func() {
 		if mygo.NotificationsSupported() {
 			_ = notification.Show()
 		}
+	})
+}
+
+// handleConversationNotificationClick 恢复窗口并打开通知对应的会话。
+func (d *Desktop) handleConversationNotificationClick(server *serverConnection, conv defs.Conversation) {
+	d.window.Update(func() {
+		if !d.isPooledServer(server) {
+			return
+		}
+		d.window.Restore()
+		d.window.Show()
+		d.window.Focus()
+		d.openSidebarConversation(server, conv)
 	})
 }
 

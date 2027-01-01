@@ -18,6 +18,7 @@ import {
   TooltipContent,
 } from "@/components/ui/tooltip"
 import { Button } from "@/components/ui/button"
+import { getAttachmentName } from "@/lib/api/conversation-items"
 import type { Content } from "@/lib/api/protocol.gen"
 import { cn, formatByteSize } from "@/lib/utils"
 
@@ -141,7 +142,7 @@ export function AttachmentStrip({
       <AnimatePresence initial={false}>
         {files.map((item, index) => {
           const status = attachmentStatus.get(item)
-          const name = item.file?.name || item.image?.alt || t("composer.image")
+          const name = getAttachmentName(item) || t("composer.image")
           const size = item.file?.size ?? 0
           const Icon = fileIcon(item.file?.mime ?? "")
           return (

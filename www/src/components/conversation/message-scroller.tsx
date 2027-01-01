@@ -1,16 +1,25 @@
 import { useDefaultExecutorID } from "@/lib/item-renderers"
+import { useVisibleConversationStore } from "@/lib/conversation-message-stores"
+import { useIsMobile } from "@/hooks/use-mobile"
 import type { ReplyTarget } from "@/lib/workspace/types"
-import { revealReplyExcerpt } from "./reveal-reply-excerpt"
+import {
+  revealReplyExcerpt,
+  useLoadRevealTarget,
+  resolveRevealItem,
+  findMessageItem,
+} from "./reveal-reply-excerpt"
 import { CircleAlert, ListTree } from "lucide"
 import { AnimatePresence, LayoutGroup, motion } from "motion/react"
 import {
   memo,
   useCallback,
+  useContext,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react"
 import { BotIcon, BrainIcon, BracesIcon, WrenchIcon } from "lucide-react"
 import type { WritableAtom } from "nanostores"
@@ -28,6 +37,7 @@ import { RotatingText } from "@/components/base/rotating-text"
 import { VirtualMessageList } from "@/components/base/virtual-message-list"
 import { ItemHeader, ItemStatus } from "@/components/conversation/item-notice"
 import { ItemView } from "@/components/conversation/item-view"
+import { ProcessDetailsDrawer } from "@/components/conversation/process-details-drawer"
 import { MessageRowBoundary } from "@/components/conversation/message-row-boundary"
 import { TurnDivider } from "@/components/conversation/turn-divider"
 import { useServerConnection } from "@/components/server-connection-provider"
@@ -56,6 +66,7 @@ import { ImagePreviewSequenceContext } from "@/lib/image-preview-sequence"
 import {
   ItemDisclosureContext,
   ToolTurnContext,
+  ToolWorkspaceContext,
   getProcessFacts,
   getProcessActionText,
   getReplyKeysToCopy,
@@ -83,7 +94,9 @@ export function MessageScroller({
   canLoadEarlier = true,
   header,
   rows,
-  footer,
+  readingMessages,
+  submittedInputID,
+  settleKeyboard,
   onInspect,
 }: {
   $replyTarget: WritableAtom<ReplyTarget | undefined>
@@ -96,16 +109,20 @@ export function MessageScroller({
   // 消息列的第一行：和 Item 同宽同边距，排在所有行之前
   header?: ReactNode
   rows: MessageRow[]
-  footer: ReactNode
+  readingMessages: boolean
+  submittedInputID?: string
+  settleKeyboard?: RefObject<((height: number) => void) | null>
   onInspect(target: ItemDebugTarget): void
 }) {
   const { t } = useTranslation()
   const connection = useServerConnection()
-  const items = useStore(sync.$items)
+  const isMobile = useIsMobile()
+  const workspace = useContext(ToolWorkspaceContext)?.workspace
+  const items = useVisibleConversationStore(sync.$items, readingMessages)
   const replyTarget = useStore($replyTarget)
   const replyKeysToCopy = useMemo(() => getReplyKeysToCopy(items), [items])
   const hasEarlierItems = useStore(sync.$hasEarlierItems) && canLoadEarlier
-  const turnViews = useStore(sync.$turns)
+  const turnViews = useVisibleConversationStore(sync.$turns, readingMessages)
   useLayoutEffect(() => {
     if (isReady) sync.markItemsPresented(items.filter(hasItemPresentation))
   }, [sync, items, isReady])
@@ -113,6 +130,23 @@ export function MessageScroller({
   const [choicesByTurn, setChoicesByTurn] = useState<
     Record<string, TimelineChoiceValues | undefined>
   >({})
+  const [detailsItemKey, setDetailsItemKey] = useState<string>()
+  const [detailsOpen, setDetailsOpen] = useState(false)
+  const openDetails = useCallback((itemKey: string) => {
+    if (document.activeElement instanceof HTMLElement)
+      document.activeElement.blur()
+    setDetailsItemKey(itemKey)
+    setDetailsOpen(true)
+  }, [])
+  const closeDetails = useCallback(() => setDetailsOpen(false), [])
+  // 2. 手机工作区可能只是隐藏旧标签，选中别的标签时也关闭抽屉。
+  useLayoutEffect(() => {
+    if (!workspace || !detailsOpen) return
+    return workspace.$selectedTabID.listen((tabID) => {
+      if (!tabID || workspace.getConversationSync(tabID) !== sync)
+        closeDetails()
+    })
+  }, [workspace, sync, detailsOpen, closeDetails])
   const chooseTurnOpen = useCallback(
     (turnID: string, key: string | string[], open: boolean) => {
       setChoicesByTurn((previous) => ({
@@ -149,7 +183,7 @@ export function MessageScroller({
       turnIDs,
       historyGeneration
     ),
-    enabled: isReady && turnIDs.length > 0,
+    enabled: readingMessages && isReady && turnIDs.length > 0,
     select: getTurnsByID,
   })
 
@@ -169,6 +203,8 @@ export function MessageScroller({
   if (readingTarget !== sync) {
     setReadingTarget(sync)
     setChoicesByTurn({})
+    setDetailsItemKey(undefined)
+    setDetailsOpen(false)
     setIsLoadingEarlier(false)
     setEarlierItemsError(undefined)
   }
@@ -178,13 +214,15 @@ export function MessageScroller({
 
   const isConnected = useStore(connection.$state) === "connected"
   const loadEarlierItems = useCallback(async () => {
-    if (!isConnected || !isReady) return
+    if (!isConnected || !isReady) return false
     setIsLoadingEarlier(true)
-    setEarlierItemsError(undefined)
     try {
       await sync.loadEarlierItems()
+      if (syncRef.current === sync) setEarlierItemsError(undefined)
+      return true
     } catch (error) {
       if (syncRef.current === sync) setEarlierItemsError(error)
+      return false
     } finally {
       if (syncRef.current === sync) setIsLoadingEarlier(false)
     }
@@ -220,35 +258,93 @@ export function MessageScroller({
     [getImages, items, turns.data, sync.conversationID, followedSessionID]
   )
 
-  const jumpRow = replyTarget
-    ? listRows.findIndex((r) =>
-        r.kind === "turn"
-          ? r.items.some((v) => v.item.id === replyTarget.itemID)
-          : r.view.item.id === replyTarget.itemID
-      )
-    : -1
+  const requestedItem =
+    replyTarget && resolveRevealItem(items, replyTarget.itemID, hasEarlierItems)
+  const location = useMemo(
+    () =>
+      requestedItem &&
+      findMessageItem(listRows, requestedItem.key, {
+        target: requestedItem,
+        isPresented: hasItemPresentation,
+      }),
+    [listRows, requestedItem]
+  )
+  const targetID = location?.row.view.item.id
+  const jumpRow = location?.index ?? -1
+  useLoadRevealTarget(
+    $replyTarget,
+    replyTarget,
+    readingMessages &&
+      isReady &&
+      isConnected &&
+      !showEarlierError &&
+      jumpRow < 0,
+    hasEarlierItems && !requestedItem,
+    items,
+    sync,
+    loadEarlierItems
+  )
+  const submittedRow =
+    submittedInputID &&
+    listRows.find((row) =>
+      row.kind === "turn"
+        ? row.items.some(({ item }) => item.id === submittedInputID)
+        : row.view.item.id === submittedInputID
+    )
+  const jumpGroup = location?.group
+  const jumpGroupKey = jumpGroup && "group:" + jumpGroup.key
+  const jumpTurnID = jumpGroup?.turnID
   const revealReply = useMemo(
     () =>
-      replyTarget && jumpRow >= 0
+      readingMessages && replyTarget && targetID && jumpRow >= 0
         ? {
             index: jumpRow,
-            onMounted(row: HTMLElement) {
+            onMounted(row: HTMLElement, scroller: HTMLElement) {
               const item = row.querySelector<HTMLElement>(
-                `[data-item-id="${CSS.escape(replyTarget.itemID)}"]`
+                `[data-item-id="${CSS.escape(targetID)}"]`
               )
-              if (item) {
-                revealReplyExcerpt(item, replyTarget.excerpt)
-                $replyTarget.set(undefined)
-              }
+              if (!item?.getClientRects().length || item.closest("[hidden]"))
+                return
+              const destination = revealReplyExcerpt(
+                scroller,
+                item,
+                replyTarget.excerpt
+              )
+              if (!destination) return
+              if (jumpTurnID && jumpGroupKey)
+                chooseTurnOpen(jumpTurnID, jumpGroupKey, true)
+              $replyTarget.set(undefined)
+              return destination
             },
           }
         : undefined,
-    [$replyTarget, replyTarget, jumpRow]
+    [
+      $replyTarget,
+      replyTarget,
+      jumpTurnID,
+      jumpGroupKey,
+      jumpRow,
+      readingMessages,
+      targetID,
+      chooseTurnOpen,
+    ]
+  )
+  // 4. 抽屉从完整消息行取最新的 Item 与配对结果，不读取虚拟列表的 DOM。
+  const detailsRow = useMemo(
+    () =>
+      detailsItemKey === undefined
+        ? undefined
+        : findMessageItem(listRows, detailsItemKey)?.row,
+    [detailsItemKey, listRows]
   )
   return (
     <ImagePreviewSequenceContext value={imageSequence}>
       <VirtualMessageList
+        settleKeyboard={settleKeyboard}
         reveal={revealReply}
+        scrollToBottomKey={
+          submittedRow ? getMessageRowKey(submittedRow) : undefined
+        }
         rows={listRows}
         getRowKey={getMessageRowKey}
         renderRow={(row) =>
@@ -263,9 +359,14 @@ export function MessageScroller({
               savedDurationMs={turnSavedDurations.get(row.turnID)}
               sync={sync}
               isSubSession={isSubSession}
-              choices={choicesByTurn[row.turnID] ?? noTimelineChoices}
+              choices={
+                jumpGroupKey && row.turnID === jumpTurnID
+                  ? { ...choicesByTurn[row.turnID], [jumpGroupKey]: true }
+                  : (choicesByTurn[row.turnID] ?? noTimelineChoices)
+              }
               chooseTurnOpen={chooseTurnOpen}
               onInspect={onInspect}
+              onOpenDetails={isMobile ? openDetails : undefined}
             />
           ) : (
             <TimelineItem
@@ -278,6 +379,7 @@ export function MessageScroller({
               }
               chooseOpen={chooseOutsideTurnOpen}
               onInspect={onInspect}
+              onOpenDetails={isMobile ? openDetails : undefined}
             />
           )
         }
@@ -307,7 +409,6 @@ export function MessageScroller({
             )}
           </AnimatePresence>
         }
-        footer={footer}
         ariaLabel={t("conversation.messages")}
         earlier={{
           hasMore: isReady && hasEarlierItems,
@@ -326,6 +427,18 @@ export function MessageScroller({
         }}
         resetKey={sync}
       />
+      {isMobile && detailsRow && (
+        <ProcessDetailsDrawer
+          key={detailsRow.view.key}
+          open={detailsOpen}
+          onOpenChange={setDetailsOpen}
+          onClosed={() => setDetailsItemKey(undefined)}
+          turn={turns.data?.[detailsRow.view.turnID]}
+          row={detailsRow}
+          sync={sync}
+          isSubSession={isSubSession}
+        />
+      )}
     </ImagePreviewSequenceContext>
   )
 }
@@ -387,6 +500,7 @@ interface TimelineChoices {
   choices: TimelineChoiceValues
   chooseOpen: (key: string | string[], open: boolean) => void
   onInspect(target: ItemDebugTarget): void
+  onOpenDetails?(itemKey: string): void
 }
 
 // Turn 从运行开始保留同一父节点，收起时只改变原位置记录的可见性。
@@ -403,6 +517,7 @@ const TurnTimeline = memo(function TurnTimeline({
   choices,
   chooseTurnOpen,
   onInspect,
+  onOpenDetails,
 }: Omit<TimelineChoices, "chooseOpen"> & {
   chooseTurnOpen: (
     turnID: string,
@@ -469,6 +584,7 @@ const TurnTimeline = memo(function TurnTimeline({
           choices={choices}
           chooseOpen={chooseOpen}
           onInspect={onInspect}
+          onOpenDetails={onOpenDetails}
           copyReply={row.view.key === copyReplyKey}
         />
       )
@@ -543,6 +659,7 @@ const TurnTimeline = memo(function TurnTimeline({
                   choices={choices}
                   chooseOpen={chooseOpen}
                   onInspect={onInspect}
+                  onOpenDetails={onOpenDetails}
                   copyReply={itemRow.view.key === copyReplyKey}
                 />
               ))}
@@ -581,6 +698,7 @@ const TimelineItem = memo(function TimelineItem({
   choices,
   chooseOpen,
   onInspect,
+  onOpenDetails,
   copyReply = false,
   suppressEntrance = false,
 }: TimelineChoices & {
@@ -600,8 +718,14 @@ const TimelineItem = memo(function TimelineItem({
       isChosen: choice !== undefined,
       onOpenChange: (open: boolean) => chooseOpen(key, open),
       onInspect: () => onInspect({ kind: "item", key: itemKey }),
+      onOpenDetails:
+        onOpenDetails &&
+        (row.view.item.kind !== "message" ||
+          getMessageSource(row.view.item) === "agent")
+          ? () => onOpenDetails(itemKey)
+          : undefined,
     }),
-    [choice, chooseOpen, itemKey, key, onInspect]
+    [choice, chooseOpen, itemKey, key, onInspect, onOpenDetails, row.view.item]
   )
   if (!hasItemPresentation(row.view)) return null
   return (

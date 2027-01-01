@@ -41,6 +41,19 @@
 
 中断时，Agent 已经生成的内容都会保留：写了一半的文字留在对话里，没完成的推理和工具调用标记为已中断。下一轮开始时，模型会被告知上一轮被中断了。你中断根 Agent 之后，子 Agent 发来的消息会先等着，直到你再发消息。
 
+## Code Mode
+
+Code Mode 让原生 Agent 写一段脚本，把几个工具一起用。中间结果可以留在脚本里，模型只收到脚本输出的内容。比如问「找出 `demo/app` 仓库里评论最多的 5 个 issue」。接上 GitHub MCP server 后，Agent 可以取完所有页、按评论数排序，只交回前 5 条，不必让模型读每条 issue 的正文。Web 界面和桌面端在对话里把这类脚本显示为「工具编排」。
+
+原生 Agent 默认开启 Code Mode，需要对话里有内置的 `openvaala` Executor。在 Web 界面或桌面端编辑 Agent，在「能力」里勾选或取消勾选 **Code Mode**，再点「保存」。也可以在 [Agent 配置文件](../configuration/agents.md#字段)里设 `code_mode: false` 关闭；设为 `true` 或删掉这一行可重新开启。改文件后运行 `openvaala serve reload`。
+
+Code Mode 可用时，MCP 工具不直接列在模型的工具列表里。Agent 用到哪个就查哪个，模型不用每次请求都接收整份工具定义。关掉 Code Mode 后，MCP 工具会重新直接列出。
+
+- **停止**：Agent 还在等脚本时，点停止会中断这一轮，也会停掉脚本。普通命令的停止方式不变。
+- **转后台**：已经转到后台的脚本在这一轮结束后还能继续调工具。跑完不会主动通知你，可以在同一个对话里发下一条消息问结果。
+- **Hook**：[Hook](../configuration/extensions.md#hook) 对脚本里的工具调用照常生效。转后台之后的 Hook 运行记录不会出现在对话里。
+- **限制**：脚本没有单次内存上限，用得太多可能影响整个 Runtime 服务。`openvaala` 环境的 `/workspace` 文件存在内存里，对话关闭后会清空。同时读写同一个文件，可能读到新旧混合的内容。先写完再读。
+
 ## 子 Agent
 
 Agent 可以用 `spawn_agent` 工具把任务的一部分交给*子 Agent*，比如并行调查代码库的三个部分，或者让一个审查者检查改动。每个子 Agent：

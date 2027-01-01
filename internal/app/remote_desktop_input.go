@@ -1,12 +1,19 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	"image/png"
+	"io"
 	"math"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,7 +23,9 @@ import (
 	"github.com/VaalaCat/go-desktop/desktop"
 	"github.com/VaalaCat/go-desktop/frame"
 	"github.com/VaalaCat/go-desktop/protocol/session"
+	"github.com/VaalaCat/mygo/transfer"
 	"github.com/VaalaCat/mygo/ui"
+	_ "golang.org/x/image/webp"
 )
 
 const (
@@ -83,7 +92,7 @@ func (tab *remoteDesktopTab) getRemotePixel(x, y float32, clamp bool) (int, int,
 // sendInput 排入一条远端输入，并记下按住的鼠标按钮和位置。
 func (tab *remoteDesktopTab) sendInput(input remoteDesktopInput) {
 	// 1. 只读和未接入的标签不发出操作。
-	if tab.sendQueue == nil || tab.readOnly.Peek() {
+	if tab.sendQueue == nil || tab.readOnly.Peek() || tab.awaitingVisualResume {
 		return
 	}
 	if tab.gesture == remoteDesktopTapWaiting && (input.Kind == "key" || input.Kind == "text" || input.Kind == "paste") {
@@ -93,6 +102,7 @@ func (tab *remoteDesktopTab) sendInput(input remoteDesktopInput) {
 		if input.FrameSize == (image.Point{}) {
 			input.FrameSize = tab.screen.Size()
 		}
+		input.mouseRelease = tab.mouse.Buttons &^ input.Buttons
 		tab.mouse = input
 	}
 	switch input.Kind {
@@ -106,12 +116,20 @@ func (tab *remoteDesktopTab) sendInput(input remoteDesktopInput) {
 // remoteDesktopInput 携带本机手势或一个面板操作。
 type remoteDesktopInput struct {
 	Kind, Key, Text, DisplayID, ModeID  string
+	Usage                               desktop.KeyUsage
+	PasteImage                          *remoteDesktopPasteImage
+	PasteControl                        bool
+	PasteReadError                      bool
+	mouseRelease                        uint8
 	X, Y, WheelX, WheelY, Width, Height int
 	Buttons                             uint8
 	Down                                bool
 	FrameSize                           image.Point
 	OutputSize                          remoteDesktopOutputSize
 	PictureLatency                      time.Duration
+	Scroll                              desktop.Event
+	VisualPaused                        bool
+	VisualPauseRequest                  uint64
 	ColorDepth                          frame.ColorDepth
 	TouchID                             uint64
 	TouchPhase                          desktop.ContactPhase
@@ -128,13 +146,14 @@ type remoteDesktopContact struct {
 
 // remoteDesktopInputQueue 按窗口线程的提交顺序交付键鼠、触摸和剪贴板操作。
 type remoteDesktopInputQueue struct {
-	mu     sync.Mutex
-	inputs []remoteDesktopInput
-	closed bool
-	wake   chan struct{}
-	done   chan struct{}
-	// lastClipboardText 是本次接入最后成功同步到任意一端的文字。
-	lastClipboardText string
+	mu                 sync.Mutex
+	inputs             []remoteDesktopInput
+	closed             bool
+	wake               chan struct{}
+	done               chan struct{}
+	imageOnlyClipboard bool
+	confirmedClipboard *desktop.ClipboardContent
+	runningPaste       *remoteDesktopPaste
 	// 坐标查询读取最近绘制的帧，发送任务独占已经发出的触点。
 	digitizer         session.DigitizerInfo
 	digitizerWake     chan struct{}
@@ -259,23 +278,165 @@ func (q *remoteDesktopInputQueue) signal() {
 	}
 }
 
-// rememberClipboard 更新本次接入最后同步的文本；空值作废记录。
-func (q *remoteDesktopInputQueue) rememberClipboard(text string) {
-	// 1. 窗口和发送任务共用一份记录。
-	q.mu.Lock()
-	q.lastClipboardText = text
-	q.mu.Unlock()
+type remoteDesktopPaste struct {
+	cancelled bool
+	upload    *desktop.ClipboardContent
 }
 
-// isClipboardSynced 文字已经在本次接入同步过吗？
-func (q *remoteDesktopInputQueue) isClipboardSynced(text string) bool {
-	// 1. 读取本次接入的记录。
+func equalRemoteClipboard(a desktop.ClipboardContent, b *desktop.ClipboardContent) bool {
+	return b != nil && a.Text == b.Text && bytes.Equal(a.PNG, b.PNG)
+}
+
+// receiveClipboard 确认通知的内容；回声不再写回本机。
+func (q *remoteDesktopInputQueue) receiveClipboard(content desktop.ClipboardContent) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return text == q.lastClipboardText
+	echo := equalRemoteClipboard(content, q.confirmedClipboard) || q.runningPaste != nil && equalRemoteClipboard(content, q.runningPaste.upload)
+	q.confirmedClipboard = &content
+	return !echo
 }
 
-var errRemoteDesktopClipboard = errors.New("desktop clipboard was not sent")
+// cancelPaste 丢弃粘贴及其后的普通输入，保留松开和会话操作。
+func (q *remoteDesktopInputQueue) cancelPaste() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	discard := q.runningPaste != nil
+	if discard {
+		q.runningPaste.cancelled = true
+	}
+	kept := q.inputs[:0]
+	for _, input := range q.inputs {
+		if input.Kind == "paste" {
+			discard = true
+			continue
+		}
+		if discard {
+			switch input.Kind {
+			case "key":
+				if input.Down {
+					continue
+				}
+			case "mouse", "move":
+				if input.mouseRelease == 0 {
+					continue
+				}
+				input.Buttons, input.WheelX, input.WheelY = 0, 0, 0
+			case "scroll":
+				if !input.Scroll.ScrollEnd {
+					continue
+				}
+			case "touch":
+				if input.TouchPhase == desktop.ContactDown || input.TouchPhase == desktop.ContactMove {
+					continue
+				}
+			case "text", "touchMoves":
+				continue
+			}
+		}
+		kept = append(kept, input)
+	}
+	clear(q.inputs[len(kept):])
+	q.inputs = kept
+}
+
+var (
+	errDesktopClipboardRead     = errors.New("desktop clipboard could not be read")
+	errRemoteDesktopClipboard   = errors.New("desktop clipboard was not sent")
+	errDesktopClipboardTooLarge = errors.New("desktop clipboard image is too large")
+	errDesktopClipboardFile     = errors.New("desktop clipboard files are unsupported")
+)
+
+type remoteDesktopPasteImage struct {
+	data []byte
+	path string
+}
+
+// png 读取并转换这一条粘贴里的图片，不跨过输入队列里的后续操作。
+func (i *remoteDesktopPasteImage) png(textBytes int) ([]byte, error) {
+	limit := desktop.MaxClipboardBytes - textBytes
+	data := i.data
+	if i.path != "" {
+		info, err := os.Stat(i.path)
+		if err != nil || !info.Mode().IsRegular() {
+			return nil, errDesktopClipboardFile
+		}
+		file, err := os.Open(i.path)
+		if err != nil {
+			return nil, errDesktopClipboardFile
+		}
+		defer file.Close()
+		data, err = io.ReadAll(io.LimitReader(file, int64(max(0, limit))+1))
+		if err != nil {
+			return nil, errRemoteDesktopClipboard
+		}
+	}
+	if len(data) == 0 {
+		return nil, errDesktopClipboardFile
+	}
+	if len(data) > limit {
+		return nil, errDesktopClipboardTooLarge
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		if i.path != "" {
+			return nil, errDesktopClipboardFile
+		}
+		return nil, errRemoteDesktopClipboard
+	}
+	if int64(cfg.Width)*int64(cfg.Height) > desktop.MaxClipboardImagePixels {
+		return nil, errDesktopClipboardTooLarge
+	}
+	if format == "png" {
+		return data, nil
+	}
+	decoded, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, errRemoteDesktopClipboard
+	}
+	var out bytes.Buffer
+	if err := png.Encode(&out, decoded); err != nil {
+		return nil, errRemoteDesktopClipboard
+	}
+	if out.Len() > limit {
+		return nil, errDesktopClipboardTooLarge
+	}
+	return out.Bytes(), nil
+}
+
+func (tab *remoteDesktopTab) readRemoteDesktopClipboard() (string, *remoteDesktopPasteImage, bool) {
+	formats := []transfer.Format{transfer.Text, transfer.PNG}
+	var offered []transfer.Format
+	if !tab.mobileKeyboard {
+		offered = tab.clipboard.Formats()
+		formats = append(formats, transfer.FileList, transfer.URIList)
+		for _, format := range offered {
+			if format != transfer.PNG && strings.HasPrefix(string(format), "image/") {
+				formats = append(formats, format)
+			}
+		}
+	}
+	data := tab.clipboard.Data(formats...)
+	text, _ := data.Read(transfer.Text)
+	for _, format := range formats {
+		if strings.HasPrefix(string(format), "image/") {
+			if pixels, err := data.Read(format); err == nil && len(pixels) != 0 {
+				return string(text), &remoteDesktopPasteImage{data: pixels}, false
+			}
+		}
+	}
+	for _, format := range offered {
+		if strings.HasPrefix(string(format), "image/") {
+			return "", nil, true
+		}
+	}
+	if files, _ := data.Files(); len(files) != 0 {
+		if len(files) == 1 {
+			return string(text), &remoteDesktopPasteImage{path: files[0]}, false
+		}
+		return "", &remoteDesktopPasteImage{}, false
+	}
+	return string(text), nil, slices.Contains(offered, transfer.FileList)
+}
 
 // next 取最早的操作，队列收尾时读完剩余操作。
 func (q *remoteDesktopInputQueue) next(ctx context.Context) (remoteDesktopInput, bool) {
@@ -290,6 +451,9 @@ func (q *remoteDesktopInputQueue) next(ctx context.Context) (remoteDesktopInput,
 			q.inputs = slices.Delete(q.inputs, index, index+1)
 			if input.Kind == "touch" || input.Kind == "touchMoves" {
 				input.touchGeometry = q.digitizer
+			}
+			if input.Kind == "paste" {
+				q.runningPaste = &remoteDesktopPaste{}
 			}
 			q.mu.Unlock()
 			if input.Kind == "move" {
@@ -331,9 +495,14 @@ func (i remoteDesktopInput) write(ctx context.Context, peer *session.Client, que
 	case "touch", "touchMoves", "cancelTouches", "cancelStaleTouches":
 		return queue.writeTouch(ctx, peer, i)
 	case "key":
+		if i.Usage != 0 {
+			return peer.KeyPhysical(ctx, i.Usage, i.Down)
+		}
 		if key, ok := getKeysym(i.Key); ok {
 			return peer.Input(ctx, desktop.Event{Kind: desktop.Key, Keysym: key, Down: i.Down})
 		}
+	case "scroll":
+		return peer.Input(ctx, i.Scroll)
 	case "mouse":
 		pointer := desktop.Event{Kind: desktop.Pointer, Position: image.Pt(i.X, i.Y), Buttons: i.Buttons, FrameSize: i.FrameSize}
 		if err := peer.Input(ctx, pointer); err != nil {
@@ -361,19 +530,59 @@ func (i remoteDesktopInput) write(ctx context.Context, peer *session.Client, que
 	case "text":
 		return peer.TypeText(ctx, i.Text)
 	case "paste":
-		if i.Text != "" && !queue.isClipboardSynced(i.Text) {
-			if err := peer.SetClipboard(ctx, desktop.ClipboardContent{Text: i.Text}); err != nil {
-				queue.rememberClipboard("")
-				return fmt.Errorf("%w: %w", errRemoteDesktopClipboard, err)
-			}
-			queue.rememberClipboard(i.Text)
+		defer func() { queue.mu.Lock(); queue.runningPaste = nil; queue.mu.Unlock() }()
+		if i.PasteReadError {
+			return errDesktopClipboardRead
 		}
-		key, _ := getKeysym(i.Key)
-		for _, down := range []bool{true, false} {
-			if err := peer.Input(ctx, desktop.Event{Kind: desktop.Key, Keysym: key, Down: down}); err != nil {
+		content := desktop.ClipboardContent{Text: i.Text}
+		if i.PasteImage != nil {
+			png, err := i.PasteImage.png(len(i.Text))
+			if err != nil {
 				return err
 			}
+			content.PNG = png
 		}
+		queue.mu.Lock()
+		if queue.runningPaste.cancelled || ctx.Err() != nil {
+			queue.mu.Unlock()
+			return nil
+		}
+		confirmed := queue.confirmedClipboard
+		// 手机端只留图片时，相同 PNG 仍代表远端完整的图文。
+		sameImage := queue.imageOnlyClipboard && content.Text == "" && len(content.PNG) != 0 && confirmed != nil && bytes.Equal(content.PNG, confirmed.PNG)
+		if (content.Text != "" || len(content.PNG) != 0) && !sameImage && !equalRemoteClipboard(content, confirmed) {
+			queue.confirmedClipboard, queue.runningPaste.upload = nil, &content
+			queue.mu.Unlock()
+			err := peer.SetClipboard(ctx, content)
+			queue.mu.Lock()
+			if err == nil && queue.confirmedClipboard == nil {
+				queue.confirmedClipboard = &content
+			}
+			if err != nil && !queue.runningPaste.cancelled {
+				queue.mu.Unlock()
+				return fmt.Errorf("%w: %w", errRemoteDesktopClipboard, err)
+			}
+		}
+		cancelled := queue.runningPaste.cancelled || ctx.Err() != nil
+		queue.mu.Unlock()
+		if cancelled {
+			return nil
+		}
+		if i.PasteControl {
+			ctrl := remoteDesktopKey{name: "Control"}
+			if i.Usage != 0 {
+				ctrl = remoteDesktopKey{usage: desktop.KeyUsageLeftControl}
+			}
+			if err := ctrl.input(true).write(ctx, peer, queue); err != nil {
+				return err
+			}
+			defer func() { _ = ctrl.input(false).write(ctx, peer, queue) }()
+		}
+		key := remoteDesktopKey{name: i.Key, usage: i.Usage}
+		if err := key.input(true).write(ctx, peer, queue); err != nil {
+			return err
+		}
+		return key.input(false).write(ctx, peer, queue)
 	case "switchDisplay":
 		return peer.SwitchDisplay(ctx, i.DisplayID)
 	case "displayMode":
@@ -457,6 +666,9 @@ func (q *remoteDesktopInputQueue) writeTouch(ctx context.Context, peer *session.
 
 // releaseInputs 松开远端按键和鼠标按钮，清除未发出的移动和触点。
 func (tab *remoteDesktopTab) releaseInputs() {
+	if tab.sendQueue != nil {
+		tab.sendQueue.cancelPaste()
+	}
 	// 1. 原地松开键鼠，再清空本地输入记录。
 	if tab.cancelMove != nil {
 		tab.cancelMove()
@@ -468,6 +680,7 @@ func (tab *remoteDesktopTab) releaseInputs() {
 	tab.releaseRemoteKeys()
 	tab.releaseRemoteTouchButton()
 	tab.cancelNativeTouches()
+	tab.endRemoteDesktopScroll()
 	clear(tab.touches)
 	tab.mouse, tab.wheel = remoteDesktopInput{}, ui.Point{}
 	tab.preedit, tab.selection = "", ui.TextInputRange{}
@@ -477,7 +690,7 @@ func (tab *remoteDesktopTab) releaseInputs() {
 func (tab *remoteDesktopTab) releaseRemoteKeys() {
 	// 1. 在清空记录前将松开事件排入同一队列。
 	for _, key := range tab.heldKeys {
-		tab.sendInput(remoteDesktopInput{Kind: "key", Key: key})
+		tab.sendInput(key.input(false))
 	}
 	clear(tab.heldKeys)
 }
@@ -505,25 +718,15 @@ func (tab *remoteDesktopTab) setReadOnly(readOnly bool) {
 	tab.readOnly.Set(readOnly)
 }
 
-// clearRemoteDesktopInputRejection 清除上次按下留下的输入拒绝提示，保留其他操作的提示。
-func (tab *remoteDesktopTab) clearRemoteDesktopInputRejection() {
-	if tab.inputNotice.Peek() == "desktop.inputRejected" {
-		tab.inputNotice.Set("")
-	}
-}
-
 // handleRemotePointer 移动本地光标并按节奏发送远端鼠标事件。
 func (tab *remoteDesktopTab) handleRemotePointer(c *ui.Context, event ui.PointerEvent) {
 	// 1. 真实触点只走手势路径；鼠标在黑边上仍画本地箭头。
 	if event.Pointer == ui.PointerTouch {
 		return
 	}
-	if event.Kind == ui.PointerPress {
-		tab.clearRemoteDesktopInputRejection()
-	}
 	tab.localPointer = &ui.Point{X: event.X, Y: event.Y}
 	tab.view.Repaint()
-	if tab.readOnly.Peek() || tab.sendQueue == nil {
+	if tab.readOnly.Peek() || tab.sendQueue == nil || tab.awaitingVisualResume {
 		return
 	}
 	x, y, inside := tab.getRemotePoint(event.X, event.Y)
@@ -576,7 +779,49 @@ func (tab *remoteDesktopTab) handleRemotePointer(c *ui.Context, event ui.Pointer
 	tab.sendInput(remoteDesktopInput{Kind: "mouse", X: x, Y: y, Buttons: buttons})
 }
 
-// scrollRemoteDesktop 累积 DIP 位移并发出整格滚轮。
+// handleRemoteDesktopScroll 转发系统滚动，保留双轴、精度和系统报告的结束。
+func (tab *remoteDesktopTab) handleRemoteDesktopScroll(event ui.ScrollEvent) bool {
+	point := ui.Point{X: event.X, Y: event.Y}
+	x, y, ok := tab.getRemotePoint(point.X, point.Y)
+	end := event.Phase == ui.ScrollEnded || event.Phase == ui.ScrollCanceled
+	if !ok {
+		if end {
+			tab.endRemoteDesktopScroll()
+		}
+		return false
+	}
+	if event.Mods&ui.Ctrl != 0 {
+		tab.endRemoteDesktopScroll()
+		if event.DY != 0 {
+			factor := float32(math.Exp(-float64(event.DY) / 500))
+			tab.zoomRemoteDesktopAt(max(1, tab.zoom)*factor, point, point)
+		}
+		return true
+	}
+	dx, dy := event.DX, event.DY
+	if event.Mods&ui.Shift != 0 && dx == 0 {
+		dx, dy = dy, 0
+	}
+	unit := desktop.ScrollWheel120
+	if event.Precise || event.Momentum || event.Phase != ui.ScrollNoPhase {
+		unit = desktop.ScrollPixels
+	} else {
+		tab.endRemoteDesktopScroll()
+	}
+	tab.sendRemoteDesktopScroll(image.Pt(x, y), dx, dy, unit, end)
+	if unit == desktop.ScrollPixels && tab.scrollFrame.Kind == desktop.Scroll && tab.viewContext != nil {
+		if tab.cancelScrollEnd != nil {
+			tab.cancelScrollEnd()
+			tab.cancelScrollEnd = nil
+		}
+		if event.Phase == ui.ScrollNoPhase && (dx != 0 || dy != 0) {
+			tab.cancelScrollEnd = tab.viewContext.After(100*time.Millisecond, tab.endRemoteDesktopScroll)
+		}
+	}
+	return true
+}
+
+// scrollRemoteDesktop 转发手指的双轴位移；坐标换算不改变滚动量。
 func (tab *remoteDesktopTab) scrollRemoteDesktop(point ui.Point, dx, dy float32) bool {
 	// 1. 画面内收到的滚动量攒满一格后发送。
 	x, y, ok := tab.getRemotePoint(point.X, point.Y)
@@ -589,29 +834,91 @@ func (tab *remoteDesktopTab) scrollRemoteDesktop(point ui.Point, dx, dy float32)
 
 // scrollRemoteDesktopAt 累积滚动位移，在指定的远端像素发送整格滚轮。
 func (tab *remoteDesktopTab) scrollRemoteDesktopAt(point image.Point, dx, dy float32) {
-	// 1. 只读不发送滚轮；未满一格的位移留到下次。
-	if tab.readOnly.Peek() {
+	tab.sendRemoteDesktopScroll(point, dx, dy, desktop.ScrollPixels, false)
+}
+
+// sendRemoteDesktopScroll 按宿主能力发送原始像素或轮格，两轴分别保留未发余量。
+func (tab *remoteDesktopTab) sendRemoteDesktopScroll(point image.Point, dx, dy float32, unit desktop.ScrollUnit, end bool) {
+	if tab.readOnly.Peek() || tab.sendQueue == nil || tab.awaitingVisualResume {
 		return
 	}
-	tab.wheel.X += dx / remoteDesktopWheelDIP
-	tab.wheel.Y += dy / remoteDesktopWheelDIP
-	wheelX, wheelY := int(tab.wheel.X), int(tab.wheel.Y)
-	if wheelX == 0 && wheelY == 0 {
+	if !tab.scrollUnits.Has(unit) {
+		if tab.scrollUnits.Has(desktop.ScrollWheel120) {
+			unit = desktop.ScrollWheel120
+		} else {
+			unit = 0
+		}
+	}
+	perUnit := float32(1)
+	if unit == desktop.ScrollWheel120 {
+		perUnit = remoteDesktopWheelDIP / float32(120)
+	} else if unit == 0 {
+		perUnit = remoteDesktopWheelDIP
+	}
+	if tab.reverseScroll.Peek() {
+		dx, dy = -dx, -dy
+	}
+	tab.wheel.X += dx
+	tab.wheel.Y += dy
+	limit := 32767
+	if unit == 0 {
+		limit = 20
+	}
+	deltaX := max(-limit, min(limit, int(tab.wheel.X/perUnit)))
+	deltaY := max(-limit, min(limit, int(tab.wheel.Y/perUnit)))
+	end = end && unit == desktop.ScrollPixels && (tab.scrollFrame.Kind == desktop.Scroll || deltaX != 0 || deltaY != 0)
+	if deltaX == 0 && deltaY == 0 && !end {
 		return
 	}
-	tab.wheel.X -= float32(wheelX)
-	tab.wheel.Y -= float32(wheelY)
+	tab.wheel.X -= float32(deltaX) * perUnit
+	tab.wheel.Y -= float32(deltaY) * perUnit
 	if tab.cancelMove != nil {
 		tab.cancelMove()
 		tab.cancelMove = nil
 	}
-	tab.sendInput(remoteDesktopInput{Kind: "mouse", X: point.X, Y: point.Y, Buttons: tab.mouse.Buttons, WheelX: wheelX, WheelY: wheelY})
+	if unit == 0 {
+		tab.sendInput(remoteDesktopInput{Kind: "mouse", X: point.X, Y: point.Y, Buttons: tab.mouse.Buttons, WheelX: deltaX, WheelY: deltaY})
+		return
+	}
+	event := desktop.ScrollEvent(point, unit, int32(deltaX), int32(deltaY))
+	event.FrameSize, event.ScrollEnd = tab.screen.Size(), end
+	tab.sendInput(remoteDesktopInput{Kind: "scroll", Scroll: event})
+	if end {
+		tab.scrollFrame = desktop.Event{}
+		tab.endRemoteDesktopScroll()
+	} else if unit == desktop.ScrollPixels {
+		tab.scrollFrame = event
+	}
 }
 
-// handleRemoteKey 发送修饰键、功能键和快捷键；可见文字交给输入法。
+// endRemoteDesktopScroll 结束已发送的像素手势，即使手指已离开画面。
+func (tab *remoteDesktopTab) endRemoteDesktopScroll() {
+	if tab.cancelScrollEnd != nil {
+		tab.cancelScrollEnd()
+		tab.cancelScrollEnd = nil
+	}
+	event := tab.scrollFrame
+	tab.scrollFrame = desktop.Event{}
+	if event.Kind != desktop.Scroll {
+		return
+	}
+	event.ScrollX, event.ScrollY, event.ScrollEnd = 0, 0, true
+	tab.sendInput(remoteDesktopInput{Kind: "scroll", Scroll: event})
+}
+
+type remoteDesktopKey struct {
+	name  string
+	usage desktop.KeyUsage
+}
+
+func (k remoteDesktopKey) input(down bool) remoteDesktopInput {
+	return remoteDesktopInput{Kind: "key", Key: k.name, Usage: k.usage, Down: down}
+}
+
+// handleRemoteKey 处理实体键，松开和重复按下沿用首次发送的键。
 func (tab *remoteDesktopTab) handleRemoteKey(event ui.KeyEvent, released bool) bool {
 	// 1. 按物理键追踪已经发送的按下事件，组字期间仍然松开。
-	if tab.sendQueue == nil || tab.readOnly.Peek() {
+	if tab.sendQueue == nil || tab.readOnly.Peek() || tab.awaitingVisualResume {
 		return false
 	}
 	code := event.Code
@@ -620,7 +927,7 @@ func (tab *remoteDesktopTab) handleRemoteKey(event ui.KeyEvent, released bool) b
 	}
 	held := tab.heldKeys[code]
 	if released {
-		if held == "" {
+		if held == (remoteDesktopKey{}) {
 			return false
 		}
 		delete(tab.heldKeys, code)
@@ -629,14 +936,17 @@ func (tab *remoteDesktopTab) handleRemoteKey(event ui.KeyEvent, released bool) b
 				return true
 			}
 		}
-		tab.sendInput(remoteDesktopInput{Kind: "key", Key: held, Down: false})
-		if ui.Cmd == ui.Super && held == "Meta" {
-			tab.releaseInputs()
+		tab.sendInput(held.input(false))
+		if ui.Cmd == ui.Super && (held.name == "Meta" || held.usage == desktop.KeyUsageLeftGUI || held.usage == desktop.KeyUsageRightGUI) {
+			tab.releaseRemoteKeys()
 		}
 		return true
 	}
 	if tab.preedit != "" {
 		return false
+	}
+	if tab.usesRemoteIME() {
+		return tab.handleRemotePhysicalKey(event, code, held)
 	}
 
 	// 2. 快捷键粘贴先同步本机剪贴板，再发送对应大小写的 V。
@@ -647,7 +957,7 @@ func (tab *remoteDesktopTab) handleRemoteKey(event ui.KeyEvent, released bool) b
 	if event.Code == ui.CodeKeyV {
 		physical = ui.KeyV
 	}
-	if mods := tab.keyboardModifiers.Peek(); held == "" && mods != 0 {
+	if mods := tab.keyboardModifiers.Peek(); held.name == "" && mods != 0 {
 		pendingEvent := event
 		pendingEvent.Mods |= mods
 		if key := getRemoteDesktopKey(pendingEvent, physical); key != "" && key != "Control" && key != "Alt" && key != "Meta" && key != "Shift" {
@@ -660,12 +970,12 @@ func (tab *remoteDesktopTab) handleRemoteKey(event ui.KeyEvent, released bool) b
 		if event.Mods&ui.Shift != 0 {
 			key = "V"
 		}
-		tab.pasteRemoteDesktop(key, event.Mods, tab.clipboard.Text)
+		tab.pasteRemoteDesktop(key, false)
 		return true
 	}
 
 	// 3. 重复按下沿用原键名；普通字母、数字和标点由 ReplaceText 提交。
-	key := held
+	key := held.name
 	if key == "" {
 		key = getRemoteDesktopKey(event, physical)
 	}
@@ -673,33 +983,71 @@ func (tab *remoteDesktopTab) handleRemoteKey(event ui.KeyEvent, released bool) b
 		return false
 	}
 	if tab.heldKeys == nil {
-		tab.heldKeys = make(map[ui.KeyCode]string)
+		tab.heldKeys = make(map[ui.KeyCode]remoteDesktopKey)
 	}
-	tab.heldKeys[code] = key
+	tab.heldKeys[code] = remoteDesktopKey{name: key}
 	tab.sendInput(remoteDesktopInput{Kind: "key", Key: key, Down: true})
 	return true
 }
 
-// pasteRemoteDesktop 读取剪贴板后只向原来有焦点的接入提交粘贴。
-func (tab *remoteDesktopTab) pasteRemoteDesktop(key string, mods ui.Modifiers, readText func() string) {
-	// 1. 记录触发粘贴的接入和已收到的修饰键事件。
+// handleRemotePhysicalKey 转发 USB 键位；手机可见字符由系统的文字提交处理。
+func (tab *remoteDesktopTab) handleRemotePhysicalKey(event ui.KeyEvent, code ui.KeyCode, held remoteDesktopKey) bool {
+	usage := desktop.KeyUsage(event.Code) // MyGo Code 已采用 USB HID 键盘页。
+	if usage == 0 {
+		usage, _ = getRemoteDesktopKeyUsage(remoteDesktopNamedKeys[event.Key])
+	}
+	if held.usage != 0 {
+		tab.sendInput(held.input(true))
+		return true
+	}
+	if usage == 0 || tab.mobileKeyboard && event.Mods&(ui.Ctrl|ui.Alt|ui.Super) == 0 &&
+		(usage >= 0x04 && usage <= 0x27 || usage >= 0x2c && usage <= 0x38 || usage >= 0x59 && usage <= 0x63 || event.Key == ui.KeySpace) {
+		return false
+	}
+	if usage == desktop.KeyUsageA+'v'-'a' && event.Mods&(ui.Ctrl|ui.Cmd) != 0 && event.Mods&ui.Alt == 0 {
+		tab.pasteRemoteDesktop("v", false)
+		return true
+	}
+	if pending := tab.keyboardModifiers.Peek(); pending != 0 && (usage < 0xe0 || usage > 0xe7) {
+		tab.keyboardModifiers.Set(0)
+		tab.tapRemotePhysicalKey(usage, pending, false)
+		return true
+	}
+	if event.Repeat {
+		return true
+	}
+	if tab.heldKeys == nil {
+		tab.heldKeys = make(map[ui.KeyCode]remoteDesktopKey)
+	}
+	key := remoteDesktopKey{usage: usage}
+	tab.heldKeys[code] = key
+	tab.sendInput(key.input(true))
+	return true
+}
+
+// pasteRemoteDesktop 读取剪贴板后只向原接入排入一次粘贴。
+func (tab *remoteDesktopTab) pasteRemoteDesktop(key string, button bool) {
 	queue := tab.sendQueue
-	if queue == nil || !tab.focused {
+	if queue == nil || tab.readOnly.Peek() || !(button && tab.keyboardFocused.Peek() || !button && tab.focused) {
 		return
 	}
-	var modifier ui.KeyCode
-	for code, held := range tab.heldKeys {
-		if held == "Control" && mods&ui.Ctrl != 0 || held == "Meta" && mods&ui.Cmd != 0 {
-			modifier = code
-			break
+	text, image, failed := tab.readRemoteDesktopClipboard()
+	if tab.sendQueue != queue || !(button && tab.keyboardFocused.Peek() || !button && tab.focused) {
+		return
+	}
+	input := remoteDesktopInput{Kind: "paste", Key: key, Text: text, PasteImage: image, PasteReadError: failed || button && text == "" && image == nil, PasteControl: button}
+	if tab.usesRemoteIME() {
+		input.Key, input.Usage = "", desktop.KeyUsageA+'v'-'a'
+	}
+	if button {
+		for _, held := range tab.heldKeys {
+			if held.name == "Control" || held.usage == desktop.KeyUsageLeftControl || held.usage == desktop.KeyUsageRightControl {
+				input.PasteControl = false
+				break
+			}
 		}
 	}
-	text := readText()
-	// 2. 读取期间已换接入、失焦或已收到松键事件时，不提交粘贴。
-	if tab.sendQueue != queue || !tab.focused || modifier != ui.CodeUnknown && tab.heldKeys[modifier] == "" {
-		return
-	}
-	tab.sendInput(remoteDesktopInput{Kind: "paste", Key: key, Text: text})
+	tab.sendInput(input)
 }
 
 // getRemoteDesktopKey 返回远端协议键名；没有快捷修饰键的文字没有键名。
@@ -752,6 +1100,10 @@ var remoteDesktopShortcutPunctuation = map[ui.Key]string{
 
 // ReplaceText 提交普通字符和输入法确认的文本。
 func (tab *remoteDesktopTab) ReplaceText(replace *ui.TextInputRange, text string) {
+	if tab.NoInputMethod() {
+		// 桌面宿主仍可能提交实体键产生的文字；原始按键已转发。
+		return
+	}
 	// 1. 软键盘删除和换行有时以文本编辑提交。
 	marked := tab.preedit != ""
 	if marked && text == "" && replace != nil {
@@ -784,6 +1136,10 @@ func (tab *remoteDesktopTab) ReplaceText(replace *ui.TextInputRange, text string
 	if text == "" {
 		return
 	}
+	if tab.usesRemoteIME() {
+		tab.sendRemotePhysicalText(text)
+		return
+	}
 	if tab.keyboardModifiers.Peek() != 0 {
 		r, n := utf8.DecodeRuneInString(text)
 		if n == len(text) && r <= unicode.MaxASCII && unicode.IsPrint(r) {
@@ -795,7 +1151,7 @@ func (tab *remoteDesktopTab) ReplaceText(replace *ui.TextInputRange, text string
 	// 3. 只按住实体 Shift 时，临时松开远端 Shift，提交文本后恢复。
 	onlyShiftHeld := len(tab.heldKeys) > 0
 	for _, key := range tab.heldKeys {
-		if key != "Shift" {
+		if key.name != "Shift" {
 			onlyShiftHeld = false
 			break
 		}
@@ -859,14 +1215,21 @@ func (tab *remoteDesktopTab) IndexForPoint(ui.Point) (int, bool) {
 // KeyboardOnly 桌面画面是否只提供文本输入，不使用原生文本选区？
 func (*remoteDesktopTab) KeyboardOnly() bool { return true }
 
+// NoInputMethod 桌面实体键是否直接交给远端，不在本机组字？
+func (tab *remoteDesktopTab) NoInputMethod() bool { return !tab.mobileKeyboard && tab.usesRemoteIME() }
+
+// ReadOnly 输入客户端是否停用本机文字输入？只读接入由面板拦截发送。
+func (*remoteDesktopTab) ReadOnly() bool { return false }
+
+func (tab *remoteDesktopTab) usesRemoteIME() bool {
+	return tab.canPhysicalKeys && tab.remoteIME.Peek()
+}
+
 // handleRemoteTouch 识别手势并更新远端鼠标或本地画面。
 func (tab *remoteDesktopTab) handleRemoteTouch(c *ui.Context, event ui.Touch, now time.Time) {
 	// 1. 收集触点。第二根手指加入时结束已有拖拽。
 	if tab.screen.Empty() || tab.viewSize.Width <= 0 || tab.viewSize.Height <= 0 {
 		return
-	}
-	if event.Phase == ui.TouchBegan {
-		tab.clearRemoteDesktopInputRejection()
 	}
 	if tab.nativeTouch && !tab.touchpad && !tab.readOnly.Peek() {
 		tab.handleNativeTouch(event)
@@ -892,6 +1255,7 @@ func (tab *remoteDesktopTab) handleRemoteTouch(c *ui.Context, event ui.Touch, no
 				tab.view.Repaint()
 			}
 		} else if !tab.touchpad {
+			tab.endRemoteDesktopScroll()
 			if tab.gesture == remoteDesktopDrag {
 				tab.releaseRemoteTouchButton()
 			}
@@ -930,6 +1294,9 @@ func (tab *remoteDesktopTab) handleRemoteTouch(c *ui.Context, event ui.Touch, no
 	// 2. 松手时结束拖拽，或执行尚未被移动消费的点按。
 	if event.Phase != ui.TouchMoved {
 		delete(tab.touches, event.ID)
+		if tab.gesture == remoteDesktopScroll || tab.gesture == remoteDesktopTwoFingerScroll {
+			tab.endRemoteDesktopScroll()
+		}
 		if tab.touchpad && event.Phase == ui.TouchCanceled {
 			tab.releaseRemoteTouchButton()
 			tab.gesture = remoteDesktopTouchConsumed
@@ -1215,13 +1582,19 @@ func remoteDesktopDistance(a, b ui.Point) float32 {
 // zoomRemoteDesktop 根据两指距离缩放，按模式跟随两指中点或鼠标。
 func (tab *remoteDesktopTab) zoomRemoteDesktop(previous, position, otherPrevious, otherPosition ui.Point) {
 	// 1. 算出新比例，并取缩放后画面的实际宽高。
-	zoom := max(1, tab.zoom)
 	before, after := remoteDesktopDistance(previous, otherPrevious), remoteDesktopDistance(position, otherPosition)
-	tab.zoom = zoom
+	zoom := max(1, tab.zoom)
 	if before > 0 {
-		tab.zoom = min(4, max(1, zoom*after/before))
+		zoom = zoom * after / before
 	}
-	if tab.touchpad {
+	tab.zoomRemoteDesktopAt(zoom, ui.Point{X: (previous.X + otherPrevious.X) / 2, Y: (previous.Y + otherPrevious.Y) / 2}, ui.Point{X: (position.X + otherPosition.X) / 2, Y: (position.Y + otherPosition.Y) / 2})
+}
+
+// zoomRemoteDesktopAt 缩放本地视图，让原锚点移动到新锚点。
+func (tab *remoteDesktopTab) zoomRemoteDesktopAt(next float32, before, after ui.Point) {
+	zoom := max(1, tab.zoom)
+	tab.zoom = min(4, max(1, next))
+	if tab.touchpad && tab.touchpadCursor != nil {
 		tab.centerTouchpadView()
 	} else {
 		view := ui.Rect{W: tab.viewSize.Width, H: tab.viewSize.Height}
@@ -1231,8 +1604,8 @@ func (tab *remoteDesktopTab) zoomRemoteDesktop(previous, position, otherPrevious
 			return newMid - size/2 - (oldMid-size/2-offset)*ratio
 		}
 		tab.pan = clampRemoteDesktopPan(view.W, view.H, r.W, r.H, ui.Point{
-			X: pan(view.W, tab.pan.X, (previous.X+otherPrevious.X)/2, (position.X+otherPosition.X)/2),
-			Y: pan(view.H, tab.pan.Y, (previous.Y+otherPrevious.Y)/2, (position.Y+otherPosition.Y)/2),
+			X: pan(view.W, tab.pan.X, before.X, after.X),
+			Y: pan(view.H, tab.pan.Y, before.Y, after.Y),
 		})
 	}
 	tab.view.Repaint()
@@ -1324,12 +1697,22 @@ var remoteDesktopKeyCombinations = []struct {
 
 // sendRemoteDesktopChord 依序按下组合键，再逆序松开。
 func (tab *remoteDesktopTab) sendRemoteDesktopChord(keys []string) {
-	// 1. 一次提交整组操作。
-	for _, key := range keys {
-		tab.sendInput(remoteDesktopInput{Kind: "key", Key: key, Down: true})
+	physical := tab.usesRemoteIME()
+	var pressed []remoteDesktopKey
+	for _, name := range keys {
+		key := remoteDesktopKey{name: name}
+		if physical {
+			usage, _ := getRemoteDesktopKeyUsage(name)
+			key = remoteDesktopKey{usage: usage}
+			if usage == 0 || tab.isRemoteUsageHeld(usage) || slices.Contains(pressed, key) {
+				continue
+			}
+		}
+		pressed = append(pressed, key)
+		tab.sendInput(key.input(true))
 	}
-	for i := len(keys) - 1; i >= 0; i-- {
-		tab.sendInput(remoteDesktopInput{Kind: "key", Key: keys[i]})
+	for _, key := range slices.Backward(pressed) {
+		tab.sendInput(key.input(false))
 	}
 }
 
@@ -1338,7 +1721,128 @@ func (tab *remoteDesktopTab) sendRemoteDesktopKeyboardKey(key string) {
 	// 1. 只对下一个键应用修饰键。
 	mods := tab.keyboardModifiers.Peek()
 	tab.keyboardModifiers.Set(0)
+	if tab.usesRemoteIME() {
+		if usage, shift := getRemoteDesktopKeyUsage(key); usage != 0 {
+			if shift {
+				mods |= ui.Shift
+			}
+			tab.tapRemotePhysicalKey(usage, mods, false)
+		}
+		return
+	}
 	tab.sendRemoteDesktopChord(append(getRemoteDesktopModifiers(mods), key))
+}
+
+var remoteDesktopNamedUsages = map[string]ui.KeyCode{
+	"Enter": ui.CodeEnter, "Escape": ui.CodeEscape, "Backspace": ui.CodeBackspace, "Tab": ui.CodeTab,
+	"Delete": ui.CodeDelete, "Insert": ui.CodeInsert, "Home": ui.CodeHome, "End": ui.CodeEnd,
+	"PageUp": ui.CodePageUp, "PageDown": ui.CodePageDown, "ArrowRight": ui.CodeArrowRight, "ArrowLeft": ui.CodeArrowLeft,
+	"ArrowDown": ui.CodeArrowDown, "ArrowUp": ui.CodeArrowUp, "PrintScreen": ui.CodePrintScreen,
+	"Control": ui.CodeControlLeft, "Shift": ui.CodeShiftLeft, "Alt": ui.CodeAltLeft, "Meta": ui.CodeSuperLeft,
+}
+
+// getRemoteDesktopKeyUsage 由按钮键名或美式布局字符查找键位和 Shift 状态。
+func getRemoteDesktopKeyUsage(key string) (desktop.KeyUsage, bool) {
+	if len(key) == 1 {
+		for _, row := range [...]struct {
+			base, shifted string
+			start         ui.KeyCode
+		}{
+			{"abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", ui.CodeKeyA},
+			{"1234567890", "!@#$%^&*()", ui.CodeDigit1},
+			{" -=[]\\", " _+{}|", ui.CodeSpace},
+			{";'`,./", ":\"~<>?", ui.CodeSemicolon},
+		} {
+			if i := strings.IndexByte(row.base, key[0]); i >= 0 {
+				return desktop.KeyUsage(row.start) + desktop.KeyUsage(i), false
+			}
+			if i := strings.IndexByte(row.shifted, key[0]); i >= 0 {
+				return desktop.KeyUsage(row.start) + desktop.KeyUsage(i), true
+			}
+		}
+	}
+	if n, ok := strings.CutPrefix(key, "F"); ok {
+		if number, err := strconv.Atoi(n); err == nil && number >= 1 && number <= 12 {
+			return desktop.KeyUsageF1 + desktop.KeyUsage(number-1), false
+		}
+	}
+	return desktop.KeyUsage(remoteDesktopNamedUsages[key]), false
+}
+
+func (tab *remoteDesktopTab) isRemoteUsageHeld(usage desktop.KeyUsage) bool {
+	for _, key := range tab.heldKeys {
+		if key.usage == usage {
+			return true
+		}
+	}
+	return false
+}
+
+// tapRemotePhysicalKey 只临时改变点按所需的修饰键，再还原实际按住的键。
+func (tab *remoteDesktopTab) tapRemotePhysicalKey(usage desktop.KeyUsage, mods ui.Modifiers, exactShift bool) {
+	var suspended, added []desktop.KeyUsage
+	if exactShift && mods&ui.Shift == 0 {
+		for _, shift := range []desktop.KeyUsage{desktop.KeyUsageLeftShift, desktop.KeyUsageRightShift} {
+			if tab.isRemoteUsageHeld(shift) {
+				tab.sendInput(remoteDesktopKey{usage: shift}.input(false))
+				suspended = append(suspended, shift)
+			}
+		}
+	}
+	for _, name := range getRemoteDesktopModifiers(mods) {
+		mod := desktop.KeyUsage(remoteDesktopNamedUsages[name])
+		if !tab.isRemoteUsageHeld(mod) && !tab.isRemoteUsageHeld(mod+4) {
+			tab.sendInput(remoteDesktopKey{usage: mod}.input(true))
+			added = append(added, mod)
+		}
+	}
+	key := remoteDesktopKey{usage: usage}
+	tab.sendInput(key.input(true))
+	tab.sendInput(key.input(false))
+	if tab.isRemoteUsageHeld(usage) {
+		tab.sendInput(key.input(true))
+	}
+	for _, mod := range slices.Backward(added) {
+		tab.sendInput(remoteDesktopKey{usage: mod}.input(false))
+	}
+	for _, mod := range suspended {
+		tab.sendInput(remoteDesktopKey{usage: mod}.input(true))
+	}
+}
+
+// sendRemotePhysicalText 依次点按可转换的字符，其余按原文字提交。
+func (tab *remoteDesktopTab) sendRemotePhysicalText(text string) {
+	pending := tab.keyboardModifiers.Peek()
+	tab.keyboardModifiers.Set(0)
+	var fallback strings.Builder
+	flush := func() {
+		if fallback.Len() == 0 {
+			return
+		}
+		for _, key := range tab.heldKeys {
+			tab.sendInput(key.input(false))
+		}
+		tab.sendInput(remoteDesktopInput{Kind: "text", Text: fallback.String()})
+		for _, key := range tab.heldKeys {
+			tab.sendInput(key.input(true))
+		}
+		fallback.Reset()
+	}
+	for _, r := range text {
+		usage, shift := getRemoteDesktopKeyUsage(string(r))
+		if usage == 0 {
+			fallback.WriteRune(r)
+			pending = 0
+			continue
+		}
+		flush()
+		if shift {
+			pending |= ui.Shift
+		}
+		tab.tapRemotePhysicalKey(usage, pending, r != ' ')
+		pending = 0
+	}
+	flush()
 }
 
 // getRemoteDesktopModifiers 返回待用修饰键的发送顺序。

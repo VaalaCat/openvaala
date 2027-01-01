@@ -6,11 +6,13 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,6 +37,13 @@ type webviewProxy struct {
 	cancel   context.CancelFunc
 	tasks    sync.WaitGroup
 	peers    worldpeer.PeerDialer
+
+	keyboardDesktop *Desktop
+}
+
+type webviewKeyboardStream struct {
+	stop    context.CancelFunc
+	heights chan float32
 }
 
 func newWebviewProxy() *webviewProxy {
@@ -42,7 +51,11 @@ func newWebviewProxy() *webviewProxy {
 	if assets := www.GetAssets(); assets != nil {
 		index, err := fs.ReadFile(assets, "index.html")
 		if err == nil && bytes.Contains(index, []byte("<head>")) {
-			p.index = bytes.Replace(index, []byte("<head>"), []byte(`<head><meta name="openvaala-app-host" content="1">`), 1)
+			head := `<head><meta name="openvaala-app-host" content="1">`
+			if runtime.GOOS == "android" {
+				head += `<meta name="openvaala-app-viewport" content="container">`
+			}
+			p.index = bytes.Replace(index, []byte("<head>"), []byte(head), 1)
 			p.assets = http.FileServerFS(assets)
 		}
 	}
@@ -137,6 +150,14 @@ func (p *webviewProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(403)
 		return
 	}
+	if rest == "/keyboard" && p.keyboardDesktop != nil {
+		if r.Method != http.MethodGet || r.Header.Get("Sec-Fetch-Site") != "same-origin" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		p.serveKeyboard(w, r)
+		return
+	}
 	rawID, path, _ := strings.Cut(rest, "/")
 	id, err := url.PathUnescape(rawID)
 	profiles := p.profiles.Load()
@@ -196,6 +217,43 @@ func (p *webviewProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}}
 	proxy.ServeHTTP(w, r)
+}
+
+// serveKeyboard 将最新的遮挡高度推给对话输入框。流断开后恢复窗口让位。
+func (p *webviewProxy) serveKeyboard(w http.ResponseWriter, r *http.Request) {
+	ctx, stop := context.WithCancel(r.Context())
+	defer stop()
+	stream := &webviewKeyboardStream{stop: stop, heights: make(chan float32, 1)}
+	d := p.keyboardDesktop
+	d.window.Update(func() {
+		if previous := d.webviewKeyboard.Peek(); previous != nil {
+			previous.stop()
+		}
+		d.webviewKeyboard.Set(stream)
+	})
+	defer func() {
+		d.window.Update(func() {
+			if d.webviewKeyboard.Peek() == stream {
+				d.webviewKeyboard.Set(nil)
+			}
+		})
+	}()
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	response := http.NewResponseController(w)
+	if response.Flush() != nil {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case h := <-stream.heights:
+			if _, err := fmt.Fprintf(w, "data: %g\n\n", h); err != nil || response.Flush() != nil {
+				return
+			}
+		}
+	}
 }
 
 // serveWorld 在 Go 侧完成节点认证，页面仅收发原始 RPC 与复用帧。

@@ -36,6 +36,79 @@ test("standalone pages keep original HTTP addresses and have no host IPC", async
   await bridge.setAppPreference({ uiMode: "native" })
 })
 
+test("composer keyboard opens only for Android composer focus and keeps streaming through dismissal", async (t) => {
+  const bridge = await import("./app-bridge.ts?composer-keyboard" as string)
+  const values: Array<number | undefined> = []
+  const streams: TestStream[] = []
+  class TestStream {
+    onmessage?: (event: MessageEvent<string>) => void
+    onerror?: () => void
+    closed = false
+    readonly url: URL
+    constructor(url: URL) {
+      this.url = url
+      streams.push(this)
+    }
+    close() {
+      this.closed = true
+    }
+    deliver(height: number) {
+      this.onmessage?.(new MessageEvent("message", { data: String(height) }))
+    }
+  }
+  const originalEventSource = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "EventSource"
+  )
+  Object.defineProperty(globalThis, "EventSource", {
+    configurable: true,
+    value: TestStream,
+  })
+  let android = false
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: { querySelector: () => android },
+  })
+  Object.defineProperty(globalThis, "location", {
+    configurable: true,
+    value: new URL(local.proxyBase),
+  })
+  t.after(() => {
+    if (originalEventSource)
+      Object.defineProperty(globalThis, "EventSource", originalEventSource)
+    else Reflect.deleteProperty(globalThis, "EventSource")
+    Reflect.deleteProperty(globalThis, "document")
+    Reflect.deleteProperty(globalThis, "location")
+  })
+  bridge.$appState.set(bootstrap)
+  const receive = (height: number | undefined) => values.push(height)
+  assert.equal(bridge.connectAppComposerKeyboard(receive), undefined)
+  android = true
+  const keyboard = bridge.connectAppComposerKeyboard(receive)!
+  assert.equal(streams.length, 0)
+  for (const finish of ["blur", "other", "error"] as const) {
+    keyboard.setFocus("composer")
+    const stream = streams.at(-1)!
+    assert.equal(stream.url.href, "http://127.0.0.1:3010/_app/secret//keyboard")
+    stream.deliver(170)
+    if (finish === "blur") {
+      keyboard.setFocus("blur")
+      stream.deliver(24)
+      assert.equal(stream.closed, false)
+      stream.deliver(0)
+    } else if (finish === "other") keyboard.setFocus("other")
+    else {
+      stream.onerror?.()
+      keyboard.setFocus("composer")
+      assert.equal(streams.at(-1), stream)
+    }
+    assert.equal(stream.closed, true)
+    assert.equal(values.at(-1), undefined)
+  }
+  keyboard.close()
+  assert.deepEqual(values, [170, 24, undefined, 170, undefined, 170, undefined])
+})
+
 test("the host can switch to native before bootstrap is ready", async (t) => {
   const bridge = await import("./app-bridge.ts?native-recovery" as string)
   const call = t.mock.fn(async () => {})

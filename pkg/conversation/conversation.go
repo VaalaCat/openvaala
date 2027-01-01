@@ -1064,19 +1064,23 @@ func (c *conversationImpl) GetSessionDetails(ctx context.Context, sessionID defs
 		}
 		return details, nil
 	}
-	// 2. 合并协作工具和附加工具，汇总 Executor、Skill 和模型可见的工具名（含已连接的 MCP 工具）。
+	// 2. 合并协作工具和附加工具，汇总 Executor、Skill 和模型可见的工具定义（含已连接的 MCP 工具）。
 	collaborationTools, err := newCollaborationTools(c, record, config.definitions, definition)
 	if err != nil {
 		return SessionDetails{}, err
 	}
-	environments, _ := c.environmentsManager.GetEnvironments()
+	environments, defaultID := c.environmentsManager.GetEnvironments()
 	model, _, found := defs.GetSelectedModel(config.models, record.Model, definition.Model)
+	toolDefinitions, err := getSessionToolDefinitions(ctx, environments, defaultID, definition, model.GetHarnessToolProfile(), append(collaborationTools, config.extraTools...))
+	if err != nil {
+		return SessionDetails{}, err
+	}
 	details := SessionDetails{
 		ConversationID: c.id,
 		Session:        record,
 		Executors:      newExecutorDetails(config.environments, config.executors),
 		Skills:         getSkillNames(skill.GetSkillsByNames(definition.SkillNames, config.skills, false)),
-		Tools:          getSessionToolNames(environments, definition, model.GetHarnessToolProfile(), append(collaborationTools, config.extraTools...)),
+		Tools:          toolDefinitions,
 	}
 	// 3. 所选模型存在时填写公开模型信息和压缩模型，否则两者留空。
 	if found {

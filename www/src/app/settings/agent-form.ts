@@ -29,6 +29,7 @@ export function isSameAgentDraft(
     skills: config.skills,
     mcp_servers: config.mcp_servers,
     ...((!config.type || config.type === "native") && {
+      code_mode: config.code_mode ?? true,
       instructions: config.instructions ?? "",
       root_instructions: config.root_instructions ?? "",
       model: config.model,
@@ -70,6 +71,7 @@ export function mergeAgentSettings(
   if (!draft.type || draft.type === "native") {
     return {
       ...merged,
+      code_mode: draft.code_mode,
       model: draft.model,
       compact_model: draft.compact_model,
       max_steps: draft.max_steps,

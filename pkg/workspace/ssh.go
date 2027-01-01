@@ -245,7 +245,27 @@ func (w *sshWorkspaceImpl) RenameFile(ctx context.Context, path, destination str
 	if err != nil {
 		return err
 	}
+	if _, ok := connection.files.HasExtension("posix-rename@openssh.com"); ok {
+		return connection.files.PosixRename(path, destination)
+	}
 	return connection.files.Rename(path, destination)
+}
+
+// openCopySSHWorkspace 为一次复制分配可单独关闭的 SSH 连接。
+func openCopySSHWorkspace(ctx context.Context, work *sshWorkspaceImpl, root string) (*sshWorkspaceImpl, func()) {
+	// 1. 复用连接配置并绑定本次复制的生命周期。
+	opt := *work.opt
+	opt.RootDirectory = root
+	copyWork := &sshWorkspaceImpl{opt: &opt, userName: work.userName, hostPort: work.hostPort, logger: work.logger}
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { _ = copyWork.Close(); close(done) })
+	return copyWork, func() {
+		if stop() {
+			_ = copyWork.Close()
+		} else {
+			<-done
+		}
+	}
 }
 
 // GetMetadata 通过 SFTP 读取路径元数据。

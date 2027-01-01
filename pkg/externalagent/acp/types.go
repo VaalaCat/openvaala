@@ -34,12 +34,16 @@ type protocolChunk struct {
 }
 
 type protocolToolCall struct {
-	index     int
-	item      *defs.Item
-	name      string
-	title     string
-	kind      sdk.ToolKind
-	input     any
-	rawOutput any
-	content   []sdk.ToolCallContent
+	index         int
+	item          *defs.Item
+	name          string
+	title         string
+	kind          sdk.ToolKind
+	input         any
+	rawOutput     any
+	content       []sdk.ToolCallContent
+	isClaude      bool
+	convertResult bool
+	// terminalOutput 保存终端通知中的输出分片。
+	terminalOutput string
 }

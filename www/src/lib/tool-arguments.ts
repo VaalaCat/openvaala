@@ -14,6 +14,7 @@ import type {
 
 export const toolActionKeys: Record<string, ParseKeys> = {
   bash: "conversation.process.actions.bash",
+  code_exec: "conversation.process.actions.code_exec",
   read_command_output: "conversation.process.actions.read_command_output",
   write_stdin: "conversation.process.actions.write_stdin",
   stop_command: "conversation.process.actions.stop_command",
@@ -22,6 +23,7 @@ export const toolActionKeys: Record<string, ParseKeys> = {
   read_file: "conversation.process.actions.read_file",
   edit_file: "conversation.process.actions.edit_file",
   write_file: "conversation.process.actions.write_file",
+  copy_file: "conversation.process.actions.copy_file",
   glob: "conversation.process.actions.glob",
   grep: "conversation.process.actions.grep",
   spawn_agent: "conversation.process.actions.spawn_agent",
@@ -51,6 +53,36 @@ export const toolActionKeys: Record<string, ParseKeys> = {
   list_skills: "conversation.process.actions.list_skills",
   search_skills: "conversation.process.actions.search_skills",
   get_skill: "conversation.process.actions.get_skill",
+}
+
+// 从尚未写完或完整的原始参数中生成工具编排预览。
+export function getCodeModeToolPreview(
+  rawArguments: string,
+  t: TFunction
+): string {
+  // 1. 按顺序收集工具名，查找工具单独记录。
+  const names = new Set<string>()
+  let hasSearch = false
+  for (const match of rawArguments.matchAll(
+    /(?:\b|\\[nrt])tools(?:\.([a-zA-Z_$][\w$]*)|\[(?:\s|\\[nrt])*\\?"([\w$-]+)\\?"(?:\s|\\[nrt])*\]|\[(?:\s|\\[nrt])*'([\w$-]+)'(?:\s|\\[nrt])*\])(?:\s|\\[nrt])*\(/g
+  )) {
+    const name = match[1] ?? match[2] ?? match[3]
+    if (name === "search") hasSearch = true
+    else names.add(name)
+  }
+  // 2. 去掉 MCP 前缀，按界面语言连接所有工具名。
+  if (!names.size)
+    return hasSearch ? t("conversation.process.actions.findTools") : ""
+  return Array.from(names)
+    .map((name) => {
+      const separator = name.indexOf("__", 5)
+      return name.startsWith("mcp__") &&
+        separator > 5 &&
+        separator + 2 < name.length
+        ? name.slice(separator + 2)
+        : name
+    })
+    .join(t("conversation.process.actions.codeToolSeparator"))
 }
 
 // 将已登记的 OpenVaala MCP 工具名转为第一方工具名。
@@ -210,6 +242,28 @@ export function shortenToolPath(path: string): string {
   return segments.length > 3 ? ".../" + segments.slice(-3).join("/") : path
 }
 
+// 复制摘要只显示机器名和文件名。
+export function getCopyFileRoute(
+  value: unknown,
+  targetID?: string,
+  defaultID = "local"
+): string {
+  const fileName = (key: string) =>
+    getStringField(value, key)?.split(/[/\\]/).filter(Boolean).at(-1)
+  const source = fileName("source_path")
+  const target = fileName("target_path")
+  if (!source || !target) return ""
+  const sourceID = getStringField(value, "source_executor") || defaultID
+  targetID ||= defaultID
+  const destination =
+    sourceID === targetID
+      ? target
+      : source === target
+        ? targetID
+        : `${targetID}:${target}`
+  return `${sourceID}:${source} → ${destination}`
+}
+
 // 优先预览已登记工具的主参数，其次预览 ACP 工具摘要。
 export function getToolArgumentPreview(
   name: string,
@@ -228,6 +282,8 @@ export function getToolArgumentPreview(
       case "edit_file":
       case "write_file":
         return code(path("path"))
+      case "copy_file":
+        return code(getCopyFileRoute(value, line("executor"), defaultID))
       case "apply_patch":
         return code(
           getPatchFileChanges(getStringField(value, "patch") ?? "")
@@ -236,6 +292,16 @@ export function getToolArgumentPreview(
         )
       case "bash":
         return code(line("command"))
+      case "code_exec":
+        return code(
+          line("description") ||
+            line("toolSummary") ||
+            getStringField(value, "code")
+              ?.trimStart()
+              .split(/\r?\n/, 1)[0]
+              .trim() ||
+            ""
+        )
       case "glob":
       case "grep":
         return code(line("pattern"), path("path"))

@@ -12,6 +12,7 @@ export function getMountedRowIndexes(request: {
   overscan: number
   pinnedRecentRowCount: number
   anchorRowIndex?: number
+  revealRowIndex?: number
 }): number[] {
   const {
     rowBounds,
@@ -20,6 +21,7 @@ export function getMountedRowIndexes(request: {
     overscan,
     pinnedRecentRowCount,
     anchorRowIndex,
+    revealRowIndex,
   } = request
   if (rowBounds.length === 0) return []
 
@@ -77,6 +79,7 @@ export function getMountedRowIndexes(request: {
   ) {
     mounted.add(anchorRowIndex)
   }
+  if (revealRowIndex !== undefined) mounted.add(revealRowIndex)
 
   return [...mounted].sort((a, b) => a - b)
 }

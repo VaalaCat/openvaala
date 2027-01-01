@@ -22,6 +22,21 @@ export function notifyInfo(message: string): void {
   toast.info(message, { duration: 4000 })
 }
 
+// 即时操作的短提示；同一条仍显示时不重置计时。
+export function notifyTransient(
+  id: string,
+  message: string,
+  kind: "info" | "error",
+  action?: { label: string; onClick(): void }
+): void {
+  if (toast.getToasts().some((item) => item.id === id)) return
+  toast[kind](message, { id, duration: 4000, action, position: "bottom-right" })
+}
+
+export function dismissNotice(id: string): void {
+  if (toast.getToasts().some((item) => item.id === id)) toast.dismiss(id)
+}
+
 // 分块已更新时保留一条提示，由用户决定何时刷新。
 export function notifyPageUpdated(t: TFunction): void {
   toast.info(

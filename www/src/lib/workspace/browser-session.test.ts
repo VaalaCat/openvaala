@@ -246,7 +246,9 @@ test("read-only cancels pressed input and still sends browser configuration", as
     [mouse, { ...mouse, eventType: "mouseReleased", buttons: 0 }],
     [touch, { ...touch, eventType: "touchCancel", touchPoints: [] }],
   ] as const) {
-    const { session, connection, calls, sent, emit } = createSession(["preview"])
+    const { session, connection, calls, sent, emit } = createSession([
+      "preview",
+    ])
     session.setVisible(true)
     await setImmediate()
     assert.equal(session.$readOnly.get(), false)
@@ -271,7 +273,11 @@ test("read-only cancels pressed input and still sends browser configuration", as
     connection.pick = Promise.resolve(element)
     session.beginSelection()
     session.startSelection(20, 30)
-    await session.pickElement(20, 30, { url: element.url, width: 100, height: 50 })
+    await session.pickElement(20, 30, {
+      url: element.url,
+      width: 100,
+      height: 50,
+    })
     assert.deepEqual(session.$selection.get(), { phase: "comment", element })
     assert.deepEqual(calls.at(-1), {
       method: "browser/pick",
@@ -427,6 +433,100 @@ test("Chrome tabs follow stream updates and controls use stable tab IDs", async 
     assert.equal(session.$url.get(), "")
     session.dispose()
   }
+})
+
+test("address drafts follow the active Chrome page, not the tab action", async () => {
+  const a = { tabId: "t1", url, active: true }
+  const b = { tabId: "t2", url: url + "/docs", active: false }
+  const bActive = { ...b, active: true }
+  const draft = url + "/draft"
+  const cases = [
+    {
+      name: "close active",
+      action: { action: "tab_close", tab_id: a.tabId },
+      tabs: [bActive],
+      want: b.url,
+    },
+    {
+      name: "close inactive",
+      action: { action: "tab_close", tab_id: b.tabId },
+      tabs: [a],
+      want: draft,
+    },
+    {
+      name: "select from toolbar or drawer",
+      action: { action: "tab_select", tab_id: b.tabId },
+      tabs: [{ ...a, active: false }, bActive],
+      want: b.url,
+    },
+    {
+      name: "agent selects another page",
+      action: undefined,
+      tabs: [{ ...a, active: false }, bActive],
+      want: b.url,
+    },
+    {
+      name: "same page navigates",
+      action: undefined,
+      tabs: [{ ...a, url: url + "/next" }, b],
+      want: draft,
+    },
+  ] as const
+  for (const { name, action, tabs, want } of cases) {
+    const { session, emit, calls } = createSession(["preview"])
+    session.setVisible(true)
+    await setImmediate()
+    emit("a1", { type: "tabs", tabs: [a, b] })
+    session.setAddressDraft(draft)
+    if (action) await session.control(action)
+    emit("a1", { type: "tabs", tabs })
+    assert.equal(session.$addressDraft.get() ?? session.$url.get(), want, name)
+    await session.submitAddress()
+    assert.deepEqual(
+      calls.at(-1),
+      {
+        method: "browser/control",
+        params: { ...target, action: "open", url: want },
+      },
+      name
+    )
+    if (want !== draft) {
+      emit("a1", { type: "tabs", tabs: [a, b] })
+      assert.equal(session.$addressDraft.get(), undefined, name)
+    }
+    session.dispose()
+  }
+})
+
+test("typing immediately after opening a new page waits for the new tab ID", async () => {
+  const { session, emit, calls } = createSession(["preview"])
+  session.setVisible(true)
+  await setImmediate()
+  const oldPage = { tabId: "t1", url, active: true }
+  emit("a1", { type: "tabs", tabs: [oldPage] })
+  const opening = session.control({ action: "tab_new" })
+  const draft = url + "/new"
+  session.setAddressDraft(draft)
+  await opening
+  emit("a1", { type: "tabs", tabs: [oldPage] })
+  assert.equal(session.$addressDraft.get(), draft)
+  const before = calls.length
+  await session.submitAddress()
+  assert.equal(calls.length, before, "must not navigate the previous tab")
+  emit("a1", {
+    type: "tabs",
+    tabs: [
+      { ...oldPage, active: false },
+      { tabId: "t2", url: "about:blank", active: true },
+    ],
+  })
+  assert.equal(session.$addressDraft.get(), draft)
+  await session.submitAddress()
+  assert.deepEqual(calls.at(-1), {
+    method: "browser/control",
+    params: { ...target, action: "open", url: draft },
+  })
+  session.dispose()
 })
 
 test("browser selection blocks input and rejects stale picks", async () => {

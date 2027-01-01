@@ -280,6 +280,10 @@ func (d *Desktop) thisComputerSettingsView(computer ThisComputerState) {
 	index := slices.IndexFunc(d.executorConfigs, func(cfg defs.ExecutorConfig) bool { return cfg.ID == computer.ExecutorID })
 	connected := ui.NewSignal(computer.Enabled)
 	autoStart := ui.NewSignal(computer.AutoStart)
+	serverName := d.profileID
+	if d.serverConnection != nil {
+		serverName = d.getServerProfileName(d.serverConnection)
+	}
 	kit.SettingSection(kit.SettingSectionOpt{Title: d.t("executor.envd.this.computer")}, func() {
 		if index >= 0 {
 			d.executorListRow(d.executorConfigs[index])
@@ -289,7 +293,10 @@ func (d *Desktop) thisComputerSettingsView(computer ThisComputerState) {
 			d.connectionChanged.Get()
 			return d.executorSaving || d.thisComputerConnecting != "" || d.client == nil || d.clientStopped
 		}
-		kit.FormRow(kit.FormRowOpt{Title: d.t("executor.envd.connect.this"), Switch: connected, Disabled: disabled}).OnChange(func() {
+		kit.FormRow(kit.FormRowOpt{
+			Title: d.t("executor.envd.connect.this"), Description: fmt.Sprintf(d.t("executor.envd.connect.this.hint"), serverName),
+			Switch: connected, Disabled: disabled,
+		}).OnChange(func() {
 			complete := func(err error) {
 				if err != nil {
 					connected.Set(computer.Enabled)
@@ -308,7 +315,9 @@ func (d *Desktop) thisComputerSettingsView(computer ThisComputerState) {
 			}
 		})
 		if index >= 0 {
-			kit.FormRow(kit.FormRowOpt{Title: d.t("executor.envd.login"), Switch: autoStart}).OnChange(func() {
+			kit.FormRow(kit.FormRowOpt{
+				Title: d.t("executor.envd.login"), Description: d.t("executor.envd.login.hint"), Switch: autoStart,
+			}).OnChange(func() {
 				if err := d.setThisComputerAutoStart(autoStart.Peek()); err != nil {
 					autoStart.Set(computer.AutoStart)
 					d.showFailure(err)

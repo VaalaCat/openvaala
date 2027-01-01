@@ -578,6 +578,7 @@ func (cfg *Config) GetAgentDefinitions() []*agent.AgentDefinition {
 			ToolNames:        agentConfig.Tools,
 			SkillNames:       agentConfig.Skills,
 			MCPServerIDs:     agentConfig.MCPServers,
+			CodeModeEnabled:  !agentConfig.Type.IsExternal() && (agentConfig.CodeMode == nil || *agentConfig.CodeMode),
 			ACP:              agentConfig.ACP,
 		}
 		if agentConfig.MaxSteps != nil {

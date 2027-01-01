@@ -291,6 +291,8 @@ func TestFormatToolLabel(t *testing.T) {
 		{name: "styled_multiline_executor", tool: "read_file", result: &defs.ToolResult{Executor: "\x1b[31mlaptop\x1b[0m\r\nsecond"}, want: "read_file@laptop"},
 		{name: "empty_after_sanitizing", tool: "read_file", result: &defs.ToolResult{Executor: "\x1b[31m\n\x1b[0m"}, want: "read_file"},
 		{name: "agent_tool", tool: "list_executors", want: "list_executors"},
+		{name: "code_exec_running", tool: "code_exec", want: "code_exec"},
+		{name: "code_exec_finished", tool: "code_exec", result: &defs.ToolResult{Executor: "openvaala"}, want: "code_exec"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			call := &toolCall{call: defs.ToolCall{Name: tt.tool}, result: tt.result}

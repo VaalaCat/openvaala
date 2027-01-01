@@ -1,5 +1,5 @@
 import { useId, useState, type ComponentProps, type ReactNode } from "react"
-import { ChevronDown, ChevronRight } from "lucide"
+import { ArrowUpRight, ChevronDown, ChevronRight } from "lucide"
 import { MorphIcon } from "morphicons/react"
 import { LatticeLoader } from "@/components/base/lattice-loader"
 import {
@@ -18,6 +18,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip"
 import { Button } from "@/components/ui/button"
+import { DrawerTitle } from "@/components/ui/drawer"
 import {
   Collapsible,
   CollapsibleContent,
@@ -80,6 +81,7 @@ export function ItemHeader({
   titleTooltip = true,
   summary,
   summaryInteractive,
+  summaryTail,
   status,
   tone,
   open,
@@ -93,6 +95,7 @@ export function ItemHeader({
   titleTooltip?: boolean
   summaryInteractive?: boolean
   summary?: ReactNode
+  summaryTail?: ReactNode
   status?: ReactNode
   tone?: "warning" | "destructive"
   open?: boolean
@@ -110,12 +113,31 @@ export function ItemHeader({
   const actionID = useId()
   const [hovered, setHovered] = useState(false)
   const [focused, setFocused] = useState(false)
+  // 2. 抽屉标题保留同一份动作与状态，不挂行内操作。
+  if (disclosure?.inDetailsDrawer)
+    return (
+      <div
+        data-process-drawer-title
+        className="flex min-w-0 items-center justify-between gap-2 bg-popover py-2"
+      >
+        <DrawerTitle className="min-w-0 truncate text-section">
+          {title}
+        </DrawerTitle>
+        {status && (
+          <div className="flex min-w-7 shrink-0 items-center justify-center gap-2">
+            {status}
+          </div>
+        )}
+      </div>
+    )
+  const openDetails = onOpenChange && disclosure?.onOpenDetails
   const expanded = !!onOpenChange && !!open
   const interacting = !!onOpenChange && (hovered || focused)
   const triggerProps = {
     "aria-labelledby": `${actionID} ${titleID}`,
     "aria-describedby": summary ? summaryID : undefined,
-    "aria-expanded": expanded,
+    "aria-expanded": openDetails ? undefined : expanded,
+    "aria-haspopup": openDetails ? ("dialog" as const) : undefined,
     onClick: (event: React.MouseEvent<HTMLElement>) => {
       // 1. 鼠标拖选标题或参数时保留选区，键盘激活直接展开。
       const selection = window.getSelection()
@@ -126,7 +148,8 @@ export function ItemHeader({
         selection.containsNode(event.currentTarget, true)
       )
         return
-      onOpenChange?.(!open)
+      if (openDetails) openDetails()
+      else onOpenChange?.(!open)
     },
     onPointerEnter: () => setHovered(true),
     onPointerLeave: () => setHovered(false),
@@ -134,20 +157,22 @@ export function ItemHeader({
       setFocused(event.currentTarget.matches(":focus-visible")),
     onBlur: () => setFocused(false),
   }
-  // 2. 图标实例保持挂载，只更新目标图形；状态不参与形变。
+  // 3. 图标实例保持挂载，只更新目标图形；状态不参与形变。
   const heading = (
     <>
       <MorphIcon
         data-item-icon
         data-status-tone={tone}
         icon={
-          !onOpenChange
-            ? icon
-            : expanded
-              ? ChevronDown
-              : interacting
-                ? ChevronRight
-                : icon
+          openDetails
+            ? ArrowUpRight
+            : !onOpenChange
+              ? icon
+              : expanded
+                ? ChevronDown
+                : interacting
+                  ? ChevronRight
+                  : icon
         }
         aria-hidden
         className="item-header-icon"
@@ -171,6 +196,38 @@ export function ItemHeader({
       )}
     </>
   )
+  const summaryContent =
+    summary &&
+    (onOpenChange && !summaryInteractive ? (
+      <Button
+        variant="ghost"
+        tabIndex={-1}
+        className={cn(
+          "item-header-summary h-8 min-w-0 justify-start border-0 px-0 text-ui color-muted hover:bg-transparent",
+          summaryTail ? "shrink" : "flex-1"
+        )}
+        {...triggerProps}
+      >
+        <span
+          id={summaryID}
+          data-item-summary
+          className="min-w-0 truncate select-text"
+        >
+          {summary}
+        </span>
+      </Button>
+    ) : (
+      <span
+        id={summaryID}
+        data-item-summary
+        className={cn(
+          "item-header-summary min-w-0 truncate color-muted",
+          !summaryTail && "flex-1"
+        )}
+      >
+        {summary}
+      </span>
+    ))
   return (
     <div
       data-item-header
@@ -180,9 +237,11 @@ export function ItemHeader({
     >
       {onOpenChange && (
         <span id={actionID} className="sr-only">
-          {expanded
-            ? t("conversation.item.collapse")
-            : t("conversation.item.expand")}
+          {openDetails
+            ? t("conversation.item.openDetails")
+            : expanded
+              ? t("conversation.item.collapse")
+              : t("conversation.item.expand")}
         </span>
       )}
       {onOpenChange ? (
@@ -199,35 +258,18 @@ export function ItemHeader({
         </span>
       )}
       {status}
-      {summary &&
-        (onOpenChange && !summaryInteractive ? (
-          <Button
-            variant="ghost"
-            tabIndex={-1}
-            className="item-header-summary h-8 min-w-0 flex-1 justify-start border-0 px-0 text-ui color-muted hover:bg-transparent"
-            {...triggerProps}
-          >
-            <span
-              id={summaryID}
-              data-item-summary
-              className="min-w-0 truncate select-text"
-            >
-              {summary}
-            </span>
-          </Button>
-        ) : (
-          <span
-            id={summaryID}
-            data-item-summary
-            className="item-header-summary min-w-0 flex-1 truncate color-muted"
-          >
-            {summary}
-          </span>
-        ))}
+      {summaryTail ? (
+        <span className="item-header-summary flex min-w-0 flex-1 items-center color-muted">
+          {summaryContent}
+          {summaryTail}
+        </span>
+      ) : (
+        summaryContent
+      )}
       {actions && (
         <span className="flex min-w-0 items-center gap-2">{actions}</span>
       )}
-      {!summary && <span className="flex-1" />}
+      {!summary && !summaryTail && <span className="flex-1" />}
       {inspect && (
         <Tooltip>
           <TooltipTrigger
@@ -271,19 +313,30 @@ export function ItemNotice({
 }) {
   // 1. 展开选择和首次阅读记录由消息区保存。
   const disclosure = useItemDisclosure()
+  const heading = (
+    <ItemHeader
+      icon={icon}
+      title={children}
+      status={status}
+      tone={tone}
+      open={disclosure?.open}
+      onOpenChange={details ? disclosure?.onOpenChange : undefined}
+    />
+  )
+  if (disclosure?.inDetailsDrawer)
+    return (
+      <>
+        {heading}
+        <div className="min-w-0 pb-3">{details}</div>
+      </>
+    )
+  if (disclosure?.onOpenDetails) return heading
   return (
     <Collapsible
       open={!!details && (disclosure?.open ?? false)}
       onOpenChange={disclosure?.onOpenChange}
     >
-      <ItemHeader
-        icon={icon}
-        title={children}
-        status={status}
-        tone={tone}
-        open={disclosure?.open}
-        onOpenChange={details ? disclosure?.onOpenChange : undefined}
-      />
+      {heading}
       {details && (
         <CollapsibleContent keepMounted className="process-disclosure-panel">
           <div className="process-disclosure-content ml-2 border-l py-2 pr-2 pl-6">
@@ -340,7 +393,9 @@ export function DetailSection({
 }) {
   return (
     <div className={cn("flex min-w-0 flex-col gap-1", className)}>
-      <div className="text-caption color-muted">{label}</div>
+      <div data-detail-section-label className="text-caption color-muted">
+        {label}
+      </div>
       <div className="min-w-0 text-body">{children}</div>
     </div>
   )

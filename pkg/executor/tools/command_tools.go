@@ -9,6 +9,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/prompt"
+	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/terminal"
 	"github.com/VaalaCat/openvaala/pkg/utils/jsonutil"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
@@ -18,7 +19,16 @@ import (
 type bashToolImpl struct {
 	*executor.BaseTool[bashArguments]
 
-	opt *CommandToolsOpt
+	opt          *CommandToolsOpt
+	toolExecutor executor.ToolExecutor
+}
+
+// codeExecToolImpl 在 openvaala 工作区执行 JavaScript，并通过命令工具返回输出。
+type codeExecToolImpl struct {
+	*executor.BaseTool[codeExecArguments]
+
+	opt          *CommandToolsOpt
+	toolExecutor executor.ToolExecutor
 }
 
 // readCommandOutputToolImpl 按编号读本环境命令从 cursor 起的一页输出。
@@ -58,6 +68,13 @@ type bashArguments struct {
 	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"description=从启动起的总运行时限（秒），到期停止命令；0 表示不限,minimum=0,default=600"`
 }
 
+// codeExecArguments 是 JavaScript 脚本和命令的等待时限。
+type codeExecArguments struct {
+	Code           string `json:"code" jsonschema:"description=JavaScript 脚本,minLength=1"`
+	WaitSeconds    int    `json:"wait_seconds,omitempty" jsonschema:"description=最多等待命令结束的秒数；到期返回 running，命令继续在后台运行；0 表示启动后立即返回,minimum=0,default=10"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"description=从启动起的总运行时限（秒），到期停止命令；0 表示不限,minimum=0,default=600"`
+}
+
 // readCommandOutputArguments 是 read_command_output 的调用参数。
 type readCommandOutputArguments struct {
 	CommandID   string `json:"command_id" jsonschema:"description=bash 返回的 command_id,minLength=1"`
@@ -79,7 +96,7 @@ type stopCommandArguments struct {
 // listCommandsArguments 是 list_commands 的调用参数，没有字段。
 type listCommandsArguments struct{}
 
-// CommandResult 是 bash、read_command_output 结果的 content：命令当时的状态，和从 cursor 起的一页输出。
+// CommandResult 是 bash、code_exec、read_command_output 结果的 content：命令当时的状态，和从 cursor 起的一页输出。
 // 界面用 ParseCommandResult 从工具结果里取出它。
 type CommandResult struct {
 	CommandID string `json:"command_id"`
@@ -127,7 +144,7 @@ type commandInfo struct {
 	StopReason  string `json:"stop_reason,omitempty"`
 }
 
-// CommandToolsOpt 保存五个命令工具共用的环境和命令集合。
+// CommandToolsOpt 保存命令工具共用的环境和命令集合。
 type CommandToolsOpt struct {
 	// EnvironmentID 是命令所属的执行环境；查找、列出命令都只看这个环境。
 	EnvironmentID string
@@ -147,7 +164,7 @@ func NewCommandToolsOpt(environmentID string, environmentWorkspace workspace.Wor
 	}
 }
 
-// NewCommandTools 创建绑定同一环境和命令集合的五个命令工具。
+// NewCommandTools 创建绑定同一环境和命令集合的工具。
 func NewCommandTools(opt *CommandToolsOpt) ([]executor.Tool, error) {
 	// 1. 校验环境 ID、工作区和命令集合。
 	if opt == nil || opt.EnvironmentID == "" || opt.Workspace == nil || opt.TerminalManager == nil {
@@ -190,7 +207,7 @@ func NewCommandTools(opt *CommandToolsOpt) ([]executor.Tool, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []executor.Tool{
+	commandTools := []executor.Tool{
 		&bashToolImpl{
 			BaseTool: bash,
 			opt:      &toolsOpt,
@@ -211,23 +228,52 @@ func NewCommandTools(opt *CommandToolsOpt) ([]executor.Tool, error) {
 			BaseTool: listCommands,
 			opt:      &toolsOpt,
 		},
-	}, nil
-}
-
-// NewSessionCommandTools 为本 Session 的每个可运行命令的环境创建命令工具。
-func NewSessionCommandTools(environments []executor.ExecutionEnvironment, terminals terminal.TerminalManager) (map[string][]executor.Tool, error) {
-	// 1. 将命令工具绑定到各环境的工作区和同一个命令集合。
-	sessionTools := make(map[string][]executor.Tool, len(environments))
-	for _, environment := range environments {
-		work := environment.GetWorkspace()
-		if work == nil || !environment.IsCommandSupported() {
-			continue
-		}
-		commandTools, err := NewCommandTools(NewCommandToolsOpt(environment.GetID(), work, terminals))
+	}
+	// 3. 只为 openvaala 环境创建 code_exec。
+	if opt.EnvironmentID == "openvaala" {
+		codeExec, err := executor.NewBaseTool[codeExecArguments](&executor.BaseToolOpt{
+			Name:          executor.CodeExecToolName,
+			Description:   prompt.FormatCodeExecDescription(nil),
+			CodeModeUsage: defs.CodeModeDisabled,
+		})
 		if err != nil {
 			return nil, err
 		}
-		sessionTools[environment.GetID()] = commandTools
+		commandTools = append(commandTools, &codeExecToolImpl{
+			BaseTool: codeExec,
+			opt:      &toolsOpt,
+		})
+	}
+	return commandTools, nil
+}
+
+// NewSessionTools 为本 Session 的稳定环境创建命令和文件复制工具。
+func NewSessionTools(environments []executor.ExecutionEnvironment, terminals terminal.TerminalManager) (map[string][]executor.Tool, error) {
+	// 1. 收集可作为复制来源的稳定工作区。
+	copySources := make(map[string]workspace.Workspace)
+	for _, environment := range environments {
+		if work := environment.GetWorkspace(); !environment.IsDynamic() && workspace.IsFileCopySupported(work) {
+			copySources[environment.GetID()] = work
+		}
+	}
+	// 2. 按目标环境的独立能力装配命令和复制工具。
+	sessionTools := make(map[string][]executor.Tool, len(environments))
+	for _, environment := range environments {
+		id, work := environment.GetID(), environment.GetWorkspace()
+		if work != nil && environment.IsCommandSupported() {
+			commandTools, err := NewCommandTools(NewCommandToolsOpt(id, work, terminals))
+			if err != nil {
+				return nil, err
+			}
+			sessionTools[id] = commandTools
+		}
+		if copySources[id] != nil {
+			copyTool, err := newCopyFileTool(id, work, copySources)
+			if err != nil {
+				return nil, err
+			}
+			sessionTools[id] = append(sessionTools[id], copyTool)
+		}
 	}
 	return sessionTools, nil
 }
@@ -240,30 +286,90 @@ func GetCommandToolNames() []string {
 
 // Execute 启动后台命令并读取首批输出。
 func (t *bashToolImpl) Execute(ctx context.Context, call *defs.Item, progress chan<- *executor.ExecutionProgressEvent) *executor.ToolExecutionResult {
-	// 1. 解析参数，把工作目录转成根目录内的相对路径。
+	// 1. 解析参数；openvaala 命令带本轮工具表时提供脚本命令。
 	callID := call.ToolCall.CallID
 	arguments, err := t.ParseArguments(call.ToolCall.Arguments)
 	if err != nil {
 		return newInvalidArgumentsResult(callID, err)
 	}
-	directory, err := normalizeBashDirectory(t.opt.Workspace, arguments.CWD)
+	var script *codeModeExecution
+	if t.opt.EnvironmentID == "openvaala" && t.toolExecutor != nil {
+		script = newCodeModeExecution(t.toolExecutor, call)
+	}
+	_, result := runCommand(ctx, t.opt, callID, arguments, progress, script)
+	return result
+}
+
+// Execute 启动 JavaScript 脚本，调用取消时也停止命令。
+func (t *codeExecToolImpl) Execute(ctx context.Context, call *defs.Item, progress chan<- *executor.ExecutionProgressEvent) *executor.ToolExecutionResult {
+	// 1. 解析脚本并用 js-exec 启动命令。
+	callID := call.ToolCall.CallID
+	arguments, err := t.ParseArguments(call.ToolCall.Arguments)
 	if err != nil {
 		return newInvalidArgumentsResult(callID, err)
 	}
-	// 2. 已取消的调用直接返回，否则启动命令；命令不随本次调用结束而停止。
-	if err := ctx.Err(); err != nil {
-		return encodeContextError(callID, err)
+	command, result := runCommand(ctx, t.opt, callID, &bashArguments{
+		Command:        "js-exec " + workspace.QuoteShellWord(arguments.Code),
+		CWD:            ".",
+		WaitSeconds:    arguments.WaitSeconds,
+		TimeoutSeconds: arguments.TimeoutSeconds,
+	}, progress, newCodeModeExecution(t.toolExecutor, call))
+	// 2. 前台等待被取消时，向已启动的命令发出停止请求。
+	if command != nil && ctx.Err() != nil {
+		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, err := command.Stop(stopCtx); err != nil {
+			telemetry.GetLogger(ctx).Warn("stop code_exec failed", "command_id", command.GetInfo().ID, "error", err)
+		}
 	}
-	command, err := t.opt.TerminalManager.StartTerminal(ctx, &terminal.TerminalRequest{
-		EnvironmentID: t.opt.EnvironmentID,
-		Workspace:     t.opt.Workspace,
+	return result
+}
+
+// WithToolExecutor 给本次 bash 工具副本绑定工具表。
+func (t *bashToolImpl) WithToolExecutor(toolExecutor executor.ToolExecutor) executor.Tool {
+	// 1. 只更新本次调用使用的副本。
+	tool := *t
+	tool.toolExecutor = toolExecutor
+	return &tool
+}
+
+// WithToolExecutor 给本次 code_exec 工具副本绑定工具表。
+func (t *codeExecToolImpl) WithToolExecutor(toolExecutor executor.ToolExecutor) executor.Tool {
+	// 1. 只更新本次调用使用的副本。
+	tool := *t
+	tool.toolExecutor = toolExecutor
+	return &tool
+}
+
+// runCommand 启动命令、转发前台输出并返回第一页结果。
+func runCommand(ctx context.Context, opt *CommandToolsOpt, callID string, arguments *bashArguments, progress chan<- *executor.ExecutionProgressEvent, script *codeModeExecution) (terminal.Terminal, *executor.ToolExecutionResult) {
+	// 1. 把工作目录转成根目录内的相对路径；已取消时不启动命令。
+	directory, err := normalizeBashDirectory(opt.Workspace, arguments.CWD)
+	if err != nil {
+		return nil, newInvalidArgumentsResult(callID, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, encodeContextError(callID, err)
+	}
+	// 2. 启动终端；脚本命令和这次注册的命令工作区一起交给终端持有。
+	request := &terminal.TerminalRequest{
+		EnvironmentID: opt.EnvironmentID,
+		Workspace:     opt.Workspace,
 		Command:       arguments.Command,
 		Directory:     directory,
 		Interactive:   arguments.Interactive,
 		Timeout:       time.Duration(arguments.TimeoutSeconds) * time.Second,
-	})
+	}
+	if script != nil {
+		request.Workspace, err = workspace.NewVirtualCommandWorkspace(opt.Workspace, script.getCommands()...)
+		if err != nil {
+			return nil, newStartTerminalErrorResult(ctx, callID, err)
+		}
+		request.OwnsWorkspace = true
+	}
+	command, err := opt.TerminalManager.StartTerminal(ctx, request)
 	if err != nil {
-		return newStartTerminalErrorResult(ctx, callID, err)
+		return nil, newStartTerminalErrorResult(ctx, callID, err)
 	}
 	// 3. 启动已确认时在 wait_seconds 内转发输出；启动等重连到期时立即返回命令编号。
 	if command.GetInfo().StartupNotice == "" {
@@ -277,7 +383,11 @@ func (t *bashToolImpl) Execute(ctx context.Context, call *defs.Item, progress ch
 	if output.Info.StartupNotice != "" {
 		output.Info.Notice = output.Info.StartupNotice
 	}
-	return encodeCommandResult(callID, output)
+	result := encodeCommandResult(callID, output)
+	if script != nil {
+		result.HookRuns, result.AgentsInstructions = script.getCollected()
+	}
+	return command, result
 }
 
 // waitCommandOutput 在首次等待期间转发命令输出。

@@ -259,6 +259,26 @@ func TestFormatStepGroupSummary(t *testing.T) {
 			want: []string{"✗ 工具 2 次（失败 1）", "  └─ bash 2 次", "     └─ ✗ b：exit -1"},
 		},
 		{
+			name:  "canceled_command_counts_as_interrupted",
+			width: 100,
+			group: func() *stepGroup {
+				call := newTestCommandCall("sleep 30", `{"status":"failed","exit_code":1}`)
+				call.result.Error = &defs.ToolError{Code: "canceled", Message: "context canceled"}
+				return newTestGroup(call)
+			}(),
+			want: []string{"✗ 工具 1 次（中断 1）", "  └─ bash 1 次"},
+		},
+		{
+			name:  "unknown_patch_counts_as_interrupted_without_changed_files",
+			width: 100,
+			group: func() *stepGroup {
+				call := newTestCall("apply_patch", patchArguments("*** Begin Patch\n*** Add File: unknown.go\n+x\n*** End Patch\n"), 0, 0, nil)
+				call.result = defs.NewUnknownToolResult(call.call.CallID)
+				return newTestGroup(call)
+			}(),
+			want: []string{"✗ 工具 1 次（中断 1）", "  └─ apply_patch 1 次"},
+		},
+		{
 			name:  "not_executed_counts_as_interrupted",
 			width: 100,
 			group: func() *stepGroup {

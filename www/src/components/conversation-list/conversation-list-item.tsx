@@ -1,4 +1,4 @@
-import { useMemo } from "react"
+import { memo, useMemo } from "react"
 import { MailIcon } from "lucide-react"
 import { computed } from "nanostores"
 import { useStore } from "@nanostores/react"
@@ -47,7 +47,7 @@ const conversationStatusLabels = {
 } as const
 
 // 对话一行显示状态、标题和时间；交互时在时间的位置显示操作按钮。
-export function ConversationListItem({
+export const ConversationListItem = memo(function ConversationListItem({
   conversation,
   rootSession,
   connection,
@@ -187,7 +187,7 @@ export function ConversationListItem({
       />
     </SidebarMenuItem>
   )
-}
+})
 
 // 按运行状态、World 来源、外部 Agent 的顺序填充对话行的状态位。
 export function ConversationListStatus({

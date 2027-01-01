@@ -1,7 +1,12 @@
 import { summaryText } from "./summary-text"
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import { test } from "node:test"
+import { createInstance } from "i18next"
+import en from "../i18n/locales/en.json"
+import zhCN from "../i18n/locales/zh-CN.json"
 import {
+  getCodeModeToolPreview,
   getArrayField,
   getToolFileSource,
   getToolFileLocation,
@@ -25,6 +30,36 @@ import {
   stripAnsi,
   type CommandState,
 } from "./tool-arguments"
+
+test("getCodeModeToolPreview summarizes complete and streaming arguments in both languages", async () => {
+  const cases: { name: string; arguments: string; zh: string; en: string }[] =
+    JSON.parse(
+      readFileSync(
+        new URL(
+          "../../../pkg/executor/tools/testdata/code_mode_previews.json",
+          import.meta.url
+        ),
+        "utf8"
+      )
+    )
+  const i18n = createInstance()
+  await i18n.init({
+    lng: "en",
+    resources: { en: { translation: en }, "zh-CN": { translation: zhCN } },
+  })
+  for (const { name, arguments: rawArguments, zh, en } of cases) {
+    assert.equal(
+      getCodeModeToolPreview(rawArguments, i18n.getFixedT("zh-CN")),
+      zh,
+      name
+    )
+    assert.equal(
+      getCodeModeToolPreview(rawArguments, i18n.getFixedT("en")),
+      en,
+      name
+    )
+  }
+})
 
 test("parseToolArguments keeps unparsable text as raw", () => {
   const cases: {
@@ -160,6 +195,41 @@ test("getToolArgumentPreview uses only meaningful built-in arguments", () => {
       value: { command: "pnpm test\npnpm build" },
       want: "pnpm test",
     },
+    ...[
+      [
+        "local",
+        "/dist/setup.exe",
+        "vaadesk",
+        "/Downloads/setup.exe",
+        "local:setup.exe → vaadesk",
+      ],
+      [
+        "vaamini.local",
+        "/dist/a.png",
+        "local",
+        "/data/b.png",
+        "vaamini.local:a.png → local:b.png",
+      ],
+      ["local", "/one/a.txt", "local", "/two/b.txt", "local:a.txt → b.txt"],
+      [
+        "vaadesk",
+        "C:\\dist\\a.png",
+        "local",
+        "/data/a.png",
+        "vaadesk:a.png → local",
+      ],
+      [
+        undefined,
+        "/dist/a.png",
+        "local",
+        "D:\\data\\b.png",
+        "dev:a.png → local:b.png",
+      ],
+    ].map(([source_executor, source_path, executor, target_path, want]) => ({
+      name: "copy_file",
+      value: { source_executor, source_path, executor, target_path },
+      want,
+    })),
     {
       name: "apply_patch",
       value: {
@@ -229,7 +299,9 @@ test("getToolArgumentPreview uses only meaningful built-in arguments", () => {
   for (const { name, value, want } of cases) {
     const original = structuredClone(value)
     assert.equal(
-      getToolArgumentPreview(name, value).map(summaryText).join(" "),
+      getToolArgumentPreview(name, value, undefined, "dev")
+        .map(summaryText)
+        .join(" "),
       want,
       name
     )

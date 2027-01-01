@@ -14,6 +14,7 @@ import (
 	"github.com/VaalaCat/mygo/ui/editor"
 	"github.com/VaalaCat/openvaala/internal/config"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
+	"github.com/VaalaCat/openvaala/pkg/agent/agent_context"
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
@@ -48,7 +49,10 @@ type desktopConversation struct {
 	referenceOpen       ui.Signal[bool]          // 本工作区的悬浮评论卡是否打开？
 	referenceEdit       *referenceEdit           // 从捕获选区起保留到离场结束。
 	landingPart         ui.Signal[*defs.Content] // 本次确认后落入的草稿项。
-	sessionInfosChanged ui.Signal[struct{}]      // 只刷新会话树。
+	agentSearchOpen     ui.Signal[bool]
+	agentSearch         ui.Signal[string]
+	agentRunStarts      map[defs.SessionID]int64
+	sessionInfosChanged ui.Signal[struct{}] // 只刷新会话树。
 	// tabListChanged 通知标签选择、顺序和分屏布局的订阅者。
 	tabListChanged ui.Signal[struct{}]
 	server         *serverConnection
@@ -84,6 +88,20 @@ type messageReadingPosition struct {
 }
 
 // sessionTab 接收一个会话的订阅、分页结果及阅读操作。
+// ── Session 上下文阅读 ──
+type contextPage int
+
+const (
+	contextUsagePage contextPage = iota
+	contextSessionPage
+	contextRawPage
+)
+
+type contextGroup struct {
+	tokens int
+	items  []agent_context.ItemTokens
+}
+
 type sessionTab struct {
 	pinRequested   bool                 // 本次提交的提问行就绪，下一帧滚至顶部。
 	pinnedTurn     string               // 要留屏的提问行键。
@@ -115,47 +133,54 @@ type sessionTab struct {
 	modelsLoaded         bool
 	externalMoreOpen     ui.Signal[bool]
 
-	externalOptions       *defs.ExternalOptions
-	externalCommands      []defs.ExternalCommand
-	externalCapabilities  *defs.ExternalCapabilities
-	items                 []viewItem
-	displayedHistory      []viewItem // 重订阅的尾页就绪前保留上一页画面。
-	toolProgress          map[string]*ui.Signal[string]
-	pendingInputs         session.SessionPendingInputs
-	turns                 map[defs.TurnID]defs.Turn
-	readingReady          bool
-	historyPageSeams      map[defs.ItemID]bool
-	itemCursor            storage.Ordinal
-	historyRestoring      bool
-	historyLoading        bool
-	historyError          error
-	replyJump             ui.Signal[*defs.ReferenceContent]
-	replyLocated          bool
-	messageList           *ui.ListElement[messageRow, string]
-	messageReading        *messageReadingPosition
-	messageViewport       ui.Rect
-	itemExpanded          map[string]bool
-	inspectedItem         string
-	inspectedTurn         defs.TurnID
-	inspectedJSONTab      int
-	contextJSONTab        int
-	contextUsage          *runtime.SessionContextUsage
-	sessionDetails        *conversation.SessionDetails
-	contextLoading        bool
-	sessionDetailsLoading bool
-	turnsLoading          bool
-	turnList              *ui.ListElement[defs.TurnID, defs.TurnID]
-	turnRecordsError      error // 已显示消息关联轮次的读取错误。
-	turnListError         error // 轮次列表的读取错误。
-	turnListRetryReset    bool  // 重试轮次列表是否应从第一页开始？
-	contextUsageError     error // 上下文用量的读取错误。
-	sessionDetailsError   error // 会话详情的读取错误。
-	sessionDetailsOpen    bool
-	turnCursor            dao.RecordCursor[defs.TurnID]
-	turnIDs               []defs.TurnID
-	messageMenuItem       viewItem
-	turnJumpRequested     defs.TurnID
-	backgroundExpanded    bool
+	externalOptions        *defs.ExternalOptions
+	externalCommands       []defs.ExternalCommand
+	externalCapabilities   *defs.ExternalCapabilities
+	trajectoryMode         ui.Signal[bool]
+	trajectoryReading      trajectoryReading
+	trajectoryTurnsChanged ui.Signal[struct{}]
+	trajectory             *trajectory // 只在轨迹阅读区挂载时维护行和请求。
+	items                  []viewItem
+	displayedHistory       []viewItem // 重订阅的尾页就绪前保留上一页画面。
+	toolProgress           map[string]*ui.Signal[string]
+	pendingInputs          session.SessionPendingInputs
+	turns                  map[defs.TurnID]defs.Turn
+	readingReady           bool
+	historyPageSeams       map[defs.ItemID]bool
+	itemCursor             storage.Ordinal
+	historyRestoring       bool
+	historyLoading         bool
+	historyError           error
+	itemLocation           ui.Signal[sessionItemLocation]
+	locatedRow             ui.Signal[string]
+	replyJump              ui.Signal[*defs.ReferenceContent]
+	replyLocated           bool
+	messageList            *ui.ListElement[messageRow, string]
+	messageReading         *messageReadingPosition
+	messageViewport        ui.Rect
+	itemExpanded           map[string]bool
+	processDetailsItem     ui.Signal[defs.ItemID]
+	processDetailsOpen     ui.Signal[bool]
+	inspectedItem          string
+	inspectedJSONTab       int
+	inspectionChanged      ui.Signal[struct{}]
+	contextPage            contextPage
+	contextExpanded        [6]bool
+	contextUsage           *runtime.SessionContextUsage
+	sessionDetails         *conversation.SessionDetails
+	contextLoading         bool
+	sessionDetailsLoading  bool
+	turnsLoading           bool
+
+	turnRecordsError error // 已显示消息关联轮次的读取错误。
+	turnListError    error // 轮次列表的读取错误。
+
+	contextUsageError   error // 上下文用量的读取错误。
+	sessionDetailsError error // 会话详情的读取错误。
+
+	turnCursor      dao.RecordCursor[defs.TurnID]
+	turnIDs         []defs.TurnID
+	messageMenuItem viewItem
 }
 
 // ---- Session 文件面板 ----
@@ -320,6 +345,7 @@ type replyRow struct {
 }
 
 type viewItem struct {
+	processDetailsSheet  bool                 // 同一条记录在过程详情抽屉中绘制。
 	toolArgumentsChanged *ui.Signal[struct{}] // 生成中的参数只通知当前调用的阅读器。
 	revision             uint64               // 原地追加文本时递增。
 	reasoningStarted     time.Time            // 仅记录本机收到的思考开始事件。
@@ -850,8 +876,6 @@ type browserTab struct {
 	streamSettingsOpen ui.Signal[bool]
 	// moreOpen 表示会话菜单已打开。
 	moreOpen ui.Signal[bool]
-	// executorsOpen 表示执行器子菜单已打开。
-	executorsOpen ui.Signal[bool]
 	// confirmEnd 表示更多菜单正在等待结束远端会话的确认。
 	confirmEnd ui.Signal[bool]
 	// viewport 是用户主动选择的预设，空值沿用远端视口。

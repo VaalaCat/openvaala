@@ -9,6 +9,7 @@ import {
   useSearchParams,
 } from "react-router"
 import { RequestError } from "@/components/base/request-error"
+import { useConversationPanelSwipe } from "@/hooks/use-conversation-panel-swipe"
 import { ImportSessionDialog } from "@/components/conversation/import-session-dialog"
 import { agentCatalogOptions } from "@/lib/query/agent-settings"
 import { modelListOptions } from "@/lib/query/model"
@@ -103,6 +104,8 @@ function NewConversationDraft({
 }) {
   const { t } = useTranslation()
   const isMobile = useIsMobile()
+  const swipeRegion = useRef<HTMLDivElement>(null)
+  useConversationPanelSwipe(swipeRegion, isMobile)
   const serverFieldID = useId()
   const connection = useServerConnection()
   const serverID = connection.getServerID()
@@ -433,7 +436,7 @@ function NewConversationDraft({
   )
   return (
     // 页面占满内容区域，输入框贴着底部。
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div ref={swipeRegion} className="flex min-h-0 flex-1 flex-col">
       <h1 className="sr-only">{t("conversationList.newConversation")}</h1>
       <div className="mt-auto px-3 pb-3 md:px-6">
         <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">

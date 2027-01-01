@@ -9,6 +9,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/executor"
 )
 
 // expandView 保存全屏历史视图的滚动位置和渲染缓存；由 tuiModel 顺序使用，只读取 transcript 历史。
@@ -403,8 +404,12 @@ func formatToolCallBody(call *toolCall, width int, styles tuiStyles) []string {
 			}
 		}
 	}
-	// 2. 清理参数并显示；apply_patch 额外显示补丁差异。
-	add(nil, "参数", sanitizeToolText(formatJSON(call.call.Arguments)))
+	// 2. 显示脚本或参数；apply_patch 额外显示补丁差异。
+	if call.call.Name == executor.CodeExecToolName {
+		add(nil, "脚本", sanitizeToolText(getStringArgument(call.call.Arguments, "code")))
+	} else {
+		add(nil, "参数", sanitizeToolText(formatJSON(call.call.Arguments)))
+	}
 	if call.call.Name == "apply_patch" {
 		add(nil, "", "改动")
 		rows = append(rows, formatPatchDiff(sanitizeToolText(getStringArgument(call.call.Arguments, "patch")), width, styles)...)

@@ -97,24 +97,41 @@ function DrawerSwipeHandle({
 function DrawerContent({
   className,
   children,
+  conversationPanel,
+  processDetails,
+  keepMounted,
   ...props
-}: DrawerPrimitive.Popup.Props) {
+}: DrawerPrimitive.Popup.Props & {
+  conversationPanel?: "sidebar" | "details"
+  processDetails?: boolean
+  keepMounted?: boolean
+}) {
   const { hasSnapPoints, modal, showSwipeHandle, swipeDirection } = useDrawer()
   const swipeAxis =
     swipeDirection === "down" || swipeDirection === "up" ? "y" : "x"
+  const resident = conversationPanel && keepMounted ? { hidden: false } : {}
 
   return (
-    <DrawerPortal data-slot="drawer-portal">
+    <DrawerPortal data-slot="drawer-portal" keepMounted={keepMounted}>
       {modal === true && (
-        <DrawerOverlay data-snap-points={hasSnapPoints ? "" : undefined} />
+        <DrawerOverlay
+          {...resident}
+          data-snap-points={hasSnapPoints ? "" : undefined}
+          data-conversation-panel-backdrop={conversationPanel}
+          data-process-details-backdrop={processDetails ? "" : undefined}
+        />
       )}
       <DrawerPrimitive.Viewport
+        {...resident}
         data-slot="drawer-viewport"
         data-modal={modal}
-        className="pointer-events-none fixed inset-0 z-50 select-none data-[modal=true]:pointer-events-auto"
+        className={cn("pointer-events-none fixed inset-0 z-50 select-none data-[modal=true]:pointer-events-auto", conversationPanel && "has-[[data-ending-style]]:pointer-events-none")}
       >
         <DrawerPrimitive.Popup
+          {...resident}
           data-slot="drawer-popup"
+          data-conversation-panel={conversationPanel}
+          data-panel-ready={conversationPanel && keepMounted ? "" : undefined}
           data-swipe-axis={swipeAxis}
           data-snap-points={hasSnapPoints ? "" : undefined}
           className={cn(
@@ -142,6 +159,7 @@ function DrawerContent({
             "data-[swipe-direction=left]:left-0 data-[swipe-direction=left]:origin-left data-[swipe-direction=left]:[--closed-transform:translate3d(calc(-100%-var(--drawer-inset,0px)-2px),0,0)] data-[swipe-direction=left]:[--translate-x:calc(var(--drawer-swipe-movement-x)+var(--stack-peek-offset)+(var(--stack-shrink)*100%))]",
             // Direction: right.
             "data-[swipe-direction=right]:right-0 data-[swipe-direction=right]:origin-right data-[swipe-direction=right]:[--closed-transform:translate3d(calc(100%+var(--drawer-inset,0px)+2px),0,0)] data-[swipe-direction=right]:[--translate-x:calc(var(--drawer-swipe-movement-x)-var(--stack-peek-offset)-(var(--stack-shrink)*100%))]",
+            conversationPanel && "[--bleed:0px] data-[swipe-axis=x]:w-[min(84dvw,340px)] data-[swipe-direction=left]:[--closed-transform:translate3d(-100%,0,0)] data-[swipe-direction=right]:[--closed-transform:translate3d(100%,0,0)]",
             className
           )}
           {...props}

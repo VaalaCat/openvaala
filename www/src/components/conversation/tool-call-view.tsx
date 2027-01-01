@@ -1,3 +1,5 @@
+import { cn, formatByteSize } from "@/lib/utils"
+import type { AgentToolProgress } from "@/lib/api/protocol.gen"
 import { useDefaultExecutorID } from "@/lib/item-renderers"
 import { SummaryParts } from "@/components/base/summary-parts"
 import { ImagePreviewStrip } from "@/components/base/image-preview"
@@ -6,16 +8,20 @@ import { JsonView } from "@/components/base/json-view"
 import { OutputBlock } from "@/components/base/output-block"
 import {
   createElement,
+  useCallback,
   useContext,
+  useMemo,
+  useSyncExternalStore,
   type ComponentProps,
   type ReactNode,
 } from "react"
 import type { ParseKeys } from "i18next"
-import { ImageIcon, TriangleAlertIcon } from "lucide-react"
+import { CheckIcon, ImageIcon, TriangleAlertIcon } from "lucide-react"
 import {
   Bot,
   CircleSlash,
   Clock,
+  Copy,
   FilePen,
   FileText,
   History,
@@ -27,25 +33,32 @@ import {
   Wrench,
 } from "lucide"
 import { MorphIcon } from "morphicons/react"
+import { useStore } from "@nanostores/react"
+import { listenKeys } from "nanostores"
 import { useTranslation } from "react-i18next"
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible"
 import {
   DetailSection,
+  DisclosureTrigger,
   ItemHeader,
   ItemStatus,
 } from "@/components/conversation/item-notice"
 import {
+  ItemDisclosureContext,
   useItemDisclosure,
   ToolWorkspaceContext,
   ToolTurnContext,
   getToolActionLabel,
   getToolCallState,
   getToolRenderer,
+  isUnknownToolOutcome,
   type ToolCallState,
   type ToolRendererProps,
 } from "@/lib/item-renderers"
 import {
   getArrayField,
+  getCopyFileRoute,
+  getNumberField,
   getToolFileSource,
   getToolFileLocation,
   getStringField,
@@ -159,6 +172,7 @@ export function ToolCard({
   workspace,
   argumentSummary,
   resultSummary,
+  sync,
   displayedArguments = [],
   target,
   children,
@@ -170,16 +184,18 @@ export function ToolCard({
   children?: ReactNode
 }) {
   // 1. 读取真实状态、工具身份和消息区保存的展开选择。
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const disclosure = useItemDisclosure()
   const { tone, labelKey } = toolCallStates[state]
   const name = normalizeToolName(call.name)
   const value = parsedArguments.value
   const defaultID = useDefaultExecutorID()
   const sourceID = result?.executor ?? getStringField(value, "executor")
-  const executor = sourceID !== defaultID ? sourceID : undefined
+  const executor =
+    name !== "code_exec" && sourceID !== defaultID ? sourceID : undefined
   const icons: Record<string, ComponentProps<typeof MorphIcon>["icon"]> = {
     bash: Terminal,
+    code_exec: Terminal,
     read_command_output: Terminal,
     write_stdin: Terminal,
     stop_command: Terminal,
@@ -188,6 +204,7 @@ export function ToolCard({
     apply_patch: FilePen,
     edit_file: FilePen,
     write_file: FilePen,
+    copy_file: Copy,
     spawn_agent: Bot,
     send_message: Send,
     send_world_message: Send,
@@ -236,20 +253,22 @@ export function ToolCard({
     argumentDetails !== null &&
     (typeof argumentDetails !== "object" ||
       Object.keys(argumentDetails).length > 0)
-  const argumentSection = parsedArguments.ok
+  const argumentsBody = parsedArguments.ok
     ? hasArguments && (
-        <DetailSection label={t("conversation.tool.arguments")}>
-          <JsonView
-            value={argumentDetails}
-            viewStateKey={viewKey + ":arguments"}
-          />
-        </DetailSection>
-      )
-    : parsedArguments.raw && (
-        <RawArguments
-          text={parsedArguments.raw}
+        <JsonView
+          value={argumentDetails}
           viewStateKey={viewKey + ":arguments"}
         />
+      )
+    : parsedArguments.raw && (
+        <OutputBlock
+          copyValue={parsedArguments.raw}
+          viewStateKey={viewKey + ":arguments"}
+        >
+          <pre className="code-padding text-code-reading">
+            {parsedArguments.raw}
+          </pre>
+        </OutputBlock>
       )
   const content = result?.content
   const isDisconnected =
@@ -257,36 +276,68 @@ export function ToolCard({
       ? getArrayField(content, "commands").some(
           (command) => getStringField(command, "status") === "disconnected"
         )
-      : ["bash", "read_command_output", "write_stdin", "stop_command"].includes(
-          name
-        ) && getStringField(content, "status") === "disconnected"
-  const resultSection =
-    children ??
-    (content != null && (
+      : [
+          "bash",
+          "code_exec",
+          "read_command_output",
+          "write_stdin",
+          "stop_command",
+        ].includes(name) && getStringField(content, "status") === "disconnected"
+  const resultBody =
+    content != null &&
+    (typeof content === "string" ? (
+      <OutputBlock copyValue={content} viewStateKey={viewKey + ":result"}>
+        <pre className="code-padding text-code-reading whitespace-pre">
+          {content}
+        </pre>
+      </OutputBlock>
+    ) : (
+      <JsonView value={content} viewStateKey={viewKey + ":result"} />
+    ))
+  const defaultResult =
+    resultBody &&
+    (disclosure?.resultOnly ? (
+      resultBody
+    ) : (
       <DetailSection label={t("conversation.tool.result")}>
-        {typeof content === "string" ? (
-          <OutputBlock copyValue={content} viewStateKey={viewKey + ":result"}>
-            <pre className="code-padding text-code-reading whitespace-pre">
-              {content}
-            </pre>
-          </OutputBlock>
-        ) : (
-          <JsonView value={content} viewStateKey={viewKey + ":result"} />
-        )}
+        {resultBody}
       </DetailSection>
     ))
+  const resultSection =
+    children == null ? (
+      defaultResult
+    ) : isUnknownToolOutcome(result) ? (
+      <>
+        {children}
+        {defaultResult}
+      </>
+    ) : (
+      children
+    )
   const error = result?.error
   const images = getToolResultImages(viewKey, result?.images)
   // 3. 文件工具共用等宽路径摘要；只有读到图片时加图片图标。
   const suffix = executor && <span className="color-muted">@{executor}</span>
   let fileNameWithSource = false
   let summaryInteractive = !!fileSource && name === "apply_patch"
+  const copyRoute =
+    name === "copy_file" ? getCopyFileRoute(value, sourceID, defaultID) : ""
   const parts = argumentSummary
     ? []
-    : getToolArgumentPreview(name, value, t, defaultID)
+    : copyRoute
+      ? [{ code: copyRoute }]
+      : getToolArgumentPreview(name, value, t, defaultID)
   let summary =
     argumentSummary ||
     (parts.length ? <SummaryParts parts={parts} /> : undefined)
+  const copying = name === "copy_file" && state === "running"
+  const copyProgress = copying && (
+    <FileCopyProgress callID={call.call_id} sync={sync} />
+  )
+  const copySize =
+    name === "copy_file" && state === "succeeded"
+      ? getNumberField(content, "bytes")
+      : undefined
   if (name === "read_file" || name === "edit_file" || name === "write_file") {
     const path = getStringField(value, "path")
     if (path) {
@@ -315,7 +366,7 @@ export function ToolCard({
     }
   }
   const hasDetails =
-    !!argumentSection ||
+    !!argumentsBody ||
     !!resultSection ||
     !!resultSummary ||
     !!target ||
@@ -323,68 +374,136 @@ export function ToolCard({
     !!result?.notice ||
     isDisconnected ||
     images.length > 0
+  const heading = (
+    <ItemHeader
+      icon={icons[name] ?? Wrench}
+      title={
+        <>
+          {getToolActionLabel(call.name, t, value)}
+          {!copyRoute && !fileNameWithSource && suffix}
+        </>
+      }
+      summary={summary}
+      summaryInteractive={summaryInteractive}
+      summaryTail={
+        copying
+          ? copyProgress
+          : copySize !== undefined && (
+              <span className="ms-2 shrink-0 whitespace-nowrap tabular-nums">
+                {formatByteSize(copySize, i18n.language)}
+              </span>
+            )
+      }
+      status={
+        <>
+          {state === "succeeded" && disclosure?.inDetailsDrawer && (
+            <CheckIcon
+              className="size-4 shrink-0 color-success"
+              role="img"
+              aria-label={t("conversation.turn.status.completed")}
+            />
+          )}
+          {copying ? (
+            <>
+              <FileCopyPending callID={call.call_id} sync={sync} />
+              {disclosure?.inDetailsDrawer && copyProgress}
+            </>
+          ) : (
+            state !== "succeeded" &&
+            labelKey && <ItemStatus state={state} label={t(labelKey)} />
+          )}
+        </>
+      }
+      tone={tone}
+      open={disclosure?.open}
+      onOpenChange={hasDetails ? disclosure?.onOpenChange : undefined}
+    />
+  )
+  const details = () => (
+    <>
+      {(isDisconnected || result?.notice) && (
+        <div className="flex min-w-0 flex-col gap-1">
+          {isDisconnected && (
+            <div className="flex items-center gap-2 text-ui color-warning">
+              <TriangleAlertIcon className="size-3.5 shrink-0" aria-hidden />
+              {t("conversation.tool.command.status.disconnected")}
+            </div>
+          )}
+          {result?.notice && (
+            <p className="text-caption wrap-anywhere color-muted">
+              {result.notice}
+            </p>
+          )}
+        </div>
+      )}
+      {resultSummary && (
+        <div className="min-w-0 text-ui color-muted">{resultSummary}</div>
+      )}
+      {target && (
+        <div className="flex min-w-0 items-center gap-2 text-table">
+          {target}
+        </div>
+      )}
+      {!disclosure?.inDetailsDrawer &&
+        !disclosure?.resultOnly &&
+        argumentsBody && (
+          <DetailSection label={t("conversation.tool.arguments")}>
+            {argumentsBody}
+          </DetailSection>
+        )}
+      {resultSection}
+      <ImagePreviewStrip images={images} />
+      {error && (
+        <p
+          className={cn(
+            "text-reading wrap-anywhere whitespace-pre-wrap",
+            state === "interrupted" ? "color-muted" : "color-destructive"
+          )}
+        >
+          {error.code ? `${error.code}: ${error.message}` : error.message}
+        </p>
+      )}
+      {disclosure?.inDetailsDrawer && argumentsBody && (
+        <Collapsible>
+          <DisclosureTrigger>
+            {t("conversation.tool.fullArguments")}
+          </DisclosureTrigger>
+          <CollapsibleContent className="process-disclosure-panel">
+            <div className="process-disclosure-content">{argumentsBody}</div>
+          </CollapsibleContent>
+        </Collapsible>
+      )}
+    </>
+  )
+  if (disclosure?.resultOnly)
+    return <div className="flex min-w-0 flex-col gap-2">{details()}</div>
+  if (disclosure?.inDetailsDrawer)
+    return (
+      <>
+        {heading}
+        <div className="flex min-w-0 flex-col gap-3 pb-3">
+          <ItemDisclosureContext value={undefined}>
+            {details()}
+          </ItemDisclosureContext>
+        </div>
+      </>
+    )
+  if (disclosure?.onOpenDetails)
+    return <div data-tool-state={state}>{heading}</div>
   return (
     <Collapsible
       open={hasDetails && (disclosure?.open ?? false)}
       onOpenChange={disclosure?.onOpenChange}
       data-tool-state={state}
     >
-      <ItemHeader
-        icon={icons[name] ?? Wrench}
-        title={
-          <>
-            {getToolActionLabel(call.name, t, value)}
-            {!fileNameWithSource && suffix}
-          </>
-        }
-        summary={summary}
-        summaryInteractive={summaryInteractive}
-        status={
-          state !== "succeeded" && labelKey ? (
-            <ItemStatus state={state} label={t(labelKey)} />
-          ) : undefined
-        }
-        tone={tone}
-        open={disclosure?.open}
-        onOpenChange={hasDetails ? disclosure?.onOpenChange : undefined}
-      />
+      {heading}
       <CollapsibleContent
         keepMounted
         className="process-disclosure-panel min-w-0"
       >
         {disclosure?.isChosen && (
           <div className="process-disclosure-content ml-2 flex min-w-0 flex-col gap-3 border-l py-2 pr-2 pl-6">
-            {(isDisconnected || result?.notice) && (
-              <div className="flex min-w-0 flex-col gap-1">
-                {isDisconnected && (
-                  <div className="flex items-center gap-2 text-ui color-warning">
-                    <TriangleAlertIcon className="size-3.5 shrink-0" aria-hidden />
-                    {t("conversation.tool.command.status.disconnected")}
-                  </div>
-                )}
-                {result?.notice && (
-                  <p className="text-caption wrap-anywhere color-muted">
-                    {result.notice}
-                  </p>
-                )}
-              </div>
-            )}
-            {resultSummary && (
-              <div className="min-w-0 text-ui color-muted">{resultSummary}</div>
-            )}
-            {target && (
-              <div className="flex min-w-0 items-center gap-2 text-table">
-                {target}
-              </div>
-            )}
-            {argumentSection}
-            {resultSection}
-            <ImagePreviewStrip images={images} />
-            {error && (
-              <p className="text-reading wrap-anywhere whitespace-pre-wrap color-destructive">
-                {error.code ? `${error.code}: ${error.message}` : error.message}
-              </p>
-            )}
+            {details()}
           </div>
         )}
       </CollapsibleContent>
@@ -392,21 +511,98 @@ export function ToolCard({
   )
 }
 
-// 参数原文：生成中按纯文本逐字显示，生成完还解析不了时就是模型写坏的原文
-function RawArguments({
-  text,
-  viewStateKey,
-}: {
-  text: string
-  viewStateKey: string
-}) {
+type FileCopyProgressProps = Pick<ToolRendererProps, "sync"> & {
+  callID: string
+}
+
+function getFileCopyBytes(progress?: AgentToolProgress) {
+  if (progress?.stream !== "file_copy") return
+  const copied = getNumberField(progress.content, "bytes")
+  const total = getNumberField(progress.content, "total")
+  if (copied !== undefined && total !== undefined && total > 0)
+    return { copied: Math.min(Math.max(0, copied), total), total }
+}
+
+// 只跟踪有没有收到进度，后续字节数变化不刷新运行标记。
+function FileCopyPending({ callID, sync }: FileCopyProgressProps) {
   const { t } = useTranslation()
+  const store = sync.$toolProgress
+  const subscribe = useCallback(
+    (notify: () => void) => listenKeys(store, [callID], notify),
+    [store, callID]
+  )
+  const hasProgress = () => !!getFileCopyBytes(store.get()[callID])
+  return useSyncExternalStore(subscribe, hasProgress, hasProgress) ? null : (
+    <ItemStatus state="running" label={t("conversation.tool.state.running")} />
+  )
+}
+
+// 只订阅本次复制的最新进度，不刷新卡片的其他部分。
+function FileCopyProgress({ callID, sync }: FileCopyProgressProps) {
+  const { i18n, t } = useTranslation()
+  const bytes = getFileCopyBytes(
+    useStore(sync.$toolProgress, { keys: [callID], deps: [sync, callID] })[
+      callID
+    ]
+  )
+  const total = bytes?.total ?? 0
+  const format = useMemo(() => {
+    const units = [
+      "byte",
+      "kilobyte",
+      "megabyte",
+      "gigabyte",
+      "terabyte",
+    ] as const
+    let index = 0
+    while (index < units.length - 1 && total >= 1024 ** (index + 1)) index++
+    const scale = 1024 ** index
+    const digits = total / scale >= 100 ? 0 : 1
+    const options = {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+    }
+    const number = new Intl.NumberFormat(i18n.language, options)
+    const size = new Intl.NumberFormat(i18n.language, {
+      ...options,
+      style: "unit",
+      unit: units[index],
+      unitDisplay: "short",
+    })
+    return { number, end: size.format(total / scale), scale }
+  }, [i18n.language, total])
+  if (!bytes) return null
+  const { copied } = bytes
+  const label = (value: number) =>
+    t("conversation.tool.copyFileProgress", {
+      copied: format.number.format(value / format.scale),
+      total: format.end,
+    })
+  const text = label(copied)
   return (
-    <DetailSection label={t("conversation.tool.arguments")}>
-      <OutputBlock copyValue={text} viewStateKey={viewStateKey}>
-        <pre className="code-padding text-code-reading">{text}</pre>
-      </OutputBlock>
-    </DetailSection>
+    <span
+      role="progressbar"
+      aria-label={t("conversation.tool.copyFileProgressLabel")}
+      aria-valuemin={0}
+      aria-valuemax={total}
+      aria-valuenow={copied}
+      aria-valuetext={text}
+      className="relative ms-2 inline-grid shrink-0 whitespace-nowrap tabular-nums"
+    >
+      <span aria-hidden="true" className="invisible col-start-1 row-start-1">
+        {label(total)}
+      </span>
+      <span className="col-start-1 row-start-1 text-end">{text}</span>
+      <span
+        aria-hidden="true"
+        className="absolute inset-x-0 -bottom-0.5 h-0.5 bg-border"
+      >
+        <span
+          className="block size-full origin-left bg-primary transition-transform rtl:origin-right"
+          style={{ transform: `scaleX(${copied / total})` }}
+        />
+      </span>
+    </span>
   )
 }
 

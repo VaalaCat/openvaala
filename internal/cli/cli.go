@@ -68,7 +68,7 @@ func NewCLI(opt *CLIOpt) *cobra.Command {
 		newCodexCommand(),
 		newReindexCommand(),
 		newPluginCommand(),
-		newSessionCommand(), newAgentCommand(), newExecutorCommand(), newExecCommand(), newTerminalCommand(), newSkillCommand(),
+		newSessionCommand(), newAgentCommand(), newExecutorCommand(), newExecCommand(), newCopyCommand(), newTerminalCommand(), newSkillCommand(),
 	)
 	// 4. 给各命令的位置参数校验错误添加用法提示。
 	addCLIArgsUsageHint(root)

@@ -18,6 +18,7 @@ openvaala session                  manage sessions
 openvaala agent                    list Agents and options
 openvaala executor                 list Executors and run tools
 openvaala exec                     run a command on an Executor
+openvaala cp                       copy one file between Executors
 openvaala terminal                 manage interactive terminals
 openvaala skill                    list, search and read skills
 openvaala mcp-bridge               relay stdio MCP for Agent processes (normally invoked by the Agent)
@@ -196,6 +197,14 @@ openvaala executor tool write_file '{"path":"notes.txt","content":"First line\n"
 ```
 
 The `write_file` example uses the `default` profile. Tool failures show `[code] message` and include any partial result.
+
+## cp
+
+```bash
+openvaala cp local:dist/setup.exe 'vaadesk:C:\Users\me\Downloads\'
+```
+
+Both paths need an `executor:` prefix; use `openvaala executor ls` to see names. A trailing separator or existing destination directory keeps the source filename. Pass `--overwrite` to replace an existing file. Connection flags and `--conversation` work as in `exec`. Relative paths start at each Executor's workspace; `--cwd` changes that starting directory on both. Press Ctrl+C to cancel.
 
 ## terminal
 

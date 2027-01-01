@@ -46,6 +46,7 @@ import {
   SpawnAgentTool,
   WaitAgentTool,
 } from "../components/conversation/tools/collaboration"
+import { ToolCard } from "../components/conversation/tool-call-view"
 import { DefaultTool } from "../components/conversation/tools/default"
 import {
   GetAgentOptionsTool,
@@ -86,6 +87,7 @@ import type {
   TurnID,
 } from "./api/protocol.gen"
 import {
+  getCodeModeToolPreview,
   getStringField,
   getToolArgumentPreview,
   normalizeToolName,
@@ -119,6 +121,9 @@ export const ItemDisclosureContext = createContext<
       isChosen: boolean
       onOpenChange: (open: boolean) => void
       onInspect?: () => void
+      onOpenDetails?: () => void
+      inDetailsDrawer?: boolean
+      resultOnly?: boolean
     }
   | undefined
 >(undefined)
@@ -222,12 +227,14 @@ const itemRenderers: Partial<Record<ItemKind, ItemRenderer>> = {
 // 每种工具的显示组件；新增工具在 tools/ 加一个文件并在这里登记一行
 const toolRenderers: Record<string, ToolRenderer> = {
   bash: BashTool,
+  code_exec: BashTool,
   read_command_output: ReadCommandOutputTool,
   write_stdin: WriteStdinTool,
   stop_command: StopCommandTool,
   list_commands: ListCommandsTool,
   apply_patch: ApplyPatchTool,
   read_file: ReadFileTool,
+  copy_file: ToolCard,
   spawn_agent: SpawnAgentTool,
   send_message: SendMessageTool,
   send_world_message: SendWorldMessageTool,
@@ -377,6 +384,10 @@ export function getProcessActionText(
     if (model && task.length) return [parts, task]
     return [[...parts, ...task]]
   }
+  if (name === "code_exec") {
+    const preview = getCodeModeToolPreview(call.arguments, t)
+    return [preview ? [...parts, { code: preview }] : parts]
+  }
   return [
     [
       ...parts,
@@ -385,18 +396,36 @@ export function getProcessActionText(
   ]
 }
 
+// 是否为服务端恢复时补写的结果未知记录？同 IsOutcomeUnknown。
+export function isUnknownToolOutcome(result: ToolResult | undefined) {
+  return (
+    !!result &&
+    !result.error &&
+    !result.executor &&
+    getStringField(result.content, "code") === "outcome_unknown" &&
+    getStringField(result.content, "message") ===
+      "执行结果未知，请先检查现场，不要直接重复原操作"
+  )
+}
+
 // 工具调用状态：命令退出结果、调用中断、工具错误、参数生成或执行中。
 export function getToolCallState(
-  call: ToolCall,
+  call: ToolCall | undefined,
   result: ToolResult | undefined,
   isStreaming: boolean,
   isTurnRunning: boolean,
   unpackedContent?: unknown
 ): ToolCallState {
+  if (result?.error?.code === "canceled" || isUnknownToolOutcome(result))
+    return "interrupted"
   // 1. 读取已结束命令的退出结果。
-  if (result?.content != null) {
+  if (call && result?.content != null) {
     const name = normalizeToolName(call.name)
-    if (["bash", "read_command_output", "stop_command"].includes(name)) {
+    if (
+      ["bash", "code_exec", "read_command_output", "stop_command"].includes(
+        name
+      )
+    ) {
       const command = parseCommandState(
         unpackedContent ?? unpackMCPToolContent(name, result.content)
       )
@@ -404,9 +433,9 @@ export function getToolCallState(
     }
   }
   // 2. 根据调用、工具结果和轮次状态判断其余情况。
-  if (call.status === "interrupted") return "interrupted"
+  if (call?.status === "interrupted") return "interrupted"
   if (result) return result.error ? "failed" : "succeeded"
-  if (!call.status && isStreaming) return "generating"
+  if (!call?.status && isStreaming) return "generating"
   return isTurnRunning ? "running" : "interrupted"
 }
 
@@ -781,7 +810,16 @@ export function getProcessFacts(
       continue
     }
     if (item.kind === "tool_result") {
-      hasFailures ||= !!item.tool_result?.error
+      if (item.tool_result) {
+        const state = getToolCallState(
+          undefined,
+          item.tool_result,
+          false,
+          false
+        )
+        hasFailures ||= state === "failed"
+        hasInterruptions ||= state === "interrupted"
+      }
       continue
     }
     const call = item.tool_call

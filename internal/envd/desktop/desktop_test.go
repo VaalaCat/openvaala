@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,10 +20,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/VaalaCat/go-desktop/backend/memory"
 	gddesktop "github.com/VaalaCat/go-desktop/desktop"
+	"github.com/VaalaCat/go-desktop/frame"
 	"github.com/VaalaCat/go-desktop/protocol/session"
 	"github.com/VaalaCat/go-desktop/transport/stdio"
 	"github.com/VaalaCat/openvaala/internal/desktopwire"
+	"github.com/stretchr/testify/require"
 )
 
 // TestDesktopCommand 检查真实命令的版本校验和缺软件错误。
@@ -291,4 +296,68 @@ func readDesktopFailure(t *testing.T, stderr string) desktopwire.DesktopError {
 		t.Fatalf("wanted one structured error, got %q", stderr)
 	}
 	return failure
+}
+
+func TestDesktopPipePreservesProtocolError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ack  uint64
+	}{
+		{"skipped_ack", 2},
+		{"stale_ack", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 20 {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				pixels, err := frame.New(16, 16, 0)
+				require.NoError(t, err)
+				source, err := memory.New(pixels)
+				require.NoError(t, err)
+				host, viewer := net.Pipe()
+				stop := context.AfterFunc(ctx, func() { viewer.Close() })
+				done := make(chan error, 1)
+				server := session.NewServer(source, session.ServerConfig{TrustedStream: true, AllowJPEG: true, Hybrid: &session.AdaptiveVideoPolicy{}})
+				go func() { done <- runDesktopPipe(ctx, server, host, host) }()
+				writer := &desktopwire.Writer{Out: viewer}
+				reader := &desktopwire.ControlReader{In: viewer}
+				// 1. 通过真实桌面管道协商使用可靠画面 ACK 的旧版预览格式。
+				var hello [60]byte
+				hello[0], hello[11] = 1, 48
+				copy(hello[12:], "GDS1")
+				binary.BigEndian.PutUint32(hello[16:], session.Version)
+				binary.BigEndian.PutUint64(hello[44:], uint64(session.FeatureHybridVisual|session.FeatureVisualRaster|session.FeatureRetainedExact)|1<<37)
+				binary.BigEndian.PutUint32(hello[52:], 256)
+				binary.BigEndian.PutUint32(hello[56:], 65536)
+				_, err = writer.Write(hello[:])
+				require.NoError(t, err)
+				_, err = io.ReadFull(reader, hello[:])
+				require.NoError(t, err)
+				var bind [28]byte
+				bind[0], bind[11] = 6, 16
+				_, err = writer.Write(bind[:])
+				require.NoError(t, err)
+				// 2. 同段尾部还留一个字节，让转发端在会话关闭时遇到 closed pipe。
+				var badACK [21]byte
+				badACK[0], badACK[11] = 7, 8
+				binary.BigEndian.PutUint64(badACK[12:], tc.ack)
+				_, err = writer.Write(badACK[:])
+				require.NoError(t, err)
+				select {
+				case err = <-done:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				require.ErrorIs(t, err, session.ErrProtocol)
+				require.ErrorContains(t, err, fmt.Sprintf("host.visual_ack expected=1 received=%d", tc.ack))
+				if stop() {
+					viewer.Close()
+				}
+				cancel()
+				source.Close()
+				if i := tc.ack; i == 2 {
+					t.Log(err)
+				}
+			}
+		})
+	}
 }

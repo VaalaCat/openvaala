@@ -195,7 +195,14 @@ func connectXDisplay(ctx context.Context, env map[string]string) (*xgb.Conn, err
 	if len(display) == 0 {
 		return nil, errors.New("no local X11 display")
 	}
-	conn, err := (&net.Dialer{Timeout: 500 * time.Millisecond}).DialContext(ctx, "unix", "/tmp/.X11-unix/X"+display[1])
+	dialCtx, cancelDial := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancelDial()
+	dialer := &net.Dialer{}
+	socket := "/tmp/.X11-unix/X" + display[1]
+	conn, err := dialer.DialContext(dialCtx, "unix", "@"+socket)
+	if err != nil {
+		conn, err = dialer.DialContext(dialCtx, "unix", socket)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -37,6 +37,7 @@ max_steps: 50                        # optional; default: 0 (no limit)
 - `model` — the model to use: `provider` is a provider id from `models/`, `model` is a model id in that provider (default `default`). When omitted, the agent uses `models.default_model`; see [Choosing a model](models.md#choosing-a-model).
 - `compact_model` — the model that summarizes the conversation when the context fills up. Defaults to `model`. Its context window must not be smaller than the main model's. A cheaper model with a large window works well here.
 - `tools` — the file and command tools the agent may use. Omit it for all of them. See [Limit the tools an agent can use](tools.md#limit-the-tools-an-agent-can-use).
+- `code_mode` — enables [Code Mode](../guides/conversations.md#code-mode) for this native agent. Defaults to `true`. Set `code_mode: false` to turn it off. This setting does not apply to external agents.
 - `skills` — the skills the agent may use, by name (plugin skills as `<plugin>:<skill>`). Omit it for all skills.
 - `mcp_servers` — the MCP server ids the agent may use. Omit it for all servers, including those your editor provides; write `[]` for none. Every id must exist in `mcp_servers/` or a plugin (disabled servers count).
 - `max_steps` — the most model calls one turn may make. Default `0` means no limit; it must not be negative. On the last allowed call the agent can no longer use tools and the model summarizes what is done and what remains. The turn then ends normally, and when you tell the agent to continue, it starts a new turn.

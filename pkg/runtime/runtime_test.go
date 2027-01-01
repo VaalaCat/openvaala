@@ -1494,7 +1494,7 @@ func TestRuntimeSessionDetails(t *testing.T) {
 					details.Model.Ref != testModelRef || details.CompactModel.Ref != testModelRef {
 					t.Fatalf("details = %+v", details)
 				}
-				if !slices.Contains(details.Tools, "spawn_agent") {
+				if !slices.ContainsFunc(details.Tools, func(tool defs.ToolDefinition) bool { return tool.Name == "spawn_agent" }) {
 					t.Fatalf("Tools = %v, want the collaboration tools", details.Tools)
 				}
 			},
@@ -6136,7 +6136,7 @@ func TestRuntimeEphemeralFork(t *testing.T) {
 					ConversationID: forked.ID,
 					SessionID:      forked.RootSessionID,
 				})
-				if err != nil || len(details.Executors) == 0 || !slices.Contains(details.Tools, "bash") {
+				if err != nil || len(details.Executors) == 0 || !slices.ContainsFunc(details.Tools, func(tool defs.ToolDefinition) bool { return tool.Name == "bash" }) {
 					t.Fatalf("fork details executors = %+v, tools = %v, %v; want the Executor tools", details.Executors, details.Tools, err)
 				}
 
@@ -6205,7 +6205,7 @@ func TestRuntimeEphemeralFork(t *testing.T) {
 					ConversationID: forked.ID,
 					SessionID:      forked.RootSessionID,
 				})
-				if err != nil || !slices.Contains(details.Tools, "bash") {
+				if err != nil || !slices.ContainsFunc(details.Tools, func(tool defs.ToolDefinition) bool { return tool.Name == "bash" }) {
 					t.Fatalf("fork tools = %v, %v; want the Executor tools", details.Tools, err)
 				}
 				h.submit(t, forked.ID, "新问题", "")

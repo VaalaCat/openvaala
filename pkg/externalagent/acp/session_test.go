@@ -584,15 +584,18 @@ func TestACPToolCallNotifications(t *testing.T) {
 	const imageBlock = `{"type":"content","content":{"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}}`
 	const rawImageBlock = `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}`
 	const dataURL = "data:image/png;base64,iVBORw0KGgo="
+	const commandWithTerminal = `{"title":"sleep 2","kind":"execute","status":"in_progress","rawInput":{"command":"sleep 2"},"content":[{"type":"terminal","terminalId":"exec-1"}]}`
 	for _, tt := range []struct {
 		name                string
 		start, update, done string
+		beforeUpdate        string
 		startedName         string
 		startedArguments    string
 		toolName, arguments string
 		result              string
 		images              []defs.ImageContent
 		failed              bool
+		publishAfter        string
 	}{
 		{
 			name:             "Antigravity OpenVaala input is unwrapped on start and update",
@@ -604,6 +607,7 @@ func TestACPToolCallNotifications(t *testing.T) {
 			toolName:         "send_message",
 			arguments:        `{"message":"done","mode":"steer","session_id":"target"}`,
 			result:           `{"status":"accepted"}`,
+			publishAfter:     "update",
 		},
 		{
 			name:        "OpenVaala send by Claude title",
@@ -615,14 +619,15 @@ func TestACPToolCallNotifications(t *testing.T) {
 			result:      `[{"text":"{\"status\":\"accepted\"}","type":"text"}]`,
 		},
 		{
-			name:        "OpenVaala spawn by name in metadata",
-			start:       `{"title":"Create worker","kind":"other","_meta":{"claudeCode":{"toolName":"mcp__openvaala__spawn_agent"}}}`,
-			update:      `{"rawInput":{"agent_name":"worker","message":"investigate","task_name":"lookup"}}`,
-			done:        `{"status":"completed","rawOutput":{"session_id":"worker-session"}}`,
-			startedName: "spawn_agent",
-			toolName:    "spawn_agent",
-			arguments:   `{"agent_name":"worker","message":"investigate","task_name":"lookup"}`,
-			result:      `{"session_id":"worker-session"}`,
+			name:         "OpenVaala spawn by name in metadata",
+			start:        `{"title":"Create worker","kind":"other","_meta":{"claudeCode":{"toolName":"mcp__openvaala__spawn_agent"}}}`,
+			update:       `{"rawInput":{"agent_name":"worker","message":"investigate","task_name":"lookup"}}`,
+			done:         `{"status":"completed","rawOutput":{"session_id":"worker-session"}}`,
+			startedName:  "spawn_agent",
+			toolName:     "spawn_agent",
+			arguments:    `{"agent_name":"worker","message":"investigate","task_name":"lookup"}`,
+			result:       `{"session_id":"worker-session"}`,
+			publishAfter: "update",
 		},
 		{
 			name:        "OpenVaala wait by prefixed name",
@@ -652,14 +657,77 @@ func TestACPToolCallNotifications(t *testing.T) {
 			result:      `{"content":"1: hello","eof":true}`,
 		},
 		{
-			name:        "Claude Read parameters arrive in an update",
-			start:       `{"title":"Read File","kind":"read","rawInput":{}}`,
-			update:      `{"title":"Read notes.txt (2 - 3)","rawInput":{"file_path":"notes.txt","offset":2,"limit":2}}`,
-			done:        `{"status":"completed","rawOutput":"     2\tone\n     3\ttwo"}`,
-			startedName: "Read File",
-			toolName:    "read_file",
-			arguments:   `{"limit":2,"offset":2,"path":"notes.txt"}`,
-			result:      `{"content":"2: one\n3: two","path":"notes.txt"}`,
+			name:         "Claude Read parameters arrive in an update",
+			start:        `{"title":"Read File","kind":"read","status":"pending","_meta":{"claudeCode":{"toolName":"Read"}}}`,
+			update:       `{"title":"Read notes.txt (2 - 3)","rawInput":{"file_path":"notes.txt","offset":2,"limit":2}}`,
+			done:         `{"status":"completed","rawOutput":"     2\tone\n     3\ttwo"}`,
+			startedName:  "Read File",
+			toolName:     "read_file",
+			arguments:    `{"limit":2,"offset":2,"path":"notes.txt"}`,
+			result:       `{"content":"2: one\n3: two","path":"notes.txt"}`,
+			publishAfter: "update",
+		},
+		{
+			name:         "Claude in_progress without parameters does not publish the call",
+			start:        `{"title":"Bash","kind":"execute","status":"pending","_meta":{"claudeCode":{"toolName":"Bash"}}}`,
+			beforeUpdate: `{"status":"in_progress"}`,
+			update:       `{"rawInput":{"command":"sleep 8"}}`,
+			done:         `{"status":"completed","rawOutput":"done"}`,
+			startedName:  "Bash",
+			toolName:     "bash",
+			arguments:    `{"command":"sleep 8"}`,
+			result:       `{"output":"done","status":"exited"}`,
+			publishAfter: "update",
+		},
+		{
+			name: "Claude non-streaming empty arguments", start: `{"title":"Check","status":"pending","rawInput":{},"_meta":{"claudeCode":{"toolName":"Check"}}}`,
+			done: `{"status":"completed","rawOutput":"done"}`, startedName: "Check", toolName: "Check", arguments: `{}`, result: `"done"`, publishAfter: "start",
+		},
+		{
+			name: "Claude failed read keeps its card", start: `{"title":"Read missing.txt","status":"pending","rawInput":{"file_path":"missing.txt"},"_meta":{"claudeCode":{"toolName":"Read"}}}`,
+			done: `{"title":"Missing file","status":"failed","rawOutput":"ENOENT"}`, startedName: "read_file", toolName: "read_file", arguments: `{"path":"missing.txt"}`, result: `"ENOENT"`, failed: true, publishAfter: "start",
+		},
+		{
+			name: "Codex command", start: `{"title":"sleep 8","kind":"execute","status":"in_progress","rawInput":{"command":"sleep 8"}}`,
+			done: `{"status":"completed","rawOutput":{"message":"finished"}}`, startedName: "bash", toolName: "bash", arguments: `{"command":"sleep 8"}`, result: `{"output":"{\"message\":\"finished\"}","status":"exited"}`, publishAfter: "start",
+		},
+		{
+			name: "command result skips terminal reference on success", start: commandWithTerminal,
+			done: `{"status":"completed"}`, startedName: "bash", toolName: "bash", arguments: `{"command":"sleep 2"}`, result: `{"output":"","status":"exited"}`, publishAfter: "start",
+		},
+		{
+			name: "command result skips terminal reference on failure", start: commandWithTerminal,
+			done: `{"status":"failed"}`, startedName: "bash", toolName: "bash", arguments: `{"command":"sleep 2"}`, result: `{"output":"","status":"failed"}`, publishAfter: "start", failed: true,
+		},
+		{
+			name: "command result keeps text next to terminal reference", start: commandWithTerminal,
+			done:        `{"status":"completed","content":[{"type":"terminal","terminalId":"exec-1"},{"type":"content","content":{"type":"text","text":"hello"}}]}`,
+			startedName: "bash", toolName: "bash", arguments: `{"command":"sleep 2"}`, result: `{"output":"hello","status":"exited"}`, publishAfter: "start",
+		},
+		{
+			name: "command result keeps raw output with terminal reference", start: commandWithTerminal,
+			done: `{"status":"completed","rawOutput":{"message":"hello"}}`, startedName: "bash", toolName: "bash", arguments: `{"command":"sleep 2"}`, result: `{"output":"{\"message\":\"hello\"}","status":"exited"}`, publishAfter: "start",
+		},
+		{
+			name: "command collects terminal output chunks", start: commandWithTerminal,
+			update:      `{"_meta":{"terminal_output":{"data":"first\r\n"}}}`,
+			done:        `{"status":"completed","_meta":{"terminal_output_delta":{"data":"second"}}}`,
+			startedName: "bash", toolName: "bash", arguments: `{"command":"sleep 2"}`, result: `{"output":"first\r\nsecond","status":"exited"}`, publishAfter: "start",
+		},
+		{
+			name: "command prefers raw output to terminal chunks", start: commandWithTerminal,
+			update:      `{"_meta":{"terminal_output_delta":{"data":"partial"}}}`,
+			done:        `{"status":"completed","rawOutput":"original","_meta":{"terminal_output":{"data":"partial"}}}`,
+			startedName: "bash", toolName: "bash", arguments: `{"command":"sleep 2"}`, result: `{"output":"original","status":"exited"}`, publishAfter: "start",
+		},
+		{
+			name: "Codex collaboration reports no result body", start: `{"title":"wait","status":"in_progress","rawInput":{"agentsStates":{},"receiverThreadIds":[]}}`,
+			done:        `{"status":"completed"}`,
+			startedName: "wait", toolName: "wait", arguments: `{"agentsStates":{},"receiverThreadIds":[]}`, result: `null`, publishAfter: "start",
+		},
+		{
+			name: "terminal only", done: `{"title":"Tool","status":"completed","rawInput":{},"rawOutput":"done"}`,
+			startedName: "Tool", toolName: "Tool", arguments: `{}`, result: `"done"`,
 		},
 		{
 			name:        "Claude Read stores one image even when raw output repeats it",
@@ -672,33 +740,36 @@ func TestACPToolCallNotifications(t *testing.T) {
 			images:      []defs.ImageContent{{DataURL: dataURL, Alt: "icon.png"}},
 		},
 		{
-			name:        "Claude Edit uses metadata and preserves the raw edit parameters",
-			start:       `{"title":"Edit notes.txt","kind":"edit","rawInput":{"file_path":"notes.txt","old_string":"before","new_string":"after"},"_meta":{"claudeCode":{"toolName":"Edit"}}}`,
-			done:        `{"status":"completed","rawOutput":"Updated notes.txt"}`,
-			startedName: "edit_file",
-			toolName:    "edit_file",
-			arguments:   `{"new_string":"after","old_string":"before","path":"notes.txt"}`,
-			result:      `"Updated notes.txt"`,
+			name:         "Claude Edit uses metadata and preserves the raw edit parameters",
+			start:        `{"title":"Edit notes.txt","kind":"edit","rawInput":{"file_path":"notes.txt","old_string":"before","new_string":"after"},"_meta":{"claudeCode":{"toolName":"Edit"}}}`,
+			done:         `{"status":"completed","rawOutput":"Updated notes.txt"}`,
+			startedName:  "edit_file",
+			toolName:     "edit_file",
+			arguments:    `{"new_string":"after","old_string":"before","path":"notes.txt"}`,
+			result:       `"Updated notes.txt"`,
+			publishAfter: "start",
 		},
 		{
-			name:        "Claude Write starts without a path",
-			start:       `{"title":"Preparing file…","kind":"edit","rawInput":{},"_meta":{"claudeCode":{"toolName":"Write"}}}`,
-			update:      `{"title":"Write draft.txt","rawInput":{"path":"draft.txt","content":"draft"}}`,
-			done:        `{"status":"failed","content":[{"type":"content","content":{"type":"text","text":"Permission denied: fixture"}}]}`,
-			startedName: "write_file",
-			toolName:    "write_file",
-			arguments:   `{"content":"draft","path":"draft.txt"}`,
-			result:      `[{"content":{"text":"Permission denied: fixture","type":"text"},"type":"content"}]`,
-			failed:      true,
+			name:         "Claude Write starts without a path",
+			start:        `{"title":"Preparing file…","kind":"edit","_meta":{"claudeCode":{"toolName":"Write"}}}`,
+			update:       `{"title":"Write draft.txt","rawInput":{"path":"draft.txt","content":"draft"}}`,
+			done:         `{"status":"failed","content":[{"type":"content","content":{"type":"text","text":"Permission denied: fixture"}}]}`,
+			startedName:  "write_file",
+			toolName:     "write_file",
+			arguments:    `{"content":"draft","path":"draft.txt"}`,
+			result:       `[{"content":{"text":"Permission denied: fixture","type":"text"},"type":"content"}]`,
+			failed:       true,
+			publishAfter: "update",
 		},
 		{
-			name:        "Claude MultiEdit preserves the list of changes",
-			start:       `{"title":"MultiEdit notes.txt","kind":"edit","rawInput":{"file_path":"notes.txt","edits":[{"old_string":"before","new_string":"after"}]},"_meta":{"claudeCode":{"toolName":"MultiEdit"}}}`,
-			done:        `{"status":"completed","rawOutput":"Updated notes.txt"}`,
-			startedName: "edit_file",
-			toolName:    "edit_file",
-			arguments:   `{"edits":[{"new_string":"after","old_string":"before"}],"path":"notes.txt"}`,
-			result:      `"Updated notes.txt"`,
+			name:         "Claude MultiEdit preserves the list of changes",
+			start:        `{"title":"MultiEdit notes.txt","kind":"edit","rawInput":{"file_path":"notes.txt","edits":[{"old_string":"before","new_string":"after"}]},"_meta":{"claudeCode":{"toolName":"MultiEdit"}}}`,
+			done:         `{"status":"completed","rawOutput":"Updated notes.txt"}`,
+			startedName:  "edit_file",
+			toolName:     "edit_file",
+			arguments:    `{"edits":[{"new_string":"after","old_string":"before"}],"path":"notes.txt"}`,
+			result:       `"Updated notes.txt"`,
+			publishAfter: "start",
 		},
 		{
 			name:        "Edit kind and English title do not imply a Claude tool",
@@ -740,41 +811,45 @@ func TestACPToolCallNotifications(t *testing.T) {
 			result:      `{"output":"/workspace","status":"exited"}`,
 		},
 		{
-			name:        "Claude Bash failure keeps output without guessing exit code",
-			start:       `{"title":"false","kind":"execute","rawInput":{"command":"false"},"_meta":{"claudeCode":{"toolName":"Bash"}}}`,
-			done:        `{"status":"failed","rawOutput":"command failed"}`,
-			startedName: "bash",
-			toolName:    "bash",
-			arguments:   `{"command":"false"}`,
-			result:      `{"output":"command failed","status":"failed"}`,
-			failed:      true,
+			name:         "Claude Bash failure keeps output without guessing exit code",
+			start:        `{"title":"false","kind":"execute","rawInput":{"command":"false"},"_meta":{"claudeCode":{"toolName":"Bash"}}}`,
+			done:         `{"status":"failed","rawOutput":"command failed"}`,
+			startedName:  "bash",
+			toolName:     "bash",
+			arguments:    `{"command":"false"}`,
+			result:       `{"output":"command failed","status":"failed"}`,
+			failed:       true,
+			publishAfter: "start",
 		},
 		{
-			name:        "Claude Glob keeps the shared search parameters",
-			start:       `{"title":"Find Markdown","kind":"search","rawInput":{"path":"docs","pattern":"*.md"},"_meta":{"claudeCode":{"toolName":"Glob"}}}`,
-			done:        `{"status":"completed","rawOutput":"docs/start.md"}`,
-			startedName: "glob",
-			toolName:    "glob",
-			arguments:   `{"path":"docs","pattern":"*.md"}`,
-			result:      `"docs/start.md"`,
+			name:         "Claude Glob keeps the shared search parameters",
+			start:        `{"title":"Find Markdown","kind":"search","rawInput":{"path":"docs","pattern":"*.md"},"_meta":{"claudeCode":{"toolName":"Glob"}}}`,
+			done:         `{"status":"completed","rawOutput":"docs/start.md"}`,
+			startedName:  "glob",
+			toolName:     "glob",
+			arguments:    `{"path":"docs","pattern":"*.md"}`,
+			result:       `"docs/start.md"`,
+			publishAfter: "start",
 		},
 		{
-			name:        "Claude Grep keeps the readable title and original result",
-			start:       `{"title":"grep -c example","kind":"search","rawInput":{"pattern":"example","output_mode":"count"},"_meta":{"claudeCode":{"toolName":"Grep"}}}`,
-			done:        `{"status":"completed","rawOutput":"notes.txt:2"}`,
-			startedName: "grep -c example",
-			toolName:    "grep -c example",
-			arguments:   `{"output_mode":"count","pattern":"example"}`,
-			result:      `"notes.txt:2"`,
+			name:         "Claude Grep keeps the readable title and original result",
+			start:        `{"title":"grep -c example","kind":"search","rawInput":{"pattern":"example","output_mode":"count"},"_meta":{"claudeCode":{"toolName":"Grep"}}}`,
+			done:         `{"status":"completed","rawOutput":"notes.txt:2"}`,
+			startedName:  "grep -c example",
+			toolName:     "grep -c example",
+			arguments:    `{"output_mode":"count","pattern":"example"}`,
+			result:       `"notes.txt:2"`,
+			publishAfter: "start",
 		},
 		{
-			name:        "Claude PowerShell is not Bash",
-			start:       `{"title":"Get-Location","kind":"execute","rawInput":{"command":"Get-Location"},"_meta":{"claudeCode":{"toolName":"PowerShell"}}}`,
-			done:        `{"status":"completed","rawOutput":"C:\\workspace"}`,
-			startedName: "Get-Location",
-			toolName:    "Get-Location",
-			arguments:   `{"command":"Get-Location"}`,
-			result:      `"C:\\workspace"`,
+			name:         "Claude PowerShell is not Bash",
+			start:        `{"title":"Get-Location","kind":"execute","rawInput":{"command":"Get-Location"},"_meta":{"claudeCode":{"toolName":"PowerShell"}}}`,
+			done:         `{"status":"completed","rawOutput":"C:\\workspace"}`,
+			startedName:  "Get-Location",
+			toolName:     "Get-Location",
+			arguments:    `{"command":"Get-Location"}`,
+			result:       `"C:\\workspace"`,
+			publishAfter: "start",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -791,9 +866,31 @@ func TestACPToolCallNotifications(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			send("tool_call", tt.start)
+			if tt.start != "" {
+				send("tool_call", tt.start)
+				want := 1
+				if tt.publishAfter == "start" {
+					want++
+				}
+				if len(events) != want {
+					t.Fatalf("after start got %d events, want %d", len(events), want)
+				}
+			}
+			if tt.beforeUpdate != "" {
+				send("tool_call_update", tt.beforeUpdate)
+				if len(events) != 1 {
+					t.Fatalf("before parameters got %d events, want only the started call", len(events))
+				}
+			}
 			if tt.update != "" {
 				send("tool_call_update", tt.update)
+				want := 1
+				if tt.publishAfter != "" {
+					want++
+				}
+				if len(events) != want {
+					t.Fatalf("after update got %d events, want %d", len(events), want)
+				}
 			}
 			send("tool_call_update", tt.done)
 
@@ -823,6 +920,100 @@ func TestACPToolCallNotifications(t *testing.T) {
 				return got != nil && *got == want
 			}) {
 				t.Fatalf("tool result images = %+v, want %+v", got.Images, tt.images)
+			}
+		})
+	}
+}
+
+func TestACPReplayToolResults(t *testing.T) {
+	const call = `{"sessionUpdate":"tool_call","toolCallId":"first","kind":"execute","title":"echo hello","rawInput":{"command":"echo hello"},"status":"`
+	const nextTool = `{"sessionUpdate":"tool_call","toolCallId":"next","title":"Other","status":"pending"}`
+	const nextText = `{"sessionUpdate":"agent_message_chunk","messageId":"reply","content":{"type":"text","text":"done"}}`
+	const lateOutput = `{"sessionUpdate":"tool_call_update","toolCallId":"first","_meta":{"terminal_output":{"data":"hello\n"}}}`
+	for _, tt := range []struct {
+		name    string
+		updates []string
+		result  string
+		failed  bool
+		last    defs.ItemKind
+		load    bool
+	}{
+		{"late output", []string{call + `completed"}`, lateOutput}, `{"output":"hello\n","status":"exited"}`, false, "", false},
+		{"late failure", []string{call + `failed"}`, `{"sessionUpdate":"tool_call_update","toolCallId":"first","rawOutput":"missing"}`}, `{"output":"missing","status":"failed"}`, true, "", false},
+		{"then another tool", []string{call + `completed"}`, nextTool}, `{"output":"","status":"exited"}`, false, defs.ItemToolCall, false},
+		{"then message", []string{call + `completed"}`, nextText}, `{"output":"","status":"exited"}`, false, defs.ItemMessage, false},
+		{"at end of replay", []string{call + `completed","rawOutput":"hello\n"}`}, `{"output":"hello\n","status":"exited"}`, false, "", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var beforeReady []externalagent.ExternalSessionEvent
+			if tt.load {
+				f := setup(t)
+				const peer = `while IFS= read -r request; do
+	case "$request" in
+		*'"initialize"'*) result='{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"authMethods":[]}' ;;
+		*'"session/load"'*)
+			printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"old","update":%s}}\n' "$1"
+			result='{}' ;;
+		*) continue ;;
+	esac
+	id=${request#*'"id":'}
+	id=${id%%[,\}]*}
+	printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done`
+				provider := NewACPAgentProvider(defs.ACPCommand{Command: "sh", Args: []string{"-c", peer, "replay-fixture", tt.updates[0]}})
+				l := open(t, provider, externalagent.ExternalSessionOpenRequest{
+					Workspace: f.ws, Binding: &defs.ExternalSession{Cwd: f.dir, SessionID: "old", ExecutorID: "test"},
+				})
+				for {
+					e := event[externalagent.ExternalSessionEvent](t, l)
+					if _, ready := e.(*externalagent.ExternalSessionReadyEvent); ready {
+						break
+					}
+					beforeReady = append(beforeReady, e)
+				}
+			} else {
+				events := make(chan externalagent.ExternalSessionEvent, 10)
+				s := &acpAgentSession{ctx: t.Context(), events: events, replaying: true}
+				for _, update := range tt.updates {
+					var n sdk.SessionNotification
+					if err := json.Unmarshal([]byte(`{"sessionId":"old","update":`+update+`}`), &n); err != nil {
+						t.Fatal(err)
+					}
+					if err := s.SessionUpdate(t.Context(), n); err != nil {
+						t.Fatal(err)
+					}
+				}
+				s.flushChunk(defs.ReasoningCompleted)
+				close(events)
+				for e := range events {
+					beforeReady = append(beforeReady, e)
+				}
+			}
+			var saved []*agent.AgentEvent
+			for _, stream := range beforeReady {
+				if e := stream.(*externalagent.ExternalAgentStreamEvent).Event; e.Item != nil &&
+					(e.Type == agent.AgentEventItemCompleted || e.Item.ToolCall != nil && e.Item.ToolCall.CallID == "next") {
+					saved = append(saved, e)
+				}
+			}
+			want := 2
+			if tt.last != "" {
+				want++
+			}
+			if len(saved) != want || saved[0].Item.ToolCall == nil || saved[1].Item.ToolResult == nil {
+				t.Fatalf("got %d call/result/following events, want %d in order", len(saved), want)
+			}
+			for i, e := range saved {
+				if e.ItemIndex != i {
+					t.Fatalf("event %d ItemIndex = %d", i, e.ItemIndex)
+				}
+			}
+			result := saved[1].Item.ToolResult
+			if result.CallID != saved[0].Item.ToolCall.CallID || string(result.Content) != tt.result || (result.Error != nil) != tt.failed {
+				t.Fatalf("result: %s (error: %v), want %s (failed=%t)", result.Content, result.Error, tt.result, tt.failed)
+			}
+			if want == 3 && saved[2].Item.Kind != tt.last {
+				t.Fatalf("third item kind %s, want %s", saved[2].Item.Kind, tt.last)
 			}
 		})
 	}

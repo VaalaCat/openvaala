@@ -11,7 +11,9 @@ import (
 	"github.com/VaalaCat/openvaala/internal/desktophost"
 	"github.com/VaalaCat/openvaala/internal/desktopwire"
 	"github.com/VaalaCat/openvaala/internal/envdlink"
+	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // runDesktop 启动自身的桌面采集进程，分开发送清晰画面和小图。
@@ -26,6 +28,8 @@ func (s *envdSession) runDesktop(ctx context.Context, req *envdlink.Request) (*e
 	if err := json.Unmarshal(req.Params, &params); err != nil || params.DesktopID == "" {
 		return nil, errors.New("invalid envd desktop request")
 	}
+	ctx = telemetry.ContextWithAttrs(ctx, attribute.String("envd_desktop_id", params.DesktopID))
+	telemetry.GetLogger(ctx).Debug("desktop start request received")
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(stream.GetResetContext(), cancel)
 	defer stop()

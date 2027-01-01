@@ -68,12 +68,37 @@ edits 按顺序在内存中依次应用，全部校验通过后一次性写盘�
 若某项报未找到或命中多处，先用 read_file 核对最新内容再补充上下文重试。`
 	WriteFileDescription = `在工作目录内新建普通文件，或整文件覆写已有普通文件；缺失的父目录会自动创建。
 修改已有文件的局部内容优先用 edit_file，不要整文件重写；覆写已有文件前先用 read_file 确认内容。`
+	CopyFileDescription = "在本机、SSH 或反向 envd Executor 之间复制一个普通文件，支持二进制文件，内容不进入对话。" +
+		"用 source_executor 指定来源；由工具的 executor 选择目标。目标必须在目标工作区内，缺失的父目录会自动创建。" +
+		"默认不覆盖已有文件；要复制目录请先打包。此调用等待复制完成，中断本轮可取消。"
 	GlobDescription = "按通配符列出工作区里的文件路径，不读文件内容：pattern 相对 path，例如 **/*.go、src/**/test_*.py；path 省略时从工作区根目录开始。" +
 		"跳过 .git 和以 . 开头的文件、目录；在 git 仓库里还跳过 .gitignore 忽略的文件。结果按路径排序，最多 limit 条（默认 100，最多 1000），超出时 truncated 为 true。"
 	GrepDescription = "用正则逐行搜索文件内容，返回 path、line（从 1 开始）和这一行的文本（超过 500 个字符截断）。" +
 		"pattern 只用 rg 和 POSIX 扩展正则共有的写法：\\d、\\w、\\s 和它们的大写会自动换成等价的字符类；不支持 (?i) 这类内联标记，忽略大小写用 ignore_case。" +
 		"glob 只搜路径匹配的文件，例如 *.go。跳过二进制文件，其余跳过规则同 glob。结果按路径和行号排序，最多 limit 条（默认 100，最多 1000）。"
 )
+
+// FormatCodeExecDescription 生成 code_exec 的说明，附上本轮配置的 MCP server。
+func FormatCodeExecDescription(serverIDs []string) string {
+	// 1. 写入脚本用法及配置的 MCP server 名单。
+	description := `执行一段 JavaScript，在脚本里组合调用多个工具，只有输出会返回给你。
+适合连续调多个工具、过滤大量结果、使用 MCP 工具。只调一次内置工具时，直接调用那个工具。
+
+用 tools 查找和调用工具，参数与直接调用相同：
+- await tools.search("关键词")：查找工具，返回名称、描述和参数定义
+- await tools.<工具名>({…})：调用工具，失败会抛异常；互不依赖的调用用 Promise.all
+- 用 return 或 console.log 输出结果
+
+MCP 工具不在你的工具列表里，第一次使用前先 search。查不到时，可能是 server 还没连上，用 list_executors 查看状态。`
+	if len(serverIDs) > 0 {
+		description += "\n已配置的 MCP server：" + strings.Join(serverIDs, "、")
+	}
+	return description + `
+
+脚本里没有文件和网络接口，读写文件、执行命令都通过 tools。read_file 的正文带行号，要原文用 tools.bash 执行 cat。
+中间结果可以写到 openvaala 环境的 /workspace，对话关闭后会清空。
+在 openvaala 环境的 bash 里可以用命令做同样的事：tools search 关键词、tools <工具名> '<JSON>'。`
+}
 
 // FormatSpawnAgentDescription 生成 spawn_agent 的说明，附上可选的 Agent 和模型列表。
 func FormatSpawnAgentDescription(agents []AgentEntry, models []*defs.ModelDefinition) string {

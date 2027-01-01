@@ -14,6 +14,7 @@ import (
 	"github.com/VaalaCat/mygo/ui"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/executor/tools"
 )
 
@@ -51,6 +52,18 @@ func (d *Desktop) toolView(tab *sessionTab, call *defs.ToolCall, result *defs.To
 func (d *Desktop) toolCard(tab *sessionTab, name, key string, read func() toolCallRow) {
 	// 1. 标题和摘要直接订阅调用，详情只在展开后读取。
 	t := kit.GetTheme()
+	inDetailsSheet := ui.Untrack(read).view.processDetailsSheet
+	readerHeight := float32(320)
+	if inDetailsSheet {
+		readerHeight = kit.ActivityDetailsReaderHeight()
+	}
+	outputView := func(title, copyLabel, text string, embedded bool) {
+		kit.ANSIOutput(text, kit.ANSIOutputOpt{Title: title, CopyLabel: copyLabel, Plain: true, Embedded: embedded, MaxHeight: readerHeight, TitleUI: inDetailsSheet, TabSize: 8})
+	}
+	commandField, commandTitle, copyCommand := "command", "run.command", "copy.command"
+	if name == executor.CodeExecToolName {
+		commandField, commandTitle, copyCommand = "code", "tool.script", "tool.copy.script"
+	}
 	root := ui.Column().Key(key).Style(style.MinWidth(0))
 	readArguments := func() string {
 		view := read().view
@@ -75,32 +88,70 @@ func (d *Desktop) toolCard(tab *sessionTab, name, key string, read func() toolCa
 		return d.getToolAction(tab, row.view.Item.ToolCall, false)
 	}
 	// 2. 路径与展开按钮并列，详情与标题共用同一批文件位置。
-	getPaths := func(row toolCallRow) ([]defs.FileLocation, func(int, bool)) {
-		filePaths, requestedExecutor := getToolFilePaths(name, row.view.Item.ToolCall.Arguments, row.result)
-		paths := make([]defs.FileLocation, len(filePaths))
-		for i, file := range filePaths {
-			if file.openable {
-				paths[i] = tab.getToolFileLocation(row.view.Item.TurnID, name, requestedExecutor, row.result, file.path)
-			}
-		}
-		return paths, func(i int, short bool) {
-			f, loc := filePaths[i], paths[i]
-			label := f.path
-			if short {
-				label = shortToolPath(label)
-			}
-			if loc.Path == "" {
-				t.TextRole(ui.Text(label).Style(style.SingleLine(true), style.Shrink(1), style.MinWidth(0)), kit.TextCode).Style(style.TextColor(t.Colors.TextSecondary))
-				return
-			}
-			link := kit.LinkWithSuffix(label, tab.workspace.executorSuffix(loc.ExecutorID), kit.TextCode).Style(style.AlignSelf(style.Start), style.Shrink(1), style.MinWidth(0), style.Cursor(style.CursorPointer)).Label(f.path)
-			link.OnClick(func() {
-				pane, _ := tab.workspace.getSessionPane(tab.sessionID)
-				d.openWorkspaceFile(tab.workspace, pane, loc, nil)
-			})
-		}
-	}
 	switch name {
+	case "copy_file":
+		progressEvent := tab.getToolProgress(ui.Untrack(read).view.Item.ToolCall.CallID)
+		copyArguments := ui.NewMemoFunc(func() map[string]any {
+			var args map[string]any
+			_ = json.Unmarshal([]byte(readArguments()), &args)
+			return args
+		}, nil)
+		opt.Action = nil
+		opt.Title = d.t("process.actions.copy_file")
+		progress := ui.NewMemo(func() kit.ActivityProgress {
+			if opt.DynamicStatus() != kit.ActivityRunning {
+				return kit.ActivityProgress{}
+			}
+			var counts struct{ Bytes, Total int64 }
+			if json.Unmarshal([]byte(progressEvent.Get()), &counts) != nil || counts.Total <= 0 {
+				return kit.ActivityProgress{}
+			}
+			unit, divisor := "B", float64(1)
+			switch {
+			case counts.Total >= 1<<40:
+				unit, divisor = "TB", 1<<40
+			case counts.Total >= 1<<30:
+				unit, divisor = "GB", 1<<30
+			case counts.Total >= 1<<20:
+				unit, divisor = "MB", 1<<20
+			case counts.Total >= 1<<10:
+				unit, divisor = "KB", 1<<10
+			}
+			bytes := min(max(counts.Bytes, 0), counts.Total)
+			total := float64(counts.Total) / divisor
+			format := "%.1f"
+			if total >= 100 || divisor == 1 {
+				format = "%.0f"
+			}
+			maxValue := fmt.Sprintf(format, total)
+			withUnit := maxValue + " " + unit
+			return kit.ActivityProgress{Label: opt.Title, Text: fmt.Sprintf(d.t("tool.copyFile.progress"), fmt.Sprintf(format, float64(bytes)/divisor), withUnit), Widest: fmt.Sprintf(d.t("tool.copyFile.progress"), maxValue, withUnit), Fraction: float32(float64(bytes) / float64(counts.Total))}
+		})
+		opt.DeterminateProgress = func() bool { return progress.Get().Widest != "" }
+		opt.Extra = func() {
+			path := func() string {
+				args := copyArguments.Get()
+				targetID := stringField(args, "executor")
+				if result := read().result; result != nil && result.Executor != "" {
+					targetID = result.Executor
+				}
+				defaultID, _ := getWorkLocation(tab.workspace.record)
+				return getCopyFileRoute(args, targetID, defaultID)
+			}
+			status := func() string {
+				row := read()
+				if row.result == nil || opt.DynamicStatus() != "" {
+					return ""
+				}
+				var result struct{ Bytes int64 }
+				if json.Unmarshal(unpackToolResultContent(name, row.result.Content), &result) != nil {
+					return ""
+				}
+				return attachmentSize(result.Bytes)
+			}
+			kit.ActivityPathPreview(path, status, progress.Get)
+		}
+
 	case "read_file", "edit_file", "write_file", "apply_patch":
 		opt.Extra = func() {
 			ui.Dynamic(func() {
@@ -109,7 +160,7 @@ func (d *Desktop) toolCard(tab *sessionTab, name, key string, read func() toolCa
 					return
 				}
 				readArguments()
-				paths, drawPath := getPaths(row)
+				paths, drawPath := d.toolResultPaths(tab, name, row)
 				if len(paths) == 0 {
 					_, parts := d.getToolAction(tab, row.view.Item.ToolCall, false)
 					for _, part := range parts {
@@ -130,30 +181,152 @@ func (d *Desktop) toolCard(tab *sessionTab, name, key string, read func() toolCa
 			})
 		}
 	}
+	root.Children(func() {
+		streaming := func() bool {
+			row := read()
+			return row.view.Item != nil && row.view.Item.ToolCall != nil && row.view.Streaming && row.view.Item.ToolCall.Status == ""
+		}
+		complete := func(render func(toolCallRow)) {
+			ui.Show(func() bool { return !streaming() || json.Valid([]byte(readArguments())) }, func() {
+				ui.DynamicOn(read, func(row toolCallRow) {
+					if row.view.Item != nil && row.view.Item.ToolCall != nil {
+						render(row)
+					}
+				})
+			})
+		}
+
+		argumentsLabel := d.t("full.arguments")
+		arguments := func(embedded bool) {
+			title := argumentsLabel
+			if embedded {
+				title = ""
+			}
+			ui.DynamicOn(streaming, func(generating bool) {
+				d.jsonView("full-arguments", title, readArguments, kit.JSONOpt{Streaming: generating, Embedded: embedded, MaxHeight: readerHeight})
+			})
+		}
+		drawDetails := func(embedded bool) { d.toolResultBody(tab, name, read, readerHeight, embedded, inDetailsSheet) }
+		tool := &kit.ActivityTool{
+			Output:         func() { drawDetails(true) },
+			ArgumentsLabel: argumentsLabel,
+			Arguments:      func() { arguments(true) },
+		}
+		if name == "bash" || name == executor.CodeExecToolName || name == "write_stdin" {
+			tool.Command = func() {
+				complete(func(row toolCallRow) {
+					var args map[string]any
+					_ = json.Unmarshal([]byte(row.view.Item.ToolCall.Arguments), &args)
+					if name != "write_stdin" {
+						outputView(d.t(commandTitle), d.t(copyCommand), stringField(args, commandField), true)
+					} else {
+						outputView(d.t("input"), d.t("copy.output"), stringField(args, "chars"), true)
+					}
+				})
+			}
+		}
+		opt.Tool = tool
+		d.activityItem(tab, key, ui.Untrack(read).view, opt, func() {
+			drawDetails(false)
+			arguments(false)
+		})
+	})
+}
+
+// toolResultPaths 复用工具标题和结果里的文件链接。
+func (d *Desktop) toolResultPaths(tab *sessionTab, name string, row toolCallRow) ([]defs.FileLocation, func(int, bool)) {
+	t := kit.GetTheme()
+
+	filePaths, requestedExecutor := getToolFilePaths(name, row.view.Item.ToolCall.Arguments, row.result)
+	paths := make([]defs.FileLocation, len(filePaths))
+	for i, file := range filePaths {
+		if file.openable {
+			paths[i] = tab.getToolFileLocation(row.view.Item.TurnID, name, requestedExecutor, row.result, file.path)
+		}
+	}
+	return paths, func(i int, short bool) {
+		f, loc := filePaths[i], paths[i]
+		label := f.path
+		if short {
+			label = shortToolPath(label)
+		}
+		if loc.Path == "" {
+			t.TextRole(ui.Text(label).Style(style.SingleLine(true), style.Shrink(1), style.MinWidth(0)), kit.TextCode).Style(style.TextColor(t.Colors.TextSecondary))
+			return
+		}
+		link := kit.LinkWithSuffix(label, tab.workspace.executorSuffix(loc.ExecutorID), kit.TextCode).Style(style.AlignSelf(style.Start), style.Shrink(1), style.MinWidth(0), style.Cursor(style.CursorPointer)).Label(f.path)
+		link.OnClick(func() {
+			tab.processDetailsOpen.Set(false)
+			pane, _ := tab.workspace.getSessionPane(tab.sessionID)
+			d.openWorkspaceFile(tab.workspace, pane, loc, nil)
+		})
+	}
+}
+
+// toolResultBody 在普通工具详情和轨迹中绘制同一份结果，不加外层卡片。
+func (d *Desktop) toolResultBody(tab *sessionTab, name string, read func() toolCallRow, readerHeight float32, embedded, inDetailsSheet bool) {
+	t := kit.GetTheme()
+	readArguments := func() string {
+		v := read().view
+		if v.toolArgumentsChanged != nil {
+			v.toolArgumentsChanged.Get()
+		}
+		return v.Item.ToolCall.Arguments
+	}
+	outputView := func(title, copyLabel, text string, embedded bool) {
+		kit.ANSIOutput(text, kit.ANSIOutputOpt{Title: title, CopyLabel: copyLabel, Plain: true, Embedded: embedded, MaxHeight: readerHeight, TitleUI: inDetailsSheet, TabSize: 8})
+	}
+	commandField, commandTitle, copyCommand := "command", "run.command", "copy.command"
+	if name == executor.CodeExecToolName {
+		commandField, commandTitle, copyCommand = "code", "tool.script", "tool.copy.script"
+	}
 	// 仅在有值时绘制事实行。
 	showFacts := func(facts []kit.Fact) {
 		if len(facts) > 0 {
 			kit.Facts(facts...)
 		}
 	}
-	root.Children(func() {
+	func() {
+		resultNotice := func(result *defs.ToolResult) {
+			if result != nil && result.Notice != "" {
+				t.TextRole(ui.Text(result.Notice).Selectable(), kit.TextCaption).Style(style.TextColor(t.Colors.TextSecondary))
+			}
+		}
+		resultTail := func(result *defs.ToolResult, raw json.RawMessage, displayed, embedded bool) {
+			if result == nil {
+				return
+			}
+			isEmptyErrorResult := result.Error != nil && bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+			if !displayed && len(raw) != 0 && !isEmptyErrorResult {
+				d.jsonView("result", d.t("result"), raw, kit.JSONOpt{Embedded: embedded, MaxHeight: readerHeight})
+			}
+			if result.Error != nil && !isToolResultInterrupted(result) {
+				kit.FieldMessage(kit.MessageError, result.Error.Message).Selectable()
+			}
+			if result.Truncated {
+				d.warningView(d.t("tool.result.truncated"))
+			}
+			d.messageImageStrip(tab, func() []*defs.ImageContent { return result.Images })
+		}
 		detail := func(row toolCallRow, embedded bool) {
 			// 3. 展开后解析完整参数与结果。
 			view, result := row.view, row.result
 			call := view.Item.ToolCall
-			paths, drawPath := getPaths(row)
+			paths, drawPath := d.toolResultPaths(tab, name, row)
 			var args, content map[string]any
 			var resultContent json.RawMessage
 			var historyJSON json.RawMessage
 			var sessionStatus []json.RawMessage
-			decoder := json.NewDecoder(strings.NewReader(call.Arguments))
-			decoder.UseNumber()
-			if decoder.Decode(&args) != nil {
-				args = nil
+			if name != "copy_file" {
+				decoder := json.NewDecoder(strings.NewReader(call.Arguments))
+				decoder.UseNumber()
+				if decoder.Decode(&args) != nil {
+					args = nil
+				}
 			}
 			if result != nil {
 				resultContent = unpackToolResultContent(name, result.Content)
-				decoder = json.NewDecoder(bytes.NewReader(resultContent))
+				decoder := json.NewDecoder(bytes.NewReader(resultContent))
 				decoder.UseNumber()
 				if decoder.Decode(&content) != nil {
 					content = nil
@@ -182,8 +355,6 @@ func (d *Desktop) toolCard(tab *sessionTab, name, key string, read func() toolCa
 			resultDisplayed := false
 			isDisconnected := false
 			switch name {
-			case "bash", "read_command_output", "write_stdin", "stop_command":
-				isDisconnected = stringField(content, "status") == "disconnected"
 			case "list_commands":
 				commands, _ := content["commands"].([]any)
 				isDisconnected = slices.ContainsFunc(commands, func(entry any) bool {
@@ -194,40 +365,8 @@ func (d *Desktop) toolCard(tab *sessionTab, name, key string, read func() toolCa
 			if isDisconnected {
 				d.warningView(d.t("tool.command.disconnected"))
 			}
-			if result != nil && result.Notice != "" {
-				t.TextRole(ui.Text(result.Notice).Selectable(), kit.TextCaption).Style(style.TextColor(t.Colors.TextSecondary))
-			}
+			resultNotice(result)
 			switch name {
-			case "bash", "read_command_output", "write_stdin", "stop_command":
-				if !embedded && name == "bash" {
-					d.outputView(d.t("run.command"), d.t("copy.command"), stringField(args, "command"), embedded)
-				}
-				if !embedded && name == "write_stdin" {
-					d.outputView(d.t("input"), d.t("copy.output"), stringField(args, "chars"), embedded)
-				}
-				facts := getFacts(content, "command_id", "status", "exit_code", "stop_reason", "written_bytes", "next_cursor")
-				if isDisconnected {
-					facts = getFacts(content, "command_id", "written_bytes", "next_cursor")
-				}
-				showFacts(append(getFacts(args, "cwd"), facts...))
-				failure := stringField(content, "error")
-				if failure != "" {
-					kit.FieldMessage(kit.MessageError, failure).Selectable()
-				}
-				output, hasOutput := content["output"].(string)
-				resultDisplayed = len(facts) > 0 || failure != "" || hasOutput
-				if result == nil {
-					progress := tab.getToolProgress(call.CallID)
-					ui.Show(func() bool { return progress.Get() != "" }, func() {
-						kit.ANSIOutput(progress, kit.ANSIOutputOpt{Title: d.t("output"), CopyLabel: d.t("copy.output"), Embedded: embedded, MaxHeight: 320})
-					})
-				} else if output != "" {
-					d.ansiOutputView(output, embedded)
-				}
-				if content["has_more"] == true || content["truncated"] == true {
-					resultDisplayed = true
-					d.warningView(fmt.Sprintf(d.t("output.truncated.lines"), countOutputLines(output)))
-				}
 			case "list_commands":
 				if commands, ok := content["commands"].([]any); ok {
 					resultDisplayed = len(commands) == 0
@@ -264,11 +403,11 @@ func (d *Desktop) toolCard(tab *sessionTab, name, key string, read func() toolCa
 					}
 				}
 				if embedded && hasContent {
-					kit.ANSIOutput(fileContent, kit.ANSIOutputOpt{TitleView: drawTitle, CopyLabel: d.t("copy.output"), Plain: true, Embedded: true, MaxHeight: 320})
+					kit.ANSIOutput(fileContent, kit.ANSIOutputOpt{TitleView: drawTitle, CopyLabel: d.t("copy.output"), Plain: true, Embedded: true, MaxHeight: readerHeight})
 				} else {
 					drawTitle()
 					if hasContent {
-						d.outputView(d.t("file.content"), d.t("copy.output"), fileContent, embedded)
+						outputView(d.t("file.content"), d.t("copy.output"), fileContent, embedded)
 					}
 				}
 				resultDisplayed = hasContent
@@ -287,14 +426,14 @@ func (d *Desktop) toolCard(tab *sessionTab, name, key string, read func() toolCa
 					drawPath(i, false)
 				}
 				patch := stringField(args, "patch")
-				d.diffView(patch, embedded)
+				d.diffView(patch, embedded, readerHeight)
 				switch stringField(content, "outcome") {
 				case "applied":
 					resultDisplayed = true
 				case "partially_applied":
 					resultDisplayed = true
 					d.warningView(d.t("partially.applied"))
-					d.jsonView("applied-files", d.t("applied.files.and.error"), resultContent, kit.JSONOpt{Embedded: embedded})
+					d.jsonView("applied-files", d.t("applied.files.and.error"), resultContent, kit.JSONOpt{Embedded: embedded, MaxHeight: readerHeight})
 				}
 			case "spawn_agent":
 				markdown := d.messageMarkdownOptions(tab, view.Item.ID, false)
@@ -377,79 +516,104 @@ func (d *Desktop) toolCard(tab *sessionTab, name, key string, read func() toolCa
 						sessionValue, _ := value["session"].(map[string]any)
 						d.sessionLink(tab, defs.SessionID(stringField(sessionValue, "id"))).Style(style.AlignSelf(style.Start))
 						if index < len(sessionStatus) {
-							d.jsonView("session-"+stringField(sessionValue, "id"), stringField(sessionValue, "task_name"), sessionStatus[index], kit.JSONOpt{Embedded: embedded})
+							d.jsonView("session-"+stringField(sessionValue, "id"), stringField(sessionValue, "task_name"), sessionStatus[index], kit.JSONOpt{Embedded: embedded, MaxHeight: readerHeight})
 						}
 					}
 				}
 			case "read_session_history":
 				d.sessionLink(tab, defs.SessionID(stringField(args, "session_id"))).Style(style.AlignSelf(style.Start))
 				if historyJSON != nil {
-					d.jsonView("history", d.t("history"), historyJSON, kit.JSONOpt{Embedded: embedded})
+					d.jsonView("history", d.t("history"), historyJSON, kit.JSONOpt{Embedded: embedded, MaxHeight: readerHeight})
 					resultDisplayed = true
 				}
 			}
-			if result != nil {
-				isEmptyErrorResult := result.Error != nil && bytes.Equal(bytes.TrimSpace(resultContent), []byte("null"))
-				if !resultDisplayed && len(resultContent) != 0 && !isEmptyErrorResult {
-					d.jsonView("result", d.t("result"), resultContent, kit.JSONOpt{Embedded: embedded})
-				}
-				if result.Error != nil {
-					kit.FieldMessage(kit.MessageError, result.Error.Message).Selectable()
-				}
-				if result.Truncated {
-					d.warningView(d.t("tool.result.truncated"))
-				}
-				d.messageImageStrip(tab, func() []*defs.ImageContent { return result.Images })
+			resultTail(result, resultContent, resultDisplayed, embedded)
+		}
+		// 命令状态前后分开刷新；同一个 ANSI 阅读器从实时进度接到最终文本。
+		commandDetail := func(embedded bool) {
+			type commandResult struct {
+				result  *defs.ToolResult
+				raw     json.RawMessage
+				content map[string]any
 			}
+			result := ui.NewMemoFunc(func() *defs.ToolResult { return read().result }, nil)
+			decoded := ui.NewMemo(func() *commandResult {
+				r := &commandResult{result: result.Get()}
+				if r.result != nil {
+					r.raw = unpackToolResultContent(name, r.result.Content)
+					decoder := json.NewDecoder(bytes.NewReader(r.raw))
+					decoder.UseNumber()
+					if decoder.Decode(&r.content) != nil {
+						r.content = nil
+					}
+				}
+				return r
+			})
+			progress := tab.getToolProgress(ui.Untrack(read).view.Item.ToolCall.CallID)
+			output := ui.NewMemoFunc(func() string {
+				r := decoded.Get()
+				if r.result == nil {
+					return progress.Get()
+				}
+				return stringField(r.content, "output")
+			}, nil)
+			ui.Dynamic(func() {
+				r := decoded.Get()
+				var args map[string]any
+				_ = json.Unmarshal([]byte(readArguments()), &args)
+				disconnected := stringField(r.content, "status") == "disconnected"
+				if disconnected {
+					d.warningView(d.t("tool.command.disconnected"))
+				}
+				resultNotice(r.result)
+				if !embedded {
+					switch name {
+					case "bash", executor.CodeExecToolName:
+						outputView(d.t(commandTitle), d.t(copyCommand), stringField(args, commandField), false)
+					case "write_stdin":
+						outputView(d.t("input"), d.t("copy.output"), stringField(args, "chars"), false)
+					}
+				}
+				facts := getFacts(r.content, "command_id", "status", "exit_code", "stop_reason", "written_bytes", "next_cursor")
+				if disconnected {
+					facts = getFacts(r.content, "command_id", "written_bytes", "next_cursor")
+				}
+				showFacts(append(getFacts(args, "cwd"), facts...))
+				if failure := stringField(r.content, "error"); failure != "" && !isToolResultInterrupted(r.result) {
+					kit.FieldMessage(kit.MessageError, failure).Selectable()
+				}
+			})
+			ui.Show(func() bool { return output.Get() != "" }, func() {
+				kit.ANSIOutput(output, kit.ANSIOutputOpt{Title: d.t("output"), CopyLabel: d.t("copy.output"), Embedded: embedded, MaxHeight: readerHeight, FollowEnd: ui.Untrack(result.Get) == nil, TitleUI: inDetailsSheet})
+			})
+			ui.DynamicOn(decoded.Get, func(r *commandResult) {
+				_, hasOutput := r.content["output"].(string)
+				displayed := hasOutput || stringField(r.content, "error") != "" || len(getFacts(r.content, "command_id", "status", "exit_code", "stop_reason", "written_bytes", "next_cursor")) != 0
+				if r.content["has_more"] == true || r.content["truncated"] == true {
+					displayed = true
+					d.warningView(fmt.Sprintf(d.t("output.truncated.lines"), countOutputLines(stringField(r.content, "output"))))
+				}
+				resultTail(r.result, r.raw, displayed, embedded)
+			})
 		}
 		// 4. 原始 JSON 逐段追加，专用内容只在参数完整时切换。
 		streaming := func() bool {
 			row := read()
 			return row.view.Item != nil && row.view.Item.ToolCall != nil && row.view.Streaming && row.view.Item.ToolCall.Status == ""
 		}
-		argumentsLabel := d.t("full.arguments")
-		arguments := func(embedded bool) {
-			title := argumentsLabel
-			if embedded {
-				title = ""
-			}
-			ui.DynamicOn(streaming, func(generating bool) {
-				d.jsonView("full-arguments", title, readArguments, kit.JSONOpt{Streaming: generating, Embedded: embedded})
-			})
-		}
-		complete := func(render func(toolCallRow)) {
+		switch name {
+		case "bash", executor.CodeExecToolName, "read_command_output", "write_stdin", "stop_command":
+			ui.Show(func() bool { return !streaming() || json.Valid([]byte(readArguments())) }, func() { commandDetail(embedded) })
+		default:
 			ui.Show(func() bool { return !streaming() || json.Valid([]byte(readArguments())) }, func() {
 				ui.DynamicOn(read, func(row toolCallRow) {
 					if row.view.Item != nil && row.view.Item.ToolCall != nil {
-						render(row)
+						detail(row, embedded)
 					}
 				})
 			})
 		}
-		tool := &kit.ActivityTool{
-			Output:         func() { complete(func(row toolCallRow) { detail(row, true) }) },
-			ArgumentsLabel: argumentsLabel,
-			Arguments:      func() { arguments(true) },
-		}
-		if name == "bash" || name == "write_stdin" {
-			tool.Command = func() {
-				complete(func(row toolCallRow) {
-					var args map[string]any
-					_ = json.Unmarshal([]byte(row.view.Item.ToolCall.Arguments), &args)
-					if name == "bash" {
-						d.outputView(d.t("run.command"), d.t("copy.command"), stringField(args, "command"), true)
-					} else {
-						d.outputView(d.t("input"), d.t("copy.output"), stringField(args, "chars"), true)
-					}
-				})
-			}
-		}
-		opt.Tool = tool
-		d.activityItem(tab, key, ui.Untrack(read).view, opt, func() {
-			complete(func(row toolCallRow) { detail(row, false) })
-			arguments(false)
-		})
-	})
+	}()
 }
 
 // getProcessGroupImages 按过程步骤顺序收集工具结果图片。
@@ -481,6 +645,9 @@ func getToolActivityStatus(call *defs.ToolCall, result *defs.ToolResult, turnRun
 
 // getToolStatus 按内置工具名、调用进度和结果计算工具状态。
 func getToolStatus(name string, callStatus defs.ToolCallStatus, result *defs.ToolResult, turnRunning bool) kit.ActivityStatus {
+	if isToolResultInterrupted(result) {
+		return kit.ActivityInterrupted
+	}
 	// 1. 有结果时按工具返回的内容判定成功或失败。
 	if result != nil {
 		if isToolFailed(name, result) {
@@ -515,14 +682,19 @@ func (tab *sessionTab) getToolProgress(callID string) *ui.Signal[string] {
 	return tab.toolProgress[callID]
 }
 
-// applyToolProgress 向对应调用的输出区追加实时内容。
+// applyToolProgress 更新复制进度或追加命令输出。
 func (tab *sessionTab) applyToolProgress(event *runtimeclient.ToolProgress) {
-	// 1. 字符串解码后追加，其他 JSON 保留原文。
+	// 1. 复制进度只保留最新一段。
+	progress := tab.getToolProgress(event.Progress.CallID)
+	if event.Progress.Stream == executor.ExecutionStreamTypeFileCopy {
+		progress.Set(string(event.Progress.Content))
+		return
+	}
+	// 2. 命令输出解码后追加。
 	var output string
 	if json.Unmarshal(event.Progress.Content, &output) != nil {
 		output = string(event.Progress.Content)
 	}
-	progress := tab.getToolProgress(event.Progress.CallID)
 	progress.Set(progress.Peek() + output)
 }
 
@@ -590,13 +762,18 @@ func unpackToolResultContent(name string, content json.RawMessage) json.RawMessa
 	return body
 }
 
+// isToolResultInterrupted 结果是中断或恢复后无法确认吗？
+func isToolResultInterrupted(result *defs.ToolResult) bool {
+	return result != nil && (result.Error != nil && result.Error.Code == "canceled" || result.IsOutcomeUnknown())
+}
+
 // isToolFailed 工具错误或命令非零退出是否构成失败？
 func isToolFailed(name string, result *defs.ToolResult) bool {
 	// 1. 命令主动 stopped 与失败退出区分，其他工具使用实际 ToolError。
 	if result.Error != nil {
-		return true
+		return !isToolResultInterrupted(result)
 	}
-	if name != "bash" && name != "read_command_output" && name != "stop_command" {
+	if name != "bash" && name != executor.CodeExecToolName && name != "read_command_output" && name != "stop_command" {
 		return false
 	}
 	var command struct {
@@ -625,7 +802,7 @@ func patchSummary(patch string) string {
 }
 
 // diffView 将工具补丁转换为真实片段行，不把 @@ 上下文猜成完整文件行号。
-func (d *Desktop) diffView(patch string, embedded bool) {
+func (d *Desktop) diffView(patch string, embedded bool, readerHeight float32) {
 	// 1. 原文变化时重新解析行种类和摘要，复制保留原始补丁文本。
 	root := ui.Column()
 	summary := patchSummary(patch)
@@ -656,22 +833,14 @@ func (d *Desktop) diffView(patch string, embedded bool) {
 	}
 
 	root.Children(func() {
-		kit.PatchLines(lines, kit.PatchOpt{Title: summary, CopyLabel: d.t("copy.patch"), Source: patch, Embedded: embedded, MaxHeight: 360})
-	})
-}
-
-// ansiOutputView 使用通用 ANSI 阅读器，流式命令只在阅读位置贴底时跟随。
-func (d *Desktop) ansiOutputView(text string, embedded bool) {
-	// 1. 同一工具输出保留原生滚动状态，不执行控制序列。
-	root := ui.Column()
-	root.Children(func() {
-		kit.ANSIOutput(text, kit.ANSIOutputOpt{Title: d.t("output"), CopyLabel: d.t("copy.output"), Embedded: embedded, MaxHeight: 320})
+		kit.PatchLines(lines, kit.PatchOpt{Title: summary, CopyLabel: d.t("copy.patch"), Source: patch, Embedded: embedded, MaxHeight: max(360, readerHeight)})
 	})
 }
 
 // toolIcons 登记内置工具和工具卡图标。
 var toolIcons = map[string]*ui.SVG{
 	"bash":                    kit.IconTerminal,
+	executor.CodeExecToolName: kit.IconTerminal,
 	"read_command_output":     kit.IconTerminal,
 	"write_stdin":             kit.IconTerminal,
 	"stop_command":            kit.IconTerminal,
@@ -680,6 +849,7 @@ var toolIcons = map[string]*ui.SVG{
 	"apply_patch":             kit.IconPencil,
 	"edit_file":               kit.IconPencil,
 	"write_file":              kit.IconPencil,
+	"copy_file":               kit.IconCopy,
 	"glob":                    kit.IconSearch,
 	"grep":                    kit.IconSearch,
 	"spawn_agent":             kit.IconBot,
@@ -772,8 +942,18 @@ func (d *Desktop) getToolAction(tab *sessionTab, call *defs.ToolCall, generating
 		if name == "write_file" && len(parts) == 0 {
 			title = d.t("process.actions.writeFileWithoutPath")
 		}
+	case "copy_file":
+		defaultID, _ := getWorkLocation(tab.workspace.record)
+		add(true, getCopyFileRoute(args, field("executor"), defaultID))
 	case "bash":
 		add(true, field("command"))
+	case executor.CodeExecToolName:
+		names, searchUsed := tools.GetCodeModeToolNames(arguments)
+		if len(names) == 0 && searchUsed {
+			add(true, d.t("process.actions.findTools"))
+		} else {
+			add(true, strings.Join(names, d.t("process.actions.codeToolSeparator")))
+		}
 	case "web_fetch", "fetch_url":
 		add(true, field("url"))
 	case "glob", "grep":
@@ -877,6 +1057,29 @@ func (d *Desktop) getToolAction(tab *sessionTab, call *defs.ToolCall, generating
 	return title, parts
 }
 
+// getCopyFileRoute 生成复制的来源和目标路径摘要。
+func getCopyFileRoute(args map[string]any, targetID, defaultID string) string {
+	// 1. Windows 和 Unix 路径都只取最后一段。
+	base := func(value string) string {
+		value = strings.TrimRight(value, `/\`)
+		return value[strings.LastIndexAny(value, `/\`)+1:]
+	}
+	source, target := base(stringField(args, "source_path")), base(stringField(args, "target_path"))
+	if source == "" || target == "" {
+		return ""
+	}
+	sourceID := cmp.Or(stringField(args, "source_executor"), defaultID)
+	targetID = cmp.Or(targetID, defaultID)
+	if targetID != sourceID {
+		if source == target {
+			target = targetID
+		} else {
+			target = targetID + ":" + target
+		}
+	}
+	return sourceID + ":" + source + " → " + target
+}
+
 // warningView 绘制一行带警告图标的提示，用于输出被截断、补丁部分应用这类不影响阅读的告警。
 func (d *Desktop) warningView(message string) {
 	// 1. 图标与文字同色，垂直居中。
@@ -920,7 +1123,7 @@ func getToolFilePaths(name, arguments string, result *defs.ToolResult) ([]toolFi
 		}
 		var paths []toolFilePath
 		for _, f := range changes {
-			appliedFile := result != nil && (result.Error == nil || slices.Contains(applied.Added, f.Path) || slices.Contains(applied.Updated, f.Path))
+			appliedFile := result != nil && !isToolResultInterrupted(result) && (result.Error == nil || slices.Contains(applied.Added, f.Path) || slices.Contains(applied.Updated, f.Path))
 			paths = append(paths, toolFilePath{f.Path, f.Kind != tools.PatchFileDelete && appliedFile})
 		}
 		return paths, args.Executor
@@ -928,7 +1131,7 @@ func getToolFilePaths(name, arguments string, result *defs.ToolResult) ([]toolFi
 	if args.Path == "" {
 		return nil, ""
 	}
-	openable := result != nil && result.Error == nil && len(result.Images) == 0
+	openable := result != nil && result.Error == nil && !result.IsOutcomeUnknown() && len(result.Images) == 0
 	if openable && name == "read_file" {
 		var meta struct {
 			Size     int64

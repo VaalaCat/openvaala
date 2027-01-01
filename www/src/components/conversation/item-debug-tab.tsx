@@ -1,3 +1,5 @@
+import { WaypointsIcon } from "lucide-react"
+import { Button } from "@/components/ui/button"
 import { useStore } from "@nanostores/react"
 import { useQuery } from "@tanstack/react-query"
 import { useTranslation } from "react-i18next"
@@ -7,11 +9,8 @@ import { RequestError } from "@/components/base/request-error"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useServerConnection } from "@/components/server-connection-provider"
 import type { ConversationSync } from "@/lib/api/conversation-sync"
-import {
-  isTurnRangeLoaded,
-  type ItemDebugTarget,
-  type MessageRow,
-} from "@/lib/item-renderers"
+import { getConversationMessageStores } from "@/lib/conversation-message-stores"
+import { isTurnRangeLoaded, type ItemDebugTarget } from "@/lib/item-renderers"
 import { turnsOptions } from "@/lib/query/session"
 import { shouldShowLoadError } from "@/lib/rpc-error"
 
@@ -19,13 +18,14 @@ import { shouldShowLoadError } from "@/lib/rpc-error"
 export function ItemDebugTab({
   sync,
   target,
-  rows,
+  onViewInTrajectory,
 }: {
   sync: ConversationSync
   target?: ItemDebugTarget
-  rows: MessageRow[]
+  onViewInTrajectory?(target: ItemDebugTarget): void
 }) {
   const { t } = useTranslation()
+  const rows = useStore(getConversationMessageStores(sync).$messageRows)
   const connection = useServerConnection()
   const historyGeneration = useStore(sync.$historyGeneration)
   const turnViews = useStore(sync.$turns)
@@ -99,11 +99,24 @@ export function ItemDebugTab({
       className="flex min-h-0 min-w-0 flex-1 flex-col gap-2"
       data-debug-kind={target.kind}
     >
-      <h2 className="text-section">
-        {target.kind === "turn"
-          ? t("conversation.turn.rawData")
-          : t("conversation.debug.item")}
-      </h2>
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-section">
+          {target.kind === "turn"
+            ? t("conversation.turn.rawData")
+            : t("conversation.debug.item")}
+        </h2>
+        {onViewInTrajectory && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="text-caption"
+            onClick={() => onViewInTrajectory(target)}
+          >
+            <WaypointsIcon />
+            {t("trajectory.inTrajectory")}
+          </Button>
+        )}
+      </div>
       {isPartial && (
         <p className="text-caption color-muted">
           {t("conversation.turn.partialRawData")}

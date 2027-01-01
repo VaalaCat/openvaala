@@ -278,6 +278,7 @@ function AgentEditor({
       delete next.instructions
       delete next.root_instructions
       delete next.max_steps
+      if (creating) delete next.code_mode
     } else if (!external) {
       delete next.acp
     }
@@ -589,6 +590,23 @@ function AgentEditor({
                   external ? t("settings.agents.externalHint") : undefined
                 }
               >
+                {!external && (
+                  <SettingsRow
+                    title="Code Mode"
+                    description={t("settings.agents.codeModeDescription")}
+                    disabled={!canWrite}
+                    check={{
+                      checked: draft.code_mode ?? true,
+                      onCheckedChange: (checked) =>
+                        change({
+                          code_mode:
+                            checked && saved.code_mode === undefined
+                              ? undefined
+                              : checked,
+                        }),
+                    }}
+                  />
+                )}
                 <SettingsRow
                   title={visibilityLabels.tools}
                   trailing={choicesLabel(draft.tools)}

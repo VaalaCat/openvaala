@@ -216,6 +216,17 @@ func (d *Desktop) agentFormView(draft *agentSettingsDraft) {
 		title, footer = d.t("agent.external.capabilities"), d.t("agent.external.hint")
 	}
 	kit.SettingSection(kit.SettingSectionOpt{Title: title, Footer: footer}, func() {
+		if !kind.IsExternal() {
+			checked := ui.NewSignal(draft.definition.CodeMode == nil || *draft.definition.CodeMode)
+			kit.FormRow(kit.FormRowOpt{Title: "Code Mode", Description: d.t("agent.code.mode.description"), Check: checked}).OnChange(func() {
+				enabled := checked.Peek()
+				draft.definition.CodeMode = new(enabled)
+				if enabled && d.agentBaseline.definition.CodeMode == nil {
+					draft.definition.CodeMode = nil
+				}
+				d.settingsDraftChanged.Notify()
+			})
+		}
 		d.settingsSubpageRow(d.t("agent.tools"), d.agentCapabilitySummary(draft.definition.Tools, "settings.no.selection"), func() { d.agentSubpage = "tools"; d.settingsChanged.Notify() })
 		d.settingsSubpageRow(d.t("agent.skills"), d.agentCapabilitySummary(draft.definition.Skills, "settings.no.selection"), func() { d.agentSubpage = "skills"; d.loadAgentSettingsSkills(); d.settingsChanged.Notify() })
 		d.settingsSubpageRow(d.t("agent.mcp"), d.agentCapabilitySummary(draft.definition.MCPServers, "agent.mcp.disabled"), func() { d.agentSubpage = "mcp"; d.settingsChanged.Notify() })
@@ -409,6 +420,9 @@ func (d *Desktop) saveAgentSettings(draft *agentSettingsDraft) {
 		return
 	}
 	if value.Type == defs.AgentTypeACP {
+		if draft.editingName == "" {
+			value.CodeMode = nil
+		}
 		value.Model, value.CompactModel, value.Instructions, value.MaxSteps = nil, nil, "", nil
 		value.RootInstructions = ""
 		command := defs.ACPCommand{Command: strings.TrimSpace(draft.command), Env: keyValueMap(draft.env)}

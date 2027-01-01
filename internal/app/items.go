@@ -263,6 +263,10 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 	size := column.Size()
 	column.Children(func() {
 		openComment := d.referenceEditor(column, d.t("reference.add"), tab.workspace)
+		ui.Show(func() bool {
+			tab.itemsChanged.Get()
+			return tab.itemLocation.Get().item != "" && tab.historyError != nil && len(items) > 0
+		}, func() { d.historyStatusView(tab, true) })
 		ui.Show(func() bool { return len(visibleRows.Get()) == 0 && hasStatus }, func() { d.historyStatusView(tab, false) }, func() {
 
 			opt := kit.MessageScrollerOpt[messageRow, string]{
@@ -304,6 +308,7 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 				t := kit.GetTheme()
 				ui.Row().Key(row.Key).Style(style.Justify(style.Center)).Children(func() {
 					container := ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.MaxWidth(metrics.MessageMaxWidth), style.Gap(t.Space(3)))
+					kit.TrajectoryFlash(container, func() bool { return tab.locatedRow.Get() == row.Key })
 					container.Children(func() {
 						// 订阅单行版本；别的消息追加不触发本行正文、菜单或动画。
 						current := ui.NewMemoFunc(func() messageRow {
@@ -355,6 +360,9 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 						}
 						read := func() viewItem { return current.Get().view }
 						initial := ui.Untrack(read)
+						if touch && len(row.ProcessGroupIndexes) == 0 && row.role.IsProcess() && initial.Item != nil {
+							d.revealProcessItem(tab, container, initial.Item.ID)
+						}
 						d.handleMenuClosed(tab, kit.ContextMenu(container, d.messageMenuItems(tab, read)))
 						if row.role == kit.MessageRowAssistant && initial.Item != nil && isAssistantMessage(initial.Item) {
 							source := func() string {
@@ -432,7 +440,7 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 				list.TrackScroll(scroll)
 			}
 			ui.OnCleanup(func() {
-				if d.workspace == tab.workspace || tab.messageList != list {
+				if d.workspace == tab.workspace && !tab.trajectoryMode.Peek() || tab.messageList != list {
 					return
 				}
 				tab.messageList = nil
@@ -476,6 +484,36 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 				}
 			})
 			ui.Effect(func() { size.Get(); tab.messageViewport = column.Bounds() })
+			ui.Effect(func() {
+				target := tab.itemLocation.Get()
+				if target == (sessionItemLocation{}) {
+					return
+				}
+				displayed := visibleRows.Get()
+				tab.itemsChanged.Get()
+				row, loaded := getLocatedMessageRow(displayed, items, target)
+				if row >= 0 {
+					r := displayed[row]
+					if len(r.ProcessGroupIndexes) > 0 {
+						tab.itemExpanded["process:"+r.Key] = true
+					}
+					tab.itemLocation.Set(sessionItemLocation{})
+					tab.locatedRow.Set(r.Key)
+					list.ScrollTo(row, style.Center)
+					c.After(time.Second, func() {
+						if tab.locatedRow.Peek() == r.Key {
+							tab.locatedRow.Set("")
+						}
+					})
+					return
+				}
+				if loaded || tab.readingReady && !tab.historyLoading && tab.itemCursor == 0 {
+					tab.itemLocation.Set(sessionItemLocation{})
+					d.showToast(kit.ToastOpt{Title: d.t("item.is.outside.loaded.history"), Kind: kit.ToastInfo})
+				} else if !tab.historyLoading && tab.historyError == nil {
+					d.loadHistory(tab)
+				}
+			})
 			// 4. 定位引用或指定轮次。
 			ui.WatchFunc(func() []messageRow {
 				tab.itemsChanged.Get()
@@ -500,12 +538,76 @@ func (d *Desktop) itemsView(tab *sessionTab, composerInset func() float32) {
 						}
 					}
 				}
-				if tab.turnJumpRequested != "" {
-					d.jumpToTurn(tab, list, rows, items)
-				}
+
 			}, nil)
 		})
 	})
+	// 5. 抽屉与列表同寿命，按选中 Item 读取当前正文与配对结果。
+	readDetails := ui.NewMemo(func() viewItem {
+		id := tab.processDetailsItem.Get()
+		if id == "" {
+			return viewItem{}
+		}
+		visibleRows.Get()
+		for _, view := range slices.Backward(items) {
+			if view.Item.ID == id {
+				view.processDetailsSheet = true
+				return view
+			}
+		}
+		return viewItem{}
+	})
+	kit.ActivityDetailsSheet(&tab.processDetailsOpen, d.t("process.open.details"), func() bool {
+		view := readDetails.Get()
+		return view.Item != nil && (view.Streaming || view.Item.ToolCall != nil && d.isProcessTurnRunning(tab, view.Item.TurnID) && results[view.Item.ToolCall.CallID] == nil)
+	}, func() {
+		ui.DynamicOn(func() defs.ItemID { return tab.processDetailsItem.Get() }, func(id defs.ItemID) {
+			view := ui.Untrack(readDetails.Get)
+			if view.Item == nil {
+				return
+			}
+			if view.Item.ToolCall != nil {
+				d.toolCallRow(tab, func() toolCallRow {
+					visibleRows.Get()
+					v := readDetails.Get()
+					if v.Item == nil {
+						return toolCallRow{}
+					}
+					return toolCallRow{view: v, result: results[v.Item.ToolCall.CallID], running: d.isProcessTurnRunning(tab, v.Item.TurnID)}
+				})
+				return
+			}
+			if view.Item.Reasoning != nil {
+				d.reasoningLine(tab, readDetails.Get, string(id))
+				return
+			}
+			ui.Dynamic(func() {
+				v := readDetails.Get()
+				if v.Item != nil {
+					var mergedErrors []viewItem
+					for _, row := range rows {
+						if row.view.Item != nil && row.view.Item.ID == id {
+							for _, index := range row.MergedErrors {
+								mergedErrors = append(mergedErrors, items[index])
+							}
+							break
+						}
+					}
+					d.itemView(tab, replyRow{}, v, results, mergedErrors, c.Size().Get().Width, false)
+				}
+			})
+		})
+	})
+	ui.OnCleanup(func() { tab.processDetailsOpen.Set(false) })
+	ui.Watch(func() bool {
+		tab.workspace.tabListChanged.Get()
+		return d.getVisibleConversation() == tab.workspace && tab.workspace.selectedPane.getSelectedTab() == tab
+	}, func(visible, _ bool) {
+		if !visible {
+			tab.processDetailsOpen.Set(false)
+		}
+	})
+
 }
 
 // historyStatusView 在消息区显示首次读取、外部恢复或向前翻页的进度和重试。
@@ -552,23 +654,6 @@ func (d *Desktop) historyStatusView(tab *sessionTab, inline bool) {
 		}
 		kit.LoadingState(status.message, opt)
 	})
-}
-
-// jumpToTurn 定位 Turn 的用户输入或第一条已加载消息。
-func (d *Desktop) jumpToTurn(tab *sessionTab, list *ui.ListElement[messageRow, string], rows []messageRow, items []viewItem) {
-	// 1. 取出请求，再按输入、轮次消息的顺序定位。
-	turnID := tab.turnJumpRequested
-	tab.turnJumpRequested = ""
-	rowIndex := getMessageRowIndex(rows, items, getTurnInputIndex(tab.turns[turnID], items))
-	if rowIndex < 0 {
-		rowIndex = slices.IndexFunc(rows, func(row messageRow) bool { return row.Index >= 0 && items[row.Index].Item.TurnID == turnID })
-	}
-	if rowIndex < 0 {
-		d.showToast(kit.ToastOpt{Title: d.t("turn.not.loaded"), Kind: kit.ToastInfo})
-		return
-	}
-	// 2. 将命中行滚到消息区顶部。
-	list.ScrollTo(rowIndex, style.Start)
 }
 
 // getMessageRowIndex 定位条目所在的可见行，包括组成员、合并错误和配对结果。
@@ -629,9 +714,9 @@ func (d *Desktop) isItemFooterVisible(tab *sessionTab, view viewItem, finalTurns
 	return d.isFinalResultItem(tab, view, finalTurns)
 }
 
-// itemFooter 在最终结果的正文左缘显示复制和调试图标。
+// itemFooter 在轮末回答的正文左缘显示复制和调试按钮。
 func (d *Desktop) itemFooter(tab *sessionTab, view viewItem) {
-	// 1. 绘制触控的单项复制操作。
+	// 1. 绘制触控回答的复制与调试操作。
 	c := ui.Current()
 	t := kit.GetTheme()
 	if d.isTouchPlatform() {
@@ -642,22 +727,19 @@ func (d *Desktop) itemFooter(tab *sessionTab, view viewItem) {
 				cancel()
 			}
 		})
-		spec := t.IconButtonStyle(kit.IconButtonInline)
-		ui.Row().Style(style.MarginStart((spec.Glyph-spec.Target)/2), style.Height(t.Metrics.ControlHeight), style.Align(style.Center)).Children(func() {
-			kit.IconButtonWith(nil, d.t("copy.message"), kit.IconButtonOpt{Size: kit.IconButtonInline, IconFunc: func() *ui.SVG {
-				if copied.Get() {
-					return kit.IconCheck
-				}
-				return kit.IconCopy
-			}}).Style(style.AlignSelf(style.Start)).OnClick(func() {
-				c.WriteClipboard(contentText(view.Item.Message.Content))
-				copied.Set(true)
-				if cancel != nil {
-					cancel()
-				}
-				cancel = c.After(kit.CopiedFeedbackDuration, func() { copied.Set(false) })
-			})
-		})
+		kit.InlineIconButtonPair(kit.InlineIconAction{Label: d.t("copy.message"), IconFunc: func() *ui.SVG {
+			if copied.Get() {
+				return kit.IconCheck
+			}
+			return kit.IconCopy
+		}, OnClick: func() {
+			c.WriteClipboard(contentText(view.Item.Message.Content))
+			copied.Set(true)
+			if cancel != nil {
+				cancel()
+			}
+			cancel = c.After(kit.CopiedFeedbackDuration, func() { copied.Set(false) })
+		}}, kit.InlineIconAction{Icon: kit.IconBug, Label: d.t("inspect"), OnClick: func() { d.inspectItem(tab, view) }})
 		return
 	}
 	// 2. 绘制桌面最终回答的复制与调试操作。
@@ -690,7 +772,7 @@ func (d *Desktop) inspectItem(tab *sessionTab, view viewItem) {
 	tab.workspace.selectTab(pane, index)
 	tab.inspectedItem = string(view.Item.ID)
 	tab.inspectedJSONTab = 0
-	tab.itemsChanged.Notify()
+	tab.inspectionChanged.Notify()
 	d.openPanel(panelDebug)
 }
 
@@ -863,7 +945,14 @@ func (d *Desktop) getProcessSummary(tab *sessionTab, row messageRow, items []vie
 				action = v
 			}
 		case defs.ItemToolResult:
-			failed = failed || item.ToolResult != nil && item.ToolResult.Error != nil
+			if result := item.ToolResult; result != nil {
+				switch getToolStatus("", "", result, false) {
+				case kit.ActivityFailed:
+					failed = true
+				case kit.ActivityInterrupted:
+					interrupted = true
+				}
+			}
 		case defs.ItemToolCall:
 			call := item.ToolCall
 			if call == nil {
@@ -953,6 +1042,13 @@ func (d *Desktop) processGroupView(tab *sessionTab, reply replyRow, read func() 
 	key := "process:" + ui.Untrack(read).Key
 	open := ui.NewSignal(tab.itemExpanded[key])
 	ui.Effect(func() { tab.itemExpanded[key] = open.Get() })
+	if d.isTouchPlatform() {
+		ui.Watch(tab.replyJump.Get, func(ref, _ *defs.ReferenceContent) {
+			if ref != nil && slices.ContainsFunc(ui.Untrack(read).members, func(view viewItem) bool { return view.Item.ID == ref.Source.ItemID }) {
+				open.Set(true)
+			}
+		})
+	}
 	// 1. 组头读取统计与当前动作，每个成员独立订阅自己的内容。
 	groupSummary := func() kit.ActivityCardOpt {
 		row := read()
@@ -970,6 +1066,9 @@ func (d *Desktop) processGroupView(tab *sessionTab, reply replyRow, read func() 
 				memberReply.followedByProcess = followedByProcess
 				initial := ui.Untrack(view)
 				member.Key(initial.Item.ID).Children(func() {
+					if d.isTouchPlatform() && itemDisplayRole(initial.Item).IsProcess() {
+						d.revealProcessItem(tab, member, initial.Item.ID)
+					}
 					d.handleMenuClosed(tab, kit.ContextMenu(member, d.messageMenuItems(tab, view)))
 					if initial.Item.Reasoning != nil {
 						d.reasoningLine(tab, view, string(initial.Item.ID))
@@ -1007,6 +1106,38 @@ func (d *Desktop) processGroupView(tab *sessionTab, reply replyRow, read func() 
 	})
 }
 
+// revealProcessItem 定位并高亮引用指向的过程标题。
+func (d *Desktop) revealProcessItem(tab *sessionTab, row ui.Element, itemID defs.ItemID) {
+	// 1. 只匹配本行，等消息列表先挂载目标后再对齐成员。
+	t, c := kit.GetTheme(), ui.Current()
+	highlight := ui.NewSignal(false)
+	row.Style(style.Background(func() style.Color {
+		if highlight.Get() {
+			return t.Colors.Accent.Alpha(.16)
+		}
+		return style.Transparent
+	}))
+	ui.Watch(tab.replyJump.Get, func(ref, _ *defs.ReferenceContent) {
+		if ref == nil || ref.Source.ItemID != itemID {
+			return
+		}
+		ui.OnFrame(func(ui.Frame) bool {
+			if tab.replyJump.Peek() != ref {
+				return false
+			}
+			if !tab.replyLocated || row.Bounds().H == 0 {
+				return true
+			}
+			row.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.Center})
+			tab.replyLocated = false
+			tab.replyJump.Set(nil)
+			highlight.Set(true)
+			c.After(1800*time.Millisecond, func() { highlight.Set(false) })
+			return false
+		})
+	})
+}
+
 // itemView 绘制会话 Item 的正文或过程标题。
 func (d *Desktop) itemView(tab *sessionTab, reply replyRow, view viewItem, results map[string]*defs.ToolResult, mergedErrors []viewItem, columnWidth float32, showRetry bool) {
 	// 1. 内容缺失以局部错误显示，未知类型保留原始数据。
@@ -1026,7 +1157,7 @@ func (d *Desktop) itemView(tab *sessionTab, reply replyRow, view viewItem, resul
 		}
 	case defs.ItemToolResult:
 		if item.ToolResult != nil {
-			d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconWrench, Title: d.t("tool.result.earlier")}, func() {
+			d.activityItem(tab, key, view, kit.ActivityCardOpt{Icon: kit.IconWrench, Title: d.t("tool.result.earlier"), Status: getToolStatus("", "", item.ToolResult, false)}, func() {
 				d.messageImageStrip(tab, func() []*defs.ImageContent { return item.ToolResult.Images })
 				d.jsonView("tool-result", d.t("tool.result"), item.ToolResult, kit.JSONOpt{})
 			})
@@ -1124,13 +1255,25 @@ func (d *Desktop) isTurnResendUnavailable(tab *sessionTab, turnID defs.TurnID) b
 
 // activityItem 把 Item 画成一行 ActivityCard；展开状态按 key 保存，调试按钮只在悬停或聚焦本行时出现。
 func (d *Desktop) activityItem(tab *sessionTab, key string, view viewItem, opt kit.ActivityCardOpt, detail func()) {
-	// 1. 没有详情的条目不可展开，也不记录展开状态。
+	// 1. 详情抽屉只绘制标题和正文；会话行保留桌面折叠与独立操作。
+	if view.processDetailsSheet {
+		opt.DetailsOnly = true
+		kit.ActivityCard(nil, opt, nil, detail)
+		return
+	}
+	opt.OpenDetails = func() {
+		tab.processDetailsItem.Set(view.Item.ID)
+		tab.processDetailsOpen.Set(true)
+	}
 	open := ui.NewSignal(tab.itemExpanded[key])
-	ui.Effect(func() { tab.itemExpanded[key] = open.Get() })
+	ui.Watch(open.Get, func(next, previous bool) {
+		if next != previous {
+			tab.itemExpanded[key] = next
+		}
+	})
 	kit.ActivityCard(open, opt, func() {
 		d.inspectButtonSized(tab, view, kit.IconButtonProcessRow)
 	}, detail)
-
 }
 
 // instructionSource 在 Skill 和目录规则详情顶部显示来源路径及不同于默认值的 Executor。
@@ -1154,7 +1297,7 @@ func (d *Desktop) messageView(tab *sessionTab, reply replyRow, view viewItem, ke
 		preview, clipped := getMessagePreviewText(fullText, userMessagePreviewHardMaxLines, userMessagePreviewMaxRunes)
 		long := clipped || isTextExceedingLines(preview, max(0, columnWidth-t.ActivityInlineBodyInset()), t.Typography.Font, t.Typography.BodySize, userMessagePreviewLines)
 		var detail func()
-		if long || strings.Contains(fullText, "![") || slices.ContainsFunc(item.Message.Content, func(part *defs.Content) bool { return part != nil && part.Image != nil }) {
+		if view.processDetailsSheet || long || strings.Contains(fullText, "![") || slices.ContainsFunc(item.Message.Content, func(part *defs.Content) bool { return part != nil && part.Image != nil }) {
 			detail = func() { d.contentView(tab, reply, item.ID, "", item.Message.Content, false) }
 		}
 		body := &kit.ActivityInlineBody{FollowedByProcess: reply.followedByProcess}
@@ -1371,8 +1514,13 @@ func (d *Desktop) reasoningLine(tab *sessionTab, read func() viewItem, key strin
 		return opt
 	}
 	// 2. 记住本条思考的展开状态。
+	view := ui.Untrack(read)
 	open := ui.NewSignal(tab.itemExpanded[key])
-	ui.Effect(func() { tab.itemExpanded[key] = open.Get() })
+	ui.Watch(open.Get, func(next, previous bool) {
+		if next != previous {
+			tab.itemExpanded[key] = next
+		}
+	})
 	// 3. 首段可读文字到达后显示展开入口，后续增量只更新正文。
 	text := func() string {
 		v := read()
@@ -1389,7 +1537,10 @@ func (d *Desktop) reasoningLine(tab *sessionTab, read func() viewItem, key strin
 				kit.MarkdownStream(text, func() bool { return !read().Streaming }, opt)
 			}
 		}
-		kit.ActivityLine(kit.ActivityLineOpt{Summary: line, Open: open, Details: details})
+		kit.ActivityLine(kit.ActivityLineOpt{Summary: line, Open: open, Details: details, DetailsOnly: view.processDetailsSheet, OpenDetails: func() {
+			tab.processDetailsItem.Set(view.Item.ID)
+			tab.processDetailsOpen.Set(true)
+		}})
 	})
 }
 
@@ -1671,6 +1822,7 @@ func (d *Desktop) messageMarkdownOptions(tab *sessionTab, itemID defs.ItemID, st
 	// 1. 用图片在正文中的位置区分同一地址的多次引用。
 	c := ui.Current()
 	return kit.MarkdownOpt{OnLink: func(address string) {
+		tab.processDetailsOpen.Set(false)
 		if !isWebLink(address) {
 			if ui.SafeToOpen(address) {
 				c.OpenURL(address)
@@ -1738,6 +1890,10 @@ func (d *Desktop) linkPickerView() {
 		if !sheet {
 			panel.Style(style.Width(t.Space(74)), style.MaxWidth(style.Percent(95)))
 		}
+		separator := func() { kit.MenuSeparator() }
+		if sheet {
+			separator = kit.SheetSeparator
+		}
 		// 面板离场时仍显示最后一次点击的地址。
 		var panelLink *conversationLink
 		ui.DynamicOn(func() *conversationLink {
@@ -1749,7 +1905,7 @@ func (d *Desktop) linkPickerView() {
 			kit.StyleSelectOption(ui.Row(), false, func() {
 				t.TextRole(ui.Text(link.address), kit.TextToken).Style(style.TextColor(t.Colors.TextSecondary), style.SingleLine(true), style.Ellipsis("…"), style.MinWidth(0), style.Shrink(1))
 			})
-			kit.MenuSeparator()
+			separator()
 			choose := func(behavior string) {
 				open.Set(false)
 				if remember.Peek() {
@@ -1765,8 +1921,12 @@ func (d *Desktop) linkPickerView() {
 			executor, _ := link.workspace.getBrowserLinkTarget()
 			kit.ListRow(kit.ListRowOpt{PopoverHighlight: highlight, Icon: kit.IconGlobe, Title: d.t("links.openWorkspace"), Disabled: executor == ""}).OnClick(func() { choose("workspace") })
 			kit.ListRow(kit.ListRowOpt{PopoverHighlight: highlight, Icon: kit.IconArrowUpRight, Title: d.t("links.openSystem")}).OnClick(func() { choose("system") })
-			kit.MenuSeparator()
-			kit.Checkbox(remember, d.t("links.remember"), highlight)
+			separator()
+			if sheet {
+				kit.SheetCheckbox(remember, d.t("links.remember"))
+			} else {
+				kit.Checkbox(remember, d.t("links.remember"), highlight)
+			}
 		})
 	})
 }
@@ -2073,11 +2233,16 @@ func (tab *sessionTab) applyHookRun(event *runtimeclient.HookRunChanged) {
 			if tab.items[i].Ordinal == 0 {
 				tab.items[i].Item = tab.items[i].Item.Clone()
 				tab.items[i].Item.HookRun = event.Run.Clone()
+				tab.refreshTrajectoryTail(i)
 			}
 			return
 		}
 	}
 	tab.items = append(tab.items, viewItem{Item: &defs.Item{ID: defs.ItemID("hook-" + string(event.Run.ID)), TurnID: event.TurnID, Kind: defs.ItemHookRun, HookRun: event.Run.Clone()}})
+	if tr := tab.trajectory; tr != nil && tab.displayedHistory == nil {
+		i := len(tab.items) - 1
+		tr.appendItems(tab.items[i:], i)
+	}
 }
 
 // equalMessageRow 用已保存条目的身份和流式追加版本隔离无关更新。

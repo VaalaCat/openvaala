@@ -4,7 +4,7 @@
 
 ## 连接桌面面板 {#desktop-panel}
 
-先选对话的默认 Executor，再从标签栏的「+」菜单（窄屏用标签页抽屉）打开「桌面」。Android 版只在连接远程 Runtime 服务时提供这个入口。
+从标签栏的「+」菜单（手机用工作区标签抽屉）打开「桌面」，有多台可用机器时在菜单里选，不必更改对话默认 Executor。Android 版只在连接远程 Runtime 服务时提供这个入口。
 
 1. **本机**：选 `local`。用 App 启动的 Runtime 服务自带桌面服务；用 CLI 启动的，要在运行 `openvaala` 的机器上[另装 `openvaala-envd`](../getting-started/install.md#desktop-host)。不用填 VNC 地址。
 2. **SSH**：添加并选择 [SSH Executor](../configuration/executors.md#ssh-executor)。用配置里的 SSH 用户登录目标机器，把 `openvaala-envd` 装进该用户的 `~/.local/bin` 或 `PATH`。不必在远端装 `openvaala` 或 App。要看已登录的桌面，请用能访问该桌面会话的账号。

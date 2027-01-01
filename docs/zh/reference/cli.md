@@ -18,6 +18,7 @@ openvaala session                  管理会话
 openvaala agent                    列举 Agent 和选项
 openvaala executor                 列举 Executor 和运行工具
 openvaala exec                     在 Executor 上运行命令
+openvaala cp                       在 Executor 之间复制单个文件
 openvaala terminal                 管理交互终端
 openvaala skill                    列举、搜索及读取 skill
 openvaala mcp-bridge               为 Agent 进程转发 stdio MCP，通常由 Agent 自动调用
@@ -196,6 +197,14 @@ openvaala executor tool write_file '{"path":"notes.txt","content":"First line\n"
 ```
 
 `write_file` 示例使用 `default` 套件。工具失败时显示 `[code] message`，如有部分结果也会一并显示。
+
+## cp
+
+```bash
+openvaala cp local:dist/setup.exe 'vaadesk:C:\Users\me\Downloads\'
+```
+
+两端都要写成 `机器:路径`，机器名可用 `openvaala executor ls` 查询。目标以分隔符结尾或已是目录时，保留源文件名；默认不覆盖，加 `--overwrite` 才替换已有文件。连接和 `--conversation` 同 `exec`；相对路径按各自 Executor 的工作区解析，`--cwd` 可同时改变两端的起点。Ctrl+C 取消复制。
 
 ## terminal
 

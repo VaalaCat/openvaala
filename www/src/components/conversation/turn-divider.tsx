@@ -152,10 +152,12 @@ export function TurnTokenUsage({
 // Turn 状态：运行中显示加载格点，结束后是带颜色的点和文字，serve 新增的状态用中性色、原样显示；分隔行和右栏 Turn 列表共用
 export function TurnStatusLabel({
   status,
+  textOnly = false,
   isIconOnlyWhenCompleted = false,
   iconContainerClassName,
 }: {
   status: TurnStatus
+  textOnly?: boolean
   // 已完成时只画绿点，文字只给读屏（分隔行每一轮都有，失败、中断仍写文字）
   isIconOnlyWhenCompleted?: boolean
   iconContainerClassName?: string
@@ -164,6 +166,7 @@ export function TurnStatusLabel({
   const known = turnStatuses[status]
   const tone = known?.tone ?? "neutral"
   const label = known ? t(known.labelKey) : status
+  if (textOnly) return label
   return (
     <span className="flex min-w-0 items-center gap-2">
       <span

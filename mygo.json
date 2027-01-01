@@ -1,7 +1,7 @@
 {
   "name": "OpenVaala",
   "slug": "openvaala",
-  "identifier": "cloud.vaala.openvaala.desktop",
+  "identifier": "cat.vaala.openvaala.desktop",
   "version": "0.2.0",
   "main": "./cmd/openvaala-app",
   "out": "dist/desktop",
@@ -34,6 +34,9 @@
     "minSdk": 26,
     "cleartextLocalhost": true,
     "permissions": ["CAMERA"]
+  },
+  "windows": {
+    "installerInclude": "script/desktop-identifier-upgrade.nsh"
   },
   "linux": {
     "webview": true,

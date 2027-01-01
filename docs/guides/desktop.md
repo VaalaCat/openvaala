@@ -50,7 +50,7 @@ A runtime server started by the desktop app keeps running after you close the wi
 
 A runtime server started by the desktop App has a desktop host built in. If the App connects to a server started by the standalone `openvaala` CLI, [install `openvaala-envd` separately](../getting-started/install.md#desktop-host) on the server or configure VNC for the executor. Installing the App on the viewing device doesn’t install the host on the remote machine.
 
-When you upgrade `openvaala`, upgrade any separately installed `openvaala-envd` to the same version. The desktop panel warns if the versions don’t match.
+The desktop panel warns if the separately installed `openvaala-envd` reports a release older than v0.11.6. It does not need to match the server’s version.
 
 Closing a window does not stop anything you have sent: running turns continue and may keep using your model provider's quota. Terminals opened in the native interface's terminal panel keep running too, and come back in the terminal panel the next time you start the app.
 
@@ -74,9 +74,15 @@ Both interfaces can switch between English and Chinese and between light and dar
 
 ## Desktop and browser panels
 
+Open a terminal or browser from the workspace tab bar’s **+** menu (the workspace tab drawer on a phone). If several machines allowed in the conversation support the action, pick one first; if there is only one, it opens directly.
+
 In the MyGo native interface, **Desktop** appears in the tab bar **+** menu or tab drawer whenever any executor has a desktop available; if several do, choose one from the submenu without changing the conversation’s work location. On Android, this entry is available only when connected to a remote runtime server, not the app's built-in local server. You can watch the screen, click, drag, scroll, type and send key combinations. Clipboard sync and resolution changes depend on the desktop source. See [local, SSH, and VNC setup](computer-use.md#desktop-panel) and [troubleshooting](computer-use.md#desktop-troubleshooting).
 
-New remote desktop tabs open in **Read-only** mode in both the native and web interfaces. Turn it off in the toolbar to take control. The tab keeps your choice when you switch away or reconnect; closing it and opening a new one starts in read-only mode again. The native toolbar keeps the **Read-only** button in narrow panels and on touch screens. The browser panel still lets you turn on **Read-only** manually; when narrow, find it in the toolbar's **⋯** menu. Read-only mode does not stop the Agent from working. In WebView, see [Web UI](web.md).
+With one web page, use **+** beside the address bar; multiple pages show a tab row above the toolbar. A narrow panel uses a number button instead; on a phone it opens a bottom drawer. As space runs out, **Window size**, **Quality and frame rate**, and **Read-only** move into **⋯**, where you can also switch or end remote sessions.
+
+New remote desktop tabs open in **Read-only** mode in both the native and web interfaces. Turn it off in the toolbar to take control. The tab keeps your choice when you switch away or reconnect; closing it and opening a new one starts in read-only mode again. The native toolbar keeps the **Read-only** button in narrow panels and on touch screens. Turn on **Read-only** manually in the browser panel. Use the toolbar’s eye button to turn it off. Read-only mode does not stop the Agent from working. In WebView, see [Web UI](web.md).
+
+In both interfaces, remote desktops start at **16-bit** color if you haven't chosen a color depth. Use **View** to change it. A tab keeps its choice when you switch away or reconnect, and new tabs start with your last choice. Hosts that don't offer color depth controls, including VNC, continue to use 32-bit color and don't show the color depth menu.
 
 ## Platform notes
 

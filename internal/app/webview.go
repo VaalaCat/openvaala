@@ -3,9 +3,11 @@ package app
 import (
 	"errors"
 	"github.com/VaalaCat/mygo"
+	s "github.com/VaalaCat/mygo/style"
 	"github.com/VaalaCat/mygo/ui"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"net/url"
+	"runtime"
 	"strings"
 )
 
@@ -72,6 +74,7 @@ func (d *Desktop) setUIMode(mode UIMode) {
 	d.uiMode.Set(mode)
 	d.windowHidden = d.suspended || mode == UIModeWebView
 	d.visibilityChanged.Notify()
+	d.publishAppState()
 	d.installMenu()
 }
 func (d *Desktop) restoreAppConversation() {
@@ -92,6 +95,9 @@ func (d *Desktop) createWebview() error {
 	}
 	if d.webviewProxy == nil {
 		d.webviewProxy = newWebviewProxy()
+		if runtime.GOOS == "android" {
+			d.webviewProxy.keyboardDesktop = d
+		}
 	}
 	if d.webviewProxy.assets == nil {
 		return errors.New("WebUI assets unavailable")
@@ -109,6 +115,53 @@ func (d *Desktop) createWebview() error {
 	d.webviewChanged.Notify()
 	return nil
 }
+
+// showEmbeddedWebview 只在安卓对话输入期间让键盘覆盖网页。
+func (d *Desktop) showEmbeddedWebview(android bool) ui.Element {
+	view := ui.WebView(d.embeddedWebView)
+	fill := s.Of(s.Width(s.Fill), s.Height(s.Fill))
+	if !android {
+		return view.Style(fill)
+	}
+	c := ui.Current()
+	size, safe := c.Size(), c.SafeArea()
+	// 窗口挂载前已读取安全区；底部为 0 也可以是有效基线。
+	bottom := safe.Peek().Bottom
+	type keyboard struct {
+		stream *webviewKeyboardStream
+		bottom float32
+		size   ui.Size
+	}
+	ui.Watch(func() keyboard {
+		return keyboard{d.webviewKeyboard.Get(), safe.Get().Bottom, size.Get()}
+	}, func(k, previous keyboard) {
+		if previous.size != (ui.Size{}) && k.size != previous.size {
+			bottom = k.bottom
+			if k.stream != nil {
+				k.stream.stop()
+				d.webviewKeyboard.Set(nil)
+			}
+			return
+		}
+		if k.stream == nil {
+			bottom = min(bottom, k.bottom)
+			return
+		}
+		select {
+		case <-k.stream.heights:
+		default:
+		}
+		k.stream.heights <- max(0, k.bottom-bottom)
+	})
+	return view.Style(s.Dynamic(func() s.Attr {
+		if d.webviewKeyboard.Get() == nil {
+			return fill
+		}
+		win, in := size.Get(), safe.Get()
+		return s.Of(s.Position(s.Absolute), s.Top(in.Top), s.Left(in.Left), s.Width(win.Width-in.Left-in.Right), s.Height(win.Height-in.Top-bottom))
+	}))
+}
+
 func (d *Desktop) restoreWebview() {
 	old := d.webviewProxy.origin.Load()
 	origin, err := d.webviewProxy.EnsureRunning(d.ctx)

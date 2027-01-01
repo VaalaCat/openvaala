@@ -7,11 +7,11 @@ require (
 	charm.land/bubbletea/v2 v2.1.0
 	charm.land/glamour/v2 v2.0.1
 	charm.land/lipgloss/v2 v2.0.6
-	github.com/VaalaCat/go-desktop v0.2.2
-	github.com/VaalaCat/go-desktop/codec/video/hwcodec v0.2.2
+	github.com/VaalaCat/go-desktop v0.2.3-0.20270101093534-f71594ab6142
+	github.com/VaalaCat/go-desktop/codec/video/hwcodec v0.2.3-0.20270101093534-f71594ab6142
 	github.com/VaalaCat/llmkit v0.0.2
-	github.com/VaalaCat/mygo v1.0.0-beta.15.vaala.1
-	github.com/VaalaCat/mygo-kit v0.0.0-20261227174957-f3634f0cbcac
+	github.com/VaalaCat/mygo v0.0.0-20270101081033-f01a81165fdf
+	github.com/VaalaCat/mygo-kit v0.0.0-20270101094139-412589742908
 	github.com/bmatcuk/doublestar/v4 v4.10.4
 	github.com/charmbracelet/colorprofile v0.4.3
 	github.com/charmbracelet/x/ansi v0.12.2
@@ -19,6 +19,7 @@ require (
 	github.com/coder/guts v1.7.1
 	github.com/coder/websocket v1.8.17
 	github.com/creack/pty v1.1.24
+	github.com/dop251/goja v0.0.0-20260311135729-065cd970411c
 	github.com/ebitengine/purego v0.11.3
 	github.com/failsafe-go/failsafe-go v0.9.6
 	github.com/gin-gonic/gin v1.12.0
@@ -53,6 +54,7 @@ require (
 	go.opentelemetry.io/otel/trace v1.47.0
 	golang.org/x/crypto v0.61.0
 	golang.org/x/image v0.46.0
+	golang.org/x/mod v0.43.0
 	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
@@ -72,7 +74,7 @@ require (
 	github.com/JohannesKaufmann/dom v0.3.1 // indirect
 	github.com/JohannesKaufmann/html-to-markdown/v2 v2.5.2 // indirect
 	github.com/ProtonMail/go-crypto v1.4.1 // indirect
-	github.com/VaalaCat/go-desktop/codec/h264/hwcodec v0.2.2 // indirect
+	github.com/VaalaCat/go-desktop/codec/h264/hwcodec v0.2.3-0.20270101093534-f71594ab6142 // indirect
 	github.com/aiwaki/makc v0.4.0 // indirect
 	github.com/alecthomas/chroma/v2 v2.14.0 // indirect
 	github.com/atotto/clipboard v0.1.4 // indirect
@@ -98,7 +100,6 @@ require (
 	github.com/cloudflare/circl v1.6.2 // indirect
 	github.com/cloudwego/base64x v0.1.6 // indirect
 	github.com/dlclark/regexp2 v1.11.5 // indirect
-	github.com/dop251/goja v0.0.0-20260311135729-065cd970411c // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/fatih/structtag v1.2.0 // indirect
 	github.com/fsnotify/fsnotify v1.9.0 // indirect
@@ -127,7 +128,7 @@ require (
 	github.com/jinzhu/inflection v1.0.0 // indirect
 	github.com/jinzhu/now v1.1.5 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
-	github.com/klauspost/compress v1.18.6 // indirect
+	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
 	github.com/kr/fs v0.1.0 // indirect
 	github.com/leodido/go-urn v1.4.0 // indirect
@@ -169,7 +170,6 @@ require (
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	go.yaml.in/yaml/v4 v4.0.0-rc.4 // indirect
 	golang.org/x/arch v0.22.0 // indirect
-	golang.org/x/mod v0.43.0 // indirect
 	golang.org/x/oauth2 v0.36.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/time v0.15.0 // indirect

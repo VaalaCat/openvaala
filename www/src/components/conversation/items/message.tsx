@@ -228,17 +228,35 @@ function AgentMessageBody({
     observer.observe(preview)
     return () => observer.disconnect()
   }, [text])
+  const disclosure = useItemDisclosure()
+  const body = (
+    <>
+      <MarkdownView text={text} viewStateKey={viewStateKey} />
+      <MessageImages contents={contents} messageKey={viewStateKey} />
+    </>
+  )
+  const heading = (
+    <ItemHeader
+      icon={MessageSquare}
+      title={title}
+      actions={source}
+      status={status}
+      tone={tone}
+      open={open}
+      onOpenChange={isLong || hasImages || open ? onOpenChange : undefined}
+    />
+  )
+  if (onOpenChange && disclosure?.inDetailsDrawer)
+    return (
+      <>
+        {heading}
+        {source}
+        <div className="flex flex-col gap-2 pb-3">{body}</div>
+      </>
+    )
   return (
     <Collapsible open={open} onOpenChange={onOpenChange}>
-      <ItemHeader
-        icon={MessageSquare}
-        title={title}
-        actions={source}
-        status={status}
-        tone={tone}
-        open={open}
-        onOpenChange={isLong || hasImages || open ? onOpenChange : undefined}
-      />
+      {heading}
       <div
         hidden={!text && !open}
         className="ml-2 min-w-0 border-l py-2 pr-2 pl-6"
@@ -257,8 +275,7 @@ function AgentMessageBody({
         <CollapsibleContent keepMounted className="process-disclosure-panel">
           {isChosen && (
             <div className="process-disclosure-content flex flex-col gap-2">
-              <MarkdownView text={text} viewStateKey={viewStateKey} />
-              <MessageImages contents={contents} messageKey={viewStateKey} />
+              {body}
             </div>
           )}
         </CollapsibleContent>

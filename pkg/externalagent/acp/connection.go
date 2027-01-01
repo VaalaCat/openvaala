@@ -48,6 +48,7 @@ func (s *acpAgentSession) startACPConnection(ctx context.Context, ws workspace.W
 	initialize, err := mergeParamOverwrite(sdk.InitializeRequest{
 		ProtocolVersion: sdk.ProtocolVersionNumber,
 		ClientCapabilities: sdk.ClientCapabilities{Meta: map[string]any{
+			"terminal_output": true,
 			"jetbrains": map[string]any{"air": map[string]any{
 				"version": 1, "capabilities": []string{"asyncTasks"},
 			}},

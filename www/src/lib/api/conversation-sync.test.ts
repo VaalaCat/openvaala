@@ -714,10 +714,11 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
       h.connection.connect()
       await flush()
       // 3. t1 不再记为 running，改看 Turn 记录；t2 是终态，t3 仍在执行。
-      assert.deepEqual(h.sync.$turns.get(), {
-        t2: { status: "completed" },
-        t3: { status: "running" },
-      })
+      const { t2, t3, t1 } = h.sync.$turns.get()
+      assert.equal(t1, undefined)
+      assert.equal(t2.status, "completed")
+      assert.equal(t3.status, "running")
+      assert.equal(typeof t3.startedAt, "number")
     },
   },
   {
@@ -1084,6 +1085,29 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
     },
   },
   {
+    name: "file_copy_keeps_latest_progress",
+    async run(h) {
+      await h.start()
+      for (const bytes of [12_000_000, 123_000_000]) {
+        h.connection.push(
+          notification("item/toolProgress", {
+            turn_id: "t1",
+            item_index: 3,
+            tool_progress: {
+              call_id: "copy",
+              stream: "file_copy",
+              content: { bytes, total: 200_000_000 },
+            },
+          })
+        )
+      }
+      assert.deepEqual(h.sync.$toolProgress.get().copy?.content, {
+        bytes: 123_000_000,
+        total: 200_000_000,
+      })
+    },
+  },
+  {
     name: "conversation_status_for_child_session",
     async run(h) {
       // 1. 对话订阅推来子 Session 的运行信息：$sessions 多出这个 Session。
@@ -1294,6 +1318,7 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
       ]
       for (const params of cases) {
         h.connection.push(notification("turn/started", { turn_id: "t1" }))
+        const startedAt = h.sync.$turns.get().t1.startedAt
         h.connection.push(
           notification("turn/finished", {
             turn_id: "t1",
@@ -1302,6 +1327,7 @@ const tests: { name: string; run: (h: Harness) => Promise<void> }[] = [
           })
         )
         assert.deepEqual(h.sync.$turns.get().t1, {
+          startedAt,
           status: params.status,
           finalModelCallID: params.final_model_call_id,
           error: params.error,
@@ -1492,6 +1518,7 @@ for (const event of [
           item: messageItem("reply", "t1", "before"),
         })
       )
+      const receivedAt = h.sync.$items.get()[0].receivedAt
       h.connection.push(textDelta("t1", 0, "-delta"))
       const observed: (string | undefined)[] = []
       const stopListening = h.sync.$items.listen((items) =>
@@ -1554,6 +1581,10 @@ for (const event of [
             ? "before-delta"
             : "final"
       assert.equal(getText(h.sync.$items.get()[0]), expected)
+      if (event === "reconnect" || event === "subscription/closed") {
+        assert.notEqual(receivedAt, undefined)
+        assert.equal(h.sync.$items.get()[0].receivedAt, receivedAt)
+      }
       // 2. 原定时器不能再发布，停止期间的新通知也不写入。
       const settled = h.sync.$items.get()
       const count = observed.length
@@ -2106,7 +2137,14 @@ test("session_only_sync_turns_follow_the_root_session_info_after_reconnect", asy
     const stop = sync.run()
     try {
       await flush()
-      assert.deepEqual(sync.$turns.get(), each.wantBefore, each.name)
+      const statuses = () =>
+        Object.fromEntries(
+          Object.entries(sync.$turns.get()).map(([id, turn]) => [
+            id,
+            { status: turn.status },
+          ])
+        )
+      assert.deepEqual(statuses(), each.wantBefore, each.name)
       // 重连：根 Session 的同步多一次对话级订阅，晚于只读同步完成，新的 Session 信息才写进来。
       h.connection.connect()
       await flush()
@@ -2118,7 +2156,7 @@ test("session_only_sync_turns_follow_the_root_session_info_after_reconnect", asy
         },
         each.name
       )
-      assert.deepEqual(sync.$turns.get(), each.wantAfter, each.name)
+      assert.deepEqual(statuses(), each.wantAfter, each.name)
       assert.equal(sync.$syncState.get(), "synced", each.name)
     } finally {
       stop()

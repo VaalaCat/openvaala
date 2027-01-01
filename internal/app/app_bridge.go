@@ -47,6 +47,7 @@ type AppBootstrap struct {
 	ActiveConvID     string           `json:"activeConversationId,omitempty"`
 	Servers          []AppServer      `json:"servers"`
 	TitleBar         *webViewTitleBar `json:"titleBar,omitempty"`
+	WebViewHidden    bool             `json:"webViewHidden,omitempty"`
 }
 
 // AppPreferencePatch 只提交改动的偏好。
@@ -181,6 +182,9 @@ func (d *Desktop) appBootstrap() AppBootstrap {
 	p := &d.preferences
 	target, _ := d.getActiveServerTarget()
 	state := AppBootstrap{Platform: "desktop", UIMode: p.UIMode, Language: p.Language, Theme: p.Theme, LinkOpenBehavior: p.LinkOpenBehavior, ActiveServerID: target.ID, TitleBar: d.webViewTitleBar}
+	if window, ok := d.window.(*mygo.Window); ok {
+		state.WebViewHidden = p.UIMode != UIModeWebView || d.suspended || d.screenLocked || !window.IsVisible() || window.IsMinimized()
+	}
 	if d.isMobile() {
 		state.Platform = "mobile"
 	}

@@ -97,6 +97,7 @@ public enum RuntimeMethods {
     public static let desktopDetach = RPCMethod<DesktopDetachParams, EmptyResult>(name: "desktop/detach")
     public static let desktopJoin = RPCMethod<JoinDesktopParams, EmptyResult>(name: "desktop/join")
     public static let executorConfigList = RPCMethod<EmptyParams, ListExecutorConfigsResult>(name: "executor/config/list")
+    public static let executorCopyFile = RPCMethod<ExecutorCopyFileRequest, FileCopyResult>(name: "executor/copyFile")
     public static let executorDelete = RPCMethod<DeleteExecutorParams, SetDefinitionsResult>(name: "executor/delete")
     public static let executorExec = RPCMethod<ExecutorExecRequest, ExecutorExecResult>(name: "executor/exec")
     public static let executorGetConnectCommands = RPCMethod<GetExecutorConnectCommandsParams, GetExecutorConnectCommandsResult>(name: "executor/getConnectCommands")
@@ -200,6 +201,7 @@ public enum ServerNotification: Codable, Sendable {
     case conversationTitleUpdated(ConversationTitleUpdatedParams)
     case desktopClosed(DesktopClosedParams)
     case desktopHostVersionMismatch(DesktopHostVersionMismatchParams)
+    case executorCopyFileProgress(ExecutorCopyFileProgressParams)
     case executorStatusUpdated(ExecutorStatusUpdatedParams)
     case hookCompleted(HookRunParams)
     case hookStarted(HookRunParams)
@@ -244,6 +246,7 @@ public enum ServerNotification: Codable, Sendable {
         case "conversation/titleUpdated": self = .conversationTitleUpdated(try fields.decode(ConversationTitleUpdatedParams.self, forKey: .params))
         case "desktop/closed": self = .desktopClosed(try fields.decode(DesktopClosedParams.self, forKey: .params))
         case "desktop/host_version_mismatch": self = .desktopHostVersionMismatch(try fields.decode(DesktopHostVersionMismatchParams.self, forKey: .params))
+        case "executor/copyFileProgress": self = .executorCopyFileProgress(try fields.decode(ExecutorCopyFileProgressParams.self, forKey: .params))
         case "executor/statusUpdated": self = .executorStatusUpdated(try fields.decode(ExecutorStatusUpdatedParams.self, forKey: .params))
         case "hook/completed": self = .hookCompleted(try fields.decode(HookRunParams.self, forKey: .params))
         case "hook/started": self = .hookStarted(try fields.decode(HookRunParams.self, forKey: .params))
@@ -305,6 +308,9 @@ public enum ServerNotification: Codable, Sendable {
             try fields.encode(params, forKey: .params)
         case .desktopHostVersionMismatch(let params):
             try fields.encode("desktop/host_version_mismatch", forKey: .method)
+            try fields.encode(params, forKey: .params)
+        case .executorCopyFileProgress(let params):
+            try fields.encode("executor/copyFileProgress", forKey: .method)
             try fields.encode(params, forKey: .params)
         case .executorStatusUpdated(let params):
             try fields.encode("executor/statusUpdated", forKey: .method)
@@ -1081,9 +1087,9 @@ public struct SessionDetails: Codable, Sendable {
     public var compactModel: ModelDefinition?
     public var executors: [ExecutorDetails]?
     public var skills: [String]?
-    public var tools: [String]?
+    public var tools: [ToolDefinition]?
 
-    public init(mcpServers: [String]? = nil, capabilities: ExternalCapabilities? = nil, conversationID: ConversationID, title: String, session: Session, model: ModelDefinition? = nil, compactModel: ModelDefinition? = nil, executors: [ExecutorDetails]? = nil, skills: [String]? = nil, tools: [String]? = nil) {
+    public init(mcpServers: [String]? = nil, capabilities: ExternalCapabilities? = nil, conversationID: ConversationID, title: String, session: Session, model: ModelDefinition? = nil, compactModel: ModelDefinition? = nil, executors: [ExecutorDetails]? = nil, skills: [String]? = nil, tools: [ToolDefinition]? = nil) {
         self.mcpServers = mcpServers
         self.capabilities = capabilities
         self.conversationID = conversationID
@@ -1120,7 +1126,7 @@ public struct SessionDetails: Codable, Sendable {
         self.compactModel = try fields.decodeIfPresent(ModelDefinition.self, forKey: .compactModel)
         self.executors = try fields.decodeIfPresent([ExecutorDetails].self, forKey: .executors)
         self.skills = try fields.decodeIfPresent([String].self, forKey: .skills)
-        self.tools = try fields.decodeIfPresent([String].self, forKey: .tools)
+        self.tools = try fields.decodeIfPresent([ToolDefinition].self, forKey: .tools)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1380,10 +1386,11 @@ public struct AgentConfig: Codable, Sendable {
     public var tools: [String]?
     public var skills: [String]?
     public var mcpServers: OptionalStringList?
+    public var codeMode: Bool?
     public var maxSteps: Int?
     public var acp: ACPCommand?
 
-    public init(name: String, type: AgentType? = nil, description: String? = nil, instructions: String? = nil, rootInstructions: String? = nil, model: AgentModelConfig? = nil, compactModel: AgentModelConfig? = nil, tools: [String]? = nil, skills: [String]? = nil, mcpServers: OptionalStringList? = nil, maxSteps: Int? = nil, acp: ACPCommand? = nil) {
+    public init(name: String, type: AgentType? = nil, description: String? = nil, instructions: String? = nil, rootInstructions: String? = nil, model: AgentModelConfig? = nil, compactModel: AgentModelConfig? = nil, tools: [String]? = nil, skills: [String]? = nil, mcpServers: OptionalStringList? = nil, codeMode: Bool? = nil, maxSteps: Int? = nil, acp: ACPCommand? = nil) {
         self.name = name
         self.type = type
         self.description = description
@@ -1394,6 +1401,7 @@ public struct AgentConfig: Codable, Sendable {
         self.tools = tools
         self.skills = skills
         self.mcpServers = mcpServers
+        self.codeMode = codeMode
         self.maxSteps = maxSteps
         self.acp = acp
     }
@@ -1409,6 +1417,7 @@ public struct AgentConfig: Codable, Sendable {
         case tools = "tools"
         case skills = "skills"
         case mcpServers = "mcp_servers"
+        case codeMode = "code_mode"
         case maxSteps = "max_steps"
         case acp = "acp"
     }
@@ -3733,6 +3742,27 @@ public enum ToolCallStatus: RawRepresentable, Codable, Sendable, Equatable {
     }
 }
 
+public struct ToolDefinition: Codable, Sendable {
+    public var name: String
+    public var description: String
+    public var inputSchema: JSONValue
+    public var mcpServerID: String?
+
+    public init(name: String, description: String, inputSchema: JSONValue, mcpServerID: String? = nil) {
+        self.name = name
+        self.description = description
+        self.inputSchema = inputSchema
+        self.mcpServerID = mcpServerID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name = "name"
+        case description = "description"
+        case inputSchema = "input_schema"
+        case mcpServerID = "mcp_server_id"
+    }
+}
+
 public struct ToolError: Codable, Sendable {
     public var code: String
     public var message: String
@@ -3945,11 +3975,13 @@ public enum TurnStatus: RawRepresentable, Codable, Sendable, Equatable {
 }
 
 public enum ExecutionStreamType: RawRepresentable, Codable, Sendable, Equatable {
+    case fileCopy
     case terminal
     case unknownValue(String)
 
     public init(rawValue: String) {
         switch rawValue {
+        case "file_copy": self = .fileCopy
         case "terminal": self = .terminal
         default: self = .unknownValue(rawValue)
         }
@@ -3957,6 +3989,7 @@ public enum ExecutionStreamType: RawRepresentable, Codable, Sendable, Equatable 
 
     public var rawValue: String {
         switch self {
+        case .fileCopy: "file_copy"
         case .terminal: "terminal"
         case .unknownValue(let value): value
         }
@@ -4418,6 +4451,39 @@ public struct ControlBrowserParams: Codable, Sendable {
         case url = "url"
         case width = "width"
         case height = "height"
+    }
+}
+
+public struct ExecutorCopyFileRequest: Codable, Sendable {
+    public var conversationID: ConversationID?
+    public var sourceExecutor: String
+    public var sourcePath: String
+    public var targetExecutor: String
+    public var targetPath: String
+    public var cwd: String?
+    public var overwrite: Bool?
+    public var reportProgress: Bool?
+
+    public init(conversationID: ConversationID? = nil, sourceExecutor: String, sourcePath: String, targetExecutor: String, targetPath: String, cwd: String? = nil, overwrite: Bool? = nil, reportProgress: Bool? = nil) {
+        self.conversationID = conversationID
+        self.sourceExecutor = sourceExecutor
+        self.sourcePath = sourcePath
+        self.targetExecutor = targetExecutor
+        self.targetPath = targetPath
+        self.cwd = cwd
+        self.overwrite = overwrite
+        self.reportProgress = reportProgress
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case conversationID = "conversation_id"
+        case sourceExecutor = "source_executor"
+        case sourcePath = "source_path"
+        case targetExecutor = "target_executor"
+        case targetPath = "target_path"
+        case cwd = "cwd"
+        case overwrite = "overwrite"
+        case reportProgress = "report_progress"
     }
 }
 
@@ -5413,6 +5479,21 @@ public struct EmptyParams: Codable, Sendable {
 
 public struct EmptyResult: Codable, Sendable {
     public init() {}
+}
+
+public struct ExecutorCopyFileProgressParams: Codable, Sendable {
+    public var bytes: Int64
+    public var total: Int64
+
+    public init(bytes: Int64, total: Int64) {
+        self.bytes = bytes
+        self.total = total
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case bytes = "bytes"
+        case total = "total"
+    }
 }
 
 public struct ExecutorStatusParams: Codable, Sendable {
@@ -8384,6 +8465,24 @@ public enum OrderBy: RawRepresentable, Codable, Sendable, Equatable {
 }
 
 public typealias Ordinal = UInt64
+
+public struct FileCopyResult: Codable, Sendable {
+    public var targetPath: String
+    public var bytes: Int64
+    public var overwritten: Bool
+
+    public init(targetPath: String, bytes: Int64, overwritten: Bool) {
+        self.targetPath = targetPath
+        self.bytes = bytes
+        self.overwritten = overwritten
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case targetPath = "target_path"
+        case bytes = "bytes"
+        case overwritten = "overwritten"
+    }
+}
 
 public struct ForwardRequest: Codable, Sendable {
     public var conversationID: ConversationID

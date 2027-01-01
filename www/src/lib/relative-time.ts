@@ -1,6 +1,8 @@
 const minuteMs = 60_000
 const hourMs = 60 * minuteMs
 const dayMs = 24 * hourMs
+const relativeFormats = new Map<string, Intl.RelativeTimeFormat>()
+const dateFormats = new Map<string, Intl.DateTimeFormat>()
 
 // 把毫秒时间戳显示成「5 分钟前」这样的相对时间；超过一周显示日期，不是今年的带上年份
 export function formatRelativeTime(
@@ -9,19 +11,21 @@ export function formatRelativeTime(
   now: number = Date.now()
 ): string {
   const elapsed = Math.max(0, now - timestamp)
-  const relative = new Intl.RelativeTimeFormat(language, {
-    numeric: "auto",
-    style: "short",
-  })
+  if (elapsed >= 7 * dayMs) return formatDate(timestamp, language, now, false)
+  let relative = relativeFormats.get(language)
+  if (!relative) {
+    relative = new Intl.RelativeTimeFormat(language, {
+      numeric: "auto",
+      style: "short",
+    })
+    relativeFormats.set(language, relative)
+  }
   if (elapsed < minuteMs) return relative.format(0, "second")
   if (elapsed < hourMs)
     return relative.format(-Math.floor(elapsed / minuteMs), "minute")
   if (elapsed < dayMs)
     return relative.format(-Math.floor(elapsed / hourMs), "hour")
-  if (elapsed < 7 * dayMs)
-    return relative.format(-Math.floor(elapsed / dayMs), "day")
-  const date = new Date(timestamp)
-  return date.toLocaleDateString(language, getShortDateOptions(date, now))
+  return relative.format(-Math.floor(elapsed / dayMs), "day")
 }
 
 // 显示本地日期和时分，跨年才显示年份。
@@ -30,24 +34,29 @@ export function formatShortDateTime(
   language: string,
   now: number = Date.now()
 ): string {
-  // 1. 沿用简短日期的年份规则，再加上时分。
-  const date = new Date(timestamp)
-  return date.toLocaleString(language, {
-    ...getShortDateOptions(date, now),
-    hour: "2-digit",
-    minute: "2-digit",
-  })
+  return formatDate(timestamp, language, now, true)
 }
 
-function getShortDateOptions(date: Date, now: number): Intl.DateTimeFormatOptions {
-  return {
-    year:
-      date.getFullYear() === new Date(now).getFullYear()
-        ? undefined
-        : "numeric",
-    month: "short",
-    day: "numeric",
+function formatDate(
+  timestamp: number,
+  language: string,
+  now: number,
+  withTime: boolean
+) {
+  const year = new Date(timestamp).getFullYear() !== new Date(now).getFullYear()
+  const key = `${language}/${year}/${withTime}`
+  let formatter = dateFormats.get(key)
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(language, {
+      year: year ? "numeric" : undefined,
+      month: "short",
+      day: "numeric",
+      hour: withTime ? "2-digit" : undefined,
+      minute: withTime ? "2-digit" : undefined,
+    })
+    dateFormats.set(key, formatter)
   }
+  return formatter.format(timestamp)
 }
 
 // Intl.DurationFormat 还不在 TypeScript 的 lib 里，只声明这里用到的部分

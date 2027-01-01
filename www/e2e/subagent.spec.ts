@@ -36,7 +36,7 @@ test(
       .getByRole("tabpanel", { name: "Agent", exact: true })
       .getByRole("link", { name: /helper/ })
     await expect(helper).toBeVisible()
-    await expect(helper).toContainText("空闲")
+    await expect(helper.getByRole("img", { name: "已完成" })).toBeVisible()
     // 3. 点进去：子 Agent 和主对话同在一个区域，仅显示只读的子 Agent 内容面板。
     await helper.click()
     await expect(page).toHaveURL(/\/sessions\/[^/]+$/)

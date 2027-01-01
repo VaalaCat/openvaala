@@ -14,6 +14,9 @@ type ExecutionStreamType string
 // ExecutionStreamTypeTerminal 是命令的输出，stdout、stderr 合在一起，按到达顺序排列。
 const ExecutionStreamTypeTerminal ExecutionStreamType = "terminal"
 
+// ExecutionStreamTypeFileCopy 是普通文件复制时的字节进度。
+const ExecutionStreamTypeFileCopy ExecutionStreamType = "file_copy"
+
 // ── Tool 执行结果 ──
 
 // ToolExecutionResult 是工具一次调用的返回：工具结果和这次调用顺带读到的目录规则。
@@ -24,6 +27,8 @@ type ToolExecutionResult struct {
 	AgentsInstructions []*defs.AgentsInstruction
 	// ShouldRefreshTools 这次工具调用是否要求 Agent 在下一次模型请求前刷新工具表？
 	ShouldRefreshTools bool
+	// HookRuns 是工具内部调用要交给 Agent 保存的 hook 记录。
+	HookRuns []*defs.HookRun
 }
 
 // ── ToolExecutor 事件 ──
@@ -78,6 +83,8 @@ type toolRoutes struct {
 	defaultID    string
 	// routes 按工具名第一次登记的顺序排列。
 	routes []*toolRoute
+	// definitions 包含补好 executor 参数的全部定义，按模型工具顺序排列。
+	definitions []*defs.ToolDefinition
 }
 
 // toolRoute 是工具表里的一个工具名：定义取自第一个提供方。

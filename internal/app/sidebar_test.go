@@ -1573,3 +1573,58 @@ func TestSidebarTouchMenuFocus(t *testing.T) {
 		})
 	}
 }
+
+// TestResidentSidebarPopups 检查预挂的触控侧栏仍可打开菜单、对话框和搜索。
+func TestResidentSidebarPopups(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, mode := range []string{"menu", "rename", "search"} {
+		t.Run(mode, func(t *testing.T) {
+			d := testDesktop()
+			d.mobilePlatform = new(true)
+			d.preferences.SidebarView = "time"
+			d.serverConnection.timePage = &sidebarConversationPage{loaded: true, entries: []dao.ConversationListEntry{{Conversation: defs.Conversation{ID: "other", Title: "Resident conversation", UpdatedAt: time.Now().UnixMilli()}}}}
+			tt := ui.NewTester(d.view, 390, 844)
+			defer tt.Close()
+			tt.SetInsets(40, 0, 24, 0)
+			tt.Advance(time.Second)
+			tap := func(label string) {
+				t.Helper()
+				bounds, ok := tt.Find(label)
+				if !ok {
+					t.Fatalf("找不到 %q：%v", label, tt.Texts())
+				}
+				tt.FingerDown(bounds.Center())
+				tt.FingerUp(bounds.Center())
+				tt.Advance(time.Second)
+			}
+			tap(d.t("toggle.sidebar"))
+			if mode == "search" {
+				tap(d.t("search.conversations"))
+				if !d.sidebarSearchOpen {
+					t.Fatal("搜索未打开")
+				}
+			} else {
+				tap(d.t("conversation.actions"))
+				if !tt.HasText(d.t("rename")) {
+					t.Fatal("菜单未显示", tt.Texts())
+				}
+				if mode == "rename" {
+					tap(d.t("rename"))
+					if !tt.HasExactText("Cancel") {
+						t.Fatal("重命名框未显示", tt.Texts())
+					}
+				}
+			}
+			tt.Key(0, ui.KeyEscape)
+			tt.Advance(time.Second)
+			if d.sidebarSearchOpen || !tt.HasText("Resident conversation") || tt.HasExactText("Cancel") || tt.HasText(d.t("rename")) {
+				t.Fatal("关闭弹层时未返回侧栏", tt.Texts())
+			}
+			tt.Key(0, ui.KeyEscape)
+			tt.Advance(time.Second)
+			if tt.HasText("Resident conversation") {
+				t.Fatal("第二次 Escape 未关闭侧栏")
+			}
+		})
+	}
+}

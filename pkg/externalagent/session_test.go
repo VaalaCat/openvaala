@@ -3,6 +3,7 @@ package externalagent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -20,6 +21,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/mcpclient"
 	"github.com/VaalaCat/openvaala/pkg/prompt"
 	"github.com/VaalaCat/openvaala/pkg/session"
+	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
 	"go.opentelemetry.io/otel"
@@ -299,6 +301,19 @@ func TestExternalSessionReplay(t *testing.T) {
 			if event.Err != nil || event.LastSavedOrdinal != int64(len(rows)) {
 				t.Fatalf("restore %+v, rows %d", event, len(rows))
 			}
+			if tc.bound {
+				q, _ := h.GetHistoryDAO()
+				for i, item := range rows {
+					if item.Item.UpdatedAt != 0 {
+						t.Fatalf("replayed item %d has a timestamp: %d", i, item.Item.UpdatedAt)
+					}
+				}
+				for item, err := range q.ScanItems(t.Context(), record.ConversationID, record.ID, storage.DirectionAsc) {
+					if err != nil || item.UpdatedAt != 0 {
+						t.Fatalf("scan replay item: %+v, %v", item, err)
+					}
+				}
+			}
 			if tc.child {
 				fork := rows[0].Item
 				if fork.Kind != defs.ItemSessionFork || fork.TurnID != "" || fork.ModelCallID != "" || *fork.SessionFork != (defs.SessionFork{SourceSessionID: "parent"}) {
@@ -317,6 +332,34 @@ func TestExternalSessionReplay(t *testing.T) {
 					t.Fatal("replay consumed new session identity")
 				}
 				delivery.reply <- nil
+				send(t, h.updates, ExternalSessionEvent(stream(delivery.id, 0, message(defs.IdentityAgent, "live answer"))))
+				send(t, h.updates, ExternalSessionEvent(&ExternalTurnFinishedEvent{TurnID: delivery.id, Status: defs.TurnStatusCompleted}))
+				nextEvent[*session.SessionTurnFinished](t, h)
+				page := h.history(t)
+				if int64(len(page)) != event.LastSavedOrdinal+2 {
+					t.Fatalf("history after live turn has %d items, want %d", len(page), event.LastSavedOrdinal+2)
+				}
+				for _, row := range page {
+					if (row.Item.UpdatedAt == 0) != (int64(row.Ordinal) <= event.LastSavedOrdinal) {
+						t.Fatalf("unexpected timestamp %d for ordinal %d (replay ends at %d)", row.Item.UpdatedAt, row.Ordinal, event.LastSavedOrdinal)
+					}
+				}
+				ws, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(t.TempDir()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				reloaded := newFakeProvider()
+				reloadDone := make(chan error, 1)
+				go func() { reloadDone <- h.Reload(t.Context(), ExternalSessionLaunch{Provider: reloaded, Workspace: ws}) }()
+				send(t, recv(t, reloaded.driver.connected), ExternalSessionEvent(ready()))
+				if err := recv(t, reloadDone); err != nil {
+					t.Fatal(err)
+				}
+				if !slices.EqualFunc(page, h.history(t), func(before, after dao.LoggedItem) bool {
+					return before.Ordinal == after.Ordinal && before.Item.ID == after.Item.ID && before.Item.UpdatedAt == after.Item.UpdatedAt
+				}) {
+					t.Fatal("driver reload changed saved history timestamps")
+				}
 			}
 		})
 	}
@@ -616,6 +659,158 @@ func TestExternalSessionAppendContextItems(t *testing.T) {
 		if done := nextEvent[*session.SessionTurnFinished](t, h); !slices.Equal(defs.GetItemIDs(done.InputItems), []defs.ItemID{id}) {
 			t.Fatalf("turn input IDs = %v", defs.GetItemIDs(done.InputItems))
 		}
+	}
+}
+
+func TestExternalSessionToolSaves(t *testing.T) {
+	for _, tt := range []struct {
+		name                string
+		status              defs.TurnStatus
+		returnsToolError    bool
+		interruptBeforeExit bool
+	}{
+		{name: "parallel", status: defs.TurnStatusCompleted},
+		{name: "interrupted without result", status: defs.TurnStatusInterrupted},
+		{name: "interrupted with failed result", status: defs.TurnStatusInterrupted, returnsToolError: true},
+		{name: "driver crash", status: defs.TurnStatusFailed},
+		{name: "driver exits after interrupt request", status: defs.TurnStatusFailed, interruptBeforeExit: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t, newRecord(), "", nil, nil)
+			send(t, h.updates, ExternalSessionEvent(ready()))
+			awaitRestore(t, h)
+			h.input(t, "run tools")
+			start := recv(t, h.provider.driver.starts)
+			start.reply <- nil
+			saveCall := func(id string, index int) {
+				t.Helper()
+				item := &defs.Item{ID: defs.NewItemID(), Kind: defs.ItemToolCall, ToolCall: &defs.ToolCall{CallID: id, Name: "bash", Arguments: `{"command":"sleep"}`}}
+				send(t, h.updates, ExternalSessionEvent(&ExternalAgentStreamEvent{TurnID: start.id, Event: &agent.AgentEvent{Type: agent.AgentEventItemStarted, ItemIndex: index, Item: item}}))
+				call := item.Clone()
+				call.ToolCall.Status = defs.ToolCallReady
+				send(t, h.updates, ExternalSessionEvent(stream(start.id, index, call)))
+				for {
+					rows := nextEvent[*session.SessionItemsSaved](t, h).Items
+					if len(rows) != 1 || rows[0].Item.ToolCall == nil {
+						continue
+					}
+					if rows[0].Item.ToolCall.CallID != id || rows[0].Item.ToolCall.Status != defs.ToolCallReady || rows[0].Item.UpdatedAt == 0 {
+						t.Fatalf("call was not saved as ready: %+v", rows[0].Item)
+					}
+					break
+				}
+			}
+			saveCall("first", 0)
+			wantOrder := []string{"call:first", "result:first"}
+			switch tt.status {
+			case defs.TurnStatusCompleted:
+				saveCall("second", 1)
+				wantOrder = []string{"call:first", "call:second", "result:second", "result:first"}
+				for i, id := range []string{"second", "first"} {
+					send(t, h.updates, ExternalSessionEvent(stream(start.id, i+2, &defs.Item{Kind: defs.ItemToolResult, ToolResult: &defs.ToolResult{CallID: id, Content: json.RawMessage(`"done"`)}})))
+				}
+			}
+			if tt.status == defs.TurnStatusInterrupted || tt.interruptBeforeExit {
+				if _, err := h.InterruptTurn(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				recv(t, h.provider.driver.interrupts)
+				if tt.returnsToolError {
+					send(t, h.updates, ExternalSessionEvent(stream(start.id, 1, &defs.Item{Kind: defs.ItemToolResult, ToolResult: &defs.ToolResult{
+						CallID: "first", Content: json.RawMessage(`"tool interrupted by user"`), Error: &defs.ToolError{Message: "ACP tool call failed"},
+					}})))
+				}
+			}
+			if tt.status == defs.TurnStatusFailed {
+				h.provider.driver.crash <- errors.New("backend exited")
+			} else {
+				send(t, h.updates, ExternalSessionEvent(&ExternalTurnFinishedEvent{TurnID: start.id, Status: tt.status}))
+			}
+			if end := nextEvent[*session.SessionTurnFinished](t, h); end.Status != tt.status {
+				t.Fatalf("turn status = %s, want %s", end.Status, tt.status)
+			}
+			var order []string
+			for _, row := range h.history(t) {
+				if call := row.Item.ToolCall; call != nil {
+					order = append(order, "call:"+call.CallID)
+				}
+				if result := row.Item.ToolResult; result != nil {
+					order = append(order, "result:"+result.CallID)
+					switch {
+					case tt.status == defs.TurnStatusCompleted:
+						if string(result.Content) != `"done"` {
+							t.Fatalf("result content = %s", result.Content)
+						}
+					case tt.status == defs.TurnStatusInterrupted || tt.interruptBeforeExit:
+						if result.Error == nil || result.Error.Code != "canceled" {
+							t.Fatalf("result error = %+v", result.Error)
+						}
+						if tt.returnsToolError && string(result.Content) != `"tool interrupted by user"` {
+							t.Fatalf("interrupted output = %s", result.Content)
+						}
+					case tt.status == defs.TurnStatusFailed:
+						if !result.IsOutcomeUnknown() {
+							t.Fatalf("result = %+v, want unknown outcome", result)
+						}
+					}
+				}
+			}
+			if !slices.Equal(order, wantOrder) {
+				t.Fatalf("saved order = %v, want %v", order, wantOrder)
+			}
+		})
+	}
+}
+
+func TestExternalSessionModelCallGroups(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		sequence []string
+		groups   []int
+	}{
+		{"sequential", []string{"call:a", "result:a", "call:b", "result:b", "reply"}, []int{1, 1, 2, 2, 3}},
+		{"parallel", []string{"thought", "call:a", "call:b", "result:b", "result:a", "thought", "reply"}, []int{1, 1, 1, 1, 1, 2, 2}},
+		{"outstanding call and reply", []string{"call:a", "reply", "result:a"}, []int{1, 2, 1}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t, newRecord(), "", nil, nil)
+			send(t, h.updates, ExternalSessionEvent(ready()))
+			awaitRestore(t, h)
+			h.input(t, "run tools")
+			start := recv(t, h.provider.driver.starts)
+			start.reply <- nil
+			for index, step := range tt.sequence {
+				kind, id, _ := strings.Cut(step, ":")
+				var item *defs.Item
+				switch kind {
+				case "thought":
+					item = &defs.Item{Kind: defs.ItemReasoning, Reasoning: &defs.Reasoning{Status: defs.ReasoningCompleted}}
+				case "call":
+					item = &defs.Item{Kind: defs.ItemToolCall, ToolCall: &defs.ToolCall{CallID: id, Name: "bash", Arguments: "{}", Status: defs.ToolCallReady}}
+				case "result":
+					item = &defs.Item{Kind: defs.ItemToolResult, ToolResult: &defs.ToolResult{CallID: id}}
+				case "reply":
+					item = message(defs.IdentityAgent, "done")
+				}
+				send(t, h.updates, ExternalSessionEvent(stream(start.id, index, item)))
+			}
+			send(t, h.updates, ExternalSessionEvent(&ExternalTurnFinishedEvent{TurnID: start.id, Status: defs.TurnStatusCompleted}))
+			end := nextEvent[*session.SessionTurnFinished](t, h)
+			rows := h.history(t)[1:]
+			if len(rows) != len(tt.groups) {
+				t.Fatalf("saved outputs = %d, want %d", len(rows), len(tt.groups))
+			}
+			groups := make(map[defs.ModelCallID]int)
+			for i, row := range rows {
+				id := row.Item.ModelCallID
+				if _, exists := groups[id]; !exists {
+					groups[id] = len(groups) + 1
+				}
+				if id == "" || groups[id] != tt.groups[i] || (tt.sequence[i] == "reply" && id != end.FinalModelCallID) {
+					t.Fatalf("%s: got group %d (%s), want %d; final group %s", tt.sequence[i], groups[id], id, tt.groups[i], end.FinalModelCallID)
+				}
+			}
+		})
 	}
 }
 

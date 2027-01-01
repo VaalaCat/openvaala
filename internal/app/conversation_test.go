@@ -1976,6 +1976,113 @@ func (c *openingPageClient) ListModels(ctx context.Context, _ *runtime.ListModel
 	return runtime.ModelList{}, nil
 }
 
+// TestSidebarConversationNavigation 检查手机各会话入口只在接受切换后收起侧栏。
+func TestSidebarConversationNavigation(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		name         string
+		search       bool
+		enter        bool
+		notification bool
+		dirty        bool
+		stale        bool
+	}{
+		{name: "conversation row"},
+		{name: "search result", search: true},
+		{name: "search Enter", search: true, enter: true},
+		{name: "notification", notification: true},
+		{name: "dirty settings", dirty: true},
+		{name: "expired connection", stale: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			d.mobilePlatform = new(true)
+			d.preferences.SidebarView = "time"
+			openIdleConversation(d, "")
+			server := d.serverConnection
+			target := defs.Conversation{ID: "target", RootSessionID: "target-root", Title: "Target conversation", UpdatedAt: 1}
+			entry := dao.ConversationListEntry{Conversation: target}
+			listed := entry
+			if tc.search {
+				listed.Conversation.Title = "Sidebar conversation"
+			}
+			server.timePage = &sidebarConversationPage{loaded: true, entries: []dao.ConversationListEntry{listed}}
+			tt := ui.NewTester(d.view, 390, 844)
+			defer tt.Close()
+			d.preferences.Workspace.ShowSidebar()
+			tt.Advance(time.Second)
+			if !tt.HasText(listed.Conversation.Title) {
+				t.Fatal("侧栏未打开", tt.Texts())
+			}
+			if tc.search {
+				d.conversationSearch = "target"
+				d.openSidebarSearch()
+				tt.Advance(time.Second)
+				server.searchPage = &sidebarConversationPage{loaded: true, entries: []dao.ConversationListEntry{entry}}
+				d.sidebarChanged.Notify()
+				tt.Frame()
+				if !d.sidebarSearchOpen || !tt.HasText(target.Title) {
+					t.Fatal("搜索结果未打开", tt.Texts())
+				}
+			}
+			if tc.dirty {
+				d.providerDraft = &providerDraft{ID: "unsaved"}
+			}
+			if tc.stale {
+				delete(d.serverConnections, server.profileID)
+				d.openSidebarConversation(server, target)
+				d.serverConnections[server.profileID] = server
+			} else if tc.enter {
+				tt.Key(0, ui.KeyEnter)
+			} else if tc.notification {
+				win := &notificationNavigationWindow{testUpdateWindow{updates: make(chan func(), 4)}}
+				d.window = win
+				d.handleConversationNotificationClick(server, target)
+				win.dispatch()
+				defer d.tasks.Wait()
+			} else {
+				bounds, ok := tt.Find(target.Title)
+				if !ok {
+					t.Fatal("找不到会话行", tt.Texts())
+				}
+				tt.FingerDown(bounds.Center())
+				tt.FingerUp(bounds.Center())
+			}
+			if tc.dirty || tc.stale {
+				if d.opening != nil || d.confirmOpen != tc.dirty {
+					t.Fatal("未拒绝这次切换")
+				}
+				if tc.dirty {
+					d.confirmOpen = false
+					d.dialogsChanged.Notify()
+				}
+			} else {
+				if d.opening == nil || d.opening.tab.workspace.record.ID != target.ID {
+					t.Fatal("未切换到目标会话", tt.Texts())
+				}
+				firstPage := make(chan conversationFirstPage, 1)
+				firstPage <- conversationFirstPage{}
+				d.opening.firstPage = firstPage
+				d.showOpeningPage(d.opening)
+				if d.workspace.record.ID != target.ID {
+					t.Fatal("未提交目标会话")
+				}
+			}
+			tt.Advance(time.Second)
+			if _, open := tt.Find(d.t("search.conversations")); open != (tc.dirty || tc.stale) {
+				t.Fatalf("侧栏打开=%v，界面=%v", open, tt.Texts())
+			}
+		})
+	}
+}
+
+// notificationNavigationWindow 在测试中只把通知的窗口操作留在系统外。
+type notificationNavigationWindow struct{ testUpdateWindow }
+
+func (*notificationNavigationWindow) Restore() {}
+func (*notificationNavigationWindow) Show()    {}
+func (*notificationNavigationWindow) Focus()   {}
+
 // finishTestNavigation 让原生导航用例等待订阅、异步分页和实际的工作台提交帧。
 func finishTestNavigation(t *testing.T, d *Desktop) {
 	t.Helper()

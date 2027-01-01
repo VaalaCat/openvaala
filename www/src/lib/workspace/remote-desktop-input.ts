@@ -4,20 +4,45 @@ export type DesktopInput =
   | ({
       kind: "mouse"
       buttons: number
-      wheel_x?: number
-      wheel_y?: number
     } & Point)
+  | DesktopScroll
   | { kind: "key"; key: string; down: boolean }
+  | { kind: "physicalKey"; usage: number; down: boolean }
   | { kind: "text"; text: string }
-  | { kind: "paste"; key: string; text?: string }
+  | DesktopPaste
   | ({ kind: "resize" } & Size)
   | { kind: "display"; id: string }
   | { kind: "displayMode"; id: string; modeID: string }
   | { kind: "touch"; id: number; phase: 1 | 2; point: Point }
   | { kind: "touch"; id: number; phase: 3 | 4; point?: never }
 
+export type DesktopPasteContent = {
+  text?: string
+  image?: Blob
+  clipboardError?: "files" | "readClipboard"
+}
+
+export type DesktopPaste = DesktopPasteContent & {
+  kind: "paste"
+  key: string
+  physical?: boolean
+  button?: boolean
+  control?: boolean
+  textModifiers?: readonly string[]
+  read?: Promise<DesktopPasteContent>
+}
+
 export type Size = { width: number; height: number }
 export type Point = { x: number; y: number }
+export type DesktopScroll = Point & {
+  kind: "scroll"
+  unit: 1 | 2
+  dx: number
+  dy: number
+  buttons: number
+  pixelsPerDetent: number
+  end?: boolean
+}
 type FramedPoint = Point & { frameSize: Size }
 // 本地显示的缩放倍数和平移的 CSS 像素，只影响面板。
 export type ViewZoom = { scale: number; x: number; y: number }
@@ -113,16 +138,19 @@ export type DesktopKeyboardEvent =
   | { kind: "compositionstart" | "compositionend"; text: string }
 
 export type DesktopKeyboardState = { composing?: boolean; committed?: string }
-type DesktopKeyboardAction = {
-  kind: "hold" | "tap" | "text" | "commit"
-  value: string
-}
+type DesktopKeyboardAction =
+  | {
+      kind: "hold" | "tap" | "text" | "commit"
+      value: string
+    }
+  | { kind: "physical"; value: number }
 
 // 实体键在 keydown 处理并阻止默认编辑；虚拟键和输入法走输入事件。
 export function getDesktopKeyboardAction(
   state: DesktopKeyboardState,
   input: DesktopKeyboardEvent,
-  pending: boolean
+  pending: boolean,
+  remoteIME = false
 ): DesktopKeyboardAction | undefined {
   switch (input.kind) {
     case "compositionstart":
@@ -136,6 +164,15 @@ export function getDesktopKeyboardAction(
       return
     case "keydown": {
       const { event } = input
+      if (remoteIME) {
+        const usage = desktopPhysicalUsages.get(event.code)
+        if (usage !== undefined) {
+          state.committed = undefined
+          return { kind: "physical", value: usage }
+        }
+        // 无物理键位的软键盘事件由 beforeinput/input 提交。
+        return
+      }
       if (
         state.composing ||
         event.isComposing ||
@@ -191,7 +228,7 @@ export function getDesktopKeyboardAction(
 // 用面板记录的实体键生成一次文本提交的操作序列。
 export function getDesktopTextInputs(
   text: string,
-  heldKeys: ReadonlyMap<string, string>
+  heldKeys: ReadonlyMap<string, string | number>
 ): DesktopInput[] {
   // 1. 只按住 Shift 时临时松开，发完文本恢复同一个远端键。
   const textInput: DesktopInput = { kind: "text", text }
@@ -204,6 +241,149 @@ export function getDesktopTextInputs(
     textInput,
     { kind: "key", key: "Shift", down: true },
   ]
+}
+
+// DOM code 对应 USB HID 键盘页；连续键位按组编号。
+const desktopPhysicalUsages = new Map<string, number>()
+for (const [start, codes] of [
+  [4, Array.from("ABCDEFGHIJKLMNOPQRSTUVWXYZ", (c) => `Key${c}`)],
+  [30, Array.from("1234567890", (c) => `Digit${c}`)],
+  [
+    40,
+    "Enter Escape Backspace Tab Space Minus Equal BracketLeft BracketRight Backslash - Semicolon Quote Backquote Comma Period Slash CapsLock".split(
+      " "
+    ),
+  ],
+  [58, Array.from({ length: 12 }, (_, i) => `F${i + 1}`)],
+  [
+    70,
+    "PrintScreen ScrollLock Pause Insert Home PageUp Delete End PageDown ArrowRight ArrowLeft ArrowDown ArrowUp NumLock NumpadDivide NumpadMultiply NumpadSubtract NumpadAdd NumpadEnter Numpad1 Numpad2 Numpad3 Numpad4 Numpad5 Numpad6 Numpad7 Numpad8 Numpad9 Numpad0 NumpadDecimal IntlBackslash ContextMenu Power NumpadEqual".split(
+      " "
+    ),
+  ],
+  [104, Array.from({ length: 12 }, (_, i) => `F${i + 13}`)],
+  [127, ["AudioVolumeMute", "AudioVolumeUp", "AudioVolumeDown"]],
+  [133, ["NumpadComma"]],
+  [135, ["IntlRo", "KanaMode", "IntlYen", "Convert", "NonConvert"]],
+  [144, ["Lang1", "Lang2", "Lang3", "Lang4", "Lang5"]],
+  [
+    224,
+    "ControlLeft ShiftLeft AltLeft MetaLeft ControlRight ShiftRight AltRight MetaRight".split(
+      " "
+    ),
+  ],
+] as const) {
+  codes.forEach((code, i) => {
+    if (code !== "-") desktopPhysicalUsages.set(code, start + i)
+  })
+}
+
+const desktopASCIIKeys = new Map<string, { usage: number; shift: boolean }>()
+for (const [start, base, shifted] of [
+  [4, "abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"],
+  [30, "1234567890", "!@#$%^&*()"],
+  [44, " -=[]\\", " _+{}|"],
+  [51, ";'`,./", ':"~<>?'],
+] as const) {
+  Array.from(base).forEach((c, i) => {
+    desktopASCIIKeys.set(c, { usage: start + i, shift: false })
+    if (c !== shifted[i])
+      desktopASCIIKeys.set(shifted[i], { usage: start + i, shift: true })
+  })
+}
+
+export function getDesktopKeyInput(
+  key: string | number,
+  down: boolean
+): DesktopInput {
+  return typeof key === "number"
+    ? { kind: "physicalKey", usage: key, down }
+    : { kind: "key", key, down }
+}
+
+// macOS 松开 Command 时，为没有 keyup 的其他键补发松开。
+export function releaseDesktopKey(
+  held: Map<string, string | number>,
+  code: string,
+  isMac: boolean
+): DesktopInput[] {
+  const key = held.get(code)
+  if (key === undefined) return []
+  held.delete(code)
+  const remaining = new Set(held.values())
+  if (remaining.has(key)) return []
+  if (isMac && (key === "Meta" || key === 227 || key === 231)) {
+    held.clear()
+    return [key, ...remaining].map((value) => getDesktopKeyInput(value, false))
+  }
+  return [getDesktopKeyInput(key, false)]
+}
+
+// 临时按下组合键，已由实体键按住的修饰键保持原样。
+export function getDesktopPhysicalChord(
+  keys: readonly (string | number)[],
+  held: readonly number[] = []
+): DesktopInput[] {
+  const usages = [
+    ...new Set(
+      keys.flatMap((key) => {
+        if (typeof key === "number") return [key]
+        const ascii = desktopASCIIKeys.get(key)
+        if (ascii) return ascii.shift ? [225, ascii.usage] : [ascii.usage]
+        const usage = desktopPhysicalUsages.get(
+          ["Control", "Alt", "Shift", "Meta"].includes(key) ? `${key}Left` : key
+        )
+        return usage === undefined ? [] : [usage]
+      })
+    ),
+  ].filter(
+    (usage) =>
+      !held.includes(usage) &&
+      !(usage >= 224 && usage <= 227 && held.includes(usage + 4))
+  )
+  return [
+    ...usages.map((usage) => getDesktopKeyInput(usage, true)),
+    ...usages.toReversed().map((usage) => getDesktopKeyInput(usage, false)),
+  ]
+}
+
+// 软键盘字符按美式键位发送；非 ASCII 保留原文，文字发送前临时松键。
+export function getDesktopPhysicalTextInputs(
+  text: string,
+  held: readonly number[],
+  pending: readonly string[]
+): DesktopInput[] {
+  const inputs: DesktopInput[] = []
+  let fallback = ""
+  const flush = () => {
+    if (!fallback) return
+    inputs.push(
+      ...held.map((usage) => getDesktopKeyInput(usage, false)),
+      { kind: "text", text: fallback },
+      ...held.map((usage) => getDesktopKeyInput(usage, true))
+    )
+    fallback = ""
+  }
+  for (const [index, char] of Array.from(text).entries()) {
+    const key = desktopASCIIKeys.get(char)
+    if (!key) {
+      fallback += char
+      continue
+    }
+    flush()
+    const modifiers = index === 0 ? pending : []
+    const keepShift = char === " " || key.shift || modifiers.includes("Shift")
+    const suspended = keepShift
+      ? []
+      : held.filter((usage) => usage === 225 || usage === 229)
+    inputs.push(
+      ...suspended.map((usage) => getDesktopKeyInput(usage, false)),
+      ...getDesktopPhysicalChord([...modifiers, char], held),
+      ...suspended.map((usage) => getDesktopKeyInput(usage, true))
+    )
+  }
+  flush()
+  return inputs
 }
 
 export type DesktopTouchMode = "touchpad" | "direct"
@@ -259,7 +439,7 @@ export class TouchGestures {
   private readonly touches = new Map<number, Touch>()
   private readonly nativeTouchIDs = new Set<number>()
   private gesture: Gesture = "press"
-  private wheel = { x: 0, y: 0 }
+  private lastScroll?: DesktopScroll
   private buttons = 0
   private buttonPoint?: FramedPoint
   private buttonModifiers: string[] = []
@@ -304,7 +484,7 @@ export class TouchGestures {
   cancel(): DesktopInput[] {
     this.touches.clear()
     this.gesture = "consumed"
-    const inputs = this.releaseButton()
+    const inputs = [...this.releaseButton(), ...this.endScroll()]
     for (const id of this.nativeTouchIDs)
       inputs.push({ kind: "touch", id, phase: 4 })
     this.nativeTouchIDs.clear()
@@ -362,10 +542,9 @@ export class TouchGestures {
         this.gesture =
           this.gesture === "tap-waiting" ? "tap-drag-press" : "press"
         this.tapReleaseAt = undefined
-        this.wheel = { x: 0, y: 0 }
         if (touchpad) this.seedPointer(target)
       } else if (!touchpad) {
-        inputs.push(...this.releaseButton())
+        inputs.push(...this.releaseButton(), ...this.endScroll())
         this.gesture = "pinch"
       } else if (this.touches.size === 1) {
         switch (this.gesture) {
@@ -402,6 +581,8 @@ export class TouchGestures {
     if (type !== "pointermove") {
       // 2. 松手时结束拖拽、点按或双指轻点。
       this.touches.delete(pointerId)
+      if (this.gesture === "scroll" || this.gesture === "pair-scroll")
+        return this.endScroll()
       if (this.gesture === "drag") {
         if (!touchpad && this.buttons)
           this.buttonPoint = this.directPoint(target, point, true)
@@ -583,25 +764,35 @@ export class TouchGestures {
     dx: number,
     dy: number
   ): DesktopInput[] {
-    this.wheel.x += dx / touchPixelsPerTick
-    this.wheel.y += dy / touchPixelsPerTick
-    const wheel_x = Math.trunc(this.wheel.x),
-      wheel_y = Math.trunc(this.wheel.y)
-    if (!wheel_x && !wheel_y) return []
-    this.wheel.x -= wheel_x
-    this.wheel.y -= wheel_y
-    return point
-      ? [
-          {
-            kind: "mouse",
-            x: point.x,
-            y: point.y,
-            buttons: 0,
-            wheel_x,
-            wheel_y,
-          },
-        ]
-      : []
+    if (!point || (!dx && !dy)) return []
+    this.lastScroll = {
+      kind: "scroll",
+      x: point.x,
+      y: point.y,
+      unit: 1,
+      dx: dx || 0,
+      dy: dy || 0,
+      buttons: 0,
+      pixelsPerDetent: touchPixelsPerTick,
+    }
+    return [this.lastScroll]
+  }
+
+  private endScroll(): DesktopInput[] {
+    const last = this.lastScroll
+    this.lastScroll = undefined
+    return last ? [{ ...last, dx: 0, dy: 0, end: true }] : []
+  }
+
+  zoomByWheel(point: Point, deltaY: number): void {
+    const target = this.getView()
+    if (target)
+      this.zoomAt(
+        target,
+        this.zoom.scale * Math.exp(-deltaY / 500),
+        point,
+        point
+      )
   }
 
   private pinch(
@@ -612,11 +803,24 @@ export class TouchGestures {
     otherAfter: Point
   ): void {
     const before = distance(previous, otherBefore)
-    const scale = clamp(
+    this.zoomAt(
+      target,
       this.zoom.scale * (before ? distance(point, otherAfter) / before : 1),
-      1,
-      maxZoom
+      {
+        x: (previous.x + otherBefore.x) / 2,
+        y: (previous.y + otherBefore.y) / 2,
+      },
+      { x: (point.x + otherAfter.x) / 2, y: (point.y + otherAfter.y) / 2 }
     )
+  }
+
+  private zoomAt(
+    target: DesktopView,
+    next: number,
+    before: Point,
+    after: Point
+  ): void {
+    const scale = clamp(next, 1, maxZoom)
     if (this.touchMode === "touchpad") {
       this.zoom = { ...this.zoom, scale }
       this.centerView(target)
@@ -646,15 +850,15 @@ export class TouchGestures {
         view.width,
         view.left + view.width / 2,
         this.zoom.x,
-        (previous.x + otherBefore.x) / 2,
-        (point.x + otherAfter.x) / 2
+        before.x,
+        after.x
       ),
       y: pan(
         view.height,
         view.top + view.height / 2,
         this.zoom.y,
-        (previous.y + otherBefore.y) / 2,
-        (point.y + otherAfter.y) / 2
+        before.y,
+        after.y
       ),
     }
   }

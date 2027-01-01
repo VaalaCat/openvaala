@@ -260,6 +260,8 @@ type AgentDefinition struct {
 	SkillNames []string
 	// MCPServerIDs 是可用的 MCP server id；nil 表示全部可用，[] 表示不用 MCP。
 	MCPServerIDs defs.OptionalStringList
+	// CodeModeEnabled 是此 Agent 是否使用脚本工具的开关。
+	CodeModeEnabled bool
 	// MaxSteps 是本轮普通生成的步数上限，不含摘要或重试；0 表示不限。最后一步禁用工具并要求模型总结进度。
 	MaxSteps int
 	// ACP 保存外部 ACP Agent 的启动命令。

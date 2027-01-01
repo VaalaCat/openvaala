@@ -1,4 +1,5 @@
 import type { IJsonModel } from "flexlayout-react"
+import type { TrajectoryMeasure } from "../trajectory"
 import type {
   ConversationID,
   FileLocation,
@@ -36,7 +37,18 @@ export type TabWorkspaceTab =
     }
 
 // 回复跳转只在目标标签等待消息挂载时存在。
-export type ReplyTarget = { itemID: ItemID; excerpt: string }
+export type ReplyTarget = { itemID: ItemID; excerpt: string; turn?: true }
+
+// 轨迹位置随工作区缓存，不写入本机存储；未指定的位置跟随末尾。
+export type TrajectoryViewport = {
+  listTop?: number
+  axisLeft?: number
+  zoom?: number
+  measure?: TrajectoryMeasure
+  axisWidth?: number
+  // 页面内已经画出来的运行时长；不写入本机存储。
+  paintedDurations?: Map<string, number>
+}
 
 // ── TabWorkspace 保存内容 ──
 

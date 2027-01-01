@@ -52,6 +52,9 @@ func buildFakeMCPServer(t *testing.T) string {
 // mcpFakeServerPlaceholder 在各用例的配置文件里代表假 MCP server 二进制的路径，写入 HOME 时换成真实路径。
 const mcpFakeServerPlaceholder = "$FAKE_MCP_SERVER"
 
+// directMCPAgentFile 关闭 Code Mode，直接检查模型的 MCP 工具定义。
+const directMCPAgentFile = "name: assistant\ninstructions: Be concise.\nmodel:\n  provider: local\n  model: default\ncode_mode: false\n"
+
 const (
 	// mcpFakeServerFile 配一个 stdio 假 server fake，提供 echo 等工具。
 	mcpFakeServerFile = "id: fake\ntype: stdio\ncommand: " + mcpFakeServerPlaceholder + "\n"
@@ -62,7 +65,7 @@ const (
 	// mcpLateServerFile 配一个运行中才新增的 stdio 假 server late。
 	mcpLateServerFile = "id: late\ntype: stdio\ncommand: " + mcpFakeServerPlaceholder + "\n"
 	// mcpPlainAgentFile 配一个 mcp_servers 为 [] 的 Agent plain：不用任何 MCP。
-	mcpPlainAgentFile = "name: plain\ninstructions: Be concise.\nmodel:\n  provider: local\n  model: default\nmcp_servers: []\n"
+	mcpPlainAgentFile = "name: plain\ninstructions: Be concise.\nmodel:\n  provider: local\n  model: default\nmcp_servers: []\ncode_mode: false\n"
 )
 
 // TestMCPServers 检查 MCP 调用、连接失败、配置加载和编辑器工具。
@@ -72,14 +75,16 @@ func TestMCPServers(t *testing.T) {
 	binary := buildOpenVaala(t)
 	fakeServer := buildFakeMCPServer(t)
 	tests := []struct {
-		name string
+		name                string
+		checkMCPDefinitions bool
 		// files 是除基础配置之外写进临时 HOME 的文件（相对 HOME 的路径 → 内容）。
 		files map[string]string
 		run   func(t *testing.T, f *mcpFixture)
 	}{
 		{
-			name:  "stdio_tool_call",
-			files: map[string]string{"mcp_servers/fake.yaml": mcpFakeServerFile},
+			name:                "stdio_tool_call",
+			checkMCPDefinitions: true,
+			files:               map[string]string{"mcp_servers/fake.yaml": mcpFakeServerFile},
 			run: func(t *testing.T, f *mcpFixture) {
 				// 1. 调用 echo，检查工具结果、Turn 完成和 MCP 连接状态。
 				observer := f.openConversation(t, "assistant")
@@ -109,8 +114,9 @@ func TestMCPServers(t *testing.T) {
 			},
 		},
 		{
-			name:  "weak_server_failed",
-			files: map[string]string{"mcp_servers/fake.yaml": mcpFakeServerFile, "mcp_servers/broken.yaml": mcpBrokenServerFile},
+			name:                "weak_server_failed",
+			checkMCPDefinitions: true,
+			files:               map[string]string{"mcp_servers/fake.yaml": mcpFakeServerFile, "mcp_servers/broken.yaml": mcpBrokenServerFile},
 			run: func(t *testing.T, f *mcpFixture) {
 				// 1. 启动不可用的弱依赖服务，检查 Turn 完成、其他工具可用及失败状态和警告日志。
 				observer := f.openConversation(t, "assistant")
@@ -158,8 +164,9 @@ func TestMCPServers(t *testing.T) {
 			},
 		},
 		{
-			name:  "server_added_after_reload",
-			files: map[string]string{"mcp_servers/fake.yaml": mcpFakeServerFile},
+			name:                "server_added_after_reload",
+			checkMCPDefinitions: true,
+			files:               map[string]string{"mcp_servers/fake.yaml": mcpFakeServerFile},
 			run: func(t *testing.T, f *mcpFixture) {
 				// 1. 重新加载前检查工具列表里只有 fake，没有 late。
 				observer := f.openConversation(t, "assistant")
@@ -193,8 +200,9 @@ func TestMCPServers(t *testing.T) {
 			},
 		},
 		{
-			name:  "agent_without_mcp",
-			files: map[string]string{"mcp_servers/fake.yaml": mcpFakeServerFile, "agents/plain.yaml": mcpPlainAgentFile},
+			name:                "agent_without_mcp",
+			checkMCPDefinitions: true,
+			files:               map[string]string{"mcp_servers/fake.yaml": mcpFakeServerFile, "agents/plain.yaml": mcpPlainAgentFile},
 			run: func(t *testing.T, f *mcpFixture) {
 				// 1. 分别提交不使用 MCP 和使用默认 MCP 列表的 Agent，检查工具列表。
 				for _, test := range []struct {
@@ -220,7 +228,8 @@ func TestMCPServers(t *testing.T) {
 			},
 		},
 		{
-			name: "acp_editor_server",
+			name:                "acp_editor_server",
+			checkMCPDefinitions: true,
 			run: func(t *testing.T, f *mcpFixture) {
 				// 1. 编辑器在 session/new 中携带 stdio 服务，检查工具调用、环境和父进程号。
 				if runtime.GOOS != "linux" {
@@ -298,6 +307,9 @@ func TestMCPServers(t *testing.T) {
 				config:     config,
 				model:      model,
 				fakeServer: fakeServer,
+			}
+			if test.checkMCPDefinitions {
+				f.writeFile(t, "agents/assistant.yaml", directMCPAgentFile)
 			}
 			for name, content := range test.files {
 				f.writeFile(t, name, content)

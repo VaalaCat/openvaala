@@ -307,6 +307,11 @@ type SetSessionModelRequest struct {
 // ClientEvent 是 Client 按发生顺序交付给调用方的事件。
 type ClientEvent interface{ isClientEvent() }
 
+// ExecutorCopyFileProgress 由服务端在复制文件时报告字节进度。
+type ExecutorCopyFileProgress runtimeprotocol.ExecutorCopyFileProgressParams
+
+func (*ExecutorCopyFileProgress) isClientEvent() {}
+
 // ExecutorStatusChanged 由服务端在已订阅机器的在线状态变化时发出。
 type ExecutorStatusChanged runtimeprotocol.ExecutorStatusUpdatedParams
 

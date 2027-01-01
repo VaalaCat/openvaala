@@ -1318,6 +1318,7 @@ func TestConfigAgentDefinitions(t *testing.T) {
 		tools            string
 		skills           string
 		maxSteps         string
+		codeMode         string
 		wantErr          string
 		wantCompactModel string
 		wantMaxSteps     int
@@ -1360,6 +1361,11 @@ func TestConfigAgentDefinitions(t *testing.T) {
 			wantToolNames: []string{"read_file", "bash"},
 		},
 		{
+			name:          "code_mode_disabled",
+			summaryWindow: "2000",
+			codeMode:      "code_mode: false\n",
+		},
+		{
 			name:           "skills_selected",
 			summaryWindow:  "2000",
 			skills:         "skills: [code-review]\n",
@@ -1390,6 +1396,7 @@ func TestConfigAgentDefinitions(t *testing.T) {
 			agentBody += tt.tools
 			agentBody += tt.skills
 			agentBody += tt.maxSteps
+			agentBody += tt.codeMode
 			for name, body := range map[string]string{"models/local.yaml": models, "agents/default.yaml": agentBody} {
 				if err := os.WriteFile(filepath.Join(directory, name), []byte(body), 0600); err != nil {
 					t.Fatal(err)
@@ -1413,6 +1420,19 @@ func TestConfigAgentDefinitions(t *testing.T) {
 				t.Fatalf("definitions = %d, want 1", len(definitions))
 			}
 			definition := definitions[0]
+			if wantEnabled := tt.codeMode == ""; definition.CodeModeEnabled != wantEnabled {
+				t.Fatalf("Code Mode = %v, want %v", definition.CodeModeEnabled, wantEnabled)
+			}
+			if tt.codeMode != "" {
+				copy, err := cfg.GetAgent("default")
+				if err != nil || copy.CodeMode == nil || *copy.CodeMode {
+					t.Fatalf("GetAgent = %+v, %v, want explicit false", copy, err)
+				}
+				*copy.CodeMode = true
+				if cfg.GetAgentDefinitions()[0].CodeModeEnabled {
+					t.Fatal("editing the config copy changed Code Mode")
+				}
+			}
 			if definition.Name != "default" || definition.Description != "通用助手" || definition.Instructions != "Be concise." ||
 				definition.Model != (defs.ModelRef{
 					ProviderID: "local",

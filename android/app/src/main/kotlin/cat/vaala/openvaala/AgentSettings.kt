@@ -138,7 +138,8 @@ private class AgentDraft(val original: AgentConfig?) {
         require(name.isSettingsIdentifier()) { "请输入合法的 Agent 名称" }
         require(original != null || (name != "default" && name !in names)) { "该 Agent 名称已存在" }
         val common = AgentConfig(name, definition.type ?: AgentType.Native, definition.description,
-            tools = definition.tools, skills = definition.skills, mcpServers = definition.mcpServers)
+            tools = definition.tools, skills = definition.skills, mcpServers = definition.mcpServers,
+            codeMode = original?.codeMode)
         // 2. 只写入所选类型的字段。
         if (common.type == AgentType.Native) {
             val instructions = definition.instructions?.takeUnless(String::isBlank)

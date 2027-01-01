@@ -703,43 +703,116 @@ func TestFinalReplyPresentation(t *testing.T) {
 	}
 }
 
-// TestTouchReplyCopy 检查仅有文本的回复才显示复制操作，点击后按原顺序复制全部文字。
-func TestTouchReplyCopy(t *testing.T) {
+// TestReplyFooter 检查轮末操作的显示条件、复制内容和调试入口。
+func TestReplyFooter(t *testing.T) {
 	ui.TakeTurn(t)
+	if err := registerFonts(); err != nil {
+		t.Fatal(err)
+	}
 	text := func(value string) *defs.Content {
 		return &defs.Content{Kind: defs.ContentText, Text: &defs.TextContent{Text: value}}
 	}
 	picture := &defs.Content{Kind: defs.ContentImage, Image: &defs.ImageContent{Alt: "chart.png"}}
 	for _, tc := range []struct {
-		name    string
-		content []*defs.Content
-		want    string
+		name, theme            string
+		width                  float32
+		touch, user, streaming bool
+		content                []*defs.Content
+		want                   string
 	}{
-		{"image only", []*defs.Content{picture}, ""},
-		{"empty text", []*defs.Content{text(""), text("")}, ""},
-		{"multiple parts", []*defs.Content{text(""), text("First paragraph."), picture, text("\n\nSecond paragraph.")}, "First paragraph.\n\nSecond paragraph."},
+		{"image only", "light", 390, true, false, false, []*defs.Content{picture}, ""},
+		{"empty text", "light", 390, true, false, false, []*defs.Content{text(""), text("")}, ""},
+		{"user", "light", 390, true, true, false, []*defs.Content{text("Visible user message.")}, ""},
+		{"streaming", "light", 390, true, false, true, []*defs.Content{text("Visible streaming answer.")}, ""},
+		{"phone-light", "light", 390, true, false, false, []*defs.Content{text(""), text("First paragraph."), picture, text("\n\nSecond paragraph.")}, "First paragraph.\n\nSecond paragraph."},
+		{"phone-dark", "dark", 390, true, false, false, []*defs.Content{text("First paragraph.\n\nSecond paragraph.")}, "First paragraph.\n\nSecond paragraph."},
+		{"phone-large", "light", 360, true, false, false, []*defs.Content{text("First paragraph.\n\nSecond paragraph.")}, "First paragraph.\n\nSecond paragraph."},
+		{"desktop", "light", 1280, false, false, false, []*defs.Content{text("Finished desktop answer.")}, "Finished desktop answer."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := testDesktop()
-			d.mobilePlatform = new(true)
+			d.mobilePlatform = &tc.touch
+			d.preferences.Language, d.preferences.Theme = "en", tc.theme
+			d.preferences.Workspace.Right.Open = false
+			if tc.name == "phone-large" {
+				d.preferences.BodyFontSize = 20
+			}
 			openIdleConversation(d, "")
 			tab := d.getSelectedSessionTab()
-			tab.items = []viewItem{{Ordinal: 1, Item: &defs.Item{ID: "reply", TurnID: "turn", ModelCallID: "call", Kind: defs.ItemMessage,
+			tab.items = []viewItem{{Ordinal: 1, Streaming: tc.streaming, Item: &defs.Item{ID: "reply", TurnID: "turn", ModelCallID: "call", Kind: defs.ItemMessage,
 				Message: &defs.Message{From: &defs.Address{Kind: defs.IdentityAgent}, Content: tc.content},
 			}}}
+			if tc.user {
+				tab.items[0].Item.Message.From.Kind = defs.IdentityUser
+				tab.items[0].Item.ModelCallID = ""
+			}
 			tab.turns["turn"] = defs.Turn{ID: "turn", Status: defs.TurnStatusCompleted, FinalModelCallID: "call", ItemsRange: defs.TurnItemRange{FirstOrdinal: 1, LastOrdinal: 1}}
-			tester := ui.NewTester(func() { d.applyAppearance(); d.itemsView(tab, nil) }, 390, 460)
+			tester := ui.NewTester(d.view, tc.width, 660)
 			defer tester.Close()
+			tester.SetScale(2)
 			tester.Advance(time.Second)
-			button, shown := tester.Find(d.t("copy.message"))
-			if shown != (tc.want != "") {
-				t.Fatalf("copy button visible=%v: %q", shown, tester.Texts())
+			copyLabel := d.t("copy.message")
+			if !tc.touch {
+				copyLabel = d.t("copy.result")
+			}
+			button, shown := tester.Find(copyLabel)
+			inspect, inspectShown := tester.Find(d.t("inspect"))
+			if shown != (tc.want != "") || inspectShown != shown {
+				t.Fatalf("footer copy=%v, inspect=%v: %q", shown, inspectShown, tester.Texts())
 			}
 			if shown {
-				tester.FingerDown(button.Center())
-				tester.FingerUp(button.Center())
-				if got := tester.Clipboard(); got != tc.want {
-					t.Fatalf("clipboard=%q, want %q", got, tc.want)
+				copyPoint, inspectPoint := button.Center(), inspect.Center()
+				if tc.touch {
+					if button.W != inspect.W || button.H != inspect.H || button.Y != inspect.Y || button.X+button.W != inspect.X {
+						t.Fatalf("footer touch targets must meet without overlapping: copy=%+v inspect=%+v", button, inspect)
+					}
+					body, ok := tester.Find("First paragraph.")
+					spec := d.getAppearance(false).IconButtonStyle(kit.IconButtonInline)
+					if !ok || math.Abs(float64(button.X+(spec.Target-spec.Glyph)/2-body.X)) > .5 || button.H != spec.Target {
+						t.Fatalf("copy glyph does not align with answer: copy=%+v body=%+v", button, body)
+					}
+					img := tester.Image()
+					inkEdge := func(rect ui.Rect, right bool) int {
+						bg := img.RGBAAt(int(2*(rect.X+rect.W/2)), int(2*(rect.Y+2)))
+						for dx := 0; dx < int(2*rect.W); dx++ {
+							x := int(2*rect.X) + dx
+							if right {
+								x = int(2*(rect.X+rect.W)) - 1 - dx
+							}
+							for y := int(2 * (rect.Y + 4)); y < int(2*(rect.Y+rect.H-4)); y++ {
+								if img.RGBAAt(x, y) != bg {
+									return x
+								}
+							}
+						}
+						t.Fatal("footer icon has no ink", rect)
+						return 0
+					}
+					if gap := float64(inkEdge(inspect, false)-inkEdge(button, true)-1) / 2; gap < 18 || gap > 22 {
+						t.Fatalf("visible footer icon gap %.1fpt, want about 20pt", gap)
+					}
+					copyPoint.X, inspectPoint.X = inspect.X-1, inspect.X+1
+					saveD6TrajectoryShot(t, tester, "reply-footer-tight-"+tc.name)
+				}
+				click := func(point ui.Point) {
+					if tc.touch {
+						tester.FingerDown(point)
+						tester.FingerUp(point)
+					} else {
+						tester.ClickAt(point)
+					}
+				}
+				click(copyPoint)
+				if got := tester.Clipboard(); got != tc.want || tab.inspectedItem != "" {
+					t.Fatalf("clipboard=%q, want %q; inspected=%q", got, tc.want, tab.inspectedItem)
+				}
+				click(inspectPoint)
+				tester.Advance(time.Second)
+				if tab.inspectedItem != "reply" || d.shownRightPanel != panelDebug || !tester.HasText(d.t("trajectory.in.trajectory")) {
+					t.Fatal("debug panel did not open for the reply", tab.inspectedItem, d.shownRightPanel, tester.Texts())
+				}
+				if tc.name == "phone-light" {
+					saveD6TrajectoryShot(t, tester, "reply-footer-tight-debug")
 				}
 			}
 		})
@@ -1468,13 +1541,12 @@ func TestProcessGroupHistoryAndTurnJump(t *testing.T) {
 				d.applyAppearance()
 				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() { d.itemsView(d.getSelectedSessionTab(), nil) })
 			}, 640, 600)
-			// 1. 输入尚未加载时，跳到已显示的组并展开。
-			d.getSelectedSessionTab().turnJumpRequested = "turn"
-			d.getSelectedSessionTab().itemsChanged.Notify()
-			tester.Frame()
-			first, _ := d.getSelectedSessionTab().messageList.Visible()
-			if first != 0 || !tester.HasText("思考 2 次") || len(d.pendingToasts) != 0 {
-				t.Fatalf("turn jump missed group: first=%d, texts=%q", first, tester.Texts())
+			// 1. 用真实滚动读到已加载的第一组。
+			defer tester.Close()
+			tester.Scroll(ui.Point{X: 320, Y: 300}, 0, -99999)
+			tester.Advance(time.Second)
+			if !tester.HasText("思考 2 次") {
+				t.Fatal(tester.Texts())
 			}
 			if tt.collapse {
 				if err := tester.Focus("思考 2 次"); err != nil {
@@ -1509,14 +1581,6 @@ func TestProcessGroupHistoryAndTurnJump(t *testing.T) {
 			after, visible := tester.Find("思考 2 次")
 			if !visible || math.Abs(float64(before.Y-after.Y)) > 1 || afterRows[len(older)].Key != beforeRows[0].Key || tester.HasText("first loaded reasoning") == tt.collapse {
 				t.Fatalf("group changed at the anchor: before=%+v after=%+v rows=%+v texts=%q", before, after, afterRows[:len(older)+1], tester.Texts())
-			}
-			// 3. 再次跳转时，已加载输入优先；没有该输入则到轮次首组。
-			d.getSelectedSessionTab().turnJumpRequested = "turn"
-			d.getSelectedSessionTab().itemsChanged.Notify()
-			tester.Frame()
-			first, _ = d.getSelectedSessionTab().messageList.Visible()
-			if first != 0 || tester.HasText("turn input") != tt.addInput {
-				t.Fatalf("turn jump first=%d texts=%q", first, tester.Texts())
 			}
 		})
 	}
@@ -3488,6 +3552,14 @@ func TestTurnRetryColumn(t *testing.T) {
 				tab.turns["turn"] = defs.Turn{ID: "turn", Status: defs.TurnStatusInterrupted}
 				tab.activeTurnChanged.Notify()
 				tt.Advance(time.Second)
+				if tc.touch {
+					// 手机在抽屉里保留错误详情，关闭后回到正文检查重试入口。
+					if !tt.HasText(d.t("process.open.details")) || !tt.HasText("Network timed out") {
+						t.Fatalf("interruption lost the error detail: %v", tt.Texts())
+					}
+					tt.Key(0, ui.KeyEscape)
+					tt.Advance(time.Second)
+				}
 				after := button(d.t("retry"))
 				stopRow, found := tt.Find(d.t("turn.interrupted"))
 				stopDebug := inspect(stopRow)
@@ -3502,7 +3574,7 @@ func TestTurnRetryColumn(t *testing.T) {
 				} else if after.X != debug.X || after.W != debug.W || stopDebug.W != 0 {
 					t.Error("retry without Inspect did not use the rightmost column")
 				}
-				if _, found := tt.AccessByRole(ui.RoleButton, d.t("resend")); found || !tt.HasText("Network timed out") {
+				if _, found := tt.AccessByRole(ui.RoleButton, d.t("resend")); found || (!tc.touch && !tt.HasText("Network timed out")) {
 					t.Errorf("interruption did not take over retry or lost the error detail: %v", tt.Texts())
 				}
 				client := &composerCompactClient{}
@@ -4548,7 +4620,7 @@ func TestStreamingToolContinuity(t *testing.T) {
 			})
 			tt.Advance(200 * time.Millisecond)
 			want += "-final"
-			if _, ok := tt.AccessNamed(title + " " + want); !ok || !slices.Contains(tt.Texts(), want) {
+			if !tt.HasText(d.t("process.open.details")) || !slices.Contains(tt.Texts(), want) {
 				t.Fatalf("完整参数未同步到摘要、命令与 JSON：%q", tt.Texts())
 			}
 			if err := tt.Click(d.t("copy.json")); err != nil || tt.Clipboard() != `{"command":"`+want+`"}` {
@@ -4671,15 +4743,28 @@ func TestToolRowSpacing(t *testing.T) {
 					tt.Advance(time.Second)
 				}
 				tap(ui.Point{X: first.Center().X, Y: first.Y + first.H - 1})
-				if !tab.itemExpanded["tool-0"] || !tt.HasText(d.t("full.arguments")) {
+				if (tc.touch && tab.itemExpanded["tool-0"]) || (!tc.touch && !tab.itemExpanded["tool-0"]) || !tt.HasText(d.t("full.arguments")) {
 					t.Fatalf("left edge tap did not expand true tool details: %v", tt.Texts())
 				}
-				tap(find("Run ls first-folder").Center())
+				if tc.touch {
+					tt.Key(0, ui.KeyEscape)
+					tt.Advance(time.Second)
+					if after := find("Run ls second-folder"); after != second {
+						t.Fatalf("关闭后第二行从 %v 移到了 %v", second, after)
+					}
+				} else {
+					tap(find("Run ls first-folder").Center())
+				}
 				tap(ui.Point{X: box.Center().X, Y: box.Y + 1})
 				if !tt.HasText("Checking output") {
 					t.Fatalf("upper edge tap did not expand reasoning: %v", tt.Texts())
 				}
-				tap(find("Thinking complete").Center())
+				if tc.touch {
+					tt.Key(0, ui.KeyEscape)
+					tt.Advance(time.Second)
+				} else {
+					tap(find("Thinking complete").Center())
+				}
 				tap(ui.Point{X: actions[1].Center().X, Y: actions[1].Y + 1})
 				if tab.inspectedItem != "4" {
 					t.Errorf("right edge tap inspected item %q instead of the second tool", tab.inspectedItem)
@@ -4689,7 +4774,89 @@ func TestToolRowSpacing(t *testing.T) {
 	}
 }
 
-// TestProcessDetailsGuide 检查过程组展开后的引导线和缩进，单独思考正文仍按原位显示。
+// TestProcessDetailsReading 检查手机详情独立于消息行，桌面仍在原位展开。
+func TestProcessDetailsReading(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		name  string
+		touch bool
+		width float32
+	}{{"desktop", false, 960}, {"mobile", true, 390}} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			d.mobilePlatform = &tc.touch
+			d.preferences.Language = "en"
+			d.preferences.Workspace.Right.Open = false
+			d.preferences.ProcessAggregation.Reasoning = false
+			openIdleConversation(d, "turn")
+			tab := d.getSelectedSessionTab()
+			thought := viewItem{Item: &defs.Item{ID: "thought", Kind: defs.ItemReasoning, TurnID: "turn", Reasoning: &defs.Reasoning{Summary: []string{"Reviewing the process"}}}, Streaming: true}
+			tab.items = append(tab.items, thought)
+			for i := 1; i <= 80; i++ {
+				message := fingerMessage(i)
+				tab.items = append(tab.items, viewItem{Item: message.Item, Ordinal: message.Ordinal})
+			}
+			tt := ui.NewTester(d.view, tc.width, 844)
+			defer tt.Close()
+			tt.Advance(time.Second)
+			tab.messageList.ScrollTo(0, s.Start)
+			tt.Advance(time.Second)
+			before, _ := tt.Find("entry 01")
+			if err := tt.Click(d.t("reasoning.thinking")); err != nil {
+				t.Fatal(err)
+			}
+			tt.Advance(time.Second)
+			if !tt.HasText("Reviewing the process") {
+				t.Fatal(tt.Texts())
+			}
+			after, _ := tt.Find("entry 01")
+			if tc.touch != (before == after) || tt.HasText(d.t("process.open.details")) != tc.touch {
+				t.Fatalf("下方消息位置 %v → %v，完整画面 %q", before, after, tt.Texts())
+			}
+			if !tc.touch {
+				return
+			}
+			// 1. 滚走原行后，详情仍读取正在生成的思考。
+			tab.messageList.ScrollToEnd()
+			tt.Advance(time.Second)
+			if _, visible := tt.Find("entry 01"); visible {
+				t.Fatal("滚到末尾后第一行仍可见")
+			}
+			thought.Item.Reasoning.Summary = []string{"The process is now verified"}
+			thought.revision++
+			tab.items[0] = thought
+			tab.itemsChanged.Notify()
+			tt.Advance(time.Second)
+			if !tt.HasText("The process is now verified") {
+				t.Fatal(tt.Texts())
+			}
+			first, last := tab.messageList.Visible()
+			tt.Key(0, ui.KeyEscape)
+			tt.Advance(time.Second)
+			if a, b := tab.messageList.Visible(); first != a || last != b || tt.HasText(d.t("process.open.details")) {
+				t.Fatalf("关闭前后可见行 %d–%d → %d–%d，画面 %q", first, last, a, b, tt.Texts())
+			}
+			// 2. 离开并回到会话不恢复已打开的详情。
+			tab.messageList.ScrollTo(0, s.Start)
+			tt.Advance(time.Second)
+			if err := tt.Click(d.t("reasoning.thinking")); err != nil {
+				t.Fatal(err)
+			}
+			workspace := d.workspace
+			d.workspace = newDesktopConversation(readingTarget{server: d.serverConnection}, defs.Conversation{})
+			d.navigationChanged.Notify()
+			tt.Advance(time.Second)
+			d.workspace = workspace
+			d.navigationChanged.Notify()
+			tt.Advance(time.Second)
+			if tt.HasText(d.t("process.open.details")) {
+				t.Fatal("回到会话后详情自行打开", tt.Texts())
+			}
+		})
+	}
+}
+
+// TestProcessDetailsGuide 检查过程组展开后的引导线和缩进，桌面思考正文按原位显示。
 func TestProcessDetailsGuide(t *testing.T) {
 	ui.TakeTurn(t)
 	for _, tc := range []struct {
@@ -4697,7 +4864,7 @@ func TestProcessDetailsGuide(t *testing.T) {
 		group, touch bool
 	}{
 		{"desktop group", true, false}, {"desktop reasoning", false, false},
-		{"touch group", true, true}, {"touch reasoning", false, true},
+		{"touch group", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := testDesktop()

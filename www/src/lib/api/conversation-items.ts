@@ -20,10 +20,15 @@ export interface ViewItem {
   itemIndex?: number
   // 是否还在生成？item/completed、item/interrupted 之后为 false
   isStreaming: boolean
+  // 本机单调时钟上的到达时间；补载的历史记录没有实时到达时间。
+  receivedAt?: number
+  // 本机第一次收到此 Item 开始生成的时间，保存后仍保留。
+  startedAt?: number
 }
 
 // TurnView 是推送里看到的一轮执行：turn/started 记为 running，turn/finished 写入终态、最终调用和错误
 export interface TurnView {
+  startedAt?: number
   // 终态没有保存时为空
   status?: TurnStatus
   finalModelCallID?: ModelCallID
@@ -81,7 +86,7 @@ export function applyItemDelta(item: Item, delta: AgentItemDelta): Item {
 
 // 每个 call_id 对应的工具结果：tool_call 和 tool_result 按它合成一张工具卡
 export function getToolResultsByCallID(
-  items: ViewItem[]
+  items: readonly ViewItem[]
 ): Map<string, ViewItem> {
   const results = new Map<string, ViewItem>()
   for (const view of items) {
@@ -117,4 +122,12 @@ export function getContentText(content: Content[]): string {
   return content
     .flatMap((each) => (each.text ? [each.text.text] : []))
     .join("\n")
+}
+
+export function getAttachmentName(content: Content) {
+  return (
+    content.file?.name ||
+    content.image?.alt ||
+    content.file?.path.split(/[\\/]/).at(-1)
+  )
 }

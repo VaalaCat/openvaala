@@ -72,6 +72,7 @@ func TestPluginsEndToEnd(t *testing.T) {
 		repository: t.TempDir(),
 	}
 	f.writeRepository(t)
+	f.mcp.writeFile(t, "agents/direct-mcp.yaml", strings.Replace(directMCPAgentFile, "name: assistant", "name: direct-mcp", 1))
 
 	// 2. 启动 serve 并登记清理（控制 Client 和 app-server 先退出，serve 最后停止），连上控制 Client 和 stdio app-server。
 	startE2EServe(t, binary, configPath)
@@ -354,7 +355,7 @@ func (f *pluginsFixture) getInstallRecord(t *testing.T) config.PluginInstallReco
 func (f *pluginsFixture) assertNewConversation(t *testing.T, core string) {
 	t.Helper()
 	// 1. 新建对话并发送 /demo:greet，收集模型消息后完成 Turn。
-	observer := f.mcp.openConversation(t, "assistant")
+	observer := f.mcp.openConversation(t, "direct-mcp")
 	observer.startTurn(t, "/demo:greet hi")
 	request := f.mcp.model.next(t)
 	var text strings.Builder

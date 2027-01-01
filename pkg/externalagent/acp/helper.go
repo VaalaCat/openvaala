@@ -147,16 +147,12 @@ func takeACPToolResultImages(call *protocolToolCall) []*defs.ImageContent {
 	return images
 }
 
-// normalizeACPToolCall 将可对应的 ACP 工具转成 OpenVaala 工具卡片的名称、参数和结果。
-func normalizeACPToolCall(call *protocolToolCall, status sdk.ToolCallStatus, images []*defs.ImageContent) (string, any, any) {
-	// 1. 优先读取 ACP 原始结果；保留没有专用卡片的工具标题。
+// normalizeACPToolCall 选择工具卡片的名称、参数和结果格式。
+func normalizeACPToolCall(call *protocolToolCall) (string, any, bool) {
+	// 1. 保留没有专用卡片的工具标题。
 	fallbackTitle := call.title
 	if fallbackTitle == "" {
 		fallbackTitle = call.name
-	}
-	output := call.rawOutput
-	if output == nil {
-		output = call.content
 	}
 
 	// 2. 核对前缀后的内置工具名，从匹配的 OpenVaala MCP 信封中取出参数对象。
@@ -170,7 +166,7 @@ func normalizeACPToolCall(call *protocolToolCall, status sdk.ToolCallStatus, ima
 			toolName = strings.TrimSpace(toolName)
 			switch toolName {
 			case "bash", "read_command_output", "write_stdin", "stop_command", "list_commands",
-				"apply_patch", "read_file", "edit_file", "write_file", "glob", "grep",
+				"apply_patch", "read_file", "edit_file", "write_file", "copy_file", "glob", "grep", "code_exec",
 				"spawn_agent", "send_message", "wait_agent", "interrupt_agent", "list_agents", "read_session_history", "list_executors",
 				"list_agent_definitions", "get_agent_options", "set_agent_option", "reload_agent",
 				"send_world_message", "list_world_peers", "get_world_message", "inspect_world_peer", "read_world_conversation", "interrupt_world_session",
@@ -179,10 +175,10 @@ func normalizeACPToolCall(call *protocolToolCall, status sdk.ToolCallStatus, ima
 				envelope, _ := call.input.(map[string]any)
 				if envelope["ServerName"] == "openvaala" && envelope["ToolName"] == toolName {
 					if arguments, ok := envelope["Arguments"].(map[string]any); ok {
-						return toolName, arguments, output
+						return toolName, arguments, false
 					}
 				}
-				return toolName, call.input, output
+				return toolName, call.input, false
 			}
 		}
 	}
@@ -200,12 +196,12 @@ func normalizeACPToolCall(call *protocolToolCall, status sdk.ToolCallStatus, ima
 			arguments = maps.Clone(arguments)
 			delete(arguments, "file_path")
 			arguments["path"] = filePath
-			return toolName, arguments, output
+			return toolName, arguments, false
 		}
-		return toolName, call.input, output
+		return toolName, call.input, false
 	}
 
-	// 4. 转换文件读取、命令和 glob 的参数与结果。
+	// 4. 转换文件读取、命令和 glob 的参数。
 	command, _ := arguments["command"].(string)
 	pattern, _ := arguments["pattern"].(string)
 	name := call.name
@@ -219,54 +215,74 @@ func normalizeACPToolCall(call *protocolToolCall, status sdk.ToolCallStatus, ima
 			name = "Glob"
 		}
 	}
-	isFinished := status == sdk.ToolCallStatusCompleted || status == sdk.ToolCallStatusFailed
 	switch {
 	case name == "Read" && filePath != "":
-		if status == sdk.ToolCallStatusCompleted && len(images) > 0 && call.rawOutput == nil && len(call.content) == 0 {
-			mimeType, _, _ := images[0].GetDataURLParts()
-			output = map[string]any{"path": filePath, "mime_type": mimeType}
-		} else if isFinished {
-			text, ok := acpToolResultText(call)
-			if !ok || status == sdk.ToolCallStatusFailed {
-				break
-			}
-			lines := strings.Split(text, "\n")
-			for i, line := range lines {
-				if number, code, ok := strings.Cut(line, "\t"); ok {
-					if _, err := strconv.Atoi(strings.TrimSpace(number)); err == nil {
-						lines[i] = strings.TrimSpace(number) + ": " + code
-					}
-				}
-			}
-			output = map[string]any{"path": filePath, "content": strings.Join(lines, "\n")}
-		}
 		arguments = maps.Clone(arguments)
 		delete(arguments, "file_path")
 		arguments["path"] = filePath
-		return "read_file", arguments, output
+		return "read_file", arguments, true
 	case name == "Bash" && command != "":
-		if isFinished {
-			text, ok := acpToolResultText(call)
-			if !ok {
-				break
-			}
-			commandStatus := "exited"
-			if background, _ := arguments["run_in_background"].(bool); background {
-				commandStatus = "running"
-			}
-			if status == sdk.ToolCallStatusFailed {
-				commandStatus = "failed"
-			}
-			output = map[string]any{"status": commandStatus, "output": text}
-		}
-		return "bash", arguments, output
+		return "bash", arguments, true
 	case name == "Glob" && pattern != "":
-		return "glob", arguments, output
+		return "glob", arguments, false
 	}
-	return fallbackTitle, call.input, output
+	return fallbackTitle, call.input, false
 }
 
-// acpToolResultText 读取 Claude Code 的纯文本工具结果。
+// normalizeACPToolResult 按已发布调用的格式转换 ACP 结果。
+func normalizeACPToolResult(call *protocolToolCall, status sdk.ToolCallStatus, images []*defs.ImageContent) any {
+	// 1. 优先使用 ACP 原始结果，已使用 OpenVaala 工具格式的结果原样返回。
+	output := call.rawOutput
+	if output == nil {
+		output = call.content
+	}
+	if !call.convertResult {
+		return output
+	}
+	// 2. 转换文件正文和命令输出，保留失败或非文本内容。
+	arguments, _ := call.input.(map[string]any)
+	switch call.item.ToolCall.Name {
+	case "read_file":
+		if status == sdk.ToolCallStatusFailed {
+			return output
+		}
+		filePath, _ := arguments["file_path"].(string)
+		if len(images) > 0 && call.rawOutput == nil && len(call.content) == 0 {
+			mimeType, _, _ := images[0].GetDataURLParts()
+			return map[string]any{"path": filePath, "mime_type": mimeType}
+		}
+		text, ok := acpToolResultText(call)
+		if !ok {
+			return output
+		}
+		lines := strings.Split(text, "\n")
+		for i, line := range lines {
+			if number, code, ok := strings.Cut(line, "\t"); ok {
+				if _, err := strconv.Atoi(strings.TrimSpace(number)); err == nil {
+					lines[i] = strings.TrimSpace(number) + ": " + code
+				}
+			}
+		}
+		return map[string]any{"path": filePath, "content": strings.Join(lines, "\n")}
+	case "bash":
+		text, ok := acpToolResultText(call)
+		if !ok {
+			raw, _ := json.Marshal(output)
+			text = string(raw)
+		}
+		commandStatus := "exited"
+		if background, _ := arguments["run_in_background"].(bool); background {
+			commandStatus = "running"
+		}
+		if status == sdk.ToolCallStatusFailed {
+			commandStatus = "failed"
+		}
+		return map[string]any{"status": commandStatus, "output": text}
+	}
+	return output
+}
+
+// acpToolResultText 读取 ACP 工具结果中的纯文本。
 func acpToolResultText(call *protocolToolCall) (string, bool) {
 	// 1. 优先使用原始文本，没有时读取 ACP 文本块。
 	if call.rawOutput != nil {
@@ -275,6 +291,9 @@ func acpToolResultText(call *protocolToolCall) (string, bool) {
 	}
 	var texts []string
 	for _, block := range call.content {
+		if block.Terminal != nil {
+			continue
+		}
 		if block.Content == nil || block.Content.Content.Text == nil {
 			return "", false
 		}

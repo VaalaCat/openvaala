@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { gitStatusOptions } from "@/lib/query/files"
 import {
@@ -22,12 +23,11 @@ import { TabBar } from "@/components/base/tab-bar"
 import { AgentsTree } from "@/components/conversation/agents-tree"
 import { ContextTab } from "@/components/conversation/context-tab"
 import { ItemDebugTab } from "@/components/conversation/item-debug-tab"
-import { TurnsTab } from "@/components/conversation/turns-tab"
 import { RpcLogPanel } from "@/components/debug/rpc-log-panel"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Button } from "@/components/ui/button"
 import type { ConversationSync } from "@/lib/api/conversation-sync"
-import type { ItemDebugTarget, MessageRow } from "@/lib/item-renderers"
+import type { ItemDebugTarget } from "@/lib/item-renderers"
 import {
   $rightPanelTab,
   type RightPanelTab,
@@ -38,7 +38,6 @@ const tabLabelKeys = {
   changes: "files.changes",
   agents: "conversation.panel.tabs.agents",
   context: "conversation.panel.tabs.context",
-  turns: "conversation.panel.tabs.turns",
   rpc: "conversation.panel.tabs.rpc",
   debug: "conversation.panel.tabs.debug",
 } as const satisfies Record<RightPanelTab, ParseKeys>
@@ -48,25 +47,25 @@ const tabLabelKeys = {
 export function RightPanel({
   onOpenFile,
   sync,
-  isReady,
-  showBackground,
-  setShowBackground,
   onClose,
   debugTarget,
-  messageRows,
+  onOpenMessage,
+  onToggleTrajectory,
+  onViewInTrajectory,
 }: {
   onOpenFile: OpenWorkspaceFile
   sync: ConversationSync
-  showBackground: boolean
-  setShowBackground(value: boolean): void
-  isReady: boolean
   onClose(): void
   debugTarget?: ItemDebugTarget
-  messageRows: MessageRow[]
+  onOpenMessage(id: string): void
+  onToggleTrajectory?(): void
+  onViewInTrajectory?(target: ItemDebugTarget): void
 }) {
   const { t } = useTranslation()
   const isMobile = useIsMobile()
   const selected = useStore($rightPanelTab)
+  const syncState = useStore(sync.$syncState)
+  let isReady = sync.hasInitialData() && syncState !== "failed"
   const root = {
     conversation_id: sync.conversationID,
     session_id: isReady ? sync.getFollowedSessionID() : "",
@@ -78,9 +77,8 @@ export function RightPanel({
       ? "files"
       : selected
   const restoring = useStore(sync.$restoring)
-  const syncState = useStore(sync.$syncState)
   const externalHistory = useStore(sync.$historyGeneration) > 0
-  if (tab === "turns" || tab === "debug")
+  if (tab === "debug")
     isReady =
       isReady && !restoring && (!externalHistory || syncState === "synced")
   const canShowTab = isReady || tab === "agents" || tab === "rpc"
@@ -88,9 +86,23 @@ export function RightPanel({
     isReady && tab !== "agents"
       ? sync.conversationID + ":" + sync.getFollowedSessionID()
       : sync.conversationID
+  const tabs = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const strip = tabs.current?.parentElement
+    if (!strip) return
+    const revealSelected = () =>
+      tabs.current
+        ?.querySelector('[aria-selected="true"]')
+        ?.scrollIntoView({ block: "nearest", inline: "nearest" })
+    revealSelected()
+    const observer = new ResizeObserver(revealSelected)
+    observer.observe(strip)
+    return () => observer.disconnect()
+  }, [tab])
   return (
     <Tabs
       value={tab}
+      data-context-panel={tab === "context" || undefined}
       onValueChange={(next: RightPanelTab) => $rightPanelTab.set(next)}
       className="h-full min-h-0 min-w-0 gap-0"
     >
@@ -116,7 +128,7 @@ export function RightPanel({
           </Tooltip>
         }
       >
-        <TabsList>
+        <TabsList ref={tabs}>
           {Object.entries(tabLabelKeys)
             .filter(
               ([k]) => k !== "changes" || status.data?.is_repository !== false
@@ -161,31 +173,21 @@ export function RightPanel({
           )}
           <TabsContent
             value="agents"
-            className="min-h-0 overflow-y-auto p-3 text-body"
+            className="flex min-h-0 flex-col px-3 pt-2 pb-3 text-body"
           >
-            {tab === "agents" && (
-              <AgentsTree
-                key={targetKey}
-                sync={sync}
-                showBackground={showBackground}
-                setShowBackground={setShowBackground}
-              />
-            )}
+            {tab === "agents" && <AgentsTree key={targetKey} sync={sync} />}
           </TabsContent>
           <TabsContent
             value="context"
-            className="min-h-0 overflow-y-auto p-3 text-body"
+            className="min-h-0 overflow-hidden text-body"
           >
             {isReady && tab === "context" && (
-              <ContextTab key={targetKey} sync={sync} />
-            )}
-          </TabsContent>
-          <TabsContent
-            value="turns"
-            className="min-h-0 overflow-y-auto p-3 text-body"
-          >
-            {isReady && tab === "turns" && (
-              <TurnsTab key={targetKey} sync={sync} />
+              <ContextTab
+                key={targetKey}
+                sync={sync}
+                onOpenMessage={onOpenMessage}
+                onToggleTrajectory={onToggleTrajectory}
+              />
             )}
           </TabsContent>
           <TabsContent value="rpc" className="flex min-h-0 flex-col text-body">
@@ -202,7 +204,7 @@ export function RightPanel({
                 key={targetKey}
                 sync={sync}
                 target={debugTarget}
-                rows={messageRows}
+                onViewInTrajectory={onViewInTrajectory}
               />
             )}
           </TabsContent>

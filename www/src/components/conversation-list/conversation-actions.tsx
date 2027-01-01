@@ -47,13 +47,61 @@ export function ConversationActions({
   connection,
   name,
   trigger,
-}: {
+}: ConversationActionsProps) {
+  const { t } = useTranslation()
+  const [ready, setReady] = useState(false)
+  const [open, setOpen] = useState(false)
+  const prepare = () => setReady(true)
+  return (
+    <DropdownMenu
+      open={open}
+      onOpenChange={(next) => {
+        if (next) prepare()
+        setOpen(next)
+      }}
+    >
+      <DropdownMenuTrigger
+        render={trigger}
+        aria-label={t("conversationList.actions.more", { name })}
+        onPointerEnter={prepare}
+        onFocus={prepare}
+        onPointerDown={prepare}
+        onContextMenu={(event) => {
+          event.preventDefault()
+          prepare()
+          setOpen(true)
+        }}
+      >
+        <MoreHorizontalIcon />
+      </DropdownMenuTrigger>
+      {ready && (
+        <ConversationActionContent
+          conversation={conversation}
+          connection={connection}
+          name={name}
+          menuOpen={open}
+        />
+      )}
+    </DropdownMenu>
+  )
+}
+
+type ConversationActionsProps = ConversationActionContentProps & {
+  trigger: ReactElement
+}
+type ConversationActionContentProps = {
   conversation: Conversation
   connection: ServerConnection
   // 对话的显示名，没有标题时是「新对话」
   name: string
-  trigger: ReactElement
-}) {
+}
+
+function ConversationActionContent({
+  conversation,
+  connection,
+  name,
+  menuOpen,
+}: ConversationActionContentProps & { menuOpen: boolean }) {
   const { t } = useTranslation()
   const foreground = useServerConnection() === connection
   const connected = useStore(connection.$state) === "connected"
@@ -62,7 +110,6 @@ export function ConversationActions({
   const { setOpenMobile } = useSidebar()
   const workspaces = useConversationWorkspaces()
   const [dialog, setDialog] = useState<"rename" | "delete">()
-  const [menuOpen, setMenuOpen] = useState(false)
   const world = useQuery({
     ...worldStatusOptions(connection),
     enabled: menuOpen && connected,
@@ -109,92 +156,83 @@ export function ConversationActions({
   }
   return (
     <>
-      <DropdownMenu onOpenChange={setMenuOpen}>
-        <DropdownMenuTrigger
-          render={trigger}
-          aria-label={t("conversationList.actions.more", { name })}
-        >
-          <MoreHorizontalIcon />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent
-          align="end"
-          className="sidebar-action-menu min-w-40"
-        >
-          <DropdownMenuGroup>
+      <DropdownMenuContent align="end" className="sidebar-action-menu min-w-40">
+        <DropdownMenuGroup>
+          <DropdownMenuItem onClick={() => setDialog("rename")}>
+            <PencilIcon />
+            {t("common.actions.rename")}
+          </DropdownMenuItem>
+          {world.data?.enabled && (
             <DropdownMenuItem
-              onClick={() => setDialog("rename")}
+              onClick={() => {
+                setOpenMobile(false)
+                const params = new URLSearchParams(
+                  getConversationListSearch(search)
+                )
+                params.set("forward", "1")
+                void navigate({
+                  pathname: getConversationPath(
+                    connection.getServerID(),
+                    conversation.id
+                  ),
+                  search: params.toString(),
+                })
+              }}
             >
-              <PencilIcon />
-              {t("common.actions.rename")}
+              <ForwardIcon />
+              {t("world.forward")}
             </DropdownMenuItem>
-            {world.data?.enabled && (
-              <DropdownMenuItem
-                onClick={() => {
-                  setOpenMobile(false)
-                  const params = new URLSearchParams(
-                    getConversationListSearch(search)
-                  )
-                  params.set("forward", "1")
-                  void navigate({
-                    pathname: getConversationPath(
-                      connection.getServerID(),
-                      conversation.id
-                    ),
-                    search: params.toString(),
-                  })
-                }}
-              >
-                <ForwardIcon />
-                {t("world.forward")}
-              </DropdownMenuItem>
+          )}
+          <DropdownMenuItem onClick={handleFork}>
+            <GitForkIcon />
+            {t("conversationList.actions.fork")}
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            disabled={archive.isPending || !connected}
+            onClick={() => void handleArchive()}
+          >
+            {isArchived ? <ArchiveRestoreIcon /> : <ArchiveIcon />}
+            {t(
+              isArchived
+                ? "conversationList.actions.unarchive"
+                : "conversationList.actions.archive"
             )}
-            <DropdownMenuItem onClick={handleFork}>
-              <GitForkIcon />
-              {t("conversationList.actions.fork")}
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              disabled={archive.isPending || !connected}
-              onClick={() => void handleArchive()}
-            >
-              {isArchived ? <ArchiveRestoreIcon /> : <ArchiveIcon />}
-              {t(
-                isArchived
-                  ? "conversationList.actions.unarchive"
-                  : "conversationList.actions.archive"
-              )}
-            </DropdownMenuItem>
-          </DropdownMenuGroup>
-          <DropdownMenuSeparator />
-          <DropdownMenuGroup>
-            <DropdownMenuItem
-              variant="destructive"
-              disabled={!connected}
-              onClick={() => setDialog("delete")}
-            >
-              <Trash2Icon />
-              {t("conversationList.actions.delete")}
-            </DropdownMenuItem>
-          </DropdownMenuGroup>
-        </DropdownMenuContent>
-      </DropdownMenu>
-      <RenameConversationDialog
-        connection={connection}
-        conversationID={conversation.id}
-        title={conversation.title ?? ""}
-        open={dialog === "rename"}
-        onOpenChange={(open) => setDialog(open ? "rename" : undefined)}
-        onRenamed={() => {
-          setDialog(undefined)
-          notifySuccess(t("conversationList.rename.success"))
-        }}
-      />
-      <DeleteConversationDialog
-        connection={connection}
-        conversation={conversation}
-        name={name}
-        open={dialog === "delete"}
-        onOpenChange={(open) => setDialog(open ? "delete" : undefined)}
-      />
+          </DropdownMenuItem>
+        </DropdownMenuGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuGroup>
+          <DropdownMenuItem
+            variant="destructive"
+            disabled={!connected}
+            onClick={() => setDialog("delete")}
+          >
+            <Trash2Icon />
+            {t("conversationList.actions.delete")}
+          </DropdownMenuItem>
+        </DropdownMenuGroup>
+      </DropdownMenuContent>
+      {dialog === "rename" && (
+        <RenameConversationDialog
+          connection={connection}
+          conversationID={conversation.id}
+          title={conversation.title ?? ""}
+          open={dialog === "rename"}
+          onOpenChange={(open) => setDialog(open ? "rename" : undefined)}
+          onRenamed={() => {
+            setDialog(undefined)
+            notifySuccess(t("conversationList.rename.success"))
+          }}
+        />
+      )}
+      {dialog === "delete" && (
+        <DeleteConversationDialog
+          connection={connection}
+          conversation={conversation}
+          name={name}
+          open={dialog === "delete"}
+          onOpenChange={(open) => setDialog(open ? "delete" : undefined)}
+        />
+      )}
     </>
   )
 }

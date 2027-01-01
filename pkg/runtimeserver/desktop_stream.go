@@ -6,9 +6,13 @@ import (
 
 	"github.com/VaalaCat/openvaala/internal/desktopwire"
 	"github.com/VaalaCat/openvaala/pkg/defs"
-
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
+	"golang.org/x/mod/module"
+	"golang.org/x/mod/semver"
 )
+
+// minDesktopHostVersion 是桌面面板支持的最低 openvaala-envd 发布版本。
+const minDesktopHostVersion = "v0.11.6"
 
 // desktopStream 是交给 Runtime 读写的一条桌面流。连接取消会传给流，Close 只取消本流。
 type desktopStream struct {
@@ -25,11 +29,11 @@ type desktopStream struct {
 	outgoing chan<- outgoingFrame
 }
 
-// ReportDesktopHostVersion 比较采集端和 serve 的版本并尽力发送提示。
+// ReportDesktopHostVersion 在采集端版本过旧时尽力发送升级提示。
 func (s *desktopStream) ReportDesktopHostVersion(envdVersion, envdPath string) {
-	// 1. 取 serve 构建版本，开发构建和相同版本不提示。
+	// 1. 比较采集端和最低版本，保留 serve 版本供升级命令使用。
 	serveVersion := defs.GetBuildVersion()
-	if !isDesktopHostVersionMismatch(serveVersion, envdVersion) || s.ctx.Err() != nil {
+	if !isDesktopHostOutdated(serveVersion, envdVersion) || s.ctx.Err() != nil {
 		return
 	}
 	// 2. 有发送空位才交付通知，不等待连接。
@@ -43,10 +47,16 @@ func (s *desktopStream) ReportDesktopHostVersion(envdVersion, envdPath string) {
 	}
 }
 
-// isDesktopHostVersionMismatch 两端忽略构建的 dirty 标记后是否仍不一致？
-func isDesktopHostVersionMismatch(serveVersion, envdVersion string) bool {
-	// 1. 开发构建不参与比较。
-	return strings.TrimSuffix(serveVersion, "+dirty") != "dev" && strings.TrimSuffix(serveVersion, "+dirty") != strings.TrimSuffix(envdVersion, "+dirty")
+// isDesktopHostOutdated 采集端是否低于最低版本，或仍应按旧规则提示版本缺失？
+func isDesktopHostOutdated(serveVersion, envdVersion string) bool {
+	// 1. 显式上报空版本沿用原处理；开发构建不参与比较。
+	if envdVersion == "" {
+		return strings.TrimSuffix(serveVersion, "+dirty") != "dev"
+	}
+	envdVersion = "v" + strings.TrimPrefix(envdVersion, "v")
+	return semver.IsValid(envdVersion) && semver.Compare(envdVersion, "v0.0.0") != 0 &&
+		semver.Build(envdVersion) != "+dirty" && !module.IsPseudoVersion(envdVersion) &&
+		semver.Compare(envdVersion, minDesktopHostVersion) < 0
 }
 
 const desktopStreamInboundCapacity = 64

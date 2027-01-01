@@ -1,14 +1,13 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"net"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -19,6 +18,7 @@ import (
 	"github.com/VaalaCat/go-desktop/desktop"
 	"github.com/VaalaCat/go-desktop/protocol/session"
 	s "github.com/VaalaCat/mygo/style"
+	"github.com/VaalaCat/mygo/transfer"
 	"github.com/VaalaCat/mygo/ui"
 	"github.com/stretchr/testify/require"
 )
@@ -79,6 +79,46 @@ func TestRemoteDesktopMouse(t *testing.T) {
 			t.Scroll(p, -28, 25)
 			t.Scroll(p, 0, 30)
 		}, []remoteDesktopInput{{Kind: "mouse", X: 40, Y: 40, WheelX: -1, WheelY: 1}, {Kind: "mouse", X: 40, Y: 40, WheelY: 1}}},
+		{"反向滚动回退两轴", func(t *ui.Tester, tab *remoteDesktopTab, _ *ui.Context) {
+			tab.reverseScroll.Set(true)
+			t.SendScroll(ui.Point{X: 40, Y: 40}, ui.ScrollEvent{DX: -40, DY: 80, Precise: true})
+		}, []remoteDesktopInput{{Kind: "mouse", X: 40, Y: 40, WheelX: 1, WheelY: -2}}},
+		{"反向精确滚动两轴", func(t *ui.Tester, tab *remoteDesktopTab, _ *ui.Context) {
+			tab.scrollUnits = desktop.ScrollPixels
+			tab.reverseScroll.Set(true)
+			t.SendScroll(ui.Point{X: 50, Y: 50}, ui.ScrollEvent{DX: -3, DY: 8, Precise: true, Phase: ui.ScrollEnded})
+		}, []remoteDesktopInput{{Kind: "scroll", Scroll: desktop.Event{Kind: desktop.Scroll, FrameSize: image.Pt(200, 200), Position: image.Pt(50, 50), ScrollUnit: desktop.ScrollPixels, ScrollX: 3, ScrollY: -8, ScrollEnd: true}}}},
+		{"精确滚动保留像素、双轴与结束", func(t *ui.Tester, tab *remoteDesktopTab, _ *ui.Context) {
+			tab.scrollUnits = desktop.ScrollPixels
+			p := ui.Point{X: 50, Y: 50}
+			t.SendScroll(p, ui.ScrollEvent{DX: -1, DY: 1, Precise: true, Phase: ui.ScrollMoved})
+			t.SendScroll(p, ui.ScrollEvent{DY: 1, Precise: true, Phase: ui.ScrollEnded})
+		}, []remoteDesktopInput{
+			{Kind: "scroll", Scroll: desktop.Event{Kind: desktop.Scroll, Position: image.Pt(50, 50), FrameSize: image.Pt(200, 200), ScrollUnit: desktop.ScrollPixels, ScrollX: -1, ScrollY: 1}},
+			{Kind: "scroll", Scroll: desktop.Event{Kind: desktop.Scroll, Position: image.Pt(50, 50), FrameSize: image.Pt(200, 200), ScrollUnit: desktop.ScrollPixels, ScrollY: 1, ScrollEnd: true}},
+		}},
+		{"仅像素宿主仍以整格接收鼠标滚轮", func(t *ui.Tester, tab *remoteDesktopTab, _ *ui.Context) {
+			tab.scrollUnits = desktop.ScrollPixels
+			p := ui.Point{X: 50, Y: 50}
+			t.MoveTo(p)
+			t.Advance(16 * time.Millisecond)
+			tab.sendQueue.next(context.Background())
+			t.SendScroll(p, ui.ScrollEvent{DX: -12, DY: 12})
+			t.SendScroll(p, ui.ScrollEvent{DX: -28, DY: 28})
+			t.Advance(time.Second)
+		}, []remoteDesktopInput{{Kind: "mouse", X: 50, Y: 50, WheelX: -1, WheelY: 1}}},
+		{"无阶段的触控板和惯性只补一次结束", func(t *ui.Tester, tab *remoteDesktopTab, _ *ui.Context) {
+			tab.scrollUnits = desktop.ScrollPixels | desktop.ScrollWheel120
+			p := ui.Point{X: 50, Y: 50}
+			t.SendScroll(p, ui.ScrollEvent{DX: -1, DY: 1, Precise: true})
+			t.Advance(50 * time.Millisecond)
+			t.SendScroll(p, ui.ScrollEvent{DY: 1, Momentum: true})
+			t.Advance(time.Second)
+		}, []remoteDesktopInput{
+			{Kind: "scroll", Scroll: desktop.Event{Kind: desktop.Scroll, Position: image.Pt(50, 50), FrameSize: image.Pt(200, 200), ScrollUnit: desktop.ScrollPixels, ScrollX: -1, ScrollY: 1}},
+			{Kind: "scroll", Scroll: desktop.Event{Kind: desktop.Scroll, Position: image.Pt(50, 50), FrameSize: image.Pt(200, 200), ScrollUnit: desktop.ScrollPixels, ScrollY: 1}},
+			{Kind: "scroll", Scroll: desktop.Event{Kind: desktop.Scroll, Position: image.Pt(50, 50), FrameSize: image.Pt(200, 200), ScrollUnit: desktop.ScrollPixels, ScrollEnd: true}},
+		}},
 		{"合并拖拽移动", func(t *ui.Tester, tab *remoteDesktopTab, c *ui.Context) {
 			t.PressButton(ui.Point{X: 40, Y: 40}, 0, 1)
 			tab.handleRemotePointer(c, ui.PointerEvent{Kind: ui.PointerMove, X: 60, Y: 41})
@@ -123,11 +163,66 @@ func TestRemoteDesktopKeyboard(t *testing.T) {
 		}
 	}
 	shiftDown, shiftUp := remoteDesktopInput{Kind: "key", Key: "Shift", Down: true}, remoteDesktopInput{Kind: "key", Key: "Shift"}
+	physical := func(code ui.KeyCode, down bool) remoteDesktopInput {
+		return remoteDesktopInput{Kind: "key", Usage: desktop.KeyUsage(code), Down: down}
+	}
 	for _, tc := range []struct {
 		name string
 		do   func(*remoteDesktopTab, *ui.Tester)
 		want []remoteDesktopInput
 	}{
+		{"远端实体键使用键位，仍然发送重复按下", func(tab *remoteDesktopTab, tester *ui.Tester) {
+			tab.canPhysicalKeys = true
+			tab.remoteIME.Set(true)
+			require.True(t, tab.NoInputMethod())
+			tab.handleRemoteKey(shift, false)
+			for _, code := range []ui.KeyCode{ui.CodeKeyA, ui.CodeSlash, ui.CodeSpace} {
+				e := ui.KeyEvent{Code: code, Mods: ui.Shift}
+				tab.handleRemoteKey(e, false)
+				if code == ui.CodeKeyA {
+					e.Repeat = true
+					tab.handleRemoteKey(e, false)
+					tester.Type("A") // 部分桌面宿主仍附送本机文字。
+				}
+				tab.handleRemoteKey(e, true)
+			}
+			tester.SetFocused(false)
+		}, []remoteDesktopInput{physical(ui.CodeShiftLeft, true), physical(ui.CodeKeyA, true), physical(ui.CodeKeyA, true), physical(ui.CodeKeyA, false), physical(ui.CodeSlash, true), physical(ui.CodeSlash, false), physical(ui.CodeSpace, true), physical(ui.CodeSpace, false), physical(ui.CodeShiftLeft, false)}},
+		{"手机实体字符和软键盘只走文字提交", func(tab *remoteDesktopTab, tester *ui.Tester) {
+			tab.canPhysicalKeys, tab.mobileKeyboard = true, true
+			tab.remoteIME.Set(true)
+			require.False(t, tab.NoInputMethod())
+			rightShift := ui.KeyEvent{Code: ui.CodeShiftRight, Mods: ui.Shift}
+			tab.handleRemoteKey(rightShift, false)
+			letter := ui.KeyEvent{Key: ui.KeyA, Code: ui.CodeKeyA, Mods: ui.Shift}
+			require.False(t, tab.handleRemoteKey(letter, false))
+			tester.Type("A a!中")
+			require.False(t, tab.handleRemoteKey(letter, true))
+			tab.handleRemoteKey(rightShift, true)
+			tab.keyboardFocused.Set(true)
+			tab.ReplaceText(&ui.TextInputRange{}, "")
+			tab.ReplaceText(nil, "\n")
+		}, []remoteDesktopInput{
+			physical(ui.CodeShiftRight, true), physical(ui.CodeKeyA, true), physical(ui.CodeKeyA, false), physical(ui.CodeSpace, true), physical(ui.CodeSpace, false),
+			physical(ui.CodeShiftRight, false), physical(ui.CodeKeyA, true), physical(ui.CodeKeyA, false), physical(ui.CodeShiftRight, true),
+			physical(ui.CodeDigit1, true), physical(ui.CodeDigit1, false), physical(ui.CodeShiftRight, false), {Kind: "text", Text: "中"}, physical(ui.CodeShiftRight, true), physical(ui.CodeShiftRight, false),
+			physical(ui.CodeBackspace, true), physical(ui.CodeBackspace, false), physical(ui.CodeEnter, true), physical(ui.CodeEnter, false),
+		}},
+		{"远端粘贴剪贴板和物理 V", func(tab *remoteDesktopTab, _ *ui.Tester) {
+			tab.canPhysicalKeys = true
+			tab.remoteIME.Set(true)
+			tab.clipboard.SetText("a!中")
+			tab.handleRemoteKey(control, false)
+			v := ui.KeyEvent{Key: ui.KeyV, Code: ui.CodeKeyV, Mods: ui.Ctrl}
+			tab.handleRemoteKey(v, false)
+			tab.handleRemoteKey(v, true)
+			tab.handleRemoteKey(control, true)
+		}, []remoteDesktopInput{physical(ui.CodeControlLeft, true), {Kind: "paste", Usage: desktop.KeyUsage(ui.CodeKeyV), Text: "a!中"}, physical(ui.CodeControlLeft, false)}},
+		{"不支持物理键时保留本机输入法", func(tab *remoteDesktopTab, tester *ui.Tester) {
+			tab.remoteIME.Set(true)
+			require.False(t, tab.NoInputMethod())
+			tester.Type("a! 中")
+		}, []remoteDesktopInput{{Kind: "text", Text: "a! 中"}}},
 		{"普通字与直接上屏", func(_ *remoteDesktopTab, tester *ui.Tester) {
 			tester.Key(0, ui.KeyA)
 			tester.Type("a")
@@ -265,6 +360,7 @@ func assertRemoteDesktopInputs(t *testing.T, queue *remoteDesktopInputQueue, wan
 		if !ok {
 			break
 		}
+		input.mouseRelease = 0
 		got = append(got, input)
 	}
 	for i := range want {
@@ -275,6 +371,14 @@ func assertRemoteDesktopInputs(t *testing.T, queue *remoteDesktopInputQueue, wan
 	if !slices.Equal(got, want) {
 		t.Fatalf("桌面输入 = %+v；期望 %+v", got, want)
 	}
+}
+
+func remoteDesktopInputValues(inputs []remoteDesktopInput) []remoteDesktopInput {
+	inputs = slices.Clone(inputs)
+	for i := range inputs {
+		inputs[i].mouseRelease = 0
+	}
+	return inputs
 }
 
 // TestRemoteDesktopNativeTouch 核对本地触点经真实 Session 到达远端的帧。
@@ -566,51 +670,92 @@ func (c *desktopDelayedReplyConn) Write(p []byte) (int, error) {
 
 // TestRemoteDesktopInput 检查剪贴板的写入顺序、去重和当场拒绝。
 func TestRemoteDesktopInput(t *testing.T) {
+	var imageBytes bytes.Buffer
+	require.NoError(t, png.Encode(&imageBytes, image.NewRGBA(image.Rect(0, 0, 2, 2))))
 	for _, tc := range []struct {
-		name, localText, remoteText string
-		reject, inputRejected       bool
-		text                        string
-		want                        []string
+		name, localText, remoteText                    string
+		reject, inputRejected                          bool
+		text, notice                                   string
+		localImage, remoteImage, large, file, readOnly bool
+		button, unreadableImage, mobile                bool
+		want                                           []string
 	}{
 		{name: "本机新文字", localText: "local", want: []string{"clip:local", "v:true", "v:false", "a:true"}},
 		{name: "已同步的远端文字", remoteText: "remote", want: []string{"v:true", "v:false", "a:true"}},
+		{name: "按钮没有内容", button: true, notice: "desktop.clipboardReadFailed", want: []string{"a:true"}},
+		{name: "快捷键读不到声明过的图片", unreadableImage: true, localText: "caption", notice: "desktop.clipboardReadFailed", want: []string{"a:true"}},
 		{name: "本机没有文字", want: []string{"v:true", "v:false", "a:true"}},
-		{name: "剪贴板拒绝", localText: "local", reject: true, want: []string{"clip:local", "a:true"}},
+		{name: "剪贴板拒绝", localText: "local", reject: true, notice: "desktop.clipboardRejected", want: []string{"clip:local", "a:true"}},
+		{name: "图片", localImage: true, want: []string{"clip:", "v:true", "v:false", "a:true"}},
+		{name: "图片和文字", localImage: true, localText: "local", want: []string{"clip:local", "v:true", "v:false", "a:true"}},
+		{name: "图片拒绝不发送 V", localImage: true, reject: true, notice: "desktop.clipboardImageSendFailed", want: []string{"clip:", "a:true"}},
+		{name: "远端图片和文字不回传", remoteImage: true, remoteText: "remote", want: []string{"v:true", "v:false", "a:true"}},
+		{name: "手机原样粘贴不覆盖远端图文", mobile: true, button: true, remoteImage: true, remoteText: "caption", want: []string{"￣:true", "v:true", "v:false", "￣:false", "a:true"}},
+		{name: "图片过大", large: true, notice: "desktop.clipboardImageTooLarge", want: []string{"a:true"}},
+		{name: "文件", file: true, notice: "desktop.clipboardFilesUnsupported", want: []string{"a:true"}},
+		{name: "只读", localImage: true, readOnly: true},
 		{name: "同步输入拒绝", text: strings.Repeat("x", session.MaxControlBytes+1), inputRejected: true, want: []string{"a:true"}},
 		{name: "异步输入拒绝", text: "reject", inputRejected: true, want: []string{"a:true"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// 1. 连接真实 Session 并把焦点留在桌面画面，远端通知可更新本机剪贴板。
 			d, tab, client, window := newRemoteDesktopTestWindow(t)
+			tab.mobileKeyboard = tc.mobile
 			capture := &remoteDesktopClipboardTestSource{Desktop: newRemoteDesktopTestSource(t), remoteText: tc.remoteText, operations: make(chan string, 8)}
 			capture.reject.Store(tc.reject)
+			if tc.remoteImage {
+				capture.remotePNG = imageBytes.Bytes()
+			}
 			startRemoteDesktopTestVisualSession(t, client, capture, nil, session.ServerConfig{TrustedStream: true, AllowInput: true, AllowClipboard: true})
 			for !tab.attached {
 				waitBrowserValue(t, window.updates)()
 			}
-			width, height := 520, 400
-			language := "en"
-			if tc.inputRejected {
-				if tc.text == "reject" {
-					width, height = 390, 844
-					d.preferences.Theme = "dark"
-				} else {
-					width, height, language = 1280, 820, "zh-CN"
-					d.preferences.Theme = "light"
-				}
-				d.preferences.Language = language
-			}
-			tester := ui.NewTester(func() { d.themed(func() { d.remoteDesktopView(tab) }) }, float32(width), float32(height))
+			tester := ui.NewTester(func() { d.themed(func() { d.remoteDesktopView(tab) }) }, 520, 400)
+			defer tester.Close()
 			require.NoError(t, tester.Focus(fmt.Sprintf(d.t("desktop.canvas"), tab.executorID)))
-			for tc.remoteText != "" && tab.clipboard.Text() != tc.remoteText {
+			for !tc.mobile && tc.remoteText != "" && tab.clipboard.Text() != tc.remoteText {
 				waitBrowserValue(t, window.updates)()
 			}
+			if tc.remoteImage {
+				for {
+					if data, err := tab.clipboard.Data(transfer.PNG).Read(transfer.PNG); err == nil {
+						require.Equal(t, imageBytes.Bytes(), data)
+						break
+					}
+					waitBrowserValue(t, window.updates)()
+				}
+				if tc.mobile {
+					require.Empty(t, tab.clipboard.Text())
+				}
+			}
+			var reps []transfer.Representation
 			if tc.localText != "" {
-				tab.clipboard.SetText(tc.localText)
+				reps = append(reps, transfer.Bytes(transfer.Text, []byte(tc.localText)))
+			}
+			if tc.localImage {
+				reps = append(reps, transfer.Bytes(transfer.PNG, imageBytes.Bytes()))
+			}
+			if tc.large {
+				reps = append(reps, transfer.Bytes(transfer.PNG, make([]byte, desktop.MaxClipboardBytes+1)))
+			}
+			if tc.unreadableImage {
+				reps = append(reps, transfer.Bytes(transfer.PNG, nil))
+			}
+			if tc.file {
+				reps = append(reps, transfer.Bytes(transfer.FileList, []byte("file:///missing-test-file.pdf")))
+			}
+			if len(reps) > 0 {
+				tab.clipboard.SetData(transfer.New(transfer.NewItem(reps...)))
+			}
+			if tc.readOnly {
+				tab.readOnly.Set(true)
 			}
 			// 2. 在前一条操作后提交一个普通键，检查失败不会改变后续输入。
 			if tc.text != "" {
 				tab.sendInput(remoteDesktopInput{Kind: "text", Text: tc.text})
+			} else if tc.button {
+				tab.keyboardFocused.Set(true)
+				tab.pasteRemoteDesktop("v", true)
 			} else {
 				tab.handleRemoteKey(ui.KeyEvent{Key: ui.KeyV, Code: ui.CodeKeyV, Mods: ui.Ctrl}, false)
 			}
@@ -618,35 +763,82 @@ func TestRemoteDesktopInput(t *testing.T) {
 			for _, want := range tc.want {
 				require.Equal(t, want, waitBrowserValue(t, capture.operations))
 			}
-			if tc.reject {
-				for tab.inputNotice.Peek() == "" {
+			if tc.notice != "" {
+				for len(d.pendingToasts) == 0 {
 					waitBrowserValue(t, window.updates)()
 				}
-				tester.Frame()
-				require.True(t, tester.HasText(d.t("desktop.clipboardRejected")))
-				capture.reject.Store(false)
-				tab.handleRemoteKey(ui.KeyEvent{Key: ui.KeyV, Code: ui.CodeKeyV, Mods: ui.Ctrl}, false)
-				for _, want := range []string{"clip:local", "v:true", "v:false"} {
-					require.Equal(t, want, waitBrowserValue(t, capture.operations))
-				}
-				for tab.inputNotice.Peek() != "" {
-					waitBrowserValue(t, window.updates)()
+				require.Equal(t, d.t(tc.notice), d.pendingToasts[0].Title)
+			}
+			if tc.readOnly {
+				select {
+				case op := <-capture.operations:
+					t.Fatalf("只读发出了 %s", op)
+				case <-time.After(25 * time.Millisecond):
 				}
 			}
 			if tc.inputRejected {
-				for tab.inputNotice.Peek() != "desktop.inputRejected" {
+				for len(d.pendingToasts) == 0 {
 					waitBrowserValue(t, window.updates)()
 				}
-				tester.Frame()
-				require.True(t, tester.HasText(fmt.Sprintf(d.t("desktop.inputRejected"), tab.executorID)))
+				require.Equal(t, fmt.Sprintf(d.t("desktop.inputRejected"), tab.executorID), d.pendingToasts[0].Title)
 				require.NotNil(t, tab.sendQueue)
-				if out := os.Getenv("OPENVAALA_DESKTOP_CONTROLS_CAPTURE"); out != "" {
-					f, err := os.Create(filepath.Join(out, fmt.Sprintf("app-input-rejected-%s-%d.png", language, width)))
-					require.NoError(t, err)
-					defer f.Close()
-					require.NoError(t, png.Encode(f, tester.Image()))
-				}
+			}
+		})
+	}
+}
 
+// TestRemoteDesktopPasteConfirmation 检查真实 GDS1 回执前后的按键顺序。
+func TestRemoteDesktopPasteConfirmation(t *testing.T) {
+	var pngBytes bytes.Buffer
+	require.NoError(t, png.Encode(&pngBytes, image.NewRGBA(image.Rect(0, 0, 2, 2))))
+	ctrlUp := fmt.Sprintf("%c:false", 0xffe3)
+	for _, tt := range []struct {
+		name string
+		act  func(*Desktop, *remoteDesktopTab, *ui.Tester)
+		want []string
+	}{
+		{"松键不取消", func(_ *Desktop, tab *remoteDesktopTab, _ *ui.Tester) {
+			tab.handleRemoteKey(ui.KeyEvent{Code: ui.CodeControlLeft}, true)
+		}, []string{"v:true", "v:false", ctrlUp, "a:true"}},
+		{"实际失焦", func(_ *Desktop, _ *remoteDesktopTab, tester *ui.Tester) { tester.SetFocused(false) }, []string{ctrlUp}},
+		{"只读保留已排队松键", func(_ *Desktop, tab *remoteDesktopTab, _ *ui.Tester) {
+			tab.handleRemoteKey(ui.KeyEvent{Code: ui.CodeControlLeft}, true)
+			tab.setReadOnly(true)
+		}, []string{ctrlUp}},
+		{"隐藏标签", func(d *Desktop, tab *remoteDesktopTab, _ *ui.Tester) { d.hideRemoteDesktop(tab) }, []string{ctrlUp}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d, tab, client, window := newRemoteDesktopTestWindow(t)
+			ack := make(chan struct{})
+			src := &remoteDesktopClipboardTestSource{Desktop: newRemoteDesktopTestSource(t), operations: make(chan string, 16), ack: ack}
+			startRemoteDesktopTestVisualSession(t, client, src, nil, session.ServerConfig{TrustedStream: true, AllowInput: true, AllowClipboard: true})
+			for !tab.attached {
+				waitBrowserValue(t, window.updates)()
+			}
+			tester := ui.NewTester(func() { d.themed(func() { d.remoteDesktopView(tab) }) }, 520, 400)
+			defer tester.Close()
+			require.NoError(t, tester.Focus(fmt.Sprintf(d.t("desktop.canvas"), tab.executorID)))
+			tab.clipboard.SetData(transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, pngBytes.Bytes()))))
+			ctrl := ui.KeyEvent{Code: ui.CodeControlLeft, Mods: ui.Ctrl}
+			tab.handleRemoteKey(ctrl, false)
+			tab.handleRemoteKey(ui.KeyEvent{Key: ui.KeyV, Code: ui.CodeKeyV, Mods: ui.Ctrl}, false)
+			require.Equal(t, fmt.Sprintf("%c:true", 0xffe3), waitBrowserValue(t, src.operations))
+			require.Equal(t, "clip:", waitBrowserValue(t, src.operations))
+			if tt.name != "松键不取消" {
+				tab.sendInput(remoteDesktopInput{Kind: "key", Key: "a", Down: true})
+			}
+			tt.act(d, tab, tester)
+			if tt.name == "松键不取消" {
+				tab.sendInput(remoteDesktopInput{Kind: "key", Key: "a", Down: true})
+			}
+			close(ack)
+			for _, want := range tt.want {
+				require.Equal(t, want, waitBrowserValue(t, src.operations))
+			}
+			select {
+			case op := <-src.operations:
+				t.Fatalf("unexpected input after acknowledgement: %s", op)
+			case <-time.After(20 * time.Millisecond):
 			}
 		})
 	}
@@ -656,15 +848,24 @@ func TestRemoteDesktopInput(t *testing.T) {
 type remoteDesktopClipboardTestSource struct {
 	*memory.Desktop
 	remoteText string
+	remotePNG  []byte
 	reject     atomic.Bool
 	operations chan string
+	ack        <-chan struct{}
 }
 
 func (d *remoteDesktopClipboardTestSource) ClipboardSnapshot(context.Context) (desktop.ClipboardSnapshot, <-chan struct{}, error) {
-	return desktop.ClipboardSnapshot{Sequence: 1, Content: desktop.ClipboardContent{Text: d.remoteText}}, nil, nil
+	return desktop.ClipboardSnapshot{Sequence: 1, Content: desktop.ClipboardContent{Text: d.remoteText, PNG: d.remotePNG}}, nil, nil
 }
-func (d *remoteDesktopClipboardTestSource) SetClipboard(_ context.Context, content desktop.ClipboardContent) error {
+func (d *remoteDesktopClipboardTestSource) SetClipboard(ctx context.Context, content desktop.ClipboardContent) error {
 	d.operations <- "clip:" + content.Text
+	if d.ack != nil {
+		select {
+		case <-d.ack:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	if d.reject.Load() {
 		return desktop.ErrInvalidClipboard
 	}
@@ -723,27 +924,6 @@ func TestRemoteDesktopKeysym(t *testing.T) {
 			keysym, ok := getKeysym(tt.key)
 			if keysym != tt.keysym || ok != tt.ok {
 				t.Fatalf("getKeysym(%q) = %#x, %v; want %#x, %v", tt.key, keysym, ok, tt.keysym, tt.ok)
-			}
-		})
-	}
-}
-
-// TestRemoteDesktopPasteDuringRead 检查读剪贴板时失焦或换接入会丢弃粘贴。
-func TestRemoteDesktopPasteDuringRead(t *testing.T) {
-	for _, tt := range []struct {
-		name       string
-		invalidate func(*remoteDesktopTab)
-	}{
-		{"换接入", func(tab *remoteDesktopTab) { tab.sendQueue = &remoteDesktopInputQueue{wake: make(chan struct{}, 1)} }},
-		{"失焦", func(tab *remoteDesktopTab) { tab.focused = false }},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			queue := &remoteDesktopInputQueue{wake: make(chan struct{}, 1)}
-			tab := &remoteDesktopTab{sendQueue: queue, focused: true}
-			tab.pasteRemoteDesktop("v", ui.Ctrl, func() string { tt.invalidate(tab); return "new clipboard" })
-			assertRemoteDesktopInputs(t, queue, nil)
-			if tab.sendQueue != queue {
-				assertRemoteDesktopInputs(t, tab.sendQueue, nil)
 			}
 		})
 	}
@@ -873,42 +1053,6 @@ func TestRemoteDesktopTouchpadNextTap(t *testing.T) {
 	}
 }
 
-// TestRemoteDesktopInputNoticePress 检查只有画面上的新按下会清理输入拒绝提示。
-func TestRemoteDesktopInputNoticePress(t *testing.T) {
-	for _, tc := range []struct {
-		name, notice, want string
-		press              func(*remoteDesktopTab)
-	}{
-		{"鼠标", "desktop.inputRejected", "", func(tab *remoteDesktopTab) {
-			tab.handleRemotePointer(nil, ui.PointerEvent{Kind: ui.PointerPress, X: 20, Y: 20})
-		}},
-		{"触摸", "desktop.inputRejected", "", func(tab *remoteDesktopTab) {
-			tab.handleRemoteTouch(nil, ui.Touch{ID: 1, Phase: ui.TouchBegan, X: 20, Y: 20}, time.Now())
-		}},
-		{"系统原生触摸", "desktop.inputRejected", "", func(tab *remoteDesktopTab) {
-			tab.nativeTouch = true
-			tab.handleRemoteTouch(nil, ui.Touch{ID: 1, Phase: ui.TouchBegan, X: 20, Y: 20}, time.Now())
-		}},
-		{"分辨率提示", "desktop.resolutionRejected", "desktop.resolutionRejected", func(tab *remoteDesktopTab) {
-			tab.handleRemotePointer(nil, ui.PointerEvent{Kind: ui.PointerPress, X: 20, Y: 20})
-		}},
-		{"显示器提示", "desktop.displayRejected", "desktop.displayRejected", func(tab *remoteDesktopTab) {
-			tab.handleRemotePointer(nil, ui.PointerEvent{Kind: ui.PointerPress, X: 20, Y: 20})
-		}},
-		{"剪贴板提示", "desktop.clipboardRejected", "desktop.clipboardRejected", func(tab *remoteDesktopTab) {
-			tab.handleRemoteTouch(nil, ui.Touch{ID: 1, Phase: ui.TouchBegan, X: 20, Y: 20}, time.Now())
-		}},
-		{"键盘不清", "desktop.inputRejected", "desktop.inputRejected", func(tab *remoteDesktopTab) { tab.handleRemoteKey(ui.KeyEvent{Key: ui.KeyEnter}, false) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tab := &remoteDesktopTab{screen: image.Rect(0, 0, 200, 200), viewSize: ui.Size{Width: 200, Height: 200}, sendQueue: &remoteDesktopInputQueue{}}
-			tab.inputNotice.Set(tc.notice)
-			tc.press(tab)
-			require.Equal(t, tc.want, tab.inputNotice.Peek())
-		})
-	}
-}
-
 // TestRemoteDesktopTouchpadPan 检查光标居中、贴边以及图像窄轴的显示位置。
 func TestRemoteDesktopTouchpadPan(t *testing.T) {
 	for _, tc := range []struct {
@@ -1001,7 +1145,7 @@ func TestRemoteDesktopTapDrag(t *testing.T) {
 				touch(1, ui.TouchEnded, 52)
 			case "pair":
 				touch(2, ui.TouchBegan, 85)
-				require.Equal(t, tc.want, q.inputs)
+				require.Equal(t, tc.want, remoteDesktopInputValues(q.inputs))
 				touch(1, ui.TouchEnded, 40)
 				touch(2, ui.TouchEnded, 85)
 			case "cancel":
@@ -1011,16 +1155,16 @@ func TestRemoteDesktopTapDrag(t *testing.T) {
 				close(q.done)
 				d.hideRemoteDesktop(tab)
 				d.tasks.Wait()
-				require.Equal(t, tc.want, q.inputs)
+				require.Equal(t, tc.want, remoteDesktopInputValues(q.inputs))
 			case "readonly":
 				tab.setReadOnly(true)
-				require.Equal(t, tc.want, q.inputs)
+				require.Equal(t, tc.want, remoteDesktopInputValues(q.inputs))
 			case "mode":
 				d.setRemoteDesktopTouchpad(tab, false)
-				require.Equal(t, tc.want, q.inputs)
+				require.Equal(t, tc.want, remoteDesktopInputValues(q.inputs))
 			case "key":
 				tab.sendRemoteDesktopKeyboardKey("Enter")
-				require.Equal(t, tc.want, q.inputs)
+				require.Equal(t, tc.want, remoteDesktopInputValues(q.inputs))
 			}
 			tt.Advance(201 * time.Millisecond)
 			assertRemoteDesktopInputs(t, q, tc.want)

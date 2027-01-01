@@ -25,6 +25,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/session"
 	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/VaalaCat/openvaala/pkg/storage"
+	"github.com/VaalaCat/openvaala/pkg/terminal"
 	"github.com/VaalaCat/openvaala/pkg/utils/jsonutil"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
 	schemavalidator "github.com/santhosh-tekuri/jsonschema/v6"
@@ -373,7 +374,7 @@ func getAgentDefaultModel(models map[defs.ModelRef]*defs.ModelDefinition, defini
 
 // getExecutorToolNames 汇总各执行环境的内置工具名，不含 MCP 工具。
 func getExecutorToolNames(environments []executor.ExecutionEnvironment) []string {
-	// 1. 按环境顺序收集执行环境自带的工具名，有工作区且能跑命令的环境再追加 Session 建的命令工具名。
+	// 1. 按环境顺序收集执行环境自带的工具名，再追加 Session 按环境能力创建的工具名。
 	var toolNames []string
 	for _, environment := range environments {
 		for _, tool := range environment.GetTools() {
@@ -381,6 +382,9 @@ func getExecutorToolNames(environments []executor.ExecutionEnvironment) []string
 		}
 		if !environment.IsDynamic() && environment.GetWorkspace() != nil && environment.IsCommandSupported() {
 			toolNames = append(toolNames, tools.GetCommandToolNames()...)
+		}
+		if !environment.IsDynamic() && workspace.IsFileCopySupported(environment.GetWorkspace()) {
+			toolNames = append(toolNames, "copy_file")
 		}
 	}
 	return toolNames
@@ -432,22 +436,32 @@ func getSkillNames(skills []*skill.Skill) []string {
 	return names
 }
 
-// getSessionToolNames 返回 Agent 可用的内置工具、已连接 MCP 工具和 Agent 侧工具名。
-func getSessionToolNames(environments []executor.ExecutionEnvironment, definition *agent.AgentDefinition, profile defs.HarnessToolProfile, agentTools []executor.Tool) []string {
-	// 1. 汇总各环境上 Agent 可见的工具并去掉重名。
-	var names []string
-	for _, environment := range environments {
-		for _, name := range getEnvironmentToolNames(environment, environment.GetMCPServers(), definition, profile) {
-			if !slices.Contains(names, name) {
-				names = append(names, name)
-			}
-		}
+// getSessionToolDefinitions 返回 Agent 可用的内置工具、已连接 MCP 工具和 Agent 侧工具定义。
+func getSessionToolDefinitions(ctx context.Context, environments []executor.ExecutionEnvironment, defaultID string, definition *agent.AgentDefinition, profile defs.HarnessToolProfile, agentTools []executor.Tool) ([]defs.ToolDefinition, error) {
+	// 1. 装配稳定环境的命令与文件复制定义。
+	manager, err := terminal.NewTerminalManager(terminal.NewTerminalManagerOpt())
+	if err != nil {
+		return nil, err
 	}
-	// 2. 追加 Agent 侧工具名。
-	for _, tool := range agentTools {
-		names = append(names, tool.GetDefinition().Name)
+	sessionTools, err := tools.NewSessionTools(slices.DeleteFunc(slices.Clone(environments), executor.ExecutionEnvironment.IsDynamic), manager)
+	if err != nil {
+		return nil, err
 	}
-	return names
+	opt := executor.NewToolExecutorOpt(nil, agentTools...)
+	opt.SessionTools = sessionTools
+	opt.ToolNames = definition.ToolNames
+	opt.MCPServerIDs = definition.MCPServerIDs
+	opt.HarnessToolProfile = profile
+	opt.CodeModeEnabled = definition.CodeModeEnabled
+	definitions, err := executor.GetAvailableToolDefinitions(ctx, opt, environments, defaultID)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]defs.ToolDefinition, len(definitions))
+	for i, tool := range definitions {
+		result[i] = *tool
+	}
+	return result, nil
 }
 
 // getEnvironmentToolNames 返回 Agent 在此环境可用的工具名，不等待 MCP 连接。

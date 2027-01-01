@@ -12,7 +12,6 @@ import {
   useState,
 } from "react"
 import { useStore } from "@nanostores/react"
-import { useQuery } from "@tanstack/react-query"
 import { useTranslation } from "react-i18next"
 import {
   ScanSearchIcon,
@@ -20,7 +19,6 @@ import {
   ChevronRightIcon,
   CheckIcon,
   RotateCwIcon,
-  GlobeIcon,
   KeyboardIcon,
   EyeIcon,
   MonitorIcon,
@@ -29,7 +27,6 @@ import {
   TerminalIcon,
   CircleAlertIcon,
   PowerIcon,
-  PlusIcon,
   XIcon,
   RefreshCwIcon,
   SmartphoneIcon,
@@ -49,19 +46,12 @@ import type { BrowserRect, ImageContent } from "@/lib/api/protocol.gen"
 import {
   getBrowserElementTitle,
   getBrowserLogLocation,
-  normalizeBrowserURL,
 } from "@/lib/workspace/browser-session"
-import { useServerConnection } from "@/components/server-connection-provider"
 import { ConfigurationChangeDialog } from "@/components/base/configuration-change-dialog"
 import { RequestError } from "@/components/base/request-error"
 import { LatticeLoader } from "@/components/base/lattice-loader"
 import { Button } from "@/components/ui/button"
-import {
-  InputGroup,
-  InputGroupAddon,
-  InputGroupButton,
-  InputGroupInput,
-} from "@/components/ui/input-group"
+import { InputGroup, InputGroupInput } from "@/components/ui/input-group"
 import { Input } from "@/components/ui/input"
 import { Empty, EmptyDescription } from "@/components/ui/empty"
 import {
@@ -79,10 +69,12 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { useIsMobile } from "@/hooks/use-mobile"
-import { isExecutorAvailable } from "@/hooks/use-work-location"
-import { conversationOptions } from "@/lib/query/conversation"
-import { executorListOptions } from "@/lib/query/executor"
 import { notifyFailure } from "@/lib/notify"
+import {
+  BrowserNewPageButton,
+  BrowserPageTabBar,
+  BrowserPageTabPicker,
+} from "./browser-page-tabs"
 import type { TabWorkspace } from "@/lib/workspace/tab-workspace"
 import type { TabWorkspaceTab } from "@/lib/workspace/types"
 import { ToolbarButton } from "@/components/workspace/remote-desktop-panel"
@@ -94,53 +86,8 @@ import type {
   BrowserViewport,
 } from "@/lib/workspace/browser-session"
 
-// 地址栏内的图标沿用浅灰底，悬停和展开时使用次要前景色。
-const addressActionClass =
-  "rounded-none color-muted hover:text-current aria-expanded:text-current hover:bg-sidebar-accent aria-expanded:bg-sidebar-accent"
-
-// 在所在分栏或手机抽屉打开本对话的默认浏览器。
-export function BrowserEntry({
-  workspace,
-  executorID,
-  tabSetID,
-  retry,
-  onOpened,
-}: {
-  workspace: TabWorkspace
-  executorID?: string
-  tabSetID?: string
-  retry?: () => void
-  onOpened?: () => void
-}) {
-  // 1. 使用与执行器环境一致的对话尾号，列表由首次显示的面板查询。
-  const { t } = useTranslation()
-  const open = () => {
-    if (!executorID) return retry?.()
-    workspace.openBrowser(
-      executorID,
-      workspace.getDefaultBrowserSessionName(),
-      tabSetID
-    )
-    onOpened?.()
-  }
-  // 2. 两处入口沿用各自的操作控件。
-  return onOpened ? (
-    <Button
-      variant="outline"
-      className="flex-1 text-ui"
-      disabled={!executorID && !retry}
-      onClick={open}
-    >
-      <GlobeIcon data-icon="inline-start" />
-      {t("workspace.browser.title")}
-    </Button>
-  ) : (
-    <DropdownMenuItem disabled={!executorID && !retry} onClick={open}>
-      <GlobeIcon />
-      {t("workspace.browser.title")}
-    </DropdownMenuItem>
-  )
-}
+const browserToolbarButtonClass =
+  "w-7 shrink-0 rounded-none color-subtle aria-expanded:bg-accent aria-expanded:text-foreground aria-pressed:bg-accent aria-pressed:text-foreground"
 
 // 显示画质和帧率档位，帧率对本接入立即生效。
 function BrowserStreamMenu({ session }: { session: BrowserSession }) {
@@ -154,7 +101,7 @@ function BrowserStreamMenu({ session }: { session: BrowserSession }) {
             type="button"
             variant="ghost"
             size="icon"
-            className="w-7 rounded-none hover:text-current aria-expanded:text-current"
+            className={browserToolbarButtonClass}
             aria-label={t("workspace.browser.streamSettings")}
             title={t("workspace.browser.streamSettings")}
           >
@@ -243,7 +190,10 @@ function BrowserConsoleButton({
           <Button
             type="button"
             variant="ghost"
-            className="shrink-0 gap-1 rounded-none px-1 hover:text-current aria-expanded:text-current"
+            className={cn(
+              browserToolbarButtonClass,
+              "w-auto min-w-7 gap-1 px-1"
+            )}
             aria-label={t("workspace.browser.console")}
             aria-expanded={open}
             onClick={toggle}
@@ -1042,18 +992,8 @@ export function BrowserPanel({
   tab: Extract<TabWorkspaceTab, { kind: "browser" }>
   session: BrowserSession
 }) {
-  // 1. 读取对话可用的执行器、目标会话和串流状态。
+  // 1. 读取当前网页、远端会话和串流状态。
   const { t } = useTranslation()
-  const connection = useServerConnection()
-  const settings = useQuery(
-    conversationOptions(connection, workspace.conversationID)
-  ).data?.conversation.executor_settings
-  const executors =
-    useQuery(executorListOptions(connection)).data?.executors.filter(
-      (e) =>
-        e.capabilities.includes("browser") &&
-        isExecutorAvailable(settings, e.id)
-    ) ?? []
   const phase = useStore(session.$phase),
     result = useStore(session.$sessions),
     error = useStore(session.$error),
@@ -1062,37 +1002,40 @@ export function BrowserPanel({
   const tabs = useStore(session.$tabs)
   const command = useStore(session.$command)
   const [consoleOpen, setConsoleOpen] = useState(false)
-  const tabCount = Math.max(1, tabs.length)
   const connected = phase === "connected"
   const mobile = useIsMobile()
   const { canvas, keyboardRef, screen } = useBrowserCanvas(session)
   const selection = useStore(session.$selection)
   const readOnly = useStore(session.$readOnly)
   const readOnlyLabel = t("workspace.desktop.readOnly")
-  const [address, setAddress] = useState<string>()
+  const address = useStore(session.$addressDraft)
+  const addressInput = useRef<HTMLInputElement>(null)
   const [viewport, setViewport] = useState<BrowserViewport>()
   const [keyboard, setKeyboard] = useState(false)
+  const stream = useStore($browserStream)
+  const [customWindowOpen, setCustomWindowOpen] = useState(false)
+  const [customWindowSize, setCustomWindowSize] = useState<[number, number]>([
+    1280, 720,
+  ])
   const [confirm, setConfirm] = useState(false)
   const [closing, setClosing] = useState(false)
   const [closeError, setCloseError] = useState<unknown>()
   const retry = () => void session.listSessions().catch(() => undefined)
-  const switchTab = (executorID: string, sessionName: string) =>
+  const switchSession = (sessionName: string) =>
     workspace.openBrowser(
-      executorID,
+      tab.executorID,
       sessionName,
       workspace.$layout.get().getNodeById(tabID)?.getParent()?.getId()
     )
-  const names = new Set([
-    tab.sessionName,
-    ...(result
-      ? [
-          result.default_session_name,
-          ...result.sessions.map((item) => item.session_name),
-        ]
-      : []),
-  ])
   const defaultSessionName =
     result?.default_session_name ?? workspace.getDefaultBrowserSessionName()
+  const names = [
+    ...new Set([
+      defaultSessionName,
+      tab.sessionName,
+      ...(result?.sessions.map((item) => item.session_name) ?? []),
+    ]),
+  ]
   const displaySessionName = (name: string) =>
     name === defaultSessionName ? t("workspace.browser.thisConversation") : name
   // 2. 用户选择视口后调整共享浏览器，自适应时合并面板尺寸变化。
@@ -1151,106 +1094,72 @@ export function BrowserPanel({
       : viewport === "phone"
         ? SmartphoneIcon
         : MonitorSmartphoneIcon
-  // 4. 准备两种宽度共用的菜单内容。
-  const chromeTabItems = (
-    <>
-      {" "}
-      <DropdownMenuGroup>
-        {tabs.map(({ tabId, title, url, active }) => {
-          const name = title || url || t("workspace.browser.newTab")
-          return (
-            <div key={tabId} className="flex items-center">
-              <DropdownMenuItem
-                className="min-w-0 flex-1"
-                aria-current={active ? "page" : undefined}
-                onClick={() => {
-                  setAddress(undefined)
-                  void session
-                    .control({
-                      action: "tab_select",
-                      tab_id: tabId,
-                    })
-                    .catch((error) => notifyFailure(error, t))
-                }}
-              >
-                <span className="size-4 shrink-0">
-                  {active && <CheckIcon className="size-4 color-muted" />}
-                </span>
-                <span className="flex min-w-0 flex-col">
-                  <span className="truncate">{name}</span>
-                  {title && url && (
-                    <span className="truncate text-caption color-muted">
-                      {url}
-                    </span>
-                  )}
-                </span>
-              </DropdownMenuItem>
-              {tabs.length > 1 && (
-                <DropdownMenuItem
-                  className="size-8 shrink-0 justify-center p-0"
-                  aria-label={t("workspace.browser.closeTab", {
-                    name,
-                  })}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    void session
-                      .control({
-                        action: "tab_close",
-                        tab_id: tabId,
-                      })
-                      .catch((error) => notifyFailure(error, t))
-                  }}
-                >
-                  <XIcon />
-                </DropdownMenuItem>
-              )}
-            </div>
-          )
-        })}
-      </DropdownMenuGroup>
-      {tabs.length > 0 && <DropdownMenuSeparator />}
-      <DropdownMenuGroup>
-        <DropdownMenuItem
-          onClick={() => {
-            setAddress(undefined)
-            void session
-              .control({ action: "tab_new" })
-              .catch((error) => notifyFailure(error, t))
-          }}
-        >
-          <PlusIcon />
-          {t("workspace.browser.newTab")}
-        </DropdownMenuItem>
-      </DropdownMenuGroup>
-    </>
-  )
+  // 4. 宽度只决定工具栏布局；同一个表单跨三档保留焦点和编辑内容。
+  const toolbar = useRef<HTMLDivElement>(null)
+  const [width, setWidth] = useState(0)
+  useLayoutEffect(() => {
+    const element = toolbar.current!
+    const measure = () => setWidth(element.clientWidth)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+  // 宽档保留全部按钮；中档为地址栏让出设置按钮的空间。
+  const narrow = width < 460
+  const wide = width >= 640
+  const pageAction = (
+    action: "tab_select" | "tab_close" | "tab_new",
+    tabId?: string
+  ) => {
+    void session
+      .control({ action, tab_id: tabId })
+      .catch((error) => notifyFailure(error, t))
+  }
+  const pageTabs = {
+    tabs,
+    onSelect: (id: string) => pageAction("tab_select", id),
+    onClose: (id: string) => pageAction("tab_close", id),
+    onNew: () => pageAction("tab_new"),
+  }
+  const windowModes = [
+    ["auto", t("workspace.browser.auto")],
+    ["desktop", t("workspace.browser.desktop")],
+    ["phone", t("workspace.browser.phone")],
+    ["custom", t("workspace.browser.custom")],
+  ] as const
+  const windowLabel =
+    viewport === "custom"
+      ? customWindowSize.join(" × ")
+      : windowModes.find(([mode]) => mode === (viewport ?? "auto"))?.[1]
+  const qualities = [
+    t("workspace.browser.qualityLow"),
+    t("workspace.browser.qualityStandard"),
+    t("workspace.browser.qualityHigh"),
+  ]
+  const resizeWindow = (width: number, height: number) =>
+    void session
+      .control({ action: "viewport", width, height })
+      .catch((error) => notifyFailure(error, t))
   const viewportItems = (
     <>
-      {" "}
       <DropdownMenuGroup>
-        {(
-          [
-            ["auto", t("workspace.browser.auto")],
-            ["desktop", t("workspace.browser.desktop")],
-            ["phone", t("workspace.browser.phone")],
-          ] as const
-        ).map(([mode, label]) => (
+        {windowModes.map(([mode, label]) => (
           <DropdownMenuItem
             key={mode}
+            className="justify-between"
             onClick={() => {
+              if (mode === "custom") {
+                setCustomWindowOpen(true)
+                return
+              }
               setViewport(mode)
-              if (mode !== "auto")
-                void session
-                  .control({
-                    action: "viewport",
-                    ...(mode === "desktop"
-                      ? { width: 1920, height: 1080 }
-                      : { width: 390, height: 844 }),
-                  })
-                  .catch((error) => notifyFailure(error, t))
+              if (mode === "desktop") resizeWindow(1920, 1080)
+              else if (mode === "phone") resizeWindow(390, 844)
             }}
           >
             {label}
+            {(viewport ?? "auto") === mode && <CheckIcon />}
           </DropdownMenuItem>
         ))}
       </DropdownMenuGroup>
@@ -1259,34 +1168,30 @@ export function BrowserPanel({
       </p>
     </>
   )
-  const toolbar = useRef<HTMLDivElement>(null)
-  const [compact, setCompact] = useState(false)
-  useLayoutEffect(() => {
-    const element = toolbar.current!
-    const measure = () => setCompact(element.clientWidth < 420)
-    measure()
-    const observer = new ResizeObserver(measure)
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [])
   const navigationActions = [
     ["back", ChevronLeftIcon, t("workspace.browser.back")],
     ["forward", ChevronRightIcon, t("workspace.browser.forward")],
     ["reload", RotateCwIcon, t("common.actions.reload")],
   ] as const
-  const textInputItem = !mobile && (
-    <DropdownMenuItem
-      disabled={!connected || readOnly}
-      onClick={() => setKeyboard(true)}
-    >
-      <KeyboardIcon />
-      {t("workspace.browser.keyboard")}
-    </DropdownMenuItem>
-  )
+  const navigate = (action: (typeof navigationActions)[number][0]) =>
+    void session.control({ action }).catch((error) => notifyFailure(error, t))
   // 5. 单行排列导航、地址和更多操作，画布填满剩余区域。
   return (
     <div
       className="flex size-full min-w-0 flex-col overflow-hidden"
+      onMouseDownCapture={(event) => {
+        // 鼠标关闭后台网页时，不把焦点从正在编辑的地址栏移到关闭按钮。
+        if (
+          event.button === 0 &&
+          document.activeElement === addressInput.current &&
+          event.target instanceof Element &&
+          event.target
+            .closest(".tab-bar-tab-close")
+            ?.closest(".tab-bar-tab")
+            ?.querySelector('[role="tab"][aria-selected="false"]')
+        )
+          event.preventDefault()
+      }}
       onKeyDownCapture={(event) => {
         if (
           selection &&
@@ -1302,62 +1207,49 @@ export function BrowserPanel({
         }
       }}
     >
+      {!narrow && tabs.length > 1 && <BrowserPageTabBar {...pageTabs} />}
       <div
         ref={toolbar}
         className="flex h-11 shrink-0 items-center gap-1 border-b px-2"
       >
-        {!compact && (
-          <div className="flex items-center color-subtle">
-            {navigationActions.map(([action, Icon, label]) => (
-              <Button
+        <div className="flex shrink-0 items-center color-subtle">
+          {(narrow ? navigationActions.slice(0, 1) : navigationActions).map(
+            ([action, Icon, label]) => (
+              <ToolbarButton
                 key={action}
-                type="button"
-                variant="ghost"
-                size="icon"
-                className="w-7 rounded-none hover:text-current aria-expanded:text-current"
-                aria-label={label}
+                label={label}
                 disabled={!connected}
-                onClick={() =>
-                  void session
-                    .control({ action })
-                    .catch((error) => notifyFailure(error, t))
-                }
+                onClick={() => navigate(action)}
               >
                 <Icon strokeWidth={1.75} />
-              </Button>
-            ))}
-          </div>
-        )}
+              </ToolbarButton>
+            )
+          )}
+        </div>
         <form
           className="flex min-w-0 flex-1 items-center"
           onSubmit={(event) => {
             event.preventDefault()
-            const next = normalizeBrowserURL(address ?? url)
-            if (!next) {
-              notifyFailure(new Error(t("workspace.browser.invalid")), t)
-              return
-            }
             void session
-              .attach(next)
-              .then(() => {
-                if (session.$phase.get() === "connected") setAddress(undefined)
+              .submitAddress()
+              .then((valid) => {
+                if (!valid)
+                  notifyFailure(new Error(t("workspace.browser.invalid")), t)
               })
               .catch((error) => notifyFailure(error, t))
           }}
         >
           <InputGroup className="group/address rounded-none border-0 bg-muted/60 focus-within:bg-background focus-within:ring-1 focus-within:ring-ring/40 hover:bg-muted/80 has-disabled:bg-muted/60 has-disabled:opacity-100">
-            {compact && address === undefined && url && (
+            {narrow && address === undefined && url && (
               <span
                 aria-hidden
-                className={cn(
-                  "pointer-events-none absolute inset-y-0 left-2 content-center truncate text-ui group-focus-within/address:hidden",
-                  mobile ? "right-8" : "right-2"
-                )}
+                className="pointer-events-none absolute inset-y-0 right-2 left-2 content-center truncate text-ui group-focus-within/address:hidden"
               >
                 {url.replace(/^https?:\/\//, "")}
               </span>
             )}
             <InputGroupInput
+              ref={addressInput}
               type="text"
               inputMode="url"
               required
@@ -1365,7 +1257,7 @@ export function BrowserPanel({
               spellCheck={false}
               className={cn(
                 "min-w-0 flex-1 px-2 text-ui",
-                compact &&
+                narrow &&
                   address === undefined &&
                   url &&
                   "text-transparent focus:text-foreground"
@@ -1373,116 +1265,17 @@ export function BrowserPanel({
               aria-label={t("workspace.browser.address")}
               placeholder={t("workspace.browser.address")}
               value={address ?? url}
-              onChange={(e) => setAddress(e.target.value)}
+              onChange={(e) => session.setAddressDraft(e.target.value)}
               disabled={phase === "attaching"}
             />
-            {!compact && (
-              <InputGroupAddon align="inline-end" className="gap-0 pr-1">
-                {connected && (
-                  <DropdownMenu>
-                    <DropdownMenuTrigger
-                      render={
-                        <InputGroupButton
-                          size="icon-sm"
-                          variant="ghost"
-                          className={addressActionClass}
-                          aria-label={t("workspace.browser.chromeTabs", {
-                            total: tabCount,
-                          })}
-                        />
-                      }
-                    >
-                      <svg
-                        className="size-4"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth={1.75}
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden="true"
-                      >
-                        <rect x="3" y="3" width="18" height="18" rx="4" />
-                        <text
-                          x="12"
-                          y="12"
-                          textAnchor="middle"
-                          dominantBaseline="central"
-                          fill="currentColor"
-                          stroke="none"
-                          fontSize="11"
-                          fontWeight="500"
-                        >
-                          {tabCount > 9 ? "9+" : tabCount}
-                        </text>
-                      </svg>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent
-                      align="end"
-                      className="w-72 max-w-[90vw]"
-                    >
-                      {chromeTabItems}
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                )}
-                <DropdownMenu>
-                  <DropdownMenuTrigger
-                    render={
-                      <InputGroupButton
-                        variant="ghost"
-                        size="icon-sm"
-                        className={addressActionClass}
-                        disabled={!connected}
-                        title={t("workspace.browser.viewport")}
-                        aria-label={t("workspace.browser.viewport")}
-                      />
-                    }
-                  >
-                    <ViewportIcon />
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="max-w-64">
-                    {viewportItems}
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              </InputGroupAddon>
-            )}
-            {mobile && (
-              <InputGroupAddon align="inline-end" className="gap-0 pr-1">
-                <InputGroupButton
-                  variant="ghost"
-                  size="icon-sm"
-                  className={addressActionClass}
-                  aria-label={t("workspace.browser.keyboard")}
-                  disabled={!connected || readOnly}
-                  onClick={() => setKeyboard(true)}
-                >
-                  <KeyboardIcon />
-                </InputGroupButton>
-              </InputGroupAddon>
-            )}
           </InputGroup>
         </form>
-        {!compact && <BrowserStreamMenu session={session} />}
-        {!compact && (
-          <ToolbarButton
-            label={readOnlyLabel}
-            tooltip={t(
-              readOnly
-                ? "workspace.desktop.readOnlyOn"
-                : "workspace.desktop.readOnlyOff"
-            )}
-            aria-pressed={readOnly}
-            onClick={() => session.setReadOnly(!readOnly)}
-          >
-            <EyeIcon strokeWidth={1.75} />
-            {readOnly && readOnlyLabel}
-          </ToolbarButton>
+        {!narrow && tabs.length <= 1 && (
+          <BrowserNewPageButton
+            onClick={pageTabs.onNew}
+            disabled={!connected}
+          />
         )}
-        <BrowserConsoleButton
-          session={session}
-          open={consoleOpen}
-          toggle={() => setConsoleOpen(!consoleOpen)}
-        />
         <Tooltip>
           <TooltipTrigger
             delay={600}
@@ -1491,7 +1284,7 @@ export function BrowserPanel({
                 type="button"
                 size="icon"
                 variant="ghost"
-                className="w-7 rounded-none color-subtle hover:text-current aria-expanded:text-current aria-pressed:bg-accent aria-pressed:text-foreground"
+                className={browserToolbarButtonClass}
                 disabled={!screen}
                 focusableWhenDisabled
                 aria-label={t("workspace.browser.pick")}
@@ -1512,6 +1305,54 @@ export function BrowserPanel({
               : t("workspace.browser.noFrame")}
           </TooltipContent>
         </Tooltip>
+        <BrowserConsoleButton
+          session={session}
+          open={consoleOpen}
+          toggle={() => setConsoleOpen(!consoleOpen)}
+        />
+        {wide && (
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  disabled={!connected}
+                  aria-label={t("workspace.browser.viewport")}
+                  className={browserToolbarButtonClass}
+                />
+              }
+            >
+              <ViewportIcon />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-56">
+              {viewportItems}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
+        {wide && <BrowserStreamMenu session={session} />}
+        {(wide || readOnly) && (
+          <ToolbarButton
+            label={readOnlyLabel}
+            className={browserToolbarButtonClass}
+            tooltip={t(
+              readOnly
+                ? "workspace.desktop.readOnlyOn"
+                : "workspace.desktop.readOnlyOff"
+            )}
+            aria-pressed={readOnly}
+            onClick={() => session.setReadOnly(!readOnly)}
+          >
+            <EyeIcon strokeWidth={1.75} />
+          </ToolbarButton>
+        )}
+        {narrow && (
+          <BrowserPageTabPicker
+            {...pageTabs}
+            mobile={mobile}
+            disabled={!connected}
+          />
+        )}
         <DropdownMenu
           onOpenChange={(open) => {
             if (open) retry()
@@ -1523,42 +1364,34 @@ export function BrowserPanel({
                 variant="ghost"
                 size="icon"
                 aria-label={t("workspace.browser.more")}
-                className="w-7 rounded-none color-subtle hover:text-current aria-expanded:text-current"
+                className={browserToolbarButtonClass}
               />
             }
           >
             <MoreHorizontalIcon />
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-56">
-            {compact && (
+          <DropdownMenuContent align="end" className="w-72 max-w-[90vw]">
+            {narrow && (
               <>
-                <DropdownMenuGroup className="grid grid-cols-3">
-                  {navigationActions.map(([action, Icon, label]) => (
+                <DropdownMenuGroup className="grid grid-cols-2">
+                  {navigationActions.slice(1).map(([action, Icon, label]) => (
                     <DropdownMenuItem
                       key={action}
                       className="min-h-9 justify-center"
                       aria-label={label}
                       disabled={!connected}
-                      onClick={() =>
-                        void session
-                          .control({ action })
-                          .catch((error) => notifyFailure(error, t))
-                      }
+                      onClick={() => navigate(action)}
                     >
                       <Icon strokeWidth={1.75} />
                     </DropdownMenuItem>
                   ))}
                 </DropdownMenuGroup>
                 <DropdownMenuSeparator />
+              </>
+            )}
+            {!wide && (
+              <>
                 <DropdownMenuGroup>
-                  <DropdownMenuSub>
-                    <DropdownMenuSubTrigger disabled={!connected}>
-                      {t("workspace.browser.chromeTabs", { total: tabCount })}
-                    </DropdownMenuSubTrigger>
-                    <DropdownMenuSubContent className="w-56">
-                      {chromeTabItems}
-                    </DropdownMenuSubContent>
-                  </DropdownMenuSub>
                   <DropdownMenuCheckboxItem
                     checked={readOnly}
                     closeOnClick
@@ -1567,21 +1400,36 @@ export function BrowserPanel({
                     <EyeIcon strokeWidth={1.75} />
                     {readOnlyLabel}
                   </DropdownMenuCheckboxItem>
-                  {textInputItem}
-                </DropdownMenuGroup>
-                <DropdownMenuSeparator />
-                <DropdownMenuGroup>
                   <DropdownMenuSub>
                     <DropdownMenuSubTrigger disabled={!connected}>
-                      {t("workspace.browser.viewport")}
+                      <ViewportIcon aria-hidden="true" />
+                      <span className="shrink-0">
+                        {t("workspace.browser.viewport")}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-right color-muted">
+                        {windowLabel}
+                      </span>
                     </DropdownMenuSubTrigger>
-                    <DropdownMenuSubContent>
+                    <DropdownMenuSubContent className="w-56">
                       {viewportItems}
                     </DropdownMenuSubContent>
                   </DropdownMenuSub>
                   <DropdownMenuSub>
                     <DropdownMenuSubTrigger>
-                      {t("workspace.browser.streamSettings")}
+                      <Settings2Icon aria-hidden="true" />
+                      <span className="shrink-0">
+                        {t("workspace.browser.streamSettings")}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-right color-muted">
+                        {
+                          qualities[
+                            browserQualities.findIndex(
+                              (quality) => quality === stream.quality
+                            )
+                          ]
+                        }{" "}
+                        {stream.max_fps} FPS
+                      </span>
                     </DropdownMenuSubTrigger>
                     <DropdownMenuSubContent className="w-56">
                       <BrowserStreamItems session={session} />
@@ -1591,77 +1439,43 @@ export function BrowserPanel({
                 <DropdownMenuSeparator />
               </>
             )}
-            {!compact && !mobile && (
-              <>
-                <DropdownMenuGroup>{textInputItem}</DropdownMenuGroup>
-                <DropdownMenuSeparator />
-              </>
-            )}
             <DropdownMenuGroup>
-              <DropdownMenuSub>
-                <DropdownMenuSubTrigger>
-                  <span className="shrink-0">
-                    {t("workspace.browser.executor")}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate text-right color-muted">
-                    {executor}
-                  </span>
-                </DropdownMenuSubTrigger>
-                <DropdownMenuSubContent className="w-36">
-                  <DropdownMenuGroup>
-                    {executors.map(({ id }) => (
-                      <DropdownMenuItem
-                        key={id}
-                        disabled={id === executor}
-                        onClick={() =>
-                          switchTab(
-                            id,
-                            result?.default_session_name ?? tab.sessionName
-                          )
-                        }
-                      >
-                        <span className="truncate">{id}</span>
-                        {id === executor && <CheckIcon className="ml-auto" />}
-                      </DropdownMenuItem>
-                    ))}
-                  </DropdownMenuGroup>
-                </DropdownMenuSubContent>
-              </DropdownMenuSub>
-              <DropdownMenuSub>
-                <DropdownMenuSubTrigger>
-                  <span className="shrink-0">
-                    {t("workspace.browser.session")}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate text-right color-muted">
-                    {displaySessionName(tab.sessionName)}
-                  </span>
-                </DropdownMenuSubTrigger>
-                <DropdownMenuSubContent className="w-56">
-                  <DropdownMenuGroup>
-                    {[...names].map((name) => (
-                      <DropdownMenuItem
-                        key={name}
-                        disabled={name === tab.sessionName}
-                        onClick={() => switchTab(executor, name)}
-                      >
-                        <span className="min-w-0 truncate">
-                          {displaySessionName(name)}
-                        </span>
-                        {name === tab.sessionName && (
-                          <CheckIcon className="ml-auto" />
-                        )}
-                      </DropdownMenuItem>
-                    ))}
-                  </DropdownMenuGroup>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuGroup>
-                    <DropdownMenuItem closeOnClick={false} onClick={retry}>
-                      <RefreshCwIcon />
-                      {t("workspace.browser.refresh")}
-                    </DropdownMenuItem>
-                  </DropdownMenuGroup>
-                </DropdownMenuSubContent>
-              </DropdownMenuSub>
+              <DropdownMenuLabel>
+                {t("workspace.browser.session")}
+              </DropdownMenuLabel>
+              <div className="max-h-48 overflow-y-auto overscroll-contain">
+                {names.map((name) => (
+                  <DropdownMenuItem
+                    key={name}
+                    aria-current={name === tab.sessionName ? "true" : undefined}
+                    onClick={() => switchSession(name)}
+                  >
+                    <span aria-hidden="true" className="size-4 shrink-0" />
+                    <span className="min-w-0 truncate">
+                      {displaySessionName(name)}
+                    </span>
+                    {name === tab.sessionName && (
+                      <CheckIcon className="ml-auto" />
+                    )}
+                  </DropdownMenuItem>
+                ))}
+              </div>
+              <DropdownMenuItem closeOnClick={false} onClick={retry}>
+                <RefreshCwIcon />
+                {t("workspace.browser.refresh")}
+              </DropdownMenuItem>
+            </DropdownMenuGroup>
+            <DropdownMenuGroup>
+              <DropdownMenuItem
+                disabled={!connected || readOnly}
+                onClick={() => setKeyboard(true)}
+              >
+                <KeyboardIcon />
+                {t("workspace.browser.keyboard")}
+              </DropdownMenuItem>
+            </DropdownMenuGroup>
+            <DropdownMenuSeparator />
+            <DropdownMenuGroup>
               <DropdownMenuItem
                 variant="destructive"
                 disabled={!connected}
@@ -1676,6 +1490,59 @@ export function BrowserPanel({
             </DropdownMenuGroup>
           </DropdownMenuContent>
         </DropdownMenu>
+        <Dialog open={customWindowOpen} onOpenChange={setCustomWindowOpen}>
+          <DialogContent className="text-body">
+            <DialogTitle className="text-section">
+              {t("workspace.browser.customWindow")}
+            </DialogTitle>
+            <form
+              className="grid gap-3"
+              onSubmit={(event) => {
+                event.preventDefault()
+                const data = new FormData(event.currentTarget)
+                const size: [number, number] = [
+                  Number(data.get("width")),
+                  Number(data.get("height")),
+                ]
+                resizeWindow(...size)
+                setCustomWindowSize(size)
+                setViewport("custom")
+                setCustomWindowOpen(false)
+              }}
+            >
+              <div className="grid grid-cols-2 gap-2">
+                <label>
+                  {t("workspace.browser.windowWidth")}
+                  <Input
+                    name="width"
+                    type="number"
+                    min={1}
+                    max={8192}
+                    required
+                    defaultValue={customWindowSize[0]}
+                  />
+                </label>
+                <label>
+                  {t("workspace.browser.windowHeight")}
+                  <Input
+                    name="height"
+                    type="number"
+                    min={1}
+                    max={8192}
+                    required
+                    defaultValue={customWindowSize[1]}
+                  />
+                </label>
+              </div>
+              <p className="text-caption color-muted">
+                {t("workspace.browser.shared")}
+              </p>
+              <Button className="justify-self-end" type="submit">
+                {t("workspace.desktop.apply")}
+              </Button>
+            </form>
+          </DialogContent>
+        </Dialog>
         <Dialog open={keyboard} onOpenChange={setKeyboard}>
           <DialogContent className="text-body">
             <DialogTitle className="text-section">

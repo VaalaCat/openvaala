@@ -10,7 +10,15 @@ import { RequestError } from "@/components/base/request-error"
 import { agentCatalogOptions } from "@/lib/query/agent-settings"
 import { executorListOptions } from "@/lib/query/executor"
 import { uploadAttachment } from "@/lib/attachments"
-import { useCallback, useMemo, useState, type ComponentProps } from "react"
+import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps,
+  type RefObject,
+} from "react"
 import { useMutation, useQuery } from "@tanstack/react-query"
 import { useStore } from "@nanostores/react"
 import type { ReadableAtom } from "nanostores"
@@ -22,11 +30,16 @@ import {
   type ForkOriginNoticeProps,
 } from "@/components/conversation/fork-origin-notice"
 import { MessageScroller } from "@/components/conversation/message-scroller"
+import { TrajectoryView } from "@/components/conversation/trajectory-view"
 import {
   ContextUsageButton,
   SessionControls,
 } from "@/components/conversation/session-controls"
 import { useServerConnection } from "@/components/server-connection-provider"
+import {
+  connectAppComposerKeyboard,
+  isAppContainerViewport,
+} from "@/lib/api/app-bridge"
 import type { ConversationSync } from "@/lib/api/conversation-sync"
 import {
   ErrorCodeSessionNotFound,
@@ -34,7 +47,10 @@ import {
   type ModelSelection,
   type SessionID,
 } from "@/lib/api/protocol.gen"
-import { getConversationMessageStores } from "@/lib/conversation-message-stores"
+import {
+  getConversationMessageStores,
+  useVisibleConversationStore,
+} from "@/lib/conversation-message-stores"
 import { shouldShowForkOrigin } from "@/lib/fork-origin"
 import {
   ToolWorkspaceContext,
@@ -68,7 +84,8 @@ export function ConversationTab({
   onInspect(
     tabID: string,
     sync: ConversationSync,
-    target: ItemDebugTarget
+    target: ItemDebugTarget,
+    fromTrajectory?: boolean
   ): void
 }) {
   const { t } = useTranslation()
@@ -85,6 +102,39 @@ export function ConversationTab({
     ? sync.getFollowedSessionID()
     : (sessionID ?? rootSessionID ?? "")
   const { $messageRows, $hasItems } = getConversationMessageStores(sync)
+  const trajectory =
+    useStore(workspace.$trajectoryTabs, { keys: [tabID] })[tabID] ?? false
+  const [hasTrajectory, setHasTrajectory] = useState(false)
+  const [submittedInputID, setSubmittedInputID] = useState<ItemID>()
+  if (trajectory && !hasTrajectory) setHasTrajectory(true)
+  const pane = useRef<HTMLDivElement>(null)
+  const footer = useRef<HTMLDivElement>(null)
+  const settleMessageKeyboard = useComposerKeyboard(
+    pane,
+    footer,
+    workspace,
+    tabID,
+    !sessionID,
+    hasTrajectory
+  )
+  useLayoutEffect(() => {
+    const layout = pane.current
+    const input = footer.current
+    if (!trajectory || !layout || !input) return
+    const measure = () => {
+      layout.style.setProperty(
+        "--trajectory-footer-height",
+        `${input.offsetHeight}px`
+      )
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(input)
+    return () => {
+      observer.disconnect()
+      layout.style.removeProperty("--trajectory-footer-height")
+    }
+  }, [trajectory])
   const hasItems = useStore($hasItems)
   const inspectTabItem = useCallback(
     (target: ItemDebugTarget) => onInspect(tabID, sync, target),
@@ -243,7 +293,12 @@ export function ConversationTab({
   )
   return (
     // 消息区占满标签页，滚动条贴着右边。
-    <div data-conversation-pane className="flex h-full min-h-0 flex-1 flex-col">
+    <div
+      ref={pane}
+      data-conversation-pane
+      data-trajectory-pane={trajectory || undefined}
+      className="flex h-full min-h-0 flex-1 flex-col"
+    >
       <ToolWorkspaceContext
         value={{
           workspace,
@@ -253,109 +308,262 @@ export function ConversationTab({
           executors: executors.data?.executors,
         }}
       >
-        <ConversationMessages
-          $replyTarget={workspace.getReplyTarget(tabID)}
-          sync={sync}
-          isReady={
-            hasInitialData && syncState !== "failed" && !restoring && !detached
-          }
-          loadingContent={
-            detached ? (
-              <div className="flex items-center gap-2 py-4 text-body color-muted">
-                {t("externalSession.detached")}
-                <NavigationButton
-                  className="text-link"
-                  to={getConversationPath(sync.serverID, detached)}
+        <div
+          hidden={trajectory}
+          className="conversation-reading min-h-0 flex-1 flex-col"
+        >
+          <ConversationMessages
+            settleKeyboard={settleMessageKeyboard}
+            readingMessages={!trajectory}
+            submittedInputID={submittedInputID}
+            $replyTarget={workspace.getReplyTarget(tabID)}
+            sync={sync}
+            isReady={
+              hasInitialData &&
+              syncState !== "failed" &&
+              !restoring &&
+              !detached
+            }
+            loadingContent={
+              detached ? (
+                <div className="flex items-center gap-2 py-4 text-body color-muted">
+                  {t("externalSession.detached")}
+                  <NavigationButton
+                    className="text-link"
+                    to={getConversationPath(sync.serverID, detached)}
+                  >
+                    {t("externalSession.openDetached")}
+                  </NavigationButton>
+                </div>
+              ) : restoreError ? (
+                <div className="py-4">
+                  <RequestError
+                    title={t("externalSession.failed")}
+                    error={new Error(restoreError)}
+                    retryLabel={t("externalSession.reload")}
+                    retryDisabled={reload.isPending}
+                    onRetry={() => reload.mutate()}
+                  />
+                </div>
+              ) : restoring ? (
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.15, ease: "easeOut" }}
+                  className="flex items-center gap-2 py-4 text-body color-muted"
                 >
-                  {t("externalSession.openDetached")}
-                </NavigationButton>
-              </div>
-            ) : restoreError ? (
-              <div className="py-4">
-                <RequestError
-                  title={t("externalSession.failed")}
-                  error={new Error(restoreError)}
-                  retryLabel={t("externalSession.reload")}
-                  retryDisabled={reload.isPending}
-                  onRetry={() => reload.mutate()}
+                  <BrandIcon
+                    icon={agent?.icon ?? ""}
+                    className="animate-pulse"
+                  />
+                  {t("externalSession.restoring")}
+                </motion.div>
+              ) : (
+                <ConversationContentState
+                  sync={sync}
+                  sessionID={sessionID}
+                  onRetry={() => workspace.restartConversationSync(tabID)}
                 />
-              </div>
-            ) : restoring ? (
-              <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.15, ease: "easeOut" }}
-                className="flex items-center gap-2 py-4 text-body color-muted"
+              )
+            }
+            isSubSession={!!sessionID}
+            $messageRows={$messageRows}
+            forkOrigin={forkOrigin}
+            boundaryItemID={
+              tab.kind === "side-conversation" ? tab.boundaryItemID : undefined
+            }
+            onInspect={inspectTabItem}
+          />
+        </div>
+        {(hasTrajectory || trajectory) && (
+          <TrajectoryView
+            sync={sync}
+            active={trajectory}
+            viewport={workspace.getTrajectoryViewport(tabID)}
+            $replyTarget={workspace.getReplyTarget(tabID)}
+            onSelectStep={(key) =>
+              onInspect(tabID, sync, { kind: "item", key }, true)
+            }
+            onBack={() => workspace.$trajectoryTabs.setKey(tabID, undefined)}
+            onOpenMessage={(id) => workspace.revealConversationItem(tabID, id)}
+          />
+        )}
+        <div
+          ref={footer}
+          className="conversation-footer flex shrink-0 bg-background"
+        >
+          <div className="relative z-10 min-w-0 flex-1">
+            <div className="mx-auto w-full max-w-3xl px-3 pb-3 md:px-6">
+              <div
+                data-message-footer
+                className="[&:has(>[data-docked])>:not([data-docked])]:hidden"
               >
-                <BrandIcon icon={agent?.icon ?? ""} className="animate-pulse" />
-                {t("externalSession.restoring")}
-              </motion.div>
-            ) : (
-              <ConversationContentState
-                sync={sync}
-                sessionID={sessionID}
-                onRetry={() => workspace.restartConversationSync(tabID)}
-              />
-            )
-          }
-          isSubSession={!!sessionID}
-          $messageRows={$messageRows}
-          forkOrigin={forkOrigin}
-          boundaryItemID={
-            tab.kind === "side-conversation" ? tab.boundaryItemID : undefined
-          }
-          footer={
-            sessionID ? (
-              <div className="flex items-center gap-4 py-2">
-                {sessionControls}
-                {contextUsage}
+                {sessionID ? (
+                  <div className="flex items-center gap-4 py-2">
+                    {sessionControls}
+                    {contextUsage}
+                  </div>
+                ) : (
+                  <Composer
+                    onInputSubmitted={setSubmittedInputID}
+                    serverID={sync.serverID}
+                    conversationID={sync.conversationID}
+                    sync={sync}
+                    isReady={isReady}
+                    isRunning={!!sessionInfo?.active_turn_id}
+                    externalAgent={agent}
+                    commands={externalState.commands}
+                    supportsSteer={externalState.capabilities?.supports_steer}
+                    uploadFile={(file) => {
+                      const executor = sessionExecutorID
+                      if (!executor)
+                        return Promise.reject(
+                          new Error(t("workLocation.executor"))
+                        )
+                      return uploadAttachment(
+                        connection,
+                        sync.conversationID,
+                        executor,
+                        file
+                      )
+                    }}
+                    sessionControls={sessionControls}
+                    contextUsage={contextUsage}
+                    onSideConversation={
+                      tab.kind === "main" &&
+                      hasItems &&
+                      (!external ||
+                        (externalState.capabilities
+                          ?.supports_ephemeral_session &&
+                          !externalState.commands?.some(
+                            (command) => command.name === "btw"
+                          )))
+                        ? async (question) => {
+                            await workspace.openSideConversation(question)
+                          }
+                        : undefined
+                    }
+                    autoFocus={
+                      tab.kind === "side-conversation" && !tab.question
+                    }
+                  />
+                )}
               </div>
-            ) : (
-              <Composer
-                serverID={sync.serverID}
-                conversationID={sync.conversationID}
-                sync={sync}
-                isReady={isReady}
-                isRunning={!!sessionInfo?.active_turn_id}
-                externalAgent={agent}
-                commands={externalState.commands}
-                supportsSteer={externalState.capabilities?.supports_steer}
-                uploadFile={(file) => {
-                  const executor = sessionExecutorID
-                  if (!executor)
-                    return Promise.reject(new Error(t("workLocation.executor")))
-                  return uploadAttachment(
-                    connection,
-                    sync.conversationID,
-                    executor,
-                    file
-                  )
-                }}
-                sessionControls={sessionControls}
-                contextUsage={contextUsage}
-                onSideConversation={
-                  tab.kind === "main" &&
-                  hasItems &&
-                  (!external ||
-                    (externalState.capabilities?.supports_ephemeral_session &&
-                      !externalState.commands?.some(
-                        (command) => command.name === "btw"
-                      )))
-                    ? async (question) => {
-                        await workspace.openSideConversation(question)
-                      }
-                    : undefined
-                }
-                autoFocus={tab.kind === "side-conversation" && !tab.question}
-              />
-            )
-          }
-          onInspect={inspectTabItem}
-        />
+            </div>
+          </div>
+          <div
+            aria-hidden
+            className="[scrollbar-gutter:stable] overflow-y-hidden"
+          />
+        </div>
       </ToolWorkspaceContext>
     </div>
   )
+}
+
+function useComposerKeyboard(
+  paneRef: RefObject<HTMLElement | null>,
+  footerRef: RefObject<HTMLElement | null>,
+  workspace: TabWorkspace,
+  tabID: string,
+  enabled: boolean,
+  hasTrajectory: boolean
+) {
+  const settleMessages = useRef<(height: number) => void>(null)
+  const initializeTrajectory = useRef<() => void>(null)
+  useLayoutEffect(() => {
+    const pane = paneRef.current
+    const footer = footerRef.current
+    if (!enabled || !pane || !footer) return
+    let frame = 0
+    let lift = 0
+    const trajectoryLayers = ".trajectory-main, .trajectory-list-end"
+    const setLift = (selector: string) => {
+      for (const layer of pane.querySelectorAll<HTMLElement>(selector))
+        layer.style.setProperty("--composer-keyboard-lift", `${lift}px`)
+    }
+    const settle = (height: number) => {
+      settleMessages.current?.(height)
+      pane.style.setProperty("--composer-keyboard-settled", `${height}px`)
+      footer.style.setProperty(
+        "--composer-menu-room",
+        `${Math.max(0, pane.clientHeight - footer.offsetHeight - height - 8)}px`
+      )
+    }
+    const keyboard = connectAppComposerKeyboard((height) => {
+      cancelAnimationFrame(frame)
+      lift = height ?? 0
+      pane.style.setProperty("--trajectory-keyboard-lift", `${lift}px`)
+      setLift(
+        `[data-message-dock], [data-slot="message-scroller"] > div > section, ${trajectoryLayers}`
+      )
+      footer.style.translate = height === undefined ? "" : `0 ${-lift}px`
+      if (height === undefined) {
+        settle(0)
+        pane.removeAttribute("data-composer-keyboard")
+        if (!document.querySelector("[data-composer-keyboard]"))
+          document.documentElement.removeAttribute(
+            "data-composer-keyboard-open"
+          )
+      } else {
+        if (!pane.hasAttribute("data-composer-keyboard")) {
+          pane.setAttribute("data-composer-keyboard", "")
+          // 根节点只在键盘状态切换时更新，不随消息行挂载重新匹配。
+          document.documentElement.setAttribute(
+            "data-composer-keyboard-open",
+            ""
+          )
+        }
+        // 没有动画结束事件：连续几帧没有新高度时才调整布局。
+        let quietFrames = 0
+        const wait = () => {
+          if (++quietFrames === 3) settle(height)
+          else frame = requestAnimationFrame(wait)
+        }
+        frame = requestAnimationFrame(wait)
+      }
+    })
+    if (!keyboard) return
+    initializeTrajectory.current = () => setLift(trajectoryLayers)
+
+    const isComposer = (element: EventTarget | null) =>
+      element instanceof HTMLElement &&
+      pane.contains(element) &&
+      element.hasAttribute("data-conversation-input")
+    const onFocus = (event: FocusEvent) => {
+      if (isComposer(event.target)) keyboard.setFocus("composer")
+      else if (
+        event.target instanceof HTMLElement &&
+        (event.target.matches(
+          "input:not([type=button], [type=checkbox], [type=radio], [type=range], [type=file]), textarea"
+        ) ||
+          event.target.isContentEditable)
+      )
+        keyboard.setFocus("other")
+    }
+    const onBlur = (event: FocusEvent) => {
+      if (isComposer(event.target) && !isComposer(event.relatedTarget))
+        keyboard.setFocus("blur")
+    }
+    const stop = workspace.$selectedTabID.listen((selected) => {
+      if (selected !== tabID) keyboard.setFocus("other")
+    })
+    const listeners = new AbortController()
+    document.addEventListener("focusin", onFocus, { signal: listeners.signal })
+    pane.addEventListener("focusout", onBlur, { signal: listeners.signal })
+    if (isComposer(document.activeElement)) keyboard.setFocus("composer")
+    return () => {
+      stop()
+      listeners.abort()
+      keyboard.close()
+      initializeTrajectory.current = null
+    }
+  }, [enabled, paneRef, footerRef, workspace, tabID])
+  useLayoutEffect(() => {
+    if (hasTrajectory) initializeTrajectory.current?.()
+  }, [hasTrajectory])
+  return enabled && isAppContainerViewport() ? settleMessages : undefined
 }
 
 // 消息区订阅展示行，正文更新只进入阅读区域；给了 boundaryItemID（旁支）时只显示从它那一轮开始的行；
@@ -374,7 +582,10 @@ function ConversationMessages({
   forkOrigin?: ForkOriginNoticeProps
 }) {
   // 1. 读取消息区与调试共用的展示行，旁支截掉继承来的历史。
-  const allRows = useStore($messageRows)
+  const allRows = useVisibleConversationStore(
+    $messageRows,
+    props.readingMessages
+  )
   const hasEarlierItems = useStore(props.sync.$hasEarlierItems)
   const rows = useMemo(
     () =>

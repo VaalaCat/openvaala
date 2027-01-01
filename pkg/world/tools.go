@@ -74,44 +74,50 @@ type interruptSessionToolArgs struct {
 func (n *worldNodeImpl) GetTools(_ context.Context, conversationID defs.ConversationID) ([]executor.Tool, error) {
 	// 1. 由参数结构生成工具 schema，来源对话只从绑定信息取得。
 	list, err := executor.NewBaseTool[struct{}](&executor.BaseToolOpt{
-		Name:        "list_world_peers",
-		Description: "列出当前 World 网络中可见的远程联系人（其他 OpenVaala 节点或桥接的外部 Agent）、在线状态和开放目标说明。",
+		Name:          "list_world_peers",
+		CodeModeUsage: defs.CodeModeDisabled,
+		Description:   "列出当前 World 网络中可见的远程联系人（其他 OpenVaala 节点或桥接的外部 Agent）、在线状态和开放目标说明。",
 	})
 	if err != nil {
 		return nil, err
 	}
 	send, err := executor.NewBaseTool[sendToolArgs](&executor.BaseToolOpt{
-		Name:        "send_world_message",
-		Description: "向远程联系人（节点或节点下的开放目标）发送消息、沿 thread_id 继续追问或转发任务。默认等待回复，对方离线时立即返回 pending_offline。",
+		Name:          "send_world_message",
+		CodeModeUsage: defs.CodeModeDisabled,
+		Description:   "向远程联系人（节点或节点下的开放目标）发送消息、沿 thread_id 继续追问或转发任务。默认等待回复，对方离线时立即返回 pending_offline。",
 	})
 	if err != nil {
 		return nil, err
 	}
 	get, err := executor.NewBaseTool[getToolArgs](&executor.BaseToolOpt{
-		Name:        "get_world_message",
-		Description: "按 message_id 或 thread_id 查询本对话发往远程联系人的消息状态和回复；两项至少填一个，同时传入时优先按 message_id 返回单条记录，仅传 thread_id 返回该线程发出的消息列表。",
+		Name:          "get_world_message",
+		CodeModeUsage: defs.CodeModeDisabled,
+		Description:   "按 message_id 或 thread_id 查询本对话发往远程联系人的消息状态和回复；两项至少填一个，同时传入时优先按 message_id 返回单条记录，仅传 thread_id 返回该线程发出的消息列表。",
 	})
 	if err != nil {
 		return nil, err
 	}
 	// 2. 把查询和中断工具绑定到来源对话。
 	inspect, err := executor.NewBaseTool[InspectNodeRequest](&executor.BaseToolOpt{
-		Name:        "inspect_world_peer",
-		Description: "查询有控制权限的在线节点上的 Agent、模型、默认目录和本地对话。",
+		Name:          "inspect_world_peer",
+		CodeModeUsage: defs.CodeModeDisabled,
+		Description:   "查询有控制权限的在线节点上的 Agent、模型、默认目录和本地对话。",
 	})
 	if err != nil {
 		return nil, err
 	}
 	read, err := executor.NewBaseTool[readConversationToolArgs](&executor.BaseToolOpt{
-		Name:        "read_world_conversation",
-		Description: "按本对话的 thread_id，或按远端 to 与 conversation_id，读取在线节点的会话与过程历史（两套定位方式二选一）。从最新向更早分页，传非零 next_cursor 继续。",
+		Name:          "read_world_conversation",
+		CodeModeUsage: defs.CodeModeDisabled,
+		Description:   "按本对话的 thread_id，或按远端 to 与 conversation_id，读取在线节点的会话与过程历史（两套定位方式二选一）。从最新向更早分页，传非零 next_cursor 继续。",
 	})
 	if err != nil {
 		return nil, err
 	}
 	interrupt, err := executor.NewBaseTool[interruptSessionToolArgs](&executor.BaseToolOpt{
-		Name:        "interrupt_world_session",
-		Description: "按本对话的 thread_id，或按远端 to 与 conversation_id，中断在线节点上指定 Session 的活动轮次。",
+		Name:          "interrupt_world_session",
+		CodeModeUsage: defs.CodeModeDisabled,
+		Description:   "按本对话的 thread_id，或按远端 to 与 conversation_id，中断在线节点上指定 Session 的活动轮次。",
 	})
 	if err != nil {
 		return nil, err

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -14,9 +15,13 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/hook"
 	"github.com/VaalaCat/openvaala/pkg/mcpclient"
+	"github.com/VaalaCat/openvaala/pkg/prompt"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/sourcegraph/conc/pool"
 )
+
+// CodeExecToolName 是模型调用 JavaScript 工具编排的名称。
+const CodeExecToolName = "code_exec"
 
 // ToolExecutor 是一次 Turn 或协作请求的工具表：列出工具，整批完成路由和前置 hook 准备，再单次执行工具调用。
 type ToolExecutor interface {
@@ -30,6 +35,10 @@ type ToolExecutor interface {
 	// Run 执行一次已准备的工具调用，发送 *ExecutionProgressEvent、后置 *ExecutionHookRunEvent 与 *ExecutionFinishedEvent；
 	// call.Finished 非 nil 时直接返回，不关闭 events。
 	Run(ctx context.Context, call *PreparedToolCall, events chan<- ExecutorEvent)
+	// SearchCodeModeTools 查找命中任一关键词的脚本工具；关键词为空时只按名称排序和限量。
+	SearchCodeModeTools(query string, limit int) (definitions []*defs.ToolDefinition)
+	// CallCodeModeTool 执行脚本里的一次工具调用，等它结束后返回。
+	CallCodeModeTool(ctx context.Context, call *defs.Item) (finishedExecEvent *ExecutionFinishedEvent)
 }
 
 // toolExecutorImpl 持有本轮或本次协作请求的工具表；执行环境由 Conversation 持有。
@@ -53,6 +62,8 @@ type ToolExecutorOpt struct {
 	HarnessToolProfile defs.HarnessToolProfile
 	// MCPServerIDs 是可用的 MCP server；nil 表示全部，[] 表示不用。
 	MCPServerIDs defs.OptionalStringList
+	// CodeModeEnabled 是 Agent 是否开启脚本工具的开关。
+	CodeModeEnabled bool
 	// Hooks 触发 PreToolUse、PostToolUse；nil 表示没有。没有环境时不触发。
 	Hooks hook.Hooks
 	// Session 是调用所在的 Session，随 hook 事件交给脚本。
@@ -87,6 +98,7 @@ func NewToolExecutor(opt *ToolExecutorOpt) (ToolExecutor, error) {
 	executorOpt.ToolNames = slices.Clone(opt.ToolNames)
 	executorOpt.HarnessToolProfile = opt.HarnessToolProfile
 	executorOpt.MCPServerIDs = slices.Clone(opt.MCPServerIDs)
+	executorOpt.CodeModeEnabled = opt.CodeModeEnabled
 	executorOpt.Hooks = opt.Hooks
 	executorOpt.Session = opt.Session
 	return &toolExecutorImpl{opt: executorOpt}, nil
@@ -104,16 +116,33 @@ func (e *toolExecutorImpl) GetTools(ctx context.Context) ([]*defs.ToolDefinition
 
 // GetToolsForEnvironments 按给定环境建立工具表，生成模型工具定义后再发布。
 func (e *toolExecutorImpl) GetToolsForEnvironments(ctx context.Context, environments []ExecutionEnvironment, defaultID string) ([]*defs.ToolDefinition, error) {
-	routes, err := e.buildToolRoutes(ctx, environments, defaultID)
+	routes, err := e.buildToolRoutes(ctx, environments, defaultID, false)
 	if err != nil {
 		return nil, err
 	}
-	definitions, err := routes.getDefinitions()
-	if err != nil {
-		return nil, err
-	}
+	// 1. 发布完整工具表，只把供模型直接调用的定义交给调用方。
 	e.turnToolRoutes.Store(routes)
-	return definitions, nil
+	return routes.getModelDefinitions(), nil
+}
+
+// GetAvailableToolDefinitions 按模型工具表的规则装配定义，只读已连接 MCP 的快照，不发布工具表。
+func GetAvailableToolDefinitions(ctx context.Context, opt *ToolExecutorOpt, environments []ExecutionEnvironment, defaultID string) ([]*defs.ToolDefinition, error) {
+	routes, err := (&toolExecutorImpl{opt: opt}).buildToolRoutes(ctx, environments, defaultID, true)
+	if err != nil {
+		return nil, err
+	}
+	return routes.getModelDefinitions(), nil
+}
+
+func (routes *toolRoutes) getModelDefinitions() []*defs.ToolDefinition {
+	codeModeAvailable := routes.findRoute(CodeExecToolName) != nil
+	definitions := make([]*defs.ToolDefinition, 0, len(routes.definitions))
+	for _, definition := range routes.definitions {
+		if !codeModeAvailable || definition.CodeModeUsage != defs.CodeModeOnly {
+			definitions = append(definitions, definition.Clone())
+		}
+	}
+	return definitions
 }
 
 // PrepareCalls 为整批调用选择提供方并运行前置 hook，返回与输入同顺序的准备结果。
@@ -166,8 +195,87 @@ func (e *toolExecutorImpl) Run(ctx context.Context, call *PreparedToolCall, even
 	e.executeCall(ctx, call, events)
 }
 
+// SearchCodeModeTools 在本轮工具定义里匹配关键词并按相关度排序。
+func (e *toolExecutorImpl) SearchCodeModeTools(query string, limit int) []*defs.ToolDefinition {
+	// 1. 统计脚本可用工具在名称和描述中的关键词命中数。
+	routes := e.turnToolRoutes.Load()
+	if routes == nil {
+		return nil
+	}
+	query = strings.ToLower(strings.TrimSpace(query))
+	keywords := strings.Fields(query)
+	type toolMatch struct {
+		definition            *defs.ToolDefinition
+		exact, hits, nameHits int
+	}
+	var matches []toolMatch
+	for _, definition := range routes.definitions {
+		if definition.CodeModeUsage == defs.CodeModeDisabled {
+			continue
+		}
+		name, description := strings.ToLower(definition.Name), strings.ToLower(definition.Description)
+		match := toolMatch{definition: definition}
+		for _, keyword := range keywords {
+			if strings.Contains(name, keyword) {
+				match.nameHits++
+			} else if !strings.Contains(description, keyword) {
+				continue
+			}
+			match.hits++
+		}
+		if name == query {
+			match.exact = 1
+		}
+		if query == "" || match.hits > 0 {
+			matches = append(matches, match)
+		}
+	}
+	// 2. 完全同名优先，再按总命中数、名称命中数降序，最后按名称排序并限量。
+	slices.SortFunc(matches, func(a, b toolMatch) int {
+		return cmp.Or(cmp.Compare(b.exact, a.exact), cmp.Compare(b.hits, a.hits), cmp.Compare(b.nameHits, a.nameHits), strings.Compare(a.definition.Name, b.definition.Name))
+	})
+	definitions := make([]*defs.ToolDefinition, min(max(limit, 0), len(matches)))
+	for index := range definitions {
+		definitions[index] = matches[index].definition.Clone()
+	}
+	return definitions
+}
+
+// CallCodeModeTool 检查脚本调用权限，准备和执行调用，仅返回完成事件。
+func (e *toolExecutorImpl) CallCodeModeTool(ctx context.Context, call *defs.Item) *ExecutionFinishedEvent {
+	// 1. 在运行 hook 前拒绝找不到或不可用于脚本的工具。
+	name, callID := call.ToolCall.Name, call.ToolCall.CallID
+	routes, err := e.getTurnToolRoutes(ctx)
+	if err != nil {
+		return &ExecutionFinishedEvent{Result: newToolErrorResult(callID, "executor_unavailable", err)}
+	}
+	route := routes.findRoute(name)
+	switch {
+	case route == nil:
+		err := fmt.Errorf("没有工具 %q，先用 search 查找可用的工具", name)
+		return &ExecutionFinishedEvent{Result: newToolErrorResult(callID, "tool_not_found", err)}
+	case route.definition.CodeModeUsage == defs.CodeModeDisabled:
+		err := fmt.Errorf("%q 不能在脚本里调用，请直接调用这个工具", name)
+		return &ExecutionFinishedEvent{Result: newToolErrorResult(callID, "code_mode_disabled", err)}
+	}
+	// 2. 消费独立通道里的事件，准备和执行在另一个 goroutine 中运行。
+	events := make(chan ExecutorEvent)
+	go func() {
+		defer close(events)
+		prepared := e.PrepareCalls(ctx, []*defs.Item{call}, events)
+		e.Run(ctx, prepared[0], events)
+	}()
+	var finishedExecEvent *ExecutionFinishedEvent
+	for event := range events {
+		if finished, ok := event.(*ExecutionFinishedEvent); ok {
+			finishedExecEvent = finished
+		}
+	}
+	return finishedExecEvent
+}
+
 // buildToolRoutes 汇总 Agent 侧工具、环境工具和 MCP 工具，建立本轮工具表。
-func (e *toolExecutorImpl) buildToolRoutes(ctx context.Context, environments []ExecutionEnvironment, defaultID string) (*toolRoutes, error) {
+func (e *toolExecutorImpl) buildToolRoutes(ctx context.Context, environments []ExecutionEnvironment, defaultID string, readOnly bool) (*toolRoutes, error) {
 	// 1. 并发读取各环境选中的 MCP 工具。显式选择 MCP server 时只读取稳定环境的 MCP 工具。
 	type environmentMCPTools struct {
 		tools []Tool
@@ -177,6 +285,21 @@ func (e *toolExecutorImpl) buildToolRoutes(ctx context.Context, environments []E
 	tasks := pool.New()
 	for index, environment := range environments {
 		if environment.IsDynamic() && e.opt.MCPServerIDs != nil {
+			continue
+		}
+		if readOnly {
+			for _, server := range environment.GetMCPServers() {
+				if server.State != mcpclient.ConnectionStateConnected || e.opt.MCPServerIDs != nil && !slices.Contains(e.opt.MCPServerIDs, server.ServerID) {
+					continue
+				}
+				// 快照没有可执行连接；这里只借用 GetDefinition 装配定义，不发布工具表。
+				for _, tool := range server.Tools {
+					mcpReadings[index].tools = append(mcpReadings[index].tools, &mcpTool{definition: &defs.ToolDefinition{
+						Name: tool.Name, Description: tool.Description, InputSchema: tool.InputSchema,
+						MCPServerID: server.ServerID, CodeModeUsage: defs.CodeModeOnly,
+					}})
+				}
+			}
 			continue
 		}
 		tasks.Go(func() {
@@ -207,7 +330,11 @@ func (e *toolExecutorImpl) buildToolRoutes(ctx context.Context, environments []E
 			sessionTools = e.opt.SessionTools[environmentID]
 		}
 		selectedTools := slices.DeleteFunc(slices.Concat(environment.GetTools(), sessionTools), func(tool Tool) bool {
-			return !IsToolAllowedForProfile(tool.GetDefinition().Name, e.opt.ToolNames, e.opt.HarnessToolProfile)
+			name := tool.GetDefinition().Name
+			if name == CodeExecToolName {
+				return !e.opt.CodeModeEnabled
+			}
+			return !IsToolAllowedForProfile(name, e.opt.ToolNames, e.opt.HarnessToolProfile)
 		})
 		environmentTools := slices.Concat(selectedTools, reading.tools)
 		environmentToolNames := make(map[string]struct{}, len(environmentTools))
@@ -230,6 +357,23 @@ func (e *toolExecutorImpl) buildToolRoutes(ctx context.Context, environments []E
 				return nil, err
 			}
 		}
+	}
+	// 3. 在完整定义里补上 code_exec 的 MCP 名单和多环境工具的 executor 参数。
+	if route := routes.findRoute(CodeExecToolName); route != nil {
+		serverIDs := make(map[string]struct{})
+		for _, environment := range environments {
+			for _, server := range environment.GetMCPServers() {
+				if e.opt.MCPServerIDs == nil || slices.Contains(e.opt.MCPServerIDs, server.ServerID) {
+					serverIDs[server.ServerID] = struct{}{}
+				}
+			}
+		}
+		route.definition.Description = prompt.FormatCodeExecDescription(slices.Sorted(maps.Keys(serverIDs)))
+	}
+	var err error
+	routes.definitions, err = routes.buildDefinitions()
+	if err != nil {
+		return nil, err
 	}
 	return routes, nil
 }
@@ -272,14 +416,12 @@ func (r *toolRoutes) addEnvironmentTool(ctx context.Context, provider toolProvid
 	return nil
 }
 
-// getDefinitions 按稳定环境工具、Agent 侧工具、纯动态环境工具的顺序返回定义副本。
-func (r *toolRoutes) getDefinitions() ([]*defs.ToolDefinition, error) {
+// buildDefinitions 按稳定环境工具、Agent 侧工具、纯动态环境工具的顺序组装定义。
+func (r *toolRoutes) buildDefinitions() ([]*defs.ToolDefinition, error) {
 	var staticTools, agentTools, dynamicTools []*defs.ToolDefinition
 	for _, route := range r.routes {
 		definition := route.definition
-		if len(route.providers) == 1 {
-			definition = definition.Clone()
-		} else {
+		if len(route.providers) > 1 {
 			withExecutor, err := route.getDefinitionWithExecutorParameter(r.defaultID, !r.hasDefaultProvider(route))
 			if err != nil {
 				return nil, err
@@ -474,7 +616,11 @@ func (e *toolExecutorImpl) executeCall(ctx context.Context, prepared *PreparedTo
 			result = &ToolExecutionResult{Result: newToolErrorResult(call.ToolCall.CallID, "mcp_server_unavailable", err)}
 		}
 	} else {
-		result = prepared.provider.tool.Execute(toolCtx, call.Clone(), progress)
+		tool := prepared.provider.tool
+		if runner, ok := tool.(CodeModeToolRunner); ok && e.turnToolRoutes.Load().findRoute(CodeExecToolName) != nil {
+			tool = runner.WithToolExecutor(e)
+		}
+		result = tool.Execute(toolCtx, call.Clone(), progress)
 	}
 	close(progress)
 	forwarding.Wait()
@@ -490,13 +636,15 @@ func (e *toolExecutorImpl) executeCall(ctx context.Context, prepared *PreparedTo
 	}
 	result.Result.Executor = environmentID
 	for _, instruction := range result.AgentsInstructions {
-		instruction.Executor = environmentID
+		if instruction.Executor == "" {
+			instruction.Executor = environmentID
+		}
 	}
 	finished := &ExecutionFinishedEvent{
 		Result:             result.Result,
 		AgentsInstructions: result.AgentsInstructions,
 		ShouldRefreshTools: result.ShouldRefreshTools,
-		HookRuns:           prepared.preRuns,
+		HookRuns:           slices.Concat(prepared.preRuns, result.HookRuns),
 	}
 	// 4. 调用成功且有可用的 hook 环境时运行后置 hook，最后发送完成事件。
 	if e.opt.Hooks == nil || finished.Result.Error != nil {

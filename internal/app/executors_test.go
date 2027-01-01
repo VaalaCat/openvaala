@@ -2,6 +2,10 @@ package app
 
 import (
 	"context"
+	"fmt"
+	"image/png"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -11,6 +15,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
+	"github.com/stretchr/testify/require"
 )
 
 type envdSettingsClient struct {
@@ -28,6 +33,54 @@ func (*envdSettingsClient) SubscribeExecutorStatus(context.Context, string) (def
 
 func (*envdSettingsClient) ListExecutors(context.Context) ([]conversation.ExecutorDetails, error) {
 	return []conversation.ExecutorDetails{{ID: "home", Kind: defs.ExecutorKindEnvd, Status: defs.EnvdOnline}}, nil
+}
+
+// TestThisComputerSettingsLayout 检查不同宽度的 Executor 页是否完整显示开关说明。
+func TestThisComputerSettingsLayout(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		language string
+		width    int
+	}{
+		{"zh-CN", 1280}, {"zh-CN", 390}, {"en", 1280}, {"en", 390},
+	} {
+		t.Run(fmt.Sprintf("%s-%d", tc.language, tc.width), func(t *testing.T) {
+			d := testDesktop()
+			d.profileID = "work"
+			d.preferences.Language = tc.language
+			d.preferences.Workspace.Right.Open = false
+			d.serverConnection.profileID = d.profileID
+			profile := remoteServer{ID: d.profileID, Name: "Studio", URL: "wss://studio.example"}
+			d.preferences.RemoteServers = []remoteServer{profile}
+			config := defs.ExecutorConfig{ID: "workstation", Kind: defs.ExecutorKindEnvd}
+			d.executorConfigs = []defs.ExecutorConfig{config}
+			d.client = &envdSettingsClient{config: config}
+			// 使用窗口提供的状态，不在 Tester 里查询操作系统登录项。
+			tester := ui.NewTester(func() {
+				d.themed(func() { d.thisComputerSettingsView(ThisComputerState{ExecutorID: config.ID, Enabled: true}) })
+			}, float32(tc.width), 320)
+			defer tester.Close()
+			tester.SetLocale(tc.language)
+			var switches []ui.Rect
+			for _, label := range []string{d.t("executor.envd.connect.this"), d.t("executor.envd.login")} {
+				control, ok := tester.AccessByRole(ui.RoleSwitch, label)
+				require.True(t, ok, label)
+				switches = append(switches, control.Bounds)
+			}
+			require.Equal(t, switches[0].X, switches[1].X)
+			for _, hint := range []string{fmt.Sprintf(d.t("executor.envd.connect.this.hint"), profile.Name), d.t("executor.envd.login.hint")} {
+				bounds, ok := tester.Find(hint)
+				require.True(t, ok, hint)
+				require.LessOrEqual(t, bounds.X+bounds.W, switches[0].X)
+			}
+			if dir := os.Getenv("OPENVAALA_THIS_COMPUTER_CAPTURE"); dir != "" {
+				file, err := os.Create(filepath.Join(dir, fmt.Sprintf("this-computer-%s-%d.png", tc.language, tc.width)))
+				require.NoError(t, err)
+				require.NoError(t, png.Encode(file, tester.Image()))
+				require.NoError(t, file.Close())
+			}
+		})
+	}
 }
 
 func TestBackgroundExecutorOnlineKeepsForegroundCommandsOpen(t *testing.T) {

@@ -77,18 +77,8 @@ func (d *Desktop) sidebarEmptyView() {
 
 // sidebarConversationsView 显示当前对话列表。
 func (d *Desktop) sidebarConversationsView() {
-	// 1. 侧栏时钟在每分钟开始时刷新侧栏日期和相对时间。
-	c := ui.Current()
-	minute := ui.NewSignal(c.Now())
-	var cancelMinute func()
-	var tickMinute func()
-	tickMinute = func() {
-		now := c.Now()
-		minute.Set(now)
-		cancelMinute = c.After(now.Truncate(time.Minute).Add(time.Minute).Sub(now), tickMinute)
-	}
-	tickMinute()
-	ui.OnCleanup(func() { cancelMinute() })
+	// 1. 对话时间按分钟更新。
+	minute := listMinuteClock()
 
 	// 2. 按当前视图选择归档、时间或目录列表。
 	ui.DynamicOn(func() string {
@@ -100,7 +90,7 @@ func (d *Desktop) sidebarConversationsView() {
 		return d.preferences.SidebarView
 	}, func(mode string) {
 		if mode == "archive" {
-			d.sidebarArchiveView(minute.Get)
+			d.sidebarArchiveView(minute)
 			return
 		}
 		list := panelListViewport(ui.ScrollView().Key(mode), 0).Style(s.Width(s.Fill))
@@ -110,9 +100,9 @@ func (d *Desktop) sidebarConversationsView() {
 			column.Style(s.Dynamic(func() s.Attr { return s.MinHeight(size.Get().Height) }))
 			column.Children(func() {
 				if mode == "time" {
-					d.sidebarTimeView(minute.Get)
+					d.sidebarTimeView(minute)
 				} else {
-					d.sidebarProjectsView(minute.Get)
+					d.sidebarProjectsView(minute)
 				}
 			})
 		})
@@ -196,6 +186,28 @@ func (d *Desktop) getExpandedSidebarProjects(projects []sidebarProject) map[stri
 		expanded[key] = i < 5 && project.project.LatestUpdatedAt != 0
 	}
 	return expanded
+}
+
+// isSidebarListLoaded 当前会话列表的首页是否已加载？
+func (d *Desktop) isSidebarListLoaded() bool {
+	d.sidebarChanged.Get()
+	d.connectionChanged.Get()
+	if !d.serverConnection.projectsLoaded || d.archived {
+		return false
+	}
+	if d.preferences.SidebarView == "time" {
+		return d.serverConnection.timePage != nil && d.serverConnection.timePage.loaded
+	}
+	projects := d.getSidebarProjects()
+	expanded := d.getExpandedSidebarProjects(projects)
+	for _, group := range projects {
+		if group.project.LatestUpdatedAt != 0 && expanded[group.key()] && d.isSidebarQueryable(group.server) {
+			if page := group.server.projectPages[group.location()]; page == nil || !page.loaded && page.err == nil {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // scheduleSidebarPages 安排目录或时间视图需要的每服分页。
@@ -860,7 +872,6 @@ func (d *Desktop) conversationRowView(server *serverConnection, entry func() dao
 			d.refreshSidebarSearch()
 		}
 		d.openSidebarConversation(server, entry().Conversation)
-		d.closeSidebarDrawer()
 	}
 	// 组件形态选择：触控使用整行菜单，桌面保留悬停和时间提示。
 	if d.isTouchPlatform() {
@@ -970,6 +981,43 @@ func (d *Desktop) conversationRowView(server *serverConnection, entry func() dao
 		row.ScrollIntoView(ui.ScrollIntoViewOptions{})
 	}
 	row.OnClick(activate)
+}
+
+// listMinuteClock 在列表存续期间按分钟更新当前时间。
+func listMinuteClock() func() time.Time {
+	// 1. 侧栏时钟在每分钟开始时刷新侧栏日期和相对时间。
+	c := ui.Current()
+	minute := ui.NewSignal(c.Now())
+	var cancelMinute func()
+	var tickMinute func()
+	tickMinute = func() {
+		now := c.Now()
+		minute.Set(now)
+		cancelMinute = c.After(now.Truncate(time.Minute).Add(time.Minute).Sub(now), tickMinute)
+	}
+	tickMinute()
+	ui.OnCleanup(func() { cancelMinute() })
+	return minute.Get
+}
+
+// sidebarSectionTitle 绘制列表分段的辅助标题。
+func sidebarSectionTitle(title func() string, indent float32) {
+	// 1. 标题沿用列表行高，无交互底色。
+	t := kit.GetTheme()
+	ui.Row().Style(s.Height(t.Metrics.ControlHeight), s.PaddingStart(indent), s.Align(s.Center)).Children(func() {
+		t.TextRole(ui.Text(title), kit.TextCaption).Style(s.TextColor(t.Colors.TextSecondary))
+	})
+}
+
+// sidebarShowMore 绘制列表续页入口。
+func sidebarShowMore(label func() string, loading bool, showNext func()) {
+	// 1. 文字与列表主文字起点对齐。
+	t := kit.GetTheme()
+	row := sidebarListRow(false, false, loading).Label(label)
+	sidebarRowColumns(row, nil, func() {
+		t.TextRole(ui.Text(label).Style(s.SingleLine(true), s.Shrink(1), s.MinWidth(0)), kit.TextCaption).Style(s.TextColor(t.Colors.TextSecondary))
+	})
+	row.OnClick(showNext)
 }
 
 // sidebarRowColumns 绘制侧栏行共用的图标列和内容列。
@@ -1083,15 +1131,7 @@ func (d *Desktop) sidebarPageFooter(page *sidebarConversationPage, name string, 
 	case page.loading && len(page.entries) == 0:
 		kit.InlineHint(d.t("loading"), true)
 	case page.next != (dao.RecordCursor[defs.ConversationID]{}):
-		t := kit.GetTheme()
-		label := d.t("sidebar.showMore")
-		row := sidebarListRow(false, false, page.loading).Label(label)
-		sidebarRowColumns(row, nil, func() {
-			t.TextRole(ui.Text(label).Style(s.SingleLine(true), s.Shrink(1), s.MinWidth(0)), kit.TextCaption).Style(s.TextColor(t.Colors.TextSecondary))
-		})
-		row.OnClick(func() {
-			load(false)
-		})
+		sidebarShowMore(func() string { return d.t("sidebar.showMore") }, page.loading, func() { load(false) })
 	}
 }
 
@@ -1222,9 +1262,7 @@ func (d *Desktop) sidebarTimeView(minute func() time.Time) {
 			if group == "" {
 				return
 			}
-			ui.Row().Key(group).Style(s.Height(t.Metrics.ControlHeight), s.Padding(0, 0, 0, t.Space(9)), s.Align(s.Center)).Children(func() {
-				t.TextRole(ui.Text(d.t(group)), kit.TextCaption).Style(s.TextColor(t.Colors.TextSecondary))
-			})
+			sidebarSectionTitle(func() string { return d.t(group) }, t.Space(9))
 		})
 		d.conversationRowView(listed.server, func() dao.ConversationListEntry { return row.Get().entry }, minute, false, "")
 	})

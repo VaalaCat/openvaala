@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/VaalaCat/openvaala/pkg/workspace"
 	"io/fs"
 	"net"
 	"net/url"
@@ -61,6 +62,7 @@ var scopedOpenVaalaMethods = map[string]sessionMethodScope{
 	"terminal/subscribe":             sessionMethodGlobal,
 	"terminal/unsubscribe":           sessionMethodGlobal,
 	"executor/exec":                  sessionMethodBoundConversation,
+	"executor/copyFile":              sessionMethodBoundConversation,
 	"session/spawn":                  sessionMethodConversation,
 	"session/send":                   sessionMethodConversation,
 	"session/wait":                   sessionMethodConversation,
@@ -128,6 +130,7 @@ var openvaalaMethods = map[string]methodHandler{
 	"session/stop":                     newConversationMethodHandler(handleSessionStop, func(p *runtimeprotocol.StopSessionParams) defs.ConversationID { return p.ConversationID }),
 	"session/update":                   newConversationMethodHandler(handleSessionUpdate, func(p *runtimeprotocol.UpdateSessionParams) defs.ConversationID { return p.ConversationID }),
 	"executor/exec":                    newDeferredMethodHandler(handleExecutorExec),
+	"executor/copyFile":                newDeferredMethodHandler(handleExecutorCopyFile),
 	"executor/tool":                    newDeferredMethodHandler(handleExecutorTool),
 	runtimeprotocol.InitializeMethod:   newMethodHandler(handleInitialize),
 	"conversation/create":              newDeferredMethodHandler(handleConversationCreate),
@@ -1879,6 +1882,23 @@ func handleExecutorExec(ctx context.Context, c *serverConnection, p *runtime.Exe
 	}
 	// 2. 按对话的 Executor 设置运行命令。
 	result, err := c.runtime.Exec(ctx, p)
+	return &result, err
+}
+
+// handleExecutorCopyFile 复制选定工作区之间的文件，并按需通知进度。
+func handleExecutorCopyFile(ctx context.Context, c *serverConnection, p *runtime.ExecutorCopyFileRequest) (*workspace.FileCopyResult, error) {
+	// 1. 会话连接省略对话时使用令牌绑定的对话。
+	if c.sessionCaller != nil && p.ConversationID == "" {
+		p.ConversationID = c.sessionCaller.conversationID
+	}
+	// 2. 在同一条客户端连接上发送进度和最终结果。
+	var progress func(int64, int64)
+	if p.ReportProgress {
+		progress = func(copied, total int64) {
+			_ = c.sendNotification("executor/copyFileProgress", &runtimeprotocol.ExecutorCopyFileProgressParams{Bytes: copied, Total: total})
+		}
+	}
+	result, err := c.runtime.CopyExecutorFile(ctx, p, progress)
 	return &result, err
 }
 

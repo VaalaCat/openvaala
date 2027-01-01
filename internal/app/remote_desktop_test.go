@@ -35,6 +35,8 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
+	"github.com/VaalaCat/openvaala/pkg/telemetry"
+	"github.com/VaalaCat/openvaala/pkg/telemetry/telemetrytest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -229,6 +231,56 @@ func TestRemoteDesktopFrame(t *testing.T) {
 		if i == 1 || i == 2 {
 			require.True(t, tab.tiles[0] == previous[0] && tab.tiles[1] == previous[1])
 		}
+	}
+}
+
+// TestRemoteDesktopPresentation 验证宿主只在可见画布提交后收到呈现反馈。
+func TestRemoteDesktopPresentation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		draw bool
+	}{
+		{name: "只安装图块不报告也不降帧"},
+		{name: "慢画布提交后报告并降低帧率目标", draw: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, tab, client, window := newRemoteDesktopTestWindow(t)
+			tester := ui.NewTester(func() { d.themed(func() { d.remoteDesktopView(tab) }) }, 512, 256)
+			defer tester.Close()
+			samples := make(chan session.PacingSample, 64)
+			capture := newRemoteDesktopTestSource(t)
+			startRemoteDesktopTestVisualSession(t, client, capture, nil, session.ServerConfig{
+				TrustedStream: true, AllowJPEG: true, Hybrid: &session.AdaptiveVideoPolicy{},
+				Pacing: &session.PacingPolicy{OnSample: func(sample session.PacingSample) { samples <- sample }},
+			})
+			for tab.canvas == nil {
+				waitBrowserValue(t, window.updates)()
+			}
+			initialFPS := waitBrowserValue(t, samples).TargetFPS
+			reported, targetFPS := false, initialFPS
+			for i := range 8 {
+				time.Sleep(150 * time.Millisecond)
+				if tc.draw {
+					tester.Frame()
+				}
+				pixels, err := frame.New(128, 96, 0)
+				require.NoError(t, err)
+				for j := 0; j < len(pixels.Pix); j += 4 {
+					copy(pixels.Pix[j:j+4], []byte{0, 0, byte(60 + i*20), 255})
+				}
+				require.NoError(t, capture.PublishOwned(pixels))
+				seq := tab.canvasSequence
+				for seq == tab.canvasSequence {
+					waitBrowserValue(t, window.updates)()
+				}
+				sample := waitBrowserValue(t, samples)
+				reported = reported || sample.Feedback[session.VisualSubmitted-1].DeliveryID != 0
+				targetFPS = min(targetFPS, sample.TargetFPS)
+			}
+			t.Logf("画布提交=%t，宿主收到反馈=%t，帧率目标 %.1f → %.1f", tc.draw, reported, initialFPS, targetFPS)
+			require.Equal(t, tc.draw, reported)
+			require.Equal(t, tc.draw, targetFPS < initialFPS)
+		})
 	}
 }
 
@@ -1080,6 +1132,25 @@ func TestRemoteDesktopAppControls(t *testing.T) {
 			save("app-toolbar")
 			tester.Key(0, ui.KeyEscape)
 			tester.Advance(250 * time.Millisecond)
+			inputMenu := "desktop.keys"
+			if tc.touch {
+				inputMenu = "desktop.more"
+			}
+			for _, choice := range []struct{ title, initial, selected string }{
+				{"desktop.inputMethod", "desktop.localIMEShort", "desktop.remoteIME"},
+				{"desktop.scrollDirection", "desktop.scrollDefault", "desktop.scrollReverse"},
+			} {
+				require.NoError(t, tester.Click(d.t(inputMenu)))
+				require.True(t, tester.HasText(d.t(choice.initial)), tester.Texts())
+				save("app-input-menu")
+				require.NoError(t, tester.Click(d.t(choice.title)))
+				require.True(t, tester.HasText(d.t(choice.selected)), tester.Texts())
+				save(choice.title)
+				require.NoError(t, tester.Click(d.t(choice.selected)))
+				tester.Advance(250 * time.Millisecond)
+			}
+			require.True(t, d.preferences.DesktopRemoteIME)
+			require.True(t, d.preferences.DesktopReverseScroll)
 			require.NoError(t, tester.Click(d.t("desktop.readOnly")))
 			require.True(t, tab.readOnly.Peek())
 			save("app-readonly")
@@ -1432,13 +1503,12 @@ func TestRemoteDesktopStreamView(t *testing.T) {
 			statsTitle := fmt.Sprintf(d.t("desktop.streamVideo"), "H.264")
 			standalone, ok := tt.Find(statsTitle)
 			require.True(t, ok)
-			// 3. 同时显示提示，检查统计排在两条提示下方，取消提示后回到原位。
-			tab.inputNotice.Set("desktop.inputRejected")
+			// 3. 显示版本提示，检查统计排在提示下方，取消提示后回到原位。
 			tab.hostVersionMismatch.Set(&runtimeprotocol.DesktopHostVersionMismatchParams{UpgradeCommand: "echo upgrade"})
 			tt.Frame()
 			stats, ok := tt.Find(statsTitle)
 			require.True(t, ok)
-			for _, label := range []string{fmt.Sprintf(d.t("desktop.inputRejected"), tab.executorID), fmt.Sprintf(d.t("desktop.hostVersionNotice"), tab.executorID), d.t("desktop.copyUpgradeCommand"), d.t("desktop.dismissHostVersionNotice")} {
+			for _, label := range []string{fmt.Sprintf(d.t("desktop.hostVersionNotice"), tab.executorID), d.t("desktop.copyUpgradeCommand"), d.t("desktop.dismissHostVersionNotice")} {
 				notice, ok := tt.Find(label)
 				require.True(t, ok, label)
 				require.Less(t, notice.Y+notice.H, stats.Y, label)
@@ -1446,7 +1516,6 @@ func TestRemoteDesktopStreamView(t *testing.T) {
 			save("-info-with-notices")
 			tt.Advance(time.Second)
 			require.True(t, tt.HasText("0 帧/秒"))
-			tab.inputNotice.Set("")
 			tab.hostVersionMismatch.Set(nil)
 			tt.Frame()
 			stats, ok = tt.Find(statsTitle)
@@ -1828,37 +1897,22 @@ func TestRemoteDesktopTouchpadCursorUpdates(t *testing.T) {
 	require.Equal(t, desktop.Event{Kind: desktop.Pointer, Position: image.Pt(60, 100), FrameSize: image.Pt(400, 400), Buttons: 1}, waitBrowserValue(t, source.Events()))
 }
 
-// TestRemoteDesktopInputNoticeLayout 检查提示不移动画面、不拦截指针。
-func TestRemoteDesktopInputNoticeLayout(t *testing.T) {
-	ui.TakeTurn(t)
-	for _, notice := range []string{"desktop.inputRejected", "desktop.clipboardRejected", "desktop.resolutionRejected"} {
+// TestRemoteDesktopNotices 检查即时操作提示按标签去重。
+func TestRemoteDesktopNotices(t *testing.T) {
+	for _, notice := range []string{"desktop.inputRejected", "desktop.clipboardRejected", "desktop.resolutionRejected", "desktop.displayRejected", "desktop.remoteIMEUnavailable"} {
 		t.Run(notice, func(t *testing.T) {
 			d := testDesktop()
-			tab := &remoteDesktopTab{workspace: d.workspace, executorID: "local", attached: true, screen: image.Rect(0, 0, 390, 500), sendQueue: &remoteDesktopInputQueue{}}
-			tt := ui.NewTester(func() { d.themed(func() { d.remoteDesktopView(tab) }) }, 390, 500)
-			defer tt.Close()
-			label := fmt.Sprintf(d.t("desktop.canvas"), "local")
-			before, ok := tt.Find(label)
-			require.True(t, ok)
-			tab.inputNotice.Set(notice)
-			tt.Advance(time.Second)
-			after, ok := tt.Find(label)
-			require.True(t, ok)
-			require.Equal(t, before, after)
-			text := d.t(notice)
-			if notice != "desktop.clipboardRejected" {
-				text = fmt.Sprintf(text, "local")
-			}
-			bounds, ok := tt.Find(text)
-			require.True(t, ok)
-			p := bounds.Center()
-			tt.PressButton(p, 0, 1)
-			tt.ReleaseButton(p, 0)
-			require.Len(t, tab.sendQueue.inputs, 2)
-			require.Equal(t, image.Pt(int(p.X-before.X), int(p.Y-before.Y)), image.Pt(tab.sendQueue.inputs[0].X, tab.sendQueue.inputs[0].Y))
-			cleared, ok := tt.Find(label)
-			require.True(t, ok)
-			require.Equal(t, before, cleared)
+			tab := &remoteDesktopTab{executorID: "local", sendQueue: &remoteDesktopInputQueue{}}
+			d.showRemoteDesktopNotice(tab, notice)
+			d.showRemoteDesktopNotice(tab, notice)
+			require.Len(t, d.pendingToasts, 1)
+			tab.noticeTimes[notice] = time.Now().Add(-9 * time.Second)
+			d.showRemoteDesktopNotice(tab, notice)
+			require.Len(t, d.pendingToasts, 2)
+			tab.sendQueue = nil
+			delete(tab.noticeTimes, notice)
+			d.showRemoteDesktopNotice(tab, notice)
+			require.Len(t, d.pendingToasts, 2)
 		})
 	}
 }
@@ -1887,14 +1941,15 @@ func TestRemoteDesktopHostVersionNoticeLayout(t *testing.T) {
 			for tab.screen.Empty() || tab.hostVersionMismatch.Peek() == nil {
 				waitBrowserValue(t, window.updates)()
 			}
-			tab.inputNotice.Set("desktop.inputRejected")
 			tester.Frame()
+			d.showRemoteDesktopNotice(tab, "desktop.inputRejected")
+			tester.Advance(300 * time.Millisecond)
 			message := fmt.Sprintf(d.t("desktop.hostVersionNotice"), "local")
 			versionBounds, ok := tester.Find(message)
 			require.True(t, ok)
 			operationBounds, ok := tester.Find(fmt.Sprintf(d.t("desktop.inputRejected"), "local"))
 			require.True(t, ok)
-			require.LessOrEqual(t, operationBounds.Y+operationBounds.H, versionBounds.Y)
+			require.True(t, operationBounds.Y+operationBounds.H <= versionBounds.Y || versionBounds.Y+versionBounds.H <= operationBounds.Y || versionBounds.X+versionBounds.W <= operationBounds.X || operationBounds.X+operationBounds.W <= versionBounds.X, "version=%+v toast=%+v", versionBounds, operationBounds)
 			if out := os.Getenv("OPENVAALA_DESKTOP_TEST_CAPTURE"); out != "" {
 				file, err := os.Create(filepath.Join(out, "native-"+test.name+"-version.png"))
 				require.NoError(t, err)
@@ -1981,4 +2036,57 @@ func (s *remoteDesktopColorTestSource) Snapshot(ctx context.Context) (frame.Fram
 		})
 	}
 	return picture, updated, err
+}
+
+func TestRemoteDesktopSessionWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		wantWarning bool
+	}{
+		{"user closed", false},
+		{"invalid wire header", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := telemetrytest.NewPipeline(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			d := &Desktop{ctx: telemetry.ContextWithTelemetry(ctx, logs.Telemetry)}
+			client := &remoteDesktopTestClient{attaches: make(chan string, 1), streams: make(chan io.ReadWriteCloser, 1)}
+			permissionTimer := time.NewTimer(time.Minute)
+			defer permissionTimer.Stop()
+			if tc.wantWarning {
+				viewer, host := net.Pipe()
+				defer host.Close()
+				stop := context.AfterFunc(ctx, func() { host.Close() })
+				defer stop()
+				client.streams <- viewer
+				go func() {
+					// 1. 接收握手后发一条保留字段不为零的响应。
+					if _, err := io.CopyN(io.Discard, host, 60); err == nil {
+						var badHeader [12]byte
+						badHeader[0], badHeader[1] = 1, 1
+						_, _ = host.Write(badHeader[:])
+					}
+				}()
+			} else {
+				cancel()
+			}
+			err := d.runRemoteDesktopSession(ctx, client, &remoteDesktopTab{}, 0, "test-executor", nil, nil, nil, nil, false, permissionTimer)
+			warnings := logs.GetLogRecords(t, "desktop viewer session ended")
+			if !tc.wantWarning {
+				require.ErrorIs(t, err, context.Canceled)
+				require.Empty(t, warnings)
+				return
+			}
+			require.ErrorIs(t, err, session.ErrProtocol)
+			require.Len(t, warnings, 1)
+			require.Equal(t, "WARN", warnings[0]["level"])
+			require.Equal(t, "test-executor", warnings[0]["executor"])
+			require.Equal(t, err.Error(), warnings[0]["error"])
+			require.Contains(t, warnings[0], "desktop_id")
+			require.Contains(t, warnings[0], "visual_sequence")
+			require.Contains(t, warnings[0], "visual_mode")
+			t.Log(warnings[0])
+		})
+	}
 }

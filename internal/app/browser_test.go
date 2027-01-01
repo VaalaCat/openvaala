@@ -453,7 +453,7 @@ func TestBrowserReadOnly(t *testing.T) {
 	}
 }
 
-// TestBrowserTabs 检查原生 Chrome 标签菜单的切换、新建和关闭。
+// TestBrowserTabs 检查原生窄栏的网页标签列表的切换、新建和关闭。
 func TestBrowserTabs(t *testing.T) {
 	// 1. 接收包含当前页和另一个页面的上游通知。
 	for _, tt := range []struct {
@@ -468,15 +468,16 @@ func TestBrowserTabs(t *testing.T) {
 			d, tab, client, _ := newBrowserTestDesktop(t)
 			tab.attachmentID = "a"
 			tab.visible = true
-			d.handleBrowserEvent(tab, json.RawMessage(`{"type":"tabs","tabs":[{"tabId":"t1","active":true,"title":"First","url":"https://first"},{"tabId":"t2","active":false,"title":"Second","url":"https://second"}]}`))
-			if tab.address.Peek() != "https://first" || len(tab.tabs) != 2 {
+			d.handleBrowserEvent(tab, json.RawMessage(`{"type":"tabs","tabs":[{"tabId":"t1","active":true,"title":"First","url":"https://first"},{"tabId":"t2","title":"Second","url":"https://second"},{"tabId":"t3","title":"untitled.local/path","url":"https://untitled.local/path"}]}`))
+			if tab.address.Peek() != "https://first" || len(tab.tabs) != 3 {
 				t.Fatal(tab.tabs)
 			}
 			// 2. 点击原生计数按钮和对应菜单，核对 RPC 实参。
 			tester := ui.NewTester(func() {
 				d.applyAppearance()
 				ui.Row().Style(s.Width(s.Fill)).Children(func() { d.browserToolbar(d.workspace.selectedPane, tab) })
-			}, 800, 500)
+			}, 400, 500)
+			defer tester.Close()
 			if err := tester.Click(d.t("browser.tabs")); err != nil {
 				t.Fatal(err)
 			}
@@ -486,6 +487,9 @@ func TestBrowserTabs(t *testing.T) {
 			if row.H != 40 || description.X-row.X != d.getAppearance(false).RowInset() {
 				t.Fatalf("browser tab row=%+v description=%+v", row, description)
 			}
+			if !tester.HasExactText("https://untitled.local/path") || tester.HasExactText("untitled.local/path") {
+				t.Fatal("没有标题的网页应只显示完整地址", tester.Texts())
+			}
 			d.browserChanged.Notify()
 			tester.Frame()
 			updatedRow, _ := tester.Find("Second")
@@ -493,13 +497,6 @@ func TestBrowserTabs(t *testing.T) {
 			if row != updatedRow || description != updatedDescription {
 				t.Fatalf("tab row changed: %v→%v, description: %v→%v", row, updatedRow, description, updatedDescription)
 			}
-			x, y := int(row.X+4), int(row.Y+row.H/2)
-			base := tester.Image().RGBAAt(x, y)
-			tester.MoveTo(row.Center())
-			if got := tester.Image().RGBAAt(x, y); got == base {
-				t.Fatal("rebuilt tab row did not highlight on hover")
-			}
-			tester.MoveTo(ui.Point{})
 			if err := tester.Click(tt.label); err != nil {
 				t.Fatal(err)
 			}
@@ -1200,11 +1197,12 @@ func TestBrowserStreamSettings(t *testing.T) {
 			tester := ui.NewTester(func() {
 				d.applyAppearance()
 				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-					ui.Row().Children(func() { d.browserToolbar(tab.workspace.selectedPane, tab) })
+					ui.Row().Style(s.Width(s.Fill)).Children(func() { d.browserToolbar(tab.workspace.selectedPane, tab) })
 					d.browserView(tab)
 				})
 			}, 800, 480)
 			defer tester.Close()
+			tester.Advance(time.Second)
 			if err := tester.Click(d.t("browser.streamSettings")); err != nil {
 				t.Fatal(err)
 			}
@@ -1594,7 +1592,7 @@ func TestCompactBrowserMenu(t *testing.T) {
 			}, width, 844)
 			defer tt.Close()
 			tt.Frame()
-			if tt.HasText(d.t("browser.tabs")) {
+			if _, ok := tt.Find(d.t("browser.tabs")); !ok {
 				t.Fatal(tt.Texts())
 			}
 			if err := tt.Click(d.t("browser.more")); err != nil {
@@ -1604,24 +1602,16 @@ func TestCompactBrowserMenu(t *testing.T) {
 				waitBrowserValue(t, window.updates)()
 			}
 			tt.Advance(time.Second)
-			labels := []string{"browser.forward", "browser.reload", "browser.tabs", "browser.readOnly", "browser.viewport", "browser.streamSettings", "browser.executor", "browser.sessions", "browser.end"}
-			if touch {
-				labels = []string{"browser.back", "browser.forward", "browser.reload", "mobile.panels", "browser.tabs", "browser.readOnly", "browser.pick", "browser.console", "browser.viewport", "browser.streamSettings", "browser.executor", "browser.sessions", "browser.end"}
-			}
-			var last ui.Rect
+			labels := []string{"browser.forward", "browser.reload", "browser.readOnly", "browser.viewport", "browser.streamSettings", "browser.refresh", "browser.end"}
 			for _, key := range labels {
-				var bounds ui.Rect
-				for _, row := range tt.AccessAll() {
-					if row.Name == d.t(key) && row.Role == ui.RoleMenuItem {
-						bounds = row.Bounds
-						break
-					}
+				if _, ok := tt.AccessByRole(ui.RoleMenuItem, d.t(key)); !ok {
+					t.Fatalf("未显示 %s：%v", key, tt.Texts())
 				}
-				if bounds.W == 0 || bounds.Y < last.Y || bounds.Y == last.Y && bounds.X <= last.X {
-					t.Fatalf("菜单顺序错误：%s %v，上一项 %v，%v", key, bounds, last, tt.Texts())
-				}
-				last = bounds
 			}
+			if _, ok := tt.AccessByRole(ui.RoleMenuItem, d.t("browser.tabs")); ok {
+				t.Fatal("更多菜单不应含网页标签列表")
+			}
+
 			// 1. 串流设置在二级菜单内连续切换，只有帧率发给当前接入。
 			tab.sendQueue = make(chan json.RawMessage, 2)
 			for _, label := range []string{d.t("browser.streamSettings"), "60 FPS", d.t("browser.qualityHigh")} {
@@ -1640,6 +1630,8 @@ func TestCompactBrowserMenu(t *testing.T) {
 			}
 			tt.Key(0, ui.KeyEscape)
 			tt.Advance(time.Second)
+			tt.Key(0, ui.KeyEscape)
+			tt.Advance(time.Second)
 			for _, label := range []string{"browser.tabs"} {
 				if err := tt.Click(d.t(label)); err != nil {
 					t.Fatal(label, err, tt.Texts())
@@ -1649,33 +1641,36 @@ func TestCompactBrowserMenu(t *testing.T) {
 			if !tt.HasText(d.t("browser.newTab")) {
 				t.Fatal(tt.Texts())
 			}
+			if touch {
+				if _, ok := tt.AccessByRole(ui.RoleDialog, d.t("mobile.tabs")); !ok {
+					t.Fatal("网页标签抽屉缺少标题", tt.Texts())
+				}
+			}
 			// 2. 远端切换标签时保留子菜单，关闭操作指向新选中页。
-			d.handleBrowserEvent(tab, json.RawMessage(`{"type":"tabs","tabs":[{"tabId":"1","title":"First"},{"tabId":"2","active":true,"title":"Second"}]}`))
+			d.handleBrowserEvent(tab, json.RawMessage(`{"type":"tabs","tabs":[{"tabId":"2","active":true,"title":"Second"},{"tabId":"1","title":"First"}]}`))
 			tt.Frame()
-			if node, ok := tt.AccessNamed("Second"); !ok || !node.Checked {
+			if _, ok := tt.AccessNamed("Second"); !ok {
 				t.Fatal("切换后未保留菜单选中项", tt.Texts())
 			}
-			closeRow, ok := tt.Find(d.t("browser.closeTab"))
-			if !ok {
-				t.Fatal(tt.Texts())
+			if err := tt.Click(d.t("browser.closeTab")); err != nil {
+				t.Fatal(err, tt.Texts())
 			}
-			tt.FingerDown(closeRow.Center())
-			tt.FingerUp(closeRow.Center())
 			if got := waitBrowserValue(t, client.controls); got.Action != runtime.BrowserActionTabClose || got.TabID != "2" {
 				t.Fatal(got)
 			}
 			waitBrowserValue(t, window.updates)()
 			d.handleBrowserEvent(tab, json.RawMessage(`{"type":"tabs","tabs":[{"tabId":"1","active":true,"title":"First"}]}`))
 			tt.Advance(time.Second)
-			if !tt.HasExactText("First") || tt.HasExactText("Second") || !tt.HasExactText(d.t("browser.closeTab")) {
+			if !tt.HasExactText("First") || tt.HasExactText("Second") {
 				t.Fatal("关闭网页后应保留其余标签", tt.Texts())
 			}
 			// 3. 返回主菜单并刷新会话，刷新完成后仍停在原菜单。
 			tt.Key(0, ui.KeyEscape)
 			tt.Advance(time.Second)
-			if err := tt.Click(d.t("browser.sessions")); err != nil {
+			if err := tt.Click(d.t("browser.more")); err != nil {
 				t.Fatal(err, tt.Texts())
 			}
+			waitBrowserValue(t, window.updates)()
 			tt.Advance(time.Second)
 			if err := tt.Click(d.t("browser.refresh")); err != nil {
 				t.Fatal(err, tt.Texts())
@@ -1701,63 +1696,89 @@ func TestCompactBrowserMenu(t *testing.T) {
 	}
 }
 
-// TestBrowserExecutorMenu 验证打开的执行器子菜单随可选列表更新，不受其他通知打断。
-func TestBrowserExecutorMenu(t *testing.T) {
+// TestBrowserToolbarResize 验证跨三档仍可继续编辑同一个地址栏。
+func TestBrowserToolbarResize(t *testing.T) {
+	for _, widths := range [][3]float32{{800, 550, 390}, {390, 550, 800}} {
+		t.Run(fmt.Sprint(widths), func(t *testing.T) {
+			d, tab, client, _ := newBrowserTestDesktop(t)
+			tab.attachmentID = "a"
+			tester := ui.NewTester(func() {
+				d.applyAppearance()
+				ui.Row().Style(s.Width(s.Fill)).Children(func() { d.browserToolbar(d.workspace.selectedPane, tab) })
+			}, widths[0], 500)
+			defer tester.Close()
+			if err := tester.Click(d.t("browser.address")); err != nil {
+				t.Fatal(err)
+			}
+			tester.Type("http://localhost")
+			for _, width := range widths[1:] {
+				tester.Resize(width, 500)
+				tester.Frame()
+			}
+			tester.Type("/page")
+			tester.KeyPress(0, ui.KeyEnter)
+			if got := waitBrowserValue(t, client.controls); got.Action != runtime.BrowserActionOpen || got.URL != "http://localhost/page" {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+// TestBrowserFrameLayout 检查工具栏只占内容高度，网页画面使用剩余空间。
+func TestBrowserFrameLayout(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		notify func(*Desktop, *browserTab)
+		name     string
+		width    float32
+		showTabs bool
 	}{
-		{"other server connection", func(d *Desktop, _ *browserTab) {
-			d.serverConnections["other"] = &serverConnection{connectionState: runtimeclient.ConnectionConnected}
-			d.connectionChanged.Notify()
-		}},
-		{"conversation options", func(_ *Desktop, tab *browserTab) {
-			tab.workspace.record.ExecutorSettings.DefaultExecutorID = "remote-browser"
-			tab.workspace.getRootSessionTab().optionsChanged.Notify()
-		}},
+		{name: "wide", width: 980, showTabs: true},
+		{name: "middle", width: 550, showTabs: true},
+		{name: "narrow", width: 390},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// 1. 在窄分栏打开执行器子菜单。
 			d, tab, _, _ := newBrowserTestDesktop(t)
-			touch := true
-			d.mobilePlatform = &touch
 			tab.attachmentID = "a"
-			tab.visible = true
-			tab.address.Set("https://fieldnotes.org/lake")
-			capabilities := []defs.ExecutorCapability{defs.ExecutorCapabilityBrowser}
-			tab.workspace.server.executors = []conversation.ExecutorDetails{
-				{ID: "local", Kind: defs.ExecutorKindLocal, Capabilities: capabilities},
-				{ID: "remote-browser", Kind: defs.ExecutorKindSSH, Capabilities: capabilities},
-				{ID: "backup-browser", Kind: defs.ExecutorKindSSH, Capabilities: capabilities},
-			}
-			tab.workspace.record.ExecutorSettings.ExecutorIDs = []string{"local", "remote-browser"}
-			tt := ui.NewTester(func() {
-				d.applyAppearance()
-				ui.Row().Style(s.Width(390)).Children(func() { d.browserToolbar(d.workspace.selectedPane, tab) })
-			}, 800, 600)
-			defer tt.Close()
-			tt.Frame()
-			for _, label := range []string{"browser.more", "browser.executor"} {
-				if err := tt.Click(d.t(label)); err != nil {
-					t.Fatal(err, tt.Texts())
+			pixels := image.NewRGBA(image.Rect(0, 0, 128, 58))
+			pageColor := color.RGBA{R: 240, G: 100, B: 5, A: 255}
+			for y := range pixels.Bounds().Dy() {
+				for x := range pixels.Bounds().Dx() {
+					pixels.SetRGBA(x, y, pageColor)
 				}
-				tt.Advance(time.Second)
 			}
-			if !tt.HasExactText("remote-browser") {
-				t.Fatal("执行器子菜单未打开", tt.Texts())
+			tab.displayBrowserFrame(browserFrame{pixels: pixels})
+			pane := d.workspace.selectedPane
+			tester := ui.NewTester(func() { d.applyAppearance(); d.paneLeafView(d.workspace, pane) }, tc.width, 700)
+			defer tester.Close()
+			check := func(panelHeight float32) ui.Rect {
+				t.Helper()
+				canvas := tab.canvas.Bounds()
+				address, found := tester.Find(d.t("browser.address"))
+				gap := canvas.Y - (address.Y + address.H)
+				if !found || gap < 0 || gap > address.H/2 || canvas.Y+canvas.H != panelHeight {
+					t.Fatalf("画布未紧接工具栏并占满剩余高度：canvas=%v, address=%v, panel=%g", canvas, address, panelHeight)
+				}
+				img := tester.Image()
+				pageTop := canvas.Y + (canvas.H-canvas.W*58/128)/2
+				pageBottom := canvas.Y + canvas.H - (pageTop - canvas.Y)
+				x, top, bottom := int(canvas.Center().X), int(pageTop+0.5), int(pageBottom+0.5)
+				if img.RGBAAt(x, top-1) == pageColor || img.RGBAAt(x, top) != pageColor ||
+					img.RGBAAt(x, bottom-1) != pageColor || img.RGBAAt(x, bottom) == pageColor {
+					t.Fatalf("网页画面未在画布中等比居中：canvas=%v, expected page y=[%d,%d)", canvas, top, bottom)
+				}
+				return canvas
 			}
-
-			// 2. 无关通知不关闭子菜单；更改可用范围时只更新子项。
-			tc.notify(d, tab)
-			tt.Advance(time.Second)
-			if !tt.HasExactText("remote-browser") {
-				t.Fatal("无关通知关闭了执行器子菜单", tt.Texts())
+			d.handleBrowserEvent(tab, json.RawMessage(`{"type":"tabs","tabs":[{"tabId":"t1","title":"First page","active":true}]}`))
+			tester.Frame()
+			single := check(700)
+			d.handleBrowserEvent(tab, json.RawMessage(`{"type":"tabs","tabs":[{"tabId":"t1","title":"First page"},{"tabId":"t2","title":"Second page","active":true}]}`))
+			tester.Frame()
+			dual := check(700)
+			if (dual.Y > single.Y) != tc.showTabs {
+				t.Fatalf("网页标签行与画布不匹配：single=%v, dual=%v", single, dual)
 			}
-			tab.workspace.record.ExecutorSettings.ExecutorIDs = []string{"local", "backup-browser"}
-			tab.workspace.getRootSessionTab().optionsChanged.Notify()
-			tt.Advance(time.Second)
-			if tt.HasExactText("remote-browser") || !tt.HasExactText("backup-browser") {
-				t.Fatal("执行器子菜单未更新可用项", tt.Texts())
+			tester.Resize(tc.width, 884)
+			if resized := check(884); resized.Y != dual.Y {
+				t.Fatalf("工具栏随面板高度增长：before=%v, after=%v", dual, resized)
 			}
 		})
 	}

@@ -53,10 +53,18 @@ func RunProcess(ctx context.Context, ws workspace.Workspace, request workspace.P
 	})
 	request.Directory = ws.GetRootDirectory()
 	request.Stdin, request.Stdout, request.Stderr = stdinReader, stdoutWriter, stderr
+	launch := time.Now()
+	slowLaunch := time.AfterFunc(10*time.Second, func() {
+		if ctx.Err() == nil {
+			logger.Info("desktop startup waiting", "stage", "process_start", "elapsed_ms", time.Since(launch).Milliseconds())
+		}
+	})
 	process, err := ws.StartProcess(ctx, &request)
+	slowLaunch.Stop()
 	if !stopStartupClose() {
 		<-startupClosed
 	}
+	logger.Debug("desktop process started", "process_start_ms", time.Since(launch).Milliseconds())
 	if err != nil {
 		_ = stdinReader.Close()
 		_ = stdinWriter.Close()

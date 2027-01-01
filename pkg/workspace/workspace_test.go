@@ -5,6 +5,7 @@ package workspace_test
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -1434,4 +1435,96 @@ func TestLocalProcessDrainsIdlePipe(t *testing.T) {
 	require.Zero(t, code)
 	require.Greater(t, elapsed, 800*time.Millisecond)
 	require.Less(t, elapsed, 2500*time.Millisecond)
+}
+
+// TestCopyRegularFile 覆盖暂存发布、目标范围、权限和取消清理。
+func TestCopyRegularFile(t *testing.T) {
+	for _, tc := range []struct {
+		name, content, sourcePath, targetPath, existing, errText string
+		command, overwrite, cancel, truncate, sameExecutor       bool
+	}{
+		{name: "empty", targetPath: "new/result"},
+		{name: "binary", content: "\x00\x01\xff", targetPath: "new/result"},
+		{name: "exists", content: "new", targetPath: "result", existing: "old", errText: "already exists"},
+		{name: "source_truncated", content: "new source", targetPath: "result", existing: "old", overwrite: true, truncate: true, errText: "source file changed during copy"},
+		{name: "same_path", content: "same", targetPath: "sub/../source", overwrite: true, sameExecutor: true, errText: "same file"},
+		{name: "same_file_from_directory_target", content: "same", targetPath: ".", command: true, overwrite: true, sameExecutor: true, errText: "same file"},
+		{name: "replace", content: "new", targetPath: "result", existing: "old", overwrite: true},
+		{name: "directory", sourcePath: ".", targetPath: "result", errText: "archive it"},
+		{name: "outside", targetPath: "../outside/result", errText: "outside"},
+		{name: "command_directory", content: "new", targetPath: "../outside/new/", command: true},
+		{name: "command_existing_directory", content: "new", targetPath: "sub", command: true},
+		{name: "canceled", content: "partial", targetPath: "result", cancel: true, errText: "context canceled"},
+	} {
+		for _, kind := range []string{"local", "ssh"} {
+			if tc.cancel && kind == "ssh" {
+				continue
+			}
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				source, target := newWorkspaceFixture(t, "local"), newWorkspaceFixture(t, kind)
+				if tc.sameExecutor {
+					source = target
+				}
+				createStreamFile(t, source, "source", tc.content, 0o750)
+				if tc.existing != "" {
+					createStreamFile(t, target, tc.targetPath, tc.existing, 0o644)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var targetWork = target.workspace
+				if tc.cancel {
+					targetWork = cancelAfterFileCreate{target.workspace.(workspace.AppendableWorkspace), cancel}
+				}
+				sourceWork := source.workspace
+				if tc.truncate {
+					sourceWork = truncateCopySource{source.workspace.(workspace.AppendableWorkspace)}
+				}
+				result, err := workspace.CopyRegularFile(ctx, sourceWork, cmp.Or(tc.sourcePath, "source"), targetWork, tc.targetPath, workspace.FileCopyOpt{CommandPaths: tc.command, Overwrite: tc.overwrite, SameExecutor: tc.sameExecutor})
+				if tc.errText != "" {
+					require.ErrorContains(t, err, tc.errText)
+					if tc.existing != "" {
+						require.Equal(t, tc.existing, readStreamFile(t, target, tc.targetPath))
+					}
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, tc.content, readStreamFile(t, target, result.TargetPath))
+					require.Equal(t, int64(len(tc.content)), result.Bytes)
+					require.Equal(t, tc.overwrite, result.Overwritten)
+					requireFileMode(t, target, result.TargetPath, 0o750)
+				}
+				if tc.sameExecutor {
+					require.Equal(t, tc.content, readStreamFile(t, source, "source"))
+				}
+				if tc.cancel || tc.truncate {
+					entries, err := filepath.Glob(filepath.Join(target.root, ".openvaala-copy-*.partial"))
+					require.NoError(t, err)
+					require.Empty(t, entries)
+					if tc.cancel {
+						requireNotExist(t, target, filepath.Join(target.root, tc.targetPath))
+					}
+				}
+			})
+		}
+	}
+}
+
+type cancelAfterFileCreate struct {
+	workspace.AppendableWorkspace
+	cancel context.CancelFunc
+}
+
+func (w cancelAfterFileCreate) CreateFileWriter(ctx context.Context, path string, mode fs.FileMode) (io.WriteCloser, error) {
+	file, err := w.AppendableWorkspace.CreateFileWriter(ctx, path, mode)
+	w.cancel()
+	return file, err
+}
+
+// truncateCopySource 在读取文件元数据后把实际源文件截短。
+type truncateCopySource struct{ workspace.AppendableWorkspace }
+
+func (w truncateCopySource) OpenFileReader(ctx context.Context, path string) (io.ReadCloser, error) {
+	if err := os.Truncate(path, 1); err != nil {
+		return nil, err
+	}
+	return w.AppendableWorkspace.OpenFileReader(ctx, path)
 }

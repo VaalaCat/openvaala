@@ -4,17 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/VaalaCat/openvaala/internal/desktopwire"
 
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
+	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // handleDesktopAttach 登记双向流，响应写出后运行桌面接入。
 func handleDesktopAttach(_ context.Context, c *serverConnection, p *runtime.AttachDesktopParams) (*runtimeprotocol.DesktopAttachResult, error) {
 	// 1. 分配连接内的流号并登记入站队列。
+	started := time.Now()
 	c.nextStreamID++
 	streamID := c.nextStreamID
 	outgoing := c.outgoingByPriority[2]
@@ -25,7 +29,9 @@ func handleDesktopAttach(_ context.Context, c *serverConnection, p *runtime.Atta
 
 	// 2. 接入结束且没有收到 detach 时，把结束通知排在最后一段之后。
 	c.startAfterResponse(func() {
-		err := c.runtime.RunDesktop(stream.ctx, p, stream, stream.preview)
+		ctx := telemetry.ContextWithAttrs(stream.ctx, attribute.String("desktop_id", stream.desktopID))
+		telemetry.GetLogger(ctx).Debug("desktop attach sent", "attach_ms", time.Since(started).Milliseconds())
+		err := c.runtime.RunDesktop(ctx, p, stream, stream.preview)
 		_ = stream.Close()
 		c.server.desktopStreams.Delete(stream.desktopID)
 		stream.preview.Wait()
@@ -38,6 +44,9 @@ func handleDesktopAttach(_ context.Context, c *serverConnection, p *runtime.Atta
 			closed.Error = *desktopErr
 		} else if err != nil {
 			closed.Error = desktopwire.DesktopError{Code: desktopwire.DesktopErrorConnectionLost, Message: err.Error()}
+		}
+		if closed.Error.Code != "" {
+			telemetry.GetLogger(ctx).Warn("desktop host session ended", "executor", p.ExecutorID, "error", closed.Error.Message)
 		}
 		select {
 		case outgoing <- outgoingFrame{message: &runtimeprotocol.JSONRPCMessage{Method: "desktop/closed", Params: closed}}:

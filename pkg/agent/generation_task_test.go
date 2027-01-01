@@ -76,6 +76,12 @@ func newTaskTestAgent(t *testing.T, client llmkit.Client) *agentImpl {
 // taskTestToolExecutor 从调用参数构造工具结果，可让指定调用返回业务失败。
 type taskTestToolExecutor struct{ failedCallID string }
 
+func (taskTestToolExecutor) SearchCodeModeTools(string, int) []*defs.ToolDefinition { return nil }
+
+func (taskTestToolExecutor) CallCodeModeTool(context.Context, *defs.Item) *executor.ExecutionFinishedEvent {
+	panic("unexpected script tool call")
+}
+
 func (e taskTestToolExecutor) GetTools(context.Context) ([]*defs.ToolDefinition, error) {
 	return nil, nil
 }

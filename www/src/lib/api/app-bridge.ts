@@ -27,6 +27,7 @@ export interface AppBootstrap {
   activeConversationId?: string
   servers: AppServer[]
   titleBar?: DesktopTitleBar
+  webViewHidden?: boolean
 }
 export type AppPreferencePatch = Partial<
   Pick<AppBootstrap, "uiMode" | "language" | "theme" | "linkOpenBehavior">
@@ -96,6 +97,59 @@ export const $pendingAppPreferences = atom<
 export const $appBootstrapStatus = atom<
   "standalone" | "loading" | "ready" | "failed"
 >(isOpenVaalaAppHost() ? "loading" : "standalone")
+
+type ComposerKeyboardFocus = "composer" | "blur" | "other"
+
+// 网页视口是否由安卓宿主控制？
+export function isAppContainerViewport() {
+  return !!globalThis.document?.querySelector?.(
+    'meta[name="openvaala-app-viewport"][content="container"]'
+  )
+}
+
+// undefined 表示宿主未启用覆盖，0 表示已启用但键盘未遮住页面。
+export function connectAppComposerKeyboard(
+  onHeight: (height: number | undefined) => void
+) {
+  if (!isAppContainerViewport()) return
+  const base = parseURL($appState.get()?.servers[0]?.proxyBase ?? "")
+  if (!base || base.origin !== location.origin) return
+  base.pathname =
+    base.pathname.slice(0, base.pathname.lastIndexOf("/")) + "//keyboard"
+  let stream: EventSource | undefined
+  let height = 0
+  let focus: ComposerKeyboardFocus = "other"
+  const close = () => {
+    if (!stream) return
+    stream.close()
+    stream = undefined
+    height = 0
+    onHeight(undefined)
+  }
+  return {
+    setFocus(next: ComposerKeyboardFocus) {
+      if (next === focus) return
+      focus = next
+      if (next !== "composer") {
+        if (next === "other" || height === 0) close()
+        return
+      }
+      if (stream) return
+      const source = new EventSource(base)
+      stream = source
+      source.onmessage = ({ data }) => {
+        if (stream !== source) return
+        height = Number(data)
+        if (focus === "blur" && height === 0) close()
+        else onHeight(height)
+      }
+      source.onerror = () => {
+        if (stream === source) close()
+      }
+    },
+    close,
+  }
+}
 
 // 在三秒期限内等待宿主、取得启动数据并订阅后续变动。
 export async function getAppBootstrap(): Promise<AppBootstrap | undefined> {

@@ -21,6 +21,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/session"
+	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/VaalaCat/openvaala/pkg/utils/syncmap"
 )
 
@@ -53,56 +54,38 @@ func (c *panelReadClient) GetSessionDetails(context.Context, defs.ConversationID
 	return conversation.SessionDetails{}, c.read("session details")
 }
 
-// TestPanelReadErrorsRetryIndependently 检查重试一项读取时不会清除另一项读取的失败。
+// TestPanelReadErrorsRetryIndependently 检查每个上下文页原位显示并重试自己的读取错误。
 func TestPanelReadErrorsRetryIndependently(t *testing.T) {
 	ui.TakeTurn(t)
 	for _, tc := range []struct {
-		panel, cleared, retained string
-	}{
-		{panelTurns, "visible turns failed", "turn list failed"},
-		{panelContext, "context usage failed", "session details failed"},
-	} {
-		t.Run(tc.panel, func(t *testing.T) {
+		page          contextPage
+		shown, hidden string
+	}{{contextUsagePage, "context usage failed", "session details failed"}, {contextSessionPage, "session details failed", "context usage failed"}} {
+		t.Run(tc.shown, func(t *testing.T) {
 			d := testDesktop()
 			d.ctx, d.preferences.Language = t.Context(), "en"
 			openIdleConversation(d, "")
-			tab := d.workspace.getRootSessionTab()
-			tab.items = []viewItem{{Item: &defs.Item{ID: "item", TurnID: "turn"}}}
+			tab := d.getSelectedSessionTab()
+			tab.contextPage = tc.page
 			win := &testUpdateWindow{updates: make(chan func(), 16)}
 			d.window, d.client = win, &panelReadClient{}
-			if tc.panel == panelTurns {
-				d.loadVisibleTurns(tab)
-				d.loadTurns(tab, true)
-			} else {
-				d.loadContext(tab, false)
-				d.loadContext(tab, true)
+			d.loadContext(tab, false)
+			d.loadContext(tab, true)
+			d.tasks.Wait()
+			win.dispatch()
+			view := ui.NewTester(func() { d.applyAppearance(); d.contextPanel(tab) }, 520, 640)
+			defer view.Close()
+			if !view.HasText(tc.shown) || view.HasText(tc.hidden) {
+				t.Fatal(view.Texts())
+			}
+			if err := view.Click(d.t("retry")); err != nil {
+				t.Fatal(err)
 			}
 			d.tasks.Wait()
 			win.dispatch()
-			view := ui.NewTester(func() {
-				d.applyAppearance()
-				d.panelBody(tab, tc.panel, "", func() {})
-			}, 520, 640)
-			defer view.Close()
-			if !view.HasText(tc.cleared) || !view.HasText(tc.retained) {
-				t.Fatalf("independent errors not shown: %q", view.Texts())
-			}
-			retry := func() {
-				t.Helper()
-				if err := view.Click(d.t("retry")); err != nil {
-					t.Fatal(err)
-				}
-				d.tasks.Wait()
-				win.dispatch()
-				view.Frame()
-			}
-			retry()
-			if view.HasText(tc.cleared) || !view.HasText(tc.retained) {
-				t.Fatalf("retry affected the wrong query: %q", view.Texts())
-			}
-			retry()
-			if view.HasText(tc.retained) || view.HasText(d.t("retry")) {
-				t.Fatalf("second query did not recover: %q", view.Texts())
+			view.Frame()
+			if view.HasText(tc.shown) || view.HasText(tc.hidden) {
+				t.Fatal(view.Texts())
 			}
 		})
 	}
@@ -117,7 +100,7 @@ func TestAgentPanelListInsets(t *testing.T) {
 		wantTop  int
 	}{
 		{"first row", "root", 36},
-		{"last row", "review", 84},
+		{"last row", "review", 112},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := testDesktop()
@@ -134,7 +117,7 @@ func TestAgentPanelListInsets(t *testing.T) {
 					kit.Header("Agent", nil)
 					d.agentPanel(d.workspace.lastSessionTab)
 				})
-			}, 330, 150)
+			}, 330, 184)
 			tester.SetScale(2)
 			img := tester.Image()
 			fill := theme.Colors.Selected
@@ -179,7 +162,6 @@ func TestAgentPanelLiveUsage(t *testing.T) {
 				worker := runtime.SessionRuntimeInfo{
 					Session: defs.Session{ID: "worker", ParentSessionID: "root", ConversationID: "conversation", TaskName: "Review"},
 					State:   session.SessionStateRunning,
-					Usage:   defs.TokenUsage{Input: 1200, Output: 20},
 				}
 				d.workspace.sessionInfos = append(d.workspace.sessionInfos, worker)
 				tt := ui.NewTester(func() { d.applyAppearance(); d.agentPanel(d.workspace.lastSessionTab) }, tc.width, 240)
@@ -187,6 +169,9 @@ func TestAgentPanelLiveUsage(t *testing.T) {
 				row, ok := tt.Find("Session worker")
 				if !ok {
 					t.Fatal("找不到运行中的子 Agent 行")
+				}
+				if tt.HasText("↑0 ↓0") {
+					t.Fatal("没有用量时不应显示零 token")
 				}
 				if tc.touch {
 					tt.FingerDown(row.Center())
@@ -201,16 +186,14 @@ func TestAgentPanelLiveUsage(t *testing.T) {
 				center := spinner.Center()
 				box := image.Rect(int(center.X)-12, int(center.Y)-12, int(center.X)+12, int(center.Y)+12)
 				before := tt.Image()
-				wantUsage := "↑1.2K ↓20"
 				if update {
 					worker.Usage = defs.TokenUsage{Input: 1800, Output: 31}
 					d.handleConversationEvent(d.serverConnection, &runtimeclient.SessionStatusChanged{ConversationID: "conversation", Info: worker})
-					wantUsage = "↑1.8K ↓31"
 				}
 				tt.Frame()
 				after := tt.Image()
-				if !tt.HasText(wantUsage) {
-					t.Errorf("列表用量未刷新为 %q：%q", wantUsage, tt.Texts())
+				if tt.HasText("↑1.8K ↓31") != update {
+					t.Errorf("列表用量显示不符：收到用量=%t，文本=%q", update, tt.Texts())
 				}
 				if !update && reflect.DeepEqual(before.SubImage(box).(*image.RGBA).Pix, after.SubImage(box).(*image.RGBA).Pix) {
 					t.Error("参照图标未旋转")
@@ -246,166 +229,103 @@ func TestAgentPanelLiveUsage(t *testing.T) {
 	}
 }
 
-// TestAgentTreeOrder 检查父节点后立即排列其后代，不混入其他分支。
+// TestAgentTreeOrder 检查整组排列、运行次序、创建顺序、后台可见性与搜索祖先。
 func TestAgentTreeOrder(t *testing.T) {
-	// 1. 输入刻意按 ID 交错，结果由真实父关系决定。
+	// 1. 同一个三层树在不同状态和显示选项下得到不同的行。
 	for _, tt := range []struct {
-		name  string
-		infos []runtime.SessionRuntimeInfo
-		want  []defs.SessionID
-	}{{"interleaved", []runtime.SessionRuntimeInfo{{Session: defs.Session{ID: "A"}}, {Session: defs.Session{ID: "B"}}, {Session: defs.Session{ID: "C", ParentSessionID: "A"}}, {Session: defs.Session{ID: "D", ParentSessionID: "C"}}}, []defs.SessionID{"A", "C", "D", "B"}}, {"parent absent", []runtime.SessionRuntimeInfo{{Session: defs.Session{ID: "child", ParentSessionID: "missing"}}}, []defs.SessionID{"child"}}} {
-		t.Run(tt.name, func(t *testing.T) {
-			got := []defs.SessionID{}
-			for _, info := range orderedSessionInfos(tt.infos) {
-				got = append(got, info.Session.ID)
-			}
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Fatalf("order=%v", got)
-			}
-		})
-	}
-}
-
-// TestAgentTreeBackgroundDisclosure 检查展开和收起只改变后台 Agent 的可见高度。
-func TestAgentTreeBackgroundDisclosure(t *testing.T) {
-	ui.TakeTurn(t)
-	for _, tt := range []struct {
-		name    string
-		reduced bool
-	}{{"默认动画", false}, {"减少动画", true}} {
-		t.Run(tt.name, func(t *testing.T) {
-			d := testDesktop()
-			d.preferences.Language = "en"
-			d.workspace.record = defs.Conversation{ID: "chat", RootSessionID: "root"}
-			tab := d.getSelectedSessionTab()
-			tab.sessionID = "root"
-			d.workspace.sessionInfos = []runtime.SessionRuntimeInfo{
-				{Session: defs.Session{ConversationID: "chat", ID: "root", TaskName: "Main Agent"}},
-				{Session: defs.Session{ConversationID: "chat", ID: "worker", ParentSessionID: "root", TaskName: "Background worker", Background: true}, Usage: defs.TokenUsage{Input: 51, Output: 12}},
-				{Session: defs.Session{ConversationID: "chat", ID: "reviewer", ParentSessionID: "root", TaskName: "Foreground reviewer"}},
-			}
-			const toggle = "Background agents (1)"
-			tester := ui.NewTester(func() {
-				d.applyAppearance()
-				ui.Column().Style(s.Width(s.Fill), s.Gap(0)).Children(func() {
-					d.agentsTreeView(tab)
-					ui.Box().Style(s.Height(12)).Label("After agent tree")
-				})
-			}, 420, 220)
-			tester.SetPreferences(ui.Preferences{ReduceMotion: tt.reduced})
-			find := func(label string) ui.Rect {
-				t.Helper()
-				r, ok := tester.Find(label)
-				if !ok {
-					t.Fatalf("%q 不可见", label)
-				}
-				return r
-			}
-			foreground := find("Foreground reviewer")
-			header := find(toggle)
-			closed := find("After agent tree")
-			if tester.HasText("Background worker") {
-				t.Fatal("后台 Agent 应默认收起")
-			}
-			var workerRow ui.Rect
-			for _, opening := range []bool{true, false} {
-				if err := tester.Click(toggle); err != nil {
-					t.Fatal(err)
-				}
-				if !tt.reduced {
-					tester.Advance(50 * time.Millisecond)
-				}
-				part := find("After agent tree")
-				fullY := closed.Y + 48
-				wantY := closed.Y
-				if opening {
-					wantY = fullY
-				}
-				if tt.reduced && part.Y != wantY || !tt.reduced && (part.Y <= closed.Y || part.Y >= fullY) {
-					t.Fatalf("后台 Agent 高度: 终点 Y=%v，中途 Y=%v，基准 Y=%v", wantY, part.Y, closed.Y)
-				}
-				if row := find("Foreground reviewer"); row.X != foreground.X || row.W != foreground.W || row.H != foreground.H {
-					t.Fatal("后台动画改变了前台 Agent 的尺寸")
-				}
-				if row := find(toggle); row.Y-header.Y != part.Y-closed.Y {
-					t.Fatal("后台开关应紧跟在会话列表末尾")
-				}
-				if !opening && !tt.reduced {
-					tester.ClickAt(ui.Point{X: workerRow.X + workerRow.W/2, Y: workerRow.Y + 1})
-					if d.getSelectedSessionTab().sessionID != "root" {
-						t.Fatal("收起中的后台行仍然能切换会话")
-					}
-				}
-				tester.Advance(time.Second)
-				if after := find("After agent tree"); after.Y != wantY {
-					t.Fatalf("最终 Y=%v，期望 %v", after.Y, wantY)
-				}
-				if opening {
-					if worker := find("Background worker"); worker.X != foreground.X || !tester.HasText("↑51 ↓12") {
-						t.Fatalf("后台行未保留同级缩进和用量：%v，前台 %v", worker, foreground)
-					}
-					workerRow = find("Session worker")
-					if err := tester.Click("Session worker"); err != nil {
-						t.Fatal(err)
-					}
-					if d.getSelectedSessionTab().sessionID != "worker" {
-						t.Fatal("展开后点击后台行没有打开对应会话")
-					}
-					if err := tester.Click("Session root"); err != nil {
-						t.Fatal(err)
-					}
-				} else if tester.HasText("Background worker") {
-					t.Fatal("动画结束后仍显示后台 Agent")
-				}
-			}
-		})
-	}
-}
-
-// TestAgentTreeBackgroundOrder 检查展开后台会话时，前后台父子会话仍按树的顺序显示。
-func TestAgentTreeBackgroundOrder(t *testing.T) {
-	ui.TakeTurn(t)
-	for _, tt := range []struct {
-		name string
-		open bool
-		want []string
+		name, query, rootName                              string
+		created, showBackground, done, fallback, refreshed bool
+		limit                                              int
+		want                                               string
 	}{
-		{"收起", false, []string{"Session root", "Session d", "Session b", "Background agents (3)"}},
-		{"展开", true, []string{"Session root", "Session a", "Session c", "Session d", "Session e", "Session b", "Background agents (3)"}},
+		{name: "下级运行时整组移动", limit: 10, want: "root running:2 b a a-child a-deep recent:2 d c"},
+		{name: "按轮次开始时间，不随更新时刻换位", refreshed: true, limit: 10, want: "root running:2 b a a-child a-deep recent:2 d c"},
+		{name: "无轮次时保留首次观测到的运行顺序", fallback: true, refreshed: true, limit: 10, want: "root running:2 a a-child a-deep b recent:2 d c"},
+		{name: "结束后按整个子树的活动时间移到最近", done: true, limit: 10, want: "root running:1 b recent:3 a a-child a-deep d c"},
+		{name: "创建时间使用父子优先顺序", created: true, limit: 1, want: "root a a-child a-deep b c d"},
+		{name: "后台会话显示后参加分组", showBackground: true, limit: 10, want: "root running:2 b a a-child a-deep recent:3 background d c"},
+		{name: "搜索匹配下级保留上级，不受最近组数上限", done: true, query: "ReSeArCh", limit: 0, want: "recent:1 a a-child a-deep"},
+		{name: "搜索中文主 Agent 显示名", rootName: "主 Agent", query: "主 agent", want: "root"},
+		{name: "搜索英文主 Agent 显示名", rootName: "Main Agent", query: "MAIN AGENT", want: "root"},
+		{name: "搜索主 Agent 的底层名", rootName: "主 Agent", query: "default", want: "root"},
+		{name: "显示更多按组计数", limit: 1, want: "root running:2 b a a-child a-deep recent:2 d more:1"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			record := func(id, parent defs.SessionID, updated int64) runtime.SessionRuntimeInfo {
+				return runtime.SessionRuntimeInfo{Session: defs.Session{ID: id, ParentSessionID: parent, UpdatedAt: updated}}
+			}
+			infos := []runtime.SessionRuntimeInfo{record("a-deep", "a-child", 900), record("b", "root", 100), record("root", "", 0), record("c", "root", 200), record("d", "root", 600), record("a", "root", 300), record("a-child", "a", 400), record("background", "root", 800)}
+			infos[0].Session.Labels = map[string]string{"area": "research"}
+			infos[2].Session.AgentName = "default"
+			infos[7].Session.Background = true
+			infos[0].State, infos[1].State = session.SessionStateRunning, session.SessionStateStopping
+			infos[0].ActiveTurnID, infos[1].ActiveTurnID = "00000000-00aa-7000-a000-000000000000", "00000000-00bb-7000-a000-000000000000"
+			if tt.fallback {
+				infos[0].ActiveTurnID, infos[1].ActiveTurnID = "", ""
+			}
+			if tt.done {
+				infos[0].State = session.SessionStateIdle
+			}
+			if tt.refreshed {
+				infos[0].Session.UpdatedAt = 1_000
+			}
+			rows, _ := orderedSessionInfos(infos, "root", tt.created, tt.showBackground, tt.query, tt.limit, map[defs.SessionID]int64{"a-deep": 150, "b": 120}, 2_000, tt.rootName)
+			var got []string
+			for _, row := range rows {
+				if row.section != "" {
+					got = append(got, fmt.Sprintf("%s:%d", row.section, row.count))
+				} else {
+					got = append(got, string(row.info.Session.ID))
+				}
+			}
+			if strings.Join(got, " ") != tt.want {
+				t.Fatalf("rows=%v, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestAgentTreeDisplayMenu 检查通过显示设置开关后台会话后可以打开该行。
+func TestAgentTreeDisplayMenu(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, touch := range []bool{false, true} {
+		t.Run(fmt.Sprint(touch), func(t *testing.T) {
 			d := testDesktop()
+			d.mobilePlatform = &touch
 			d.preferences.Language = "en"
-			d.workspace.record = defs.Conversation{ID: "chat", RootSessionID: "root"}
+			openIdleConversation(d, "")
 			tab := d.getSelectedSessionTab()
-			tab.sessionID = "root"
 			d.workspace.sessionInfos = []runtime.SessionRuntimeInfo{
-				{Session: defs.Session{ID: "root"}},
-				{Session: defs.Session{ID: "b", ParentSessionID: "root"}},
-				{Session: defs.Session{ID: "a", ParentSessionID: "root", Background: true}},
-				{Session: defs.Session{ID: "c", ParentSessionID: "a", Background: true}},
-				{Session: defs.Session{ID: "d", ParentSessionID: "a"}},
-				{Session: defs.Session{ID: "e", ParentSessionID: "d", Background: true}},
+				{Session: defs.Session{ID: tab.sessionID}},
+				{Session: defs.Session{ID: "worker", ConversationID: d.workspace.record.ID, ParentSessionID: tab.sessionID, TaskName: "Background worker", Background: true}, Usage: defs.TokenUsage{Input: 51, Output: 12}},
 			}
 			tester := ui.NewTester(func() {
 				d.applyAppearance()
-				ui.Column().Style(s.Width(s.Fill), s.Gap(0)).Children(func() { d.agentsTreeView(tab) })
-			}, 420, 370)
-			if tt.open {
-				if err := tester.Click("Background agents (3)"); err != nil {
-					t.Fatal(err)
-				}
-				tester.Advance(time.Second)
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+					ui.Row().Children(d.agentPanelActions)
+					d.agentPanel(tab)
+				})
+			}, 390, 650)
+			defer tester.Close()
+			if tester.HasText("Background worker") {
+				t.Fatal("后台 Agent 默认可见")
 			}
-			for i, label := range tt.want {
-				wantHeight := float32(48)
-				if i == len(tt.want)-1 {
-					wantHeight = 28
-				}
-				row, ok := tester.Find(label)
-				if !ok || row.Y != float32(i*48) || row.H != wantHeight {
-					t.Fatalf("第 %d 行应为 %q，实际位置=%v，已显示=%t", i+1, label, row, ok)
-				}
+			if err := tester.Click(d.t("sidebar.display")); err != nil {
+				t.Fatal(err)
+			}
+			tester.Advance(time.Second)
+			if err := tester.Click(d.t("panel.agent.showBackground")); err != nil {
+				t.Fatal(err)
+			}
+			tester.Advance(time.Second)
+			if !tester.HasText("Background worker") || !tester.HasText("↑51 ↓12") {
+				t.Fatal(tester.Texts())
+			}
+			if err := tester.Click("Session worker"); err != nil {
+				t.Fatal(err)
+			}
+			if d.getSelectedSessionTab().sessionID != "worker" {
+				t.Fatal("未进入后台会话")
 			}
 		})
 	}
@@ -430,7 +350,7 @@ func TestAgentTreeActionInset(t *testing.T) {
 			tt := ui.NewTester(func() {
 				d.applyAppearance()
 				ui.Column().Style(s.Width(s.Fill)).Children(func() {
-					d.agentTreeRow(tab, func() runtime.SessionRuntimeInfo { return info }, func() bool { return true })
+					d.agentTreeRow(tab, func() agentPanelRow { return agentPanelRow{info: info} }, func() bool { return true }, func() string { return "" }, time.Now)
 				})
 			}, 390, 150)
 			defer tt.Close()
@@ -467,6 +387,7 @@ func TestAgentTreeStateColumn(t *testing.T) {
 			// 1. 在 280pt 宽的面板中绘制主 Agent 和两条子 Agent。
 			d := testDesktop()
 			d.preferences.Language = "en"
+			d.preferences.AgentCreatedOrder = true
 			d.workspace.record = defs.Conversation{ID: "chat", RootSessionID: "a"}
 			d.getSelectedSessionTab().sessionID = "b"
 			d.getSelectedSessionTab().readingReady = true
@@ -498,7 +419,7 @@ func TestAgentTreeStateColumn(t *testing.T) {
 				}
 				nameBoxes[i] = name
 			}
-			if nameBoxes[1].X-nameBoxes[0].X != 16 || nameBoxes[2].X != nameBoxes[1].X {
+			if nameBoxes[1].X != nameBoxes[0].X || nameBoxes[2].X != nameBoxes[1].X {
 				t.Errorf("unexpected tree indentation: %+v", nameBoxes)
 			}
 			// 3. 有状态时才在名称右侧的 16pt 状态位绘制图标。
@@ -512,7 +433,7 @@ func TestAgentTreeStateColumn(t *testing.T) {
 			if !ok || token.W+1 < tokenWidth || token.X+token.W != 280-12 || token.Y < name.Y+name.H {
 				t.Fatalf("title %+v, tokens %+v (need %.1f), panel width 280", name, token, tokenWidth)
 			}
-			x, y := int(name.X+name.W)+4, int(name.Y+name.H/2)-8
+			x, y := int(name.X+name.W)+8, int(name.Y+name.H/2)-8
 			frame := tester.Image()
 			background := frame.RGBAAt(x-2, y)
 			// 在同一位置按实际字体画参考省略文本，检查名称末尾确实绘制省略号而非直接裁切。
@@ -543,138 +464,6 @@ func TestAgentTreeStateColumn(t *testing.T) {
 	}
 }
 
-// TestTurnHistoryReading 检查原生 Turn 列表按视口绘制并保留末尾滚动入口。
-func TestTurnHistoryReading(t *testing.T) {
-	ui.TakeTurn(t)
-	// 1. 多页数量不全量构建，滚动到末尾后可读取最后一轮。
-	for _, count := range []int{30, 120} {
-		t.Run(fmt.Sprint(count), func(t *testing.T) {
-			d := testDesktop()
-			for index := range count {
-				turn := defs.Turn{ID: defs.TurnID(fmt.Sprintf("turn-%03d", index)), Status: defs.TurnStatusCompleted, Usage: defs.TokenUsage{Input: index + 1, Output: index + 2}}
-				tab := d.getSelectedSessionTab()
-				tab.turnIDs = append(tab.turnIDs, turn.ID)
-				tab.turns[turn.ID] = turn
-			}
-			tester := ui.NewTester(func() {
-				d.applyAppearance()
-				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() { d.turnsView(d.workspace.lastSessionTab) })
-			}, 340, 600)
-			// 序号从最早一轮数起，最后一行是 #1，没有输入摘要时标题是用量。
-			last := fmt.Sprintf("#1 %d / %d", count, count+1)
-			if tester.HasText(last) {
-				t.Fatal("entire turn history constructed outside viewport")
-			}
-			d.getSelectedSessionTab().turnList.ScrollToEnd()
-			tester.Frame()
-			if !tester.HasText(last) {
-				t.Fatalf("last turn missing: %q", tester.Texts())
-			}
-		})
-	}
-}
-
-// TestTurnHistoryLiveStatus 检查 Turn 行在内容变化时继续旋转，并在结束后替换状态图标。
-func TestTurnHistoryLiveStatus(t *testing.T) {
-	ui.TakeTurn(t)
-	for _, tc := range []struct {
-		name   string
-		want   string
-		update func(*Desktop, *sessionTab)
-	}{
-		{"token usage", "#1 19 / 6", func(_ *Desktop, tab *sessionTab) {
-			turn := tab.turns["turn"]
-			turn.Usage = defs.TokenUsage{Input: 19, Output: 6}
-			tab.turns[turn.ID] = turn
-			tab.itemsChanged.Notify()
-		}},
-		{"transcript update", "#1 10 / 2", func(d *Desktop, _ *sessionTab) { notifyWorkspaceActivity(d, 1) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// 1. 在相同帧读取更新前后的 Spinner 区域。
-			render := func(update bool) (*image.RGBA, image.Rectangle) {
-				d := testDesktop()
-				d.preferences.Language = "en"
-				openIdleConversation(d, "turn")
-				tab := d.getSelectedSessionTab()
-				tab.turnIDs = []defs.TurnID{"turn"}
-				tab.turns["turn"] = defs.Turn{ID: "turn", Status: defs.TurnStatusRunning, Usage: defs.TokenUsage{Input: 10, Output: 2}}
-				tt := ui.NewTester(func() { d.applyAppearance(); d.turnsPanel(tab) }, 330, 180)
-				defer tt.Close()
-				tt.Advance(210 * time.Millisecond)
-				spinner, ok := tt.Find("Running")
-				if !ok {
-					t.Fatalf("运行图标不可见：%q", tt.Texts())
-				}
-				box := image.Rect(int(spinner.X)-2, int(spinner.Y)-2, int(spinner.X+spinner.W)+2, int(spinner.Y+spinner.H)+2)
-				if update {
-					tc.update(d, tab)
-				}
-				tt.Frame()
-				after := tt.Image()
-				if update && !tt.HasText(tc.want) {
-					t.Errorf("未显示 %q，实际 %q", tc.want, tt.Texts())
-				}
-				// 2. 完成后不再显示运行图标。
-				turn := tab.turns["turn"]
-				turn.Status = defs.TurnStatusCompleted
-				tab.turns[turn.ID] = turn
-				tab.activeTurnChanged.Notify()
-				tt.Frame()
-				if _, ok := tt.Find("Running"); ok {
-					t.Error("Turn 完成后仍显示运行图标")
-				}
-				return after, box
-			}
-			want, box := render(false)
-			got, _ := render(true)
-			for y := box.Min.Y; y < box.Max.Y; y++ {
-				for x := box.Min.X; x < box.Max.X; x++ {
-					if want.RGBAAt(x, y) != got.RGBAAt(x, y) {
-						t.Fatalf("历史轮次 Spinner 区域 %v 偏离同帧参照，首个像素 (%d,%d)", box, x, y)
-					}
-				}
-			}
-		})
-	}
-}
-
-// TestContextUsagePreservesDisclosure 检查用量刷新不打断会话配置开合。
-func TestContextUsagePreservesDisclosure(t *testing.T) {
-	ui.TakeTurn(t)
-	for _, tc := range []struct {
-		name string
-		open bool
-	}{{"opening", false}, {"closing", true}} {
-		t.Run(tc.name, func(t *testing.T) {
-			// 1. 按住当前配置开关，再交付新的 token 数。
-			d := testDesktop()
-			d.preferences.Language = "en"
-			openIdleConversation(d, "")
-			tab := d.getSelectedSessionTab()
-			tab.contextUsage = &runtime.SessionContextUsage{NextRequest: runtime.ContextUsage{Source: runtime.ContextUsageSourceActual, Tokens: 1000}}
-			tab.sessionDetails = &conversation.SessionDetails{Session: defs.Session{AgentName: "fixture-agent"}}
-			tab.sessionDetailsOpen = tc.open
-			tt := ui.NewTester(func() { d.applyAppearance(); d.contextPanel(tab) }, 330, 520)
-			defer tt.Close()
-			toggle, ok := tt.Find("Session configuration")
-			if !ok || tt.HasText("fixture-agent") != tc.open {
-				t.Fatalf("配置开关或初始状态错误：%q", tt.Texts())
-			}
-			tt.PressButton(toggle.Center(), 0, 1)
-			tab.contextUsage = &runtime.SessionContextUsage{NextRequest: runtime.ContextUsage{Source: runtime.ContextUsageSourceActual, Tokens: 2400}}
-			tab.contextUsageChanged.Notify()
-			tt.Frame()
-			// 2. 松开后完成配置开合，新的 token 数仍然可读。
-			tt.ReleaseButton(toggle.Center(), 0)
-			tt.Advance(time.Second)
-			if !tt.HasText("2.4K") || tt.HasText("fixture-agent") == tc.open {
-				t.Fatalf("用量或配置状态未更新：%q", tt.Texts())
-			}
-		})
-	}
-}
-
 // TestPanelRows 检查 Agent 行的非空闲状态、上下文事实的估算与未知写法，以及 Turn 行的 token 与状态。
 func TestPanelRows(t *testing.T) {
 	ui.TakeTurn(t)
@@ -691,12 +480,6 @@ func TestPanelRows(t *testing.T) {
 		{"estimated and unknown facts", func(d *Desktop) {
 			d.getSelectedSessionTab().contextUsage = &runtime.SessionContextUsage{NextRequest: runtime.ContextUsage{Tokens: 1500, Window: 0, Source: runtime.ContextUsageSourceEstimated}}
 		}, (*Desktop).contextView, []string{"≈1.5K", "未知"}, nil},
-		{"turn tokens", func(d *Desktop) {
-			turn := defs.Turn{ID: "turn", Status: defs.TurnStatusFailed, Usage: defs.TokenUsage{Input: 1200, Output: 34}}
-			tab := d.getSelectedSessionTab()
-			tab.turns[turn.ID] = turn
-			tab.turnIDs = []defs.TurnID{turn.ID}
-		}, (*Desktop).turnsView, []string{"1.2K / 34"}, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
@@ -724,6 +507,11 @@ type pagedTurnsClient struct {
 	runtimeclient.Client
 	remaining int
 	rootReads int
+	failed    bool
+}
+
+func (c *pagedTurnsClient) GetContextUsage(context.Context, defs.ConversationID, defs.SessionID) (runtime.SessionContextUsage, error) {
+	return runtime.SessionContextUsage{}, nil
 }
 
 func (c *pagedTurnsClient) ListTurns(_ context.Context, req *runtimeclient.ListTurnsRequest) (runtimeclient.ListTurnsResult, error) {
@@ -732,6 +520,10 @@ func (c *pagedTurnsClient) ListTurns(_ context.Context, req *runtimeclient.ListT
 		return page, nil
 	}
 	c.rootReads++
+	if !c.failed {
+		c.failed = true
+		return page, fmt.Errorf("Could not read turns")
+	}
 	start, count := 0, 30
 	if req.Cursor.ID != "" {
 		start, count = 30, c.remaining
@@ -744,7 +536,7 @@ func (c *pagedTurnsClient) ListTurns(_ context.Context, req *runtimeclient.ListT
 	return page, nil
 }
 
-// TestTurnsAcrossSessionTabs 翻到第 31 条后切换标签，再回来仍保留整个续页；手动刷新才重新从头读取。
+// TestTurnsAcrossSessionTabs 翻到第 31 条后切换标签，再回来仍保留整个续页。
 func TestTurnsAcrossSessionTabs(t *testing.T) {
 	ui.TakeTurn(t)
 	for _, tail := range []int{1, 4} {
@@ -752,6 +544,11 @@ func TestTurnsAcrossSessionTabs(t *testing.T) {
 			d := testDesktop()
 			openIdleConversation(d, "")
 			root := d.getSelectedSessionTab()
+			d.preferences.Language = "en"
+			seedTrajectoryHistory(root, 1)
+			root.turnIDs = nil
+			root.contextUsage = &runtime.SessionContextUsage{}
+			root.sessionDetails = &conversation.SessionDetails{}
 			d.openSessionTab(d.workspace, d.workspace.layout, "review")
 			d.getSelectedSessionTab().readingReady = true
 			d.openSessionTab(d.workspace, d.workspace.layout, "root")
@@ -759,28 +556,41 @@ func TestTurnsAcrossSessionTabs(t *testing.T) {
 			cl := &pagedTurnsClient{remaining: tail}
 			d.client = cl
 			d.window = win
-			d.openPanel(panelTurns)
 			settle := func() { d.tasks.Wait(); win.dispatch() }
-			tester := ui.NewTester(func() {
-				d.applyAppearance()
-				ui.Effect(func() { d.navigationChanged.Get(); d.workspace.tabListChanged.Get(); d.loadShownPanels() })
-			}, 1280, 820)
+			tester := ui.NewTester(d.view, 1440, 820)
+			defer tester.Close()
+			tester.Advance(time.Second)
+			d.openPanel(panelContext)
+			tester.Advance(time.Second)
+			trajectoryClick(t, tester, d.t("trajectory.title"))
 			settle()
-			d.loadTurns(root, false)
+			tester.Advance(time.Second)
+			if cl.rootReads != 1 || !tester.HasText("Could not read turns") {
+				t.Fatal(cl.rootReads, tester.Texts())
+			}
+			trajectoryClick(t, tester, d.t("retry"))
 			settle()
+			tester.Advance(time.Second)
+			settle()
+			tester.Advance(time.Second)
 			d.openSessionTab(d.workspace, d.workspace.layout, "review")
 			tester.Frame()
 			settle()
 			d.openSessionTab(d.workspace, d.workspace.layout, "root")
 			tester.Frame()
 			settle()
-			if len(root.turnIDs) != 30+tail || root.turnIDs[30] != "31" || cl.rootReads != 2 {
+			if len(root.turnIDs) != 30+tail || root.turnIDs[30] != "31" || cl.rootReads != 3 {
 				t.Fatalf("切回后 %d 条，根页 RPC %d 次", len(root.turnIDs), cl.rootReads)
 			}
-			d.loadTurns(root, true)
-			settle()
-			if len(root.turnIDs) != 30 || cl.rootReads != 3 {
-				t.Fatal("手动刷新未重读首屏")
+			target := root.getReadingTarget()
+			d.handleConversationEvent(d.workspace.server, &runtimeclient.TurnStarted{ConversationID: target.ConversationID, SessionID: target.SessionID, TurnID: "new-turn"})
+			item := &defs.Item{ID: "new-user", TurnID: "new-turn", UpdatedAt: 1786506300000, Kind: defs.ItemMessage, Message: &defs.Message{From: &defs.Address{Kind: defs.IdentityUser}, Content: replaceDraftText(nil, "New turn after numbering")}}
+			root.mergeSavedItems([]runtimeprotocol.LoggedItem{{Ordinal: storage.Ordinal(len(root.items) + 1), Item: item}}, true)
+			root.itemsChanged.Notify()
+			tester.Advance(time.Second)
+			trajectoryClick(t, tester, "New turn after numbering")
+			if !tester.HasText(fmt.Sprintf("Turn %d", 31+tail)) {
+				t.Fatal(tester.Texts())
 			}
 		})
 	}
@@ -812,7 +622,7 @@ func (*paneDetailClient) CloseConversationSession(context.Context, defs.Conversa
 // TestPaneDockFollowsSession 检查点击子页、终端和关闭子页时，详情分别发给子页、子页、根页。
 func TestPaneDockFollowsSession(t *testing.T) {
 	ui.TakeTurn(t)
-	for _, panel := range []string{panelContext, panelTurns, panelRPC} {
+	for _, panel := range []string{panelContext, panelRPC} {
 		t.Run(panel, func(t *testing.T) {
 			d := testDesktop()
 			openIdleConversation(d, "")
@@ -931,6 +741,7 @@ func TestAgentPanelScrollContinuity(t *testing.T) {
 		t.Run(fmt.Sprint(width), func(t *testing.T) {
 			d := testDesktop()
 			openIdleConversation(d, "busy")
+			d.preferences.AgentCreatedOrder = true
 			tab := d.getSelectedSessionTab()
 			for i := range 45 {
 				d.workspace.sessionInfos = append(d.workspace.sessionInfos, runtime.SessionRuntimeInfo{Session: defs.Session{ID: defs.SessionID(fmt.Sprint(i)), ParentSessionID: "root", TaskName: fmt.Sprintf("worker-%02d", i)}})
@@ -1014,5 +825,29 @@ func TestOpenUnknownSessionKeepsLatestSelection(t *testing.T) {
 				t.Fatalf("late reply changed selection or surfaced an error: %s, %+v", got, d.pendingToasts)
 			}
 		})
+	}
+}
+
+// 用量面板把详细配置放在独立页签，刷新不会切页。
+func TestContextUsageTabs(t *testing.T) {
+	ui.TakeTurn(t)
+	d := testDesktop()
+	d.preferences.Language = "en"
+	openIdleConversation(d, "")
+	tab := d.getSelectedSessionTab()
+	tab.contextUsage = &runtime.SessionContextUsage{Window: 32000, ThresholdTokens: 25600, NextRequest: runtime.ContextUsage{Tokens: 10000, Source: runtime.ContextUsageSourceActual}, SystemTokens: 896, ToolTokens: 6100}
+	tab.sessionDetails = &conversation.SessionDetails{Session: defs.Session{AgentName: "fixture-agent"}}
+	view := ui.NewTester(func() { d.applyAppearance(); d.contextPanel(tab) }, 360, 640)
+	defer view.Close()
+	if !view.HasText("31%") || !view.HasText("Tool definitions") || view.HasText("fixture-agent") {
+		t.Fatal(view.Texts())
+	}
+	if err := view.Click(d.t("session.configuration")); err != nil {
+		t.Fatal(err)
+	}
+	tab.contextUsageChanged.Notify()
+	view.Frame()
+	if !view.HasText("fixture-agent") || view.HasText("31%") {
+		t.Fatal(view.Texts())
 	}
 }

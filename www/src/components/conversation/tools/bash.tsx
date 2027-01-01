@@ -9,11 +9,13 @@ import {
   ToolCard,
   ToolMeta,
 } from "@/components/conversation/tool-call-view"
-import type { ToolRendererProps } from "@/lib/item-renderers"
+import { useItemDisclosure, type ToolRendererProps } from "@/lib/item-renderers"
 import {
   getArrayField,
   getNumberField,
   getStringField,
+  getCodeModeToolPreview,
+  normalizeToolName,
   parseCommandResult,
   parseCommandState,
   stripAnsi,
@@ -38,15 +40,22 @@ const stopReasonKeys: Record<string, ParseKeys> = {
   session_closed: "conversation.tool.command.stopReason.sessionClosed",
 }
 
-// bash：详情显示「$ 命令」和带颜色的输出，执行中跟随 item/toolProgress，
+// bash 和 code_exec：详情显示命令或脚本和带颜色的输出，执行中跟随 item/toolProgress，
 // 底部是退出码、停止原因和后台状态。命令非零退出时卡片按失败显示
 export function BashTool(props: ToolRendererProps) {
+  const { t } = useTranslation()
+  const resultOnly = useItemDisclosure()?.resultOnly
   const { call, result, sync } = props
   const progress = useStore(sync.$toolProgress, { keys: [call.call_id] })[
     call.call_id
   ]
   const { value } = props.arguments
-  const command = getStringField(value, "command")
+  const isCodeExec = normalizeToolName(call.name) === "code_exec"
+  const commandField = isCodeExec ? "code" : "command"
+  const command = getStringField(value, commandField)
+  const preview = isCodeExec
+    ? getCodeModeToolPreview(call.arguments, t)
+    : command && getFirstLine(command)
   const commandResult = parseCommandResult(result?.content)
   const output =
     commandResult?.output ??
@@ -54,20 +63,50 @@ export function BashTool(props: ToolRendererProps) {
   return (
     <ToolCard
       {...props}
-      argumentSummary={
-        command && <span className="text-code">{getFirstLine(command)}</span>
-      }
-      displayedArguments={["command"]}
+      argumentSummary={preview && <span className="text-code">{preview}</span>}
+      displayedArguments={[commandField]}
     >
-      <CommandOutput
-        command={command}
-        output={output}
-        viewStateKey={props.viewKey + ":output"}
-      />
+      {command && !resultOnly && (
+        <OutputBlock
+          toolbar={
+            <span className="block truncate">
+              {isCodeExec
+                ? t("conversation.tool.command.script")
+                : t("conversation.tool.command.runCommand")}
+            </span>
+          }
+          copyValue={command}
+          copyLabel={
+            isCodeExec
+              ? t("conversation.tool.command.copyScript")
+              : t("conversation.tool.command.copyCommand")
+          }
+          heightToggleLabels={{
+            expand: t("outputBlock.expandContent"),
+            collapse: t("outputBlock.collapseContent"),
+          }}
+          viewStateKey={props.viewKey + ":command"}
+        >
+          <pre className="w-max min-w-full code-padding text-code-reading">
+            {command}
+          </pre>
+        </OutputBlock>
+      )}
+      {output ? (
+        <CommandOutput
+          title={t("conversation.panel.context.output")}
+          copyLabel={t("conversation.tool.command.copyOutput")}
+          output={output}
+          viewStateKey={props.viewKey + ":output"}
+        />
+      ) : resultOnly && commandResult ? (
+        <p className="text-caption color-muted">{t("trajectory.noOutput")}</p>
+      ) : null}
       {commandResult && (
         <CommandStatus
           result={commandResult}
           cwd={getStringField(value, "cwd")}
+          interrupted={props.state === "interrupted"}
         />
       )}
     </ToolCard>
@@ -76,6 +115,8 @@ export function BashTool(props: ToolRendererProps) {
 
 // read_command_output：详情显示命令编号、这一页输出和命令当时的状态。
 export function ReadCommandOutputTool(props: ToolRendererProps) {
+  const { t } = useTranslation()
+  const resultOnly = useItemDisclosure()?.resultOnly
   const commandResult = parseCommandResult(props.result?.content)
   const commandID = getStringField(props.arguments.value, "command_id")
   return (
@@ -87,11 +128,20 @@ export function ReadCommandOutputTool(props: ToolRendererProps) {
     >
       {commandResult && (
         <>
-          <CommandOutput
-            output={commandResult.output}
-            viewStateKey={props.viewKey + ":output"}
+          {commandResult.output || !resultOnly ? (
+            <CommandOutput
+              output={commandResult.output}
+              viewStateKey={props.viewKey + ":output"}
+            />
+          ) : (
+            <p className="text-caption color-muted">
+              {t("trajectory.noOutput")}
+            </p>
+          )}
+          <CommandStatus
+            result={commandResult}
+            interrupted={props.state === "interrupted"}
           />
-          <CommandStatus result={commandResult} />
         </>
       )}
     </ToolCard>
@@ -142,7 +192,12 @@ export function StopCommandTool(props: ToolRendererProps) {
         commandID && <span className="text-code">{commandID}</span>
       }
     >
-      {commandState && <CommandStatus result={commandState} />}
+      {commandState && (
+        <CommandStatus
+          result={commandState}
+          interrupted={props.state === "interrupted"}
+        />
+      )}
     </ToolCard>
   )
 }
@@ -209,27 +264,25 @@ export function ListCommandsTool(props: ToolRendererProps) {
 
 // 命令输出框：ANSI 颜色按主题显示；收起时限高，贴着底部时跟随新输出，用户往上翻就不再跟随；超出时可展开全部
 function CommandOutput({
-  command,
+  title,
+  copyLabel,
   output,
   viewStateKey,
 }: {
-  // 给出时在第一行显示「$ 命令」
-  command?: string
+  title?: string
+  copyLabel?: string
   output: string
   viewStateKey: string
 }) {
   return (
     <OutputBlock
+      toolbar={title}
       copyValue={stripAnsi(output)}
+      copyLabel={copyLabel}
       followOutput
       viewStateKey={viewStateKey}
     >
       <pre className="w-max min-w-full code-padding text-code-reading">
-        {command !== undefined && (
-          <span className="color-muted">
-            {"$ " + command + (output ? "\n" : "")}
-          </span>
-        )}
         <Ansi useClasses className="ansi-output">
           {output}
         </Ansi>
@@ -242,11 +295,13 @@ function CommandOutput({
 function CommandStatus({
   result,
   cwd,
+  interrupted,
 }: {
   // stop_command 的结果只有状态，没有输出相关的字段
   result: CommandState & Partial<CommandResult>
   // bash 参数里的工作目录
   cwd?: string
+  interrupted: boolean
 }) {
   const { t } = useTranslation()
   return (
@@ -254,24 +309,30 @@ function CommandStatus({
       <ToolMeta
         items={[
           // 已退出的命令由退出码说明结果，不再写「已退出」
-          result.status === "running" ? (
-            <Trans
-              i18nKey="conversation.tool.command.background"
-              values={{ id: result.command_id }}
-              components={{ value: <span className="text-code" /> }}
-            />
-          ) : (
-            result.status !== "exited" && result.status !== "disconnected" && (
-              <KnownValueLabel
-                labelKeys={commandStatusKeys}
-                value={result.status}
+          !interrupted &&
+            (result.status === "running" ? (
+              <Trans
+                i18nKey="conversation.tool.command.background"
+                values={{ id: result.command_id }}
+                components={{ value: <span className="text-code" /> }}
               />
-            )
-          ),
+            ) : (
+              result.status !== "exited" &&
+              result.status !== "disconnected" && (
+                <KnownValueLabel
+                  labelKeys={commandStatusKeys}
+                  value={result.status}
+                />
+              )
+            )),
           result.exit_code !== null && (
             <span
               data-status-tone={
-                result.exit_code === 0 ? "success" : "destructive"
+                interrupted
+                  ? undefined
+                  : result.exit_code === 0
+                    ? "success"
+                    : "destructive"
               }
             >
               {t("conversation.tool.command.exitCode", {
@@ -297,7 +358,13 @@ function CommandStatus({
         ]}
       />
       {result.error && (
-        <p className="text-reading wrap-anywhere whitespace-pre-wrap color-destructive">
+        <p
+          className={
+            interrupted
+              ? "text-reading wrap-anywhere whitespace-pre-wrap color-muted"
+              : "text-reading wrap-anywhere whitespace-pre-wrap color-destructive"
+          }
+        >
           {result.error}
         </p>
       )}

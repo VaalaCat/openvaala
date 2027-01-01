@@ -151,6 +151,10 @@ So within one turn, the agent can read a file on `local`, run the tests on `buil
 
 Subagents share the conversation's executors. To keep a conversation on one machine, make only that executor available.
 
+## Copy files between Executors
+
+Agents can use `copy_file` to copy one file from `source_executor` to `executor` (the destination), for example from `local:dist/setup.exe` to `buildbox:incoming/setup.exe`. It supports local, SSH, and envd with file access. Source and destination paths follow `read_file` and `write_file` rules respectively. Existing files are not overwritten by default. Archive directories first; interrupt the turn to cancel. File content is not sent to the model. See also [`openvaala cp`](../reference/cli.md#cp).
+
 ## What is and isn't restricted
 
 OpenVaala does not ask for approval before running a tool. Plan your setup accordingly:

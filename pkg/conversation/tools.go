@@ -28,6 +28,7 @@ func newCollaborationTool[P any](
 	collaborate func(ctx context.Context, callItem *defs.Item, param *P) *executor.ToolExecutionResult,
 ) (executor.Tool, error) {
 	// 1. 创建解析参数的 BaseTool，保存协作方法。
+	opt.CodeModeUsage = defs.CodeModeDisabled
 	base, err := executor.NewBaseTool[P](opt)
 	if err != nil {
 		return nil, err
@@ -263,7 +264,7 @@ func (c *conversationImpl) GetCollaborationTools(ctx context.Context, id defs.Se
 	if err != nil {
 		return nil, err
 	}
-	sessionTools, err := tools.NewSessionCommandTools(config.environments, instance.(sessionTerminalManager).GetTerminalManager())
+	sessionTools, err := tools.NewSessionTools(config.environments, instance.(sessionTerminalManager).GetTerminalManager())
 	if err != nil {
 		return nil, err
 	}

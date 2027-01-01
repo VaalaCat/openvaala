@@ -153,10 +153,11 @@ func newModelToolDefinitions(serverID string, tools []ConnectionTool) []*defs.To
 	definitions := make([]*defs.ToolDefinition, 0, len(tools))
 	for _, tool := range tools {
 		definitions = append(definitions, &defs.ToolDefinition{
-			Name:        tool.Name,
-			Description: tool.Description,
-			InputSchema: tool.InputSchema,
-			MCPServerID: serverID,
+			Name:          tool.Name,
+			Description:   tool.Description,
+			InputSchema:   tool.InputSchema,
+			MCPServerID:   serverID,
+			CodeModeUsage: defs.CodeModeOnly,
 		})
 	}
 	return definitions

@@ -302,10 +302,11 @@ func (definition *ToolDefinition) Clone() *ToolDefinition {
 		return nil
 	}
 	return &ToolDefinition{
-		Name:        definition.Name,
-		Description: definition.Description,
-		InputSchema: slices.Clone(definition.InputSchema),
-		MCPServerID: definition.MCPServerID,
+		Name:          definition.Name,
+		Description:   definition.Description,
+		InputSchema:   slices.Clone(definition.InputSchema),
+		MCPServerID:   definition.MCPServerID,
+		CodeModeUsage: definition.CodeModeUsage,
 	}
 }
 
@@ -767,6 +768,9 @@ func (definition *AgentConfig) Clone() *AgentConfig {
 	}
 	if definition.MaxSteps != nil {
 		clone.MaxSteps = new(*definition.MaxSteps)
+	}
+	if definition.CodeMode != nil {
+		clone.CodeMode = new(*definition.CodeMode)
 	}
 	return clone
 }

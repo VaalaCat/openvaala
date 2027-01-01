@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -700,7 +701,7 @@ func TestTerminalTabSurvivesConversationSwitch(t *testing.T) {
 			window := &testUpdateWindow{Window: &mygo.Window{}, updates: make(chan func(), 10)}
 			d.window = window
 			serverA, workspaceA := d.serverConnection, d.workspace
-			d.openTerminal(workspaceA, workspaceA.selectedPane)
+			d.openTerminal(workspaceA, workspaceA.selectedPane, "local")
 			terminal := d.getSelectedTerminal()
 			screen := terminal.state
 			d.tasks.Wait()
@@ -793,14 +794,14 @@ func TestOpenTerminalRequest(t *testing.T) {
 		wantExecutor, wantDirectory string
 	}{
 		{"no conversation", "", "", ""},
-		{"conversation location", "conversation", "ssh-a", "/srv/app"},
+		{"saved directory on selected machine", "conversation", "ssh-a", "/srv/app"},
+		{"no saved directory on selected machine", "conversation", "ssh-b", ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, client := newTerminalTestDesktop(t)
 			d.workspace.record.ID = tt.conversationID
-			d.workspace.record.ExecutorSettings = defs.ExecutorSettings{DefaultExecutorID: "ssh-a", WorkspaceDirectories: map[string]string{"ssh-a": "/srv/app"}}
-			d.executors = append(d.executors, conversation.ExecutorDetails{ID: "ssh-a", Capabilities: []defs.ExecutorCapability{defs.ExecutorCapabilityTerminal}})
-			d.openTerminal(d.workspace, d.workspace.selectedPane)
+			d.workspace.record.ExecutorSettings = defs.ExecutorSettings{DefaultExecutorID: "local", WorkspaceDirectories: map[string]string{"local": "/home/me", "ssh-a": "/srv/app"}}
+			d.openTerminal(d.workspace, d.workspace.selectedPane, cmp.Or(tt.wantExecutor, "local"))
 			d.tasks.Wait()
 			if tt.conversationID == "" {
 				if len(client.opened) != 0 || d.getSelectedTerminal() != nil {

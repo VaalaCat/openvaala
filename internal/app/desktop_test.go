@@ -309,7 +309,7 @@ func TestDesktopChromeControls(t *testing.T) {
 				t.Fatalf("sidebar did not toggle: %v", err)
 			}
 			for _, panel := range []struct{ id, label string }{
-				{panelAgent, "Agent"}, {panelContext, d.t("context")}, {panelTurns, "Turn"},
+				{panelAgent, "Agent"}, {panelContext, d.t("context")},
 				{panelRPC, "RPC"}, {panelFiles, d.t("files.title")}, {panelDebug, d.t("debug")},
 			} {
 				bounds, ok := tester.Find(panel.label)
@@ -561,7 +561,14 @@ func TestTouchTabSheet(t *testing.T) {
 		if _, ok := d.workspace.selectedPane.getSelectedTab().(*browserTab); !ok {
 			t.Fatal("没有打开浏览器")
 		}
-		click(d.t("mobile.tabs"))
+		// 浏览器还没接入时，也可直接从数字按钮切回对话。
+		click(d.t("browser.tabs"))
+		if !tt.HasExactText("工作区") || !tt.HasExactText(d.t("terminal")) {
+			t.Fatal("浏览器抽屉没有保留工作区入口", tt.Texts())
+		}
+		if newPage, ok := tt.AccessByRole(ui.RoleButton, d.t("browser.newTab")); !ok || !newPage.Disabled {
+			t.Fatal("浏览器未接入时不应能新建网页", tt.Texts())
+		}
 		click("Project notes")
 		if _, ok := d.workspace.selectedPane.getSelectedTab().(*sessionTab); !ok {
 			t.Fatal("未切回对话")

@@ -46,7 +46,7 @@
 .workspace-layout .flexlayout__tab_button_content {
   @apply text-ui;
 }
-.workspace-layout .flexlayout__layout * {
+.workspace-layout .flexlayout__layout :where(:not(.trajectory-dot)) {
   border-radius: 0;
 }
 
@@ -95,48 +95,12 @@
   display: none;
 }
 
-/* 标签保留标题和关闭按钮的位置；整排溢出时横向滚动。 */
-.workspace-layout .flexlayout__tab_button {
-  max-width: min(16rem, 100cqw);
-  padding: 0 4px 0 12px;
-  flex: none;
-}
-/* 不能关闭的标签（主对话）没有关闭按钮，左右内边距对称 */
+/* 主对话没有关闭按钮，左右内边距对称。 */
 .workspace-layout .flexlayout__tab_button:has([data-tab-closable="false"]) {
   padding-right: 12px;
 }
 .workspace-layout .flexlayout__tab_button_content {
-  flex: 1 1 auto;
-  align-self: stretch;
-  min-width: 0;
   display: block;
-}
-
-/* 关闭按钮只在选中、悬停或键盘聚焦时出现，其余时候透明 */
-.workspace-layout .flexlayout__tab_button_trailing {
-  visibility: visible;
-  opacity: 0;
-  margin: 0;
-  width: 24px;
-  height: 24px;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  color: inherit;
-}
-.workspace-layout
-  .flexlayout__tab_button[aria-selected="true"]
-  .flexlayout__tab_button_trailing,
-.workspace-layout
-  .flexlayout__tab_button:hover
-  .flexlayout__tab_button_trailing,
-.workspace-layout
-  .flexlayout__tab_button:focus-visible
-  .flexlayout__tab_button_trailing {
-  opacity: 1;
-}
-.workspace-layout .flexlayout__tab_button_trailing:hover {
-  background: color-mix(in oklch, currentColor 14%, transparent);
 }
 
 .workspace-layout .flexlayout__tab_button_trailing:has(.file-dirty-dot) {

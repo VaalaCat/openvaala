@@ -17,6 +17,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"math"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 )
@@ -162,6 +163,7 @@ func (d *Desktop) openSidebarConversation(server *serverConnection, conv defs.Co
 		d.dialogsChanged.Notify()
 		return
 	}
+	d.closeSidebarDrawer()
 	d.navigate("")
 	if d.opening == nil && d.workspace.server == server && d.workspace.record.ID == conv.ID {
 		d.openSessionTab(d.workspace, d.workspace.selectedPane, d.workspace.record.RootSessionID)
@@ -561,7 +563,6 @@ func (tab *sessionTab) resetHistoryPage() {
 	tab.contextLoading = false
 	tab.sessionDetailsLoading = false
 	tab.turnsLoading = false
-	tab.turnList = nil
 	tab.contextUsage = nil
 	tab.sessionDetails = nil
 	tab.turnIDs = nil
@@ -569,10 +570,10 @@ func (tab *sessionTab) resetHistoryPage() {
 	tab.turnRecordsError, tab.turnListError, tab.contextUsageError, tab.sessionDetailsError = nil, nil, nil, nil
 	tab.readErrorsChanged.Notify()
 	tab.inspectedItem = ""
-	tab.inspectedTurn = ""
-	tab.inspectedJSONTab, tab.contextJSONTab = 0, 0
+	tab.inspectedJSONTab, tab.contextPage = 0, contextUsagePage
+	tab.inspectionChanged.Notify()
 	tab.messageList = nil
-	tab.messageMenuItem, tab.turnJumpRequested = viewItem{}, ""
+	tab.messageMenuItem = viewItem{}
 }
 
 // handleReadingFailed 将打开请求或订阅返回的错误保留在当前聊天区，直到用户重新打开。
@@ -651,6 +652,7 @@ func (d *Desktop) showOpeningPage(opening *conversationOpening) {
 	}
 	opening.tab.mergeSavedItems(page.history.Items, false)
 	opening.tab.displayedHistory = nil
+	opening.tab.rebuildTrajectory()
 	opening.tab.historyPageSeams = nil
 	defer opening.tab.itemsChanged.Notify()
 	defer opening.tab.optionsChanged.Notify()
@@ -745,6 +747,7 @@ func (d *Desktop) handleHistoryPage(tab *sessionTab, target readingTarget, page 
 		previousFirstItemID = tab.items[0].Item.ID
 	}
 	tab.mergeSavedItems(page.Items, false)
+	tab.rebuildTrajectory()
 	if previousFirstItemID != "" && tab.items[0].Item.ID != previousFirstItemID {
 		if tab.historyPageSeams == nil {
 			tab.historyPageSeams = make(map[defs.ItemID]bool)
@@ -757,6 +760,24 @@ func (d *Desktop) handleHistoryPage(tab *sessionTab, target readingTarget, page 
 
 // mergeSavedItems 将保存记录与实时条目按 Item 身份合并。
 func (tab *sessionTab) mergeSavedItems(items []runtimeprotocol.LoggedItem, realtime bool) {
+	if realtime && len(items) == 1 && items[0].Item != nil && items[0].Ordinal != 0 {
+		logged := items[0]
+		saved := sort.Search(len(tab.items), func(i int) bool { return tab.items[i].Ordinal == 0 })
+		if saved == 0 || tab.items[saved-1].Ordinal < logged.Ordinal {
+			view := viewItem{Item: logged.Item.Clone(), Ordinal: logged.Ordinal}
+			for i := saved; i < len(tab.items); i++ {
+				draft := tab.items[i]
+				if draft.Item.ID == logged.Item.ID || logged.Item.HookRun != nil && draft.Item.HookRun != nil && draft.Item.HookRun.ID == logged.Item.HookRun.ID {
+					view.reasoningDuration = draft.reasoningDuration
+					tab.items = slices.Delete(tab.items, i, i+1)
+					break
+				}
+			}
+			tab.items = slices.Insert(tab.items, saved, view)
+			tab.refreshTrajectoryTail(saved)
+			return
+		}
+	}
 	// 1. 保存事实覆盖生成内容，同一 ordinal 或 ID 不重复。
 	for _, logged := range items {
 		if logged.Item == nil {
@@ -802,6 +823,9 @@ func (tab *sessionTab) mergeSavedItems(items []runtimeprotocol.LoggedItem, realt
 		}
 		return 0
 	})
+	if realtime {
+		tab.rebuildTrajectory()
+	}
 }
 
 // mergeStreamingItem 保留真实 Item 身份与生成位置。
@@ -835,8 +859,9 @@ func (tab *sessionTab) mergeStreamingItem(item *defs.Item, index int) {
 func (tab *sessionTab) applyItemChange(event *runtimeclient.ItemChanged) {
 	// 1. 完整事件替换原条目，增量只修改对应 Turn 和位置。
 	if event.Item != nil {
+		oldLen := len(tab.items)
 		tab.mergeStreamingItem(event.Item, event.ItemIndex)
-		for i := range tab.items {
+		for i := len(tab.items) - 1; i >= 0 && tab.items[i].Ordinal == 0; i-- {
 			v := &tab.items[i]
 			if v.Item.ID != event.Item.ID {
 				continue
@@ -853,21 +878,38 @@ func (tab *sessionTab) applyItemChange(event *runtimeclient.ItemChanged) {
 				}
 				v.reasoningStarted = time.Time{}
 			}
+			if tr := tab.trajectory; tr != nil && tab.displayedHistory == nil {
+				if i == oldLen && v.Item.ToolResult == nil {
+					tr.appendItems(tab.items[i:], i)
+				} else {
+					tab.refreshTrajectoryTail(i)
+				}
+			}
 			break
 		}
 		return
 	}
 	if event.Type == agent.AgentEventItemInterrupted {
-		tab.items = slices.DeleteFunc(tab.items, func(view viewItem) bool {
-			return view.Ordinal == 0 && view.Item.TurnID == event.TurnID && view.ItemIndex == event.ItemIndex
-		})
+		for i := len(tab.items) - 1; i >= 0 && tab.items[i].Ordinal == 0; i-- {
+			if v := tab.items[i]; v.Item.TurnID == event.TurnID && v.ItemIndex == event.ItemIndex {
+				tab.items = slices.Delete(tab.items, i, i+1)
+				// 删除后尾项可能属于另一轮，重建时从被删除那轮开始。
+				if tr := tab.trajectory; tr != nil && tab.displayedHistory == nil {
+					if turn := tr.turns[v.Item.TurnID]; turn != nil {
+						tab.refreshTrajectoryTurn(turn)
+					}
+				}
+				break
+			}
+		}
 		return
 	}
-	for i := range tab.items {
+	for i := len(tab.items) - 1; i >= 0 && tab.items[i].Ordinal == 0; i-- {
 		view := &tab.items[i]
-		if view.Ordinal == 0 && view.Item.TurnID == event.TurnID && view.ItemIndex == event.ItemIndex {
+		if view.Item.TurnID == event.TurnID && view.ItemIndex == event.ItemIndex {
 			if event.Delta != nil {
 				agent.ApplyItemDelta(view.Item, event.Delta)
+				tab.updateTrajectoryItem(*view)
 				if view.toolArgumentsChanged != nil {
 					view.toolArgumentsChanged.Notify()
 				} else {
@@ -1030,7 +1072,8 @@ func (d *Desktop) sessionTabView(tab *sessionTab) {
 	// 1. 阅读区占用输入框以上的剩余空间，包括没有正文可画的错误状态。
 	var body ui.Element
 	reading := func(composerInset func() float32) {
-		body = ui.Column().Key("session-body").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+		body = ui.Column().Key("session-body").Style(s.Grow(1), s.MinHeight(0))
+		body.Children(func() {
 			if tab.workspace.record.ID != "" {
 				type openingBody struct {
 					opening *conversationOpening
@@ -1044,13 +1087,24 @@ func (d *Desktop) sessionTabView(tab *sessionTab) {
 					return openingBody{}
 				}, func(state openingBody) {
 					if state.opening != nil {
-						d.conversationOpeningView(state.opening)
+						opening := ui.Column().Style(s.Grow(1), s.MinHeight(0))
+						d.preferences.Workspace.TrackSideSheetSwipe(opening)
+						opening.Children(func() { d.conversationOpeningView(state.opening) })
 						return
 					}
-					d.itemsView(tab, composerInset)
+					ui.DynamicOn(tab.trajectoryMode.Get, func(trajectory bool) {
+						if trajectory {
+							d.trajectoryView(tab, composerInset)
+							return
+						}
+						messages := ui.Column().Style(s.Grow(1), s.MinHeight(0))
+						d.preferences.Workspace.TrackSideSheetSwipe(messages)
+						messages.Children(func() { d.itemsView(tab, composerInset) })
+					})
 				})
 				return
 			}
+			d.preferences.Workspace.TrackSideSheetSwipe(body)
 			ui.DynamicOn(func() string {
 				d.navigationChanged.Get()
 				d.connectionChanged.Get()
@@ -1064,6 +1118,9 @@ func (d *Desktop) sessionTabView(tab *sessionTab) {
 			})
 		})
 	}
+	// 抽屉挂在会话而非轨迹分支，返回时仍能带原内容滑出。
+	kit.TrajectoryDetailsDrawer(&tab.trajectoryReading.detailsOpen, func() float32 { return body.Size().Get().Width }, d.t("trajectory.title"), func() { d.trajectoryDetails(tab) })
+
 	// 2. 子会话只提供会话设置，不创建主会话的输入草稿。
 	if !d.isReadingChildSession(tab) {
 		kit.ConversationStage(reading, func(availableHeight func() float32) { d.composerView(tab, availableHeight) })

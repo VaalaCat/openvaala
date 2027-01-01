@@ -17,7 +17,58 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/executor/tools"
 	"github.com/VaalaCat/openvaala/pkg/terminal"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
+	"github.com/stretchr/testify/require"
 )
+
+func TestCodeExecCommandTools(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		tool string
+		args map[string]any
+		out  string
+	}{
+		{"literal script", "code_exec", map[string]any{"code": "const value = `单引号 ' 和 $(printf changed)`;\nreturn value"}, "单引号 ' 和 $(printf changed)\n"},
+		{"output pagination", "code_exec", map[string]any{"code": `return "a".repeat(200*1024)`}, strings.Repeat("a", 200*1024) + "\n"},
+		{"local has no script commands", "bash", map[string]any{"executor": "local", "command": "if command -v tools >/dev/null; then echo registered; else echo absent; fi"}, "absent\n"},
+		{"virtual bash uses script commands", "bash", map[string]any{"executor": "openvaala", "command": `js-exec 'return (await tools.search("bash")).some(tool => tool.name === "bash")'`}, "true\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			manager := startTerminalManager(t, nil)
+			virtualWorkspace, err := workspace.NewVirtualWorkspace(workspace.NewVirtualWorkspaceOpt("", nil))
+			require.NoError(t, err)
+			local := newCommandEnvironment(t, "local", newTestWorkspace(t, t.TempDir()))
+			virtual := newCommandEnvironment(t, "openvaala", virtualWorkspace)
+			environments := []executor.ExecutionEnvironment{local, virtual}
+			environmentsManager := executor.NewExecutionEnvironmentsManager()
+			_, err = environmentsManager.SetStatic("local", environments)
+			require.NoError(t, err)
+			opt := executor.NewToolExecutorOpt(environmentsManager)
+			opt.SessionTools, err = tools.NewSessionTools(environments, manager)
+			require.NoError(t, err)
+			opt.CodeModeEnabled = true
+			toolExecutor, err := executor.NewToolExecutor(opt)
+			require.NoError(t, err)
+			fixture := &commandToolsHarness{toolExecutor: toolExecutor}
+			result, page := fixture.call(t, tt.tool, tt.args)
+			require.Nil(t, result.Error)
+			require.Equal(t, "exited", page.Status)
+			require.Equal(t, new(0), page.ExitCode)
+			require.Equal(t, tt.name == "output pagination", page.HasMore)
+			var output strings.Builder
+			output.WriteString(page.Output)
+			for page.HasMore {
+				result, page = fixture.call(t, "read_command_output", map[string]any{
+					"executor":   "openvaala",
+					"command_id": page.CommandID,
+					"cursor":     page.NextCursor,
+				})
+				require.Nil(t, result.Error)
+				output.WriteString(page.Output)
+			}
+			require.Equal(t, tt.out, output.String())
+		})
+	}
+}
 
 // TestCommandTools 验证命令启动、进度、续读、输入、停止和列举。
 func TestCommandTools(t *testing.T) {

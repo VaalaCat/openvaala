@@ -22,7 +22,7 @@ func TestCommandList(t *testing.T) {
 		want    []string
 		missing []string
 	}{
-		{"fixed", func(d *Desktop) {}, []string{commandNewConversation, commandSearch, commandSettings, commandToggleSidebar, commandToggleRightDock, "panel.agent", "panel.context", "panel.turns", "panel.rpc", "panel.debug"}, []string{commandCompactContext, commandStop}},
+		{"fixed", func(d *Desktop) {}, []string{commandNewConversation, commandSearch, commandSettings, commandToggleSidebar, commandToggleRightDock, "panel.agent", "panel.context", "panel.rpc", "panel.debug"}, []string{commandCompactContext, commandStop, "panel.turns"}},
 		{"idle conversation", func(d *Desktop) { openIdleConversation(d, "") }, []string{commandCompactContext}, []string{commandStop}},
 		{"running turn", func(d *Desktop) { openIdleConversation(d, "turn") }, []string{commandStop}, []string{commandCompactContext}},
 		{"running child", func(d *Desktop) {
@@ -277,6 +277,62 @@ func TestRunConversationCommands(t *testing.T) {
 	d.openConversation("other", "root-other")
 	if d.previousConversation.ID != "conversation" {
 		t.Fatalf("previous = %q", d.previousConversation.ID)
+	}
+}
+
+// TestTerminalCommandExecutorChoice 检查自动开终端的命令不会静默换到其他机器。
+func TestTerminalCommandExecutorChoice(t *testing.T) {
+	for _, tc := range []struct {
+		name, preferred, want string
+		candidates            []string
+		wantNotice            bool
+	}{
+		{name: "default", preferred: "work", candidates: []string{"other", "work"}, want: "work"},
+		{name: "only available", preferred: "work", candidates: []string{"other"}, want: "other"},
+		{name: "default unavailable", preferred: "work", candidates: []string{"other", "remote"}, wantNotice: true},
+		{name: "none", preferred: "work"},
+	} {
+		for _, action := range []struct {
+			name, command string
+			direction     kit.SplitDirection
+		}{
+			{name: "focus", command: commandTerminal},
+			{name: "new", command: commandNewTerminal},
+			{name: "split right", command: commandSplitRight, direction: kit.SplitRow},
+			{name: "split down", direction: kit.SplitColumn},
+		} {
+			t.Run(action.name+"/"+tc.name, func(t *testing.T) {
+				d := testDesktop()
+				t.Cleanup(d.closeTerminalStates)
+				openIdleConversation(d, "")
+				w := d.workspace
+				pane := w.selectedPane
+				w.record.ExecutorSettings.DefaultExecutorID = tc.preferred
+				d.executors = []conversation.ExecutorDetails{{ID: tc.preferred}}
+				for _, id := range tc.candidates {
+					d.executors = append(d.executors, conversation.ExecutorDetails{ID: id, Capabilities: []defs.ExecutorCapability{defs.ExecutorCapabilityTerminal}})
+				}
+				if action.command == "" {
+					d.splitSelectedTab(w, pane, action.direction)
+				} else {
+					d.runCommand(action.command)
+				}
+				if tc.want == "" {
+					if w.layout != pane || w.selectedPane != pane || len(pane.tabs) != 1 {
+						t.Fatal("不应打开终端或改变分栏")
+					}
+				} else if terminal := d.getSelectedTerminal(); terminal == nil || terminal.executorID != tc.want || w.layout.direction != action.direction {
+					t.Fatalf("执行器应为 %q，分栏方向应为 %v；实际终端=%+v，分栏方向=%v", tc.want, action.direction, terminal, w.layout.direction)
+				}
+				if tc.wantNotice {
+					if len(d.pendingToasts) != 1 || d.pendingToasts[0].Description != d.t("terminal.choose.executor") {
+						t.Fatalf("应提示手动选机：%+v", d.pendingToasts)
+					}
+				} else if len(d.pendingToasts) != 0 {
+					t.Fatalf("不应提示：%+v", d.pendingToasts)
+				}
+			})
+		}
 	}
 }
 

@@ -319,7 +319,7 @@ test("the paused conversation LRU evicts only the least recently visited ordinar
     {
       name: "running terminal",
       async arrange(workspace: TabWorkspace) {
-        await workspace.openTerminal()
+        await workspace.openTerminal("local")
       },
     },
     {
@@ -385,7 +385,7 @@ test("leaving keeps a workspace with a terminal", async () => {
     {
       name: "terminal",
       kind: "terminal",
-      arrange: (workspace: TabWorkspace) => workspace.openTerminal(),
+      arrange: (workspace: TabWorkspace) => workspace.openTerminal("local"),
     },
     {
       name: "side conversation",
@@ -448,7 +448,7 @@ test("stopping a connection releases its browser workspaces without closing serv
       const workspace = workspaces.open("c1")
       workspace.openSubAgent("sub-1")
       const sideTabID = await workspace.openSideConversation("问题")
-      const terminalTabID = await workspace.openTerminal()
+      const terminalTabID = await workspace.openTerminal("local")
       if (nextConversationID) workspaces.open(nextConversationID)
       await settle()
       const terminal = workspace.getTerminalSession(terminalTabID)!.terminal
@@ -502,7 +502,7 @@ test("a new instance restores the saved layout of the opened conversation", asyn
   const { workspaces, storage } = createWorkspaces()
   const first = workspaces.open("c1")
   first.openSubAgent("s1")
-  await first.openTerminal()
+  await first.openTerminal("local")
   // 保存的内容按对话 ID 分开，每条有布局、标签页和最近使用时间。
   const saved = readSaved(storage)
   assert.deepEqual(Object.keys(saved.conversations), ["c1"])
@@ -524,7 +524,7 @@ test("a new instance restores the saved layout of the opened conversation", asyn
 test("saved terminal id survives reload", async () => {
   const { workspaces, storage } = createWorkspaces()
   const first = workspaces.open("c1")
-  const tabID = await first.openTerminal()
+  const tabID = await first.openTerminal("local")
   await settle()
   // 终端打开成功后，终端 ID 随布局一起保存。
   assert.deepEqual(readSaved(storage).conversations.c1.tabs[tabID], {
@@ -740,7 +740,7 @@ test("forget releases and deletes", async () => {
       name: "a workspace kept in the background",
       arrange: async (workspaces: ConversationWorkspaces) => {
         const workspace = workspaces.open("c1")
-        await workspace.openTerminal()
+        await workspace.openTerminal("local")
         await settle()
         workspaces.open("c2")
         return { released: true, closedTerminals: 1 }
@@ -850,7 +850,7 @@ test("a disabled localStorage still gives a working workspace", () => {
 test("separate servers use separate keys", async () => {
   const storage = createMemoryStorage()
   const { workspaces: a } = createWorkspaces(storage, new FakeConnection(), "a")
-  await a.open("c1").openTerminal()
+  await a.open("c1").openTerminal("local")
   assert.equal(getWorkspaceStorageKey("a"), "openvaala.workspace.a")
   assert.equal(storage.getItem(getWorkspaceStorageKey("b")), null)
   // 另一个 serve 上同一个对话 ID 不会读到这份布局。

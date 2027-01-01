@@ -27,11 +27,13 @@ import (
 	"github.com/VaalaCat/mygo"
 	kit "github.com/VaalaCat/mygo-kit"
 	s "github.com/VaalaCat/mygo/style"
+	"github.com/VaalaCat/mygo/transfer"
 	"github.com/VaalaCat/mygo/ui"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
+	"github.com/VaalaCat/openvaala/pkg/telemetry"
 )
 
 const remoteDesktopTileSize = 256
@@ -57,52 +59,69 @@ type remoteDesktopTab struct {
 	streamMode               session.VisualMode
 	streamCodec              media.Codec
 
-	screen                                 image.Rectangle
-	tiles                                  []*ui.Bitmap
-	previewTiles                           map[image.Rectangle]*ui.Bitmap
-	canvas                                 *ui.Canvas
-	canvasDirty                            bool
-	canvasSequence, displayedSequence      uint64
-	view                                   ui.Element
-	cursor                                 *ui.Bitmap
-	cursorHardToSee                        bool
-	cursorShapeID                          uint64
-	cursorHotspot                          image.Point
-	pointer                                *image.Point
-	separateCursor                         bool
-	canResize                              ui.Signal[bool]
-	displays                               ui.Signal[[]desktop.Display]
-	displayModes                           ui.Signal[[]desktop.DisplayMode]
-	displayID                              ui.Signal[string]
-	inputNotice                            ui.Signal[string]
-	hostVersionMismatch                    ui.Signal[*runtimeprotocol.DesktopHostVersionMismatchParams]
-	hostVersionNoticeDismissed             bool
-	canSetOutputSize, canSetPictureLatency bool
-	canSetColorDepth                       bool
-	colorDepth                             frame.ColorDepth
-	remotePictureSize                      image.Point
-	lastOutputSize                         remoteDesktopOutputSize
-	outputSizeTimer                        func()
-	viewContext                            *ui.Context
-	viewScale                              float32
-	outputViewSize                         ui.Size
-	outputTouches                          map[uint64]struct{}
-	outputMouseDown                        bool
+	screen                                  image.Rectangle
+	tiles                                   []*ui.Bitmap
+	previewTiles                            map[image.Rectangle]*ui.Bitmap
+	canvas                                  *ui.Canvas
+	canvasDirty                             bool
+	canvasSequence, displayedSequence       uint64
+	canvasDeliveryID                        uint32
+	canvasSession                           *session.Client
+	firstDesktopDraw                        func()
+	canPauseVisual, awaitingVisualResume    bool
+	visualPauseRequest                      uint64
+	canvasResumeID, drawnResumeID, resumeID uint32
+	pausedUntil                             *time.Timer
+	visualResumeTimer                       *time.Timer
+	view                                    ui.Element
+	cursor                                  *ui.Bitmap
+	cursorHardToSee                         bool
+	cursorShapeID                           uint64
+	cursorHotspot                           image.Point
+	pointer                                 *image.Point
+	separateCursor                          bool
+	canResize                               ui.Signal[bool]
+	displays                                ui.Signal[[]desktop.Display]
+	displayModes                            ui.Signal[[]desktop.DisplayMode]
+	displayID                               ui.Signal[string]
+	noticeTimes                             map[string]time.Time
+	remoteIMEWarned                         bool
+	hostVersionMismatch                     ui.Signal[*runtimeprotocol.DesktopHostVersionMismatchParams]
+	hostVersionNoticeHeight                 ui.Signal[float32]
+	hostVersionNoticeDismissed              bool
+	canSetOutputSize, canSetPictureLatency  bool
+	canSetColorDepth                        bool
+	colorDepth                              frame.ColorDepth
+	remotePictureSize                       image.Point
+	lastOutputSize                          remoteDesktopOutputSize
+	outputSizeTimer                         func()
+	viewContext                             *ui.Context
+	viewScale                               float32
+	outputViewSize                          ui.Size
+	outputTouches                           map[uint64]struct{}
+	outputMouseDown                         bool
 
-	sendQueue     *remoteDesktopInputQueue
-	cancelSession context.CancelFunc
-	readOnly      ui.Signal[bool]
-	focused       bool
-	clipboard     ui.Clipboard
-	heldKeys      map[ui.KeyCode]string
-	mouse         remoteDesktopInput
-	wheel         ui.Point
-	pendingMove   remoteDesktopInput
-	cancelMove    func()
-	localPointer  *ui.Point
-	preedit       string
-	selection     ui.TextInputRange
-	caret         ui.Point
+	sendQueue       *remoteDesktopInputQueue
+	cancelSession   context.CancelFunc
+	readOnly        ui.Signal[bool]
+	focused         bool
+	clipboard       ui.Clipboard
+	heldKeys        map[ui.KeyCode]remoteDesktopKey
+	remoteIME       ui.Signal[bool]
+	canPhysicalKeys bool
+	reverseScroll   ui.Signal[bool]
+	mobileKeyboard  bool
+	mouse           remoteDesktopInput
+	wheel           ui.Point
+	scrollUnits     desktop.ScrollUnit
+	scrollFrame     desktop.Event
+	cancelScrollEnd func()
+	pendingMove     remoteDesktopInput
+	cancelMove      func()
+	localPointer    *ui.Point
+	preedit         string
+	selection       ui.TextInputRange
+	caret           ui.Point
 
 	viewSize                ui.Size
 	zoom                    float32
@@ -127,7 +146,7 @@ func (*remoteDesktopTab) isDesktopTab() {}
 
 // newRemoteDesktopTab 创建默认只读的执行器桌面标签。
 func newRemoteDesktopTab(w *desktopConversation, executorID string) *remoteDesktopTab {
-	tab := &remoteDesktopTab{workspace: w, executorID: executorID}
+	tab := &remoteDesktopTab{workspace: w, executorID: executorID, mobileKeyboard: isMobilePlatform()}
 	tab.readOnly.Set(true)
 	return tab
 }
@@ -152,15 +171,41 @@ func (w *desktopConversation) openRemoteDesktop(pane *desktopPane, executorID st
 // syncRemoteDesktopVisibility 按窗口、工作区、连接和分栏选择更新桌面接入。
 func (d *Desktop) syncRemoteDesktopVisibility() {
 	// 1. 隐藏不再显示的工作区里的桌面。
+	if paused := d.pausedRemoteDesktop; paused != nil && !d.canRetainRemoteDesktop(paused) {
+		d.hideRemoteDesktop(paused)
+	}
 	w := d.workspace
-	if d.windowHidden || d.page != "" || d.getVisibleConversationOpening() != nil || w == nil || w.server != d.serverConnection || w.server == nil || w.server.connectionState != runtimeclient.ConnectionConnected || w.server.clientStopped || w.server.client == nil {
+	if d.windowHidden || d.screenLocked || d.page != "" || d.getVisibleConversationOpening() != nil || w == nil || w.server != d.serverConnection || w.server == nil || w.server.connectionState != runtimeclient.ConnectionConnected || w.server.clientStopped || w.server.client == nil {
 		w = nil
+	}
+	// 2. 切回已保留的桌面时，先取出它，再处理这次离开的桌面。
+	if tab := d.pausedRemoteDesktop; tab != nil && tab.workspace == w {
+		for pane := range w.layout.leaves {
+			if i := pane.selectedTabIndex; i >= 0 && i < len(pane.tabs) && pane.tabs[i] == tab {
+				d.pausedRemoteDesktop = nil
+				tab.pausedUntil.Stop()
+				tab.pausedUntil = nil
+				tab.visible = true
+				tab.visualPauseRequest++
+				generation, request := tab.generation, tab.visualPauseRequest
+				tab.visualResumeTimer = time.AfterFunc(10*time.Second, func() {
+					d.window.Update(func() {
+						if tab.generation == generation && tab.visualPauseRequest == request && tab.awaitingVisualResume {
+							d.reconnectRemoteDesktopAfterVisualPause(tab)
+						}
+					})
+				})
+				tab.sendQueue.enqueue(remoteDesktopInput{Kind: "visualPause", VisualPauseRequest: tab.visualPauseRequest})
+				tab.view.Repaint()
+				break
+			}
+		}
 	}
 	if old := d.remoteDesktopWorkspace; old != nil && old != w {
 		for pane := range old.layout.leaves {
 			for _, item := range pane.tabs {
 				if tab, ok := item.(*remoteDesktopTab); ok && tab.visible {
-					d.hideRemoteDesktop(tab)
+					d.leaveRemoteDesktop(tab)
 				}
 			}
 		}
@@ -169,7 +214,7 @@ func (d *Desktop) syncRemoteDesktopVisibility() {
 	if w == nil {
 		return
 	}
-	// 2. 只保持各分栏选中的桌面接入。
+	// 3. 为各分栏选中的桌面建立接入。
 	for pane := range w.layout.leaves {
 		for i, item := range pane.tabs {
 			tab, ok := item.(*remoteDesktopTab)
@@ -177,7 +222,7 @@ func (d *Desktop) syncRemoteDesktopVisibility() {
 				continue
 			}
 			if tab.visible {
-				d.hideRemoteDesktop(tab)
+				d.leaveRemoteDesktop(tab)
 			} else {
 				tab.visible = true
 				tab.touchpad = d.isTouchPlatform() && !d.preferences.DesktopDirectTouch
@@ -187,10 +232,54 @@ func (d *Desktop) syncRemoteDesktopVisibility() {
 	}
 }
 
+// canRetainRemoteDesktop 当前窗口与服务器仍允许保留这个接入吗？
+func (d *Desktop) canRetainRemoteDesktop(tab *remoteDesktopTab) bool {
+	server := tab.workspace.server
+	return !d.windowHidden && !d.screenLocked && server != nil && server == d.serverConnection && server.connectionState == runtimeclient.ConnectionConnected && !server.clientStopped && server.client != nil
+}
+
+// leaveRemoteDesktop 松开输入并保留最近离开的已出图会话。
+func (d *Desktop) leaveRemoteDesktop(tab *remoteDesktopTab) {
+	if previous := d.pausedRemoteDesktop; previous != nil && previous != tab {
+		d.hideRemoteDesktop(previous)
+	}
+	if !d.canRetainRemoteDesktop(tab) || !tab.canPauseVisual || !tab.attached || tab.sendQueue == nil || tab.canvas == nil {
+		d.hideRemoteDesktop(tab)
+		return
+	}
+	tab.closeRemoteDesktopKeyboard()
+	tab.stopOutputSizeTimer()
+	tab.visible = false
+	tab.stopVisualResumeTimer()
+	tab.canvasDeliveryID = 0
+	tab.awaitingVisualResume = true
+	tab.resumeID = 0
+	tab.visualPauseRequest++
+	request := tab.visualPauseRequest
+	tab.sendQueue.enqueue(remoteDesktopInput{Kind: "visualPause", VisualPaused: true, VisualPauseRequest: request})
+	d.pausedRemoteDesktop = tab
+	tab.pausedUntil = time.AfterFunc(2*time.Minute, func() {
+		d.window.Update(func() {
+			if d.pausedRemoteDesktop == tab && tab.visualPauseRequest == request {
+				d.hideRemoteDesktop(tab)
+			}
+		})
+	})
+}
+
 // hideRemoteDesktop 松开键鼠，隐藏画面并结束这次接入。
 func (d *Desktop) hideRemoteDesktop(tab *remoteDesktopTab) {
 	// 1. 松键和原有输入排在同一队列，给它们留出发送时间。
+	if d.pausedRemoteDesktop == tab {
+		d.pausedRemoteDesktop = nil
+		tab.pausedUntil.Stop()
+		tab.pausedUntil = nil
+	}
+	tab.canPauseVisual, tab.awaitingVisualResume = false, false
+	tab.stopVisualResumeTimer()
+	tab.canvasResumeID, tab.drawnResumeID, tab.resumeID = 0, 0, 0
 	tab.closeRemoteDesktopKeyboard()
+	tab.scrollUnits = 0
 	tab.stopOutputSizeTimer()
 	if queue, cancel := tab.sendQueue, tab.cancelSession; queue != nil {
 		queue.finish()
@@ -209,6 +298,8 @@ func (d *Desktop) hideRemoteDesktop(tab *remoteDesktopTab) {
 	}
 	// 2. 撤销旧接入，清空画面和弹层。
 	tab.sendQueue, tab.cancelSession = nil, nil
+	tab.canPhysicalKeys = false
+	tab.canvasDeliveryID, tab.canvasSession = 0, nil
 	tab.moreOpen.Set(false)
 	tab.viewOpen.Set(false)
 	tab.presetsOpen.Set(false)
@@ -229,15 +320,33 @@ func (d *Desktop) hideRemoteDesktop(tab *remoteDesktopTab) {
 	tab.canSetOutputSize, tab.canSetPictureLatency, tab.canSetColorDepth = false, false, false
 	tab.cursor, tab.cursorShapeID, tab.cursorHotspot, tab.pointer = nil, 0, image.Point{}, nil
 	tab.localPointer, tab.touchpadCursor, tab.canvasDirty = nil, nil, false
+	tab.firstDesktopDraw = nil
 	tab.zoom, tab.pan = 1, ui.Point{}
 	tab.canResize.Set(false)
 	tab.separateCursor = false
 	tab.displays.Set(nil)
 	tab.displayModes.Set(nil)
 	tab.displayID.Set("")
-	tab.inputNotice.Set("")
 	tab.view.Repaint()
 	tab.statusChanged.Notify()
+}
+
+// stopVisualResumeTimer 停止等待本次画面恢复。
+func (tab *remoteDesktopTab) stopVisualResumeTimer() {
+	if tab.visualResumeTimer != nil {
+		tab.visualResumeTimer.Stop()
+		tab.visualResumeTimer = nil
+	}
+}
+
+// reconnectRemoteDesktopAfterVisualPause 放弃恢复失败的流，仍可见时重新接入。
+func (d *Desktop) reconnectRemoteDesktopAfterVisualPause(tab *remoteDesktopTab) {
+	visible := tab.visible
+	d.hideRemoteDesktop(tab)
+	if visible {
+		tab.visible = true
+		d.attachRemoteDesktop(tab)
+	}
 }
 
 // attachRemoteDesktop 连接可见桌面，接收画面并交付操作。
@@ -248,12 +357,15 @@ func (d *Desktop) attachRemoteDesktop(tab *remoteDesktopTab) {
 // connectRemoteDesktop 建立新接入，切换画面编码时保留旧帧。
 func (d *Desktop) connectRemoteDesktop(tab *remoteDesktopTab, keepFrame bool) {
 	// 1. 每次接入使用独立上下文，旧接入不能再更新本标签。
+	tab.stopVisualResumeTimer()
+	tab.awaitingVisualResume = false
+	tab.canvasResumeID, tab.drawnResumeID, tab.resumeID = 0, 0, 0
 	client, generation, executorID := tab.workspace.server.client, tab.generation, tab.executorID
 	tab.offeredVideo, tab.canSetColorDepth = false, false
 	if !tab.colorDepth.Valid() {
 		tab.colorDepth = d.preferences.DesktopColorDepth
 		if !tab.colorDepth.Valid() {
-			tab.colorDepth = frame.ColorDepthOriginal
+			tab.colorDepth = defaultDesktopColorDepth
 		}
 	}
 	clear(tab.previewTiles)
@@ -291,7 +403,11 @@ func (d *Desktop) connectRemoteDesktop(tab *remoteDesktopTab, keepFrame bool) {
 					}
 					failure = &desktopwire.DesktopError{Code: code, Message: failure.Message}
 				}
+				visible := tab.visible
 				d.hideRemoteDesktop(tab)
+				if !visible {
+					return
+				}
 				tab.visible, tab.failureCause = true, failure
 				tab.statusChanged.Notify()
 			})
@@ -341,7 +457,6 @@ func (d *Desktop) connectRemoteDesktop(tab *remoteDesktopTab, keepFrame bool) {
 					tab.displays.Set(nil)
 					tab.displayModes.Set(nil)
 					tab.displayID.Set("")
-					tab.inputNotice.Set("")
 					tab.hostVersionMismatch.Set(nil)
 					clear(tab.previewTiles)
 					tab.cursor, tab.cursorShapeID, tab.cursorHotspot, tab.pointer = nil, 0, image.Point{}, nil
@@ -359,29 +474,52 @@ func (d *Desktop) connectRemoteDesktop(tab *remoteDesktopTab, keepFrame bool) {
 }
 
 // runRemoteDesktopSession 建立一次接入并管理同一条流上的画面和输入。
-func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimeclient.Client, tab *remoteDesktopTab, generation uint64, executorID string, provider video.Provider, codecs, decodeCodecs []media.Codec, colorDepth *frame.ColorDepth, keepFrame bool, permissionTimer *time.Timer) error {
+func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimeclient.Client, tab *remoteDesktopTab, generation uint64, executorID string, provider video.Provider, codecs, decodeCodecs []media.Codec, colorDepth *frame.ColorDepth, keepFrame bool, permissionTimer *time.Timer) (sessionErr error) {
 	// 1. 建立独立的桌面流，等远端完成握手。
+	parentCtx := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	startup := time.Now()
+	logger := telemetry.GetLogger(d.ctx)
+	var desktopID string
+	var sequence uint64
+	var mode session.VisualMode
+	defer func() {
+		if sessionErr != nil && parentCtx.Err() == nil && !errors.Is(sessionErr, context.Canceled) && !errors.Is(sessionErr, io.EOF) && !errors.Is(sessionErr, session.ErrClosed) {
+			logger.Warn("desktop viewer session ended", "executor", executorID, "desktop_id", desktopID, "visual_mode", mode, "visual_sequence", sequence, "error", sessionErr)
+		}
+	}()
+	var startupStage atomic.Int32
+	startupStages := [...]string{"attach", "handshake", "first_frame", "draw", "done"}
+	slowStartup := time.AfterFunc(10*time.Second, func() {
+		if stage := startupStage.Load(); ctx.Err() == nil && stage < 4 {
+			logger.Info("desktop startup waiting", "client", "native", "stage", startupStages[stage], "elapsed_ms", time.Since(startup).Milliseconds())
+		}
+	})
+	defer slowStartup.Stop()
 	attachCtx, stopAttach := context.WithTimeout(ctx, 120*time.Second)
 	attachment, err := client.AttachDesktop(attachCtx, executorID, &tab.streamBytes)
 	stopAttach()
 	if err != nil {
 		return err
 	}
+	desktopID = attachment.DesktopID
+	attachedAfter := time.Since(startup)
+	startupStage.Store(1)
 	attachment.Control = remoteDesktopCountedStream{attachment.Control, &tab.streamBytes}
 	peer, err := session.ConnectLanes(ctx, attachment.Lanes, session.ClientConfig{
 		TrustedStream: true, HandshakeTimeout: 120 * time.Second, VideoCodecs: codecs,
 		PictureWindow: 8, PictureBytesTarget: 256 << 10,
-		Requested: session.FeatureFrames | session.FeatureInput | session.FeatureTypeText | session.FeatureClipboard |
-			session.FeatureCursor | session.FeatureResize | session.FeatureFrameCopy | session.FeatureFrameFill | session.FeatureFrameGradient |
-			session.FeatureHybridVisual | session.FeatureVisualRaster | session.FeatureRegionVisual | session.FeatureRetainedExact |
+		Requested: session.FeatureFrames | session.FeatureInput | session.FeaturePhysicalKeys | session.FeatureTypeText | session.FeatureClipboard |
+			session.FeatureCursor | session.FeatureResize | session.FeatureHybridVisual | session.FeatureVisualRaster | session.FeatureRegionVisual |
 			session.FeatureDisplays | session.FeatureDisplayManagement | session.FeatureTouch |
-			session.FeatureOutputSize | session.FeaturePictureLatency | session.FeatureColorDepth,
+			session.FeatureOutputSize | session.FeaturePictureLatency | session.FeatureColorDepth | session.FeatureVisualPause | session.FeatureRasterAfterVideo,
 	})
 	if err != nil {
 		return err
 	}
+	handshakeAfter := time.Since(startup)
+	startupStage.Store(2)
 
 	// 2. 请求首帧前应用标签的颜色档位。
 	features := peer.Features()
@@ -396,22 +534,29 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 	}
 
 	// 3. 声明本标签的输入队列；输入、操作失败和远端状态各自持续读取。
-	queue := &remoteDesktopInputQueue{wake: make(chan struct{}, 1), done: make(chan struct{})}
+	queue := &remoteDesktopInputQueue{wake: make(chan struct{}, 1), done: make(chan struct{}), imageOnlyClipboard: tab.mobileKeyboard}
 	attachControls := func() {
 		if tab.generation == generation {
 			tab.sendQueue = queue
+			tab.remoteIMEWarned = false
+			tab.canPhysicalKeys = features.Has(session.FeaturePhysicalKeys)
+			tab.remoteIME.Set(d.preferences.DesktopRemoteIME)
+			tab.reverseScroll.Set(d.preferences.DesktopReverseScroll)
 			tab.decodeCodecs = decodeCodecs
 			tab.offeredVideo = tab.offeredVideo || peer.VideoCodec() != ""
 			tab.attached = true
 			tab.canResize.Set(features.Has(session.FeatureResize))
 			tab.separateCursor = features.Has(session.FeatureCursor)
 			tab.nativeTouch = features.Has(session.FeatureTouch)
+			tab.scrollUnits = peer.ScrollCapabilities()
 			tab.canSetOutputSize = features.Has(session.FeatureOutputSize)
 			tab.canSetPictureLatency = features.Has(session.FeaturePictureLatency)
 			tab.lastOutputSize = remoteDesktopOutputSize{}
 			d.sendRemoteDesktopQuality(tab)
 			tab.canSetColorDepth = features.Has(session.FeatureColorDepth)
+			tab.canPauseVisual = features.Has(session.FeatureVisualPause)
 			tab.statusChanged.Notify()
+			d.warnRemoteIME(tab)
 		}
 	}
 	if !keepFrame {
@@ -422,8 +567,8 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 	showInputNotice := func(notice string) {
 		if ctx.Err() == nil {
 			d.window.Update(func() {
-				if tab.sendQueue == queue {
-					tab.inputNotice.Set(notice)
+				if ctx.Err() == nil && tab.sendQueue == queue {
+					d.showRemoteDesktopNotice(tab, notice)
 				}
 			})
 		}
@@ -453,6 +598,24 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 			if !ok {
 				return
 			}
+			if input.Kind == "visualPause" {
+				id, err := peer.SetVisualPaused(ctx, input.VisualPaused)
+				d.window.Update(func() {
+					if tab.generation != generation || tab.visualPauseRequest != input.VisualPauseRequest {
+						return
+					}
+					if err != nil {
+						d.reconnectRemoteDesktopAfterVisualPause(tab)
+					} else if !input.VisualPaused {
+						tab.resumeID = id
+						if tab.drawnResumeID == id {
+							tab.awaitingVisualResume = false
+							tab.stopVisualResumeTimer()
+						}
+					}
+				})
+				continue
+			}
 			notice := "desktop.inputRejected"
 			switch input.Kind {
 			case "colorDepth":
@@ -468,7 +631,14 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 			case "displayMode", "resize", "customResize":
 				notice = "desktop.resolutionRejected"
 			}
+			var sendingImage *time.Timer
+			if input.PasteImage != nil {
+				sendingImage = time.AfterFunc(500*time.Millisecond, func() { showInputNotice("desktop.clipboardSendingImage") })
+			}
 			err := input.write(ctx, peer, queue)
+			if sendingImage != nil {
+				sendingImage.Stop()
+			}
 			if input.Kind == "customResize" || (err != nil && (input.Kind == "switchDisplay" || input.Kind == "displayMode" || input.Kind == "resize")) {
 				d.window.Update(func() {
 					if tab.sendQueue != queue {
@@ -484,8 +654,8 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 							return
 						}
 					}
-					if err != nil && !tab.workspace.server.isDisconnected() {
-						d.showFailure(errors.New(fmt.Sprintf(d.t(notice), tab.executorID)))
+					if err != nil && input.Kind != "customResize" && ctx.Err() == nil {
+						d.showRemoteDesktopNotice(tab, notice)
 					}
 				})
 				if err != nil {
@@ -493,18 +663,21 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 				}
 			}
 			if err != nil {
-				if errors.Is(err, errRemoteDesktopClipboard) {
+				switch {
+				case errors.Is(err, errDesktopClipboardTooLarge):
+					notice = "desktop.clipboardImageTooLarge"
+				case errors.Is(err, errDesktopClipboardFile):
+					notice = "desktop.clipboardFilesUnsupported"
+				case errors.Is(err, errDesktopClipboardRead):
+					notice = "desktop.clipboardReadFailed"
+				case errors.Is(err, errRemoteDesktopClipboard):
 					notice = "desktop.clipboardRejected"
+					if input.PasteImage != nil {
+						notice = "desktop.clipboardImageSendFailed"
+					}
 				}
 				showInputNotice(notice)
 				continue
-			}
-			if input.Kind == "paste" {
-				d.window.Update(func() {
-					if tab.sendQueue == queue && tab.inputNotice.Peek() == "desktop.clipboardRejected" {
-						tab.inputNotice.Set("")
-					}
-				})
 			}
 			if input.Kind == "switchDisplay" {
 				displayID = input.DisplayID
@@ -529,9 +702,6 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 						if input.Kind == "displays" && features.Has(session.FeatureDisplayManagement) {
 							tab.displays.Set(displays)
 						}
-						if tab.inputNotice.Peek() == notice && input.Kind != "displays" {
-							tab.inputNotice.Set("")
-						}
 					}
 				})
 			}
@@ -553,12 +723,28 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 				return
 			case <-peer.ClipboardUpdates():
 				clip, err := peer.Clipboard(ctx)
-				if err == nil && clip.Content.Text != "" {
+				if err == nil && queue.receiveClipboard(clip.Content) {
 					d.window.Update(func() {
-						if tab.sendQueue == queue && tab.focused {
-							queue.rememberClipboard(clip.Content.Text)
-							tab.clipboard.SetText(clip.Content.Text)
+						if tab.sendQueue != queue || !tab.focused {
+							return
 						}
+						content := clip.Content
+						var formats []transfer.Representation
+						if len(content.PNG) != 0 {
+							formats = append(formats, transfer.Bytes(transfer.PNG, content.PNG))
+							// 手机宿主只能保留一种表示；有图时保留图片。
+							if tab.mobileKeyboard {
+								content.Text = ""
+							}
+						}
+						if len(formats) == 0 {
+							tab.clipboard.SetText(content.Text)
+							return
+						}
+						if content.Text != "" {
+							formats = append(formats, transfer.Bytes(transfer.Text, []byte(content.Text)))
+						}
+						tab.clipboard.SetData(transfer.New(transfer.NewItem(formats...)))
 					})
 				}
 			case <-peer.CursorUpdates():
@@ -595,8 +781,6 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 		defer decoder.Close()
 	}
 	var screen *image.RGBA
-	var sequence uint64
-	var mode session.VisualMode
 	for {
 		visual, err := peer.NextVisual(ctx)
 		if err != nil {
@@ -620,6 +804,30 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 				}
 			})
 			continue
+		}
+		if visual.Mode == session.VisualUnchanged {
+			d.window.Update(func() {
+				if tab.generation == generation {
+					tab.canvasResumeID = visual.ResumeID
+					tab.view.Repaint()
+				}
+			})
+			continue
+		}
+		var firstDraw func()
+		if sequence == 0 {
+			received := visual.ReceivedAt
+			if received.IsZero() {
+				received = time.Now()
+			}
+			startupStage.Store(3)
+			firstDraw = func() {
+				startupStage.Store(4)
+				slowStartup.Stop()
+				logger.Debug("desktop startup complete", "client", "native", "desktop_id", attachment.DesktopID,
+					"attach_ms", attachedAfter.Milliseconds(), "handshake_ms", handshakeAfter.Milliseconds(),
+					"first_frame_ms", received.Sub(startup).Milliseconds(), "draw_ms", time.Since(startup).Milliseconds())
+			}
 		}
 		resized := screen == nil || screen.Bounds() != bounds
 		if visual.Mode == session.VisualLossless || visual.Mode == session.VisualRegion {
@@ -654,6 +862,9 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 			defer close(presented)
 			if tab.generation != generation {
 				return
+			}
+			if firstDraw != nil {
+				tab.firstDesktopDraw = firstDraw
 			}
 			if tab.waitingPermission {
 				tab.waitingPermission = false
@@ -698,6 +909,10 @@ func (d *Desktop) runRemoteDesktopSession(ctx context.Context, client runtimecli
 			}
 			tab.canvasDirty = tab.canvasDirty || len(changed) != 0
 			tab.canvasSequence = visual.Sequence()
+			if tab.visible {
+				tab.canvasDeliveryID, tab.canvasSession = visual.DeliveryID, peer
+			}
+			tab.canvasResumeID = visual.ResumeID
 			previousPictureSize := tab.remotePictureSize
 			if tab.lastOutputSize == (remoteDesktopOutputSize{}) || tab.lastOutputSize == (remoteDesktopOutputSize{percent: 100}) {
 				tab.remotePictureSize = bounds.Size()
@@ -1040,7 +1255,11 @@ func (d *Desktop) remoteDesktopView(tab *remoteDesktopTab) {
 		if len(tab.touches) != 0 {
 			return true
 		}
-		return tab.scrollRemoteDesktop(ui.Point{X: event.X, Y: event.Y}, event.DX, event.DY)
+		if tab.handleRemoteDesktopScroll(event) {
+			d.updateRemoteDesktopOutputSize(tab, false)
+			return true
+		}
+		return false
 	}).OnKey(func(event ui.KeyEvent) bool {
 		return tab.handleRemoteKey(event, false)
 	}).OnKeyUp(func(event ui.KeyEvent) bool {
@@ -1063,35 +1282,26 @@ func (d *Desktop) remoteDesktopView(tab *remoteDesktopTab) {
 	view.Children(func() {
 		gap := t.Space(2)
 		ui.Column().Style(s.Position(s.Absolute), s.Left(gap), s.Right(gap), s.Top(gap), s.Align(s.End), s.Gap(gap)).PassThrough(true).Children(func() {
-			ui.DynamicOn(tab.inputNotice.Get, func(notice string) {
-				if notice == "" {
-					return
-				}
-				text := d.t(notice)
-				if notice != "desktop.clipboardRejected" {
-					text = fmt.Sprintf(text, executor)
-				}
-				ui.Box().Style(s.Padding(t.Space(1), gap), s.Background(t.Colors.Raised), s.BorderWidth(1), s.BorderColor(t.Colors.Border)).PassThrough(true).Children(func() {
-					t.TextRole(ui.Text(text), kit.TextCaption).PassThrough(true)
-				})
-			})
 			ui.DynamicOn(tab.hostVersionMismatch.Get, func(mismatch *runtimeprotocol.DesktopHostVersionMismatchParams) {
 				if mismatch == nil {
 					return
 				}
 				command := mismatch.UpgradeCommand
-				message, action := "desktop.hostVersionManual", ""
+				message, action := d.t("desktop.hostVersionManual"), ""
 				canOpenTerminal := canPrepareCommand()
 				if command != "" && !strings.ContainsFunc(command, unicode.IsControl) {
-					message, action = "desktop.hostVersionNotice", "desktop.copyUpgradeCommand"
+					message, action = fmt.Sprintf(d.t("desktop.hostVersionNotice"), executor), "desktop.copyUpgradeCommand"
 					if canOpenTerminal {
 						action = "desktop.upgradeHost"
 					}
 				}
-				ui.Row().Style(s.MinWidth(0), s.Padding(t.Space(1), gap), s.Gap(gap), s.Align(s.Start), s.Background(t.Colors.Raised), s.BorderWidth(1), s.BorderColor(t.Colors.Border)).PassThrough(true).Children(func() {
+				notice := ui.Row().Style(s.MinWidth(0), s.Padding(t.Space(1), gap), s.Gap(gap), s.Align(s.Start), s.Background(t.Colors.Raised), s.BorderWidth(1), s.BorderColor(t.Colors.Border)).PassThrough(true)
+				noticeSize := notice.Size()
+				ui.Effect(func() { tab.hostVersionNoticeHeight.Set(noticeSize.Get().Height + gap) })
+				notice.Children(func() {
 					textInset := (t.Metrics.ControlHeight - t.Typography.UILineHeight) / 2
 					ui.Row().Style(s.Shrink(1), s.MinWidth(0), s.Wrap(true), s.Gap(gap), s.Align(s.Start)).PassThrough(true).Children(func() {
-						t.TextRole(ui.Text(fmt.Sprintf(d.t(message), executor)).Style(s.MinWidth(0), s.PaddingY(textInset)), kit.TextUI).PassThrough(true)
+						t.TextRole(ui.Text(message).Style(s.MinWidth(0), s.PaddingY(textInset)), kit.TextUI).PassThrough(true)
 						if action != "" {
 							label := d.t(action)
 							ui.Box().Style(s.NoShrink(true), s.Background(t.Colors.ComposerControl), s.Radius(t.Metrics.Radius)).PassThrough(true).Children(func() {
@@ -1139,6 +1349,23 @@ func (d *Desktop) remoteDesktopView(tab *remoteDesktopTab) {
 			}
 			tab.drawRemoteDesktopCursor(p, rect, screen)
 		})
+		if tab.visible && tab.canvasDeliveryID != 0 {
+			// 画布已提交，本次绘制还没有到屏幕扫描输出。
+			deliveryID := tab.canvasDeliveryID
+			tab.canvasDeliveryID = 0
+			_ = tab.canvasSession.ReportPresentation(deliveryID, session.VisualSubmitted)
+		}
+		if report := tab.firstDesktopDraw; report != nil {
+			tab.firstDesktopDraw = nil
+			report()
+		}
+		if tab.visible && tab.canvasResumeID != 0 {
+			tab.drawnResumeID = tab.canvasResumeID
+			if tab.resumeID == tab.drawnResumeID {
+				tab.awaitingVisualResume = false
+				tab.stopVisualResumeTimer()
+			}
+		}
 		if tab.displayedSequence != tab.canvasSequence {
 			tab.displayedSequence = tab.canvasSequence
 			if tab.nativeTouch && tab.sendQueue != nil {
@@ -1228,8 +1455,28 @@ func (d *Desktop) remoteDesktopToolbar(tab *remoteDesktopTab, isCompact bool, na
 	isResolutionAvailable := func() bool { return availability.Get() != 0 }
 	var keyItems []kit.MenuItem
 	for _, combination := range remoteDesktopKeyCombinations {
-		keyItems = append(keyItems, kit.MenuItem{Title: combination.label, OnSelect: func() { tab.sendRemoteDesktopChord(combination.keys) }})
+		keyItems = append(keyItems, kit.MenuItem{Title: combination.label, State: func() kit.MenuItemState { return kit.MenuItemState{Disabled: disabled()} }, OnSelect: func() { tab.sendRemoteDesktopChord(combination.keys) }})
 	}
+	choiceMenu := func(title string, labels, values [2]string, get func() bool, set func(bool)) kit.MenuItem {
+		menu := kit.MenuItem{Title: d.t(title), State: func() kit.MenuItemState {
+			value := values[0]
+			if get() {
+				value = values[1]
+			}
+			return kit.MenuItemState{Value: d.t(value)}
+		}}
+		for index, label := range labels {
+			selected := index == 1
+			menu.Children = append(menu.Children, kit.MenuItem{Title: d.t(label), State: func() kit.MenuItemState {
+				return kit.MenuItemState{Checked: get() == selected}
+			}, OnSelect: func() { set(selected) }})
+		}
+		return menu
+	}
+	imes := [2]string{"desktop.localIME", "desktop.remoteIME"}
+	scroll := [2]string{"desktop.scrollDefault", "desktop.scrollReverse"}
+	imeMenu := choiceMenu("desktop.inputMethod", imes, [2]string{"desktop.localIMEShort", "desktop.remoteIMEShort"}, tab.remoteIME.Get, func(value bool) { d.setRemoteDesktopIME(tab, value) })
+	scrollMenu := choiceMenu("desktop.scrollDirection", scroll, scroll, tab.reverseScroll.Get, func(value bool) { d.setRemoteDesktopScrollDirection(tab, value) })
 	readOnlyLabel, resolutionLabel, keysLabel := d.t("desktop.readOnly"), d.t("desktop.resolution"), d.t("desktop.keys")
 	keyMenu := kit.MenuItem{Title: keysLabel, Icon: kit.IconCommand, Children: keyItems, State: func() kit.MenuItemState { return kit.MenuItemState{Disabled: disabled()} }}
 	displayLabel := d.t("desktop.display")
@@ -1265,7 +1512,9 @@ func (d *Desktop) remoteDesktopToolbar(tab *remoteDesktopTab, isCompact bool, na
 		}
 		moreItems = append(moreItems, kit.MenuItem{Title: d.t("desktop.touchMode"), Icon: kit.IconHand, Children: choices})
 	}
-	moreItems = append(moreItems, keyMenu, kit.MenuItem{Separator: true}, kit.MenuItem{Rows: func() []kit.MenuItem {
+	moreIME, moreScroll := imeMenu, scrollMenu
+	moreIME.Icon, moreScroll.Icon = kit.IconKeyboard, kit.IconFold
+	moreItems = append(moreItems, moreIME, moreScroll, keyMenu, kit.MenuItem{Separator: true}, kit.MenuItem{Rows: func() []kit.MenuItem {
 		var rows []kit.MenuItem
 		if len(tab.displays.Get()) > 1 {
 			rows = append(rows, displayItems[0].Rows()...)
@@ -1309,8 +1558,8 @@ func (d *Desktop) remoteDesktopToolbar(tab *remoteDesktopTab, isCompact bool, na
 				kit.MenuButtonWith(resolution, &tab.presetsOpen, resolutionItems)
 				view := kit.IconButtonWith(kit.IconActivity, viewLabel, kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: viewLabel}).Hidden(compact.Get)
 				kit.MenuButtonWith(view, &tab.viewOpen, viewItems)
-				keys := kit.IconButtonWith(kit.IconCommand, keysLabel, kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: keysLabel}).Disabled(disabled).Hidden(compact.Get)
-				kit.MenuButtonWith(keys, &tab.keysOpen, keyItems)
+				keys := kit.IconButtonWith(kit.IconCommand, keysLabel, kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: keysLabel}).Hidden(compact.Get)
+				kit.MenuButtonWith(keys, &tab.keysOpen, append([]kit.MenuItem{imeMenu, scrollMenu, {Separator: true}}, keyItems...))
 			}
 			if d.isTouchPlatform() {
 				label := d.t("desktop.keyboard")
@@ -1338,31 +1587,97 @@ func (d *Desktop) remoteDesktopToolbar(tab *remoteDesktopTab, isCompact bool, na
 	draw()
 }
 
-// setRemoteDesktopTouchpad 保存触摸模式，并结束可见桌面上的旧手势。
-func (d *Desktop) setRemoteDesktopTouchpad(tab *remoteDesktopTab, touchpad bool) {
-	// 1. 切换入口所在标签和同一工作区的其他桌面。
-	set := func(tab *remoteDesktopTab) {
-		if tab.touchpad == touchpad {
-			return
-		}
-		tab.releaseInputs()
-		tab.touchpad, tab.touchpadCursor = touchpad, nil
-		if touchpad && !tab.screen.Empty() && tab.viewSize.Width > 0 && tab.viewSize.Height > 0 {
-			tab.seedTouchpadCursor()
-			tab.centerTouchpadView()
-		}
-		tab.view.Repaint()
+// showRemoteDesktopNotice 在接入有效时显示一次性操作提示。
+func (d *Desktop) showRemoteDesktopNotice(tab *remoteDesktopTab, key string) {
+	if tab.sendQueue == nil || tab.workspace != nil && tab.workspace.server != nil && tab.workspace.server.isDisconnected() {
+		return
 	}
+	now := time.Now()
+	if now.Sub(tab.noticeTimes[key]) < 8*time.Second {
+		return
+	}
+	if tab.noticeTimes == nil {
+		tab.noticeTimes = make(map[string]time.Time)
+	}
+	tab.noticeTimes[key] = now
+	text, kind := d.t(key), kit.ToastError
+	switch key {
+	case "desktop.inputRejected", "desktop.displayRejected", "desktop.resolutionRejected":
+		text = fmt.Sprintf(text, tab.executorID)
+	case "desktop.clipboardSendingImage", "desktop.remoteIMEUnavailable":
+		kind = kit.ToastInfo
+	}
+	d.showToast(kit.ToastOpt{Title: text, Kind: kind})
+}
+
+func (d *Desktop) warnRemoteIME(tab *remoteDesktopTab) {
+	if tab.sendQueue != nil && tab.remoteIME.Peek() && !tab.canPhysicalKeys && !tab.remoteIMEWarned {
+		tab.remoteIMEWarned = true
+		delete(tab.noticeTimes, "desktop.remoteIMEUnavailable")
+		d.showRemoteDesktopNotice(tab, "desktop.remoteIMEUnavailable")
+	}
+}
+
+// forEachDesktopTab 对本标签和工作区内的其他桌面应用偏好。
+func (tab *remoteDesktopTab) forEachDesktopTab(set func(*remoteDesktopTab)) {
 	set(tab)
-	if tab.workspace != nil {
-		for pane := range tab.workspace.layout.leaves {
-			for _, item := range pane.tabs {
-				if other, ok := item.(*remoteDesktopTab); ok && other != tab && other.visible {
-					set(other)
-				}
+	if tab.workspace == nil {
+		return
+	}
+	for pane := range tab.workspace.layout.leaves {
+		for _, item := range pane.tabs {
+			if other, ok := item.(*remoteDesktopTab); ok && other != tab {
+				set(other)
 			}
 		}
 	}
+}
+
+// setRemoteDesktopIME 保存设备偏好并在切换发送方式前松开已有按键。
+func (d *Desktop) setRemoteDesktopIME(tab *remoteDesktopTab, remote bool) {
+	set := func(tab *remoteDesktopTab) {
+		if tab.remoteIME.Peek() != remote {
+			tab.releaseInputs()
+			tab.keyboardModifiers.Set(0)
+			tab.remoteIME.Set(remote)
+			d.warnRemoteIME(tab)
+			tab.view.Repaint()
+		}
+	}
+	tab.forEachDesktopTab(set)
+	d.preferences.DesktopRemoteIME = remote
+	d.savePreferencesWithToast()
+}
+
+// setRemoteDesktopScrollDirection 保存方向并结束旧方向的滚动手势。
+func (d *Desktop) setRemoteDesktopScrollDirection(tab *remoteDesktopTab, reverse bool) {
+	set := func(tab *remoteDesktopTab) {
+		if tab.reverseScroll.Peek() != reverse {
+			tab.endRemoteDesktopScroll()
+			tab.wheel = ui.Point{}
+			tab.reverseScroll.Set(reverse)
+		}
+	}
+	tab.forEachDesktopTab(set)
+	d.preferences.DesktopReverseScroll = reverse
+	d.savePreferencesWithToast()
+}
+
+// setRemoteDesktopTouchpad 保存触摸模式，并结束可见桌面上的旧手势。
+func (d *Desktop) setRemoteDesktopTouchpad(tab *remoteDesktopTab, touchpad bool) {
+	// 1. 切换入口所在标签和同一工作区的其他桌面。
+	tab.forEachDesktopTab(func(other *remoteDesktopTab) {
+		if other != tab && !other.visible || other.touchpad == touchpad {
+			return
+		}
+		other.releaseInputs()
+		other.touchpad, other.touchpadCursor = touchpad, nil
+		if touchpad && !other.screen.Empty() && other.viewSize.Width > 0 && other.viewSize.Height > 0 {
+			other.seedTouchpadCursor()
+			other.centerTouchpadView()
+		}
+		other.view.Repaint()
+	})
 	// 2. 新接入的桌面沿用本机偏好。
 	d.preferences.DesktopDirectTouch = !touchpad
 	d.savePreferencesWithToast()
@@ -1889,12 +2204,7 @@ func (d *Desktop) remoteDesktopKeyboardBar(tab *remoteDesktopTab) {
 	more := []kit.AccessoryKey{
 		{Label: d.t("terminal.paste"), OnClick: func() {
 			tab.keyboardModifiers.Set(0)
-			text := tab.clipboard.Text()
-			if text != "" && tab.keyboardFocused.Peek() {
-				tab.sendInput(remoteDesktopInput{Kind: "key", Key: "Control", Down: true})
-				tab.sendInput(remoteDesktopInput{Kind: "paste", Key: "v", Text: text})
-				tab.sendInput(remoteDesktopInput{Kind: "key", Key: "Control"})
-			}
+			tab.pasteRemoteDesktop("v", true)
 		}},
 		key("Enter", "Enter"), key("Del", "Delete"), key("Home", "Home"), key("End", "End"), key("PgUp", "PageUp"), key("PgDn", "PageDown"),
 		key("←", "ArrowLeft"), key("↑", "ArrowUp"), key("↓", "ArrowDown"), key("→", "ArrowRight"),

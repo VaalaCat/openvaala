@@ -1,4 +1,5 @@
 import { getSettingsEditorRoot } from "@/lib/paths"
+import { useWarmConversationPanel } from "@/hooks/use-conversation-panel-swipe"
 import { OverflowTooltip } from "@/components/base/overflow-tooltip"
 import {
   Fragment,
@@ -45,6 +46,7 @@ import {
   SidebarRail,
   SidebarTrigger,
   useSidebar,
+  useSidebarMobileOpen,
 } from "@/components/ui/sidebar"
 import { Skeleton } from "@/components/ui/skeleton"
 import {
@@ -52,6 +54,7 @@ import {
   TooltipTrigger,
   TooltipContent,
 } from "@/components/ui/tooltip"
+import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer"
 import {
   PageActionsTargetContext,
   type PageNavigation,
@@ -69,6 +72,7 @@ import {
   getServerIdentityKey,
 } from "@/lib/api/servers"
 import type { WorldStatus } from "@/lib/api/world"
+import { isAppContainerViewport } from "@/lib/api/app-bridge"
 import type { ConversationID } from "@/lib/api/protocol.gen"
 import { $isSidebarOpen } from "@/lib/appearance/preferences"
 import {
@@ -111,6 +115,7 @@ export function AppLayout() {
     document.title = title + titleSuffix + " OpenVaala"
   }, [title, titleSuffix])
   useLayoutEffect(() => {
+    if (isAppContainerViewport()) return
     // 1. 独立窗口支持键盘覆盖时，由 CSS 预留键盘空间。
     const keyboard = (
       navigator as Navigator & {
@@ -174,6 +179,7 @@ export function AppLayout() {
         <SidebarInset className="h-full min-h-0 min-w-0 [--header-bleed:0px] [--sidebar-occupied:0px] md:peer-data-[state=collapsed]:[--header-bleed:var(--sidebar-width-icon)] md:peer-data-[state=collapsed]:[--sidebar-occupied:var(--sidebar-width-icon)] md:peer-data-[state=expanded]:[--sidebar-occupied:var(--sidebar-width)]">
           {/* 桌面窗口的顶栏可拖动，左右给系统窗口按钮留白；侧栏收起时，顶栏延伸到窗口左缘。 */}
           <header
+            data-app-title-bar
             data-subtitle={page?.subtitle ? "" : undefined}
             className="relative z-10 flex h-10 shrink-0 items-center gap-2 border-b bg-background px-4 in-data-[desktop-title-bar]:-ml-(--header-bleed) in-data-[desktop-title-bar]:h-(--mygo-titlebar-height) in-data-[desktop-title-bar]:border-b-0 in-data-[desktop-title-bar]:pr-[calc(1rem+var(--mygo-titlebar-inset-right,0px))] in-data-[desktop-title-bar]:pl-[max(1rem,calc(var(--mygo-titlebar-inset-left,0px)-var(--sidebar-occupied)+var(--header-bleed)+0.5rem))] in-data-[desktop-title-bar]:transition-[margin,padding] in-data-[desktop-title-bar]:duration-200 in-data-[desktop-title-bar]:ease-linear in-data-[desktop-title-bar]:[--app-region:drag] max-md:data-subtitle:not-in-data-[desktop-title-bar]:min-h-12"
           >
@@ -399,7 +405,8 @@ export function AppLayout() {
 
 // 手机抽屉关闭后，顶栏仍能查看连接并手动重连。
 function MobileServerConnectionControl() {
-  const { isMobile, openMobile } = useSidebar()
+  const { isMobile } = useSidebar()
+  const openMobile = useSidebarMobileOpen()
   return (
     <AnimatePresence initial={false} mode="popLayout">
       {isMobile && !openMobile && (
@@ -424,8 +431,9 @@ function AppSidebar({
   worldStatus?: WorldStatus
 }) {
   const { t } = useTranslation()
-  const { setOpenMobile, isMobile, openMobile, state, toggleSidebar } =
-    useSidebar()
+  const { setOpenMobile, isMobile, state, toggleSidebar } = useSidebar()
+  const openMobile = useSidebarMobileOpen()
+  const warm = useWarmConversationPanel(isMobile)
   const connection = useServerConnection()
   const { pathname, search } = useLocation()
   const contactsPath = getContactsPath(connection.getServerID())
@@ -467,11 +475,8 @@ function AppSidebar({
   // 否则抽屉打开时获得焦点的按钮带着隐藏的 tooltip，第一次 Esc 只关掉它
   const getTooltip = (label: string) =>
     isMobile ? undefined : { children: label, className: "text-caption" }
-  return (
-    <Sidebar
-      collapsible="icon"
-      className="transition-[left,right,width,top] group-data-[collapsible=icon]:top-[var(--mygo-titlebar-height,0px)] group-data-[collapsible=icon]:h-[calc(100svh-var(--mygo-titlebar-height,0px))]"
-    >
+  const sidebarContent = (
+    <>
       {/* 桌面窗口的侧栏顶行是标题栏的一段：顶栏样式、可拖动，左侧窗口按钮后放品牌；
           展开时右竖线由侧栏容器画并贯穿到顶，收起时整行高度归 0；其余环境高度为 0 */}
       <div
@@ -629,6 +634,38 @@ function AppSidebar({
           {t("common.actions.toggleSidebar")}
         </TooltipContent>
       </Tooltip>
+    </>
+  )
+  if (isMobile) {
+    return (
+      <Drawer
+        open={openMobile}
+        onOpenChange={setOpenMobile}
+        swipeDirection={document.dir === "rtl" ? "right" : "left"}
+      >
+        <DrawerContent
+          keepMounted={warm}
+          inert={!openMobile}
+          aria-hidden={!openMobile || undefined}
+          data-sidebar="sidebar"
+          data-mobile="true"
+          conversationPanel="sidebar"
+          className="bg-sidebar p-0 text-sidebar-foreground"
+        >
+          <DrawerTitle className="sr-only">
+            {t("conversationList.heading")}
+          </DrawerTitle>
+          {sidebarContent}
+        </DrawerContent>
+      </Drawer>
+    )
+  }
+  return (
+    <Sidebar
+      collapsible="icon"
+      className="transition-[left,right,width,top] group-data-[collapsible=icon]:top-[var(--mygo-titlebar-height,0px)] group-data-[collapsible=icon]:h-[calc(100svh-var(--mygo-titlebar-height,0px))]"
+    >
+      {sidebarContent}
     </Sidebar>
   )
 }

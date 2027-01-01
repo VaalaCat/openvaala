@@ -48,6 +48,7 @@ type Desktop struct {
 	uiMode                 ui.Signal[UIMode]
 	embeddedWebView        *mygo.WebView
 	webviewChanged         ui.Signal[struct{}]
+	webviewKeyboard        ui.Signal[*webviewKeyboardStream]
 	webviewProxy           *webviewProxy
 	webViewTitleBar        *webViewTitleBar
 	appState               *mygo.Event[AppBootstrap]
@@ -63,6 +64,7 @@ type Desktop struct {
 	// 业务数据由窗口线程原地修改。绑定用 Get 订阅所需区域，事件或 window.Update 回调在修改后 Notify。
 	navigationChanged    ui.Signal[struct{}] // 页面、工作区或前台服务器切换。
 	connectionChanged    ui.Signal[struct{}] // 连接状态、错误与线路变化。
+	agentDisplayChanged  ui.Signal[struct{}] // Agent 排序及后台会话显隐。
 	sidebarChanged       ui.Signal[struct{}] // 项目、会话列表和未读标记变化。
 	filesChanged         ui.Signal[struct{}] // 文件树、文档和差异变化。
 	terminalChanged      ui.Signal[struct{}] // 终端状态与标题变化。
@@ -76,10 +78,12 @@ type Desktop struct {
 	toastsChanged        ui.Signal[struct{}] // 新通知入队。
 	// windowHidden 表示窗口隐藏或最小化。
 	windowHidden bool
+	screenLocked bool
 	// browserWorkspace 是上次检查可见性时显示的对话。
 	browserWorkspace *desktopConversation
 	// remoteDesktopWorkspace 是上次检查桌面可见性时显示的对话。
 	remoteDesktopWorkspace *desktopConversation
+	pausedRemoteDesktop    *remoteDesktopTab
 	opt                    DesktopOpt
 	window                 desktopWindow
 	windowPinSupported     bool
@@ -345,6 +349,7 @@ func (d *Desktop) Run(ctx context.Context) error {
 		d.showFailure(err)
 	}
 	// 2. 就绪后建立窗口、菜单与连接任务。
+	var stopLock, stopUnlock func()
 	mygo.App.WhenReady(func() {
 		if !d.isMobile() && mygo.App.WasOpenedAtLogin() {
 			if !d.hasSavedThisComputerConnection() {
@@ -360,11 +365,26 @@ func (d *Desktop) Run(ctx context.Context) error {
 		updateVisibility := func() {
 			d.windowHidden = d.suspended || d.preferences.UIMode == UIModeWebView || !window.IsVisible() || window.IsMinimized()
 			d.visibilityChanged.Notify()
+			d.publishAppState()
 		}
 		window.OnHide(updateVisibility)
 		window.OnShow(updateVisibility)
 		window.OnMinimize(updateVisibility)
 		window.OnRestore(updateVisibility)
+		stopLock = mygo.Power.OnLockScreen(func() {
+			window.Update(func() {
+				d.screenLocked = true
+				d.visibilityChanged.Notify()
+				d.publishAppState()
+			})
+		})
+		stopUnlock = mygo.Power.OnUnlockScreen(func() {
+			window.Update(func() {
+				d.screenLocked = false
+				d.visibilityChanged.Notify()
+				d.publishAppState()
+			})
+		})
 		window.OnEnterFullScreen(d.publishAppState)
 		window.OnLeaveFullScreen(d.publishAppState)
 		window.OnClose(d.handleWindowClose)
@@ -401,6 +421,10 @@ func (d *Desktop) Run(ctx context.Context) error {
 	})
 	// 3. 等待框架结束，再收尾本进程任务。
 	err := mygo.App.Run()
+	if stopLock != nil {
+		stopLock()
+		stopUnlock()
+	}
 	d.closed = true
 	d.cancel()
 	d.tasks.Wait()
@@ -523,7 +547,10 @@ func (d *Desktop) view() {
 	// MyGo 根节点已扣除 SafeArea，键盘与系统栏变化时同步校正弹层和画布。
 
 	ui.Show(func() bool { return d.uiMode.Get() == UIModeWebView }, func() {
-		ui.Dynamic(func() { d.webviewChanged.Get(); ui.WebView(d.embeddedWebView).Style(s.Width(s.Fill), s.Height(s.Fill)) })
+		ui.Dynamic(func() {
+			d.webviewChanged.Get()
+			d.showEmbeddedWebview(d.webviewProxy != nil && d.webviewProxy.keyboardDesktop != nil)
+		})
 	}, func() {
 		d.themed(func() {
 			ui.DynamicOn(func() string { d.appearanceChanged.Get(); return d.preferences.Language }, func(string) { d.workspaceView() })
@@ -591,8 +618,9 @@ func (d *Desktop) workspaceView() {
 				})
 			})
 		},
-		TitleBar: func() { d.titleBarView(panels, host.Get) },
-		Sidebar:  d.sidebarView,
+		TitleBar:       func() { d.titleBarView(panels, host.Get) },
+		Sidebar:        d.sidebarView,
+		SidebarPreload: d.isSidebarListLoaded,
 		Center: func() {
 			ui.Show(func() bool { d.navigationChanged.Get(); return d.page != "" }, d.settingsView, d.conversationView)
 		},
@@ -690,7 +718,11 @@ func (d *Desktop) toastAnchorRect() ui.Rect {
 	}
 	d.workspace.tabListChanged.Get()
 	if pane := d.workspace.selectedPane; pane != nil && pane.noticeAnchor != nil {
-		return pane.noticeAnchor()
+		bounds := pane.noticeAnchor()
+		if tab, ok := pane.getSelectedTab().(*remoteDesktopTab); ok && tab.hostVersionMismatch.Get() != nil {
+			bounds.Y += tab.hostVersionNoticeHeight.Get()
+		}
+		return bounds
 	}
 	return ui.Rect{}
 }

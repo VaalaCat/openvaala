@@ -18,7 +18,7 @@ import type {
 
 export type BrowserPhase =
   "idle" | "attaching" | "connected" | "disconnected" | "ended"
-export type BrowserViewport = "auto" | "desktop" | "phone"
+export type BrowserViewport = "auto" | "desktop" | "phone" | "custom"
 
 // 串流通知中可供切换的 Chrome 标签页。
 type ChromeTab = { tabId: string; title: string; url: string; active: boolean }
@@ -70,6 +70,20 @@ export function getBrowserElementTitle(
   const snippet = Array.from(text.trim().replace(/\s+/g, " "))
   if (!snippet.length) return name
   return `${name}「${snippet.slice(0, 16).join("").trimEnd()}${snippet.length > 16 ? "…" : ""}」`
+}
+
+export function getReferenceLineRange(source: ReferenceContent["source"]) {
+  return source.start_line === source.end_line
+    ? String(source.start_line)
+    : `${source.start_line}-${source.end_line}`
+}
+
+export function getReferenceSourceTitle({ source, excerpt }: ReferenceContent) {
+  if (source.kind === "browser_log") return excerpt.split(/\r?\n/, 1)[0].trim()
+  if (source.browser_element)
+    return getBrowserElementTitle(source.browser_element, excerpt)
+  if (!source.location) return ""
+  return `${source.location.path.split("/").at(-1)}:${getReferenceLineRange(source)}`
 }
 
 // 将地址栏中的域名及本机短地址补为 HTTP(S) 地址。
@@ -157,6 +171,20 @@ export class BrowserSession {
   )
   readonly $command = atom<{ id: string; action: string } | undefined>()
   readonly $tabs = atom<ChromeTab[]>([])
+  // null 表示刚请求新建的网页，undefined 表示尚未收到初始标签列表。
+  private readonly addressDraft = atom<
+    { tabID: string | null | undefined; value: string } | undefined
+  >()
+  private pendingNewTab?: ReadonlySet<string>
+  readonly $addressDraft = computed(
+    [this.addressDraft, this.$tabs],
+    (draft, tabs) =>
+      draft &&
+      (draft.tabID === null ||
+        draft.tabID === tabs.find((tab) => tab.active)?.tabId)
+        ? draft.value
+        : undefined
+  )
   private readonly readOnly = atom(false)
   readonly $readOnly: ReadableAtom<boolean> = this.readOnly
   private pressedMouse?: BrowserInput
@@ -320,6 +348,28 @@ export class BrowserSession {
     }
   }
 
+  // 输入绑定到活动网页；刚新建时等串流报告网页 ID。
+  setAddressDraft(value: string): void {
+    const tabID = this.pendingNewTab
+      ? null
+      : this.$tabs.get().find((tab) => tab.active)?.tabId
+    this.addressDraft.set({ tabID, value })
+  }
+
+  // 从当前串流状态读取将要提交的地址，不使用旧渲染的输入值。
+  async submitAddress(): Promise<boolean> {
+    if (this.pendingNewTab) return true
+    const draft = this.addressDraft.get()
+    const next = normalizeBrowserURL(
+      this.$addressDraft.get() ?? this.$url.get()
+    )
+    if (!next) return false
+    await this.attach(next)
+    if (this.$phase.get() === "connected" && this.addressDraft.get() === draft)
+      this.addressDraft.set(undefined)
+    return true
+  }
+
   // 接入已有会话或提交一次新地址，已接入时直接导航。
   async attach(openURL?: string): Promise<void> {
     // 1. 只在前台接入，同一时间只提交一次请求。
@@ -402,6 +452,8 @@ export class BrowserSession {
     this.pendingLink = undefined
     this.cancelSelection()
     this.$command.set(undefined)
+    this.pendingNewTab = undefined
+    this.addressDraft.set(undefined)
     this.$tabs.set([])
     this.$url.set("")
     this.frameListener?.(undefined)
@@ -416,7 +468,24 @@ export class BrowserSession {
   ): Promise<void> {
     // 1. 操作失败交由发起操作的面板处理。
     if (this.disposed) return
-    await this.connection.call("browser/control", { ...params, ...this.target })
+    const pending =
+      params.action === "tab_new" && !params.url
+        ? new Set(this.$tabs.get().map((tab) => tab.tabId))
+        : undefined
+    if (pending) this.pendingNewTab = pending
+    try {
+      await this.connection.call("browser/control", {
+        ...params,
+        ...this.target,
+      })
+    } catch (error) {
+      if (pending && this.pendingNewTab === pending) {
+        this.pendingNewTab = undefined
+        if (this.addressDraft.get()?.tabID === null)
+          this.addressDraft.set(undefined)
+      }
+      throw error
+    }
     // 2. 结束共享会话时同步释放接入。
     if (params.action === "close") {
       this.resumeSession = false
@@ -503,8 +572,27 @@ export class BrowserSession {
             active: tab.active,
           })
         }
+        const active = tabs.find((tab) => tab.active)
+        const previous = this.$tabs.get().find((tab) => tab.active)
+        if (active?.tabId !== previous?.tabId) {
+          const draft = this.addressDraft.get()
+          const pending = this.pendingNewTab
+          if (active && pending) this.pendingNewTab = undefined
+          if (draft) {
+            if (
+              active &&
+              (draft.tabID === undefined ||
+                (draft.tabID === null && pending && !pending.has(active.tabId)))
+            ) {
+              // 认领草稿时保留对象身份，避免接入回复误清随后输入的草稿。
+              draft.tabID = active.tabId
+            } else if (!(draft.tabID === null && pending && !active)) {
+              this.addressDraft.set(undefined)
+            }
+          }
+        }
+        this.$url.set(active?.url ?? "")
         this.$tabs.set(tabs)
-        this.$url.set(tabs.find((tab) => tab.active)?.url ?? "")
         break
       }
       case "url": {

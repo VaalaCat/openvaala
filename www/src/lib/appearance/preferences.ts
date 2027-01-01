@@ -4,6 +4,7 @@ import {
   setAppPreference,
 } from "../api/app-bridge"
 import { persistentAtom } from "@nanostores/persistent"
+import type { AgentSort } from "@/lib/session-tree"
 import { atom, onSet } from "nanostores"
 import { getIsMobile } from "../../hooks/use-mobile"
 import type { DesktopColorDepth } from "../../generated/desktop/desktop-viewer"
@@ -246,11 +247,10 @@ export const $gitDiffLayout = persistentAtom<GitDiffLayout | undefined>(
 
 // RightPanelTab 是对话页右栏的页签
 export type RightPanelTab =
-  "agents" | "context" | "turns" | "rpc" | "debug" | "files" | "changes"
+  "agents" | "context" | "rpc" | "debug" | "files" | "changes"
 const rightPanelTabs: readonly RightPanelTab[] = [
   "agents",
   "context",
-  "turns",
   "rpc",
   "debug",
   "files",
@@ -270,9 +270,31 @@ export const $rightPanelTab = persistentAtom<RightPanelTab>(
   }
 )
 
+// Agent 列表的显示设置应用到所有对话。
+export const $agentSort = persistentAtom<AgentSort>(
+  "openvaala.agentSort",
+  "activity",
+  {
+    encode: String,
+    decode: (value) => (value === "created" ? "created" : "activity"),
+  }
+)
+export const $showBackgroundAgents = persistentAtom<boolean>(
+  "openvaala.showBackgroundAgents",
+  false,
+  { encode: String, decode: (value) => value === "true" }
+)
+
 // 桌面对话页右栏最近一次展开时中间区和右栏的宽度比例（Panel id → 百分比）；没拖过时为空，用默认宽度
 export const $conversationLayout = persistentAtom<Record<string, number>>(
   "openvaala.conversationLayout",
+  {},
+  { encode: JSON.stringify, decode: parseLayout }
+)
+
+// 轨迹桌面详情和列表沿用上次拖过的宽度比例。
+export const $trajectoryLayout = persistentAtom<Record<string, number>>(
+  "openvaala.trajectoryLayout",
   {},
   { encode: JSON.stringify, decode: parseLayout }
 )
@@ -319,6 +341,24 @@ export const $desktopTouchMode = persistentAtom<"touchpad" | "direct" | "">(
   }
 )
 
+export const $desktopInputMethod = persistentAtom<"local" | "remote">(
+  "openvaala.desktopInputMethod",
+  "local",
+  {
+    encode: (value) => value,
+    decode: (value) => (value === "remote" ? "remote" : "local"),
+  }
+)
+
+export const $desktopScrollDirection = persistentAtom<"default" | "reverse">(
+  "openvaala.desktopScrollDirection",
+  "default",
+  {
+    encode: (value) => value,
+    decode: (value) => (value === "reverse" ? "reverse" : "default"),
+  }
+)
+
 // 保存新开浏览器的画质与接入帧率。
 export type DesktopTransferSize = "auto" | number
 export type DesktopQuality = "balanced" | "smooth" | "clear"
@@ -338,14 +378,17 @@ export const $desktopTransferSize = persistentAtom<DesktopTransferSize>(
 )
 
 // 新打开的桌面继承本机上次选择；已打开的标签各自保留颜色。
+const defaultDesktopColorDepth = 16
 export const $desktopColorDepth = persistentAtom<DesktopColorDepth>(
   "openvaala.desktopColorDepth",
-  32,
+  defaultDesktopColorDepth,
   {
     encode: String,
     decode: (saved) => {
       const depth = Number(saved)
-      return depth === 4 || depth === 8 || depth === 16 ? depth : 32
+      return depth === 4 || depth === 8 || depth === 16 || depth === 32
+        ? depth
+        : defaultDesktopColorDepth
     },
   }
 )

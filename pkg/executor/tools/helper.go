@@ -11,12 +11,14 @@ import (
 	"math"
 	"net/http"
 	"path"
+	"regexp"
 	"strings"
 
 	"golang.org/x/image/draw"
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/executor"
+	"github.com/VaalaCat/openvaala/pkg/mcpclient"
 	"github.com/VaalaCat/openvaala/pkg/terminal"
 	"github.com/VaalaCat/openvaala/pkg/utils/jsonutil"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
@@ -205,7 +207,31 @@ func encodeCommandResult(callID string, output terminal.TerminalOutput) *executo
 	return toolResult
 }
 
-// ParseCommandResult 解析 bash 或 read_command_output 的结果正文；不是命令结果时第二个返回值为 false。
+var codeModeToolReference = regexp.MustCompile(`(?:\b|\\[nrt])tools(?:\.([a-zA-Z_$][\w$]*)|\[(?:\s|\\[nrt])*\\?"([\w$-]+)\\?"(?:\s|\\[nrt])*\]|\[(?:\s|\\[nrt])*'([\w$-]+)'(?:\s|\\[nrt])*\])(?:\s|\\[nrt])*\(`)
+
+// GetCodeModeToolNames 从尚未写完或完整的原始参数中按调用顺序取工具名，并标记是否使用查找。
+func GetCodeModeToolNames(arguments string) (toolNames []string, isSearchUsed bool) {
+	// 1. 按引用名去重，单独记录 search，去掉 MCP 工具的服务名。
+	seen := make(map[string]bool)
+	for _, match := range codeModeToolReference.FindAllStringSubmatch(arguments, -1) {
+		name := match[1] + match[2] + match[3]
+		if name == "search" {
+			isSearchUsed = true
+			continue
+		}
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		if _, tool, ok := mcpclient.GetToolNameParts(name); ok {
+			name = tool
+		}
+		toolNames = append(toolNames, name)
+	}
+	return toolNames, isSearchUsed
+}
+
+// ParseCommandResult 解析命令工具的结果正文；不是命令结果时第二个返回值为 false。
 func ParseCommandResult(content json.RawMessage) (CommandResult, bool) {
 	// 1. 解码命令结果，用指针区分缺失的 output，缺少 status 或 output 时返回 false。
 	var parsed struct {

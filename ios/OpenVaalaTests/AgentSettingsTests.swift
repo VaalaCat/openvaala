@@ -22,7 +22,7 @@ struct AgentSettingsTests {
             draft.definition.acp?.paramOverwrite = ["session/load": nil]
             draft.environmentReplacements["SAMPLE"] = "stub-replacement"
         } else {
-            draft = .init(.init(name: name, description: "说明", instructions: "Answer questions", model: .init(provider: "fixture", model: "model"), tools: [], acp: .init(command: "fixture")))
+            draft = .init(.init(name: name, description: "说明", instructions: "Answer questions", model: .init(provider: "fixture", model: "model"), tools: [], codeMode: false, acp: .init(command: "fixture")))
         }
         #expect(!draft.canSave(existing: false, names: [name]))
         #expect(draft.canSave(existing: false, names: ["default"]))
@@ -44,6 +44,7 @@ struct AgentSettingsTests {
             #expect(noExternalCommand)
             #expect(loaded.tools == [])
             #expect(loaded.skills == nil)
+            #expect(loaded.codeMode == false)
             #expect(loaded.model?.model == "model")
         }
         let base = try await connection.call(RuntimeMethods.agentGet, .init(name: "default"), connectedEpoch: epoch)

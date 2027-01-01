@@ -12,6 +12,7 @@ import {
   getWorkDirectoryParts,
   getWorkLocationSettings,
   getWorkspaceActionExecutors,
+  getImplicitWorkspaceExecutor,
   getExecutorSubtitle,
   truncateWorkPath,
 } from "./work-location"
@@ -35,24 +36,47 @@ test("workspace entries use independent capabilities and the allowed executor li
     path_style: "posix",
     capabilities: ["terminal"],
   }
+  const desktop: ExecutorDetails = {
+    ...browser,
+    id: "remote",
+    capabilities: ["desktop"],
+  }
   for (const [settings, executors, want] of [
-    [{}, [local], { terminal: undefined, browser: undefined }],
-    [{}, [local, browser], { terminal: undefined, browser: "browser" }],
+    [{}, [local], { terminal: [], browser: [], desktop: [] }],
+    [{}, [local, browser], { terminal: [], browser: ["browser"], desktop: [] }],
     [
       { executor_ids: ["local", "terminal"] },
       [local, browser, terminal],
-      { terminal: "terminal", browser: undefined },
+      { terminal: ["terminal"], browser: [], desktop: [] },
     ],
     [
       { default_executor_id: "last" },
-      [browser, { ...browser, id: "last" }],
-      { terminal: undefined, browser: "last" },
+      [browser, { ...browser, id: "middle" }, { ...browser, id: "last" }],
+      { terminal: [], browser: ["last", "browser", "middle"], desktop: [] },
+    ],
+    [
+      { executor_ids: ["local"] },
+      [desktop],
+      { terminal: [], browser: [], desktop: ["remote"] },
     ],
   ] as const) {
     assert.deepEqual(
       getWorkspaceActionExecutors(settings as ExecutorSettings, [...executors]),
       want
     )
+  }
+})
+
+test("workspace actions never choose among multiple non-default machines", () => {
+  for (const [settings, candidates, want] of [
+    [{ default_executor_id: "work" }, ["other", "work"], "work"],
+    [{ default_executor_id: "work" }, ["other"], "other"],
+    [{ default_executor_id: "work" }, ["other", "remote"], null],
+    [{ default_executor_id: "work" }, [], undefined],
+    [{}, ["other", "local"], "local"],
+    [{}, ["other", "remote"], null],
+  ] as const) {
+    assert.equal(getImplicitWorkspaceExecutor(settings, [...candidates]), want)
   }
 })
 

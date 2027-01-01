@@ -18,7 +18,8 @@ export function ApplyPatchTool(props: ToolRendererProps) {
   const { t } = useTranslation()
   const { result } = props
   const patch = getStringField(props.arguments.value, "patch")
-  const changes = getPatchFileChanges(patch ?? "")
+  const changes =
+    props.state === "interrupted" ? [] : getPatchFileChanges(patch ?? "")
   // 结果正文同 pkg/executor/tools 的 applyPatchResult：outcome 是 applied 或 partially_applied；
   // added、updated、deleted 没有对应文件时是 null
   const content = result?.content

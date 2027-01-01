@@ -53,6 +53,7 @@ import type {
   Content,
   ConversationID,
   InputID,
+  ItemID,
   SessionInputMode,
   SkillInfo,
 } from "@/lib/api/protocol.gen"
@@ -104,6 +105,7 @@ export type ComposerProps = {
         isRunning: boolean
         sessionControls: ReactNode
         contextUsage: ReactNode
+        onInputSubmitted?(itemID: ItemID): void
         onSideConversation?(question: string): Promise<void>
         // 输入框挂上时是否直接获得焦点
         autoFocus?: boolean
@@ -182,7 +184,12 @@ export function Composer(props: ComposerProps) {
         target.sync.conversationID,
         target.uploadFile
       )
-      await target.sync.submitInput(content, variables.mode, variables.inputID)
+      const itemID = await target.sync.submitInput(
+        content,
+        variables.mode,
+        variables.inputID
+      )
+      target.onInputSubmitted?.(itemID)
       return true
     },
   })
@@ -335,9 +342,10 @@ export function Composer(props: ComposerProps) {
     const latest = getDraft(serverID, draftID)
     for (const [i, item] of entries.entries()) {
       const file = files[i]
-      const error = file.size > attachmentBudgetBytes
-        ? t("externalSession.tooLarge")
-        : undefined
+      const error =
+        file.size > attachmentBudgetBytes
+          ? t("externalSession.tooLarge")
+          : undefined
       const stageFile =
         !error && !file.type.startsWith("image/") && !("sync" in props)
       attachmentStatus.set(item, {
@@ -476,6 +484,7 @@ export function Composer(props: ComposerProps) {
 
   return (
     <form
+      data-conversation-composer
       className="relative"
       onSubmit={(event) => {
         event.preventDefault()
@@ -562,7 +571,7 @@ export function Composer(props: ComposerProps) {
             {materials.map(({ content, index }) => (
               <div key={index} className="flex min-w-0 items-start gap-2">
                 <Collapsible className="min-w-0 flex-1">
-                  <CollapsibleTrigger className="text-ui text-help">
+                  <CollapsibleTrigger className="text-help text-ui">
                     {t("composer.contextMaterial")}
                   </CollapsibleTrigger>
                   <CollapsibleContent className="max-h-40 overflow-auto text-body wrap-anywhere whitespace-pre-wrap">
@@ -599,6 +608,7 @@ export function Composer(props: ComposerProps) {
         )}
         <InputGroupTextarea
           ref={textareaRef}
+          data-conversation-input={sync ? "" : undefined}
           rows={1}
           value={text}
           aria-label={t("composer.label")}

@@ -104,7 +104,10 @@ func TestEnvdConnect(t *testing.T) {
 				script := fmt.Sprintf("#!/bin/sh\nprintf 'start\n' >> %q\nexec %q \"$@\"\n", filepath.Join(root, "mcp-starts"), mcp)
 				require.NoError(t, os.WriteFile(launcher, []byte(script), 0700))
 				mcpConfig = fmt.Sprintf("id: envdprobe\ntype: stdio\ncommand: %q\nexecutors: [%s]\n", launcher, id)
-				fixture.writeConfigFiles(t, map[string]string{"mcp_servers/envdprobe.yaml": mcpConfig})
+				fixture.writeConfigFiles(t, map[string]string{
+					"agents/direct-mcp.yaml":     strings.Replace(directMCPAgentFile, "name: assistant", "name: direct-mcp", 1),
+					"mcp_servers/envdprobe.yaml": mcpConfig,
+				})
 				_, err = control.ReloadConfig(ctx)
 				require.NoError(t, err)
 				if browser, browserErr := exec.LookPath("agent-browser"); browserErr == nil {
@@ -363,7 +366,7 @@ func TestEnvdConnect(t *testing.T) {
 					require.NoError(t, os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: reconnect-probe\ndescription: Project skill after envd reconnect\n---\nTest skill.\n"), 0600))
 					require.NoError(t, os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("Project rule after envd reconnect\n"), 0600))
 					openedAt := time.Now()
-					fresh, err := control.CreateConversation(ctx, &runtimeclient.CreateConversationRequest{AgentName: "assistant", ExecutorSettings: defs.ExecutorSettings{DefaultExecutorID: id}})
+					fresh, err := control.CreateConversation(ctx, &runtimeclient.CreateConversationRequest{AgentName: "direct-mcp", ExecutorSettings: defs.ExecutorSettings{DefaultExecutorID: id}})
 					require.NoError(t, err)
 					watcher := openRuntimeObserver(t, fixture.config, fresh.ID)
 					defer watcher.stop()
@@ -422,7 +425,6 @@ func TestEnvdConnect(t *testing.T) {
 							started, release, finished := filepath.Join(root, name+"-started"), filepath.Join(root, name+"-release"), filepath.Join(root, name+"-finished")
 							observer.startTurn(t, "Call the remote MCP tool")
 							first := fixture.model.next(t)
-							require.Contains(t, getModelToolNames(first.body), "mcp__envdprobe__slow")
 							first.reply <- e2eModelReply{tool: "mcp__envdprobe__slow", arguments: fmt.Sprintf(`{"started":%q,"release":%q,"finished":%q}`, started, release, finished)}
 							waitForFile := func(path string) {
 								t.Helper()
@@ -481,8 +483,14 @@ func TestEnvdConnect(t *testing.T) {
 					require.NoError(t, err)
 					watcher := openRuntimeObserver(t, fixture.config, fresh.ID)
 					defer watcher.stop()
-					request, _ := fixture.runTurn(t, watcher, "List available tools", e2eModelReply{text: "done"})
-					require.NotContains(t, getModelToolNames(request.body), "mcp__envdprobe__pid")
+					watcher.startTurn(t, "Try the revoked MCP tool")
+					fixture.model.next(t).reply <- e2eModelReply{tool: "mcp__envdprobe__pid", arguments: `{}`}
+					request := fixture.model.next(t)
+					result := getModelToolResult(t, request.body)
+					require.NotNil(t, result.Error)
+					require.Equal(t, "tool_not_found", result.Error.Code)
+					request.reply <- e2eModelReply{text: "done"}
+					readTurnFinished(t, watcher, defs.TurnStatusCompleted)
 					after, err := os.ReadFile(marker)
 					require.NoError(t, err)
 					require.Equal(t, before, after)
@@ -823,13 +831,12 @@ waitClose:
 
 }
 
-// callEnvdMCPPID 让 Agent 列出并调用机器上的 MCP 工具，返回其进程号。
+// callEnvdMCPPID 让 Agent 调用机器上的 MCP 工具，返回其进程号。
 func callEnvdMCPPID(t *testing.T, fixture *conversationManagementFixture, observer *runtimeObserver) string {
 	t.Helper()
 	const tool = "mcp__envdprobe__pid"
 	observer.startTurn(t, "Get the remote MCP process ID")
 	first := fixture.model.next(t)
-	require.Contains(t, getModelToolNames(first.body), tool)
 	first.reply <- e2eModelReply{tool: tool, arguments: `{}`}
 	second := fixture.model.next(t)
 	pid := getMCPToolResultText(t, second.body)

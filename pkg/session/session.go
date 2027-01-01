@@ -185,8 +185,8 @@ func NewSession(opt *SessionOpt) (Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	// 2. 为每个有工作区、能跑命令的执行环境创建命令工具。
-	sessionTools, err := tools.NewSessionCommandTools(sessionOpt.Environments, terminalManager)
+	// 2. 按执行环境的能力创建命令和文件复制工具。
+	sessionTools, err := tools.NewSessionTools(sessionOpt.Environments, terminalManager)
 	if err != nil {
 		return nil, err
 	}
@@ -879,6 +879,7 @@ func (s *sessionImpl) startTurn(ctx context.Context, events chan<- SessionEvent,
 	toolExecutorOpt.ToolNames = s.opt.Agent.ToolNames
 	toolExecutorOpt.HarnessToolProfile = turnOpt.Model.GetHarnessToolProfile()
 	toolExecutorOpt.MCPServerIDs = s.opt.Agent.MCPServerIDs
+	toolExecutorOpt.CodeModeEnabled = s.opt.Agent.CodeModeEnabled
 	toolExecutorOpt.Hooks = s.opt.Hooks
 	toolExecutorOpt.Session = s.opt.Session
 	toolExecutor, err := executor.NewToolExecutor(toolExecutorOpt)

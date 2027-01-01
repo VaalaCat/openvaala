@@ -30,6 +30,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	"github.com/VaalaCat/openvaala/pkg/runtimeserver"
+	"github.com/VaalaCat/openvaala/pkg/telemetry/telemetrytest"
 	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 )
@@ -713,4 +714,27 @@ func TestDesktopAttachWaitsForResponse(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDesktopHostSessionWarning(t *testing.T) {
+	logs := telemetrytest.NewPipeline(t)
+	message := "session: invalid wire message: host.visual_ack expected=1 received=2 sent=0"
+	h := startTestServerWithIdleTimeout(t, logs.Telemetry, 0, func(opt *runtimeserver.RuntimeServerOpt) {
+		opt.Runtime = &desktopTestRuntime{Runtime: opt.Runtime, run: func(context.Context, *runtime.AttachDesktopParams, io.ReadWriteCloser, runtime.DesktopPreview) error {
+			return &desktopwire.DesktopError{Code: desktopwire.DesktopErrorConnectionLost, Message: message}
+		}}
+	})
+	peer := h.dial(t)
+	peer.initialize(t)
+	var attached runtimeprotocol.DesktopAttachResult
+	peer.callResult(t, "desktop/attach", runtime.AttachDesktopParams{ExecutorID: "test-executor", ProtocolVersion: session.Version}, &attached)
+	logs.WaitLogRecords(t, "desktop host session ended", 1)
+	warnings := logs.GetLogRecords(t, "desktop host session ended")
+	require.Len(t, warnings, 1)
+	require.NotEmpty(t, attached.DesktopID)
+	require.Equal(t, attached.DesktopID, warnings[0]["desktop_id"])
+	require.Equal(t, "test-executor", warnings[0]["executor"])
+	require.Equal(t, message, warnings[0]["error"])
+	require.Equal(t, "WARN", warnings[0]["level"])
+	t.Log(warnings[0])
 }

@@ -35,6 +35,7 @@ import { SettingsRow } from "@/components/settings/settings-row"
 import { SettingsSection } from "@/components/settings/settings-section"
 import { useServerConnection } from "@/components/server-connection-provider"
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu"
+import { $servers, getServerDisplay } from "@/lib/api/servers"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import type {
   DesktopConfig,
@@ -106,6 +107,11 @@ export function ExecutorSettingsPage() {
   const serverID = connection.getServerID()
   const connected = useStore(connection.$state) === "connected"
   const { profileID, computer } = useThisComputer()
+  const servers = useStore($servers)
+  const serverName = getServerDisplay(
+    servers.find((server) => server.url === connection.entry.url) ??
+      connection.entry
+  ).name
   const executors = useQuery(executorListOptions(connection))
   const configurations = useQuery(executorConfigListOptions(connection))
   const configByID = new Map(
@@ -210,7 +216,10 @@ export function ExecutorSettingsPage() {
           <SettingsSection title={t("settings.executors.thisComputer")}>
             {computerExecutor && renderExecutor(computerExecutor, true)}
             <SettingsRow
-              title={t("settings.executors.connectThisServer")}
+              title={t("settings.executors.allowRemoteUse")}
+              description={t("settings.executors.allowRemoteUseHint", {
+                server: serverName,
+              })}
               disabled={
                 !connected || !configurations.data || computerAction.isPending
               }
@@ -222,7 +231,8 @@ export function ExecutorSettingsPage() {
             />
             {computerID && (
               <SettingsRow
-                title={t("settings.executors.connectAtLogin")}
+                title={t("settings.executors.startAtLogin")}
+                description={t("settings.executors.startAtLoginHint")}
                 disabled={computerAction.isPending}
                 switch={{
                   checked: computerState.autoStart,

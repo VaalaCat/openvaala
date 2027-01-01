@@ -1,4 +1,4 @@
-import { CheckIcon, RotateCcwIcon, TerminalIcon } from "lucide-react"
+import { CheckIcon, RotateCcwIcon } from "lucide-react"
 import { useStore } from "@nanostores/react"
 import type { Model } from "flexlayout-react"
 import { useTranslation } from "react-i18next"
@@ -7,8 +7,7 @@ import {
   WorkspaceTabCloseIcon,
   WorkspaceTabTitle,
 } from "@/components/workspace/workspace-tab-label"
-import { BrowserEntry } from "./browser-panel"
-import { RemoteDesktopEntry } from "./remote-desktop-panel"
+import { WorkspaceOpenEntries } from "./workspace-open-entries"
 import { Button } from "@/components/ui/button"
 import {
   Drawer,
@@ -40,9 +39,7 @@ export function WorkspaceTabDrawer({
   const defaultExecutorID = useFileDefaultExecutor(workspace.conversationID)
   const browserTitles = useStore(workspace.$browserTitles)
   const isTerminalRunning = useIsTerminalRunning(workspace, selectedTabID)
-  const { executors, retry } = useWorkspaceActionExecutors(
-    workspace.conversationID
-  )
+  const openActions = useWorkspaceActionExecutors(workspace.conversationID)
   return (
     <Drawer open={open} onOpenChange={onOpenChange}>
       <DrawerContent className="text-body [--drawer-content-max-height:85svh]">
@@ -101,31 +98,9 @@ export function WorkspaceTabDrawer({
           })}
         </ul>
         <DrawerFooter className="flex-row flex-wrap border-t pt-4 [&>button]:min-h-10 [&>button]:gap-icon-label">
-          {(!executors || executors.terminal) && (
-            <Button
-              variant="outline"
-              className="flex-1 text-ui"
-              disabled={!executors?.terminal && !retry}
-              onClick={() => {
-                if (retry) return retry()
-                void workspace.openTerminal()
-                onOpenChange(false)
-              }}
-            >
-              <TerminalIcon data-icon="inline-start" />
-              {t("workspace.terminal.screen")}
-            </Button>
-          )}
-          {(!executors || executors.browser) && (
-            <BrowserEntry
-              workspace={workspace}
-              executorID={executors?.browser}
-              retry={retry}
-              onOpened={() => onOpenChange(false)}
-            />
-          )}
-          <RemoteDesktopEntry
+          <WorkspaceOpenEntries
             workspace={workspace}
+            actions={openActions}
             onOpened={() => onOpenChange(false)}
           />
           {isTerminalRunning && (

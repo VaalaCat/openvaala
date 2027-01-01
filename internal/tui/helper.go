@@ -21,6 +21,7 @@ import (
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/executor/tools"
 	"github.com/VaalaCat/openvaala/pkg/mcpclient"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
@@ -772,9 +773,9 @@ func getStringArgument(arguments, name string) string {
 
 // getToolExecutor 返回工具调用显示的 Executor。
 func getToolExecutor(call *toolCall, defaultExecutorID string) string {
-	// 1. Agent 协作工具返回空；已有结果时直接取结果中的 Executor，尚无结果时取参数或默认 Executor。
+	// 1. 不标注 Agent 协作、环境列表及固定环境的脚本工具；其他工具取结果、参数或默认 Executor。
 	switch call.call.Name {
-	case "spawn_agent", "send_message", "interrupt_agent", "list_agents", "list_executors", "read_session_history", "wait_agent":
+	case "spawn_agent", "send_message", "interrupt_agent", "list_agents", "list_executors", "read_session_history", "wait_agent", executor.CodeExecToolName:
 		return ""
 	}
 	if call.result != nil {

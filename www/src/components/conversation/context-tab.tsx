@@ -1,22 +1,15 @@
-import { shouldShowLoadError } from "@/lib/rpc-error"
+import { useMemo, useState } from "react"
 import { useStore } from "@nanostores/react"
-import {
-  Tooltip,
-  TooltipTrigger,
-  TooltipContent,
-} from "@/components/ui/tooltip"
-import { OverflowTooltip } from "@/components/base/overflow-tooltip"
-import { useState, type ReactNode } from "react"
-import type { ParseKeys } from "i18next"
-import { RefreshCwIcon } from "lucide-react"
 import { useQuery } from "@tanstack/react-query"
 import { useTranslation } from "react-i18next"
+import { ChevronDownIcon, RefreshCwIcon, WaypointsIcon } from "lucide-react"
 import { JsonView } from "@/components/base/json-view"
 import { TokenNumberValue } from "@/components/base/token-number-value"
 import { QueryState } from "@/components/base/query-state"
-import { DisclosureChevron } from "@/components/conversation/item-notice"
+import { ScrollableTabsList } from "@/components/base/scrollable-tabs-list"
 import { useServerConnection } from "@/components/server-connection-provider"
 import { Button } from "@/components/ui/button"
+import { Tabs, TabsContent, TabsTrigger } from "@/components/ui/tabs"
 import {
   Collapsible,
   CollapsibleContent,
@@ -25,186 +18,355 @@ import {
 import { LatticeLoader } from "@/components/base/lattice-loader"
 import type { ConversationSync } from "@/lib/api/conversation-sync"
 import type {
-  ContextUsageSource,
-  ModelDefinition,
   SessionContextUsage,
   SessionDetails,
 } from "@/lib/api/protocol.gen"
 import { contextUsageOptions, sessionDetailsOptions } from "@/lib/query/session"
 import { formatModelRef } from "@/lib/utils"
+import { shouldShowLoadError } from "@/lib/rpc-error"
+import { trajectoryItemSummary } from "@/lib/trajectory"
+import { TrajectoryFacts } from "./trajectory-details"
 
-const contextSourceKeys = {
-  actual: "conversation.context.source.actual",
-  estimated: "conversation.context.source.estimated",
-  unknown: "conversation.context.source.unknown",
-} as const satisfies Record<ContextUsageSource, ParseKeys>
+const usageKeys = {
+  system: "conversation.panel.context.systemTokens",
+  definitions: "conversation.panel.context.toolTokens",
+  tool: "trajectory.toolTraffic",
+  user: "trajectory.dialogue",
+  reasoning: "trajectory.reasoning",
+  other: "trajectory.other",
+} as const
 
-// 展示下一次预计占用和最近请求用量，按需读取 Session 详情。
-export function ContextTab({ sync }: { sync: ConversationSync }) {
-  // 1. 查询用量，Session 详情只在展开时读取。
+// 用量、配置与原始记录共用已缓存的上下文查询。
+export function ContextTab({
+  sync,
+  onOpenMessage,
+  onToggleTrajectory,
+}: {
+  sync: ConversationSync
+  onOpenMessage(id: string): void
+  onToggleTrajectory?(): void
+}) {
   const { t } = useTranslation()
   const connection = useServerConnection()
   const isConnected = useStore(connection.$state) === "connected"
   const sessionID = sync.getFollowedSessionID()
-  const [isDetailsOpen, setIsDetailsOpen] = useState(false)
+  const [tab, setTab] = useState("usage")
   const usage = useQuery(
     contextUsageOptions(connection, sync.conversationID, sessionID)
   )
   const details = useQuery({
     ...sessionDetailsOptions(connection, sync.conversationID, sessionID),
-    enabled: isDetailsOpen,
+    enabled: isConnected && tab === "configuration",
+    staleTime: 60_000,
   })
-  const isFetching = usage.isFetching || details.isFetching
-
-  // 2. 主数字保持外露，配置和原始数据各自折叠。
+  const busy = usage.isFetching || details.isFetching
   return (
-    <div className="flex min-w-0 flex-col gap-4">
-      <section className="flex min-w-0 flex-col gap-2">
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="text-section">
-            {t("conversation.panel.context.nextRequest")}
-          </h3>
+    <Tabs value={tab} onValueChange={setTab} className="h-full min-h-0 gap-0">
+      <div className="trajectory-context-tabs flex min-w-0 shrink-0 items-center justify-between border-b px-1">
+        <ScrollableTabsList variant="line">
+          <TabsTrigger value="usage">{t("trajectory.usage")}</TabsTrigger>
+          <TabsTrigger value="configuration">
+            {t("trajectory.sessionConfig")}
+          </TabsTrigger>
+          <TabsTrigger value="raw">
+            {t("conversation.panel.rawData")}
+          </TabsTrigger>
+        </ScrollableTabsList>
+        <div className="trajectory-context-actions">
+          {onToggleTrajectory && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="trajectory-context-entry-button text-caption"
+              aria-label={t("trajectory.title")}
+              onClick={onToggleTrajectory}
+            >
+              <WaypointsIcon />
+              <span>{t("trajectory.title")}</span>
+            </Button>
+          )}
           <Button
-            variant="outline"
-            className="text-ui"
-            disabled={isFetching || !isConnected}
+            variant="ghost"
+            size="icon-xs"
+            aria-label={t("conversation.panel.refresh")}
+            disabled={busy || !isConnected}
             onClick={() => {
               void usage.refetch()
-              if (isDetailsOpen) void details.refetch()
+              if (tab === "configuration") void details.refetch()
             }}
           >
-            {isFetching ? (
-              <LatticeLoader
-                data-icon="inline-start"
-                aria-label={t("common.loading")}
-              />
+            {busy ? (
+              <LatticeLoader aria-label={t("common.loading")} />
             ) : (
-              <RefreshCwIcon data-icon="inline-start" />
+              <RefreshCwIcon />
             )}
-            {t("conversation.panel.refresh")}
           </Button>
         </div>
+      </div>
+      <TabsContent value="usage" className="min-h-0 overflow-auto">
         <QueryState shouldShowError={shouldShowLoadError} query={usage}>
-          {(data) => <ContextUsageFacts usage={data} />}
+          {(data) => (
+            <UsageBreakdown
+              usage={data}
+              sync={sync}
+              onOpenMessage={onOpenMessage}
+            />
+          )}
         </QueryState>
-      </section>
-      <Collapsible
-        open={isDetailsOpen}
-        onOpenChange={setIsDetailsOpen}
-        className="flex min-w-0 flex-col"
-      >
-        <CollapsibleTrigger className="group flex h-8 items-center gap-2 text-section">
-          <DisclosureChevron />
-          {t("conversation.panel.details.title")}
-        </CollapsibleTrigger>
-        <CollapsibleContent
-          className="process-disclosure-panel min-w-0"
-          inert={!isDetailsOpen}
-          aria-hidden={!isDetailsOpen || undefined}
-        >
-          <div className="process-disclosure-content flex min-w-0 flex-col gap-2 pt-2">
-            <QueryState shouldShowError={shouldShowLoadError} query={details}>
-              {(data) => <SessionDetailsFacts details={data} />}
-            </QueryState>
-          </div>
-        </CollapsibleContent>
-      </Collapsible>
-      <RawData value={usage.data} />
-    </div>
+      </TabsContent>
+      <TabsContent value="configuration" className="min-h-0 overflow-auto p-3">
+        {tab === "configuration" && (
+          <QueryState shouldShowError={shouldShowLoadError} query={details}>
+            {(data) => <SessionConfiguration details={data} />}
+          </QueryState>
+        )}
+      </TabsContent>
+      <TabsContent value="raw" className="min-h-0 overflow-auto p-3">
+        {tab === "raw" && (
+          <QueryState shouldShowError={shouldShowLoadError} query={usage}>
+            {(data) => <JsonView value={data} defaultExpandDepth={1} />}
+          </QueryState>
+        )}
+      </TabsContent>
+    </Tabs>
   )
 }
 
-// 分开列出预计占用和服务商上报的最近请求；缓存读取归在输入下面。
-function ContextUsageFacts({ usage }: { usage: SessionContextUsage }) {
-  // 1. 预计值统一带近似标记，尚未测量时显示未知。
-  const { t } = useTranslation()
-  const { next_request: nextRequest, last_request: lastRequest } = usage
-  const isMeasured = nextRequest.source !== "unknown"
-  const unknown = t("conversation.context.source.unknown")
+type UsageItem = { item_id: string; category: string; tokens: number }
+
+function isUsageItem(value: unknown): value is UsageItem {
   return (
-    <div className="flex min-w-0 flex-col gap-4">
-      <FactList
-        facts={[
-          [
-            t("conversation.panel.context.estimate"),
-            <span className="inline-flex items-center gap-1">
-              <Tooltip>
-                <TooltipTrigger render={<span className="text-help" />}>
-                  {isMeasured ? (
-                    <TokenNumberValue value={nextRequest.tokens} prefix="≈" />
-                  ) : (
-                    unknown
-                  )}
-                </TooltipTrigger>
-                <TooltipContent className="text-caption">
-                  {t(contextSourceKeys[nextRequest.source])}
-                </TooltipContent>
-              </Tooltip>
-              {nextRequest.window > 0 && (
-                <>
-                  {" "}
-                  / <TokenNumberValue value={nextRequest.window} />
-                </>
-              )}
-            </span>,
-          ],
-          [
-            t("conversation.panel.context.occupancy"),
-            isMeasured && nextRequest.window > 0
-              ? `${Math.round((nextRequest.tokens / nextRequest.window) * 100)}%`
-              : unknown,
-          ],
-          [
-            t("conversation.panel.context.threshold"),
-            usage.threshold_tokens > 0 ? (
-              <TokenNumberValue value={usage.threshold_tokens} />
-            ) : (
-              unknown
-            ),
-          ],
-          [
-            t("conversation.panel.context.systemTokens"),
-            isMeasured ? (
-              <TokenNumberValue value={usage.system_tokens} prefix="≈" />
-            ) : (
-              unknown
-            ),
-          ],
-          [
-            t("conversation.panel.context.toolTokens"),
-            isMeasured ? (
-              <TokenNumberValue value={usage.tool_tokens} prefix="≈" />
-            ) : (
-              unknown
-            ),
-          ],
-        ]}
-      />
-      <section className="flex min-w-0 flex-col gap-2">
+    !!value &&
+    typeof value === "object" &&
+    "item_id" in value &&
+    typeof value.item_id === "string" &&
+    "category" in value &&
+    typeof value.category === "string" &&
+    "tokens" in value &&
+    typeof value.tokens === "number"
+  )
+}
+
+function UsageBreakdown({
+  usage,
+  sync,
+  onOpenMessage,
+}: {
+  usage: SessionContextUsage
+  sync: ConversationSync
+  onOpenMessage(id: string): void
+}) {
+  const { t } = useTranslation()
+  const { next_request: next, last_request: last } = usage
+  const items = useStore(sync.$items)
+  const { rows, calls } = useMemo(
+    () => ({
+      rows: new Map(items.map((view) => [view.item.id, view])),
+      calls: new Map(
+        items.flatMap((view) =>
+          view.item.tool_call
+            ? [[view.item.tool_call.call_id, view] as const]
+            : []
+        )
+      ),
+    }),
+    [items]
+  )
+  const sources = useMemo(() => {
+    const grouped: Record<
+      keyof typeof usageKeys,
+      { tokens: number; items: UsageItem[] }
+    > = {
+      system: { tokens: usage.system_tokens, items: [] },
+      definitions: { tokens: usage.tool_tokens, items: [] },
+      tool: { tokens: 0, items: [] },
+      user: { tokens: 0, items: [] },
+      reasoning: { tokens: 0, items: [] },
+      other: { tokens: 0, items: [] },
+    }
+    for (const item of usage.items.filter(isUsageItem)) {
+      const group =
+        item.category === "tool_call" || item.category === "tool_result"
+          ? grouped.tool
+          : item.category === "reasoning"
+            ? grouped.reasoning
+            : ["user_input", "agent_message", "assistant_text"].includes(
+                  item.category
+                )
+              ? grouped.user
+              : grouped.other
+      group.tokens += item.tokens
+      group.items.push(item)
+    }
+    const total = Object.values(grouped).reduce(
+      (acc, value) => acc + value.tokens,
+      0
+    )
+    grouped.other.tokens += Math.max(0, next.tokens - total)
+    for (const group of Object.values(grouped))
+      group.items = group.items.sort((a, b) => b.tokens - a.tokens).slice(0, 5)
+    return grouped
+  }, [usage, next.tokens])
+  const window = usage.window || next.window
+  const measured = next.source !== "unknown"
+  const percent = (count: number) => (window > 0 ? (count / window) * 100 : 0)
+  const labels = Object.keys(usageKeys) as (keyof typeof usageKeys)[]
+  return (
+    <>
+      <section className="trajectory-context-meter">
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+          <strong className="text-title tabular-nums">
+            {measured && window > 0
+              ? `${Math.round(percent(next.tokens))}%`
+              : "—"}
+          </strong>
+          <span className="text-ui color-muted">
+            {measured && <TokenNumberValue value={next.tokens} prefix="≈" />}
+            {window > 0 && (
+              <>
+                {" "}
+                / <TokenNumberValue value={window} />
+              </>
+            )}
+          </span>
+        </div>
+        <div
+          className="trajectory-context-bar"
+          role="img"
+          aria-label={t("conversation.panel.context.occupancy")}
+        >
+          {labels.map((label) => (
+            <span
+              key={label}
+              data-usage-kind={label}
+              style={{ flexBasis: `${percent(sources[label].tokens)}%` }}
+            />
+          ))}
+          {window > 0 && usage.threshold_tokens > 0 && (
+            <span
+              className="trajectory-context-threshold"
+              style={{
+                insetInlineStart: `${Math.min(100, percent(usage.threshold_tokens))}%`,
+              }}
+            />
+          )}
+        </div>
+        {usage.threshold_tokens > 0 && (
+          <div className="text-caption color-muted">
+            <TokenNumberValue value={usage.threshold_tokens} />{" "}
+            {t("conversation.panel.context.threshold")}
+          </div>
+        )}
+      </section>
+      <div className="trajectory-context-categories">
+        {labels.map((label) => {
+          const { tokens, items: top } = sources[label]
+          const caption = (
+            <>
+              <span
+                className="trajectory-context-swatch"
+                data-usage-kind={label}
+              />
+              <span className="min-w-0 truncate">{t(usageKeys[label])}</span>
+              <span>
+                {measured ? (
+                  <TokenNumberValue
+                    value={tokens}
+                    prefix="≈"
+                    interactive={false}
+                  />
+                ) : (
+                  "—"
+                )}
+              </span>
+            </>
+          )
+          const cap =
+            label !== "system" && label !== "definitions" && top.length > 0
+          if (!cap)
+            return (
+              <div
+                className="trajectory-context-category text-table"
+                key={label}
+              >
+                {caption}
+              </div>
+            )
+          return (
+            <Collapsible key={label}>
+              <CollapsibleTrigger className="trajectory-context-category trajectory-context-trigger text-table">
+                {caption}
+                <ChevronDownIcon aria-hidden />
+              </CollapsibleTrigger>
+              <CollapsibleContent>
+                {top.map((entry) => {
+                  const view = rows.get(entry.item_id)
+                  const callID = view?.item.tool_result?.call_id
+                  const source = callID ? calls.get(callID) : view
+                  const summary = source && trajectoryItemSummary(source)
+                  const text = source
+                    ? [summary?.name, summary?.text]
+                        .filter(Boolean)
+                        .join(" ") || source.item.kind
+                    : t("trajectory.earlierEntry")
+                  return (
+                    <button
+                      type="button"
+                      className="trajectory-context-category trajectory-context-entry text-table"
+                      key={entry.item_id}
+                      onClick={() => onOpenMessage(entry.item_id)}
+                    >
+                      <span />
+                      <span className="truncate">
+                        {text.replace(/[\t\r\n]+/g, " ")}
+                      </span>
+                      <TokenNumberValue
+                        value={entry.tokens}
+                        prefix="≈"
+                        interactive={false}
+                      />
+                    </button>
+                  )
+                })}
+              </CollapsibleContent>
+            </Collapsible>
+          )
+        })}
+      </div>
+      <section className="trajectory-context-last">
         <h3 className="text-section">
           {t("conversation.panel.context.lastRequest")}
         </h3>
-        {lastRequest ? (
-          <FactList
+        {last ? (
+          <TrajectoryFacts
             facts={[
               [
                 t("conversation.panel.details.model"),
-                formatModelRef(lastRequest.model),
+                formatModelRef(last.model),
               ],
               [
                 t("conversation.panel.context.input"),
-                <TokenNumberValue value={lastRequest.usage.input} />,
+                <TokenNumberValue value={last.usage.input} />,
               ],
               [
                 t("conversation.panel.context.cacheRead"),
-                <TokenNumberValue value={lastRequest.usage.cache_read} />,
+                <>
+                  <TokenNumberValue value={last.usage.cache_read} />
+                  {last.usage.input > 0 && (
+                    <span className="ms-2 text-token">
+                      {Math.round(
+                        (last.usage.cache_read / last.usage.input) * 100
+                      )}
+                      %
+                    </span>
+                  )}
+                </>,
               ],
               [
                 t("conversation.panel.context.output"),
-                <TokenNumberValue value={lastRequest.usage.output} />,
+                <TokenNumberValue value={last.usage.output} />,
               ],
             ]}
-            indentLabel={t("conversation.panel.context.cacheRead")}
           />
         ) : (
           <p className="text-caption color-muted">
@@ -212,23 +374,27 @@ function ContextUsageFacts({ usage }: { usage: SessionContextUsage }) {
           </p>
         )}
       </section>
-    </div>
+    </>
   )
 }
 
-// 列出 Session 的 Agent、模型、Executor、Skill 和工具。
-function SessionDetailsFacts({ details }: { details: SessionDetails }) {
-  // 1. 展示完整配置的摘要和可展开原始数据。
+function SessionConfiguration({ details }: { details: SessionDetails }) {
   const { t } = useTranslation()
   return (
     <>
-      <FactList
+      <TrajectoryFacts
         facts={[
           [t("conversation.panel.details.agent"), details.session.agent_name],
-          [t("conversation.panel.details.model"), getModelName(details.model)],
+          [
+            t("conversation.panel.details.model"),
+            details.model &&
+              (details.model.display_name || formatModelRef(details.model.ref)),
+          ],
           [
             t("conversation.panel.details.compactModel"),
-            getModelName(details.compact_model),
+            details.compact_model &&
+              (details.compact_model.display_name ||
+                formatModelRef(details.compact_model.ref)),
           ],
           [
             t("conversation.panel.details.executors"),
@@ -244,79 +410,14 @@ function SessionDetailsFacts({ details }: { details: SessionDetails }) {
             t("conversation.panel.details.tools", {
               count: details.tools.length,
             }),
-            details.tools.join(", "),
+            details.tools.map((tool) => tool.name).join(", "),
           ],
         ]}
       />
-      <RawData value={details} />
+      <details className="mt-3">
+        <summary>{t("conversation.panel.rawData")}</summary>
+        <JsonView value={details} defaultExpandDepth={1} />
+      </details>
     </>
   )
-}
-
-// 按需展开已取得的原始数据。
-function RawData({ value }: { value: unknown }) {
-  // 1. 未取得数据时不展示空入口。
-  const { t } = useTranslation()
-  if (value === undefined) return null
-  return (
-    <Collapsible className="min-w-0">
-      <CollapsibleTrigger className="group flex h-8 items-center gap-2 text-ui color-muted">
-        <DisclosureChevron />
-        {t("conversation.panel.rawData")}
-      </CollapsibleTrigger>
-      <CollapsibleContent
-        className="process-disclosure-panel"
-        render={(props, state) => (
-          <div
-            {...props}
-            inert={!state.open}
-            aria-hidden={!state.open || undefined}
-          />
-        )}
-      >
-        <div className="process-disclosure-content">
-          <JsonView value={value} defaultExpandDepth={1} />
-        </div>
-      </CollapsibleContent>
-    </Collapsible>
-  )
-}
-
-// 字段名和数值按两列对齐；长名称只在截断时提供完整提示。
-function FactList({
-  facts,
-  indentLabel,
-}: {
-  facts: [string, ReactNode][]
-  indentLabel?: string
-}) {
-  // 1. 数量控件保留触摸和键盘入口，名称单行省略。
-  return (
-    <dl className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-1 text-table">
-      {facts.map(([label, value]) => (
-        <div key={label} className="contents">
-          <dt
-            className="color-muted"
-            style={
-              label === indentLabel ? { paddingInlineStart: 12 } : undefined
-            }
-          >
-            {label}
-          </dt>
-          <OverflowTooltip
-            disabled={typeof value !== "string"}
-            render={<dd className="min-w-0 truncate text-right tabular-nums" />}
-          >
-            {value || "—"}
-          </OverflowTooltip>
-        </div>
-      ))}
-    </dl>
-  )
-}
-
-// 模型优先使用显示名，其次使用 provider/model。
-function getModelName(model: ModelDefinition | null): string {
-  // 1. 读取模型显示名。
-  return model ? model.display_name || formatModelRef(model.ref) : ""
 }

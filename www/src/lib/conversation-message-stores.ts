@@ -1,6 +1,11 @@
 import { computed, type ReadableAtom } from "nanostores"
+import {
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useSyncExternalStore,
+} from "react"
 import type { ConversationSync } from "./api/conversation-sync"
-import { $rightPanelTab } from "./appearance/preferences"
 import {
   $processAggregation,
   defaultProcessAggregation,
@@ -12,12 +17,34 @@ export interface ConversationMessageStores {
   $messageRows: ReadableAtom<MessageRow[]>
   // 对话里是否已有 Item？还没保存的新对话没有；流式增量不触发订阅它的组件重绘
   $hasItems: ReadableAtom<boolean>
-  // 只在调试页签打开时有内容，其他页签不随消息正文更新
-  $debugRows: ReadableAtom<MessageRow[]>
 }
 
 const emptyMessageRows: MessageRow[] = []
 const messageStores = new WeakMap<ConversationSync, ConversationMessageStores>()
+
+// 隐藏的阅读区保留上次显示的行和滚动位置，切回时一次读最新数据。
+export function useVisibleConversationStore<T>(
+  store: ReadableAtom<T>,
+  visible: boolean
+): T {
+  const displayed = useRef<{ store: ReadableAtom<T>; value: T }>(undefined)
+  const subscribe = useCallback(
+    (notify: () => void) => (visible ? store.listen(notify) : () => {}),
+    [store, visible]
+  )
+  const getSnapshot = useCallback(
+    () =>
+      !visible && displayed.current?.store === store
+        ? displayed.current.value
+        : store.get(),
+    [store, visible]
+  )
+  const value = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+  useLayoutEffect(() => {
+    displayed.current = { store, value }
+  }, [store, value])
+  return value
+}
 
 // 返回 Sync 的消息展示行；对话标签页和右栏拿到的是同一份，历史页接缝和行引用只算一次
 export function getConversationMessageStores(
@@ -47,12 +74,8 @@ export function getConversationMessageStores(
       return rows
     }
   )
-  // 3. 非调试页签不随消息正文更新。
-  const $debugRows = computed([$messageRows, $rightPanelTab], (rows, tab) =>
-    tab === "debug" ? rows : emptyMessageRows
-  )
   const $hasItems = computed(sync.$items, (items) => items.length > 0)
-  const stores = { $messageRows, $hasItems, $debugRows }
+  const stores = { $messageRows, $hasItems }
   messageStores.set(sync, stores)
   return stores
 }

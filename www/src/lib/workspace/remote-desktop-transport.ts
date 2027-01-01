@@ -15,7 +15,8 @@ export async function attachDesktopTransport(
   executorID: string,
   { signal, sessionVersion }: DesktopTransportContext,
   onClosed: (error: DesktopError) => void,
-  onHostVersionMismatch: (mismatch: DesktopHostVersionMismatchParams) => void
+  onHostVersionMismatch: (mismatch: DesktopHostVersionMismatchParams) => void,
+  onAttached: (desktopID: string) => void
 ): Promise<DesktopTransport> {
   // 1. 在 attach 回复内同步登记接收回调。
   signal.throwIfAborted()
@@ -30,6 +31,10 @@ export async function attachDesktopTransport(
   }
   const detach = (stream_id: number) => {
     void connection.call("desktop/detach", { stream_id }).catch(() => undefined)
+  }
+  const closePreview = () => {
+    stopPreview?.()
+    stopPreview = undefined
   }
   const stopBytes = connection.listenDesktopBytes((id, bytes) => {
     if (id === streamID) deliver("control", bytes)
@@ -53,8 +58,7 @@ export async function attachDesktopTransport(
     receiveData = undefined
     stopBytes()
     stopNotifications()
-    stopPreview?.()
-    stopPreview = undefined
+    closePreview()
     if (streamID !== undefined) detach(streamID)
     streamID = undefined
   }
@@ -72,6 +76,7 @@ export async function attachDesktopTransport(
           return
         }
         streamID = stream_id
+        onAttached(desktop_id)
         stopPreview = connection.openDesktopPreview(desktop_id, (bytes) =>
           deliver("preview", bytes)
         )
@@ -93,6 +98,7 @@ export async function attachDesktopTransport(
       for (const [lane, bytes] of queued.splice(0)) handler(lane, bytes)
     },
     onClose: () => {},
+    closePreview,
     close,
   }
 }

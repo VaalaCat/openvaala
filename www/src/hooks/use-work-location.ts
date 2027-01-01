@@ -21,6 +21,7 @@ import type { ExecutorDetails, ExecutorSettings } from "@/lib/api/protocol.gen"
 import { notifyFailure } from "@/lib/notify"
 import {
   getWorkspaceActionExecutors,
+  getImplicitWorkspaceExecutor,
   getRecentDirectories,
   recentDirectoryLimit,
   type WorkLocationEdits,
@@ -222,14 +223,25 @@ export function useWorkspaceActionExecutors(conversationID: string) {
       : !conversation.data && conversation.isError
         ? conversation
         : undefined
+  const settings = conversation.data?.conversation.executor_settings
+  const executors = executorList.data?.executors
+  const defaultExecutorID =
+    settings && getDefaultExecutorID(settings, executors)
+  const choices =
+    executors &&
+    getWorkspaceActionExecutors(
+      settings ?? {},
+      executors,
+      defaultExecutorID ?? null
+    )
   return {
-    executors:
-      conversation.data && executorList.data
-        ? getWorkspaceActionExecutors(
-            conversation.data.conversation.executor_settings,
-            executorList.data.executors
-          )
+    executors: settings ? choices : undefined,
+    implicitTerminalExecutorID:
+      settings && choices
+        ? getImplicitWorkspaceExecutor(settings, choices.terminal)
         : undefined,
+    desktop: choices?.desktop ?? [],
+    defaultExecutorID,
     retry:
       failed &&
       (() => {

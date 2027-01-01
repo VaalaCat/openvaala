@@ -356,7 +356,7 @@ func TestStatusPanel(t *testing.T) {
 			WorkspaceDirectory: "/home/u/code",
 		}},
 		Skills: []string{"review"},
-		Tools:  []string{"bash", "read_file"},
+		Tools:  []defs.ToolDefinition{{Name: "bash"}, {Name: "read_file"}},
 	}
 	// 2. 列出显示与刷新、token 显隐、没有直连地址、滚动与矮终端、过期结果和查询失败场景。
 	tests := []struct {

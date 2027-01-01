@@ -331,7 +331,10 @@ func (c *connectionImpl) CallTool(ctx context.Context, call *defs.Item) *defs.To
 	connection := workspace.GetEnvdWorkspaceConnection(c.opt.Workspace)
 	if connection != nil {
 		if _, err := waitEnvdMCPResult(ctx, connection, nil); err != nil {
-			return newToolErrorResult(callID, "canceled", err)
+			if ctx.Err() != nil {
+				return newToolErrorResult(callID, "canceled", err)
+			}
+			return &defs.ToolResult{CallID: callID, Error: &defs.ToolError{Code: "mcp_server_unavailable", Message: err.Error()}}
 		}
 	}
 	reply := make(chan toolCallTarget, 1)

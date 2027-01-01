@@ -14,7 +14,6 @@ import (
 	s "github.com/VaalaCat/mygo/style"
 	"github.com/VaalaCat/mygo/ui"
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
-	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 )
 
@@ -242,17 +241,13 @@ func newTerminalTab(conversation *desktopConversation, executor, directory strin
 }
 
 // openTerminal 在所属对话的指定组新建终端并请求 PTY。
-func (d *Desktop) openTerminal(conversation *desktopConversation, pane *desktopPane) {
+func (d *Desktop) openTerminal(conversation *desktopConversation, pane *desktopPane, executorID string) {
 	// 1. 已有对话才有终端标签；选中后下一帧聚焦屏幕。
-	if conversation.record.ID == "" {
+	if conversation.record.ID == "" || executorID == "" {
 		return
 	}
-	executor := conversation.getActionExecutor(defs.ExecutorCapabilityTerminal)
-	if executor == "" {
-		return
-	}
-	directory := conversation.record.ExecutorSettings.WorkspaceDirectories[executor]
-	tab := newTerminalTab(conversation, executor, directory)
+	directory := conversation.record.ExecutorSettings.WorkspaceDirectories[executorID]
+	tab := newTerminalTab(conversation, executorID, directory)
 	tab.focusRequested = true
 	pane.tabs = append(pane.tabs, tab)
 	conversation.layoutChanged = true

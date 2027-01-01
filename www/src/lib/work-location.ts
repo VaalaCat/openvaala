@@ -17,22 +17,47 @@ export interface NewConversationLocationState {
   preset?: ExecutorSettings
 }
 
-// 每项操作优先选对话的默认 Executor，否则按列表顺序取第一台可用机器。
+// 各入口的执行器按工作位置优先排序，其他项沿用服务端顺序。
 export function getWorkspaceActionExecutors(
   settings: ExecutorSettings,
-  executors: ExecutorDetails[]
-): { terminal?: string; browser?: string } {
+  executors: ExecutorDetails[],
+  desktopDefaultExecutorID: string | null = settings.default_executor_id ||
+    fallbackExecutorID
+): { terminal: string[]; browser: string[]; desktop: string[] } {
+  // 1. 终端和浏览器按对话范围筛选；用户可以查看所有支持桌面的执行器。
   const preferred = settings.default_executor_id || fallbackExecutorID
   const allowed = settings.executor_ids
-  const available = executors.filter(
-    ({ id }) => !allowed?.length || allowed.includes(id)
-  )
-  const primary = available.find(({ id }) => id === preferred)
-  const select = (capability: ExecutorCapability) =>
-    primary?.capabilities.includes(capability)
-      ? primary.id
-      : available.find((e) => e.capabilities.includes(capability))?.id
-  return { terminal: select("terminal"), browser: select("browser") }
+  const select = (
+    capability: ExecutorCapability,
+    conversationOnly: boolean
+  ) => {
+    const ids = executors
+      .filter(
+        ({ id, capabilities }) =>
+          capabilities.includes(capability) &&
+          (!conversationOnly || !allowed?.length || allowed.includes(id))
+      )
+      .map(({ id }) => id)
+    const first = conversationOnly ? preferred : desktopDefaultExecutorID
+    return first && ids.includes(first)
+      ? [first, ...ids.filter((id) => id !== first)]
+      : ids
+  }
+  return {
+    terminal: select("terminal", true),
+    browser: select("browser", true),
+    desktop: select("desktop", false),
+  }
+}
+
+// 无需选机时返回默认或唯一候选；null 表示有多台机器，需要用户选择。
+export function getImplicitWorkspaceExecutor(
+  settings: ExecutorSettings,
+  candidates: string[]
+): string | null | undefined {
+  if (candidates.length <= 1) return candidates[0]
+  const preferred = settings.default_executor_id || fallbackExecutorID
+  return candidates.includes(preferred) ? preferred : null
 }
 
 // 每个 Executor 的目录编辑和已解析值。

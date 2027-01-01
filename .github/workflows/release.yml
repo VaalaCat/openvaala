@@ -187,21 +187,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y nsis
-      - name: Set desktop package version
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          path = Path("mygo.json")
-          config = json.loads(path.read_text())
-          config["version"] = os.environ["VERSION"].removeprefix("v")
-          path.write_text(json.dumps(config, indent=2) + "\n")
-          PY
       # macOS 使用本地签名；本流程没有 Apple Developer ID 和公证凭据。
       - name: Build desktop packages
-        run: script/build-desktop.sh --platform "$PLATFORMS" --skip-frontend --skip-notarize
+        run: script/build-desktop.sh --platform "$PLATFORMS" --version "$VERSION" --skip-frontend --skip-notarize
       - name: Collect Linux desktop packages
         if: matrix.name == 'linux'
         run: |

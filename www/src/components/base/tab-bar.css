@@ -26,9 +26,13 @@
   background: var(--border);
 }
 
-/* 标签：右侧一条竖线；未选中是面板底色、弱化文字加底线，选中是内容底色、正文文字、没有底线，悬停换悬停底色 */
-.tab-bar [role="tab"],
-.workspace-layout .flexlayout__tabset_tabbar_outer [role="tab"] {
+/* 关闭按钮与标题是同一标签壳中的两个控件，标签壳负责底色和边线。 */
+:is(
+  .tab-bar [role="tab"]:not(.tab-bar-tab > [role="tab"]),
+  .tab-bar-tab,
+  .workspace-layout .flexlayout__tabset_tabbar_outer [role="tab"]
+) {
+  @apply text-ui;
   position: relative;
   z-index: 1;
   display: inline-flex;
@@ -45,35 +49,86 @@
   color: var(--muted-foreground);
   outline: none;
   box-shadow: none;
+
+  &:hover {
+    background: var(--sidebar-accent);
+    color: var(--foreground);
+  }
+  &:is([aria-selected="true"], :has(> [role="tab"][aria-selected="true"])) {
+    background: var(--background);
+    color: var(--foreground);
+    border-bottom-color: transparent;
+  }
+  &:is(:focus-visible, :has(> [role="tab"]:focus-visible)) {
+    outline: 1px solid var(--ring);
+    outline-offset: -1px;
+  }
+  & svg:not(.file-dirty-dot) {
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+  }
 }
-/* 右栏的标签：左右各 12px、不收缩；工作区的标签在 workspace.css 里自己定内边距和收缩，要给关闭按钮留位置 */
-.tab-bar [role="tab"] {
-  flex: 0 0 auto;
-  padding: 0 12px;
+
+/* 1. 工作区和内层网页标签共用宽度、标题和关闭槽位。 */
+:is(.workspace-layout .flexlayout__tab_button, .tab-bar-tab) {
+  max-width: min(16rem, 100cqw);
+  padding: 0 4px 0 12px;
+  flex: none;
 }
-.tab-bar [role="tab"]:hover,
-.workspace-layout .flexlayout__tabset_tabbar_outer [role="tab"]:hover {
-  background: var(--sidebar-accent);
-  color: var(--foreground);
+.tab-bar-tab {
+  min-width: min(6rem, 100cqw);
 }
-.tab-bar [role="tab"][aria-selected="true"],
-.workspace-layout
-  .flexlayout__tabset_tabbar_outer
-  [role="tab"][aria-selected="true"] {
-  background: var(--background);
-  color: var(--foreground);
-  border-bottom-color: transparent;
+:is(.workspace-layout .flexlayout__tab_button_content, .tab-bar-tab > [role="tab"]) {
+  flex: 1 1 auto;
+  align-self: stretch;
+  min-width: 0;
 }
-.tab-bar [role="tab"]:focus-visible,
-.workspace-layout .flexlayout__tabset_tabbar_outer [role="tab"]:focus-visible {
-  outline: 1px solid var(--ring);
-  outline-offset: -1px;
+.tab-bar-tab > [role="tab"] {
+  display: flex;
+  justify-content: flex-start;
+  height: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  outline: none;
+  box-shadow: none;
+  transition: none;
 }
-.tab-bar [role="tab"] svg,
-.workspace-layout .flexlayout__tabset_tabbar_outer [role="tab"] svg:not(.file-dirty-dot) {
-  width: 16px;
-  height: 16px;
+
+/* 2. 键盘聚焦、悬停或选中时显示关闭按钮；其他时候仅保留槽位。 */
+:is(.workspace-layout .flexlayout__tab_button_trailing, .tab-bar-tab-close) {
+  display: inline-flex;
+  visibility: visible;
+  opacity: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  width: 24px;
+  height: 24px;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
+  color: inherit;
+  background: transparent;
+
+  &:hover {
+    background: color-mix(in oklch, currentColor 14%, transparent);
+  }
+}
+:is(.workspace-layout .flexlayout__tab_button, .tab-bar-tab):is(
+  [aria-selected="true"], :has(> [role="tab"][aria-selected="true"]),
+  :hover, :focus-visible, :has(:focus-visible)
+) > :is(.flexlayout__tab_button_trailing, .tab-bar-tab-close) {
+  opacity: 1;
+}
+
+/* 3. 右栏不可关闭的标签保留对称的内边距。 */
+.tab-bar [role="tab"]:not(.tab-bar-tab > [role="tab"]) {
+  flex: none;
+  padding: 0 12px;
 }
 
 /* 标签栏右端的操作区：不收缩，自带面板底色和底线，标签只能在它左边的宽度里滚动或收窄 */
@@ -123,6 +178,7 @@
   @apply no-scrollbar;
 }
 .tab-bar-strip {
+  container-type: inline-size;
   flex: 1 1 0;
   min-width: 0;
   overflow-x: auto;

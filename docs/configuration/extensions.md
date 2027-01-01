@@ -83,7 +83,7 @@ The agent can remember things across conversations, such as "tests in this proje
 
 ## MCP servers
 
-Each file in `~/.config/openvaala/mcp_servers/` declares one [Model Context Protocol](https://modelcontextprotocol.io) server. Its tools appear to the model as `mcp__<id>__<tool>`.
+Each file in `~/.config/openvaala/mcp_servers/` declares one [Model Context Protocol](https://modelcontextprotocol.io) server. Its tools are named `mcp__<id>__<tool>`. With [Code Mode](../guides/conversations.md#code-mode), the model looks up these tools when needed instead of receiving them in its direct tool list.
 
 ```yaml
 # mcp_servers/serena.yaml — a local process

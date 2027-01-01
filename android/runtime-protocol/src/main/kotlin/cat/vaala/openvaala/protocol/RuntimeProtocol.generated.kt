@@ -128,6 +128,7 @@ object RuntimeMethods {
     val desktopDetach = RPCMethod("desktop/detach", DesktopDetachParams.serializer(), EmptyResult.serializer())
     val desktopJoin = RPCMethod("desktop/join", JoinDesktopParams.serializer(), EmptyResult.serializer())
     val executorConfigList = RPCMethod("executor/config/list", EmptyParams.serializer(), ListExecutorConfigsResult.serializer())
+    val executorCopyFile = RPCMethod("executor/copyFile", ExecutorCopyFileRequest.serializer(), FileCopyResult.serializer())
     val executorDelete = RPCMethod("executor/delete", DeleteExecutorParams.serializer(), SetDefinitionsResult.serializer())
     val executorExec = RPCMethod("executor/exec", ExecutorExecRequest.serializer(), ExecutorExecResult.serializer())
     val executorGetConnectCommands = RPCMethod("executor/getConnectCommands", GetExecutorConnectCommandsParams.serializer(), GetExecutorConnectCommandsResult.serializer())
@@ -264,6 +265,10 @@ sealed interface ServerNotification {
         override val method: String get() = "desktop/host_version_mismatch"
     }
 
+    data class ExecutorCopyFileProgress(val params: cat.vaala.openvaala.protocol.ExecutorCopyFileProgressParams) : ServerNotification {
+        override val method: String get() = "executor/copyFileProgress"
+    }
+
     data class ExecutorStatusUpdated(val params: cat.vaala.openvaala.protocol.ExecutorStatusUpdatedParams) : ServerNotification {
         override val method: String get() = "executor/statusUpdated"
     }
@@ -376,6 +381,7 @@ sealed interface ServerNotification {
                 "conversation/titleUpdated" -> ConversationTitleUpdated(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.ConversationTitleUpdatedParams.serializer(), fields["params"] ?: JsonNull))
                 "desktop/closed" -> DesktopClosed(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.DesktopClosedParams.serializer(), fields["params"] ?: JsonNull))
                 "desktop/host_version_mismatch" -> DesktopHostVersionMismatch(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.DesktopHostVersionMismatchParams.serializer(), fields["params"] ?: JsonNull))
+                "executor/copyFileProgress" -> ExecutorCopyFileProgress(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.ExecutorCopyFileProgressParams.serializer(), fields["params"] ?: JsonNull))
                 "executor/statusUpdated" -> ExecutorStatusUpdated(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.ExecutorStatusUpdatedParams.serializer(), fields["params"] ?: JsonNull))
                 "hook/completed" -> HookCompleted(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.HookRunParams.serializer(), fields["params"] ?: JsonNull))
                 "hook/started" -> HookStarted(json.decodeFromJsonElement(cat.vaala.openvaala.protocol.HookRunParams.serializer(), fields["params"] ?: JsonNull))
@@ -416,6 +422,7 @@ sealed interface ServerNotification {
                 is ConversationTitleUpdated -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.ConversationTitleUpdatedParams.serializer(), value.params)
                 is DesktopClosed -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.DesktopClosedParams.serializer(), value.params)
                 is DesktopHostVersionMismatch -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.DesktopHostVersionMismatchParams.serializer(), value.params)
+                is ExecutorCopyFileProgress -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.ExecutorCopyFileProgressParams.serializer(), value.params)
                 is ExecutorStatusUpdated -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.ExecutorStatusUpdatedParams.serializer(), value.params)
                 is HookCompleted -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.HookRunParams.serializer(), value.params)
                 is HookStarted -> json.encodeToJsonElement(cat.vaala.openvaala.protocol.HookRunParams.serializer(), value.params)
@@ -706,7 +713,7 @@ data class SessionDetails(
     @SerialName("compact_model") val compactModel: ModelDefinition? = null,
     @SerialName("executors") val executors: List<ExecutorDetails>? = null,
     @SerialName("skills") val skills: List<String>? = null,
-    @SerialName("tools") val tools: List<String>? = null,
+    @SerialName("tools") val tools: List<ToolDefinition>? = null,
 )
 
 @Serializable
@@ -806,6 +813,7 @@ data class AgentConfig(
     @SerialName("tools") @EncodeDefault(EncodeDefault.Mode.NEVER) val tools: List<String>? = null,
     @SerialName("skills") @EncodeDefault(EncodeDefault.Mode.NEVER) val skills: List<String>? = null,
     @SerialName("mcp_servers") @EncodeDefault(EncodeDefault.Mode.NEVER) val mcpServers: OptionalStringList? = null,
+    @SerialName("code_mode") @EncodeDefault(EncodeDefault.Mode.NEVER) val codeMode: Boolean? = null,
     @SerialName("max_steps") @EncodeDefault(EncodeDefault.Mode.NEVER) val maxSteps: Long? = null,
     @SerialName("acp") @EncodeDefault(EncodeDefault.Mode.NEVER) val acp: ACPCommand? = null,
 )
@@ -1739,6 +1747,14 @@ value class ToolCallStatus(val rawValue: String) {
 }
 
 @Serializable
+data class ToolDefinition(
+    @SerialName("name") val name: String,
+    @SerialName("description") val description: String,
+    @SerialName("input_schema") val inputSchema: JsonElement,
+    @SerialName("mcp_server_id") @EncodeDefault(EncodeDefault.Mode.NEVER) val mcpServerID: String? = null,
+)
+
+@Serializable
 data class ToolError(
     @SerialName("code") val code: String,
     @SerialName("message") val message: String,
@@ -1811,6 +1827,7 @@ value class TurnStatus(val rawValue: String) {
 @JvmInline
 value class ExecutionStreamType(val rawValue: String) {
     companion object {
+        val FileCopy = ExecutionStreamType("file_copy")
         val Terminal = ExecutionStreamType("terminal")
     }
 }
@@ -1965,6 +1982,18 @@ data class ControlBrowserParams(
     @SerialName("url") @EncodeDefault(EncodeDefault.Mode.NEVER) val url: String? = null,
     @SerialName("width") @EncodeDefault(EncodeDefault.Mode.NEVER) val width: Long? = null,
     @SerialName("height") @EncodeDefault(EncodeDefault.Mode.NEVER) val height: Long? = null,
+)
+
+@Serializable
+data class ExecutorCopyFileRequest(
+    @SerialName("conversation_id") @EncodeDefault(EncodeDefault.Mode.NEVER) val conversationID: ConversationID? = null,
+    @SerialName("source_executor") val sourceExecutor: String,
+    @SerialName("source_path") val sourcePath: String,
+    @SerialName("target_executor") val targetExecutor: String,
+    @SerialName("target_path") val targetPath: String,
+    @SerialName("cwd") @EncodeDefault(EncodeDefault.Mode.NEVER) val cwd: String? = null,
+    @SerialName("overwrite") @EncodeDefault(EncodeDefault.Mode.NEVER) val overwrite: Boolean? = null,
+    @SerialName("report_progress") @EncodeDefault(EncodeDefault.Mode.NEVER) val reportProgress: Boolean? = null,
 )
 
 @Serializable
@@ -2298,6 +2327,12 @@ data object EmptyParams
 
 @Serializable
 data object EmptyResult
+
+@Serializable
+data class ExecutorCopyFileProgressParams(
+    @SerialName("bytes") val bytes: Long,
+    @SerialName("total") val total: Long,
+)
 
 @Serializable
 data class ExecutorStatusParams(
@@ -3250,6 +3285,13 @@ value class OrderBy(val rawValue: String) {
 }
 
 typealias Ordinal = ULong
+
+@Serializable
+data class FileCopyResult(
+    @SerialName("target_path") val targetPath: String,
+    @SerialName("bytes") val bytes: Long,
+    @SerialName("overwritten") val overwritten: Boolean,
+)
 
 @Serializable
 data class ForwardRequest(

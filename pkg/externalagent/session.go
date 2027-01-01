@@ -14,6 +14,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/dao"
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/session"
+	"github.com/VaalaCat/openvaala/pkg/storage"
 	"github.com/VaalaCat/openvaala/pkg/storage/sqlite"
 	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/VaalaCat/openvaala/pkg/terminal"
@@ -69,6 +70,7 @@ type externalSessionImpl struct {
 	externalState session.SessionExternalStateUpdated
 
 	historyDB    sqlite.Database
+	historyLog   *externalHistoryLog
 	historyQuery dao.Query
 	historyMut   dao.Mutation
 	// historyReady 在首次完整 Ready 后发布 historyQuery，重载期间继续借出同一份历史。
@@ -351,6 +353,9 @@ func (s *externalSessionImpl) handleDriverEvent(ctx context.Context, event Exter
 					return err
 				}
 			}
+			if s.record.External != nil && s.record.External.SessionID != "" {
+				s.historyLog.replayedThrough = storage.Ordinal(s.lastSavedOrdinal)
+			}
 			usage, err := dao.GetSessionUsage(ctx, s.historyQuery, s.GetID())
 			if err != nil {
 				return err
@@ -435,7 +440,8 @@ func (s *externalSessionImpl) openHistory(ctx context.Context) error {
 		return err
 	}
 	s.historyDB = db
-	s.historyQuery, s.historyMut, err = dao.NewDAO(dao.NewDAOOpt(db.Record(), db.Log(), db.Log()))
+	s.historyLog = &externalHistoryLog{LogStorage: db.Log(), itemStream: storage.StreamID(s.GetID())}
+	s.historyQuery, s.historyMut, err = dao.NewDAO(dao.NewDAOOpt(db.Record(), s.historyLog, db.Log()))
 	if err != nil {
 		return err
 	}
@@ -462,6 +468,27 @@ func (s *externalSessionImpl) openHistory(ctx context.Context) error {
 		s.lastSavedOrdinal = int64(saved[0].Ordinal)
 	}
 	return nil
+}
+
+// externalHistoryLog 保留外部会话实时保存时间，回放区间读取时没有时间。
+type externalHistoryLog struct {
+	storage.LogStorage
+	itemStream      storage.StreamID
+	replayedThrough storage.Ordinal
+}
+
+// List 读取历史日志，并清空回放 Item 的保存时间。
+func (log *externalHistoryLog) List(ctx context.Context, req storage.ListLogEntriesRequest) (storage.Page[storage.LogEntry, storage.Ordinal], error) {
+	// 1. 只清空本会话 Item 日志里回放出来的前缀。
+	page, err := log.LogStorage.List(ctx, req)
+	if req.StreamID == log.itemStream && log.replayedThrough != 0 {
+		for i := range page.Items {
+			if page.Items[i].Ordinal <= log.replayedThrough {
+				page.Items[i].UpdatedAt = 0
+			}
+		}
+	}
+	return page, err
 }
 
 // startDriver 装配驱动，按启动配置同步外部 Skill 后运行驱动。
@@ -1011,8 +1038,8 @@ func (s *externalSessionImpl) handleOutput(ctx context.Context, e *agent.AgentEv
 		if item.ID == "" {
 			item.ID = defs.NewItemID()
 		}
-		// 工具后的第一条助手消息另开一组，迟到的工具结果仍沿用对应调用的组。
-		if item.Kind == defs.ItemMessage && groupHasTool(s.draftItems, s.modelCallID) {
+		// 按工具批和助手回复划分模型请求。
+		if isNewModelCall(s.draftItems, s.modelCallID, item.Kind) {
 			s.modelCallID = defs.NewModelCallID()
 		}
 		item.TurnID, item.ModelCallID = s.turn.ID, s.modelCallID
@@ -1037,6 +1064,10 @@ func (s *externalSessionImpl) handleOutput(ctx context.Context, e *agent.AgentEv
 		if e.Item != nil {
 			item := e.Item.Clone()
 			item.ID, item.TurnID, item.ModelCallID = draft.item.ID, s.turn.ID, draft.item.ModelCallID
+			// 收到取消请求后返回的工具错误记为取消，原始输出留在结果里。
+			if result := item.ToolResult; result != nil && result.Error != nil && s.interruptTimer != nil {
+				result.Error = defs.NewToolError("canceled", context.Canceled)
+			}
 			draft.item = item
 		} else if e.Type == agent.AgentEventItemInterrupted {
 			draft.item = nil
@@ -1143,6 +1174,31 @@ func (s *externalSessionImpl) finishTurn(ctx context.Context, end *ExternalTurnF
 	if err := s.saveCompletedDrafts(ctx, replaying); err != nil {
 		return err
 	}
+	// 1. 为已放行但没有结果的实时调用补写取消或结果未知记录。
+	if !replaying {
+		results := make(map[string]bool)
+		for _, item := range outputs {
+			if item.ToolResult != nil {
+				results[item.ToolResult.CallID] = true
+			}
+		}
+		for _, item := range outputs {
+			call := item.ToolCall
+			if call == nil || call.Status != defs.ToolCallReady || results[call.CallID] {
+				continue
+			}
+			result := defs.NewUnknownToolResult(call.CallID)
+			if end.Status == defs.TurnStatusInterrupted || s.interruptTimer != nil {
+				result = &defs.ToolResult{CallID: call.CallID, Error: defs.NewToolError("canceled", context.Canceled)}
+			}
+			resultItem := &defs.Item{ID: defs.NewItemID(), Kind: defs.ItemToolResult, ToolResult: result}
+			if err := s.handleOutput(ctx, &agent.AgentEvent{Type: agent.AgentEventItemCompleted, ItemIndex: len(s.draftItems), Item: resultItem}, false); err != nil {
+				return err
+			}
+			outputs = append(outputs, s.draftItems[len(s.draftItems)-1].item)
+		}
+	}
+	// 2. 保存中断标记和轮次终态。
 	if end.Status == defs.TurnStatusInterrupted {
 		item := &defs.Item{ID: defs.NewItemID(), TurnID: turn.ID, Kind: defs.ItemTurnInterrupted}
 		if err := s.saveItems(ctx, []*defs.Item{item}, replaying); err != nil {

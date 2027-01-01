@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/VaalaCat/openvaala/internal/desktopwire"
 
@@ -83,6 +85,18 @@ func runDesktopCommand(command *cobra.Command, args []string) error {
 	}
 
 	// 3. 选择已登录桌面或启动私有桌面，并应用所选会话的环境变量。
+	started := time.Now()
+	var openingCapture atomic.Bool
+	slowCapture := time.AfterFunc(10*time.Second, func() {
+		if ctx.Err() == nil {
+			stage := "desktop_environment"
+			if openingCapture.Load() {
+				stage = "capture_setup"
+			}
+			_, _ = fmt.Fprintf(command.ErrOrStderr(), "desktop startup waiting stage=%s elapsed_ms=%d\n", stage, time.Since(started).Milliseconds())
+		}
+	})
+	defer slowCapture.Stop()
 	env, err := getDesktopEnvironment(ctx)
 	if err != nil {
 		return desktopStartupError(err)
@@ -101,6 +115,8 @@ func runDesktopCommand(command *cobra.Command, args []string) error {
 	}
 
 	// 4. 请求系统权限并启动采集，将协议数据和诊断分开写入两路标准流。
+	environmentReady := time.Since(started)
+	openingCapture.Store(true)
 	options := []godesktop.Option{godesktop.WithInput(), godesktop.WithClipboard(), godesktop.WithResize(), godesktop.WithSeparateCursor(), godesktop.WithOptionalCapabilities()}
 	switch {
 	case env["WAYLAND_DISPLAY"] != "":
@@ -131,6 +147,8 @@ func runDesktopCommand(command *cobra.Command, args []string) error {
 	if _, _, err := gddesktop.ReadPixels(ctx, monitor); err != nil {
 		return desktopStartupError(err)
 	}
+	slowCapture.Stop()
+	_, _ = fmt.Fprintf(command.ErrOrStderr(), "desktop capture ready environment_ms=%d capture_ready_ms=%d\n", environmentReady.Milliseconds(), time.Since(started).Milliseconds())
 	caps, err := capture.Capabilities(ctx)
 	if err != nil {
 		return desktopStartupError(err)
@@ -140,10 +158,11 @@ func runDesktopCommand(command *cobra.Command, args []string) error {
 		AllowResize: caps.Resize, AllowDisplayManagement: caps.Resize,
 		Displays:      capture,
 		VideoProvider: videohw.Provider{}, VideoCodecs: []media.Codec{media.H264, media.H265, media.AV1},
-		VideoFPS: 30, VideoBitrate: 4_000_000, AllowJPEG: true,
-		Hybrid: &session.AdaptiveVideoPolicy{Region: &session.RegionVideoPolicy{}}, Pacing: &session.PacingPolicy{},
+		AllowJPEG:     true,
+		MonitorSource: monitor,
+		Hybrid:        &session.AdaptiveVideoPolicy{Region: &session.RegionVideoPolicy{}},
 	})
-	if err := runDesktopPipe(ctx, server, monitor, stdin, stdout); err != nil && ctx.Err() == nil {
+	if err := runDesktopPipe(ctx, server, stdin, stdout); err != nil && ctx.Err() == nil {
 		return desktopStartupError(&desktopwire.DesktopError{Code: desktopwire.DesktopErrorConnectionLost, Message: err.Error()})
 	}
 	return nil

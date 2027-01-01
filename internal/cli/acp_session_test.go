@@ -24,6 +24,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/agent"
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/executor/tools"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
 	"github.com/VaalaCat/openvaala/pkg/runtimeserver"
 	"github.com/VaalaCat/openvaala/pkg/session"
@@ -1758,7 +1759,7 @@ func getACPModelToolResult(t *testing.T, body map[string]any) defs.ToolResult {
 	return defs.ToolResult{}
 }
 
-// TestACPRelayedMCPServers 检查编辑器带来的 MCP server 经转发出现在模型的工具里、能调用且带着请求头，acp 类型被跳过，重复加载时整体替换。
+// TestACPRelayedMCPServers 检查脚本和直接调用都能访问编辑器的 MCP server，并检查请求头和重复加载。
 func TestACPRelayedMCPServers(t *testing.T) {
 	// 1. 列出 http、sse、acp 类型被跳过和重复加载替换四种场景。
 	getEditorServer := func(transport, name, url string) map[string]any {
@@ -1773,11 +1774,13 @@ func TestACPRelayedMCPServers(t *testing.T) {
 		getLoadedServers func(url string) []any
 		wantTool         string
 		wantLoadedTool   string
+		codeMode         bool
 	}{
 		{
 			name:      "http",
 			transport: "http",
 			wantTool:  "mcp__My_Server__echo",
+			codeMode:  true,
 			getServers: func(url string) []any {
 				return []any{getEditorServer("http", "My Server", url)}
 			},
@@ -1814,7 +1817,19 @@ func TestACPRelayedMCPServers(t *testing.T) {
 			var requests, headed atomic.Int32
 			editorServer := newACPEditorMCPServer(t, tt.transport, &requests, &headed)
 			model := newACPModel(t)
-			cfg, _ := newACPConfig(t, model.server.URL)
+			configPath := writeACPConfig(t, model.server.URL)
+			if !tt.codeMode && tt.wantTool != "" {
+				agentPath := filepath.Join(filepath.Dir(configPath), "agents/assistant.yaml")
+				original, err := os.ReadFile(agentPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeTestFiles(t, map[string]string{agentPath: string(original) + "code_mode: false\n"})
+			}
+			cfg, err := config.LoadConfig(&config.LoadConfigOpt{Path: configPath})
+			if err != nil {
+				t.Fatal(err)
+			}
 			wire := startACPHost(t, cfg)
 			wire.initialize(t)
 			directory := t.TempDir()
@@ -1827,16 +1842,28 @@ func TestACPRelayedMCPServers(t *testing.T) {
 				promptID := wire.prompt(t, created.SessionId, text)
 				request := model.next(t)
 				names := getACPModelToolNames(request.body)
-				if wantTool != "" && !slices.Contains(names, wantTool) {
+				if wantTool != "" && !tt.codeMode && !slices.Contains(names, wantTool) {
 					t.Fatalf("model tools = %v, want %s", names, wantTool)
 				}
-				if wantTool == "" && slices.ContainsFunc(names, func(name string) bool { return strings.HasPrefix(name, "mcp__") }) {
+				if (wantTool == "" || tt.codeMode) && slices.ContainsFunc(names, func(name string) bool { return strings.HasPrefix(name, "mcp__") }) {
 					t.Fatalf("model tools = %v, want no MCP tools", names)
 				}
 				if unwantedTool != "" && slices.Contains(names, unwantedTool) {
 					t.Fatalf("model tools = %v, want no %s", names, unwantedTool)
 				}
-				if wantTool != "" {
+				if tt.codeMode {
+					if !slices.Contains(names, "code_exec") {
+						t.Fatalf("model tools = %v, want code_exec", names)
+					}
+					script := fmt.Sprintf(`return "echo: " + await tools.%s({text: "hi"});`, wantTool)
+					request.reply <- acpModelReply{tool: "code_exec", arguments: fmt.Sprintf(`{"code":%q,"wait_seconds":5}`, script)}
+					request = model.next(t)
+					result := getACPModelToolResult(t, request.body)
+					command, ok := tools.ParseCommandResult(result.Content)
+					if result.Error != nil || !ok || command.IsFailed() || strings.TrimSpace(command.Output) != "echo: hi" {
+						t.Fatalf("script tool result = content %s, error %+v, want successful output %q", result.Content, result.Error, "echo: hi")
+					}
+				} else if wantTool != "" {
 					request.reply <- acpModelReply{
 						tool:      wantTool,
 						arguments: `{"text":"hi"}`,

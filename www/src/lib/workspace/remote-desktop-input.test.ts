@@ -3,6 +3,7 @@ import { test } from "node:test"
 import {
   getDesktopKey,
   getDesktopKeyboardAction,
+  getDesktopPhysicalTextInputs,
   type DesktopKeyboardEvent,
   type DesktopKeyboardState,
   getDesktopPoint,
@@ -17,6 +18,88 @@ const screen = { width: 640, height: 400 }
 const view = { left: 10, top: 20, width: 800, height: 800 } as DOMRect
 const fitted = { scale: 1, x: 0, y: 0 }
 const zoomed = { scale: 2, x: 100, y: -50 }
+
+for (const [code, key, usage] of [
+  ["KeyA", "a", 4],
+  ["Digit1", "!", 30],
+  ["Slash", "?", 56],
+  ["Space", " ", 44],
+  ["ShiftRight", "Shift", 229],
+  ["F12", "F12", 69],
+  ["Unidentified", "a", undefined],
+] as const) {
+  test(`remote input method reads ${code} by physical position`, () => {
+    const event = { code, key, repeat: true } as KeyboardEvent
+    assert.deepEqual(
+      getDesktopKeyboardAction({}, { kind: "keydown", event }, false, true),
+      usage === undefined ? undefined : { kind: "physical", value: usage }
+    )
+  })
+}
+
+const physical = (usage: number, down: boolean): DesktopInput => ({
+  kind: "physicalKey",
+  usage,
+  down,
+})
+for (const { text, held, pending, want } of [
+  {
+    text: "a ",
+    held: [],
+    pending: [],
+    want: [
+      physical(4, true),
+      physical(4, false),
+      physical(44, true),
+      physical(44, false),
+    ],
+  },
+  {
+    text: "!",
+    held: [],
+    pending: [],
+    want: [
+      physical(225, true),
+      physical(30, true),
+      physical(30, false),
+      physical(225, false),
+    ],
+  },
+  {
+    text: "Aa",
+    held: [229],
+    pending: [],
+    want: [
+      physical(4, true),
+      physical(4, false),
+      physical(229, false),
+      physical(4, true),
+      physical(4, false),
+      physical(229, true),
+    ],
+  },
+  {
+    text: "中文",
+    held: [],
+    pending: [],
+    want: [{ kind: "text", text: "中文" }],
+  },
+  {
+    text: "c",
+    held: [],
+    pending: ["Control"],
+    want: [
+      physical(224, true),
+      physical(6, true),
+      physical(6, false),
+      physical(224, false),
+    ],
+  },
+]) {
+  test(`remote input method converts soft keyboard text once: ${text}`, () => {
+    assert.deepEqual(getDesktopPhysicalTextInputs(text, held, pending), want)
+  })
+}
 
 const keydown = (key: string, keyCode = 0): DesktopKeyboardEvent => ({
   kind: "keydown",
@@ -266,18 +349,25 @@ function runTouches(
   return { inputs, zoom: gestures.zoom }
 }
 
-const mouse = (
-  x: number,
-  y: number,
-  buttons: number,
-  wheel_y?: number
-): DesktopInput => ({
+const mouse = (x: number, y: number, buttons: number): DesktopInput => ({
   kind: "mouse",
   x,
   y,
   buttons,
-  ...(wheel_y !== undefined && { wheel_x: 0, wheel_y }),
 })
+
+const scroll = (x: number, y: number, ...deltas: number[]): DesktopInput[] =>
+  deltas.map((dy) => ({
+    kind: "scroll",
+    x,
+    y,
+    dx: 0,
+    dy,
+    buttons: 0,
+    unit: 1,
+    pixelsPerDetent: 40,
+    ...(dy === 0 && { end: true }),
+  }))
 
 for (const { name, steps, want, zoom = fitted } of [
   {
@@ -306,7 +396,7 @@ for (const { name, steps, want, zoom = fitted } of [
     ],
   },
   {
-    name: "swipe scrolls one tick per 40 pixels",
+    name: "swipe sends every pixel and ends on release",
     steps: [
       "down 1 100 300 0",
       "move 1 100 250 50",
@@ -314,7 +404,7 @@ for (const { name, steps, want, zoom = fitted } of [
       "move 1 100 220 90",
       "up 1 100 220 100",
     ],
-    want: [mouse(100, 300, 0, 1), mouse(100, 300, 0, 1)],
+    want: scroll(100, 300, 50, 29, 1, 0),
   },
   {
     name: "two fingers zoom and pan without input",
@@ -440,7 +530,7 @@ for (const {
       "up 1 100 55 70",
       "up 2 140 45 80",
     ],
-    want: [mouse(320, 200, 0, 1)],
+    want: scroll(320, 200, 12.5, 17.5, 20, 0),
   },
   {
     name: "two fingers moving 25 px along their axis do not zoom between events",
@@ -456,7 +546,7 @@ for (const {
       "up 1 100 50 120",
       "up 2 100 100 130",
     ],
-    want: [mouse(320, 200, 0, 1)],
+    want: scroll(320, 200, 25, 12.5, 12.5, 0),
   },
   {
     name: "one large event per finger still scrolls without zoom",
@@ -469,7 +559,7 @@ for (const {
       "up 1 100 50 215",
       "up 2 100 100 220",
     ],
-    want: [mouse(320, 200, 0, 2)],
+    want: scroll(320, 200, 100, 0),
   },
   {
     name: "one stationary finger permits a pinch after 50 ms of movement",
@@ -505,7 +595,7 @@ for (const {
       mouse(320, 200, 1),
       mouse(350, 200, 1),
       mouse(350, 200, 0),
-      mouse(350, 200, 0, 1),
+      ...scroll(350, 200, 12, 19, 19, 0),
     ],
   },
   {

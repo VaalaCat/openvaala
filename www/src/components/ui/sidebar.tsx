@@ -34,13 +34,14 @@ type SidebarContextProps = {
   state: "expanded" | "collapsed"
   open: boolean
   setOpen: (open: boolean) => void
-  openMobile: boolean
   setOpenMobile: (open: boolean) => void
   isMobile: boolean
   toggleSidebar: () => void
 }
 
 const SidebarContext = React.createContext<SidebarContextProps | null>(null)
+const SidebarMobileOpenContext = React.createContext(false)
+const useSidebarMobileOpen = () => React.useContext(SidebarMobileOpenContext)
 
 function useSidebar() {
   const context = React.useContext(SidebarContext)
@@ -117,15 +118,15 @@ function SidebarProvider({
       open,
       setOpen,
       isMobile,
-      openMobile,
       setOpenMobile,
       toggleSidebar,
     }),
-    [state, open, setOpen, isMobile, openMobile, setOpenMobile, toggleSidebar]
+    [state, open, setOpen, isMobile, setOpenMobile, toggleSidebar]
   )
 
   return (
     <SidebarContext.Provider value={contextValue}>
+      <SidebarMobileOpenContext.Provider value={openMobile}>
       <div
         data-slot="sidebar-wrapper"
         style={
@@ -143,6 +144,7 @@ function SidebarProvider({
       >
         {children}
       </div>
+      </SidebarMobileOpenContext.Provider>
     </SidebarContext.Provider>
   )
 }
@@ -160,7 +162,8 @@ function Sidebar({
   variant?: "sidebar" | "floating" | "inset"
   collapsible?: "offcanvas" | "icon" | "none"
 }) {
-  const { isMobile, state, openMobile, setOpenMobile } = useSidebar()
+  const { isMobile, state, setOpenMobile } = useSidebar()
+  const openMobile = useSidebarMobileOpen()
 
   if (collapsible === "none") {
     return (
@@ -718,4 +721,5 @@ export {
   SidebarSeparator,
   SidebarTrigger,
   useSidebar,
+  useSidebarMobileOpen,
 }

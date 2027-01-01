@@ -3,6 +3,7 @@ import { atom, type ReadableAtom, type WritableAtom } from "nanostores"
 import type { ConversationID, TerminalItem } from "../api/protocol.gen"
 import type { ServerConnection } from "../api/server-connection"
 import { notifyInfo } from "../notify"
+import type { RemoteDesktopSession } from "./remote-desktop-session"
 import { TabWorkspace } from "./tab-workspace"
 import type {
   SavedConversationWorkspace,
@@ -39,6 +40,7 @@ export class ConversationWorkspaces {
   // 当前对话和留在后台的对话的工作区
   private readonly openWorkspaces = new Map<ConversationID, OpenWorkspace>()
   private readonly pausedConversationIDs = new Set<ConversationID>()
+  private pausedDesktop?: RemoteDesktopSession
 
   // notifyInfo 在旁支已经不存在、标签页被去掉时给用户一条提示
   constructor(
@@ -83,7 +85,8 @@ export class ConversationWorkspaces {
         readSavedWorkspaces(this.storage, this.serverID).conversations[
           conversationID
         ],
-        this.notifyInfo
+        this.notifyInfo,
+        this
       )
       opened = {
         workspace,
@@ -110,6 +113,22 @@ export class ConversationWorkspaces {
   leave(): void {
     this.leaveCurrentConversation()
     this.currentConversationID.set(undefined)
+  }
+
+  // 只保留最近离开的桌面，包括切到另一条对话时。
+  keepPausedDesktop(session: RemoteDesktopSession): void {
+    const previous = this.pausedDesktop
+    this.pausedDesktop = session
+    if (previous && previous !== session) {
+      // 同一分栏换位时，已重新显示的旧面板直接恢复。
+      previous.resumeMountedDesktop()
+      previous.disconnectPaused()
+    }
+  }
+
+  // 恢复或关闭标签后释放其保留名额。
+  releasePausedDesktop(session: RemoteDesktopSession): void {
+    if (this.pausedDesktop === session) this.pausedDesktop = undefined
   }
 
   // 停止保存并释放这个连接的全部浏览器工作区。

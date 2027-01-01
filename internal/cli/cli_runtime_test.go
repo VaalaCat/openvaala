@@ -1222,7 +1222,7 @@ func TestRuntimeCommandSandboxConnectionHint(t *testing.T) {
 }
 
 // newCLICommandRPCServer 启动用于 CLI 测试的临时 Runtime 连接并响应一次业务调用。
-func newCLICommandRPCServer(t *testing.T, method string, result any, responseErr *runtimeprotocol.JSONRPCError) string {
+func newCLICommandRPCServer(t *testing.T, method string, result any, responseErr *runtimeprotocol.JSONRPCError, checkParams ...func(json.RawMessage)) string {
 	t.Helper()
 	// 1. 建立 WebSocket，完成初始化，然后返回测试指定的 RPC 结果。
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1233,7 +1233,7 @@ func newCLICommandRPCServer(t *testing.T, method string, result any, responseErr
 		}
 		defer conn.CloseNow()
 		ctx := r.Context()
-		var message runtimeprotocol.JSONRPCMessage
+		var message runtimeprotocol.JSONRPCRequest
 		if err := wsjson.Read(ctx, conn, &message); err != nil || message.Method != "initialize" {
 			t.Errorf("initialize method=%q, error=%v", message.Method, err)
 			return
@@ -1252,6 +1252,9 @@ func newCLICommandRPCServer(t *testing.T, method string, result any, responseErr
 		if message.Method != method {
 			t.Errorf("method = %q, want %q", message.Method, method)
 			return
+		}
+		for _, check := range checkParams {
+			check(message.Params)
 		}
 		reply := map[string]any{"id": message.ID, "result": result}
 		if responseErr != nil {

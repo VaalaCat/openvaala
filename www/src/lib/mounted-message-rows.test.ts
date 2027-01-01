@@ -24,6 +24,7 @@ test("getMountedRowIndexes picks visible, overscan, pinned and anchor rows", () 
     overscan: number
     pinnedRecentRowCount: number
     anchorRowIndex?: number
+    revealRowIndex?: number
     expected: number[]
   }[] = [
     {
@@ -80,6 +81,17 @@ test("getMountedRowIndexes picks visible, overscan, pinned and anchor rows", () 
       overscan: 4,
       pinnedRecentRowCount: 1,
       expected: [2, 9],
+    },
+    {
+      name: "a jump mounts the destination before it is in the viewport",
+      rowBounds: rows(Array(30).fill(100)),
+      viewTop: 2600,
+      viewHeight: 300,
+      overscan: 0,
+      pinnedRecentRowCount: 0,
+      anchorRowIndex: 25,
+      revealRowIndex: 4,
+      expected: [4, 25, 26, 27, 28],
     },
     {
       name: "no rows",

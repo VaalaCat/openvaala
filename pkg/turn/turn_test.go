@@ -2307,6 +2307,12 @@ type reverseTurnExecutor struct {
 	callBFinished chan struct{}
 }
 
+func (*reverseTurnExecutor) SearchCodeModeTools(string, int) []*defs.ToolDefinition { return nil }
+
+func (*reverseTurnExecutor) CallCodeModeTool(context.Context, *defs.Item) *executor.ExecutionFinishedEvent {
+	panic("unexpected script tool call")
+}
+
 // GetTools 返回测试 lookup 工具定义。
 func (e *reverseTurnExecutor) GetTools(ctx context.Context) ([]*defs.ToolDefinition, error) {
 	return e.GetToolsForEnvironments(ctx, nil, "")

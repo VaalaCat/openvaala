@@ -189,7 +189,6 @@ func (d *Desktop) hideBrowser(tab *browserTab) {
 	tab.devicesOpen.Set(false)
 	tab.customViewportOpen.Set(false)
 	tab.streamSettingsOpen.Set(false)
-	tab.executorsOpen.Set(false)
 	tab.canvas.Repaint()
 	defer d.browserChanged.Notify()
 	// 3. 正常接入由发送回调排空后断开，其余直接释放接入。
@@ -654,7 +653,7 @@ func (tab *browserTab) releasePointerInput() {
 // send 将浏览器消息编码后送往本接入，队列过载时停止发送。
 func (tab *browserTab) send(message map[string]any) {
 	// 1. 只读时丢弃网页输入，保留配置消息。
-	if tab.readOnly.Peek() {
+	if tab.readOnly.Get() {
 		switch message["type"] {
 		case "input_mouse", "input_keyboard", "input_insert_text", "input_touch", "input_read_clipboard":
 			return
@@ -732,6 +731,8 @@ func getBrowserFailure(err error) string {
 		return "browser.invalidURL"
 	case runtime.ErrBrowserSessionEnded.Error(), runtime.ErrBrowserSessionNotFound.Error():
 		return "browser.ended"
+	case runtime.ErrBrowserFrameTooLarge.Error():
+		return "browser.large"
 	case runtime.ErrBrowserInputOverloaded.Error():
 		return "browser.overload"
 	case runtime.ErrBrowserStreamDisconnected.Error(), runtime.ErrBrowserExecutorUnavailable.Error(), runtime.ErrBrowserOperationTimedOut.Error():
@@ -774,22 +775,84 @@ func normalizeBrowserURL(address string) string {
 var browserQualities = [...]int{70, 85, 92}
 var browserFrameRates = [...]int{15, 30, 60}
 
-// browserToolbar 显示导航、地址栏、标签页列表、视口和会话菜单。
+type browserToolbarLayout uint8
+
+const (
+	browserToolbarNarrow browserToolbarLayout = iota
+	browserToolbarMiddle
+	browserToolbarWide
+)
+
+// browserToolbar 在分栏中排列网页标签条和工具栏。
 func (d *Desktop) browserToolbar(pane *desktopPane, tab *browserTab) {
-	// 1. 按分栏实际宽度切换布局，窗口与分屏变化都只在跨过断点时重建。
+	// 1. 按分栏宽度切档，输入框和更多菜单不随切档重新挂载。
 	t := kit.GetTheme()
-	row := ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(t.Space(2)))
-	size := row.Size()
-	threshold := kit.GetTheme().Space(105)
-	row.Children(func() {
-		ui.DynamicOn(func() bool { return size.Get().Width > 0 && size.Get().Width < threshold }, func(compact bool) { d.browserToolbarContent(pane, tab, compact, nil) })
+	column := ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(0))
+	size := column.Size()
+	layout := ui.NewMemo(func() browserToolbarLayout {
+		width := size.Get().Width
+		switch {
+		case width >= t.Space(160):
+			return browserToolbarWide
+		case width >= t.Space(115):
+			return browserToolbarMiddle
+		default:
+			return browserToolbarNarrow
+		}
+	})
+	column.Children(func() {
+		// 2. 标签条的滚动位置由 Kit 保存，新建按钮不进入滚动区。
+		pages := ui.NewMemoFunc(func() []chromeTab { d.browserChanged.Get(); return slices.Clone(tab.tabs) }, slices.Equal[[]chromeTab])
+		ui.Column().Style(s.NoShrink(true)).Hidden(func() bool { return layout.Get() == browserToolbarNarrow || len(pages.Get()) < 2 }).Children(func() {
+			kit.TabStrip(func() ([]ui.Element, int) {
+				var rows []ui.Element
+				selected := -1
+				for i, page := range pages.Get() {
+					if page.Active {
+						selected = i
+					}
+					selectPage := func() {
+						d.controlBrowser(tab, runtime.ControlBrowserParams{Action: runtime.BrowserActionTabSelect, TabID: page.ID})
+					}
+					closePage := func() {
+						d.controlBrowser(tab, runtime.ControlBrowserParams{Action: runtime.BrowserActionTabClose, TabID: page.ID})
+					}
+					title, address := d.getBrowserPageLabels(page)
+					label := title
+					if title == page.URL {
+						label = compactBrowserAddress(title)
+					}
+					row := kit.Tab(kit.TabOpt{Title: label, Selected: page.Active, CloseLabel: d.t("browser.closeTab"), OnClick: selectPage, OnClose: closePage}).Key(page.ID).Style(s.MinWidth(t.Space(24)))
+					row.ObserveInput(func(ev ui.InputEvent) {
+						if ev.Kind == ui.InputPointerUp && ev.Button == 2 && !ev.Canceled {
+							closePage()
+						}
+					})
+					tip := title
+					if address != "" {
+						tip += "\n" + address
+					}
+					kit.Tooltip(row, tip)
+					rows = append(rows, row)
+				}
+				return rows, selected
+			}, kit.TabStripOpt{NewTab: func() { d.browserNewPageButton(tab) }})
+		})
+		paneToolbar(true, func() { d.browserToolbarContent(pane, tab, layout.Get, nil) })
+		kit.PaneToolbarDivider()
 	})
 }
 
-func (d *Desktop) browserToolbarContent(pane *desktopPane, tab *browserTab, compact bool, nav *kit.NavBarOpt) {
+// browserNewPageButton 在标签栏或地址栏右侧打开网页。
+func (d *Desktop) browserNewPageButton(tab *browserTab) ui.Element {
+	return kit.IconButtonWith(kit.IconPlus, d.t("browser.newTab"), kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: d.t("browser.newTab")}).Disabled(func() bool { d.browserChanged.Get(); return tab.attachmentID == "" }).OnClick(func() {
+		d.controlBrowser(tab, runtime.ControlBrowserParams{Action: runtime.BrowserActionTabNew})
+	})
+}
+
+func (d *Desktop) browserToolbarContent(pane *desktopPane, tab *browserTab, layout func() browserToolbarLayout, nav *kit.NavBarOpt) {
 	// 1. 导航按钮和独立接收回车的单行地址栏。
 	t := kit.GetTheme()
-	actionSize := t.IconButtonStyle(kit.IconButtonToolbar).Target
 	disconnected := func() bool { d.browserChanged.Get(); return tab.attachmentID == "" }
 	picking := func() bool { d.browserChanged.Get(); return tab.pick != nil }
 
@@ -800,11 +863,8 @@ func (d *Desktop) browserToolbarContent(pane *desktopPane, tab *browserTab, comp
 	navigation := func() {
 		ui.Row().Style(s.Gap(t.Metrics.ActionGap), s.Align(s.Center), s.NoShrink(true)).Children(func() {
 			for _, item := range navigationActions {
-				if compact && item.action != runtime.BrowserActionBack {
-					continue
-				}
 				label := d.t("browser." + string(item.action))
-				kit.IconButtonWith(item.icon, label, kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: label}).Key(item.action).Disabled(disconnected).OnClick(func() { d.controlBrowser(tab, runtime.ControlBrowserParams{Action: item.action}) })
+				kit.IconButtonWith(item.icon, label, kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: label}).Key(item.action).Disabled(disconnected).Hidden(func() bool { return layout() == browserToolbarNarrow && item.action != runtime.BrowserActionBack }).OnClick(func() { d.controlBrowser(tab, runtime.ControlBrowserParams{Action: item.action}) })
 			}
 		})
 	}
@@ -812,36 +872,32 @@ func (d *Desktop) browserToolbarContent(pane *desktopPane, tab *browserTab, comp
 		ui.Show(picking, func() {
 			t.TextRole(ui.Text(d.t("browser.pickHint")).Style(s.Grow(1), s.MinWidth(0), s.Shrink(1), s.SingleLine(true), s.Ellipsis("…")), kit.TextCaption).Style(s.TextColor(t.Colors.TextSecondary))
 		}, func() {
-			address := &tab.address
-			if compact {
-				address = ui.NewSignal(compactBrowserAddress(tab.address.Peek()))
-				ui.Watch(tab.address.Get, func(raw, _ string) {
-					if !tab.addressFocused {
-						address.Set(compactBrowserAddress(raw))
-					}
-				})
+			shownAddress := func() string {
+				raw := tab.address.Get()
+				if layout() == browserToolbarNarrow {
+					return compactBrowserAddress(raw)
+				}
+				return raw
 			}
+			address := ui.NewSignal(shownAddress())
+			ui.Watch(shownAddress, func(raw, _ string) {
+				if !tab.addressFocused {
+					address.Set(raw)
+				}
+			})
 			input := kit.ToolbarInput(address, kit.InputOpt{Placeholder: d.t("browser.address")})
-			if compact {
-				input.OnChange(func() {
-					if tab.addressFocused {
-						tab.address.Set(address.Peek())
-					}
-				})
-			}
-			if nav != nil {
-				input.Style(s.Width(s.Fill))
-			} else {
-				input.Style(s.Width(0))
-			}
+			input.OnChange(func() {
+				if tab.addressFocused {
+					tab.address.Set(address.Peek())
+				}
+			})
+			input.Style(s.Width(0))
 			input.Key("address").Label(d.t("browser.address")).OnFocus(func(focused bool) {
 				tab.addressFocused = focused
-				if compact {
-					raw := tab.address.Peek()
-					if !focused {
-						raw = compactBrowserAddress(raw)
-					}
-					address.Set(raw)
+				if focused {
+					address.Set(tab.address.Peek())
+				} else {
+					address.Set(shownAddress())
 				}
 			})
 			ui.OnCleanup(func() { tab.addressFocused = false })
@@ -881,27 +937,29 @@ func (d *Desktop) browserToolbarContent(pane *desktopPane, tab *browserTab, comp
 		}
 		d.browserChanged.Notify()
 	}
-	// 2. 两种宽度共用标签、视口和串流操作。
-	tabsMenu := func(panel ui.Element, highlight *ui.Signal[ui.Element]) {
-		panel.Key("tabs-menu").Style(s.Width(kit.GetTheme().Space(76)))
-		ui.ScrollView().Style(s.MaxHeight(320), s.Shrink(1)).Children(func() {
-			ui.For(func() []chromeTab { d.browserChanged.Get(); return slices.Clone(tab.tabs) }, func(item chromeTab) chromeTab { return item }, func(item chromeTab) {
-				ui.Row().Key(item.ID).Style(s.Align(s.Center)).Children(func() {
-					kit.ListRow(kit.ListRowOpt{PopoverHighlight: highlight, Title: cmp.Or(item.Title, item.URL), Description: item.URL, Selected: item.Active}).Key(item.ID).Style(s.Grow(1), s.MinWidth(0)).OnClick(func() {
-						tab.tabsOpen.Set(false)
-						d.controlBrowser(tab, runtime.ControlBrowserParams{Action: runtime.BrowserActionTabSelect, TabID: item.ID})
-					})
-					kit.IconButtonTip(kit.IconX, d.t("browser.closeTab")).Key("close-" + item.ID).OnClick(func() {
+	// 2. 抽屉和桌面下拉共用网页操作，关闭一项时保留列表。
+	pages := ui.NewMemoFunc(func() []chromeTab { d.browserChanged.Get(); return slices.Clone(tab.tabs) }, slices.Equal[[]chromeTab])
+	count := func() int { return len(pages.Get()) }
+	tabRows := func(render func(kit.ListRowOpt) ui.Element) {
+		ui.For(pages.Get, func(item chromeTab) chromeTab { return item }, func(item chromeTab) {
+			title, address := d.getBrowserPageLabels(item)
+			row := kit.ListRowOpt{Title: title, Description: address, Selected: item.Active}
+			if count() > 1 {
+				row.Buttons = []kit.IconAction{{Icon: kit.IconX, Label: d.t("browser.closeTab"), Disabled: disconnected, OnClick: func() {
+					if count() > 1 {
 						d.controlBrowser(tab, runtime.ControlBrowserParams{Action: runtime.BrowserActionTabClose, TabID: item.ID})
-					})
-				})
+					}
+				}}}
+			}
+			render(row).Disabled(disconnected).OnClick(func() {
+				tab.tabsOpen.Set(false)
+				d.controlBrowser(tab, runtime.ControlBrowserParams{Action: runtime.BrowserActionTabSelect, TabID: item.ID})
 			})
 		})
-		kit.MenuSeparator()
-		kit.ListRow(kit.ListRowOpt{PopoverHighlight: highlight, Title: d.t("browser.newTab")}).OnClick(func() {
-			tab.tabsOpen.Set(false)
-			d.controlBrowser(tab, runtime.ControlBrowserParams{Action: runtime.BrowserActionTabNew})
-		})
+	}
+	newPage := func() {
+		tab.tabsOpen.Set(false)
+		d.controlBrowser(tab, runtime.ControlBrowserParams{Action: runtime.BrowserActionTabNew})
 	}
 	selectDevice := func(preset string) {
 		tab.devicesOpen.Set(false)
@@ -924,11 +982,11 @@ func (d *Desktop) browserToolbarContent(pane *desktopPane, tab *browserTab, comp
 	deviceMenu := func(panel ui.Element, highlight *ui.Signal[ui.Element]) {
 		panel.Key("device-menu").Style(s.Width(kit.GetTheme().Space(62)))
 		for _, preset := range []string{"auto", "desktop", "phone", "custom"} {
-			kit.ListRow(kit.ListRowOpt{PopoverHighlight: highlight, Title: d.t("browser." + preset), Selected: tab.viewport == preset}).Key(preset).OnClick(func() { selectDevice(preset) })
+			kit.ListRow(kit.ListRowOpt{PopoverHighlight: highlight, Title: d.t("browser." + preset), Selected: cmp.Or(tab.viewport, "auto") == preset}).Key(preset).OnClick(func() { selectDevice(preset) })
 		}
 		kit.InlineHint(d.t("browser.shared"), false)
 	}
-	// 2. 两种布局共用串流选项及其保存和发送操作。
+	// 3. 共用窗口大小、画质和帧率档位。
 	streamChanged := ui.NewSignal(struct{}{})
 	streamGroups := []struct {
 		title, hint, menuTitle string
@@ -967,7 +1025,7 @@ func (d *Desktop) browserToolbarContent(pane *desktopPane, tab *browserTab, comp
 			if i > 0 {
 				kit.MenuSeparator()
 			}
-			ui.Row().Style(s.Height(actionSize), s.Padding(0, t.Space(2)), s.Gap(t.Space(2)), s.Align(s.Center)).Children(func() {
+			ui.Row().Style(s.Height(t.Metrics.RowHeight), s.Padding(0, t.Space(2)), s.Gap(t.Space(2)), s.Align(s.Center)).Children(func() {
 				t.TextRole(ui.Text(d.t(group.title)), kit.TextUI)
 				t.TextRole(ui.Text(d.t(group.hint)), kit.TextCaption).Style(s.TextColor(t.Colors.TextSecondary))
 			})
@@ -978,43 +1036,105 @@ func (d *Desktop) browserToolbarContent(pane *desktopPane, tab *browserTab, comp
 			}
 		}
 	}
-	toggleMore := func() {
-		tab.confirmEnd.Set(false)
-		tab.executorsOpen.Set(false)
-		tab.moreOpen.Set(!tab.moreOpen.Peek())
-		if tab.moreOpen.Peek() {
-			d.refreshBrowser(tab)
-		}
-	}
-	var more ui.Element
+	// 4. 更多菜单只收纳当前档位未显示的操作；远端会话直接列出。
 	readOnlyLabel := d.t("browser.readOnly")
 	toggleReadOnly := func() { tab.setReadOnly(!tab.readOnly.Peek()) }
-	rightActions := func() {
-		kit.IconButtonWith(kit.IconCrosshair, pickLabel, kit.IconButtonOpt{Size: kit.IconButtonToolbar, ActiveFunc: picking, Tooltip: pickLabel}).Key("browser.pick").Disabled(func() bool { d.browserChanged.Get(); return !tab.frameVisible || tab.frame.pixels == nil }).OnClick(togglePick)
-		if !compact {
-			count := kit.CountIconButton(func() int { d.browserChanged.Get(); return len(tab.tabs) }, d.t("browser.tabs"), kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: d.t("browser.tabs"), ActiveFunc: tab.tabsOpen.Get}).Key("tabs").Disabled(disconnected)
-			count.OnClick(func() { tab.tabsOpen.Set(!tab.tabsOpen.Peek()) })
-			kit.Popover(count, &tab.tabsOpen, tabsMenu)
-			device := kit.IconButtonWith(kit.IconMonitor, d.t("browser.viewport"), kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: d.t("browser.viewport"), ActiveFunc: tab.devicesOpen.Get}).Key("devices").Disabled(disconnected)
-			device.OnClick(func() { tab.devicesOpen.Set(!tab.devicesOpen.Peek()) })
-			kit.Popover(device, &tab.devicesOpen, deviceMenu)
-			stream := kit.IconButtonWith(kit.IconSettings, d.t("browser.streamSettings"), kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: d.t("browser.streamSettings"), ActiveFunc: tab.streamSettingsOpen.Get}).Key("stream-settings")
-			stream.OnClick(func() { tab.streamSettingsOpen.Set(!tab.streamSettingsOpen.Peek()) })
-			kit.Popover(stream, &tab.streamSettingsOpen, streamMenu)
-			readOnly := kit.IconButtonWith(kit.IconEye, readOnlyLabel, kit.IconButtonOpt{Size: kit.IconButtonToolbar, ActiveFunc: tab.readOnly.Get, ActiveLabel: readOnlyLabel}).Key("browser.readOnly").Checked(&tab.readOnly).OnClick(toggleReadOnly)
-			kit.TooltipWith(readOnly, kit.TooltipOpt{DynamicText: func() string {
-				if tab.readOnly.Get() {
-					return d.t("browser.readOnlyOn")
+	needsConnection := func() kit.MenuItemState { return kit.MenuItemState{Disabled: disconnected()} }
+	devices := kit.MenuItem{Title: d.t("browser.viewport"), Icon: kit.IconMonitor, State: func() kit.MenuItemState {
+		connected := !disconnected()
+		value := d.t("browser." + cmp.Or(tab.viewport, "auto"))
+		if tab.viewport == "custom" {
+			value = fmt.Sprintf("%d × %d", tab.viewportSize[0], tab.viewportSize[1])
+		}
+		return kit.MenuItemState{Disabled: !connected, Value: value}
+	}}
+	for _, preset := range []string{"auto", "desktop", "phone", "custom"} {
+		devices.Children = append(devices.Children, kit.MenuItem{Title: d.t("browser." + preset), State: func() kit.MenuItemState {
+			d.browserChanged.Get()
+			return kit.MenuItemState{Checked: cmp.Or(tab.viewport, "auto") == preset}
+		}, OnSelect: func() { selectDevice(preset) }})
+	}
+	devices.Children = append(devices.Children, kit.MenuItem{Section: d.t("browser.shared")})
+	stream := kit.MenuItem{Title: d.t("browser.streamSettings"), Icon: kit.IconSettings, State: func() kit.MenuItemState {
+		streamChanged.Get()
+		label := "browser.qualityStandard"
+		if i := slices.Index(browserQualities[:], d.preferences.BrowserStream.Quality); i >= 0 {
+			label = [...]string{"browser.qualityLow", "browser.qualityStandard", "browser.qualityHigh"}[i]
+		}
+		return kit.MenuItemState{Value: fmt.Sprintf("%s %d FPS", d.t(label), d.preferences.BrowserStream.MaxFPS)}
+	}}
+	for _, group := range streamGroups {
+		stream.Children = append(stream.Children, kit.MenuItem{Section: d.t(group.menuTitle)})
+		stream.Children = append(stream.Children, group.options...)
+	}
+	sessions := ui.NewMemoFunc(func() []string {
+		d.browserChanged.Get()
+		defaultName := tab.workspace.record.ID.GetBrowserSessionName()
+		names := []string{defaultName}
+		if tab.sessionName != defaultName {
+			names = append(names, tab.sessionName)
+		}
+		for _, session := range tab.sessions {
+			if !slices.Contains(names, session.SessionName) {
+				names = append(names, session.SessionName)
+			}
+		}
+		return names
+	}, slices.Equal[[]string])
+	separator := kit.MenuItem{Separator: true}
+	moreEntries := []kit.MenuItem{{Rows: func() []kit.MenuItem {
+		var entries []kit.MenuItem
+		if layout() == browserToolbarNarrow {
+			var actions []kit.IconAction
+			for _, item := range navigationActions {
+				if nav == nil && item.action == runtime.BrowserActionBack {
+					continue
 				}
-				return d.t("browser.readOnlyOff")
+				actions = append(actions, kit.IconAction{Icon: item.icon, Label: d.t("browser." + string(item.action)), Disabled: disconnected, OnClick: func() { d.controlBrowser(tab, runtime.ControlBrowserParams{Action: item.action}) }})
+			}
+			entries = append(entries, kit.MenuItem{IconActions: actions}, separator)
+		}
+		if layout() != browserToolbarWide {
+			entries = append(entries, kit.MenuItem{Title: readOnlyLabel, Icon: kit.IconEye, State: func() kit.MenuItemState { return kit.MenuItemState{Checked: tab.readOnly.Get()} }, OnSelect: toggleReadOnly}, devices, stream)
+			if nav != nil {
+				entries = append(entries, kit.MenuItem{Title: d.t("mobile.panels"), Icon: kit.IconPanelRight, OnSelect: func() { ws := &d.preferences.Workspace; ws.ToggleDock(&ws.Right) }},
+					kit.MenuItem{Title: pickLabel, Icon: kit.IconCrosshair, State: func() kit.MenuItemState {
+						return kit.MenuItemState{Checked: picking(), Disabled: !tab.frameVisible || tab.frame.pixels == nil}
+					}, OnSelect: togglePick},
+					kit.MenuItem{Title: d.t("browser.console"), Icon: kit.IconTerminal, State: func() kit.MenuItemState { return kit.MenuItemState{Checked: tab.consoleOpen.Get()} }, OnSelect: func() { tab.consoleOpen.Set(!tab.consoleOpen.Peek()) }})
+			}
+		}
+		return append(entries, kit.MenuItem{Section: d.t("browser.sessions")})
+	}}, {Rows: func() []kit.MenuItem {
+		var rows []kit.MenuItem
+		for _, name := range sessions.Get() {
+			rows = append(rows, kit.MenuItem{Title: d.getBrowserSessionLabel(tab, name), Checked: name == tab.sessionName, OnSelect: func() {
+				tab.workspace.openBrowser(pane, tab.executorID, name)
 			}})
 		}
-		d.browserConsoleButton(tab)
-		more = kit.IconButtonWith(kit.IconEllipsis, d.t("browser.more"), kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: d.t("browser.more"), ActiveFunc: tab.moreOpen.Get}).Key("more")
-		if !compact {
-			more.OnClick(toggleMore)
-		}
+		return rows
+	}}, {Title: d.t("browser.refresh"), Icon: kit.IconRefresh, KeepOpen: true, State: func() kit.MenuItemState {
+		d.browserChanged.Get()
+		return kit.MenuItemState{Disabled: tab.loading}
+	}, OnSelect: func() { d.refreshBrowser(tab) }}, separator}
+	end := func() { d.controlBrowser(tab, runtime.ControlBrowserParams{Action: runtime.BrowserActionClose}) }
+	if nav != nil {
+		moreEntries = append(moreEntries, kit.MenuItem{Title: d.t("browser.end"), Danger: true, State: needsConnection, Children: []kit.MenuItem{{Title: d.t("browser.confirmEnd"), Value: d.getBrowserSessionLabel(tab, tab.sessionName), Danger: true, OnSelect: end}}})
+	} else {
+		moreEntries = append(moreEntries, kit.MenuItem{Rows: func() []kit.MenuItem {
+			if !tab.confirmEnd.Get() {
+				return []kit.MenuItem{{Title: d.t("browser.end"), Danger: true, State: needsConnection, KeepOpen: true, OnSelect: func() { tab.confirmEnd.Set(true) }}}
+			}
+			return []kit.MenuItem{{Section: fmt.Sprintf(d.t("browser.endPrompt"), d.getBrowserSessionLabel(tab, tab.sessionName))}, {Title: d.t("cancel"), KeepOpen: true, OnSelect: func() { tab.confirmEnd.Set(false) }}, {Title: d.t("browser.confirmEnd"), Danger: true, OnSelect: end}}
+		}})
 	}
+	ui.Watch(tab.moreOpen.Get, func(open, _ bool) {
+		tab.confirmEnd.Set(false)
+		if open {
+			d.refreshBrowser(tab)
+		}
+	})
+	// 5. 触控导航栏用底部标签抽屉，桌面数字按钮用下拉菜单。
 	if nav != nil {
 		if !d.preferences.Workspace.IsNarrow() && d.preferences.Workspace.SidebarOpen {
 			nav.Leading = nil
@@ -1022,180 +1142,71 @@ func (d *Desktop) browserToolbarContent(pane *desktopPane, tab *browserTab, comp
 				nav.Leading = &kit.IconAction{Icon: kit.IconChevronLeft, Label: d.t("browser.back"), OnClick: func() { d.controlBrowser(tab, runtime.ControlBrowserParams{Action: runtime.BrowserActionBack}) }}
 			}
 		}
-		nav.Center = addressBar
-		nav.Title = ""
-	} else {
-		navigation()
-		addressBar()
-		ui.Row().Style(s.Gap(t.Metrics.ActionGap), s.Align(s.Center), s.NoShrink(true)).Children(rightActions)
-	}
-	if compact {
-		// 3. 菜单与工具栏共用开关，标签、执行器和会话各自更新菜单行。
-		var actions []kit.IconAction
-		for _, item := range navigationActions {
-			if nav == nil && item.action == runtime.BrowserActionBack {
-				continue
-			}
-			actions = append(actions, kit.IconAction{Icon: item.icon, Label: d.t("browser." + string(item.action)), Disabled: disconnected, OnClick: func() { d.controlBrowser(tab, runtime.ControlBrowserParams{Action: item.action}) }})
-		}
-		entries := []kit.MenuItem{{IconActions: actions}, {Separator: true}}
-		if nav != nil {
-			entries = append(entries, kit.MenuItem{Title: d.t("mobile.panels"), Icon: kit.IconPanelRight, OnSelect: func() { ws := &d.preferences.Workspace; ws.ToggleDock(&ws.Right) }})
-		}
-		needsConnection := func() kit.MenuItemState { return kit.MenuItemState{Disabled: disconnected()} }
-		pages := ui.NewMemoFunc(func() []chromeTab {
-			d.browserChanged.Get()
-			return slices.Clone(tab.tabs)
-		}, slices.Equal[[]chromeTab])
-		tabs := kit.MenuItem{Title: d.t("browser.tabs"), State: needsConnection, Children: []kit.MenuItem{{Rows: func() []kit.MenuItem {
-			var rows []kit.MenuItem
-			var activeID string
-			for _, page := range pages.Get() {
-				if page.Active {
-					activeID = page.ID
-				}
-				rows = append(rows, kit.MenuItem{Title: cmp.Or(page.Title, page.URL), Checked: page.Active, OnSelect: func() {
-					d.controlBrowser(tab, runtime.ControlBrowserParams{Action: runtime.BrowserActionTabSelect, TabID: page.ID})
-				}})
-			}
-			rows = append(rows, kit.MenuItem{Title: d.t("browser.newTab"), OnSelect: func() { d.controlBrowser(tab, runtime.ControlBrowserParams{Action: runtime.BrowserActionTabNew}) }})
-			if activeID != "" {
-				rows = append(rows, kit.MenuItem{Title: d.t("browser.closeTab"), KeepOpen: true, OnSelect: func() {
-					d.controlBrowser(tab, runtime.ControlBrowserParams{Action: runtime.BrowserActionTabClose, TabID: activeID})
-				}})
-			}
-			return rows
-		}}}}
-		devices := kit.MenuItem{Title: d.t("browser.viewport"), State: needsConnection}
-		for _, preset := range []string{"auto", "desktop", "phone", "custom"} {
-			devices.Children = append(devices.Children, kit.MenuItem{Title: d.t("browser." + preset), State: func() kit.MenuItemState {
-				d.browserChanged.Get()
-				return kit.MenuItemState{Checked: tab.viewport == preset}
-			}, OnSelect: func() { selectDevice(preset) }})
-		}
-		browserExecutorIDs := ui.NewMemoFunc(func() []string {
-			d.connectionChanged.Get()
-			tab.workspace.getRootSessionTab().optionsChanged.Get()
-			var ids []string
-			for _, e := range tab.workspace.server.executors {
-				if slices.Contains(e.Capabilities, defs.ExecutorCapabilityBrowser) && tab.workspace.record.ExecutorSettings.IsExecutorAvailable(e.ID) {
-					ids = append(ids, e.ID)
-				}
-			}
-			return ids
-		}, slices.Equal[[]string])
-		executors := kit.MenuItem{Title: d.t("browser.executor"), State: func() kit.MenuItemState {
-			return kit.MenuItemState{Value: tab.executorID, Disabled: len(browserExecutorIDs.Get()) == 0}
-		}, Children: []kit.MenuItem{{Rows: func() []kit.MenuItem {
-			var rows []kit.MenuItem
-			for _, id := range browserExecutorIDs.Get() {
-				rows = append(rows, kit.MenuItem{Title: id, Checked: id == tab.executorID, OnSelect: func() {
-					tab.workspace.openBrowser(pane, id, tab.workspace.record.ID.GetBrowserSessionName())
-				}})
-			}
-			return rows
-		}}}}
-		separator := kit.MenuItem{Separator: true}
-		entries = append(entries, tabs, separator, kit.MenuItem{Title: readOnlyLabel, Icon: kit.IconEye, State: func() kit.MenuItemState {
-			return kit.MenuItemState{Checked: tab.readOnly.Get()}
-		}, OnSelect: toggleReadOnly})
-		if nav != nil {
-			entries = append(entries, kit.MenuItem{Title: pickLabel, Icon: kit.IconCrosshair, State: func() kit.MenuItemState {
-				return kit.MenuItemState{Checked: picking(), Disabled: !tab.frameVisible || tab.frame.pixels == nil}
-			}, OnSelect: togglePick}, kit.MenuItem{Title: d.t("browser.console"), Icon: kit.IconTerminal, State: func() kit.MenuItemState { return kit.MenuItemState{Checked: tab.consoleOpen.Get()} }, OnSelect: func() { tab.consoleOpen.Set(!tab.consoleOpen.Peek()) }})
-		}
-		sessions := kit.MenuItem{Title: d.t("browser.sessions"), Children: []kit.MenuItem{{Rows: func() []kit.MenuItem {
-			d.browserChanged.Get()
-			var rows []kit.MenuItem
-			for _, session := range tab.sessions {
-				rows = append(rows, kit.MenuItem{Title: d.getBrowserSessionLabel(tab, session.SessionName), Checked: session.SessionName == tab.sessionName, OnSelect: func() { tab.workspace.openBrowser(pane, tab.executorID, session.SessionName) }})
-			}
-			if len(rows) > 0 {
-				rows = append(rows, separator)
-			}
-			return rows
-		}}, {Title: d.t("browser.refresh"), KeepOpen: true, State: func() kit.MenuItemState { d.browserChanged.Get(); return kit.MenuItemState{Disabled: tab.loading} }, OnSelect: func() { d.refreshBrowser(tab) }}}}
-		stream := kit.MenuItem{Title: d.t("browser.streamSettings")}
-		for _, group := range streamGroups {
-			stream.Children = append(stream.Children, kit.MenuItem{Section: d.t(group.menuTitle)})
-			stream.Children = append(stream.Children, group.options...)
-		}
-		entries = append(entries, separator, devices, stream, separator, executors, sessions, kit.MenuItem{Title: d.t("browser.end"), State: needsConnection, Children: []kit.MenuItem{{Title: d.t("browser.confirmEnd"), Value: d.getBrowserSessionLabel(tab, tab.sessionName), Danger: true, OnSelect: func() { d.controlBrowser(tab, runtime.ControlBrowserParams{Action: runtime.BrowserActionClose}) }}}})
-		if nav != nil {
-			nav.Trailing[1] = kit.IconAction{Icon: kit.IconEllipsis, Label: d.t("browser.more"), Menu: entries, MenuOpen: &tab.moreOpen}
-			kit.NavBar(*nav)
-			ui.Watch(tab.moreOpen.Get, func(open, _ bool) {
-				if open {
-					d.refreshBrowser(tab)
-				}
+		nav.Center = func() {
+			ui.Row().Style(s.MinWidth(0), s.Align(s.Center), s.Gap(t.Metrics.ActionGap)).Children(func() {
+				addressBar()
+				kit.IconButtonWith(kit.IconEye, readOnlyLabel, kit.IconButtonOpt{Size: kit.IconButtonNav, ActiveFunc: tab.readOnly.Get, ActiveLabel: readOnlyLabel}).Checked(&tab.readOnly).Hidden(func() bool { return !tab.readOnly.Get() }).OnClick(toggleReadOnly)
 			})
-		} else {
-			kit.MenuButtonWith(more, &tab.moreOpen, entries)
 		}
+		nav.Title = ""
+		nav.Trailing[0] = kit.IconAction{Count: count, Label: d.t("browser.tabs"), Active: tab.tabsOpen.Get, OnClick: func() { tab.tabsOpen.Set(true) }}
+		nav.Trailing[1] = kit.IconAction{Icon: kit.IconEllipsis, Label: d.t("browser.more"), Menu: moreEntries, MenuOpen: &tab.moreOpen}
+		kit.NavBar(*nav)
+		kit.BottomSheet(&tab.tabsOpen, d.t("mobile.tabs"), func() {
+			kit.SheetSection(d.t("browser.tabs"))
+			tabRows(kit.SheetItem)
+			kit.SheetItem(kit.ListRowOpt{Title: d.t("browser.newTab"), Icon: kit.IconPlus}).Disabled(disconnected).OnClick(newPage)
+			kit.SheetSeparator()
+			kit.SheetSection(d.t("mobile.tabs.workspace"))
+			d.touchWorkspaceTabRows(tab.workspace, tab, &tab.tabsOpen)
+		})
 		return
 	}
-	kit.Popover(more, &tab.moreOpen, func(panel ui.Element, highlight *ui.Signal[ui.Element]) {
-		panel.Key("more-menu").Style(s.Width(kit.GetTheme().Space(60)))
-		executor := kit.ListRow(kit.ListRowOpt{PopoverHighlight: highlight, Title: d.t("browser.executor"), TitleSuffix: "  " + tab.executorID, Trailing: func() {
-			size := t.RowIcons().Leading
-			ui.Icon(kit.IconChevronRight).Style(s.Width(size), s.Height(size))
-		}}).Key("executor")
-		executor.OnClick(func() { tab.executorsOpen.Set(!tab.executorsOpen.Peek()) })
-		kit.PopoverWith(executor, &tab.executorsOpen, ui.Placement{Side: ui.SideRight}, func(panel ui.Element, _ *ui.Signal[ui.Element]) {
-			panel.Key("executors").Style(s.Width(kit.GetTheme().Space(50)))
-			executorHighlight := ui.NewSignal(ui.Element{})
-			ui.For(func() []string {
-				d.connectionChanged.Get()
-				tab.workspace.getRootSessionTab().optionsChanged.Get()
-				var ids []string
-				for _, item := range tab.workspace.server.executors {
-					if !slices.Contains(item.Capabilities, defs.ExecutorCapabilityBrowser) || !tab.workspace.record.ExecutorSettings.IsExecutorAvailable(item.ID) {
-						continue
-					}
-					ids = append(ids, item.ID)
-				}
-				return ids
-			}, func(id string) string { return id }, func(id string) {
-				kit.ListRow(kit.ListRowOpt{PopoverHighlight: executorHighlight, Title: id, Selected: id == tab.executorID}).Key(id).OnClick(func() {
-					tab.moreOpen.Set(false)
-					tab.executorsOpen.Set(false)
-					tab.workspace.openBrowser(pane, id, tab.workspace.record.ID.GetBrowserSessionName())
-				})
+	navigation()
+	addressBar()
+	ui.Row().Style(s.Gap(t.Metrics.ActionGap), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+		d.browserNewPageButton(tab).Hidden(func() bool { return layout() == browserToolbarNarrow || len(pages.Get()) > 1 })
+		kit.IconButtonWith(kit.IconCrosshair, pickLabel, kit.IconButtonOpt{Size: kit.IconButtonToolbar, ActiveFunc: picking, Tooltip: pickLabel}).Key("browser.pick").Disabled(func() bool { d.browserChanged.Get(); return !tab.frameVisible || tab.frame.pixels == nil }).OnClick(togglePick)
+		d.browserConsoleButton(tab)
+		device := kit.IconButtonWith(kit.IconMonitor, d.t("browser.viewport"), kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: d.t("browser.viewport"), ActiveFunc: tab.devicesOpen.Get}).Key("devices").Disabled(disconnected).Hidden(func() bool { return layout() != browserToolbarWide })
+		device.OnClick(func() { tab.devicesOpen.Set(!tab.devicesOpen.Peek()) })
+		kit.Popover(device, &tab.devicesOpen, deviceMenu)
+		stream := kit.IconButtonWith(kit.IconSettings, d.t("browser.streamSettings"), kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: d.t("browser.streamSettings"), ActiveFunc: tab.streamSettingsOpen.Get}).Key("stream-settings").Hidden(func() bool { return layout() != browserToolbarWide })
+		stream.OnClick(func() { tab.streamSettingsOpen.Set(!tab.streamSettingsOpen.Peek()) })
+		kit.Popover(stream, &tab.streamSettingsOpen, streamMenu)
+		readOnly := kit.IconButtonWith(kit.IconEye, readOnlyLabel, kit.IconButtonOpt{Size: kit.IconButtonToolbar, ActiveFunc: tab.readOnly.Get, ActiveLabel: readOnlyLabel}).Key("browser.readOnly").Checked(&tab.readOnly).Hidden(func() bool { return layout() != browserToolbarWide && !tab.readOnly.Get() }).OnClick(toggleReadOnly)
+		kit.TooltipWith(readOnly, kit.TooltipOpt{DynamicText: func() string {
+			if tab.readOnly.Get() {
+				return d.t("browser.readOnlyOn")
+			}
+			return d.t("browser.readOnlyOff")
+		}})
+		countButton := kit.CountIconButton(func() int { return max(1, count()) }, d.t("browser.tabs"), kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: d.t("browser.tabs"), ActiveFunc: tab.tabsOpen.Get}).Key("tabs").Disabled(disconnected).Hidden(func() bool { return layout() != browserToolbarNarrow })
+		countButton.OnClick(func() { tab.tabsOpen.Set(!tab.tabsOpen.Peek()) })
+		kit.Popover(countButton, &tab.tabsOpen, func(panel ui.Element, highlight *ui.Signal[ui.Element]) {
+			panel.Style(s.Width(t.Space(76)))
+			ui.ScrollView().Style(s.MaxHeight(t.Metrics.DoubleRowHeight*6), s.Shrink(1)).Children(func() {
+				tabRows(func(row kit.ListRowOpt) ui.Element { row.PopoverHighlight = highlight; return kit.ListRow(row) })
 			})
+			kit.MenuSeparator()
+			kit.ListRow(kit.ListRowOpt{PopoverHighlight: highlight, Title: d.t("browser.newTab"), Icon: kit.IconPlus}).OnClick(newPage)
 		})
-		kit.MenuSeparator()
-		ui.ScrollView().Style(s.MaxHeight(240), s.Shrink(1)).Children(func() {
-			ui.For(func() []runtime.BrowserSessionInfo { d.browserChanged.Get(); return tab.sessions }, func(session runtime.BrowserSessionInfo) string { return session.SessionName }, func(session runtime.BrowserSessionInfo) {
-				kit.ListRow(kit.ListRowOpt{PopoverHighlight: highlight, Title: d.getBrowserSessionLabel(tab, session.SessionName), Selected: session.SessionName == tab.sessionName}).Key(session.SessionName).OnClick(func() {
-					tab.moreOpen.Set(false)
-					tab.workspace.openBrowser(pane, tab.executorID, session.SessionName)
-				})
-			})
-		})
-		kit.ListRow(kit.ListRowOpt{PopoverHighlight: highlight, Title: d.t("browser.refresh")}).Key("refresh").Disabled(func() bool { d.browserChanged.Get(); return tab.loading }).OnClick(func() { d.refreshBrowser(tab) })
-		kit.MenuSeparator()
-		// 5. 在原菜单中确认结束共享的远端会话。
-		ui.Show(&tab.confirmEnd, func() {
-			kit.InlineHint(fmt.Sprintf(d.t("browser.endPrompt"), d.getBrowserSessionLabel(tab, tab.sessionName)), false)
-			ui.Row().Style(s.Gap(t.Space(2)), s.Justify(s.End)).Children(func() {
-				kit.GhostButton(d.t("cancel")).Key("cancel-end").OnClick(func() { tab.confirmEnd.Set(false) })
-				kit.DangerButton(d.t("browser.confirmEnd")).Key("confirm-end").OnClick(func() {
-					tab.moreOpen.Set(false)
-					tab.confirmEnd.Set(false)
-					d.controlBrowser(tab, runtime.ControlBrowserParams{Action: runtime.BrowserActionClose})
-				})
-			})
-		}, func() {
-			label := d.t("browser.end")
-			row := ui.ButtonBase().Key("end").Label(label).Style(s.Height(t.Space(6)), s.Padding(0, t.Space(2)), s.Align(s.Center), s.Justify(s.Start), s.Radius(t.Metrics.Radius), s.NoShrink(true)).Disabled(disconnected).OnClick(func() { tab.confirmEnd.Set(true) })
-			kit.StylePopoverRow(row, false, highlight)
-			row.Children(func() { kit.RowTitle(label).Style(s.TextColor(t.Colors.Danger), s.SingleLine(true)) })
-		})
+		more := kit.IconButtonWith(kit.IconEllipsis, d.t("browser.more"), kit.IconButtonOpt{Size: kit.IconButtonToolbar, Tooltip: d.t("browser.more"), ActiveFunc: tab.moreOpen.Get}).Key("more")
+		kit.MenuButtonWith(more, &tab.moreOpen, moreEntries)
 	})
-
 }
 
-// compactBrowserAddress 仅在非编辑状态省略网页协议。
+// getBrowserPageLabels 为网页列表和提示提取标题与次行地址。
+func (d *Desktop) getBrowserPageLabels(page chromeTab) (title, address string) {
+	// 1. 上游用网址充当标题时，只显示一次完整地址。
+	title = strings.TrimSpace(page.Title)
+	if title == "" || title == page.URL || title == compactBrowserAddress(page.URL) {
+		return cmp.Or(page.URL, d.t("browser.newTab")), ""
+	}
+	return title, page.URL
+}
+
+// compactBrowserAddress 省略 HTTP(S) 协议。
 func compactBrowserAddress(raw string) string {
 	return strings.TrimPrefix(strings.TrimPrefix(raw, "https://"), "http://")
 }
@@ -1651,7 +1662,7 @@ func getBrowserModifiers(mods ui.Modifiers) int {
 // handleBrowserKey 发送功能键和快捷键，普通字符由输入法提交。
 func (tab *browserTab) handleBrowserKey(ev ui.KeyEvent, released bool) bool {
 	// 1. 只读不转发；松开前面已发送的键。
-	if tab.readOnly.Peek() {
+	if tab.readOnly.Get() {
 		return true
 	}
 	if released {

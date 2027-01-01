@@ -449,7 +449,10 @@ export function ReadWorldConversationTool(props: ToolRendererProps) {
             <DetailSection
               label={t("world.tools.itemCount", { count: visibleItems.length })}
             >
-              <ul className="max-h-96 min-w-0 divide-y overflow-y-auto">
+              <ul
+                data-process-world-history
+                className="max-h-96 min-w-0 divide-y overflow-y-auto"
+              >
                 {visibleItems.map(({ ordinal, item }) => {
                   const message =
                     item.message &&

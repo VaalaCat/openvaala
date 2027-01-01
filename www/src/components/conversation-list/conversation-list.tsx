@@ -1,4 +1,5 @@
 import {
+  memo,
   useDeferredValue,
   useEffect,
   useMemo,
@@ -128,7 +129,7 @@ function isOffline(state: ConnectionState | undefined) {
 }
 
 // 左栏用勾选的连接查项目、时间线和搜索；地址中的连接独立服务右侧。
-export function ConversationList({
+export const ConversationList = memo(function ConversationList({
   worldStatus,
   viewedServerID,
   viewedConversationID,
@@ -402,7 +403,7 @@ export function ConversationList({
       </SidebarGroup>
     </div>
   )
-}
+})
 
 function ProjectDirectory({
   servers,

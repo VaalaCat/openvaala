@@ -447,8 +447,8 @@ type SessionDetails struct {
 	Executors []ExecutorDetails `json:"executors"`
 	// Skills 是这个 Agent 可用的 Skill 名。
 	Skills []string `json:"skills"`
-	// Tools 是模型可见的工具名，包括协作工具。
-	Tools []string `json:"tools"`
+	// Tools 是模型可见的工具定义，包括协作工具。
+	Tools []defs.ToolDefinition `json:"tools"`
 }
 
 // ExecutorDetails 是一个 Executor 的展示字段：ID、种类、说明和工作区根目录。

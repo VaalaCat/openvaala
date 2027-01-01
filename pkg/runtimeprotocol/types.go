@@ -1085,3 +1085,9 @@ type ExecutorStatusUpdatedParams struct {
 	ExecutorID string          `json:"executor_id"`
 	Status     defs.EnvdStatus `json:"status"`
 }
+
+// ExecutorCopyFileProgressParams 由服务端在命令行复制文件时发送已写入和总字节数。
+type ExecutorCopyFileProgressParams struct {
+	Bytes int64 `json:"bytes"`
+	Total int64 `json:"total"`
+}

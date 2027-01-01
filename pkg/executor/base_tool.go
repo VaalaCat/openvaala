@@ -24,6 +24,13 @@ type Tool interface {
 	Execute(ctx context.Context, call *defs.Item, progress chan<- *ExecutionProgressEvent) *ToolExecutionResult
 }
 
+// CodeModeToolRunner 是能跑脚本的工具，bash 和 code_exec 实现它。
+type CodeModeToolRunner interface {
+	Tool
+	// WithToolExecutor 返回带上本轮 ToolExecutor 的工具副本。
+	WithToolExecutor(toolExecutor ToolExecutor) (tool Tool)
+}
+
 // BaseTool 保存参数结构体 T 生成的工具定义和校验规则。
 // T 必须是结构体；没有 omitempty 的字段必填，default 只补缺失字段，未声明的顶层参数会被忽略。
 // 多次调用可共享工具定义，每次解析返回独立参数。
@@ -34,8 +41,9 @@ type BaseTool[T any] struct {
 
 // BaseToolOpt 保存工具名称和说明。
 type BaseToolOpt struct {
-	Name        string
-	Description string
+	Name          string
+	Description   string
+	CodeModeUsage defs.CodeModeUsage
 }
 
 // NewBaseTool 根据参数结构体生成工具定义并编译参数校验规则。
@@ -75,9 +83,10 @@ func NewBaseTool[T any](opt *BaseToolOpt) (*BaseTool[T], error) {
 	}
 	return &BaseTool[T]{
 		definition: &defs.ToolDefinition{
-			Name:        opt.Name,
-			Description: opt.Description,
-			InputSchema: inputSchemaJSON,
+			Name:          opt.Name,
+			Description:   opt.Description,
+			InputSchema:   inputSchemaJSON,
+			CodeModeUsage: opt.CodeModeUsage,
 		},
 		inputSchemaCompiled: inputSchemaCompiled,
 	}, nil

@@ -10,14 +10,17 @@ import (
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/agent"
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/executor/tools"
 	"github.com/charmbracelet/x/ansi"
 )
 
-// getState 返回工具调用的运行、成功、失败或未执行状态。
+// getState 返回工具调用的运行、成功、失败或中断状态。
 func (c *toolCall) getState() toolCallState {
-	// 1. 已有结果时检查工具错误和命令失败；没有结果时按未执行标记区分状态。
+	// 1. 优先识别取消和结果未知，再检查工具错误、命令失败和未执行标记。
 	switch {
+	case c.result != nil && (c.result.IsOutcomeUnknown() || c.result.Error != nil && c.result.Error.Code == "canceled"):
+		return toolCallNotExecuted
 	case c.result != nil && c.result.Error != nil:
 		return toolCallFailed
 	case c.result != nil:
@@ -637,6 +640,12 @@ func getToolMainArgument(call defs.ToolCall, statuses *sessionStatuses) string {
 	switch call.Name {
 	case "bash":
 		argument = getFirstLine(getStringArgument(call.Arguments, "command"))
+	case executor.CodeExecToolName:
+		names, searchUsed := tools.GetCodeModeToolNames(call.Arguments)
+		if len(names) == 0 && searchUsed {
+			return "查找工具"
+		}
+		return strings.Join(names, "、")
 	case "read_file", "edit_file", "write_file":
 		argument = getStringArgument(call.Arguments, "path")
 	case "glob", "grep":

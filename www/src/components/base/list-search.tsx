@@ -22,6 +22,7 @@ export function ListSearch({
   searchDisabled,
   onClear,
   onKeywordChange,
+  inline,
   debounceMs = 300,
   ...props
 }: Omit<
@@ -32,6 +33,7 @@ export function ListSearch({
   searchDisabled?: boolean
   onClear?: () => void
   onKeywordChange?: (keyword: string) => void
+  inline?: boolean
   debounceMs?: number
 }) {
   const { t } = useTranslation()
@@ -56,6 +58,10 @@ export function ListSearch({
           setDraft({ keyword, value })
           if (!onKeywordChange) return
           clearTimeout(timer.current)
+          if (inline) {
+            onKeywordChange(value)
+            return
+          }
           timer.current = setTimeout(
             () => latestOnKeywordChange.current?.(value),
             debounceMs
@@ -67,8 +73,13 @@ export function ListSearch({
           props.onKeyDown?.(event)
         }}
       />
+      {inline && (
+        <InputGroupAddon align="inline-start">
+          <SearchIcon aria-hidden />
+        </InputGroupAddon>
+      )}
       <InputGroupAddon align="inline-end">
-        {keyword && onClear && (
+        {(keyword || inline) && onClear && (
           <Tooltip>
             <TooltipTrigger
               render={
@@ -90,25 +101,27 @@ export function ListSearch({
             </TooltipContent>
           </Tooltip>
         )}
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <InputGroupButton
-                type="submit"
-                size="icon-sm"
-                disabled={searchDisabled}
-                focusableWhenDisabled
-                aria-label={t("common.actions.search")}
-                onClick={() => clearTimeout(timer.current)}
-              />
-            }
-          >
-            <SearchIcon />
-          </TooltipTrigger>
-          <TooltipContent className="text-caption">
-            {t("common.actions.search")}
-          </TooltipContent>
-        </Tooltip>
+        {!inline && (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <InputGroupButton
+                  type="submit"
+                  size="icon-sm"
+                  disabled={searchDisabled}
+                  focusableWhenDisabled
+                  aria-label={t("common.actions.search")}
+                  onClick={() => clearTimeout(timer.current)}
+                />
+              }
+            >
+              <SearchIcon />
+            </TooltipTrigger>
+            <TooltipContent className="text-caption">
+              {t("common.actions.search")}
+            </TooltipContent>
+          </Tooltip>
+        )}
       </InputGroupAddon>
     </InputGroup>
   )

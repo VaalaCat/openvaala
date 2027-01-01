@@ -43,7 +43,10 @@ func NewEnvdWorkspace(opt *EnvdWorkspaceOpt) (AppendableWorkspace, error) {
 	return w, nil
 }
 
-type envdWorkspaceImpl struct{ opt EnvdWorkspaceOpt }
+type envdWorkspaceImpl struct {
+	opt                EnvdWorkspaceOpt
+	restrictCopyTarget bool
+}
 
 // EnvdWorkspaceRequest 保存远程工作区和文件操作参数。
 type EnvdWorkspaceRequest struct {
@@ -177,9 +180,13 @@ func (w *envdWorkspaceImpl) openStream(ctx context.Context, method string, param
 		return nil, err
 	}
 	encoded, _ := json.Marshal(params)
+	priority := envdlink.P1
+	if (method == "open_file" || method == "create_file") && ctx.Value(copyFileStreamKey{}) != nil {
+		priority = envdlink.P3
+	}
 	var stream envdlink.Stream
 	_, err := w.opt.Connection.Call(ctx, func(link envdlink.Link) *envdlink.Request {
-		stream = link.OpenStream(envdlink.StreamOpt{Priority: envdlink.P1, IsResumable: resumable})
+		stream = link.OpenStream(envdlink.StreamOpt{Priority: priority, IsResumable: resumable})
 		return &envdlink.Request{Method: method, Params: encoded, Streams: []envdlink.Stream{stream}}
 	})
 	if err != nil {
@@ -246,6 +253,9 @@ func (w *envdWorkspaceImpl) prepareRequest(method string, params *EnvdWorkspaceR
 		if !IsWorkspacePathWithin(w, params.AllowedDirectory, params.RootDirectory) {
 			return ErrOutsideWorkspace
 		}
+	}
+	if w.restrictCopyTarget && params.AllowedDirectory == "" {
+		params.AllowedDirectory = params.RootDirectory
 	}
 	return nil
 }

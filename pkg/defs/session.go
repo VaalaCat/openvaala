@@ -89,6 +89,8 @@ type AgentConfig struct {
 	Skills []string `yaml:"skills,omitempty" json:"skills,omitempty"`
 	// MCPServers 是可用的 MCP server id；省略时全部可用（包括客户端连接带来的 MCP server），[] 表示不用 MCP。
 	MCPServers OptionalStringList `yaml:"mcp_servers,omitempty" json:"mcp_servers,omitzero"`
+	// CodeMode 是脚本工具开关；省略时开启。
+	CodeMode *bool `yaml:"code_mode,omitempty" json:"code_mode,omitempty"`
 	// MaxSteps 是一轮最多调用模型的次数；省略或 0 表示不限，不能为负。
 	MaxSteps *int `yaml:"max_steps,omitempty" json:"max_steps,omitempty"`
 	// ACP 保存外部 ACP Agent 的启动命令。

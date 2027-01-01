@@ -24,6 +24,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/telemetry/telemetrytest"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 )
@@ -3589,6 +3590,186 @@ func TestToolExecutorSharedEnvironmentConcurrent(t *testing.T) {
 				})
 			}
 			tasks.Wait()
+		})
+	}
+}
+
+func TestToolExecutorCodeModeDefinitions(t *testing.T) {
+	binary := buildFakeMCPServer(t)
+	const echo = "mcp__fake__echo"
+	for _, tt := range []struct {
+		name        string
+		enabled     bool
+		virtual     bool
+		server      string
+		wantCode    bool
+		wantMCP     bool
+		wantServers bool
+	}{
+		{"enabled with tool allowlist", true, true, binary, true, false, true},
+		{"disabled", false, true, binary, false, true, false},
+		{"no openvaala", true, false, binary, false, true, false},
+		{"no MCP", true, true, "", true, false, false},
+		{"disconnected MCP", true, true, filepath.Join(t.TempDir(), "missing"), true, false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var servers []*mcpclient.ServerDefinition
+			if tt.server != "" {
+				servers = append(servers, newFakeServerDefinition("fake", tt.server, []string{"a", "b"}))
+			}
+			environments := []executor.ExecutionEnvironment{
+				newEnvironmentFixture(t, "a", newLocalWorkspace(t), servers, "read_file", "read_file_info").environment,
+				newEnvironmentFixture(t, "b", newLocalWorkspace(t), servers, "read_file").environment,
+			}
+			if tt.virtual {
+				environments = append(environments, newEchoEnvironment(t, "openvaala"))
+			}
+			spawnAgent, err := executor.NewBaseTool[struct{}](&executor.BaseToolOpt{
+				Name:          "spawn_agent",
+				CodeModeUsage: defs.CodeModeDisabled,
+			})
+			require.NoError(t, err)
+			opt := executor.NewToolExecutorOpt(newStaticEnvironmentsManager(t, environments...),
+				&codeModeTestTool{definition: spawnAgent.GetDefinition()},
+				&codeModeTestTool{definition: &defs.ToolDefinition{Name: "a_read_file", Description: "read_file info", InputSchema: []byte(echoSchema)}},
+			)
+			opt.CodeModeEnabled = tt.enabled
+			opt.ToolNames = []string{"read_file", "read_file_info"}
+			opt.MCPServerIDs = defs.OptionalStringList{"fake"}
+			opt.SessionTools = map[string][]executor.Tool{"openvaala": {&echoTool{
+				name:   executor.CodeExecToolName,
+				schema: echoSchema,
+			}}}
+			toolExecutor, err := executor.NewToolExecutor(opt)
+			require.NoError(t, err)
+			definitions, err := toolExecutor.GetTools(t.Context())
+			require.NoError(t, err)
+			for _, defaultID := range []string{"a", ""} {
+				snapshot, err := executor.GetAvailableToolDefinitions(t.Context(), opt, environments, defaultID)
+				require.NoError(t, err)
+				require.Equal(t, getToolNames(definitions), getToolNames(snapshot))
+				for _, definition := range snapshot {
+					if definition.Name == "read_file" {
+						require.Equal(t, "a,b", getExecutorEnum(t, definition))
+						var schema struct{ Required []string }
+						require.NoError(t, json.Unmarshal(definition.InputSchema, &schema))
+						require.Equal(t, defaultID == "", slices.Contains(schema.Required, "executor"))
+					}
+				}
+			}
+			byName := make(map[string]*defs.ToolDefinition)
+			for _, definition := range definitions {
+				byName[definition.Name] = definition
+			}
+			codeExec := byName[executor.CodeExecToolName]
+			require.Equal(t, tt.wantCode, codeExec != nil)
+			require.Equal(t, tt.wantMCP, byName[echo] != nil)
+			if codeExec != nil {
+				require.Equal(t, tt.wantServers, strings.Contains(codeExec.Description, "已配置的 MCP server：fake"))
+			}
+			if tt.server == binary {
+				found := toolExecutor.SearchCodeModeTools("FAKE echo zqxv_missing", 1)
+				require.Len(t, found, 1)
+				require.Equal(t, echo, found[0].Name)
+				require.Equal(t, "a,b", getExecutorEnum(t, found[0]))
+				results, _ := runToolCalls(t, toolExecutor, []*defs.ToolCall{{
+					CallID:    "direct-echo",
+					Name:      echo,
+					Arguments: `{"text":"direct invocation"}`,
+				}})
+				require.Nil(t, results["direct-echo"].Error)
+				require.JSONEq(t, `"direct invocation"`, string(results["direct-echo"].Content))
+			} else {
+				require.Empty(t, toolExecutor.SearchCodeModeTools("mcp__fake", 10))
+			}
+			for _, search := range []struct {
+				query string
+				limit int
+				want  []string
+			}{
+				{"read_file info zqxv_missing", 3, []string{"read_file_info", "a_read_file", "read_file"}},
+				{" READ_FILE ", 3, []string{"read_file", "a_read_file", "read_file_info"}},
+				{"nothing_matches_alphabet soup", 10, []string{}},
+				{"read_file info zqxv_missing", 1, []string{"read_file_info"}},
+				{"read_file", 0, []string{}},
+				{" \t", 1, []string{"a_read_file"}},
+				{"spawn_agent", 10, []string{}},
+			} {
+				require.Equal(t, search.want, getToolNames(toolExecutor.SearchCodeModeTools(search.query, search.limit)), "query %q, limit %d", search.query, search.limit)
+			}
+		})
+	}
+}
+
+type codeModeTestTool struct {
+	definition *defs.ToolDefinition
+}
+
+func (t *codeModeTestTool) GetDefinition() *defs.ToolDefinition { return t.definition.Clone() }
+
+func (t *codeModeTestTool) Execute(_ context.Context, call *defs.Item, progress chan<- *executor.ExecutionProgressEvent) *executor.ToolExecutionResult {
+	for range 256 {
+		progress <- &executor.ExecutionProgressEvent{CallID: call.ToolCall.CallID}
+	}
+	return &executor.ToolExecutionResult{
+		Result: &defs.ToolResult{
+			CallID:  call.ToolCall.CallID,
+			Content: json.RawMessage(`"done"`),
+		},
+		AgentsInstructions: []*defs.AgentsInstruction{{Executor: "other"}, {}},
+		HookRuns:           []*defs.HookRun{{ID: "inside"}},
+	}
+}
+
+func TestToolExecutorCallCodeModeTool(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		arguments string
+		wantErr   string
+	}{
+		{"missing", `{}`, `没有工具 "missing"，先用 search 查找可用的工具`},
+		{"spawn_agent", `{}`, `"spawn_agent" 不能在脚本里调用，请直接调用这个工具`},
+		{"read_file", `{"executor":"openvaala"}`, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opt := executor.NewToolExecutorOpt(newStaticEnvironmentsManager(t,
+				newEchoEnvironment(t, "local", "bash"),
+				newEchoEnvironment(t, "openvaala", "bash"),
+			), &codeModeTestTool{definition: &defs.ToolDefinition{
+				Name:          "spawn_agent",
+				InputSchema:   []byte(echoSchema),
+				CodeModeUsage: defs.CodeModeDisabled,
+			}})
+			opt.SessionTools = map[string][]executor.Tool{"openvaala": {&codeModeTestTool{definition: &defs.ToolDefinition{
+				Name:        "read_file",
+				InputSchema: []byte(echoSchema),
+			}}}}
+			hooks := &stubHooks{outcomes: map[defs.HookEventName]*hook.HookOutcome{
+				defs.HookEventPreToolUse:  {SavedRuns: []*defs.HookRun{{ID: "pre"}}},
+				defs.HookEventPostToolUse: {SavedRuns: []*defs.HookRun{{ID: "post"}}},
+			}}
+			opt.Hooks = hooks
+			toolExecutor, err := executor.NewToolExecutor(opt)
+			require.NoError(t, err)
+			finished := toolExecutor.CallCodeModeTool(t.Context(), newHookToolCallItem(&defs.ToolCall{
+				CallID:    "script-call",
+				Name:      tt.name,
+				Arguments: tt.arguments,
+			}))
+			if tt.wantErr != "" {
+				require.Equal(t, tt.wantErr, finished.Result.Error.Message)
+				require.Empty(t, hooks.getRequests())
+				return
+			}
+			require.Nil(t, finished.Result.Error)
+			require.Equal(t, "script-call", finished.Result.CallID)
+			requests := hooks.getRequests()
+			require.Len(t, requests, 2)
+			require.Equal(t, defs.HookEventPreToolUse, requests[0].Event.Name)
+			require.Equal(t, defs.HookEventPostToolUse, requests[1].Event.Name)
+			require.Equal(t, "other", finished.AgentsInstructions[0].Executor)
+			require.Equal(t, "openvaala", finished.AgentsInstructions[1].Executor)
+			require.Equal(t, []*defs.HookRun{{ID: "pre"}, {ID: "inside"}, {ID: "post"}}, finished.HookRuns)
 		})
 	}
 }

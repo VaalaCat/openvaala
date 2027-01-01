@@ -310,7 +310,7 @@ func (d *Desktop) refreshThisComputerTray() {
 			continue
 		}
 		name, _ := getServerDisplay(profile)
-		items = append(items, &mygo.MenuItem{Label: strings.TrimSpace(d.t("executor.envd.disconnect") + " " + name), Click: func(*mygo.MenuItem, *mygo.Window) {
+		items = append(items, &mygo.MenuItem{Label: fmt.Sprintf(d.t("executor.envd.disconnect"), name), Click: func(*mygo.MenuItem, *mygo.Window) {
 			if err := d.disconnectThisComputer(profile.ID); err != nil {
 				d.showFailure(err)
 			}

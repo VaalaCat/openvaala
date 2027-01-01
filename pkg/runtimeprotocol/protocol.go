@@ -2,6 +2,7 @@
 package runtimeprotocol
 
 import (
+	"github.com/VaalaCat/openvaala/pkg/workspace"
 	"reflect"
 
 	"github.com/VaalaCat/openvaala/pkg/conversation"
@@ -89,6 +90,7 @@ var Methods = []Method{
 	NewMethod[runtime.WriteFileParams, *runtime.WriteFileResult]("file/write"),
 	NewMethod[runtime.GitStatusParams, *runtime.GitStatusResult]("git/status"),
 	NewMethod[runtime.ExecutorExecRequest, *runtime.ExecutorExecResult]("executor/exec"),
+	NewMethod[runtime.ExecutorCopyFileRequest, *workspace.FileCopyResult]("executor/copyFile"),
 	NewMethod[InitializeParams, *InitializeResult](InitializeMethod),
 	NewMethod[CreateConversationParams, *ConversationResult]("conversation/create"),
 	NewMethod[OpenConversationParams, *ConversationResult]("conversation/open"),
@@ -198,6 +200,7 @@ func NewNotification[P any](name string) Notification {
 // ServerNotifications 是 serve 发给客户端的通知。
 var ServerNotifications = []Notification{
 	NewNotification[ExecutorStatusUpdatedParams]("executor/statusUpdated"),
+	NewNotification[ExecutorCopyFileProgressParams]("executor/copyFileProgress"),
 	NewNotification[world.NodeNotification]("world/messageUpdated"),
 	NewNotification[WorldMessageUpdatedClosedParams]("world/messageUpdatedClosed"),
 	NewNotification[runtime.RunningConversations]("conversation/runningChanged"),

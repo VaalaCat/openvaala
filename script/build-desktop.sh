@@ -13,6 +13,8 @@ usage() {
   --platform LIST   逗号分隔的目标（默认: darwin/universal,linux/amd64,linux/arm64,
                     windows/amd64,windows/arm64）
   --output DIR      产物目录（默认: dist/desktop）
+  --version VALUE   指定程序版本；默认取最近可达的 release/v* Git tag
+                    没有匹配的 tag 时使用 v0.0.0+dev.<短提交号>
   --skip-frontend   沿用已经构建的 www/out/web；缺失时返回错误
   --debug           保留开发检查功能；不可作为正式发行包
   --skip-dmg        跳过 macOS DMG；非 macOS 主机会自动跳过
@@ -46,6 +48,7 @@ fail() {
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 platforms='darwin/universal,linux/amd64,linux/arm64,windows/amd64,windows/arm64'
 output_dir="$repo_root/dist/desktop"
+version=''
 skip_frontend=false
 debug=false
 skip_dmg=false
@@ -53,11 +56,12 @@ skip_notarize=false
 skip_installer=false
 while (($#)); do
   case "$1" in
-    --platform|--output)
+    --platform|--output|--version)
       (($# >= 2)) && [[ -n "$2" && "$2" != --* ]] || fail "$1 需要参数"
       case "$1" in
         --platform) platforms=$2 ;;
         --output) output_dir=$2 ;;
+        --version) version=$2 ;;
       esac
       shift 2
       ;;
@@ -85,6 +89,14 @@ case "${GOFLAGS:-}" in
   *e2e*) fail '桌面打包不接受 e2e automation 构建标签' ;;
 esac
 cd -- "$repo_root"
+if [[ -z "$version" ]]; then
+  version=$(git describe --tags --abbrev=0 --match 'release/v*' 2>/dev/null) ||
+    version="v0.0.0+dev.$(git rev-parse --short HEAD)"
+  version=${version#release/}
+fi
+app_version=${version#v}
+[[ "$app_version" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || fail "无效版本号: $version"
+build_version="v$app_version"
 
 # 3. 构建供 WebView 和浏览器通过 serve 访问的网页资源。
 if ! "$skip_frontend"; then
@@ -101,10 +113,8 @@ if [[ ",$platforms," == *,darwin/* ]]; then
 fi
 
 # 5. 调用同版本 MyGo 构建工具，保留所有 CLI 命令并按平台打包。
-app_version=$(sed -nE 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' mygo.json)
-[[ "$app_version" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || fail 'mygo.json 中的 version 不是有效版本号'
-export MYGO_LDFLAGS="${MYGO_LDFLAGS:-} -X github.com/VaalaCat/openvaala/pkg/defs.buildVersion=$app_version"
-args=(build -platform "$platforms" -o "$output_dir")
+export MYGO_LDFLAGS="${MYGO_LDFLAGS:-} -X github.com/VaalaCat/openvaala/pkg/defs.buildVersion=$build_version"
+args=(build -platform "$platforms" -version "$build_version" -o "$output_dir")
 if "$debug"; then
   args+=(-debug)
 else

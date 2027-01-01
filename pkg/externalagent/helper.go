@@ -128,18 +128,27 @@ func hasAssistantText(item *defs.Item) bool {
 	return false
 }
 
-// groupHasTool 该输出组是否已出现工具调用？
-func groupHasTool(drafts []draftItem, id defs.ModelCallID) bool {
-	for i := len(drafts) - 1; i >= 0; i-- {
-		item := drafts[i].item
-		if item == nil {
+// isNewModelCall 新输出是否开始另一次模型请求？
+func isNewModelCall(drafts []draftItem, id defs.ModelCallID, kind defs.ItemKind) bool {
+	// 1. 工具结果沿用调用的组；统计当前组的调用数和已返回的结果数。
+	if kind == defs.ItemToolResult {
+		return false
+	}
+	var calls, results int
+	for _, draft := range drafts {
+		item := draft.item
+		if item == nil || item.ModelCallID != id {
 			continue
 		}
-		if item.ModelCallID == id && item.ToolCall != nil {
-			return true
+		switch item.Kind {
+		case defs.ItemToolCall:
+			calls++
+		case defs.ItemToolResult:
+			results++
 		}
 	}
-	return false
+	// 2. 已有工具的组在全部结果到齐或助手开始回复时结束。
+	return calls > 0 && (kind == defs.ItemMessage || calls == results)
 }
 
 func draftIndex(drafts []draftItem, e *agent.AgentEvent) int {

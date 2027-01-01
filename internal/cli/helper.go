@@ -25,6 +25,7 @@ import (
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/conversation"
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/executor/tools"
 	"github.com/VaalaCat/openvaala/pkg/httpclient"
 	"github.com/VaalaCat/openvaala/pkg/mcpclient"
@@ -614,7 +615,7 @@ func getACPToolKind(name string) acp.ToolKind {
 		return acp.ToolKindRead
 	case name == "apply_patch" || name == "edit_file" || name == "write_file":
 		return acp.ToolKindEdit
-	case slices.Contains(tools.GetCommandToolNames(), name):
+	case name == executor.CodeExecToolName || slices.Contains(tools.GetCommandToolNames(), name):
 		return acp.ToolKindExecute
 	default:
 		return acp.ToolKindOther

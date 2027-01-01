@@ -22,6 +22,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
 )
@@ -75,7 +78,7 @@ type ShellProcessWorkspace interface {
 	UsesShellProcessCommand() bool
 }
 
-// AppendableWorkspace 是支持续写和原地改名的本机或 SSH 工作区。
+// AppendableWorkspace 是支持续写和原地改名的本机、SSH 或 envd 工作区。
 type AppendableWorkspace interface {
 	Workspace
 	// AppendFile 仅当文件大小等于 offset 时写入数据，返回写入后的大小。文件不存在且 offset 为零时创建。
@@ -123,21 +126,216 @@ func CopyFile(ctx context.Context, source Workspace, sourcePath string, target W
 	if !metadata.IsFile {
 		return ErrNotRegularFile
 	}
-	// 2. 打开源文件和目标写入端，复制内容；目标写入不限于根目录，Close 成功后返回。
+	// 2. 打开读写端并流式复制内容。
+	_, err = copyFileContents(ctx, source, sourcePath, target, targetPath, metadata, nil)
+	return err
+}
+
+// FileCopyOpt 指定复制时的目标路径规则、覆盖选项和字节进度。
+type FileCopyOpt struct {
+	Overwrite    bool
+	SameExecutor bool
+	CommandPaths bool
+	Cwd          string
+	Progress     func(copied, total int64)
+}
+
+// FileCopyResult 记录复制成功后目标文件的位置和写入量。
+type FileCopyResult struct {
+	TargetPath  string `json:"target_path"`
+	Bytes       int64  `json:"bytes"`
+	Overwritten bool   `json:"overwritten"`
+}
+
+// IsFileCopySupported 工作区是不是允许参与文件复制？
+func IsFileCopySupported(work Workspace) bool {
+	// 1. 检查流式复制所需的文件能力和改名能力。
+	_, appendable := work.(AppendableWorkspace)
+	allowed, _ := GetWorkspaceFileAccess(work)
+	return appendable && allowed
+}
+
+type copyFileStreamKey struct{}
+
+// CopyRegularFile 流式复制一个普通文件，写完暂存文件后改名。
+func CopyRegularFile(ctx context.Context, source Workspace, sourcePath string, target Workspace, targetPath string, opt FileCopyOpt) (FileCopyResult, error) {
+	var result FileCopyResult
+	// 1. 检查文件权限并按各机器的路径规则解析源和目标。
+	if !IsFileCopySupported(source) || !IsFileCopySupported(target) {
+		return result, errors.New("copy requires two local, SSH or envd executors with file access")
+	}
+	for _, value := range []string{sourcePath, targetPath} {
+		if value == "" || strings.ContainsRune(value, 0) {
+			return result, errors.New("copy paths must not be empty or contain NUL")
+		}
+	}
+	style := target.GetPathStyle()
+	isDirectory := opt.CommandPaths && (strings.HasSuffix(targetPath, "/") || style == defs.PathStyleWindows && strings.HasSuffix(targetPath, `\`))
+	sourceDirectory := GetWorkspaceAbsolutePath(source, source.GetRootDirectory(), opt.Cwd)
+	sourcePath = GetWorkspaceAbsolutePath(source, sourceDirectory, sourcePath)
+	targetDirectory := GetWorkspaceAbsolutePath(target, target.GetRootDirectory(), opt.Cwd)
+	targetPath = GetWorkspaceAbsolutePath(target, targetDirectory, targetPath)
+	if !opt.CommandPaths && !IsWorkspacePathWithin(target, target.GetRootDirectory(), targetPath) {
+		return result, ErrOutsideWorkspace
+	}
+	// 2. 检查源和目标。SSH 文件 I/O 使用本次复制独享的连接。
+	if remote, ok := source.(*sshWorkspaceImpl); ok {
+		var release func()
+		source, release = openCopySSHWorkspace(ctx, remote, remote.GetRootDirectory())
+		defer release()
+	}
+	metadata, err := source.GetMetadata(ctx, sourcePath, true)
+	if err != nil {
+		return result, err
+	}
+	if metadata.IsDirectory {
+		return result, fmt.Errorf("source %q is a directory; archive it before copying", sourcePath)
+	}
+	if !metadata.IsFile {
+		return result, ErrNotRegularFile
+	}
+	if remote, ok := target.(*sshWorkspaceImpl); ok {
+		copyRoot := remote.GetRootDirectory()
+		if opt.CommandPaths {
+			copyRoot = "/"
+		}
+		var release func()
+		target, release = openCopySSHWorkspace(ctx, remote, copyRoot)
+		defer release()
+	}
+	targetMetadata, err := target.GetMetadata(ctx, targetPath, false)
+	if isDirectory || opt.CommandPaths && err == nil && targetMetadata.IsDirectory {
+		name := path.Base(sourcePath)
+		if source.GetPathStyle() == defs.PathStyleWindows {
+			name = path.Base(strings.ReplaceAll(sourcePath, `\`, "/"))
+		}
+		if style == defs.PathStyleWindows && !IsLocalWindowsPath(name) {
+			return result, fmt.Errorf("source filename %q is not valid on the target", name)
+		}
+		targetPath = JoinPath(style, targetPath, name)
+		targetMetadata, err = target.GetMetadata(ctx, targetPath, false)
+	}
+	if opt.SameExecutor && (sourcePath == targetPath || style == defs.PathStyleWindows && strings.EqualFold(sourcePath, targetPath)) {
+		return result, errors.New("source and target are the same file")
+	}
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return result, err
+	case !opt.Overwrite:
+		return result, fmt.Errorf("target %q already exists: %w", targetPath, fs.ErrExist)
+	case !targetMetadata.IsFile:
+		return result, fmt.Errorf("target %q is not a regular file", targetPath)
+	default:
+		result.Overwritten = true
+	}
+
+	// 3. 在目标目录写暂存文件，关闭后改名；失败时清理暂存文件。
+	parent := GetWorkspaceParentPath(target, targetPath)
+	commitTarget := target
+	switch work := target.(type) {
+	case *localWorkspaceImpl:
+		cfg := *work.opt
+		if opt.CommandPaths && cfg.AllowedDirectory == "" {
+			cfg.RootDirectory = parent
+		} else if cfg.AllowedDirectory == "" {
+			cfg.AllowedDirectory = cfg.RootDirectory
+		}
+		commitTarget = &localWorkspaceImpl{opt: &cfg}
+	case *envdWorkspaceImpl:
+		copyTarget := *work
+		if opt.CommandPaths {
+			copyTarget.opt.RootDirectory = parent
+		} else {
+			copyTarget.restrictCopyTarget = true
+		}
+		commitTarget = &copyTarget
+	}
+	temporary := JoinPath(style, parent, ".openvaala-copy-"+uuid.NewString()+".partial")
+	published := false
+	defer func() {
+		if !published {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer cancel()
+			if remote, ok := commitTarget.(*sshWorkspaceImpl); ok && ctx.Err() != nil {
+				cleanupTarget, release := openCopySSHWorkspace(cleanupCtx, remote, remote.GetRootDirectory())
+				defer release()
+				_ = cleanupTarget.Remove(cleanupCtx, temporary)
+				return
+			}
+			_ = commitTarget.Remove(cleanupCtx, temporary)
+		}
+	}()
+	result.TargetPath = targetPath
+	result.Bytes, err = copyFileContents(context.WithValue(ctx, copyFileStreamKey{}, true), source, sourcePath, commitTarget, temporary, metadata, opt.Progress)
+	if ctx.Err() != nil {
+		return result, ctx.Err()
+	}
+	if err != nil {
+		return result, err
+	}
+	if result.Bytes != metadata.Size {
+		return result, errors.New("source file changed during copy")
+	}
+	if err := commitTarget.(AppendableWorkspace).RenameFile(ctx, temporary, targetPath); err != nil {
+		return result, err
+	}
+	published = true
+	return result, nil
+}
+
+// copyFileContents 打开文件并流式写入，等待写入端确认。
+func copyFileContents(ctx context.Context, source Workspace, sourcePath string, target Workspace, targetPath string, metadata *FileMetadata, progress func(int64, int64)) (int64, error) {
+	// 1. 打开读写端，取消时中止各自的文件流。
 	reader, err := source.OpenFileReader(ctx, sourcePath)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer reader.Close()
+	stopReader := context.AfterFunc(ctx, func() { abortFileStream(reader, ctx.Err()) })
+	defer stopReader()
 	writer, err := target.CreateFileWriter(ctx, targetPath, metadata.Mode)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if _, err := io.Copy(writer, reader); err != nil {
-		_ = writer.Close()
-		return err
+	stopWriter := context.AfterFunc(ctx, func() { abortFileStream(writer, ctx.Err()) })
+	defer stopWriter()
+	// 2. 复制内容并按秒报告字节数，正常写完才等待写端确认。
+	var destination io.Writer = writer
+	if progress != nil {
+		destination = &fileCopyProgressWriter{Writer: writer, total: metadata.Size, progress: progress, lastReport: time.Now()}
 	}
-	return writer.Close()
+	count, err := io.Copy(destination, reader)
+	if err != nil {
+		abortFileStream(writer, err)
+		return count, err
+	}
+	return count, writer.Close()
+}
+
+func abortFileStream(file io.Closer, err error) {
+	if stream, ok := file.(interface{ CloseWithError(error) }); ok {
+		stream.CloseWithError(err)
+		return
+	}
+	_ = file.Close()
+}
+
+type fileCopyProgressWriter struct {
+	io.Writer
+	total, copied int64
+	lastReport    time.Time
+	progress      func(int64, int64)
+}
+
+func (w *fileCopyProgressWriter) Write(data []byte) (int, error) {
+	n, err := w.Writer.Write(data)
+	w.copied += int64(n)
+	if now := time.Now(); now.Sub(w.lastReport) >= time.Second {
+		w.lastReport = now
+		w.progress(w.copied, w.total)
+	}
+	return n, err
 }
 
 // ListDirectoryFiles 遍历目录并按相对路径排序返回目录和普通文件。

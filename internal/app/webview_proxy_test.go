@@ -1,13 +1,16 @@
 package app
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 	worldpeer "github.com/VaalaCat/openvaala/pkg/world/peer"
@@ -185,6 +188,87 @@ func TestWebviewHostMarker(t *testing.T) {
 			if rec.Code != 200 || !strings.Contains(body, `<head><meta name="openvaala-app-host" content="1">`) || rec.Result().ContentLength != int64(len(body)) {
 				t.Fatalf("%s %d len=%d", path, rec.Code, len(body))
 			}
+			if strings.Contains(body, `<meta name="openvaala-app-viewport" content="container">`) != (runtime.GOOS == "android") {
+				t.Fatal("内嵌入口的视口标记与平台不符", runtime.GOOS)
+			}
 		})
+	}
+}
+
+func TestWebviewKeyboardStream(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	p := newWebviewProxy()
+	defer p.Close()
+	window := &testUpdateWindow{updates: make(chan func(), 4)}
+	d := &Desktop{window: window}
+	p.keyboardDesktop = d
+	origin, err := p.EnsureRunning(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func(ctx context.Context, secret, source, site string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/_app/"+secret+"//keyboard", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", source)
+		req.Header.Set("Sec-Fetch-Site", site)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	for _, tc := range []struct{ name, source, site, secret string }{
+		{"cross origin", "https://other.example", "same-origin", p.secret},
+		{"cross site", "", "cross-site", p.secret},
+		{"unknown source", "", "", p.secret},
+		{"wrong token", "", "same-origin", "bad"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := open(ctx, tc.secret, tc.source, tc.site)
+			defer res.Body.Close()
+			if res.StatusCode != http.StatusForbidden {
+				t.Fatalf("未授权请求返回 %d", res.StatusCode)
+			}
+		})
+	}
+	applyWindowUpdate := func() {
+		t.Helper()
+		select {
+		case apply := <-window.updates:
+			apply()
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	first := open(ctx, p.secret, "", "same-origin")
+	defer first.Body.Close()
+	applyWindowUpdate()
+	firstStream := d.webviewKeyboard.Peek()
+	if first.StatusCode != http.StatusOK || firstStream == nil {
+		t.Fatal("鉴权通过后未挂载高度流", first.StatusCode)
+	}
+	second := open(ctx, p.secret, "", "same-origin")
+	defer second.Body.Close()
+	applyWindowUpdate()
+	secondStream := d.webviewKeyboard.Peek()
+	if secondStream == nil || secondStream == firstStream {
+		t.Fatal("第二条流未接管外框")
+	}
+	applyWindowUpdate()
+	if d.webviewKeyboard.Peek() != secondStream {
+		t.Fatal("旧连接结束后必须保留新连接")
+	}
+	secondStream.heights <- 20.5
+	if height, err := bufio.NewReader(second.Body).ReadString('\n'); err != nil || height != "data: 20.5\n" {
+		t.Fatalf("收到的键盘高度 = %q, %v", height, err)
+	}
+	second.Body.Close()
+	applyWindowUpdate()
+	if d.webviewKeyboard.Peek() != nil {
+		t.Fatal("高度流断开后仍保留覆盖布局")
 	}
 }

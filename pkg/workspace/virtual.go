@@ -12,18 +12,21 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	gobash "github.com/mark3labs/go-bash"
+	"github.com/mark3labs/go-bash/command"
 	gobashfs "github.com/mark3labs/go-bash/fs"
+	"github.com/mark3labs/go-bash/fs/memfs"
 )
 
 // virtualWorkspaceImpl 是 go-bash 内存文件系统上的工作区：文件与命令都只存在于本进程内存，写入限制在根目录内。
-// 同一工作区的命令由 go-bash 串行执行。
 type virtualWorkspaceImpl struct {
-	opt   *VirtualWorkspaceOpt
-	shell *gobash.Bash
+	opt        *VirtualWorkspaceOpt
+	fileSystem *memfs.FS
+	commands   []command.Command
 }
 
 // VirtualWorkspaceOpt 保存虚拟工作区的根目录和初始文件。
@@ -68,17 +71,28 @@ func NewVirtualWorkspace(opt *VirtualWorkspaceOpt) (Workspace, error) {
 			Lazy:    file.Load,
 		}
 	}
-	// 3. 创建 go-bash 文件系统和解释器，保存清理后的根目录。
-	shell, err := gobash.New(gobash.BashOptions{
-		Files: fileInits,
-		Cwd:   rootDirectory,
-	})
-	if err != nil {
+	// 3. 创建内存文件系统，写入初始文件。
+	fileSystem := memfs.New()
+	if err := fileSystem.Seed(fileInits); err != nil {
 		return nil, err
 	}
 	return &virtualWorkspaceImpl{
-		opt:   NewVirtualWorkspaceOpt(rootDirectory, nil),
-		shell: shell,
+		opt:        NewVirtualWorkspaceOpt(rootDirectory, nil),
+		fileSystem: fileSystem,
+	}, nil
+}
+
+// NewVirtualCommandWorkspace 在现有虚拟工作区的内存文件上创建带自定义命令的工作区。
+func NewVirtualCommandWorkspace(existing Workspace, commands ...command.Command) (commandWorkspace Workspace, err error) {
+	// 1. 复用虚拟工作区的文件，复制命令列表。
+	virtualWorkspace, ok := existing.(*virtualWorkspaceImpl)
+	if !ok {
+		return nil, errors.New("custom commands require a virtual workspace")
+	}
+	return &virtualWorkspaceImpl{
+		opt:        virtualWorkspace.opt,
+		fileSystem: virtualWorkspace.fileSystem,
+		commands:   slices.Clone(commands),
 	}, nil
 }
 
@@ -106,7 +120,7 @@ func (w *virtualWorkspaceImpl) ReadFile(ctx context.Context, filePath string, of
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	file, err := w.shell.FS().OpenFile(filePath, os.O_RDONLY, 0)
+	file, err := w.fileSystem.OpenFile(filePath, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -131,14 +145,13 @@ func (w *virtualWorkspaceImpl) WriteFile(ctx context.Context, filePath string, c
 	if err != nil {
 		return err
 	}
-	fileSystem := w.shell.FS()
-	if _, err := fileSystem.Stat(path.Dir(writablePath)); err != nil {
+	if _, err := w.fileSystem.Stat(path.Dir(writablePath)); err != nil {
 		return err
 	}
-	if _, err := fileSystem.Lstat(writablePath); createOnly && err == nil {
+	if _, err := w.fileSystem.Lstat(writablePath); createOnly && err == nil {
 		return fmt.Errorf("%s: %w", writablePath, fs.ErrExist)
 	}
-	return fileSystem.WriteFile(writablePath, content, mode)
+	return w.fileSystem.WriteFile(writablePath, content, mode)
 }
 
 // OpenFileReader 打开虚拟文件的读取端。
@@ -147,7 +160,7 @@ func (w *virtualWorkspaceImpl) OpenFileReader(ctx context.Context, filePath stri
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	file, err := w.shell.FS().Open(getPOSIXAbsolutePath(w.opt.RootDirectory, filePath))
+	file, err := w.fileSystem.Open(getPOSIXAbsolutePath(w.opt.RootDirectory, filePath))
 	if err != nil {
 		return nil, err
 	}
@@ -161,15 +174,14 @@ func (w *virtualWorkspaceImpl) CreateFileWriter(ctx context.Context, filePath st
 		return nil, err
 	}
 	target := getPOSIXAbsolutePath(w.opt.RootDirectory, filePath)
-	fileSystem := w.shell.FS()
-	if err := fileSystem.MkdirAll(path.Dir(target), 0o755); err != nil {
+	if err := w.fileSystem.MkdirAll(path.Dir(target), 0o755); err != nil {
 		return nil, err
 	}
-	file, err := fileSystem.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode.Perm())
+	file, err := w.fileSystem.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode.Perm())
 	if err != nil {
 		return nil, err
 	}
-	if err := fileSystem.Chmod(target, mode.Perm()); err != nil {
+	if err := w.fileSystem.Chmod(target, mode.Perm()); err != nil {
 		_ = file.Close()
 		return nil, err
 	}
@@ -182,9 +194,9 @@ func (w *virtualWorkspaceImpl) GetMetadata(ctx context.Context, filePath string,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	stat := w.shell.FS().Lstat
+	stat := w.fileSystem.Lstat
 	if followSymlinks {
-		stat = w.shell.FS().Stat
+		stat = w.fileSystem.Stat
 	}
 	info, err := stat(filePath)
 	if err != nil {
@@ -199,7 +211,7 @@ func (w *virtualWorkspaceImpl) ReadDirectory(ctx context.Context, directoryPath 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	entries, err := w.shell.FS().ReadDir(directoryPath)
+	entries, err := w.fileSystem.ReadDir(directoryPath)
 	if err != nil {
 		return nil, err
 	}
@@ -216,7 +228,7 @@ func (w *virtualWorkspaceImpl) CreateDirectory(ctx context.Context, directoryPat
 	if err != nil {
 		return err
 	}
-	return w.shell.FS().MkdirAll(writablePath, 0o755)
+	return w.fileSystem.MkdirAll(writablePath, 0o755)
 }
 
 // Remove 删除虚拟工作区内的文件或空目录。
@@ -229,7 +241,7 @@ func (w *virtualWorkspaceImpl) Remove(ctx context.Context, filePath string) erro
 	if err != nil {
 		return err
 	}
-	return w.shell.FS().Remove(writablePath)
+	return w.fileSystem.Remove(writablePath)
 }
 
 // StartProcess 在 go-bash 中后台执行非 TTY 命令。
@@ -241,16 +253,25 @@ func (w *virtualWorkspaceImpl) StartProcess(ctx context.Context, request *Proces
 	if request.TTY {
 		return nil, ErrTTYUnsupported
 	}
-	if info, err := w.shell.FS().Stat(request.Directory); err != nil || !info.IsDir() {
+	if info, err := w.fileSystem.Stat(request.Directory); err != nil || !info.IsDir() {
 		return nil, fmt.Errorf("process directory %s is not a directory", request.Directory)
 	}
-	// 2. 创建不随启动请求取消的执行上下文，后台运行命令。
+	// 2. 给这条命令创建独立解释器，共用工作区文件。
+	shell, err := gobash.New(gobash.BashOptions{
+		FS:             w.fileSystem,
+		Cwd:            request.Directory,
+		CustomCommands: w.commands,
+	})
+	if err != nil {
+		return nil, err
+	}
+	// 3. 创建不随启动请求取消的执行上下文，后台运行命令。
 	processCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	process := &virtualProcessImpl{
 		cancel:   cancel,
 		finished: make(chan struct{}),
 	}
-	go process.run(processCtx, w.shell, request)
+	go process.run(processCtx, shell, request)
 	return process, nil
 }
 
@@ -274,9 +295,9 @@ func (w *virtualWorkspaceImpl) getWritablePath(target string) (string, error) {
 		return "", err
 	}
 	resolved := cleaned
-	if realPath, err := w.shell.FS().Realpath(cleaned); err == nil {
+	if realPath, err := w.fileSystem.Realpath(cleaned); err == nil {
 		resolved = realPath
-	} else if parent, err := w.shell.FS().Realpath(path.Dir(cleaned)); err == nil {
+	} else if parent, err := w.fileSystem.Realpath(path.Dir(cleaned)); err == nil {
 		resolved = path.Join(parent, path.Base(cleaned))
 	}
 	if _, err := GetWorkspaceRelativePath(w, w.opt.RootDirectory, resolved); err != nil {
@@ -365,8 +386,9 @@ func (p *virtualProcessImpl) WriteTerminalInput([]byte) (int, error) {
 	return 0, ErrTTYInputUnsupported
 }
 
-// Close 不持有需要释放的资源，总是返回 nil。
+// Close 释放自定义命令，保留共享文件。
 func (w *virtualWorkspaceImpl) Close() error {
-	// 1. 返回 nil。
+	// 1. 放掉对自定义命令的引用。
+	w.commands = nil
 	return nil
 }

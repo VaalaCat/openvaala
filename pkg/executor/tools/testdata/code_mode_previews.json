@@ -1,0 +1,12 @@
+[
+  {"name":"complete, deduplicated in script order","arguments":"{\"code\":\"tools.list_issues({});\\ntools[\\\"my-server\\\"]({});\\rtools['list_issues']({});\\ttools.bash({});\"}","names":["list_issues","my-server","bash"],"searchUsed":false,"zh":"list_issues、my-server、bash","en":"list_issues, my-server, bash"},
+  {"name":"incomplete JSON and open invocation","arguments":"{\"code\":\"await tools.mcp__github__list_issues({});\\ntools.bash(","names":["list_issues","bash"],"searchUsed":false,"zh":"list_issues、bash","en":"list_issues, bash"},
+  {"name":"partial tool name","arguments":"{\"code\":\"await tools.list_iss","names":[],"searchUsed":false,"zh":"","en":""},
+  {"name":"complete name without invocation","arguments":"{\"code\":\"await tools.list_issues\\n\\t","names":[],"searchUsed":false,"zh":"","en":""},
+  {"name":"escaped spacing and MCP bracket name","arguments":"{\"code\":\"tools[ \\t\\\"mcp__my-server__get_issue\\\"\\n ]\\r\\n\\t (","names":["get_issue"],"searchUsed":false,"zh":"get_issue","en":"get_issue"},
+  {"name":"only search","arguments":"{\"code\":\"await tools.search('github issue');\\nawait tools['search']('file');\"}","names":[],"searchUsed":true,"zh":"查找工具","en":"Find tools"},
+  {"name":"search and other tools","arguments":"{\"code\":\"tools.search('file'); tools.read_file({});\"}","names":["read_file"],"searchUsed":true,"zh":"read_file","en":"read_file"},
+  {"name":"no named tools","arguments":"{\"code\":\"\\nmytools.grep() + tools[key]() + tools.search;\"}","names":[],"searchUsed":false,"zh":"","en":""},
+  {"name":"nested calls without spaces","arguments":"{\"code\":\"tools.write_file(tools.read_file(","names":["write_file","read_file"],"searchUsed":false,"zh":"write_file、read_file","en":"write_file, read_file"},
+  {"name":"no arguments yet","arguments":"","names":[],"searchUsed":false,"zh":"","en":""}
+]

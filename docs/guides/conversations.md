@@ -41,6 +41,19 @@ Messages that are waiting can still be changed: take one back to edit it, withdr
 
 When you interrupt, whatever the agent had already produced is kept: partial text stays in the conversation, and unfinished reasoning and tool calls are marked as interrupted. On the next turn the model is told the previous one was interrupted. After you interrupt the root agent, messages from subagents wait until you send something.
 
+## Code Mode
+
+Code Mode lets a native agent write a script that uses several tools together. Intermediate results can stay in the script. The model gets only what the script outputs. For example, ask “Find the five issues with the most comments in `demo/app`.” With a GitHub MCP server connected, the agent can fetch every page, sort the issues by comment count, and return just the top five instead of reading every issue body. In the web UI and desktop app, these script runs appear as **Tool orchestration**.
+
+Code Mode is on by default for native agents and requires the built-in `openvaala` executor. In the web UI or desktop app, edit the agent, toggle **Code Mode** under **Capabilities**, and select **Save**. In an [agent file](../configuration/agents.md#fields), set `code_mode: false` to turn it off. Set it to `true` or remove the field to turn it back on. After editing the file, run `openvaala serve reload`.
+
+While Code Mode is available, MCP tools do not appear in the model's direct tool list. The agent looks them up as needed so the model does not receive every tool definition on every request. With Code Mode off, MCP tools appear directly again.
+
+- **Stop:** If the agent is still waiting for the script, stopping the turn also stops the script. This does not change how ordinary shell commands are stopped.
+- **Background:** A script that has already moved to the background can keep using tools after the turn ends. There is no automatic notification. Ask for the result in a later message in the same conversation.
+- **Hooks:** [Hooks](../configuration/extensions.md#hooks) still run on calls made by the script. Hook records from the background part of a run do not appear in the conversation.
+- **Limits:** There is no per-script memory limit. A script that uses too much memory can affect the runtime server. Files in `/workspace` on the `openvaala` executor are stored in memory and cleared when the conversation closes. Reading and writing the same file at the same time can return a mix of old and new content. Finish writing before reading it.
+
 ## Subagents
 
 An agent can hand parts of a task to *subagents* with the `spawn_agent` tool, for example to explore three parts of a codebase in parallel or to have a reviewer check a change. Each subagent:

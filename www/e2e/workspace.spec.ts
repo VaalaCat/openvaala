@@ -183,6 +183,17 @@ async function routeBrowser(
   }
 }
 
+// 按面板实际宽度从独立按钮或更多菜单打开设置。
+async function openBrowserSettings(page: Page, title: string) {
+  const button = page.getByRole("button", { name: title, exact: true })
+  if (await button.isVisible()) {
+    await button.click()
+    return
+  }
+  await page.getByRole("button", { name: "更多浏览器操作" }).click()
+  await page.getByRole("menuitem", { name: new RegExp(`^${title}`) }).hover()
+}
+
 test("browser split preview confirms before drawing, maps inputs, resizes and detaches", async ({
   page,
   fixture,
@@ -196,8 +207,11 @@ test("browser split preview confirms before drawing, maps inputs, resizes and de
   await expect(getAreas(page)).toHaveCount(2)
   await openAreaMenu(getAreas(page).last())
   await page.getByRole("menuitem", { name: "浏览器", exact: true }).click()
+  await page.getByRole("menuitem", { name: "local", exact: true }).click()
   const canvas = getTabPanels(page).locator("canvas[aria-label='浏览器画面']")
-  await expect(page.getByRole("button", { name: "视口大小" })).toBeEnabled()
+  await expect(
+    page.getByRole("button", { name: "更多浏览器操作" })
+  ).toBeEnabled()
   await getPanelComposer(getTabPanels(page).first()).focus()
   await expect(canvas).toBeVisible()
   expect(browser.calls.map((c) => c.method)).toEqual([
@@ -367,7 +381,7 @@ test("browser split preview confirms before drawing, maps inputs, resizes and de
   await expect(page.locator("body")).toHaveAttribute("data-decoded", "3")
   await page.evaluate(() => new Promise(requestAnimationFrame))
   expect(await alpha()).toBe(0)
-  await page.getByRole("button", { name: "串流设置" }).click()
+  await openBrowserSettings(page, "画质和帧率")
   const streamRate = page.getByRole("menuitem", { name: "60 FPS" })
   await streamRate.click()
   await expect
@@ -378,7 +392,7 @@ test("browser split preview confirms before drawing, maps inputs, resizes and de
     ["桌面 1920×1080", 1920, 1080],
     ["手机 390×844", 390, 844],
   ] as const) {
-    await page.getByRole("button", { name: "视口大小" }).click()
+    await openBrowserSettings(page, "窗口大小")
     await page.getByRole("menuitem", { name }).click()
     await expect
       .poll(() => browser.calls.at(-1)?.params)
@@ -403,14 +417,17 @@ test("Chrome tabs select, close and create without leaving the workspace tab", a
   page,
   fixture,
 }) => {
-  // 1. 同一浏览器接入收到两个标签页，展开计数菜单并切到第二页。
+  // 1. 同一浏览器接入收到两个网页，直接在标签条切换。
   const browser = await routeBrowser(page)
   await fixture.replies({ text: "预览已打开" })
   await fixture.openApp(page)
   await startConversation(page, "多标签预览")
   await openAreaMenu(getAreas(page).first())
   await page.getByRole("menuitem", { name: "浏览器", exact: true }).click()
-  await expect(page.getByRole("button", { name: "视口大小" })).toBeEnabled()
+  await page.getByRole("menuitem", { name: "local", exact: true }).click()
+  await expect(
+    page.getByRole("button", { name: "更多浏览器操作" })
+  ).toBeEnabled()
   await expect(page.getByRole("menu")).toHaveCount(0)
   const tabs = [
     { tabId: "t1", title: "首页", url: "http://localhost:5173/", active: true },
@@ -422,10 +439,7 @@ test("Chrome tabs select, close and create without leaving the workspace tab", a
     },
   ]
   browser.send({ type: "tabs", tabs })
-  const picker = page.getByRole("button", { name: "Chrome 标签页（2）" })
-  await expect(picker).toHaveText("2")
-  await picker.click()
-  await page.getByRole("menuitem", { name: /^路线/ }).click()
+  await page.getByRole("tab", { name: "路线" }).click()
   await expect
     .poll(() => browser.calls.at(-1)?.params)
     .toMatchObject({ action: "tab_select", tab_id: "t2" })
@@ -437,16 +451,13 @@ test("Chrome tabs select, close and create without leaving the workspace tab", a
     tabs[1].url
   )
   // 2. 关闭第一项不切换标签，创建操作不携带旧标签 ID。
-  await expect(page.getByRole("menu")).toHaveCount(0)
-  await picker.click()
-  await page.getByRole("menuitem", { name: "关闭标签页「首页」" }).click()
+  await page.getByRole("tab", { name: "首页" }).click({ button: "middle" })
   await expect
     .poll(() => browser.calls.at(-1)?.params)
     .toMatchObject({ action: "tab_close", tab_id: "t1" })
   browser.send({ type: "tabs", tabs: [{ ...tabs[1], active: true }] })
-  await expect(page.getByRole("menu")).toHaveCount(0)
-  await page.getByRole("button", { name: "Chrome 标签页（1）" }).click()
-  await page.getByRole("menuitem", { name: "新建标签页" }).click()
+  await expect(page.getByRole("tablist", { name: /^网页标签/ })).toHaveCount(0)
+  await page.getByRole("button", { name: "新建标签页" }).click()
   await expect
     .poll(() =>
       browser.calls

@@ -24,7 +24,7 @@ class AgentSettingsTest {
         val arg = "synthetic-hidden-argument"
         val overwrites = mapOf("sample" to mapOf("temperature" to JsonPrimitive(0.5)))
         val agents = linkedMapOf(
-            "default" to AgentConfig("default", AgentType.Native, instructions = "Review proposed changes"),
+            "default" to AgentConfig("default", AgentType.Native, instructions = "Review proposed changes", codeMode = false),
             "reviewer" to AgentConfig("reviewer", AgentType.Acp, acp = ACPCommand("review-agent", listOf(arg),
                 mapOf("REVIEW_TOKEN" to secret), overwrites, overwrites)),
         )
@@ -59,6 +59,7 @@ class AgentSettingsTest {
             val params = runtime.calls.last { it.method == "agent/set" }.params!!.jsonObject.getValue("definition").jsonObject
             if (name == "default") {
                 assertFalse("acp" in params)
+                assertEquals(JsonPrimitive(false), params["code_mode"])
             } else {
                 assertTrue(listOf("instructions", "max_steps", "model", "compact_model").none { it in params })
                 val acp = RuntimeJson.decodeFromJsonElement<AgentConfig>(params).acp!!

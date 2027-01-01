@@ -10,6 +10,7 @@ import (
 
 	"github.com/VaalaCat/openvaala/internal/desktopwire"
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/telemetry"
 	"github.com/google/uuid"
 )
 
@@ -84,6 +85,7 @@ func (c *envdConnectionImpl) RunDesktop(ctx context.Context, version uint32, app
 
 	// 3. 接收进程退出结果；正常结束时读取最后一段清晰画面。
 	params, _ := json.Marshal(DesktopRequest{DesktopID: id, ProtocolVersion: version})
+	telemetry.GetLogger(ctx).Debug("desktop start request sent", "envd_desktop_id", id)
 	reply, err := link.Call(ctx, &Request{Method: "desktop", Params: params, Streams: []Stream{stream}})
 	if err != nil {
 		return &desktopwire.DesktopError{Code: desktopwire.DesktopErrorConnectionLost, Message: "desktop connection lost"}

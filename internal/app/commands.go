@@ -182,11 +182,11 @@ func (d *Desktop) runCommand(commandID string) {
 					return
 				}
 			}
-			d.openTerminal(d.workspace, pane)
+			d.openTerminalWithoutExecutorChoice(d.workspace, pane)
 		}
 	case commandNewTerminal:
 		if d.page == "" {
-			d.openTerminal(d.workspace, d.workspace.selectedPane)
+			d.openTerminalWithoutExecutorChoice(d.workspace, d.workspace.selectedPane)
 		}
 	case commandResetTerminal:
 		d.resetTerminal(d.getSelectedTerminal())
@@ -399,9 +399,8 @@ func (d *Desktop) getRightPanels() []kit.Panel {
 	// 1. 切换工作区或会话时只替换已显示的面板内容。
 	sessionContent := func(draw func(*sessionTab)) func() { return func() { ui.DynamicOn(d.getDockSession, draw) } }
 	return []kit.Panel{
-		{ID: panelAgent, Title: "Agent", Icon: kit.IconBot, Content: sessionContent(d.agentPanel)},
+		{ID: panelAgent, Title: "Agent", Icon: kit.IconBot, Content: sessionContent(d.agentPanel), Actions: d.agentPanelActions},
 		{ID: panelContext, Title: d.t("context"), Icon: kit.IconGauge, Content: sessionContent(d.contextPanel)},
-		{ID: panelTurns, Title: "Turn", Icon: kit.IconListTree, Content: sessionContent(d.turnsPanel), Actions: sessionContent(d.turnsRefreshView)},
 		{ID: panelRPC, Title: "RPC", Icon: kit.IconActivity, Content: d.rpcPanel},
 		{ID: panelFiles, Title: d.t("files.title"), Icon: kit.IconFolder, Content: sessionContent(d.filesPanel), Header: func() ([]ui.Element, int) {
 			ui.DynamicOn(func() string {

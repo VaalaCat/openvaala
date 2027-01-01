@@ -897,6 +897,20 @@ type ExecutorExecResult struct {
 	Stderr   string `json:"stderr"`
 }
 
+// ── Executor 文件复制请求 ──
+
+// ExecutorCopyFileRequest 指定文件复制的两台机器、路径与进度选项。
+type ExecutorCopyFileRequest struct {
+	ConversationID defs.ConversationID `json:"conversation_id,omitempty"`
+	SourceExecutor string              `json:"source_executor"`
+	SourcePath     string              `json:"source_path"`
+	TargetExecutor string              `json:"target_executor"`
+	TargetPath     string              `json:"target_path"`
+	Cwd            string              `json:"cwd,omitempty"`
+	Overwrite      bool                `json:"overwrite,omitempty"`
+	ReportProgress bool                `json:"report_progress,omitempty"`
+}
+
 // ── 外部 Agent 查询与导入 ──
 
 // ExternalAgentLocation 指定 Agent 定义以及外部进程使用的工作位置。

@@ -9,8 +9,9 @@ import {
   type TabNode,
 } from "flexlayout-react"
 import { ConfigurationChangeDialog } from "@/components/base/configuration-change-dialog"
-import { BrowserEntry, BrowserPanel } from "./browser-panel"
-import { RemoteDesktopEntry, RemoteDesktopPanel } from "./remote-desktop-panel"
+import { BrowserPanel } from "./browser-panel"
+import { RemoteDesktopPanel } from "./remote-desktop-panel"
+import { WorkspaceOpenEntries } from "./workspace-open-entries"
 import { FileTab } from "./file-tab"
 import { DiffTab } from "./diff-tab"
 import { SessionMenu } from "@/components/conversation/session-menu"
@@ -24,7 +25,6 @@ import {
   MinimizeIcon,
   PlusIcon,
   RotateCcwIcon,
-  TerminalIcon,
 } from "lucide-react"
 import { useTranslation } from "react-i18next"
 import { ConversationTab } from "@/components/workspace/conversation-tab"
@@ -50,6 +50,7 @@ import {
 } from "@/hooks/use-work-location"
 import type { ConversationSync } from "@/lib/api/conversation-sync"
 import type { ItemDebugTarget } from "@/lib/item-renderers"
+import { notifyTransient } from "@/lib/notify"
 import type { TabWorkspace } from "@/lib/workspace/tab-workspace"
 import type { SplitDirection } from "@/lib/workspace/types"
 import "@/components/base/tab-bar.css"
@@ -59,7 +60,8 @@ import "./workspace.css"
 type InspectItem = (
   tabID: string,
   sync: ConversationSync,
-  target: ItemDebugTarget
+  target: ItemDebugTarget,
+  fromTrajectory?: boolean
 ) => void
 
 const splitDirections = [
@@ -260,9 +262,8 @@ function AreaMenu({
   const maximizeAction = workspace.getAreaMaximizeAction(tabSetID)
   const selectedTabID = workspace.getAreaSelectedTabID(tabSetID)
   const isTerminalRunning = useIsTerminalRunning(workspace, selectedTabID)
-  const { executors, retry } = useWorkspaceActionExecutors(
-    workspace.conversationID
-  )
+  const openActions = useWorkspaceActionExecutors(workspace.conversationID)
+  const splitExecutorID = openActions.implicitTerminalExecutorID
   return (
     <DropdownMenu
       onOpenChange={(open) => {
@@ -294,28 +295,14 @@ function AreaMenu({
         }}
       >
         <DropdownMenuGroup>
-          {(!executors || executors.terminal) && (
-            <DropdownMenuItem
-              disabled={!executors?.terminal && !retry}
-              onClick={() => {
-                if (retry) return retry()
-                terminalAction.current = "open"
-                void workspace.openTerminal(tabSetID)
-              }}
-            >
-              <TerminalIcon />
-              {t("workspace.terminal.screen")}
-            </DropdownMenuItem>
-          )}
-          {(!executors || executors.browser) && (
-            <BrowserEntry
-              workspace={workspace}
-              tabSetID={tabSetID}
-              executorID={executors?.browser}
-              retry={retry}
-            />
-          )}
-          <RemoteDesktopEntry workspace={workspace} tabSetID={tabSetID} />
+          <WorkspaceOpenEntries
+            workspace={workspace}
+            actions={openActions}
+            tabSetID={tabSetID}
+            onTerminal={() => {
+              terminalAction.current = "open"
+            }}
+          />
           {isTerminalRunning && (
             <DropdownMenuItem
               onClick={() => {
@@ -333,10 +320,19 @@ function AreaMenu({
           {splitDirections.map(({ direction, Icon, labelKey }) => (
             <DropdownMenuItem
               key={direction}
-              disabled={!executors?.terminal}
+              disabled={splitExecutorID === undefined}
               onClick={() => {
+                if (splitExecutorID === null) {
+                  notifyTransient(
+                    "terminal-choose-executor",
+                    t("workspace.terminal.chooseExecutor"),
+                    "error"
+                  )
+                  return
+                }
+                if (splitExecutorID === undefined) return
                 terminalAction.current = "open"
-                void workspace.split(tabSetID, direction)
+                void workspace.split(tabSetID, direction, splitExecutorID)
               }}
             >
               <Icon />

@@ -32,6 +32,8 @@ OpenVaala CLI 和 Runtime 服务支持 Linux、macOS 和 Windows（amd64 和 arm
 
 - **OpenVaala App 安装包**，有 macOS 版（同时支持 Apple 芯片和 Intel 的通用 `.dmg`，需要 macOS 13 或更高）、Linux 版（`.deb` 或 `.tar.gz`）和 Windows 版（`openvaala-setup-<version>-<arch>.exe`）。安装包也带着完整的命令行工具；怎么在终端里用它、各平台需要装什么，见 [OpenVaala App](../guides/desktop.md)。
 
+  在 macOS 上，请先退出旧版再替换应用。升级后需要重新授予屏幕录制和辅助功能权限。如果此前已开启登录启动，请在「系统设置 → 通用 → 登录项」中移除旧条目，并在 OpenVaala 中重新开启登录启动。
+
   在 Linux 上，从同一个 Release 下载 `install.sh` 和符合本机架构的 `openvaala-<version>-linux-<arch>.tar.gz`，放在同一目录里。进入该目录，不用 `sudo`，直接运行：
 
   ```sh
@@ -66,7 +68,7 @@ openvaala-app app --webview     # WebView 窗口
 
 ## 安装桌面服务 {#desktop-host}
 
-升级 `openvaala` 时，把 `openvaala-envd` 一起换成同一版本。版本不一致时，桌面面板会提示。
+请使用 v0.11.6 或更新的 `openvaala-envd`。桌面服务上报更早的发布版本时，桌面面板会提示升级。
 
 先到[发布页](https://github.com/VaalaCat/openvaala/releases)看看和 `openvaala` 同版本的发布是否已经提供 `openvaala-envd`。旧版本没有这个文件。Linux 和 macOS 的文件名分别是 `openvaala-envd-linux-amd64`、`openvaala-envd-linux-arm64`、`openvaala-envd-darwin-amd64`、`openvaala-envd-darwin-arm64`。
 
@@ -112,7 +114,7 @@ Linux 下勾选「开机自动连接」会给命令加 `--install`，安装并�
 ~/.local/bin/openvaala-envd envd connect --uninstall
 ```
 
-桌面 App 连接远端服务器时也可以选「添加这台电脑」，不需要单独启动进程。关窗口后会在系统托盘保持连接；可以从托盘断开，或在 Executor 设置里打开「登录电脑后自动连接」。
+桌面 App 中选中远端服务器，打开「Executor → 这台电脑 → 允许远程使用这台电脑」，无需单独启动进程。关闭窗口后连接仍在后台运行，可以从系统托盘停止远程使用。打开「开机后自动开启」后，已启用的远程连接会在登录系统后在后台运行，不用打开 OpenVaala。
 
 ## 从源码构建
 
@@ -145,6 +147,8 @@ script/build.sh
 script/build-desktop.sh                          # macOS 通用版；Linux、Windows 的 amd64 和 arm64
 script/build-desktop.sh --platform windows/amd64,windows/arm64
 ```
+
+用 `--version v0.11.7` 指定桌面安装包和程序上报的版本。默认取最近可达的 `release/v*` Git tag；没有这样的 tag 时用 `v0.0.0+dev.<短提交号>`。
 
 产物在 `dist/desktop/`。生成 macOS 的 `.dmg`、代码签名和公证需要一台 macOS 机器和对应的凭据；在其他机器上，脚本照样生成 `.app`，跳过这几步（也可以用 `--skip-dmg` 和 `--skip-notarize` 明确跳过）。
 

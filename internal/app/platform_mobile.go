@@ -43,6 +43,7 @@ func (d *Desktop) registerPlatformLifecycle(w *mygo.Window) {
 		d.windowHidden = true
 		d.syncBrowserVisibility()
 		d.syncRemoteDesktopVisibility()
+		d.publishAppState()
 		d.savePreferencesWithToast()
 	})
 	mygo.Power.OnResume(func() {

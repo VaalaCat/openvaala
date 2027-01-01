@@ -4,10 +4,13 @@ package desktop
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -149,6 +152,67 @@ func TestDesktopInstallCommand(t *testing.T) {
 			t.Fatalf("no install command for tested release %q", release)
 		}
 		t.Logf("verified install command: %s", got)
+	}
+}
+
+func TestConnectXDisplay(t *testing.T) {
+	for i, tc := range []struct {
+		name            string
+		abstract, stale bool
+	}{
+		{"missing file", true, false},
+		{"stale file", true, true},
+		{"file only", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const setupSize = 40
+			display := 10000000 + os.Getpid()*10 + i
+			path := fmt.Sprintf("/tmp/.X11-unix/X%d", display)
+			if _, err := os.Lstat(path); !os.IsNotExist(err) {
+				t.Fatalf("test display path already in use: %s", path)
+			}
+			listen := func(address string) *net.UnixListener {
+				listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: address, Net: "unix"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = listener.Close() })
+				return listener
+			}
+			if tc.stale {
+				listener := listen(path)
+				listener.SetUnlinkOnClose(false)
+				_ = listener.Close()
+				t.Cleanup(func() { _ = os.Remove(path) })
+			}
+			address := path
+			if tc.abstract {
+				address = "@" + address
+			}
+			listener := listen(address)
+			t.Setenv("XAUTHORITY", filepath.Join(t.TempDir(), "missing"))
+			go func() {
+				conn, err := listener.AcceptUnix()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				if _, err := io.ReadFull(conn, make([]byte, 12)); err != nil {
+					return
+				}
+				var setup [setupSize]byte
+				setup[0], setup[2], setup[6] = 1, 11, (setupSize-8)/4
+				binary.LittleEndian.PutUint32(setup[12:16], 0x200000)
+				binary.LittleEndian.PutUint32(setup[16:20], 0x1fffff)
+				_, _ = conn.Write(setup[:])
+				_, _ = io.Copy(io.Discard, conn)
+			}()
+			x, err := connectXDisplay(t.Context(), map[string]string{"DISPLAY": fmt.Sprintf(":%d", display), "XAUTHORITY": os.Getenv("XAUTHORITY")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			x.Close()
+		})
 	}
 }
 

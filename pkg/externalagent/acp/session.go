@@ -32,21 +32,23 @@ type acpAgentSession struct {
 	connection *acpConnection
 	tasks      sync.WaitGroup
 	// protocolMu 串行转换 SDK 通知和 RPC 结果；阻塞的 SDK 调用都在锁外执行。
-	protocolMu      sync.Mutex
-	sessionID       sdk.SessionId
-	modes           *sdk.SessionModeState
-	config          []sdk.SessionConfigOption
-	commands        []defs.ExternalCommand
-	replaying       bool
-	closing         bool
-	turnID          defs.TurnID
-	turnAsyncTaskID string
-	itemIndex       int
-	chunk           *protocolChunk
-	toolCalls       map[sdk.ToolCallId]*protocolToolCall
-	measurement     *agent_context.ContextMeasurement
-	preview         externalagent.ExternalSessionPreview
-	previewHasUser  bool
+	protocolMu       sync.Mutex
+	sessionID        sdk.SessionId
+	modes            *sdk.SessionModeState
+	config           []sdk.SessionConfigOption
+	commands         []defs.ExternalCommand
+	replaying        bool
+	closing          bool
+	turnID           defs.TurnID
+	turnAsyncTaskID  string
+	itemIndex        int
+	chunk            *protocolChunk
+	toolCalls        map[sdk.ToolCallId]*protocolToolCall
+	replayToolID     sdk.ToolCallId
+	replayToolStatus sdk.ToolCallStatus
+	measurement      *agent_context.ContextMeasurement
+	preview          externalagent.ExternalSessionPreview
+	previewHasUser   bool
 }
 
 // Run 与原生 Run 一样等到取消或进程退出，SDK 的轮次任务和 stdio 在本次调用内收尾。
@@ -120,6 +122,7 @@ func (s *acpAgentSession) Run(ctx context.Context, events chan<- externalagent.E
 	}
 	s.protocolMu.Lock()
 	s.flushChunk(defs.ReasoningCompleted)
+	s.flushReplayTool()
 	s.replaying = false
 	binding := defs.ExternalSession{
 		AgentType:        defs.AgentTypeACP,
@@ -392,6 +395,9 @@ func (s *acpAgentSession) SessionUpdate(ctx context.Context, n sdk.SessionNotifi
 		return nil
 	}
 	u := n.Update
+	if s.replayToolID != "" && (u.ToolCallUpdate == nil || u.ToolCallUpdate.ToolCallId != s.replayToolID) {
+		s.flushReplayTool()
+	}
 	switch {
 	case u.AvailableCommandsUpdate != nil && u.AvailableCommandsUpdate.SessionUpdate == "available_commands_update":
 		var commands []defs.ExternalCommand
@@ -419,10 +425,20 @@ func (s *acpAgentSession) SessionUpdate(ctx context.Context, n sdk.SessionNotifi
 		s.handleChunk("thought", ptrValue(u.AgentThoughtChunk.MessageId), u.AgentThoughtChunk.Content)
 	case u.ToolCall != nil && u.ToolCall.SessionUpdate == "tool_call":
 		c := u.ToolCall
-		s.handleTool(c.ToolCallId, c.Title, c.Kind, c.Meta, c.RawInput, c.RawOutput, c.Content, c.Status)
+		status := c.Status
+		if s.replaying && c.ToolCallId != "" && (status == sdk.ToolCallStatusCompleted || status == sdk.ToolCallStatusFailed) {
+			s.replayToolID, s.replayToolStatus = c.ToolCallId, status
+			status = sdk.ToolCallStatusInProgress
+		}
+		s.handleTool(c.ToolCallId, c.Title, c.Kind, c.Meta, c.RawInput, c.RawOutput, c.Content, status)
 	case u.ToolCallUpdate != nil && u.ToolCallUpdate.SessionUpdate == "tool_call_update":
 		c := u.ToolCallUpdate
-		s.handleTool(c.ToolCallId, ptrValue(c.Title), ptrValue(c.Kind), c.Meta, c.RawInput, c.RawOutput, c.Content, ptrValue(c.Status))
+		status := ptrValue(c.Status)
+		if s.replayToolID != "" && s.replayToolID == c.ToolCallId {
+			status = s.replayToolStatus
+			s.replayToolID = ""
+		}
+		s.handleTool(c.ToolCallId, ptrValue(c.Title), ptrValue(c.Kind), c.Meta, c.RawInput, c.RawOutput, c.Content, status)
 	default:
 		telemetry.GetLogger(s.ctx).Debug("ignoring ACP session update", "session_id", n.SessionId)
 	}
@@ -588,6 +604,14 @@ func (s *acpAgentSession) flushChunk(status defs.ReasoningStatus) {
 	s.stream(kind, c.index, c.item, nil)
 }
 
+// flushReplayTool 发布没有后续更新的回放工具结果。
+func (s *acpAgentSession) flushReplayTool() {
+	if id := s.replayToolID; id != "" {
+		s.replayToolID = ""
+		s.handleTool(id, "", "", nil, nil, nil, nil, s.replayToolStatus)
+	}
+}
+
 func (s *acpAgentSession) stream(kind agent.AgentEventType, index int, item *defs.Item, delta *agent.AgentItemDelta) {
 	s.emit(&externalagent.ExternalAgentStreamEvent{TurnID: s.turnID, Replaying: s.replaying, Event: &agent.AgentEvent{Type: kind, ItemIndex: index, Item: item, Delta: delta}})
 }
@@ -609,19 +633,22 @@ func (s *acpAgentSession) handleTool(id sdk.ToolCallId, title string, kind sdk.T
 		s.itemIndex++
 		s.toolCalls[id] = call
 	}
-	if title != "" {
-		call.title = title
-	}
-	if kind != "" {
-		call.kind = kind
-	}
-	if claudeCode, ok := meta["claudeCode"].(map[string]any); ok {
-		if name, ok := claudeCode["toolName"].(string); ok && name != "" {
+	claudeCode, isClaude := meta["claudeCode"].(map[string]any)
+	callWasPublished := call.item.ToolCall.Status == defs.ToolCallReady
+	if !callWasPublished {
+		call.isClaude = call.isClaude || isClaude
+		if title != "" {
+			call.title = title
+		}
+		if kind != "" {
+			call.kind = kind
+		}
+		if name, _ := claudeCode["toolName"].(string); name != "" {
 			call.name = name
 		}
-	}
-	if input != nil {
-		call.input = input
+		if input != nil {
+			call.input = input
+		}
 	}
 	if output != nil {
 		call.rawOutput = output
@@ -629,38 +656,48 @@ func (s *acpAgentSession) handleTool(id sdk.ToolCallId, title string, kind sdk.T
 	if content != nil {
 		call.content = content
 	}
-	// 2. 转换第一次出现和结束时的调用快照。
+	for _, key := range []string{"terminal_output", "terminal_output_delta"} {
+		chunk, _ := meta[key].(map[string]any)
+		if data, _ := chunk["data"].(string); data != "" {
+			call.terminalOutput += data
+			break
+		}
+	}
+	// 2. 发布草稿；参数到齐或已结束时，发布一次完整调用。
 	isFinished := status == sdk.ToolCallStatusCompleted || status == sdk.ToolCallStatusFailed
-	if !isNewCall && !isFinished {
-		return
-	}
-	var images []*defs.ImageContent
-	if isFinished {
-		images = takeACPToolResultImages(call)
-	}
-	toolName, arguments, output := normalizeACPToolCall(call, status, images)
-	call.item.ToolCall.Name = toolName
-	if arguments != nil {
-		raw, _ := json.Marshal(arguments)
-		call.item.ToolCall.Arguments = string(raw)
+	publishCall := !callWasPublished &&
+		(isFinished || !s.replaying && (call.isClaude && input != nil || !call.isClaude && status == sdk.ToolCallStatusInProgress))
+	if isNewCall || publishCall {
+		var arguments any
+		call.item.ToolCall.Name, arguments, call.convertResult = normalizeACPToolCall(call)
+		if arguments != nil {
+			raw, _ := json.Marshal(arguments)
+			call.item.ToolCall.Arguments = string(raw)
+		}
 	}
 	if isNewCall {
 		s.stream(agent.AgentEventItemStarted, call.index, call.item.Clone(), nil)
+	}
+	if publishCall {
+		call.item.ToolCall.Status = defs.ToolCallReady
+		s.stream(agent.AgentEventItemCompleted, call.index, call.item, nil)
 	}
 	if !isFinished {
 		return
 	}
 
-	// 3. 保存完整调用和对应的结果。
-	call.item.ToolCall.Status = defs.ToolCallReady
-	s.stream(agent.AgentEventItemCompleted, call.index, call.item, nil)
+	// 3. 按已发布调用的格式转换结果。
 	delete(s.toolCalls, id)
-	raw, _ := json.Marshal(output)
-	if toolName == "read_file" && len(images) > 0 {
-		fields, _ := arguments.(map[string]any)
-		path, _ := fields["path"].(string)
+	if call.rawOutput == nil && call.terminalOutput != "" {
+		call.rawOutput = call.terminalOutput
+	}
+	images := takeACPToolResultImages(call)
+	raw, _ := json.Marshal(normalizeACPToolResult(call, status, images))
+	if tool := call.item.ToolCall; tool.Name == "read_file" && len(images) > 0 {
+		var arguments struct{ Path string }
+		_ = json.Unmarshal([]byte(tool.Arguments), &arguments)
 		for _, image := range images {
-			image.Alt = path
+			image.Alt = arguments.Path
 		}
 	}
 	result := &defs.ToolResult{CallID: string(id), Content: raw, Images: images}

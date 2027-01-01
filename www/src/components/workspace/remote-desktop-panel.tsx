@@ -1,11 +1,17 @@
-import { useEffect, useRef, useState, type ComponentProps } from "react"
+import {
+  Fragment,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+} from "react"
 import { useStore } from "@nanostores/react"
 import { atom } from "nanostores"
 import { useQuery } from "@tanstack/react-query"
 import { useTranslation } from "react-i18next"
 import {
   CheckIcon,
-  ChevronDownIcon,
   ClipboardPasteIcon,
   CopyIcon,
   CommandIcon,
@@ -16,10 +22,11 @@ import {
   MoreHorizontalIcon,
   ScanIcon,
   RefreshCwIcon,
-  ScreenShareIcon,
   TerminalIcon,
   XIcon,
 } from "lucide-react"
+import { DropdownMenuSubValue } from "@/components/base/dropdown-menu-sub-value"
+import { RequestError } from "@/components/base/request-error"
 import { LatticeLoader } from "@/components/base/lattice-loader"
 import { useServerConnection } from "@/components/server-connection-provider"
 import { Button } from "@/components/ui/button"
@@ -34,7 +41,6 @@ import {
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
-  DropdownMenuShortcut,
   DropdownMenuSub,
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
@@ -55,10 +61,11 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip"
 import { useIsMobile } from "@/hooks/use-mobile"
-import { useFileDefaultExecutor } from "@/hooks/use-work-location"
 import { executorListOptions } from "@/lib/query/executor"
 import {
+  $desktopInputMethod,
   $desktopQuality,
+  $desktopScrollDirection,
   $desktopTouchMode,
   $desktopTransferSize,
   type DesktopQuality,
@@ -69,6 +76,9 @@ import { notifyFailure, notifySuccess } from "@/lib/notify"
 import { MobileRemoteKeys } from "./mobile-remote-keys"
 import {
   getDesktopKeyboardAction,
+  getDesktopKeyInput,
+  getDesktopPhysicalChord,
+  getDesktopPhysicalTextInputs,
   type DesktopKeyboardEvent,
   type DesktopKeyboardState,
   getDesktopPoint,
@@ -77,23 +87,21 @@ import {
   leftButton,
   middleButton,
   rightButton,
+  releaseDesktopKey,
   TouchGestures,
   type DesktopInput,
+  type DesktopScroll,
   type DesktopTouchMode,
   type DesktopView,
   type Point,
   type Size,
-  type ViewZoom,
 } from "@/lib/workspace/remote-desktop-input"
 import {
   getScaledDesktopSize,
   type RemoteDesktopSession,
   type DesktopEncoding,
 } from "@/lib/workspace/remote-desktop-session"
-import {
-  getDesktopExecutorIDs,
-  type TabWorkspace,
-} from "@/lib/workspace/tab-workspace"
+import type { TabWorkspace } from "@/lib/workspace/tab-workspace"
 
 const keyCombinations = [
   { label: "Ctrl+Alt+Del", keys: ["Control", "Alt", "Delete"] },
@@ -120,82 +128,6 @@ const desktopMobileKeys = [
 ]
 const keyboardPlaceholder = "\u200B"
 
-// 在所在分栏或手机抽屉选择一台可用的桌面。
-export function RemoteDesktopEntry({
-  workspace,
-  tabSetID,
-  onOpened,
-}: {
-  workspace: TabWorkspace
-  tabSetID?: string
-  onOpened?: () => void
-}) {
-  const { t } = useTranslation()
-  const defaultExecutorID = useFileDefaultExecutor(workspace.conversationID)
-  const executors = useQuery(executorListOptions(useServerConnection())).data
-    ?.executors
-  const ids = getDesktopExecutorIDs(executors ?? [], defaultExecutorID)
-  if (!ids.length) return null
-  const open = (executorID: string) => {
-    workspace.openDesktop(executorID, tabSetID)
-    onOpened?.()
-  }
-  const title = t("workspace.desktop.title")
-  if (ids.length > 1) {
-    const items = (
-      <DropdownMenuGroup>
-        {ids.map((id) => (
-          <DropdownMenuItem key={id} onClick={() => open(id)}>
-            <span className="truncate">{id}</span>
-          </DropdownMenuItem>
-        ))}
-      </DropdownMenuGroup>
-    )
-    return onOpened ? (
-      <DropdownMenu modal={false}>
-        <DropdownMenuTrigger
-          render={<Button variant="outline" className="flex-1 text-ui" />}
-        >
-          <ScreenShareIcon data-icon="inline-start" />
-          {title}
-          <ChevronDownIcon data-icon="inline-end" />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent side="top">{items}</DropdownMenuContent>
-      </DropdownMenu>
-    ) : (
-      <DropdownMenuSub>
-        <DropdownMenuSubTrigger>
-          <ScreenShareIcon />
-          {title}
-        </DropdownMenuSubTrigger>
-        <DropdownMenuSubContent>{items}</DropdownMenuSubContent>
-      </DropdownMenuSub>
-    )
-  }
-  const [id] = ids
-  const suffix =
-    defaultExecutorID && id !== defaultExecutorID ? (
-      <DropdownMenuShortcut>@{id}</DropdownMenuShortcut>
-    ) : null
-  return onOpened ? (
-    <Button
-      variant="outline"
-      className="flex-1 text-ui"
-      onClick={() => open(id)}
-    >
-      <ScreenShareIcon data-icon="inline-start" />
-      {title}
-      {suffix}
-    </Button>
-  ) : (
-    <DropdownMenuItem onClick={() => open(id)}>
-      <ScreenShareIcon />
-      {title}
-      {suffix}
-    </DropdownMenuItem>
-  )
-}
-
 // 显示执行器的桌面画面和工具栏，接收键鼠和触摸，连接中和断开时显示状态。
 export function RemoteDesktopPanel({
   workspace,
@@ -218,31 +150,31 @@ export function RemoteDesktopPanel({
   const error = useStore(session.$error)
   const screen = useStore(session.$screen)
   const hasPicture = useStore(session.$hasPicture)
-  const operationError = useStore(session.$operationError)
   const hostVersionMismatch = useStore(session.$hostVersionMismatch)
   const readOnly = useStore(session.$readOnly)
   const mobile = useIsMobile()
   const [keyboardOpen, setKeyboardOpen] = useState(false)
   const [pendingModifiers] = useState(() => atom<string[]>([]))
+  const [heldKeys] = useState(() => new Map<string, string | number>())
+  const inputMethod = useStore($desktopInputMethod)
   const modifiers = useStore(pendingModifiers)
   const updateModifiers = (keys: string[]) => pendingModifiers.set(keys)
-  const sendKeys = (keys: string[], includePending = true) => {
+  const sendKeys = (keys: (string | number)[], includePending = true) => {
     const combined = [
       ...new Set([...(includePending ? pendingModifiers.get() : []), ...keys]),
     ]
     updateModifiers([])
-    for (const key of combined) session.send({ kind: "key", key, down: true })
-    for (const key of combined.toReversed())
-      session.send({ kind: "key", key, down: false })
-  }
-  const sendText = (text: string) => {
-    if (!text) return
-    if (pendingModifiers.get().length && /^[\x20-\x7e]$/.test(text))
-      sendKeys([text])
-    else {
-      updateModifiers([])
-      session.send({ kind: "text", text })
+    if (session.usesRemoteIME()) {
+      for (const input of getDesktopPhysicalChord(
+        combined,
+        [...heldKeys.values()].filter((key) => typeof key === "number")
+      ))
+        session.send(input)
+      return
     }
+    for (const key of combined) session.send(getDesktopKeyInput(key, true))
+    for (const key of combined.toReversed())
+      session.send(getDesktopKeyInput(key, false))
   }
   const mobileKeyButton = ([key, label]: string[]) => {
     const isModifier = key === "Control" || key === "Alt" || key === "Meta"
@@ -266,9 +198,9 @@ export function RemoteDesktopPanel({
       </Button>
     )
   }
-  const keyboardInput = useRef({ mobile, sendKeys, pendingModifiers })
+  const keyboardInput = useRef({ mobile, sendKeys, pendingModifiers, heldKeys })
   useEffect(() => {
-    keyboardInput.current = { mobile, sendKeys, pendingModifiers }
+    keyboardInput.current = { mobile, sendKeys, pendingModifiers, heldKeys }
   })
   const closeKeyboard = () => {
     keyboardRef.current?.blur()
@@ -292,10 +224,11 @@ export function RemoteDesktopPanel({
   const pointer = useStore(session.$pointer)
   const displayedPointer = (!readOnly && touchpadPointer) || pointer
   const [isPointerInside, setPointerInside] = useState(false)
-  // 1. 隐藏的标签页和抽屉让画面区域尺寸变为零，据此接入或断开。
-  useEffect(() => {
+  // 1. 挂载时先放回会话的画布；以后按面板尺寸暂停或恢复。
+  useLayoutEffect(() => {
     const surface = session.getSurface()
     surfaceRef.current!.append(surface)
+    session.resumeMountedDesktop()
     return () => {
       session.setVisible(false)
       surface.remove()
@@ -365,15 +298,6 @@ export function RemoteDesktopPanel({
   }
   const workerLoadFailed =
     code === "worker-init-failed" || code === "wasm-load-failed"
-  const operationMessage =
-    operationError &&
-    (operationError.operation === "resize"
-      ? t("workspace.desktop.resolutionRejected", executor)
-      : operationError.operation === "display"
-        ? t("workspace.desktop.displayRejected", executor)
-        : operationError.operation === "clipboard"
-          ? t("workspace.desktop.clipboardRejected")
-          : t("workspace.desktop.inputRejected", executor))
   // 3. 独立光标缺失、太小或透明时，触摸板在本地点击位置画默认箭头。
   const showDefaultCursor =
     screen?.separateCursor &&
@@ -406,6 +330,7 @@ export function RemoteDesktopPanel({
     <div className="flex size-full min-w-0 flex-col overflow-hidden">
       <DesktopToolbar
         session={session}
+        executorID={executorID}
         compact={viewSize.width < 420}
         readOnly={readOnly}
         onKeyCombination={(keys) => sendKeys(keys, false)}
@@ -445,14 +370,6 @@ export function RemoteDesktopPanel({
         {showsScreen && (
           <div className="pointer-events-none absolute inset-x-2 top-2 z-10 flex items-start gap-2">
             <div className="flex min-w-0 flex-col items-start gap-2">
-              {operationMessage && phase === "connected" && (
-                <p
-                  role="status"
-                  className="min-w-0 border bg-background px-3 py-2 text-caption wrap-anywhere color-destructive"
-                >
-                  {operationMessage}
-                </p>
-              )}
               {hostVersionMismatch && (
                 <div className="flex max-w-full items-start gap-2 border bg-background py-1 pr-1 pl-3">
                   <div className="flex min-w-0 flex-wrap items-start gap-x-2">
@@ -462,7 +379,7 @@ export function RemoteDesktopPanel({
                     >
                       {canUpgrade
                         ? t("workspace.desktop.hostVersionNotice", executor)
-                        : t("workspace.desktop.hostVersionManual", executor)}
+                        : t("workspace.desktop.hostVersionManual")}
                     </p>
                     {canUpgrade && (
                       <Button
@@ -527,6 +444,9 @@ export function RemoteDesktopPanel({
           autoComplete="off"
           spellCheck={false}
           autoCapitalize="off"
+          autoCorrect={
+            inputMethod === "remote" && screen?.physicalKeys ? "off" : undefined
+          }
           onBlur={closeKeyboard}
         />
         {!showsScreen && (
@@ -626,12 +546,15 @@ export function RemoteDesktopPanel({
               <Button
                 variant="ghost"
                 aria-label={t("workspace.terminal.paste")}
-                onClick={async () => {
-                  try {
-                    sendText(await navigator.clipboard.readText())
-                  } catch (error) {
-                    notifyFailure(error, t)
-                  }
+                onClick={() => {
+                  const modifiers = pendingModifiers.get()
+                  updateModifiers([])
+                  session.pasteFromClipboard(
+                    "v",
+                    true,
+                    [...heldKeys.values()],
+                    modifiers
+                  )
                 }}
               >
                 <ClipboardPasteIcon />
@@ -728,12 +651,13 @@ function useDesktopInput(
   keyboardRef: React.RefObject<HTMLTextAreaElement | null>,
   keyboardInput: React.RefObject<{
     mobile: boolean
-    sendKeys(keys: string[]): void
+    sendKeys(keys: (string | number)[]): void
+    heldKeys: Map<string, string | number>
     pendingModifiers: { get(): string[]; set(keys: string[]): void }
   }>
 ) {
   const [viewSize, setViewSize] = useState<Size>({ width: 0, height: 0 })
-  const [zoom, setZoom] = useState<ViewZoom>({ scale: 1, x: 0, y: 0 })
+  const zoom = useStore(session.$viewZoom)
   const [touchpadPointer, setTouchpadPointer] = useState<Point>()
   useEffect(() => {
     const view = viewRef.current!
@@ -764,12 +688,13 @@ function useDesktopInput(
         return keys
       },
     })
+    gestures.zoom = session.$viewZoom.get()
     const sendTouch = (inputs: DesktopInput[]) => {
       for (const input of inputs) session.send(input, "touch")
     }
     let tapTimer: number | undefined
     const syncTouch = () => {
-      setZoom(gestures.zoom)
+      session.$viewZoom.set(gestures.zoom)
       setTouchpadPointer(gestures.pointer)
       reportOutputView()
       clearTimeout(tapTimer)
@@ -797,8 +722,10 @@ function useDesktopInput(
     const stopReadOnly = session.$readOnly.listen(() => {
       gestures.pointer = undefined
       cancelTouch()
+      clearKeyboard()
     })
     const stopPhase = session.$phase.listen((phase) => {
+      clearKeyboard()
       if (phase !== "connected") {
         gestures.pointer = undefined
         cancelTouch()
@@ -873,7 +800,7 @@ function useDesktopInput(
         }
         gestures.zoom = { ...gestures.zoom, y: y + keyboardPan }
       } else gestures.zoom = { scale: 1, x: 0, y: 0 }
-      setZoom(gestures.zoom)
+      session.$viewZoom.set(gestures.zoom)
       reportOutputView()
     })
     observer.observe(view)
@@ -907,11 +834,8 @@ function useDesktopInput(
       (buttons & 2 ? rightButton : 0)
     const pointer = (event: PointerEvent) => {
       const down = event.type === "pointerdown"
-      if (down) {
-        pressedPointers.add(event.pointerId)
-        const error = session.$operationError.get()
-        if (error && !error.operation) session.$operationError.set(undefined)
-      } else if (event.type !== "pointermove")
+      if (down) pressedPointers.add(event.pointerId)
+      else if (event.type !== "pointermove")
         pressedPointers.delete(event.pointerId)
       if (event.type !== "pointermove") reportOutputView()
       if (event.pointerType === "touch" || event.pointerType === "pen") {
@@ -954,35 +878,58 @@ function useDesktopInput(
     surface.addEventListener("contextmenu", (event) => event.preventDefault(), {
       signal,
     })
-    // 3. 滚轮攒够一格才发，100 像素或 3 行算一格。
-    const wheelRest = { x: 0, y: 0 }
+    // 3. 浏览器没有滚轮结束事件；静止后结束像素滚动，不生成惯性。
+    let wheelEnd: ReturnType<typeof setTimeout> | undefined
+    let wheelScroll: DesktopScroll | undefined
+    const endWheel = () => {
+      clearTimeout(wheelEnd)
+      if (wheelScroll) session.send({ ...wheelScroll, dx: 0, dy: 0, end: true })
+      wheelScroll = undefined
+    }
     surface.addEventListener(
       "wheel",
       (event) => {
         const position = point(event)
         if (!position) return
         event.preventDefault()
-        const perTick = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 3 : 100
-        wheelRest.x += event.deltaX / perTick
-        wheelRest.y += event.deltaY / perTick
-        const wheel_x = Math.trunc(wheelRest.x)
-        const wheel_y = Math.trunc(wheelRest.y)
-        if (!wheel_x && !wheel_y) return
-        wheelRest.x -= wheel_x
-        wheelRest.y -= wheel_y
-        session.send({
-          kind: "mouse",
+        const lines = event.deltaMode === WheelEvent.DOM_DELTA_LINE
+        const pages = event.deltaMode === WheelEvent.DOM_DELTA_PAGE
+        const deltaY = event.deltaY * (pages ? view.clientHeight : 1)
+        if (event.ctrlKey) {
+          endWheel()
+          gestures.zoomByWheel(
+            { x: event.clientX, y: event.clientY },
+            deltaY * (lines ? 16 : 1)
+          )
+          syncTouch()
+          return
+        }
+        const deltaX = event.deltaX * (pages ? view.clientWidth : 1)
+        const horizontal = event.shiftKey && deltaX === 0
+        const input: DesktopScroll = {
+          kind: "scroll",
           ...position,
           buttons: getButtons(event),
-          wheel_x,
-          wheel_y,
-        })
+          unit: lines || pages ? 2 : 1,
+          dx:
+            (horizontal ? event.deltaY : event.deltaX) *
+            (pages ? 120 : lines ? 40 : 1),
+          dy: (horizontal ? 0 : event.deltaY) * (pages ? 120 : lines ? 40 : 1),
+          pixelsPerDetent: 100,
+        }
+        if (input.unit === 2) endWheel()
+        session.send(input)
+        if (input.unit === 1 && (input.dx || input.dy)) {
+          clearTimeout(wheelEnd)
+          wheelScroll = input
+          wheelEnd = setTimeout(endWheel, 100)
+        }
       },
       { signal, passive: false }
     )
 
-    // 4. 键盘：可见字符和输入法结果发文字，其余发按键；松开时沿用按下时的键名。
-    const heldKeys = new Map<string, string>()
+    // 4. 松开时沿用按下时记录的键名或物理键位。
+    const { heldKeys } = keyboardInput.current
     const isMac = /Mac|iP(hone|ad|od)/.test(navigator.platform)
     const pasteKey = () =>
       [...heldKeys.values()].includes("Shift") ? "V" : "v"
@@ -993,36 +940,49 @@ function useDesktopInput(
       const action = getDesktopKeyboardAction(
         keyboardState,
         input,
-        !!pendingModifiers.get().length
+        !!pendingModifiers.get().length,
+        session.usesRemoteIME()
       )
       if (!action) return
       if ("event" in input && input.kind !== "input")
         input.event.preventDefault()
-      if (action.kind === "hold" && input.kind === "keydown") {
-        heldKeys.set(input.event.code, action.value)
-        session.send({ kind: "key", key: action.value, down: true })
+      if (
+        (action.kind === "hold" || action.kind === "physical") &&
+        input.kind === "keydown"
+      ) {
+        const { code, repeat } = input.event
+        const held = heldKeys.get(code)
+        if (held !== undefined)
+          return session.send(getDesktopKeyInput(held, true))
+        if (action.kind === "physical") {
+          if (repeat) return
+          if (pendingModifiers.get().length && action.value < 224)
+            return sendKeys([action.value])
+        }
+        heldKeys.set(code, action.value)
+        session.send(getDesktopKeyInput(action.value, true))
       } else if (action.kind === "tap") sendKeys([action.value])
-      else {
+      else if (typeof action.value === "string") {
+        const pending = pendingModifiers.get()
         pendingModifiers.set([])
-        for (const textInput of getDesktopTextInputs(action.value, heldKeys))
-          session.send(textInput)
+        const inputs = session.usesRemoteIME()
+          ? getDesktopPhysicalTextInputs(
+              action.value,
+              [...heldKeys.values()].filter((key) => typeof key === "number"),
+              pending
+            )
+          : getDesktopTextInputs(action.value, heldKeys)
+        for (const textInput of inputs) session.send(textInput)
       }
     }
     const key = (event: KeyboardEvent) => {
       if (session.$readOnly.get()) return
       event.stopPropagation()
       if (event.type === "keyup") {
-        const name = heldKeys.get(event.code)
-        if (!name) return
+        if (!heldKeys.has(event.code)) return
         event.preventDefault()
-        heldKeys.delete(event.code)
-        if ([...heldKeys.values()].includes(name)) return
-        session.send({ kind: "key", key: name, down: false })
-        // macOS 按着 Command 时其他键没有松开事件。
-        if (isMac && name === "Meta") {
-          session.releaseAll()
-          heldKeys.clear()
-        }
+        for (const input of releaseDesktopKey(heldKeys, event.code, isMac))
+          session.send(input)
         return
       }
       if (
@@ -1036,9 +996,7 @@ function useDesktopInput(
         // 系统自己的粘贴快捷键交给 paste 事件；macOS 上 Ctrl+V 不触发它。
         if (!isMac || event.metaKey) return
         event.preventDefault()
-        void session.pasteFromClipboard(pasteKey(), () =>
-          navigator.clipboard?.readText()
-        )
+        session.pasteFromClipboard(pasteKey(), false)
         return
       }
       dispatch({ kind: "keydown", event })
@@ -1050,10 +1008,25 @@ function useDesktopInput(
       (event) => {
         event.preventDefault()
         event.stopPropagation()
+        const data = event.clipboardData
+        const files = Array.from(data?.files ?? [])
+        const image = files.find((file) => file.type.startsWith("image/"))
+        const unreadableImage =
+          !image &&
+          Array.from(data?.items ?? []).some(
+            (item) => item.kind === "file" && item.type.startsWith("image/")
+          )
         session.send({
           kind: "paste",
           key: pasteKey(),
-          text: event.clipboardData?.getData("text/plain"),
+          physical: session.usesRemoteIME(),
+          text: data?.getData("text/plain"),
+          image,
+          clipboardError: unreadableImage
+            ? "readClipboard"
+            : files.some((file) => !file.type.startsWith("image/"))
+              ? "files"
+              : undefined,
         })
       },
       { signal }
@@ -1062,6 +1035,21 @@ function useDesktopInput(
       keyboard.value = keyboardInput.current.mobile ? keyboardPlaceholder : ""
       keyboard.setSelectionRange(keyboard.value.length, keyboard.value.length)
     }
+    const clearKeyboard = () => {
+      heldKeys.clear()
+      keyboardState = {}
+      keyboardInput.current.pendingModifiers.set([])
+      resetKeyboard()
+    }
+    const stopInputMethod = $desktopInputMethod.listen(clearKeyboard)
+    window.addEventListener(
+      "blur",
+      () => {
+        clearKeyboard()
+        session.releaseAll()
+      },
+      { signal }
+    )
     keyboard.addEventListener(
       "beforeinput",
       (event) => {
@@ -1103,7 +1091,7 @@ function useDesktopInput(
         session.setFocused(true)
         if (keyboardInput.current.mobile) {
           gestures.setKeyboardFocused(true)
-          setZoom(gestures.zoom)
+          session.$viewZoom.set(gestures.zoom)
         }
       },
       {
@@ -1113,8 +1101,7 @@ function useDesktopInput(
     keyboard.addEventListener(
       "blur",
       () => {
-        heldKeys.clear()
-        keyboardState = {}
+        clearKeyboard()
         gestures.setKeyboardFocused(false)
         cancelTouch()
         session.setFocused(false)
@@ -1125,11 +1112,13 @@ function useDesktopInput(
       observer.disconnect()
       events.abort()
       clearTimeout(tapTimer)
+      endWheel()
       sendTouch(gestures.cancel())
       stopTouchMode()
       stopReadOnly()
       stopPhase()
       stopScreen()
+      stopInputMethod()
       session.setBeforeKeyboardInput()
       session.setFocused(false)
     }
@@ -1228,6 +1217,7 @@ function DesktopStreamInfo({
 
 function DesktopToolbar({
   session,
+  executorID,
   compact,
   readOnly,
   screen,
@@ -1235,6 +1225,7 @@ function DesktopToolbar({
   onKeyCombination,
 }: {
   session: RemoteDesktopSession
+  executorID: string
   compact: boolean
   readOnly: boolean
   screen:
@@ -1251,6 +1242,8 @@ function DesktopToolbar({
   const { t } = useTranslation()
   const mobile = useIsMobile()
   const savedTouchMode = useStore($desktopTouchMode)
+  const inputMethod = useStore($desktopInputMethod)
+  const scrollDirection = useStore($desktopScrollDirection)
   const [touchDevice, setTouchDevice] = useState(() => ({
     available: matchMedia("(any-pointer: coarse)").matches,
     primary: matchMedia("(pointer: coarse)").matches,
@@ -1272,7 +1265,8 @@ function DesktopToolbar({
   }, [])
   const [resolutionOpen, setResolutionOpen] = useState(false)
   const disabled = !screen || readOnly
-  const resize = (size: Size) => session.send({ kind: "resize", ...size })
+  const [resolutionError, setResolutionError] = useState(false)
+  const [resolutionPending, setResolutionPending] = useState(false)
   const displays = useStore(session.$displays)
   const selectedDisplayID = useStore(session.$selectedDisplayID)
   const display =
@@ -1328,14 +1322,18 @@ function DesktopToolbar({
         <>
           <DropdownMenuSeparator />
           <DropdownMenuGroup>
-            <DropdownMenuLabel>{t("workspace.desktop.color")}</DropdownMenuLabel>
+            <DropdownMenuLabel>
+              {t("workspace.desktop.color")}
+            </DropdownMenuLabel>
             <DropdownMenuRadioGroup value={String(colorDepth)}>
-              {([
-                [32, "workspace.desktop.colorOriginal"],
-                [16, "workspace.desktop.color16"],
-                [8, "workspace.desktop.colorOffice"],
-                [4, "workspace.desktop.colorEconomy"],
-              ] as const).map(([depth, label]) => (
+              {(
+                [
+                  [32, "workspace.desktop.colorOriginal"],
+                  [16, "workspace.desktop.color16"],
+                  [8, "workspace.desktop.colorOffice"],
+                  [4, "workspace.desktop.colorEconomy"],
+                ] as const
+              ).map(([depth, label]) => (
                 <DropdownMenuRadioItem
                   key={depth}
                   value={String(depth)}
@@ -1438,7 +1436,10 @@ function DesktopToolbar({
       {screen?.canResize && (
         <DropdownMenuItem
           disabled={disabled}
-          onClick={() => setResolutionOpen(true)}
+          onClick={() => {
+            setResolutionError(false)
+            setResolutionOpen(true)
+          }}
         >
           {t("workspace.desktop.customResolution")}
         </DropdownMenuItem>
@@ -1450,12 +1451,11 @@ function DesktopToolbar({
     <>
       {hasRemoteResolution && (
         <DropdownMenuSub>
-          <DropdownMenuSubTrigger disabled={disabled} className="[&>svg]:ml-0">
-            {t("workspace.desktop.remoteDisplay")}
-            <span className="ms-auto shrink-0 tabular-nums">
-              {remoteSize && `${remoteSize.width}×${remoteSize.height}`}
-            </span>
-          </DropdownMenuSubTrigger>
+          <DropdownMenuSubValue
+            disabled={disabled}
+            title={t("workspace.desktop.remoteDisplay")}
+            value={remoteSize && `${remoteSize.width}×${remoteSize.height}`}
+          />
           <DropdownMenuSubContent className={contentWidth}>
             {remoteDisplayItems}
           </DropdownMenuSubContent>
@@ -1463,14 +1463,14 @@ function DesktopToolbar({
       )}
       {screen?.canSetOutputSize && (
         <DropdownMenuSub>
-          <DropdownMenuSubTrigger className="[&>svg]:ml-0">
-            {t("workspace.desktop.transferSize")}
-            <span className="ms-auto shrink-0 tabular-nums">
-              {transferSize === "auto"
+          <DropdownMenuSubValue
+            title={t("workspace.desktop.transferSize")}
+            value={
+              transferSize === "auto"
                 ? t("workspace.desktop.transferAutomatic")
-                : `${transferSize}%`}
-            </span>
-          </DropdownMenuSubTrigger>
+                : `${transferSize}%`
+            }
+          />
           <DropdownMenuSubContent className={contentWidth}>
             {transferItems}
           </DropdownMenuSubContent>
@@ -1481,11 +1481,66 @@ function DesktopToolbar({
   const combinationItems = (
     <DropdownMenuGroup>
       {keyCombinations.map(({ label, keys }) => (
-        <DropdownMenuItem key={label} onClick={() => onKeyCombination(keys)}>
+        <DropdownMenuItem
+          key={label}
+          disabled={disabled}
+          onClick={() => onKeyCombination(keys)}
+        >
           {label}
         </DropdownMenuItem>
       ))}
     </DropdownMenuGroup>
+  )
+  const choiceMenu = (
+    title: string,
+    current: string,
+    value: string,
+    options: Record<string, string>,
+    select: (choice: string) => void
+  ) => (
+    <DropdownMenuSub>
+      <DropdownMenuSubValue title={title} value={current} />
+      <DropdownMenuSubContent className={contentWidth}>
+        <DropdownMenuRadioGroup value={value} onValueChange={select}>
+          {Object.entries(options).map(([id, label]) => (
+            <DropdownMenuRadioItem key={id} value={id}>
+              {label}
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+      </DropdownMenuSubContent>
+    </DropdownMenuSub>
+  )
+  const scrollLabels = {
+    default: t("workspace.desktop.scrollDefault"),
+    reverse: t("workspace.desktop.scrollReverse"),
+  }
+  const inputSubmenus = (
+    <>
+      {choiceMenu(
+        t("workspace.desktop.inputMethod"),
+        inputMethod === "remote"
+          ? t("workspace.desktop.remoteIMEShort")
+          : t("workspace.desktop.localIMEShort"),
+        inputMethod,
+        {
+          local: t("workspace.desktop.localIME"),
+          remote: t("workspace.desktop.remoteIME"),
+        },
+        (value) =>
+          $desktopInputMethod.set(value === "remote" ? "remote" : "local")
+      )}
+      {choiceMenu(
+        t("workspace.desktop.scrollDirection"),
+        scrollLabels[scrollDirection],
+        scrollDirection,
+        scrollLabels,
+        (value) =>
+          $desktopScrollDirection.set(
+            value === "reverse" ? "reverse" : "default"
+          )
+      )}
+    </>
   )
   const menus = [
     {
@@ -1523,10 +1578,20 @@ function DesktopToolbar({
         ]
       : []),
     {
-      disabled,
+      disabled: compact && disabled,
       label: t("workspace.desktop.keys"),
       Icon: CommandIcon,
-      items: combinationItems,
+      fitContent: !compact,
+      before: compact ? inputSubmenus : undefined,
+      items: compact ? (
+        combinationItems
+      ) : (
+        <>
+          <DropdownMenuGroup>{inputSubmenus}</DropdownMenuGroup>
+          <DropdownMenuSeparator />
+          {combinationItems}
+        </>
+      ),
     },
   ]
   return (
@@ -1577,20 +1642,23 @@ function DesktopToolbar({
           >
             <MoreHorizontalIcon strokeWidth={1.75} />
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-48">
+          <DropdownMenuContent align="end" className="min-w-48">
             <DropdownMenuGroup>
               {compact &&
-                menus.map(({ label, items, disabled, fitContent }) => (
-                  <DropdownMenuSub key={label}>
-                    <DropdownMenuSubTrigger disabled={disabled}>
-                      {label}
-                    </DropdownMenuSubTrigger>
-                    <DropdownMenuSubContent
-                      className={fitContent ? contentWidth : "max-w-40"}
-                    >
-                      {items}
-                    </DropdownMenuSubContent>
-                  </DropdownMenuSub>
+                menus.map(({ label, items, disabled, fitContent, before }) => (
+                  <Fragment key={label}>
+                    {before}
+                    <DropdownMenuSub>
+                      <DropdownMenuSubTrigger disabled={disabled}>
+                        {label}
+                      </DropdownMenuSubTrigger>
+                      <DropdownMenuSubContent
+                        className={fitContent ? contentWidth : "max-w-40"}
+                      >
+                        {items}
+                      </DropdownMenuSubContent>
+                    </DropdownMenuSub>
+                  </Fragment>
                 ))}
               {compact && sizeSubmenus}
               {touchDevice.available && (
@@ -1622,21 +1690,32 @@ function DesktopToolbar({
           </DropdownMenuContent>
         </DropdownMenu>
       )}
-      <Dialog open={resolutionOpen} onOpenChange={setResolutionOpen}>
+      <Dialog
+        open={resolutionOpen}
+        onOpenChange={(open) => {
+          if (!resolutionPending) setResolutionOpen(open)
+        }}
+      >
         <DialogContent className="text-body">
           <DialogTitle className="text-section">
             {t("workspace.desktop.resolution")}
           </DialogTitle>
           <form
             className="flex items-end gap-2"
-            onSubmit={(event) => {
+            onSubmit={async (event) => {
               event.preventDefault()
+              if (resolutionPending) return
               const form = new FormData(event.currentTarget)
-              resize({
+              setResolutionPending(true)
+              setResolutionError(false)
+              const ok = await session.submitResolution({
                 width: Number(form.get("width")),
                 height: Number(form.get("height")),
               })
-              setResolutionOpen(false)
+              setResolutionPending(false)
+              if (ok) setResolutionOpen(false)
+              else if (session.$phase.get() === "connected")
+                setResolutionError(true)
             }}
           >
             {(
@@ -1658,10 +1737,25 @@ function DesktopToolbar({
                 />
               </label>
             ))}
-            <Button type="submit" className="text-ui">
+            <Button
+              type="submit"
+              className="text-ui"
+              disabled={resolutionPending || disabled}
+            >
               {t("workspace.desktop.apply")}
             </Button>
           </form>
+          {resolutionError && (
+            <RequestError
+              error={
+                new Error(
+                  t("workspace.desktop.resolutionRejected", {
+                    executor: executorID,
+                  })
+                )
+              }
+            />
+          )}
         </DialogContent>
       </Dialog>
     </div>

@@ -25,6 +25,7 @@ import type {
   ConversationID,
   InputID,
   Item,
+  ItemID,
   ItemEventParams,
   LoggedItem,
   MethodParams,
@@ -261,14 +262,15 @@ export class ConversationSync {
     content: Content[],
     mode: SessionInputMode,
     inputID: InputID
-  ): Promise<void> {
+  ): Promise<ItemID> {
     // 1. 把草稿编号和本次发送的内容一起交给服务器。
-    await this.connection.call("conversation/submitInput", {
+    const result = await this.connection.call("conversation/submitInput", {
       conversation_id: this.conversationID,
       input_id: inputID,
       mode,
       content,
     })
+    return result.item_id
   }
 
   // 将排队用户输入移入指定轮。
@@ -526,7 +528,12 @@ export class ConversationSync {
         status: followed.last_turn_status,
       })
     if (followed?.active_turn_id)
-      this.$turns.setKey(followed.active_turn_id, { status: "running" })
+      this.$turns.setKey(followed.active_turn_id, {
+        status: "running",
+        startedAt:
+          this.$turns.get()[followed.active_turn_id]?.startedAt ??
+          performance.now(),
+      })
   }
 
   // 同步失败：过期的忽略；连接已断开时保持同步中，等 onConnected 重新同步；serve 拒绝时标记失败
@@ -643,7 +650,12 @@ export class ConversationSync {
         this.applySavedItems(notification.params.items, isLive)
         break
       case "turn/started":
-        this.$turns.setKey(notification.params.turn_id, { status: "running" })
+        this.$turns.setKey(notification.params.turn_id, {
+          status: "running",
+          startedAt:
+            this.$turns.get()[notification.params.turn_id]?.startedAt ??
+            performance.now(),
+        })
         break
       case "turn/finished":
         this.handleTurnFinished(notification.params)
@@ -762,6 +774,7 @@ export class ConversationSync {
   // turn/finished：记下终态、最终调用和错误
   private handleTurnFinished(params: TurnFinishedParams): void {
     this.$turns.setKey(params.turn_id, {
+      ...this.$turns.get()[params.turn_id],
       status: params.status,
       finalModelCallID: params.final_model_call_id,
       error: params.error,
@@ -796,12 +809,22 @@ export class ConversationSync {
           view.itemIndex === itemIndex)
     )
     if (index >= 0 && items[index].ordinal !== undefined) return
+    const previous = items[index]
+    const now = performance.now()
+    const startedAt =
+      (previous?.key === item.id ? previous.startedAt : undefined) ??
+      (isStreaming ? now : undefined)
     const view: ViewItem = {
       key: item.id,
       item,
       turnID: item.turn_id,
       itemIndex,
       isStreaming,
+      ...(startedAt === undefined ? {} : { startedAt }),
+      receivedAt:
+        previous?.key === item.id && previous.isStreaming === isStreaming
+          ? (previous.receivedAt ?? now)
+          : now,
     }
     if (index < 0 && isLive) this.unpresentedLiveItemKeys.add(view.key)
     this.$items.set(index < 0 ? [...items, view] : items.with(index, view))
@@ -813,6 +836,7 @@ export class ConversationSync {
     // 1. 跳过已交付的流水号，按 Item ID 原位替换或追加；工具结果保存后去掉这次调用的执行中输出。
     const items = [...this.$items.get()]
     let hasSavedItems = false
+    const receivedAt = performance.now()
     for (const { ordinal, item } of loggedItems) {
       if (ordinal <= this.lastDeliveredOrdinal) continue
       this.lastDeliveredOrdinal = ordinal
@@ -821,12 +845,23 @@ export class ConversationSync {
       const callID = item.tool_result?.call_id
       if (callID !== undefined) this.$toolProgress.setKey(callID, undefined)
       const index = items.findIndex((view) => view.key === item.id)
+      const previous = items[index]
+      const confirmedAt =
+        previous && !previous.isStreaming
+          ? (previous.receivedAt ?? receivedAt)
+          : isLive || previous
+            ? receivedAt
+            : undefined
       const view: ViewItem = {
         key: item.id,
         item,
         ordinal,
         turnID: item.turn_id,
         isStreaming: false,
+        ...(previous?.startedAt === undefined
+          ? {}
+          : { startedAt: previous.startedAt }),
+        ...(confirmedAt === undefined ? {} : { receivedAt: confirmedAt }),
       }
       if (index < 0) {
         if (isLive) this.unpresentedLiveItemKeys.add(view.key)

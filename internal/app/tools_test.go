@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -22,7 +23,9 @@ import (
 	"github.com/VaalaCat/openvaala/internal/runtimeclient"
 	"github.com/VaalaCat/openvaala/pkg/agent"
 	"github.com/VaalaCat/openvaala/pkg/defs"
+	"github.com/VaalaCat/openvaala/pkg/executor"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
+	"github.com/VaalaCat/openvaala/pkg/runtimeprotocol"
 )
 
 // TestProcessGroupToolImages 检查配对和未配对的结果均可从收起的过程组预览图片。
@@ -198,7 +201,7 @@ func TestToolImagesLoadAsynchronously(t *testing.T) {
 			}
 
 			// 3. 检查触屏缩略图同排等比显示，再逐张点击预览原图。
-			tester.Advance(300 * time.Millisecond)
+			tester.Advance(time.Second)
 			var previousThumbnail ui.Rect
 			for i, toolImage := range images {
 				bounds, visible := tester.Find(toolImage.Alt)
@@ -504,17 +507,338 @@ func TestToolOutputContent(t *testing.T) {
 	}
 }
 
+// TestCommandOutputKeepsReadingPosition 检查完成事件更新已有输出，不重置阅读位置。
+func TestCommandOutputKeepsReadingPosition(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		name          string
+		touch, follow bool
+	}{
+		{"mobile follows", true, true}, {"mobile reads line 83", true, false},
+		{"desktop follows", false, true}, {"desktop reads line 83", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDesktop()
+			d.mobilePlatform = &tc.touch
+			d.preferences.Language = "en"
+			d.preferences.ProcessAggregation.Tools = false
+			openIdleConversation(d, "")
+			tab := d.getSelectedSessionTab()
+			call := &defs.ToolCall{CallID: "command", Name: "bash", Arguments: `{"command":"run job"}`, Status: defs.ToolCallReady}
+			view := viewItem{Item: &defs.Item{ID: "call", TurnID: "turn", Kind: defs.ItemToolCall, ToolCall: call}, Ordinal: 1}
+			tab.items = []viewItem{view}
+			lines := make([]string, 120)
+			for i := range lines {
+				lines[i] = fmt.Sprintf("Log line %03d", i+1)
+			}
+			progress := tab.getToolProgress(call.CallID)
+			progress.Set(strings.Join(lines, "\n"))
+			width := float32(800)
+			if tc.touch {
+				width = 390
+			}
+			tt := ui.NewTester(func() { d.applyAppearance(); d.itemsView(tab, nil) }, width, 844)
+			defer tt.Close()
+			action, _ := d.getToolAction(tab, call, false)
+			if err := tt.Click(action); err != nil {
+				t.Fatal(err)
+			}
+			tt.Advance(time.Second)
+			find := func(text string) ui.Rect {
+				t.Helper()
+				if r, ok := tt.Find(text); ok {
+					return r
+				}
+				t.Fatalf("missing %q in %q", text, tt.Texts())
+				return ui.Rect{}
+			}
+			if tc.touch {
+				panel := find(d.t("process.open.details"))
+				y := panel.Y + 8
+				tt.FingerDown(ui.Point{X: 195, Y: y})
+				for i := 1; i <= 14; i++ {
+					tt.FingerMove(ui.Point{X: 195, Y: y - float32(i)*19})
+					tt.Advance(22 * time.Millisecond)
+				}
+				tt.FingerUp(ui.Point{X: 195, Y: y - 266})
+				tt.Advance(time.Second)
+			}
+			title := find("Output")
+			scrollAt := ui.Point{X: title.X + 60, Y: title.Y + 130}
+			if !tc.touch {
+				tt.Scroll(scrollAt, 0, 5000)
+				tt.Advance(time.Second)
+			}
+			marker := lines[119]
+			before := find(marker)
+			if before.Y <= title.Y || before.Y >= 844 {
+				t.Fatalf("last line not visible: %v (title %v)", before, title)
+			}
+			if !tc.follow {
+				pitch := before.Y - find(lines[118]).Y
+				tt.Scroll(scrollAt, 0, -37*pitch)
+				tt.Advance(time.Second)
+				marker = lines[82]
+				before = find(marker)
+				if before.Y <= title.Y || before.Y >= 844 {
+					t.Fatalf("line 83 not visible: %v (title %v)", before, title)
+				}
+			}
+			lines[119] += " (complete)"
+			if tc.follow {
+				marker = lines[119]
+			}
+			content, _ := json.Marshal(map[string]any{"output": strings.Join(lines, "\n")})
+			tab.items = append(tab.items, viewItem{Item: &defs.Item{ID: "result", TurnID: "turn", Kind: defs.ItemToolResult, ToolResult: &defs.ToolResult{CallID: call.CallID, Content: content}}, Ordinal: 2})
+			tab.itemsChanged.Notify()
+			tt.Advance(time.Second)
+			after, ok := tt.Find(marker)
+			newTitle := find("Output")
+			t.Logf("%s offset: %.1fpt → %.1fpt (mounted=%t; first line mounted=%t)", marker, before.Y-title.Y, after.Y-newTitle.Y, ok, tt.HasText(lines[0]))
+			if !ok || math.Abs(float64((before.Y-title.Y)-(after.Y-newTitle.Y))) > 1 {
+				t.Fatal("output reset when final result arrived")
+			}
+		})
+	}
+}
+
+// TestCopyToolProgress 检查复制卡只显示最新字节进度，完成时改为最终大小。
+func TestCopyToolProgress(t *testing.T) {
+	ui.TakeTurn(t)
+	if err := registerFonts(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, want, reason string
+		result             *defs.ToolResult
+	}{
+		{name: "running", want: "117 / 191 MB"},
+		{name: "completed", want: "190.7 MB", result: &defs.ToolResult{Content: json.RawMessage(`{"bytes":200000000}`)}},
+		{name: "failed", reason: "Target exists", result: &defs.ToolResult{Error: &defs.ToolError{Message: "Target exists"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, screen := range []struct {
+				name  string
+				width float32
+				touch bool
+			}{{"desktop", 820, false}, {"phone", 390, true}} {
+				t.Run(screen.name, func(t *testing.T) {
+					d := testDesktop()
+					d.mobilePlatform = &screen.touch
+					if screen.touch {
+						openIdleConversation(d, "turn")
+						d.preferences.ProcessAggregation.Tools = false
+					}
+					tab := d.getSelectedSessionTab()
+					call := &defs.ToolCall{CallID: "copy", Name: "copy_file", Status: defs.ToolCallReady,
+						Arguments: `{"source_path":"dist/setup.exe","source_executor":"local","executor":"vaadesk","target_path":"Downloads/setup.exe"}`}
+					if screen.touch {
+						call.Arguments = `{"source_path":"dist/folder/folder/folder/folder/official_ttgo_shell_long_file_name.png","source_executor":"local","executor":"vaadesk","target_path":"Downloads/folder/folder/folder/folder/.tmp_official_ttgo_shell_long_file_name.png"}`
+					}
+					report := func(n, total string) {
+						tab.applyToolProgress(&runtimeclient.ToolProgress{Progress: agent.AgentToolProgress{CallID: call.CallID,
+							Stream: executor.ExecutionStreamTypeFileCopy, Content: json.RawMessage(`{"bytes":` + n + `,"total":` + total + `}`)}})
+					}
+					if tc.result != nil {
+						report("123000000", "200000000")
+					}
+					if screen.touch {
+						tab.items = []viewItem{{Item: &defs.Item{ID: "copy-item", TurnID: "turn", Kind: defs.ItemToolCall, ToolCall: call}}}
+						if tc.result != nil {
+							result := *tc.result
+							result.CallID = call.CallID
+							tab.items = append(tab.items, viewItem{Item: &defs.Item{ID: "copy-result", TurnID: "turn", Kind: defs.ItemToolResult, ToolResult: &result}})
+						}
+					}
+
+					tester := ui.NewTester(func() {
+						d.applyAppearance()
+						if screen.touch {
+							d.itemsView(tab, nil)
+							return
+						}
+						d.toolCard(tab, call.Name, call.CallID, func() toolCallRow {
+							return toolCallRow{view: viewItem{Item: &defs.Item{ToolCall: call}}, result: tc.result, running: tc.result == nil}
+						})
+					}, screen.width, 450)
+					defer tester.Close()
+					if tc.result == nil {
+						if !tester.HasText("Running") {
+							t.Fatal("expected spinner before progress", tester.Texts())
+						}
+						report("12000000", "200000000")
+						tester.Advance(time.Second)
+						before, ok := tester.Find("11 / 191 MB")
+						if !ok {
+							t.Fatal(tester.Texts())
+						}
+						report("123000000", "200000000")
+						tester.Advance(time.Second)
+						after, ok := tester.Find(tc.want)
+						bar, progress := tester.AccessByRole(ui.RoleProgress, d.t("process.actions.copy_file"))
+						if !ok || !progress || bar.Value != "62%" || before != after || tester.HasText("Running") {
+							t.Fatal(before, after, bar, tester.Texts())
+						}
+						for _, size := range []struct{ bytes, total, want string }{{"3355443", "8388608", "3.2 / 8.0 MB"}, {"1288490189", "3650722202", "1.2 / 3.4 GB"}} {
+							report(size.bytes, size.total)
+							tester.Advance(time.Second)
+							if !tester.HasText(size.want) {
+								t.Fatal(tester.Texts())
+							}
+						}
+						report("123000000", "200000000")
+						tester.Advance(time.Second)
+					} else if _, ok := tester.AccessByRole(ui.RoleProgress, d.t("process.actions.copy_file")); ok {
+						t.Fatal("completed or failed tool still has progress")
+					}
+					route := "local:setup.exe → vaadesk"
+					if screen.touch {
+						route = "local:official_ttgo_shell_long_file_name.png → vaadesk:.tmp_official_ttgo_shell_long_file_name.png"
+					}
+					path, ok := tester.Find(route)
+					if !ok || tester.HasText("11 / 191 MB") {
+						t.Fatal(tester.Texts())
+					}
+					if tc.reason != "" {
+						if tester.HasText(tc.reason) || !tester.HasText("Failed") {
+							t.Fatal(tester.Texts())
+						}
+					} else {
+						status, found := tester.Find(tc.want)
+						if !found {
+							t.Fatal(tester.Texts())
+						}
+						const previewGap = 8
+						if gap := status.X - path.X - path.W; math.Abs(float64(gap-previewGap)) > 1 {
+							t.Fatalf("path %v status %v gap %g, want %g", path, status, gap, float32(previewGap))
+						}
+						if status.W < float32(len(tc.want))*5 || status.X+status.W > screen.width {
+							t.Fatalf("status clipped: %v", status)
+						}
+					}
+					if dir := os.Getenv("OV_NATIVE_TRAJ_SHOTS"); dir != "" {
+						f, err := os.Create(filepath.Join(dir, "copy-"+screen.name+"-"+tc.name+".png"))
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer f.Close()
+						tester.SetScale(2)
+						if err := png.Encode(f, tester.Image()); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if tc.reason != "" {
+						if err := tester.Click(d.t("process.actions.copy_file")); err != nil {
+							t.Fatal(err)
+						}
+						tester.Advance(time.Second)
+						if !tester.HasText(tc.reason) {
+							t.Fatal(tester.Texts())
+						}
+					}
+				})
+			}
+		})
+	}
+	for _, screen := range []struct {
+		name, theme string
+		width       float32
+		touch       bool
+		step        float32
+	}{{"desktop", "light", 820, false, 32}, {"desktop", "dark", 820, false, 32}, {"phone", "light", 390, true, 36}, {"phone", "dark", 390, true, 36}} {
+		t.Run("same-list/"+screen.name+"/"+screen.theme, func(t *testing.T) {
+			d := testDesktop()
+			d.mobilePlatform = &screen.touch
+			d.preferences.Language, d.preferences.Theme = "zh-CN", screen.theme
+			openIdleConversation(d, "turn")
+			d.preferences.ProcessAggregation.Tools = false
+			tab := d.getSelectedSessionTab()
+			for i, state := range []string{"completed", "failed", "interrupted", "running"} {
+				file := fmt.Sprintf("copy-%d.zip", i)
+				id := defs.ItemID(file)
+				route := fmt.Sprintf(`{"source_path":%q,"source_executor":"local","executor":"vaadesk","target_path":%q}`, file, file)
+				status := defs.ToolCallReady
+				if state == "interrupted" {
+					status = defs.ToolCallInterrupted
+				}
+				tab.items = append(tab.items, viewItem{Item: &defs.Item{ID: id, Kind: defs.ItemToolCall, TurnID: "turn", ToolCall: &defs.ToolCall{CallID: file, Name: "copy_file", Status: status, Arguments: route}}})
+				if state == "failed" || state == "completed" {
+					result := &defs.ToolResult{CallID: file, Content: json.RawMessage(`{"bytes":209715200}`)}
+					if state == "failed" {
+						result.Error = &defs.ToolError{Message: "Target exists"}
+					}
+					tab.items = append(tab.items, viewItem{Item: &defs.Item{ID: id + "-result", Kind: defs.ItemToolResult, TurnID: "turn", ToolResult: result}})
+				}
+				if state == "running" {
+					tab.applyToolProgress(&runtimeclient.ToolProgress{Progress: agent.AgentToolProgress{CallID: file, Stream: executor.ExecutionStreamTypeFileCopy, Content: json.RawMessage(`{"bytes":123000000,"total":209715200}`)}})
+				}
+			}
+			ordinary := &defs.Item{ID: "read-item", TurnID: "turn", Kind: defs.ItemToolCall, ToolCall: &defs.ToolCall{CallID: "read", Name: "read_file", Status: defs.ToolCallReady, Arguments: `{"path":"readme.txt"}`}}
+			tab.items = append(tab.items, viewItem{Item: ordinary}, viewItem{Item: &defs.Item{ID: "read-result", TurnID: "turn", Kind: defs.ItemToolResult, ToolResult: &defs.ToolResult{CallID: "read"}}})
+			view := ui.NewTester(func() { d.applyAppearance(); d.itemsView(tab, nil) }, screen.width, 272)
+			defer view.Close()
+			view.Advance(time.Second)
+			var previous float32
+			for i, label := range []string{"local:copy-0.zip → vaadesk", "local:copy-1.zip → vaadesk", "local:copy-2.zip → vaadesk", "local:copy-3.zip → vaadesk", "readme.txt"} {
+				r, ok := view.Find(label)
+				if !ok {
+					t.Fatal(view.Texts())
+				}
+				y := r.Center().Y
+				if i > 0 && i < 4 && math.Abs(float64(y-previous-screen.step)) > .25 {
+					t.Fatalf("row %d gap %g, want %g", i, y-previous, screen.step)
+				}
+				previous = y
+			}
+
+			bar, ok := view.AccessByRole(ui.RoleProgress, d.t("process.actions.copy_file"))
+			numbers, visible := view.Find("117 / 200 MB")
+			if !ok || !visible || bar.Bounds.H != 2 || math.Abs(float64(bar.Bounds.W-numbers.W)) > .5 || bar.Bounds.Y < numbers.Y+numbers.H {
+				t.Fatalf("进度线 %v 数字 %v，文字 %q", bar.Bounds, numbers, view.Texts())
+			}
+			saveTrajectoryShot(t, view, "copy-progress-"+screen.name+"-"+screen.theme)
+			// 同一行接到结果马上释放进度槽，不移动剩余工具行。
+			tab.mergeSavedItems([]runtimeprotocol.LoggedItem{{Ordinal: 100, Item: &defs.Item{ID: "copy-finish", TurnID: "turn", Kind: defs.ItemToolResult, ToolResult: &defs.ToolResult{CallID: "copy-3.zip", Content: json.RawMessage(`{"bytes":209715200}`)}}}}, true)
+			tab.itemsChanged.Notify()
+			view.Advance(time.Second)
+			if _, found := view.AccessByRole(ui.RoleProgress, d.t("process.actions.copy_file")); found || view.HasText("117 / 200 MB") {
+				t.Fatal(view.Texts())
+			}
+		})
+	}
+}
+
+func TestCopyFileRoute(t *testing.T) {
+	for _, tc := range []struct{ source, origin, target, dest, want string }{
+		{"dist/setup.exe", "local", "Downloads/setup.exe", "vaadesk", "local:setup.exe → vaadesk"},
+		{"screens/official_ttgo_shell.png", "vaamini.local", "cache/.tmp_official_ttgo_shell.png", "local", "vaamini.local:official_ttgo_shell.png → local:.tmp_official_ttgo_shell.png"},
+		{"src/a.txt", "local", "dst/b.txt", "local", "local:a.txt → b.txt"},
+		{"src/a.txt", "", "dst/b.txt", "", "local:a.txt → b.txt"},
+		{`C:\work\a.txt`, "vaadesk", `D:\backup\a.txt`, "vaadesk", "vaadesk:a.txt → a.txt"},
+	} {
+		if got := getCopyFileRoute(map[string]any{"source_path": tc.source, "source_executor": tc.origin, "target_path": tc.target}, tc.dest, "local"); got != tc.want {
+			t.Errorf("%q → %q: got %q; want %q", tc.source, tc.target, got, tc.want)
+		}
+	}
+}
+
 // TestCommandFailurePresentation 检查非零退出影响工具标题，不将主动停止判为失败。
 func TestCommandFailurePresentation(t *testing.T) {
 	ui.TakeTurn(t)
 	for _, tt := range []struct {
-		name, raw string
-		failed    bool
-	}{{"exit failure", `{"status":"exited","exit_code":1}`, true}, {"stopped", `{"status":"exited","exit_code":137,"stop_reason":"stopped"}`, false}, {"transport failure", `{"status":"failed"}`, true}, {"success", `{"status":"exited","exit_code":0}`, false}} {
+		name, raw, code string
+		failed          bool
+	}{{"exit failure", `{"status":"exited","exit_code":1}`, "", true}, {"stopped", `{"status":"exited","exit_code":137,"stop_reason":"stopped"}`, "", false}, {"transport failure", `{"status":"failed"}`, "", true}, {"success", `{"status":"exited","exit_code":0}`, "", false}, {"canceled", `{"status":"failed","exit_code":137}`, "canceled", false}, {"outcome unknown", "", "outcome_unknown", false}} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDesktop()
 			call := &defs.ToolCall{CallID: "call", Name: "bash", Arguments: `{}`, Status: defs.ToolCallReady}
 			result := &defs.ToolResult{CallID: "call", Content: json.RawMessage(tt.raw)}
+			switch tt.code {
+			case "outcome_unknown":
+				result = defs.NewUnknownToolResult("call")
+			case "canceled":
+				result.Error = &defs.ToolError{Code: tt.code, Message: "Canceled by user"}
+			}
 			tester := ui.NewTester(func() {
 				d.applyAppearance()
 				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
@@ -527,6 +851,9 @@ func TestCommandFailurePresentation(t *testing.T) {
 			tester.SetLocale("zh-Hans")
 			if tester.HasText("失败") != tt.failed {
 				t.Fatalf("texts=%q", tester.Texts())
+			}
+			if tt.code != "" && !tester.HasText(d.t("process.interrupted")) {
+				t.Fatalf("command did not show interrupted status: %q", tester.Texts())
 			}
 		})
 	}
@@ -552,20 +879,24 @@ func TestTouchToolCopyHeader(t *testing.T) {
 			d.preferences.Theme, d.preferences.Style, d.preferences.Palette = "dark", "workbench", "one"
 			openIdleConversation(d, "")
 			tab := d.getSelectedSessionTab()
-			row := toolCallRow{view: viewItem{Item: &defs.Item{ID: "item", TurnID: "turn", ToolCall: &defs.ToolCall{CallID: "call", Name: tc.name, Arguments: tc.args}}}}
+			row := toolCallRow{view: viewItem{Item: &defs.Item{ID: "item", Kind: defs.ItemToolCall, TurnID: "turn", ToolCall: &defs.ToolCall{CallID: "call", Name: tc.name, Arguments: tc.args}}}}
 			if tc.result != "" {
 				row.result = &defs.ToolResult{CallID: "call", Content: json.RawMessage(tc.result), Executor: "local"}
 			}
 			d.workspace.record.ExecutorSettings.WorkspaceDirectories = map[string]string{"local": "/workspace"}
 			tab.turns["turn"] = defs.Turn{ID: "turn", SessionID: tab.sessionID, ConversationID: d.workspace.record.ID, Executors: []defs.TurnExecutor{{ID: "local", WorkspaceDirectory: "/workspace"}}}
-			tab.itemExpanded["tool-call"] = true
+			tab.items = []viewItem{row.view}
+			if row.result != nil {
+				tab.items = append(tab.items, viewItem{Item: &defs.Item{ID: "result", Kind: defs.ItemToolResult, TurnID: "turn", ToolResult: row.result}})
+			}
+			d.preferences.ProcessAggregation.Tools = false
 			tt := ui.NewTester(func() {
 				d.applyAppearance()
 				if row.result == nil {
 					tab.getToolProgress("call").Set("\x1b[32m" + tc.raw + "\x1b[0m")
 				}
-				d.toolCallRow(tab, func() toolCallRow { return row })
-			}, 364, 480)
+				d.itemsView(tab, nil)
+			}, 364, 640)
 			defer tt.Close()
 			tt.Advance(time.Second)
 			find := func(name string) ui.Rect {
@@ -576,10 +907,15 @@ func TestTouchToolCopyHeader(t *testing.T) {
 				}
 				return r
 			}
-			inspect, body := find("Inspect"), find(tc.body)
+			action, _ := d.getToolAction(tab, row.view.Item.ToolCall, false)
+			if err := tt.Click(action); err != nil {
+				t.Fatal(err)
+			}
+			tt.Advance(time.Second)
+			panel, body := find(d.t("process.open.details")), find(tc.body)
 			var title ui.Rect
 			for _, node := range tt.AccessAll() {
-				if node.Name == tc.title && node.Bounds.Y > inspect.Y+inspect.H {
+				if node.Name == tc.title && node.Bounds.Y > panel.Y {
 					title = node.Bounds
 					break
 				}
@@ -594,8 +930,8 @@ func TestTouchToolCopyHeader(t *testing.T) {
 					}
 				}
 			}
-			if title.W == 0 || title.Center().Y != copy.Center().Y || title.X+title.W > copy.X || copy.Center().X != inspect.Center().X || copy.W != 44 || copy.H != 44 || body.Y < copy.Y+copy.H || body.W < 320 {
-				t.Fatalf("title=%v copy=%v inspect=%v body=%v", title, copy, inspect, body)
+			if title.W == 0 || title.Center().Y != copy.Center().Y || title.X+title.W > copy.X || copy.W != 44 || copy.H != 44 || body.Y < copy.Y+copy.H || body.W < 320 {
+				t.Fatalf("title=%v copy=%v panel=%v body=%v", title, copy, panel, body)
 			}
 			tap := func(p ui.Point) { tt.FingerDown(p); tt.FingerUp(p); tt.Advance(100 * time.Millisecond) }
 			if tc.name == "bash" {
@@ -620,7 +956,7 @@ func TestTouchToolCopyHeader(t *testing.T) {
 				t.Fatalf("arguments copy=%q", tt.Clipboard())
 			}
 			if tc.name == "read_file" {
-				tap(title.Center())
+				tap(find(tc.title).Center())
 				pane, _ := d.workspace.getSessionPane(tab.sessionID)
 				file, ok := pane.getSelectedTab().(*fileTab)
 				if !ok || file.location.Path != path {
@@ -730,7 +1066,14 @@ func TestToolArgumentsBecomeStructured(t *testing.T) {
 			d.preferences.Language = "en"
 			call := &defs.ToolCall{Name: "example", CallID: "call", Arguments: `{"nested":{"value":1}`}
 			row := ui.NewSignal(toolCallRow{view: viewItem{Item: &defs.Item{ToolCall: call}, Streaming: true}, running: true})
-			tester := ui.NewTester(func() { d.applyAppearance(); d.toolCallRow(d.getSelectedSessionTab(), row.Get) }, 800, 600)
+			tab := d.getSelectedSessionTab()
+			tester := ui.NewTester(func() {
+				d.applyAppearance()
+				d.toolCallRow(tab, row.Get)
+				kit.ActivityDetailsSheet(&tab.processDetailsOpen, d.t("process.open.details"), func() bool { return true }, func() {
+					d.toolCallRow(tab, func() toolCallRow { detail := row.Get(); detail.view.processDetailsSheet = true; return detail })
+				})
+			}, 800, 600)
 			defer tester.Close()
 			click := func(label string) {
 				t.Helper()

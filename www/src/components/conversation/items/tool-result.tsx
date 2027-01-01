@@ -3,21 +3,33 @@ import { useTranslation } from "react-i18next"
 import { JsonView } from "@/components/base/json-view"
 import { ImagePreviewStrip } from "@/components/base/image-preview"
 import { ItemNotice, ItemStatus } from "@/components/conversation/item-notice"
-import type { ItemRendererProps } from "@/lib/item-renderers"
+import { getToolCallState, type ItemRendererProps } from "@/lib/item-renderers"
 import { getToolResultImages } from "@/lib/conversation-images"
 
 // 调用还没加载的 tool_result（按页加载时调用落在更早的一页）：写一句说明，点开看整条结果；加载到调用后并进工具卡
 export function ToolResultItem({ view }: ItemRendererProps) {
   const { t } = useTranslation()
+  const result = view.item.tool_result
+  const state = result && getToolCallState(undefined, result, false, false)
   return (
     <ItemNotice
       icon={Wrench}
-      tone={view.item.tool_result?.error ? "destructive" : undefined}
+      tone={
+        state === "failed"
+          ? "destructive"
+          : state === "interrupted"
+            ? "warning"
+            : undefined
+      }
       status={
-        view.item.tool_result?.error ? (
+        state === "failed" || state === "interrupted" ? (
           <ItemStatus
-            state="failed"
-            label={t("conversation.tool.state.failed")}
+            state={state}
+            label={
+              state === "failed"
+                ? t("conversation.tool.state.failed")
+                : t("conversation.tool.state.interrupted")
+            }
           />
         ) : undefined
       }

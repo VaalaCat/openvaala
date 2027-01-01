@@ -29,7 +29,7 @@ The part after `#token=` is the runtime server's access token, and the only cred
 - **Tabs** — the main area is the workspace of the conversation you picked in the sidebar. Its tabs are the main conversation, subagents, side conversations and terminals. See [Tabs, splits and terminals](#tabs-splits-and-terminals).
 - **Model picker and context meter** — switch model and effort at any time; the meter shows how full the context is and has a **Compact context** button.
 - **Conversation details** — a side panel with tabs:
-  - **Agents** — the tree of subagents and their state.
+  - **Agents** — the delegation tree, with status, model, and token usage for each Agent. Running groups come first, followed by recent groups. Use search to filter within the conversation, or Display settings to sort by creation time or show background sessions.
   - **Context** — how full the context is: the estimate for the next request, the automatic compaction threshold, the share taken by the system prompt and tool definitions, and the usage the provider reported for the last request.
   - **Turns** — every turn with its status and token usage.
   - **RPC** — the raw messages between the page and the runtime server, which you can filter, pause and download.
@@ -50,9 +50,9 @@ Switch conversations in the sidebar; the main area always shows the tabs of one 
 - **side conversations** from `/btw`, see below,
 - **terminals**.
 
-Each area has a **+** menu at the end of its tab bar to open a terminal there, split the area to the right or below (the new area starts with a new terminal), and maximize it. You can also drag a tab to another area or to an edge of an area to split.
+Open a terminal or browser from the area’s **+** menu (the workspace tab drawer on a phone). If the conversation allows more than one machine that supports the action, pick a machine first. The desktop **+** menu also splits or maximizes the area; you can also drag a tab between areas or to an edge to split.
 
-A **terminal** tab opens a shell on the working directory of the conversation it belongs to. The shell runs on the server, so reloading the page or losing the connection does not end it: the tab reconnects to the same shell and catches up on the output it missed (the last 1 MiB is kept). A terminal ends when its shell exits, when you close its tab, when its conversation is deleted, or when the server stops; only then does the tab offer **Restart**.
+A **terminal** runs a shell on the selected machine, using the conversation’s saved working directory for that machine when available. The shell runs on the server, so reloading the page or losing the connection does not end it: the tab reconnects to the same shell and catches up on the output it missed (the last 1 MiB is kept). A terminal ends when its shell exits, when you close its tab, when its conversation is deleted, or when the server stops; only then does the tab offer **Restart**.
 
 A running terminal also appears as a tab on other devices that open the same conversation, and you can type in it from either one. After a lot of output, reloading may leave a full-screen program such as vim looking wrong until you reopen it. If the screen gets garbled, choose **Reset terminal** in the **+** menu (or in the tab list on a narrow screen) to clear the kept output and redraw.
 
@@ -62,7 +62,9 @@ When you switch away from a conversation that still has a side conversation or a
 
 When any executor has a desktop available, choose **Desktop** in the tab bar's **+** menu (or the tab drawer on a narrow screen); if several are available, pick a machine from the submenu without changing the conversation's work location. You can watch the screen, click, drag, scroll, type and send key combinations. Clipboard sync and resolution changes depend on the desktop source. The desktop runs on the executor machine, not on the device running your browser. See [local, SSH, and VNC setup](computer-use.md#desktop-panel) and [troubleshooting](computer-use.md#desktop-troubleshooting).
 
-Use **Read-only** to watch without sending mouse or keyboard input. In a narrow browser panel, find it in the toolbar's **⋯** menu. In a narrow desktop panel, **Read-only** stays on the toolbar, while **Remote display**, **Transfer size**, and key combinations move into **⋯**. Turn **Read-only** off to take control again. It applies only to your panel; it does not stop the Agent from working.
+With one web page, use **+** beside the address bar to open another. With several pages, switch or close them in the row above the toolbar. Narrow panels replace the row with a number button that opens a menu on desktop or a bottom drawer on phones. As space runs out, **Window size**, **Quality and frame rate**, and **Read-only** move into **⋯**. While read-only is on, the eye button stays available to turn it off. Switch or end a remote session in **⋯**.
+
+Use **Read-only** to watch without sending mouse or keyboard input. In a narrow desktop panel, **Read-only** stays on the toolbar, while **Remote display**, **Transfer size**, and key combinations move into **⋯**. Turn **Read-only** off to take control again. It applies only to your panel; it does not stop the Agent from working.
 
 **Remote display** changes the remote screen’s resolution. **Transfer size** only changes the picture sent to your browser: choose **Automatic** or **Scale** (20–100%, with 100% sending the original size). Drag the slider to preview the dimensions and release it to apply.
 

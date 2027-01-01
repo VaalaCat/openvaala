@@ -158,6 +158,10 @@ export interface AgentConfig {
      */
     mcp_servers?: OptionalStringList;
     /**
+     * CodeMode 是脚本工具开关；省略时开启。
+     */
+    code_mode?: boolean;
+    /**
      * MaxSteps 是一轮最多调用模型的次数；省略或 0 表示不限，不能为负。
      */
     max_steps?: number;
@@ -1075,7 +1079,7 @@ export type EnvdStatus = "never_connected" | "offline" | "online";
 /**
  * ExecutionStreamType 是一段执行进度的来源。
  */
-export type ExecutionStreamType = "terminal";
+export type ExecutionStreamType = "file_copy" | "terminal";
 
 // From defs/executor.go
 /**
@@ -1125,6 +1129,30 @@ export interface ExecutorConnectOption {
     install_command?: string;
     connect_command: string;
     auto_start_connect_command?: string;
+}
+
+// From runtimeprotocol/types.go
+/**
+ * ExecutorCopyFileProgressParams 由服务端在命令行复制文件时发送已写入和总字节数。
+ */
+export interface ExecutorCopyFileProgressParams {
+    bytes: number;
+    total: number;
+}
+
+// From runtime/types.go
+/**
+ * ExecutorCopyFileRequest 指定文件复制的两台机器、路径与进度选项。
+ */
+export interface ExecutorCopyFileRequest {
+    conversation_id?: ConversationID;
+    source_executor: string;
+    source_path: string;
+    target_executor: string;
+    target_path: string;
+    cwd?: string;
+    overwrite?: boolean;
+    report_progress?: boolean;
 }
 
 // From conversation/types.go
@@ -1355,6 +1383,16 @@ export interface ExternalSessionsRequest extends ExternalAgentLocation {
 export interface ExternalSessionsResult {
     sessions: ExternalSessionInfo[];
     next_cursor?: string;
+}
+
+// From workspace/workspace.go
+/**
+ * FileCopyResult 记录复制成功后目标文件的位置和写入量。
+ */
+export interface FileCopyResult {
+    target_path: string;
+    bytes: number;
+    overwritten: boolean;
 }
 
 // From runtime/types.go
@@ -3183,9 +3221,9 @@ export interface SessionDetails {
      */
     skills: string[];
     /**
-     * Tools 是模型可见的工具名，包括协作工具。
+     * Tools 是模型可见的工具定义，包括协作工具。
      */
-    tools: string[];
+    tools: ToolDefinition[];
 }
 
 // From runtimeprotocol/types.go
@@ -3944,6 +3982,20 @@ export type ToolCallStatus = "interrupted" | "ready";
 
 // From defs/toolcall.go
 /**
+ * ToolDefinition 是一个工具的名称、描述和参数 schema。
+ */
+export interface ToolDefinition {
+    name: string;
+    description: string;
+    input_schema: unknown;
+    /**
+     * MCPServerID 是提供这个工具的 MCP server；内置工具和协作工具为空。不发给模型。
+     */
+    mcp_server_id?: string;
+}
+
+// From defs/toolcall.go
+/**
  * ToolError 是工具执行失败时的错误码和消息。
  */
 export interface ToolError {
@@ -4441,6 +4493,7 @@ export interface MethodParams {
     "file/write": WriteFileParams;
     "git/status": GitStatusParams;
     "executor/exec": ExecutorExecRequest;
+    "executor/copyFile": ExecutorCopyFileRequest;
     "initialize": InitializeParams;
     "conversation/create": CreateConversationParams;
     "conversation/open": OpenConversationParams;
@@ -4582,6 +4635,7 @@ export interface MethodResult {
     "file/write": WriteFileResult;
     "git/status": GitStatusResult;
     "executor/exec": ExecutorExecResult;
+    "executor/copyFile": FileCopyResult;
     "initialize": InitializeResult;
     "conversation/create": ConversationResult;
     "conversation/open": ConversationResult;
@@ -4678,6 +4732,7 @@ export interface MethodResult {
  */
 export interface NotificationParams {
     "executor/statusUpdated": ExecutorStatusUpdatedParams;
+    "executor/copyFileProgress": ExecutorCopyFileProgressParams;
     "world/messageUpdated": NodeNotification;
     "world/messageUpdatedClosed": WorldMessageUpdatedClosedParams;
     "conversation/runningChanged": RunningConversations;

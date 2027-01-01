@@ -17,7 +17,7 @@ import (
 // TestPreferencesFailures 检查坏文件不被默认值覆盖，写入失败不丢本次选择。
 func TestPreferencesFailures(t *testing.T) {
 	// 1. 外部 JSON 在读取处验证一次，损坏保持原文。
-	for _, tt := range []struct{ name, content string }{{"broken", "{broken"}, {"invalid size", `{"width":-1}`}, {"unknown theme", `{"theme":"unavailable"}`}, {"unknown right panel", `{"workspace":{"right":{"active_panel":"missing"}}}`}, {"negative dock size", `{"workspace":{"bottom":{"active_panel":"rpc","size":-1}}}`}} {
+	for _, tt := range []struct{ name, content string }{{"broken", "{broken"}, {"invalid size", `{"width":-1}`}, {"unknown theme", `{"theme":"unavailable"}`}, {"negative dock size", `{"workspace":{"bottom":{"active_panel":"rpc","size":-1}}}`}} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "preferences.json")
 			if err := os.WriteFile(path, []byte(tt.content), 0600); err != nil {

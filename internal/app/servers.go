@@ -116,7 +116,11 @@ func (d *Desktop) serverMenuContent(open *ui.Signal[bool], highlight *ui.Signal[
 			d.connectToServer(profile.ID, selected)
 		})
 	}
-	kit.MenuSeparator()
+	if highlight == nil {
+		kit.SheetSeparator()
+	} else {
+		kit.MenuSeparator()
+	}
 	kit.SheetItem(kit.ListRowOpt{PopoverHighlight: highlight, Title: d.t("server.manage.ellipsis")}).Role(ui.RoleMenuItem).OnClick(func() {
 		open.Set(false)
 		d.openServersDialog()
@@ -305,7 +309,7 @@ func (d *Desktop) serversDialogView() {
 	}, func(title string) {
 		var edited ui.Signal[struct{}]
 		opt := kit.DialogOpt{Body: kit.DialogBodyList, FooterStart: func() {
-			kit.ToolButton(kit.IconPlus, d.t("server.add"), false).OnClick(func() { d.openServerForm(nil); d.dialogsChanged.Notify() })
+			kit.DialogListFooterButton(kit.IconPlus, d.t("server.add")).OnClick(func() { d.openServerForm(nil); d.dialogsChanged.Notify() })
 		}}
 		if d.serverFormOpen {
 			opt.Body = kit.DialogBodyForm

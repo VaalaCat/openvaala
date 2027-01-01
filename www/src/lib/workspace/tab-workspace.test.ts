@@ -23,7 +23,7 @@ import type { ServerConnection } from "../api/server-connection"
 import { clearDraft, getDraft } from "../drafts"
 import { RpcError } from "../rpc-error"
 import { sideConversationInstruction } from "./side-conversation"
-import { getDesktopExecutorIDs, TabWorkspace } from "./tab-workspace"
+import { TabWorkspace } from "./tab-workspace"
 import type { SavedConversationWorkspace, TabWorkspaceTab } from "./types"
 
 const serverID = "server-1"
@@ -279,7 +279,7 @@ test("pause keeps tab resources and both session histories for incremental resum
   const { workspace } = createWorkspace(undefined, connection)
   const subTab = workspace.openSubAgent("sub")
   const browserTab = workspace.openBrowser("local", "preview")
-  const terminalTab = await workspace.openTerminal()
+  const terminalTab = await workspace.openTerminal("local")
   const fileTab = workspace.openFile({
     conversation_id: "c1",
     session_id: "root-c1",
@@ -586,7 +586,7 @@ test("closing the other tabs leaves the main tab", async () => {
     },
     {
       name: "a terminal",
-      open: (workspace: TabWorkspace) => workspace.openTerminal(),
+      open: (workspace: TabWorkspace) => workspace.openTerminal("local"),
       wantCalls: [["terminal/close", { terminal_id: "t1" }]],
     },
   ]
@@ -626,7 +626,7 @@ test("opening the main tab selects it without subscribing again", async () => {
     },
     {
       name: "from a terminal tab",
-      open: (workspace: TabWorkspace) => workspace.openTerminal(),
+      open: (workspace: TabWorkspace) => workspace.openTerminal("local"),
     },
   ]
   for (const each of cases) {
@@ -656,7 +656,7 @@ test("background work means an open side or terminal tab", async () => {
     },
     {
       name: "with a terminal",
-      act: async () => void (await workspace.openTerminal()),
+      act: async () => void (await workspace.openTerminal("local")),
       want: true,
     },
     {
@@ -792,7 +792,7 @@ test("area maximize follows the area count and the maximized state", async () =>
   // 只有一个区域时没有最大化一项。
   assert.equal(workspace.getAreaMaximizeAction(first.getId()), undefined)
   assert.equal(workspace.getAreaMaximizeAction("missing"), undefined)
-  await workspace.split(first.getId(), "RIGHT")
+  await workspace.split(first.getId(), "RIGHT", "local")
   const [left, right] = getTabSets(workspace)
   const cases = [
     { name: "two areas", maximize: undefined, want: ["maximize", "maximize"] },
@@ -841,14 +841,14 @@ test("opening a tab outside the maximized area restores it first", async () => {
     {
       name: "open a terminal in the maximized area",
       act: async (w: TabWorkspace, _: string[], first: string) =>
-        w.openTerminal(first),
+        w.openTerminal("local", first),
       maximized: true,
       selected: -1,
     },
     {
       name: "split the maximized area",
       act: async (w: TabWorkspace, _: string[], first: string) =>
-        w.split(first, "RIGHT"),
+        w.split(first, "RIGHT", "local"),
       maximized: false,
       selected: -1,
     },
@@ -858,7 +858,8 @@ test("opening a tab outside the maximized area restores it first", async () => {
     const mainTabID = workspace.openMain()
     const terminalTabID = await workspace.split(
       getTabSets(workspace)[0].getId(),
-      "RIGHT"
+      "RIGHT",
+      "local"
     )
     const [first] = getTabSets(workspace)
     workspace.toggleMaximize(first.getId())
@@ -900,7 +901,11 @@ test("closing the last tab of a split merges the area", async () => {
     const mainTabID = workspace.openMain()
     const firstTabSet = getTabSets(workspace)[0]
     // 1. 分栏：新区域里是一个新终端标签页，并被选中。
-    const newTabID = await workspace.split(firstTabSet.getId(), each.direction)
+    const newTabID = await workspace.split(
+      firstTabSet.getId(),
+      each.direction,
+      "local"
+    )
     const tabSets = getTabSets(workspace)
     assert.equal(tabSets.length, 2, each.direction)
     assert.equal(workspace.$selectedTabID.get(), newTabID)
@@ -951,7 +956,7 @@ test("restarting the sync only reopens a conversation tab", async () => {
         : each.kind === "sub-agent"
           ? workspace.openSubAgent("s1")
           : each.kind === "terminal"
-            ? await workspace.openTerminal()
+            ? await workspace.openTerminal("local")
             : "closed"
     const sync = workspace.getConversationSync(tabID)
     const opened = connection.getCalls("conversation/open").length
@@ -974,7 +979,7 @@ test("last conversation tab follows the selected tab and survives terminal selec
   const subAgentTabID = workspace.openSubAgent("s1")
   assert.equal(workspace.$lastConversationTabID.get(), subAgentTabID)
   // 选中终端标签页时，最近的对话标签页不变。
-  await workspace.openTerminal()
+  await workspace.openTerminal("local")
   assert.equal(workspace.$lastConversationTabID.get(), subAgentTabID)
   // 它被关掉后没有最近的对话标签页。
   await workspace.closeTab(subAgentTabID)
@@ -993,7 +998,11 @@ test("save and restore keeps layout and tab order", async () => {
     {
       name: "selected sub agent tab",
       arrange: async (workspace, tabIDs) => {
-        await workspace.split(getTabSets(workspace)[0].getId(), "RIGHT")
+        await workspace.split(
+          getTabSets(workspace)[0].getId(),
+          "RIGHT",
+          "local"
+        )
         // 拖动：子 Agent 标签页移到主对话前面。
         workspace.$layout
           .get()
@@ -1015,7 +1024,11 @@ test("save and restore keeps layout and tab order", async () => {
       // 选中的是终端标签页：最近的对话标签页取布局里第一个主对话、子 Agent 或旁支标签页。
       name: "selected terminal tab",
       arrange: async (workspace) => {
-        await workspace.split(getTabSets(workspace)[0].getId(), "RIGHT")
+        await workspace.split(
+          getTabSets(workspace)[0].getId(),
+          "RIGHT",
+          "local"
+        )
       },
       wantSelectedKind: "terminal",
       wantFirstArea: (tabIDs) => [tabIDs.main, tabIDs.subAgent],
@@ -1343,34 +1356,14 @@ test("browser labels follow the active page and survive detach without being sav
   workspace.release()
 })
 
-test("desktop choices and tab suffixes follow the work location", () => {
+test("desktop and browser tab suffixes follow the work location", () => {
   const { workspace } = createWorkspace()
   const tabID = workspace.openDesktop("local")
   const browserID = workspace.openBrowser("local", "shared")
-  const cases = [
-    { available: [], workLocation: "local", ids: [], suffix: "" },
-    { available: ["local"], workLocation: "local", ids: ["local"], suffix: "" },
-    {
-      available: ["local"],
-      workLocation: "ssh",
-      ids: ["local"],
-      suffix: "@local",
-    },
-    {
-      available: ["local", "ssh"],
-      workLocation: "ssh",
-      ids: ["ssh", "local"],
-      suffix: "@local",
-    },
-  ]
-  for (const { available, workLocation, ids, suffix } of cases) {
-    const executors = ["local", "ssh", "sandbox"].map((id) => ({
-      id,
-      capabilities: available.includes(id)
-        ? (["desktop"] as const).slice()
-        : [],
-    }))
-    assert.deepEqual(getDesktopExecutorIDs(executors, workLocation), ids)
+  for (const [workLocation, suffix] of [
+    ["local", ""],
+    ["ssh", "@local"],
+  ]) {
     assert.equal(workspace.getTabTitle(tabID), "桌面")
     assert.equal(workspace.getTabExecutorSuffix(tabID, workLocation), suffix)
     assert.equal(
@@ -1381,29 +1374,29 @@ test("desktop choices and tab suffixes follow the work location", () => {
   workspace.release()
 })
 
-test("terminal opens at the conversation's default executor", async () => {
+test("terminal opens at the selected executor with its saved directory", async () => {
   const cases: {
     name: string
     settings: ExecutorSettings | undefined
     want: { executorID: string; directory: string }
   }[] = [
     {
-      name: "default executor and its directory",
+      name: "non-default executor and its directory",
       settings: {
-        default_executor_id: "ssh-a",
+        default_executor_id: "local",
         workspace_directories: { "ssh-a": "/srv/app", local: "/home/me" },
       },
       want: { executorID: "ssh-a", directory: "/srv/app" },
     },
     {
-      name: "empty default executor is local",
+      name: "local executor and its directory",
       settings: { workspace_directories: { local: "/home/me" } },
       want: { executorID: "local", directory: "/home/me" },
     },
     {
-      name: "default executor without a directory",
+      name: "non-default executor without a directory",
       settings: {
-        default_executor_id: "ssh-a",
+        default_executor_id: "local",
         workspace_directories: { local: "/home/me" },
       },
       want: { executorID: "ssh-a", directory: "" },
@@ -1417,7 +1410,7 @@ test("terminal opens at the conversation's default executor", async () => {
   for (const each of cases) {
     const { workspace, connection } = createWorkspace()
     if (each.settings) connection.conversationSettings.c1 = each.settings
-    const tabID = await workspace.openTerminal()
+    const tabID = await workspace.openTerminal(each.want.executorID)
     assert.deepEqual(
       { ...workspace.$tabs.get()[tabID], terminalID: undefined },
       { kind: "terminal", ...each.want, terminalID: undefined },
@@ -1438,7 +1431,7 @@ test("terminal opens at the conversation's default executor", async () => {
     )
     assert.equal(workspace.$selectedTabID.get(), tabID, each.name)
     // 再开一个终端还在同一个位置。
-    const secondTabID = await workspace.openTerminal()
+    const secondTabID = await workspace.openTerminal(each.want.executorID)
     await settle()
     assert.deepEqual(
       workspace.$tabs.get()[secondTabID],
@@ -1455,8 +1448,8 @@ test("terminal opens at the conversation's default executor", async () => {
 
 test("terminal titles are unique in layout order and follow the shell", async () => {
   const { workspace } = createWorkspace()
-  const first = await workspace.openTerminal()
-  const second = await workspace.openTerminal()
+  const first = await workspace.openTerminal("local")
+  const second = await workspace.openTerminal("local")
   await settle()
   assert.deepEqual(
     [workspace.getTabTitle(first), workspace.getTabTitle(second)],
@@ -1473,7 +1466,7 @@ test("terminal titles are unique in layout order and follow the shell", async ()
     ["local default", "vim main.go"]
   )
   // 重名的第一个关掉后，剩下的恢复原名。
-  const third = await workspace.openTerminal()
+  const third = await workspace.openTerminal("local")
   await settle()
   assert.equal(workspace.getTabTitle(third), "local default (2)")
   await workspace.closeTab(first)
@@ -1501,7 +1494,7 @@ test("closing a terminal tab ends its terminal", async () => {
   ]
   for (const each of cases) {
     const { workspace, connection } = createWorkspace()
-    const tabID = await workspace.openTerminal()
+    const tabID = await workspace.openTerminal("local")
     await settle()
     await each.close(workspace, tabID)
     await settle()
@@ -1522,7 +1515,7 @@ test("terminal id is saved after open and after restart", async () => {
   workspace.$layoutRevision.listen(() =>
     saved.push(getTerminalTabIDs(workspace))
   )
-  const tabID = await workspace.openTerminal()
+  const tabID = await workspace.openTerminal("local")
   await settle()
   assert.deepEqual(saved.at(-1), ["t1"])
   assert.deepEqual(getTerminalTabIDs(workspace), ["t1"])
@@ -1625,7 +1618,7 @@ test("running terminals become tabs", async () => {
 test("list before open result adds no tab", async () => {
   const { workspace, connection, runningTerminals } = createWorkspace()
   connection.holdTerminalOpen = true
-  await workspace.openTerminal()
+  await workspace.openTerminal("local")
   // terminal/open 的回复可能比列表晚到：这时终端还没有对应的标签页，不能再加一个。
   runningTerminals.set([createRunningTerminal("t1", "c1")])
   assert.deepEqual(getTerminalTabIDs(workspace), [undefined])
@@ -1638,7 +1631,7 @@ test("list before open result adds no tab", async () => {
 test("closed while opening adds no tab", async () => {
   const { workspace, connection, runningTerminals } = createWorkspace()
   connection.holdTerminalOpen = true
-  const tabID = await workspace.openTerminal()
+  const tabID = await workspace.openTerminal("local")
   await workspace.closeTab(tabID)
   // 标签页已经关掉，打开请求还在进行：列表里的它不能变成新标签页。
   runningTerminals.set([createRunningTerminal("t1", "c1")])
@@ -1654,7 +1647,7 @@ test("closed while opening adds no tab", async () => {
 
 test("closing terminal is not added back", async () => {
   const { workspace, connection, runningTerminals } = createWorkspace()
-  const tabID = await workspace.openTerminal()
+  const tabID = await workspace.openTerminal("local")
   await settle()
   connection.holdTerminalClose = true
   await workspace.closeTab(tabID)
@@ -1676,7 +1669,7 @@ test("reset terminal asks the serve and reports failures", async () => {
   ]
   for (const each of cases) {
     const { workspace, connection, notices } = createWorkspace()
-    const tabID = await workspace.openTerminal()
+    const tabID = await workspace.openTerminal("local")
     await settle()
     if (each.fails) connection.failingMethods.add("terminal/reset")
     workspace.resetTerminal(tabID)
@@ -1833,7 +1826,8 @@ test("side conversations and sub agents open in the active area without splittin
       if (each.split) {
         const terminalTabID = await workspace.split(
           getTabSets(workspace)[0].getId(),
-          each.selectMain ? "RIGHT" : "BOTTOM"
+          each.selectMain ? "RIGHT" : "BOTTOM",
+          "local"
         )
         want.push([terminalTabID])
         if (each.selectMain) workspace.openMain()

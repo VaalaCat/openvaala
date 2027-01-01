@@ -15,6 +15,10 @@ import {
   useParams,
 } from "react-router"
 import { usePanelRef } from "react-resizable-panels"
+import {
+  useConversationPanelSwipe,
+  useWarmConversationPanel,
+} from "@/hooks/use-conversation-panel-swipe"
 import type { OpenWorkspaceFile } from "./files-panel"
 import { RightPanel } from "@/components/conversation/right-panel"
 import { SessionLinkContext } from "@/components/conversation/session-link-context"
@@ -37,7 +41,6 @@ import {
   $isRightPanelCollapsed,
   $rightPanelTab,
 } from "@/lib/appearance/preferences"
-import { getConversationMessageStores } from "@/lib/conversation-message-stores"
 import type { ItemDebugTarget } from "@/lib/item-renderers"
 import {
   getConversationListSearch,
@@ -97,7 +100,6 @@ function ConversationWorkspace({ workspace }: { workspace: TabWorkspace }) {
     return () => observer.disconnect()
   }, [])
   const isDesktop = isDesktopViewport && hasPanelSpace
-  const [showBackground, setShowBackground] = useState(false)
   const isMobile = useIsMobile()
   const layout = useStore($conversationLayout)
   const isRightPanelCollapsed = useStore($isRightPanelCollapsed)
@@ -123,7 +125,18 @@ function ConversationWorkspace({ workspace }: { workspace: TabWorkspace }) {
   }, [isRightPanelCollapsed])
   if (!isRightPanelCollapsed && !hasPanelContent) setHasPanelContent(true)
   const [isDrawerOpen, setIsDrawerOpen] = useState(false)
+  const warmDetails = useWarmConversationPanel(isMobile && !isDesktop)
   const [isTabDrawerOpen, setIsTabDrawerOpen] = useState(false)
+  const selectedKind = tabs[selectedTabID]?.kind
+  useConversationPanelSwipe(
+    panelGroupRef,
+    isMobile &&
+      !isTabDrawerOpen &&
+      (selectedKind === "main" ||
+        selectedKind === "sub-agent" ||
+        selectedKind === "side-conversation"),
+    setIsDrawerOpen
+  )
   const [debugSelection, setDebugSelection] = useState<{
     sync: ConversationSync
     target: ItemDebugTarget
@@ -132,6 +145,38 @@ function ConversationWorkspace({ workspace }: { workspace: TabWorkspace }) {
     debugSelection?.sync === lastSync ? debugSelection.target : undefined
 
   // 桌面收起右栏，或按最近一次展开时的宽度展开；窄屏开关抽屉
+  const canSwitchTrajectory =
+    selectedKind === "main" || selectedKind === "sub-agent"
+  function toggleTrajectory() {
+    const isTrajectory = workspace.$trajectoryTabs.get()[selectedTabID]
+    workspace.$trajectoryTabs.setKey(
+      selectedTabID,
+      isTrajectory ? undefined : true
+    )
+  }
+
+  function locatePanelItem(itemID: string) {
+    if (canSwitchTrajectory)
+      workspace.getReplyTarget(selectedTabID).set({ itemID, excerpt: "" })
+    else
+      workspace.openReplyAt(
+        lastSync.conversationID,
+        lastSync.getFollowedSessionID(),
+        itemID,
+        ""
+      )
+  }
+  function viewInTrajectory(target: ItemDebugTarget) {
+    workspace.$trajectoryTabs.setKey(selectedTabID, true)
+    workspace
+      .getReplyTarget(selectedTabID)
+      .set(
+        target.kind === "turn"
+          ? { itemID: target.turnID, excerpt: "", turn: true }
+          : { itemID: target.key, excerpt: "" }
+      )
+  }
+
   function toggleRightPanel() {
     if (!isDesktop) {
       setIsDrawerOpen(!isDrawerOpen)
@@ -147,7 +192,20 @@ function ConversationWorkspace({ workspace }: { workspace: TabWorkspace }) {
 
   // 打开选择的记录并显示现有详情区域，不切换正文的展开选择。
   const inspectItem = useCallback(
-    (tabID: string, sync: ConversationSync, target: ItemDebugTarget) => {
+    (
+      tabID: string,
+      sync: ConversationSync,
+      target: ItemDebugTarget,
+      fromTrajectory = false
+    ) => {
+      if (fromTrajectory) {
+        if (
+          $rightPanelTab.get() === "debug" &&
+          (isDesktop ? !isRightPanelCollapsed : isDrawerOpen)
+        )
+          setDebugSelection({ sync, target })
+        return
+      }
       // 1. 先把这个标签页设成最近选中的对话，保存定位信息，切到调试页签，再展开当前尺寸下的详情布局。
       workspace.selectTab(tabID)
       setDebugSelection({ sync, target })
@@ -162,8 +220,39 @@ function ConversationWorkspace({ workspace }: { workspace: TabWorkspace }) {
       if (layout[rightPanelID]) panel.resize(layout[rightPanelID] + "%")
       else panel.expand()
     },
-    [workspace, isDesktop, rightPanelRef, layout]
+    [
+      workspace,
+      isDesktop,
+      rightPanelRef,
+      layout,
+      isRightPanelCollapsed,
+      isDrawerOpen,
+      setIsDrawerOpen,
+    ]
   )
+
+  function afterPanelAction<Args extends unknown[]>(
+    action: (...args: Args) => void
+  ) {
+    return (...args: Args) => {
+      action(...args)
+      if (!isDesktop) setIsDrawerOpen(false)
+    }
+  }
+  const rightPanelActions = {
+    sync: lastSync,
+    debugTarget,
+    onOpenFile: afterPanelAction<Parameters<OpenWorkspaceFile>>(
+      (location, change) => workspace.openFile(location, change)
+    ),
+    onOpenMessage: afterPanelAction(locatePanelItem),
+    onViewInTrajectory: canSwitchTrajectory
+      ? afterPanelAction(viewInTrajectory)
+      : undefined,
+    onToggleTrajectory: canSwitchTrajectory
+      ? afterPanelAction(toggleTrajectory)
+      : undefined,
+  }
 
   return (
     // 工作区占满内容区域，右栏在它右边。
@@ -228,12 +317,8 @@ function ConversationWorkspace({ workspace }: { workspace: TabWorkspace }) {
             >
               {/* 尺寸过渡结束后停止隐藏详情的查询与 RPC 重算。 */}
               {(!isRightPanelCollapsed || hasPanelContent) && (
-                <WorkspaceDetails
-                  onOpenFile={(loc, change) => workspace.openFile(loc, change)}
-                  sync={lastSync}
-                  showBackground={showBackground}
-                  setShowBackground={setShowBackground}
-                  debugTarget={debugTarget}
+                <RightPanel
+                  {...rightPanelActions}
                   onClose={() => {
                     panelGroupRef.current?.setAttribute(
                       "data-panel-transition",
@@ -248,20 +333,29 @@ function ConversationWorkspace({ workspace }: { workspace: TabWorkspace }) {
         )}
       </ResizablePanelGroup>
       {!isDesktop && (
-        <Drawer open={isDrawerOpen} onOpenChange={setIsDrawerOpen}>
-          <DrawerContent className="text-body [--drawer-content-height:85svh] [--drawer-content-max-height:85svh]">
+        <Drawer
+          open={isDrawerOpen}
+          onOpenChange={setIsDrawerOpen}
+          swipeDirection={
+            isMobile ? (document.dir === "rtl" ? "left" : "right") : "down"
+          }
+        >
+          <DrawerContent
+            conversationPanel={isMobile ? "details" : undefined}
+            keepMounted={warmDetails}
+            inert={isMobile && !isDrawerOpen}
+            aria-hidden={(isMobile && !isDrawerOpen) || undefined}
+            className={
+              isMobile
+                ? "pt-(--safe-area-top) pb-(--safe-area-bottom) text-body"
+                : "text-body [--drawer-content-height:85svh] [--drawer-content-max-height:85svh]"
+            }
+          >
             <DrawerTitle className="sr-only text-section">
               {t("conversation.panel.title")}
             </DrawerTitle>
-            <WorkspaceDetails
-              onOpenFile={(loc, change) => {
-                workspace.openFile(loc, change)
-                setIsDrawerOpen(false)
-              }}
-              sync={lastSync}
-              showBackground={showBackground}
-              setShowBackground={setShowBackground}
-              debugTarget={debugTarget}
+            <RightPanel
+              {...rightPanelActions}
               onClose={() => setIsDrawerOpen(false)}
             />
           </DrawerContent>
@@ -275,39 +369,6 @@ function ConversationWorkspace({ workspace }: { workspace: TabWorkspace }) {
         />
       )}
     </div>
-  )
-}
-
-// 右栏内容：只在调试页签订阅消息内容。
-function WorkspaceDetails({
-  onOpenFile,
-  sync,
-  showBackground,
-  setShowBackground,
-  debugTarget,
-  onClose,
-}: {
-  onOpenFile: OpenWorkspaceFile
-  showBackground: boolean
-  setShowBackground(value: boolean): void
-  sync: ConversationSync
-  debugTarget?: ItemDebugTarget
-  onClose(): void
-}) {
-  // 1. 读取调试页签当前需要的展示行和同步状态。
-  const syncState = useStore(sync.$syncState)
-  const messageRows = useStore(getConversationMessageStores(sync).$debugRows)
-  return (
-    <RightPanel
-      onOpenFile={onOpenFile}
-      sync={sync}
-      showBackground={showBackground}
-      setShowBackground={setShowBackground}
-      isReady={sync.hasInitialData() && syncState !== "failed"}
-      debugTarget={debugTarget}
-      messageRows={messageRows}
-      onClose={onClose}
-    />
   )
 }
 

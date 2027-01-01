@@ -11,6 +11,15 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/utils/jsonutil"
 )
 
+// CodeModeUsage 表示一个工具能不能在脚本里用。
+type CodeModeUsage string
+
+const (
+	CodeModeAllowed  CodeModeUsage = ""                   // 模型直接调用和脚本里都能用
+	CodeModeDisabled CodeModeUsage = "code_mode_disabled" // 只能由模型直接调用
+	CodeModeOnly     CodeModeUsage = "code_mode_only"     // 只在脚本里用，定义不发给模型
+)
+
 // ToolDefinition 是一个工具的名称、描述和参数 schema。
 type ToolDefinition struct {
 	Name        string          `json:"name"`
@@ -18,6 +27,8 @@ type ToolDefinition struct {
 	InputSchema json.RawMessage `json:"input_schema"`
 	// MCPServerID 是提供这个工具的 MCP server；内置工具和协作工具为空。不发给模型。
 	MCPServerID string `json:"mcp_server_id,omitempty"`
+	// CodeModeUsage 是工具在服务端的脚本使用方式。
+	CodeModeUsage CodeModeUsage `json:"-"`
 }
 
 // ToLLMKit 把工具定义转换为发给模型的 llmkit 工具。
