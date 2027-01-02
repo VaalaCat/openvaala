@@ -632,6 +632,7 @@
   "thinking.enabled": "启用思考",
   "title": "标题",
   "title.font": "标题字体",
+  "title.required": "标题不能为空",
   "toggle.sidebar": "切换侧栏",
   "tool.result": "工具结果",
   "tool.result.truncated": "工具结果已截断",

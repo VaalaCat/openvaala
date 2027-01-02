@@ -10,8 +10,8 @@ require (
 	github.com/VaalaCat/go-desktop v0.3.0
 	github.com/VaalaCat/go-desktop/codec/video/hwcodec v0.3.0
 	github.com/VaalaCat/llmkit v0.0.2
-	github.com/VaalaCat/mygo v0.0.0-20270101081033-f01a81165fdf
-	github.com/VaalaCat/mygo-kit v0.0.0-20270101094139-412589742908
+	github.com/VaalaCat/mygo v0.0.0-20270102041640-6ab60b88827d
+	github.com/VaalaCat/mygo-kit v0.0.0-20270102042119-453ec37739f4
 	github.com/bmatcuk/doublestar/v4 v4.10.4
 	github.com/charmbracelet/colorprofile v0.4.3
 	github.com/charmbracelet/x/ansi v0.12.2

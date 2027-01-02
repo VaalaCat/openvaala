@@ -255,7 +255,7 @@ func TestWorkLocationDisplay(t *testing.T) {
 	}{
 		{"local", defs.ExecutorKindLocal, "/work/app", "My computer", "", "app", "", false},
 		{"ssh", defs.ExecutorKindSSH, "/work/app", "Studio Mac", "", "app", "Studio Mac", false},
-		{"empty", defs.ExecutorKindLocal, "", "", "", "选择文件夹", "", false},
+		{"empty", defs.ExecutorKindLocal, "", "", "", "", "", false},
 		{"virtual", defs.ExecutorKindVirtual, "/data", "Sandbox", "", "临时空间", "Sandbox", true},
 		{"memory", defs.ExecutorKindMemory, "", "Memory", "", "临时空间", "Memory", true},
 		{"project", defs.ExecutorKindSSH, "/work/app", "Studio Mac", "Fieldnotes", "Fieldnotes", "Studio Mac", false},
@@ -267,7 +267,7 @@ func TestWorkLocationDisplay(t *testing.T) {
 			d.newExecutor, d.newDirectory = "target", tc.dir
 			d.executors = []conversation.ExecutorDetails{{ID: "target", Kind: tc.kind, Description: tc.description, WorkspaceDirectory: "/fallback"}}
 			d.projects = []runtimeprotocol.Project{{ExecutorID: "other", Directory: tc.dir, Name: "Other"}, {ExecutorID: "target", Directory: tc.dir, Name: tc.project}}
-			label, host, icon := d.getWorkLocationDisplay(d.getVisibleConversation().record)
+			label, host, icon := d.getWorkLocationDisplay(d.serverConnection, d.getVisibleConversation().record)
 			if label != tc.label || host != tc.host || (icon == kit.IconFiles) != tc.temporary || !tc.temporary && icon != kit.IconFolder {
 				t.Fatalf("目录=%q，机器=%q，临时空间=%t", label, host, icon == kit.IconFiles)
 			}

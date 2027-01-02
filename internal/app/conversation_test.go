@@ -2304,7 +2304,13 @@ func TestConversationOpeningKeepsTitle(t *testing.T) {
 					}
 				}
 				bounds, found := tt.Find(title)
-				if !found || count != 1 {
+				want := 1
+				if tc.mobile {
+					if _, actionable := tt.AccessByRole(ui.RoleButton, title); actionable {
+						want++ // 标题按钮的辅助名称与可见标题相同。
+					}
+				}
+				if !found || count != want {
 					t.Fatalf("title count %d: %q", count, tt.Texts())
 				}
 				return bounds
@@ -2316,7 +2322,7 @@ func TestConversationOpeningKeepsTitle(t *testing.T) {
 				_ = tt.Click(d.t("pane.split"))
 				_ = tt.Click(d.t("conversation.actions"))
 				tt.Frame()
-				if d.titleEditingID != "" || tt.HasText(d.t("pane.split.right")) || tt.HasText(d.t("rename")) {
+				if d.locationOpen.Peek() || d.titleEditingID != "" || tt.HasText(d.t("pane.split.right")) || tt.HasText(d.t("rename")) {
 					t.Fatalf("actions before first page: editing=%q %q", d.titleEditingID, tt.Texts())
 				}
 			}
@@ -2352,7 +2358,7 @@ func TestConversationOpeningKeepsTitle(t *testing.T) {
 			loaded := getTitle()
 			t.Logf("title bounds: loading=%v failed=%v loaded=%v", loading, failed, loaded)
 			// 宽度里含标题前的品牌图标。
-			if loading != loaded || failed != loaded {
+			if !tc.mobile && (loading != loaded || failed != loaded) || tc.mobile && (loading.X != loaded.X || failed.X != loaded.X) {
 				t.Fatal("conversation title moved")
 			}
 			// 3. 首屏就绪后同一个按钮能打开菜单。

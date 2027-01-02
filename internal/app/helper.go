@@ -422,13 +422,13 @@ func joinTargetPath(dir, name string) string {
 }
 
 // getWorkLocationDisplay 将已选择的目录和机器分开，未选目录不借用执行器的默认路径。
-func (d *Desktop) getWorkLocationDisplay(record defs.Conversation) (label, host string, icon *ui.SVG) {
+func (d *Desktop) getWorkLocationDisplay(server *serverConnection, record defs.Conversation) (label, host string, icon *ui.SVG) {
 	id, dir := d.newExecutor, d.newDirectory
 	if record.ID != "" {
 		id, dir = getWorkLocation(record)
 	}
 	// 1. 只使用已加载的执行器类型；列表到达前不猜机器身份。
-	for _, executor := range d.executors {
+	for _, executor := range server.executors {
 		if executor.ID != id {
 			continue
 		}
@@ -442,14 +442,35 @@ func (d *Desktop) getWorkLocationDisplay(record defs.Conversation) (label, host 
 	}
 	// 2. 项目名称只在执行器和目录都一致时生效。
 	if dir == "" {
-		return d.t("workspace.chooseFolder"), host, kit.IconFolder
+		return "", host, kit.IconFolder
 	}
-	for _, project := range d.projects {
+	for _, project := range server.projects {
 		if project.ExecutorID == id && project.Directory == dir && project.Name != "" {
 			return project.Name, host, kit.IconFolder
 		}
 	}
 	return filepath.Base(dir), host, kit.IconFolder
+}
+
+// getConversationLocationHeader 返回对话顶栏的项目、位置名称和图标。
+func (d *Desktop) getConversationLocationHeader(workspace *desktopConversation) conversationLocationHeader {
+	// 1. 读取项目短名、默认执行器和所属服务器。
+	if workspace.record.ID == "" {
+		return conversationLocationHeader{}
+	}
+	server := workspace.server
+	project, executor, _ := d.getWorkLocationDisplay(server, workspace.record)
+	executorID, _ := getWorkLocation(workspace.record)
+	location := d.getServerProfileName(server)
+	// 2. 为非本机工作位置选用服务器图标。
+	icon := kit.IconMonitor
+	if server.profileID != localServerID || executorID != defs.LocalExecutorID {
+		icon = kit.IconServer
+	}
+	if executorID != defs.LocalExecutorID {
+		location += " / " + cmp.Or(executor, executorID)
+	}
+	return conversationLocationHeader{project: project, location: location, icon: icon}
 }
 
 // getWorkLocation 返回对话的工作位置：默认 Executor（为空时是 local）和它在这个对话里的目录；没有记录目录时目录为空串。

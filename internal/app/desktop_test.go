@@ -267,6 +267,37 @@ func TestDesktopTitleBarWorkLocation(t *testing.T) {
 	}
 }
 
+// TestDesktopTitleBarWorkLocationAfterSettings 检查从全局设置返回时恢复工作位置按钮。
+func TestDesktopTitleBarWorkLocationAfterSettings(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, initiallyInSettings := range []bool{false, true} {
+		t.Run(fmt.Sprintf("initially in settings=%t", initiallyInSettings), func(t *testing.T) {
+			d := testDesktop()
+			openIdleConversation(d, "")
+			if initiallyInSettings {
+				d.navigate("general")
+			}
+			view := ui.NewTester(d.view, 900, 600)
+			defer view.Close()
+			if !initiallyInSettings {
+				if _, ok := view.Find(d.t("workspace")); !ok {
+					t.Fatal("missing workspace button before entering settings")
+				}
+				d.navigate("general")
+				view.Frame()
+			}
+			if _, ok := view.Find(d.t("workspace")); ok {
+				t.Fatal("workspace button shown in global settings")
+			}
+			d.backFromSettings()
+			view.Frame()
+			if err := view.Click(d.t("workspace")); err != nil || !d.locationOpen.Peek() {
+				t.Fatalf("workspace button did not return: %v; %v", err, view.Texts())
+			}
+		})
+	}
+}
+
 // TestDesktopChromeControls 验证两种窗口外壳中侧栏与 Dock 控件的位置和点击行为。
 func TestDesktopChromeControls(t *testing.T) {
 	ui.TakeTurn(t)

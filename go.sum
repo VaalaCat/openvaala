@@ -30,10 +30,10 @@ github.com/VaalaCat/go-desktop/codec/video/hwcodec v0.3.0 h1:cfmmAJTCBNhfsLTf2Bb
 github.com/VaalaCat/go-desktop/codec/video/hwcodec v0.3.0/go.mod h1:19hbTuUMBxsZrcgTH9BVyh15GXNH6dDsapIPuX4y3nY=
 github.com/VaalaCat/llmkit v0.0.2 h1:kFEsSB21j/YmfqsY3U5fzxH71zJlaQZNXaycfdcEDdg=
 github.com/VaalaCat/llmkit v0.0.2/go.mod h1:ywJEu2NzmgisxlrKWP+13MJDL6YMKkrFI8OukuMdkII=
-github.com/VaalaCat/mygo v0.0.0-20270101081033-f01a81165fdf h1:jdxcfonOjyiW2pfCJciZHnhi4rx8s4cZKvNCTejUepQ=
-github.com/VaalaCat/mygo v0.0.0-20270101081033-f01a81165fdf/go.mod h1:Mj7i9U5KOyudFKdpiDXhFaAHdMFXF3AtwrGSaCZqhfA=
-github.com/VaalaCat/mygo-kit v0.0.0-20270101094139-412589742908 h1:hz4alUpc/00W1IoZ8TEEAses/PkQyNPfH1LNr5tnR0E=
-github.com/VaalaCat/mygo-kit v0.0.0-20270101094139-412589742908/go.mod h1:RhtXn6YbQV/bZB2LaQ9Ne9sF6Syx+iUzIBhE5o2pPX0=
+github.com/VaalaCat/mygo v0.0.0-20270102041640-6ab60b88827d h1:XzPcsvIgj2nWl4lJkAT+e8FVOqm/eAKpARewqBLXcmY=
+github.com/VaalaCat/mygo v0.0.0-20270102041640-6ab60b88827d/go.mod h1:Mj7i9U5KOyudFKdpiDXhFaAHdMFXF3AtwrGSaCZqhfA=
+github.com/VaalaCat/mygo-kit v0.0.0-20270102042119-453ec37739f4 h1:XNQSR8XVZSmU2JSRiCaETzGLWrACkvm5gZbXVTgwtlw=
+github.com/VaalaCat/mygo-kit v0.0.0-20270102042119-453ec37739f4/go.mod h1:iD8qsZNuG0tu9du9/rwrMa0q36+Sc89DrC6pxdVP4Z8=
 github.com/aiwaki/makc v0.4.0 h1:OgkHZNwRKSdE8N0EPM+bx0aWsNpgKqGPhEPRow6iBYk=
 github.com/aiwaki/makc v0.4.0/go.mod h1:8XXFLWdE4Nhzhi7ZocbjN3hzjl5Je8XPnEKrrLWOeRg=
 github.com/alecthomas/assert/v2 v2.7.0 h1:QtqSACNS3tF7oasA8CU6A6sXZSBDqnm7RfpLl9bZqbE=

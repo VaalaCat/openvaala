@@ -189,9 +189,11 @@ func TestDisconnectedHeaderServerButton(t *testing.T) {
 				d.applyAppearance()
 				if tc.touch {
 					tabs, settings := ui.NewSignal(false), ui.NewSignal(false)
-					ui.DynamicOn(func() bool { d.connectionChanged.Get(); return d.serverConnection.isDisconnected() }, func(bool) { d.touchWorkspaceHeader("", tabs, settings, serversOpen) })
+					ui.DynamicOn(func() bool { d.connectionChanged.Get(); return d.serverConnection.isDisconnected() }, func(bool) { d.touchWorkspaceHeader(conversationLocationHeader{}, tabs, settings, serversOpen) })
 				} else {
-					kit.TitleBar(func() { d.titleBarView(nil, func() string { return "" }) })
+					kit.TitleBar(func() {
+						d.titleBarView(nil, func() conversationLocationHeader { return d.getConversationLocationHeader(d.workspace) })
+					})
 				}
 			}, width, 800)
 			defer view.Close()

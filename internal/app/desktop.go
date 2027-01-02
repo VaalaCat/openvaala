@@ -233,6 +233,8 @@ type Desktop struct {
 	sidebarDrawerOpenedBySettings bool
 	locationOpen                  ui.Signal[bool]
 	locationPage, newLocationPage ui.Signal[string]
+	locationInitialTitle          string
+	locationTitle                 ui.Signal[string]
 	locationDirectories           map[string]string
 	locationAvailable             map[string]bool
 	locationDefault               string
@@ -574,13 +576,14 @@ func (d *Desktop) workspaceView() {
 			kit.SheetItem(kit.ListRowOpt{Icon: panel.Icon, Title: panel.Title, Selected: ws.IsPanelShown(&ws.Right, panel.ID)}).OnClick(func() { open.Set(false); ws.ShowPanel(&ws.Right, panel.ID) })
 		}
 	})
-	// 执行器列表与对话分别到达，仅在机器名变化时更新顶栏。
-	host := ui.NewMemo(func() string {
+	// 2. 同步桌面和手机顶栏的工作位置。
+	location := ui.NewMemo(func() conversationLocationHeader {
 		d.navigationChanged.Get()
 		d.connectionChanged.Get()
+		d.sidebarChanged.Get()
+		d.dialogsChanged.Get()
 		d.workspace.getRootSessionTab().optionsChanged.Get()
-		_, name, _ := d.getWorkLocationDisplay(d.getVisibleConversation().record)
-		return name
+		return d.getConversationLocationHeader(d.getVisibleConversation())
 	})
 	opt := kit.WorkspaceOpt{Settings: func() bool { d.navigationChanged.Get(); return d.page != "" },
 		TabbedCenter: func() bool {
@@ -607,18 +610,18 @@ func (d *Desktop) workspaceView() {
 				return desktopNavigation{}
 			}, func(nav desktopNavigation) {
 				if nav.tab != nil {
-					d.touchWorkspaceHeader("", tabsOpen, settingsOpen, serversOpen)
+					d.touchWorkspaceHeader(conversationLocationHeader{}, tabsOpen, settingsOpen, serversOpen)
 					return
 				}
 				ui.Dynamic(func() {
 					d.navigationChanged.Get()
 					d.workspace.tabListChanged.Get()
 					d.connectionChanged.Get()
-					d.touchWorkspaceHeader(host.Get(), tabsOpen, settingsOpen, serversOpen)
+					d.touchWorkspaceHeader(location.Get(), tabsOpen, settingsOpen, serversOpen)
 				})
 			})
 		},
-		TitleBar:       func() { d.titleBarView(panels, host.Get) },
+		TitleBar:       func() { d.titleBarView(panels, location.Get) },
 		Sidebar:        d.sidebarView,
 		SidebarPreload: d.isSidebarListLoaded,
 		Center: func() {
@@ -641,7 +644,7 @@ func (d *Desktop) workspaceView() {
 		}
 	})
 	d.linkPickerView()
-	// 2. 挂载命令面板、弹窗和通知。
+	// 3. 挂载命令面板、弹窗和通知。
 	focusedByCommand := false
 	kit.CommandPaletteDynamic(&d.commandPaletteOpen, d.getCommands, func(id string) { focusedByCommand = isCommandFocusing(id); d.runCommand(id) })
 	d.sidebarSearchDialogView()
@@ -674,7 +677,7 @@ func (d *Desktop) workspaceView() {
 		}
 		return kit.DialogOpt{Title: title, FocusInput: true, ConfirmLabel: d.t("world.join"), ConfirmDisabled: func() bool { d.settingsDraftChanged.Get(); d.settingsChanged.Get(); return !d.canJoinWorld() }, OnConfirm: func() { d.confirmWorldSave(true) }}
 	}, d.worldJoinFields)
-	// 3. 仅桌面端在最后一个弹窗关闭后继续编辑。
+	// 4. 仅桌面端在最后一个弹窗关闭后继续编辑。
 	if d.isTouchPlatform() {
 		return
 	}
@@ -738,7 +741,7 @@ func (d *Desktop) showFailure(err error) {
 }
 
 // titleBarView 绘制工作位置和精简外壳的工作台开关。
-func (d *Desktop) titleBarView(rightPanels []kit.Panel, host func() string) {
+func (d *Desktop) titleBarView(rightPanels []kit.Panel, location func() conversationLocationHeader) {
 	// 1. 精简外壳把侧栏开关放在最左侧，系统按钮占位由 Workspace 留出。
 	t := kit.GetTheme()
 	minimal := t.Style.ChromeStyle == kit.ChromeStyleMinimal
@@ -750,21 +753,16 @@ func (d *Desktop) titleBarView(rightPanels []kit.Panel, host func() string) {
 		button.OnClick(func() { d.runCommand(commandToggleSidebar) })
 	}
 	compact := kit.CompactWorkspaceChrome()
-	// 2. 工作位置随中间区的对话显示；正在打开的对话还不知道机器名，只显示通用文字。
-	ui.DynamicOn(func() bool {
-		d.navigationChanged.Get()
-		return d.page == "" && d.getVisibleConversation().record.ID != ""
-	}, func(show bool) {
-		if show {
-			ui.Show(func() bool { return !compact() }, func() {
-				ui.DynamicOn(func() string {
-					if d.getVisibleConversation() != d.workspace {
-						return ""
-					}
-					return host()
-				}, d.titleWorkLocation)
-			})
-		}
+	// 2. 宽屏工作位置按钮随中间区的对话显示。
+	ui.Show(func() bool {
+		visible, narrow := d.getVisibleConversation(), compact()
+		return d.page == "" && visible.record.ID != "" && !narrow
+	}, func() {
+		ui.DynamicOn(location, func(location conversationLocationHeader) {
+			button := kit.ToolButton(location.icon, location.location, true).Key("title-work-location").Label(d.t("workspace")).Description(location.location)
+			kit.Tooltip(button, d.t("workspace"))
+			button.Disabled(func() bool { d.navigationChanged.Get(); return d.getVisibleConversationOpening() != nil }).OnClick(d.openWorkLocation)
+		})
 	})
 	// 3. 窄窗把工作位置及标题栏中的 Dock 放进同一个菜单。
 	showPanels := func() bool { d.navigationChanged.Get(); return minimal && d.page == "" && len(rightPanels) != 0 }
@@ -818,17 +816,6 @@ func (d *Desktop) titleBarView(rightPanels []kit.Panel, host func() string) {
 		label := d.t("window.pin")
 		kit.IconButtonWith(kit.IconPin, label, kit.IconButtonOpt{Size: kit.IconButtonRow, ActiveFunc: pinned, Tooltip: label}).Checked(pinned).OnClick(d.toggleWindowPin)
 	}
-}
-
-// titleWorkLocation 保留桌面设置入口，只在非本机环境标出机器名。
-func (d *Desktop) titleWorkLocation(host string) {
-	label, icon := d.t("workspace"), kit.IconFolder
-	if host != "" {
-		label, icon = host, kit.IconServer
-	}
-	button := kit.ToolButton(icon, label, true).Key("title-work-location").Label(d.t("workspace")).Description(label)
-	kit.Tooltip(button, d.t("workspace"))
-	button.Disabled(func() bool { d.navigationChanged.Get(); return d.getVisibleConversationOpening() != nil }).OnClick(d.openWorkLocation)
 }
 
 // settingsButton 绘制设置入口并切换设置页。

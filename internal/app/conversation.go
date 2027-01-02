@@ -1781,6 +1781,10 @@ func (d *Desktop) getWorkLocationExecutor() (executorID, directory string) {
 // workLocationButton 绘制工作位置按钮：显示项目名或末级目录名，点击打开工作位置设置。
 func (d *Desktop) workLocationButton(tab *sessionTab, narrow func() bool) {
 	// 1. 同步目录按钮的图标、文字和悬停说明。
+	server := tab.workspace.server
+	if tab.workspace.record.ID == "" {
+		server = d.serverConnection
+	}
 	readLocation := func() {
 		d.sidebarChanged.Get()
 		d.dialogsChanged.Get()
@@ -1788,12 +1792,12 @@ func (d *Desktop) workLocationButton(tab *sessionTab, narrow func() bool) {
 	}
 	button := kit.ComposerChoiceButton(func() *ui.SVG {
 		readLocation()
-		_, _, icon := d.getWorkLocationDisplay(tab.workspace.record)
+		_, _, icon := d.getWorkLocationDisplay(server, tab.workspace.record)
 		return icon
 	}, d.t("workspace"), func() string {
 		readLocation()
-		label, _, _ := d.getWorkLocationDisplay(tab.workspace.record)
-		return label
+		label, _, _ := d.getWorkLocationDisplay(server, tab.workspace.record)
+		return cmp.Or(label, d.t("workspace.chooseFolder"))
 	}, func() string { return "" })
 	open := &d.newWorkLocationOpen
 	kit.TooltipWith(button, kit.TooltipOpt{Suppressed: open.Get, DynamicText: func() string {

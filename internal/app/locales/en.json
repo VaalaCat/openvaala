@@ -632,6 +632,7 @@
   "thinking.enabled": "Thinking enabled",
   "title": "Title",
   "title.font": "Title font",
+  "title.required": "Title cannot be empty",
   "toggle.sidebar": "Toggle sidebar",
   "tool.result": "Tool result",
   "tool.result.truncated": "Tool result truncated",

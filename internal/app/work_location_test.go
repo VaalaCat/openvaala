@@ -602,9 +602,6 @@ func TestWorkLocationSave(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if save, ok := tt.AccessByRole(ui.RoleButton, "Save"); !ok || !save.Disabled {
-				t.Fatal("unchanged draft has enabled save")
-			}
 			click("Executor")
 			click("sandbox")
 			if check, ok := tt.AccessByRole(ui.RoleCheckBox, "sandbox"); !ok || !check.Checked {
@@ -797,7 +794,7 @@ func TestWorkLocationSaveFailureDestination(t *testing.T) {
 			d.window = w
 			c := &workLocationSettingsClient{save: make(chan defs.ExecutorSettings, 1), release: make(chan struct{}), fail: true}
 			d.client = c
-			d.saveWorkLocation()
+			d.saveConversationSettings()
 			waitBrowserValue(t, c.save)
 			switch name {
 			case "closed":
@@ -846,7 +843,7 @@ func TestWorkLocationRetainsAllDirectories(t *testing.T) {
 			d.window = w
 			c := &workLocationSettingsClient{save: make(chan defs.ExecutorSettings, 1), release: make(chan struct{}), fail: true}
 			d.client = c
-			d.saveWorkLocation()
+			d.saveConversationSettings()
 			got := waitBrowserValue(t, c.save)
 			close(c.release)
 			d.tasks.Wait()
@@ -856,4 +853,95 @@ func TestWorkLocationRetainsAllDirectories(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestConversationSettingsSave 检查对话设置的提交顺序、原位校验和部分成功后的重试。
+func TestConversationSettingsSave(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, tc := range []struct {
+		name, title                             string
+		changeLocation, failTitle, failLocation bool
+		want                                    []string
+		inline                                  string
+	}{
+		{"unchanged", "Original", false, false, false, nil, ""},
+		{"title only", "  Renamed  ", false, false, false, []string{"title:Renamed"}, ""},
+		{"location only", "Original", true, false, false, []string{"location:/edited"}, ""},
+		{"both", "Renamed", true, false, false, []string{"title:Renamed", "location:/edited"}, ""},
+		{"blank title", "  ", true, false, false, nil, "Title cannot be empty"},
+		{"title failure", "Renamed", true, true, false, []string{"title:Renamed"}, "title rejected"},
+		{"location failure and retry", "Renamed", true, false, true, []string{"title:Renamed", "location:/edited"}, "location rejected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newWorkLocationTestDesktop()
+			d.preferences.Language = "en"
+			d.workspace.record.Title = "Original"
+			d.openWorkLocation()
+			w := &testUpdateWindow{updates: make(chan func(), 16)}
+			client := &conversationSettingsTestClient{failTitle: tc.failTitle, failLocation: tc.failLocation, title: "Original"}
+			d.window, d.client = w, client
+			d.skillCatalogs[skillCatalogKey{ConversationID: d.workspace.record.ID, IncludeDisabled: true}] = &skillCatalog{}
+			view := ui.NewTester(func() { d.applyAppearance(); d.workLocationDialog() }, 820, 720)
+			defer view.Close()
+			d.locationTitle.Set(tc.title)
+			if tc.changeLocation {
+				d.locationDirectories["local"] = "/edited"
+			}
+			if err := view.Click("Save"); err != nil {
+				t.Fatal(err)
+			}
+			d.tasks.Wait()
+			w.dispatch()
+			view.Frame()
+			if !slices.Equal(client.calls, tc.want) {
+				t.Fatalf("writes %v, want %v", client.calls, tc.want)
+			}
+			if tc.inline == "" {
+				if d.locationOpen.Peek() {
+					t.Fatal("settings remained open")
+				}
+				return
+			}
+			if !d.locationOpen.Peek() || !view.HasText(tc.inline) || len(d.pendingToasts) != 0 || d.locationTitle.Peek() != tc.title || d.locationDirectories["local"] != "/edited" {
+				t.Fatalf("failed save lost its draft or did not display inline: %v", view.Texts())
+			}
+			if tc.failLocation {
+				client.failLocation = false
+				if err := view.Click("Save"); err != nil {
+					t.Fatal(err)
+				}
+				d.tasks.Wait()
+				w.dispatch()
+				view.Frame()
+				want := append(slices.Clone(tc.want), "location:/edited")
+				if !slices.Equal(client.calls, want) || d.locationOpen.Peek() {
+					t.Fatalf("retry wrote %v, want %v", client.calls, want)
+				}
+			}
+		})
+	}
+}
+
+type conversationSettingsTestClient struct {
+	projectRefreshClient
+	calls                   []string
+	title                   string
+	failTitle, failLocation bool
+}
+
+func (c *conversationSettingsTestClient) SetConversationTitle(_ context.Context, _ defs.ConversationID, title string) error {
+	c.calls = append(c.calls, "title:"+title)
+	if c.failTitle {
+		return fmt.Errorf("title rejected")
+	}
+	c.title = title
+	return nil
+}
+
+func (c *conversationSettingsTestClient) SetConversationExecutorSettings(_ context.Context, id defs.ConversationID, settings defs.ExecutorSettings) (defs.Conversation, error) {
+	c.calls = append(c.calls, "location:"+settings.WorkspaceDirectories["local"])
+	if c.failLocation {
+		return defs.Conversation{}, fmt.Errorf("location rejected")
+	}
+	return defs.Conversation{ID: id, Title: c.title, RootSessionID: "root", ExecutorSettings: settings}, nil
 }

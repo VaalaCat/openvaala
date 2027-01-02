@@ -3,6 +3,7 @@ package app
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"github.com/VaalaCat/mygo-kit"
 	"github.com/VaalaCat/mygo/ui"
@@ -164,12 +165,16 @@ func (d *Desktop) workLocationChoices() []kit.SelectOption {
 	return choices
 }
 
+var errConversationTitleRequired = errors.New("conversation title required")
+
 // openWorkLocation 复制对话设置到弹层草稿，并读取 MCP 连接。
 func (d *Desktop) openWorkLocation() {
 	d.locationRequest++
 	d.locationPage.Set("")
 	d.locationError = nil
 	d.locationSaving = false
+	d.locationInitialTitle = conversationTitle(d.workspace.record)
+	d.locationTitle.Set(d.locationInitialTitle)
 	d.locationDefault, _ = getWorkLocation(d.workspace.record)
 	d.locationDirectories = maps.Clone(d.workspace.record.ExecutorSettings.WorkspaceDirectories)
 	if d.locationDirectories == nil {
@@ -258,8 +263,8 @@ func (d *Desktop) workLocationLayer(open *ui.Signal[bool], anchor ui.Element, cr
 				kit.SettingLayerAction(kit.NavAction{Label: d.t("save"), Disabled: func() bool {
 					d.dialogsChanged.Get()
 					d.connectionChanged.Get()
-					return !d.isWorkLocationDirty() || d.locationSaving || d.client == nil || d.clientStopped
-				}, OnClick: d.saveWorkLocation})
+					return d.locationSaving || d.client == nil || d.clientStopped
+				}, OnClick: d.saveConversationSettings})
 			}
 		})
 	}}
@@ -316,6 +321,18 @@ func (d *Desktop) workLocationTab(creating bool, executor, directory func() stri
 		if creating {
 			d.newAgentField(tab)
 		} else {
+			kit.FormRow(kit.FormRowOpt{Title: d.t("title"), Text: &d.locationTitle, Disabled: saving, LiveError: func() string {
+				d.dialogsChanged.Get()
+				if d.locationError == errConversationTitleRequired {
+					return d.t("title.required")
+				}
+				return ""
+			}, Input: kit.InputOpt{OnSubmit: d.saveConversationSettings}}).OnChange(func() {
+				if d.locationError == errConversationTitleRequired && strings.TrimSpace(d.locationTitle.Peek()) != "" {
+					d.locationError = nil
+					d.dialogsChanged.Notify()
+				}
+			})
 			agent := tab.getSessionInfo().Session.AgentName
 			kit.FormRow(kit.FormRowOpt{Title: d.t("agent"), Trailing: func() { kit.SettingValue(agent) }})
 		}
@@ -399,7 +416,7 @@ func (d *Desktop) workLocationTab(creating bool, executor, directory func() stri
 	})
 	ui.DynamicOn(func() string {
 		d.dialogsChanged.Get()
-		if d.locationError != nil {
+		if d.locationError != nil && d.locationError != errConversationTitleRequired {
 			return d.getErrorText(d.locationError)
 		}
 		return ""
@@ -664,40 +681,59 @@ func (d *Desktop) isWorkLocationDirty() bool {
 	return false
 }
 
-// saveWorkLocation 提交默认 Executor、已确认的地址和可用范围；失败不关闭弹层。
-func (d *Desktop) saveWorkLocation() {
-	if !d.locationOpen.Peek() || d.client == nil || d.clientStopped || d.locationSaving || !d.isWorkLocationDirty() {
+// saveConversationSettings 保存对话标题和工作位置，失败时保留未保存的改动。
+func (d *Desktop) saveConversationSettings() {
+	// 1. 校验标题，关闭没有改动的设置面板。
+	if !d.locationOpen.Peek() || d.locationSaving {
 		return
 	}
+	title := strings.TrimSpace(d.locationTitle.Peek())
+	if title == "" {
+		d.locationError = errConversationTitleRequired
+		d.dialogsChanged.Notify()
+		return
+	}
+	titleChanged := title != strings.TrimSpace(d.locationInitialTitle)
+	locationChanged := d.isWorkLocationDirty()
+	if !titleChanged && !locationChanged {
+		d.locationOpen.Set(false)
+		return
+	}
+	if d.client == nil || d.clientStopped {
+		return
+	}
+	// 2. 收集本次保存的工作目录和可用执行器。
 	workspace := d.workspace
 	saved := workspace.record.ExecutorSettings
 	settings := defs.ExecutorSettings{DefaultExecutorID: d.locationDefault, WorkspaceDirectories: maps.Clone(d.locationDirectories)}
-	visible := map[string]bool{}
-	for _, executor := range d.getSelectableExecutors() {
-		visible[executor.ID] = true
-	}
-	all := true
-	known := map[string]bool{}
-	for _, executor := range d.executors {
-		id := executor.ID
-		known[id] = true
-		available := saved.IsExecutorAvailable(id)
-		if visible[id] {
-			available = d.isWorkExecutorAvailable(id)
+	if locationChanged {
+		visible := map[string]bool{}
+		for _, executor := range d.getSelectableExecutors() {
+			visible[executor.ID] = true
 		}
-		if available {
-			settings.ExecutorIDs = append(settings.ExecutorIDs, id)
-		} else {
-			all = false
+		all := true
+		known := map[string]bool{}
+		for _, executor := range d.executors {
+			id := executor.ID
+			known[id] = true
+			available := saved.IsExecutorAvailable(id)
+			if visible[id] {
+				available = d.isWorkExecutorAvailable(id)
+			}
+			if available {
+				settings.ExecutorIDs = append(settings.ExecutorIDs, id)
+			} else {
+				all = false
+			}
 		}
-	}
-	for _, id := range saved.ExecutorIDs {
-		if !known[id] {
-			settings.ExecutorIDs = append(settings.ExecutorIDs, id)
+		for _, id := range saved.ExecutorIDs {
+			if !known[id] {
+				settings.ExecutorIDs = append(settings.ExecutorIDs, id)
+			}
 		}
-	}
-	if all {
-		settings.ExecutorIDs = nil
+		if all {
+			settings.ExecutorIDs = nil
+		}
 	}
 	oldLocation := getSidebarWorkLocation(workspace.record)
 	server, client, id := d.serverConnection, d.client, workspace.record.ID
@@ -706,10 +742,28 @@ func (d *Desktop) saveWorkLocation() {
 	d.locationSaving, d.locationError = true, nil
 	d.dialogsChanged.Notify()
 	d.tasks.Go(func() {
-		result, err := client.SetConversationExecutorSettings(ctx, id, settings)
+		// 3. 先写标题，再保存工作位置。
+		var result defs.Conversation
+		var err error
+		if titleChanged {
+			err = client.SetConversationTitle(ctx, id, title)
+		}
+		titleSaved := titleChanged && err == nil
+		if err == nil && locationChanged {
+			result, err = client.SetConversationExecutorSettings(ctx, id, settings)
+		}
+		// 4. 将保存结果应用到仍在显示的对话和草稿。
 		d.window.Update(func() {
 			sameWorkspace := d.isForegroundServerRequest(server, foreground) && workspace == d.workspace
 			sameDraft := sameWorkspace && request == d.locationRequest
+			if titleSaved {
+				if sameDraft {
+					d.locationInitialTitle = title
+				}
+				if err != nil || !locationChanged {
+					d.refreshSidebarServer(server, oldLocation)
+				}
+			}
 			if err != nil {
 				if d.closed {
 					return
@@ -725,21 +779,29 @@ func (d *Desktop) saveWorkLocation() {
 				}
 				return
 			}
-			d.refreshSidebarServer(server, oldLocation, getSidebarWorkLocation(result))
+			if locationChanged {
+				d.refreshSidebarServer(server, oldLocation, getSidebarWorkLocation(result))
+				if sameWorkspace {
+					workspace.record = result
+					maps.DeleteFunc(d.skillCatalogs, func(key skillCatalogKey, _ *skillCatalog) bool { return key.ConversationID == id })
+				}
+			}
 			if !sameWorkspace {
 				return
 			}
 			defer d.dialogsChanged.Notify()
-			workspace.record = result
 			if !sameDraft {
 				return
 			}
 			d.locationSaving = false
-			maps.DeleteFunc(d.skillCatalogs, func(key skillCatalogKey, _ *skillCatalog) bool { return key.ConversationID == id })
 			if d.locationOpen.Peek() {
 				d.locationOpen.Set(false)
 			}
-			d.showSuccess(d.t("workspace.saved"), "")
+			if locationChanged {
+				d.showSuccess(d.t("workspace.saved"), "")
+			} else {
+				d.showSuccess(d.t("conversation.renamed"), title)
+			}
 		})
 	})
 }

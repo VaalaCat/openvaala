@@ -10,7 +10,7 @@ import (
 )
 
 // touchWorkspaceHeader 顶栏只保留导航、当前阅读位置与工作区入口。
-func (d *Desktop) touchWorkspaceHeader(host string, tabsOpen, settingsOpen, serversOpen *ui.Signal[bool]) {
+func (d *Desktop) touchWorkspaceHeader(location conversationLocationHeader, tabsOpen, settingsOpen, serversOpen *ui.Signal[bool]) {
 	// 1. 导航操作之后追加服务器入口，设置页和对话页共用该操作。
 	appendServerStatus := func(opt *kit.NavBarOpt) {
 		if d.serverConnection.isDisconnected() {
@@ -64,7 +64,7 @@ func (d *Desktop) touchWorkspaceHeader(host string, tabsOpen, settingsOpen, serv
 		return count
 	}
 
-	opt := kit.NavBarOpt{Title: title, Subtitle: host, Leading: &kit.IconAction{Icon: sidebarIcon, Label: d.t("toggle.sidebar"), OnClick: ws.ToggleSidebar}, Trailing: []kit.IconAction{{Count: countTabs, Size: kit.IconButtonNav, Label: d.t("mobile.tabs"), OnClick: func() { tabsOpen.Set(true) }}, {Icon: kit.IconEllipsis, Label: d.t("toggle.right.dock"), OnClick: func() { ws.ToggleDock(&ws.Right) }}}}
+	opt := kit.NavBarOpt{Title: title, Subtitle: location.project, SubtitleBadge: location.location, SubtitleIcon: location.icon, Leading: &kit.IconAction{Icon: sidebarIcon, Label: d.t("toggle.sidebar"), OnClick: ws.ToggleSidebar}, Trailing: []kit.IconAction{{Count: countTabs, Size: kit.IconButtonNav, Label: d.t("mobile.tabs"), OnClick: func() { tabsOpen.Set(true) }}, {Icon: kit.IconEllipsis, Label: d.t("toggle.right.dock"), OnClick: func() { ws.ToggleDock(&ws.Right) }}}}
 	appendServerStatus(&opt)
 	if opening == nil {
 		switch tab := w.selectedPane.getSelectedTab().(type) {
@@ -74,6 +74,9 @@ func (d *Desktop) touchWorkspaceHeader(host string, tabsOpen, settingsOpen, serv
 		case *remoteDesktopTab:
 			d.remoteDesktopToolbar(tab, true, &opt)
 			return
+		}
+		if w.record.ID != "" {
+			opt.OnTitleClick = d.openWorkLocation
 		}
 	}
 	kit.NavBar(opt)

@@ -1585,7 +1585,7 @@ func TestCompactBrowserMenu(t *testing.T) {
 			tt := ui.NewTester(func() {
 				d.applyAppearance()
 				if touch {
-					d.touchWorkspaceHeader("", ui.NewSignal(false), ui.NewSignal(false), ui.NewSignal(false))
+					d.touchWorkspaceHeader(conversationLocationHeader{}, ui.NewSignal(false), ui.NewSignal(false), ui.NewSignal(false))
 				} else {
 					ui.Row().Style(s.Width(390)).Children(func() { d.browserToolbar(d.workspace.selectedPane, tab) })
 				}

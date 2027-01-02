@@ -78,6 +78,14 @@ type desktopPane struct {
 
 type desktopTab interface{ isDesktopTab() }
 
+// ---- Desktop 对话顶栏展示 ----
+
+// conversationLocationHeader 是已有对话的项目和工作位置展示内容。
+type conversationLocationHeader struct {
+	project, location string
+	icon              *ui.SVG
+}
+
 // ---- Session 阅读状态 ----
 
 // messageReadingPosition 保存离开对话时的可见行和滚动位置。
