@@ -753,7 +753,7 @@ func paneToolbar(browser bool, content func()) ui.Element {
 // paneCrumbButton 绘制可导航或编辑的面包屑热区。
 func paneCrumbButton(title string) ui.Element {
 	t := kit.GetTheme()
-	button := ui.ButtonBase().Label(title).Style(s.Shrink(1), s.MinWidth(0), s.Height(t.Metrics.ControlHeight), s.Padding(0, t.ControlInset()), s.Gap(t.Space(1)), s.Align(s.Center))
+	button := ui.ButtonBase().Label(title).Style(s.Shrink(1), s.MinWidth(0), s.Height(t.Metrics.ControlHeight), s.Padding(0, t.ControlInset()), s.Gap(t.Space(1)), s.Align(s.Center), s.Justify(s.Start))
 	kit.StyleControlFocus(button)
 	button.Style(s.Pressed(s.Background(t.Colors.ActiveOverlay)), s.Hover(s.Background(t.Colors.HoverOverlay)))
 	return button

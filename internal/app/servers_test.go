@@ -372,10 +372,8 @@ func TestServerMenuWorldRoute(t *testing.T) {
 					if !tester.HasText(step.route) || tester.HasText(step.absent) {
 						t.Fatalf("server menu tooltip = %q, want %q without %q", tester.Texts(), step.route, step.absent)
 					}
-					tester.MoveTo(ui.Point{X: 400, Y: 300})
-					tester.Key(0, ui.KeyEscape)
-					// 关闭菜单后焦点还在原触发器；下一次悬停前让焦点离开它。
-					tester.Key(0, ui.KeyTab)
+					// 在菜单外点击关闭，下一次悬停从菜单触发器外进入。
+					tester.ClickAt(ui.Point{X: 400, Y: 300})
 				})
 			}
 		})

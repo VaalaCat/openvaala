@@ -8,6 +8,8 @@ import (
 	"image/color"
 	"image/png"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -742,9 +744,15 @@ func TestRemoteDesktopInput(t *testing.T) {
 				reps = append(reps, transfer.Bytes(transfer.PNG, nil))
 			}
 			if tc.file {
-				reps = append(reps, transfer.Bytes(transfer.FileList, []byte("file:///missing-test-file.pdf")))
-			}
-			if len(reps) > 0 {
+				file := filepath.Join(t.TempDir(), "document.txt")
+				require.NoError(t, os.WriteFile(file, []byte("not an image"), 0600))
+				data, err := transfer.FileData(file)
+				require.NoError(t, err)
+				tab.clipboard.SetData(data)
+				files, err := tab.clipboard.Data(transfer.FileList).Files()
+				require.NoError(t, err)
+				require.Equal(t, []string{file}, files)
+			} else if len(reps) > 0 {
 				tab.clipboard.SetData(transfer.New(transfer.NewItem(reps...)))
 			}
 			if tc.readOnly {

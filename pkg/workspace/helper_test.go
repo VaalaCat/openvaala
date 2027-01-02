@@ -3,6 +3,7 @@ package workspace_test
 import (
 	"path"
 	"testing"
+	"time"
 
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/workspace"
@@ -94,5 +95,39 @@ func TestWindowsPaths(t *testing.T) {
 		{`\a`, false}, {`C:`, false}, {`..\a`, false}, {`a/../c:`, false}, {`conin$`, false}, {`dollar$`, true},
 	} {
 		require.Equal(t, tc.want, workspace.IsLocalWindowsPath(tc.input), "%q", tc.input)
+	}
+}
+
+// processExit 是一次 Process.Wait 的结果。
+type processExit struct {
+	code int
+	err  error
+}
+
+// waitInBackground 后台等待命令结束并交回退出结果。
+func waitInBackground(process workspace.Process) <-chan processExit {
+	// 1. 启动 Wait，将退出码和错误写入缓冲通道。
+	exited := make(chan processExit, 1)
+	go func() {
+		code, err := process.Wait()
+		exited <- processExit{
+			code: code,
+			err:  err,
+		}
+	}()
+	return exited
+}
+
+// waitProcess 等待测试命令退出。
+func waitProcess(t *testing.T, process workspace.Process) (int, error) {
+	// 1. 最多等待后台退出结果五秒，超时后调用 Terminate 并结束测试。
+	t.Helper()
+	select {
+	case exit := <-waitInBackground(process):
+		return exit.code, exit.err
+	case <-time.After(5 * time.Second):
+		_ = process.Terminate()
+		t.Fatal("process did not finish")
+		return 0, nil
 	}
 }

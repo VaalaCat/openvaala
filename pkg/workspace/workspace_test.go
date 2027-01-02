@@ -908,40 +908,6 @@ func runProcess(t *testing.T, f *workspaceFixture, request *workspace.ProcessReq
 	return waitProcess(t, process)
 }
 
-// processExit 是一次 Process.Wait 的结果。
-type processExit struct {
-	code int
-	err  error
-}
-
-// waitInBackground 后台等待命令结束并交回退出结果。
-func waitInBackground(process workspace.Process) <-chan processExit {
-	// 1. 启动 Wait，将退出码和错误写入缓冲通道。
-	exited := make(chan processExit, 1)
-	go func() {
-		code, err := process.Wait()
-		exited <- processExit{
-			code: code,
-			err:  err,
-		}
-	}()
-	return exited
-}
-
-// waitProcess 等待测试命令退出。
-func waitProcess(t *testing.T, process workspace.Process) (int, error) {
-	// 1. 最多等待后台退出结果五秒，超时后调用 Terminate 并结束测试。
-	t.Helper()
-	select {
-	case exit := <-waitInBackground(process):
-		return exit.code, exit.err
-	case <-time.After(5 * time.Second):
-		_ = process.Terminate()
-		t.Fatal("process did not finish")
-		return 0, nil
-	}
-}
-
 // writeTerminalInput 写入测试命令的终端并等待结果。
 func writeTerminalInput(t *testing.T, process workspace.Process, data []byte) (int, error) {
 	// 1. 后台写入字节，最多等待五秒取得字节数及错误，超时则结束测试。
