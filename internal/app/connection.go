@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -741,6 +740,7 @@ func (d *Desktop) handleConversationEvent(server *serverConnection, event runtim
 			defer page.signalSessionInfo(page.getSessionInfo())
 			defer page.optionsChanged.Notify()
 		}
+		previousLocation := reading.workspace.record.ExecutorSettings.GetConversationWorkLocation()
 		reading.workspace.record = event.Conversation
 		reading.workspace.sessionInfos = event.SessionInfos
 		defer reading.workspace.sessionInfosChanged.Notify()
@@ -751,7 +751,13 @@ func (d *Desktop) handleConversationEvent(server *serverConnection, event runtim
 		if server == d.serverConnection {
 			completionKey := skillCatalogKey{ConversationID: event.ConversationID}
 			reloadCompletion := reading.workspace == d.workspace && d.skillCatalogs[completionKey] != nil
-			maps.DeleteFunc(d.skillCatalogs, func(key skillCatalogKey, _ *skillCatalog) bool { return key.ConversationID == event.ConversationID })
+			managementKey := skillCatalogKey{ConversationID: event.ConversationID, IncludeDisabled: true}
+			management := d.skillCatalogs[managementKey]
+			delete(d.skillCatalogs, completionKey)
+			delete(d.skillCatalogs, managementKey)
+			if management != nil && reading.workspace == d.workspace && previousLocation == event.Conversation.ExecutorSettings.GetConversationWorkLocation() {
+				d.refreshSkillCatalog(managementKey, management.Skills)
+			}
 			if reloadCompletion {
 				d.loadSkillCatalog(completionKey)
 			}

@@ -988,7 +988,13 @@ func (d *Desktop) loadSkillCatalog(key skillCatalogKey) *skillCatalog {
 	if catalog := d.skillCatalogs[key]; catalog != nil {
 		return catalog
 	}
-	catalog := &skillCatalog{Loading: true}
+	return d.refreshSkillCatalog(key, nil)
+}
+
+// refreshSkillCatalog 请求新目录，等待期间保留同一来源已经显示的管理列表。
+func (d *Desktop) refreshSkillCatalog(key skillCatalogKey, previous []skill.SkillInfo) *skillCatalog {
+	// 1. 保存这次请求和等待期间可见的行。
+	catalog := &skillCatalog{Skills: previous, Loading: true}
 	if d.client == nil {
 		return catalog
 	}
@@ -1009,7 +1015,10 @@ func (d *Desktop) loadSkillCatalog(key skillCatalogKey) *skillCatalog {
 			if d.closed || d.skillCatalogs[key] != catalog {
 				return
 			}
-			catalog.Skills, catalog.Err, catalog.Loading = skills, err, false
+			if err == nil {
+				catalog.Skills = skills
+			}
+			catalog.Err, catalog.Loading = err, false
 		})
 	})
 	return catalog

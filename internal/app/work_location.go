@@ -13,6 +13,7 @@ import (
 	"github.com/VaalaCat/openvaala/pkg/defs"
 	"github.com/VaalaCat/openvaala/pkg/mcpclient"
 	"github.com/VaalaCat/openvaala/pkg/runtime"
+	"github.com/VaalaCat/openvaala/pkg/skill"
 	"github.com/VaalaCat/openvaala/pkg/storage"
 	"maps"
 	"path"
@@ -300,12 +301,7 @@ func (d *Desktop) workLocationLayer(open *ui.Signal[bool], anchor ui.Element, cr
 			case "mcp":
 				ui.Dynamic(func() { d.dialogsChanged.Get(); d.mcpTab() })
 			case "skill":
-				ui.Dynamic(func() {
-					d.settingsChanged.Get()
-					d.dialogsChanged.Get()
-					d.workspace.getRootSessionTab().optionsChanged.Get()
-					d.conversationSkillsTab()
-				})
+				d.conversationSkillsTab()
 			default:
 				d.workLocationTab(creating, executor, directory, page.Set)
 			}
@@ -638,21 +634,78 @@ func (d *Desktop) mcpTab() {
 
 // conversationSkillsTab 绘制对话的 Skill 列表和即时生效的全局开关。
 func (d *Desktop) conversationSkillsTab() {
-	key := skillCatalogKey{ConversationID: d.workspace.record.ID, IncludeDisabled: true}
-	catalog := d.loadSkillCatalog(key)
+	workspace, request := d.workspace, d.locationRequest
+	key := skillCatalogKey{ConversationID: workspace.record.ID, IncludeDisabled: true}
+	getCatalog := func() *skillCatalog {
+		d.dialogsChanged.Get()
+		d.settingsChanged.Get()
+		workspace.getRootSessionTab().optionsChanged.Get()
+		return d.loadSkillCatalog(key)
+	}
 	kit.SettingSection(kit.SettingSectionOpt{Footer: d.t("skill.toggle.global")}, func() {
-		switch {
-		case catalog.Err != nil:
-			kit.FormRow(kit.FormRowOpt{Title: d.t("retry"), Error: d.getErrorText(catalog.Err), Action: func() { delete(d.skillCatalogs, key); d.dialogsChanged.Notify() }})
-		case catalog.Loading:
-			kit.FormRow(kit.FormRowOpt{Body: func() { kit.InlineHint("", true) }})
-		case len(catalog.Skills) == 0:
-			kit.FormRow(kit.FormRowOpt{Title: d.t("no.skills.available")})
+		// 1. 单独显示查询反馈；刷新时保留已经加载的行。
+		type skillListStatus struct {
+			loading, empty bool
+			error          string
 		}
-		for _, info := range catalog.Skills {
-			enabled := ui.NewSignal(!info.Disabled)
-			kit.FormRow(kit.FormRowOpt{Title: info.Name, Description: info.Description, Switch: enabled, SwitchLabel: fmt.Sprintf(d.t("skill.enable"), info.Name), Disabled: func() bool { return d.client == nil || d.serverConnection.skillSaving }}).OnChange(func() { d.setSkillDisabled(info, !enabled.Peek()) })
-		}
+		ui.DynamicOn(func() skillListStatus {
+			catalog := getCatalog()
+			var message string
+			if catalog.Err != nil {
+				message = d.getErrorText(catalog.Err)
+			}
+			empty := len(catalog.Skills) == 0
+			return skillListStatus{loading: empty && catalog.Loading, empty: empty && !catalog.Loading, error: message}
+		}, func(status skillListStatus) {
+			switch {
+			case status.error != "":
+				kit.FormRow(kit.FormRowOpt{Title: d.t("retry"), Error: status.error, Action: func() { d.refreshSkillCatalog(key, getCatalog().Skills); d.dialogsChanged.Notify() }})
+			case status.loading:
+				kit.FormRow(kit.FormRowOpt{Body: func() { kit.InlineHint("", true) }})
+			case status.empty:
+				kit.FormRow(kit.FormRowOpt{Title: d.t("no.skills.available")})
+			}
+		})
+		// 2. 目录来源不变时，仅在行内容变化后重建列表，开关单独更新。
+		ui.DynamicOnFunc(func() []skill.SkillInfo { return getCatalog().Skills }, func(skills []skill.SkillInfo) {
+			rowsMounted := true
+			ui.OnCleanup(func() { rowsMounted = false })
+			for i, info := range skills {
+				enabled, saveError := ui.NewSignal(!info.Disabled), ui.NewSignal("")
+				readEnabled := func() bool {
+					current := getCatalog().Skills
+					if i < len(current) && current[i].Name == info.Name {
+						return !current[i].Disabled
+					}
+					return !info.Disabled
+				}
+				ui.Watch(readEnabled, func(value, _ bool) { enabled.Set(value) })
+				kit.FormRow(kit.FormRowOpt{Title: info.Name, Description: info.Description, Switch: enabled, SwitchLabel: fmt.Sprintf(d.t("skill.enable"), info.Name), Disabled: func() bool {
+					d.settingsChanged.Get()
+					return d.client == nil || d.serverConnection.skillSaving
+				}}).OnChange(func() {
+					saveError.Set("")
+					d.setSkillDisabled(info, !enabled.Peek(), func(err error) {
+						if !rowsMounted || d.workspace != workspace || d.locationRequest != request || !d.locationOpen.Peek() || d.locationPage.Peek() != "skill" {
+							d.showFailure(err)
+							return
+						}
+						enabled.Set(readEnabled())
+						saveError.Set(d.getErrorText(err))
+					})
+				})
+				ui.DynamicOn(saveError.Get, func(message string) {
+					if message != "" {
+						kit.FormRow(kit.FormRowOpt{Error: message})
+					}
+				})
+			}
+		}, func(a, b []skill.SkillInfo) bool {
+			return slices.EqualFunc(a, b, func(a, b skill.SkillInfo) bool {
+				a.Disabled, b.Disabled = false, false
+				return a == b
+			})
+		})
 	})
 }
 

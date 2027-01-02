@@ -945,3 +945,207 @@ func (c *conversationSettingsTestClient) SetConversationExecutorSettings(_ conte
 	}
 	return defs.Conversation{ID: id, Title: c.title, RootSessionID: "root", ExecutorSettings: settings}, nil
 }
+
+// TestConversationSkillToggleKeepsScroll 检查保存与订阅重同步期间的列表位置和失败反馈。
+func TestConversationSkillToggleKeepsScroll(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, viewport := range []struct {
+		name  string
+		width float32
+		touch bool
+	}{{"phone", 390, true}, {"desktop", 1280, false}} {
+		for _, mode := range []string{"success", "inline error", "closed panel", "other conversation"} {
+			t.Run(viewport.name+"/"+mode, func(t *testing.T) {
+				d := newWorkLocationTestDesktop()
+				d.mobilePlatform = &viewport.touch
+				d.openWorkLocation()
+				d.locationPage.Set("skill")
+				win := &testUpdateWindow{updates: make(chan func(), 16)}
+				d.window = win
+				const target = "skill-16"
+				writes := make(chan runtimeprotocol.SetSkillDisabledParams, 1)
+				releaseSave := make(chan struct{})
+				refreshStarted, releaseRefresh := make(chan struct{}, 1), make(chan struct{})
+				var syncing bool
+				d.client = &skillSettingsTestClient{
+					listSkills: func(req runtimeclient.GetSkillsRequest) []skill.SkillInfo {
+						if syncing && req.IncludeDisabled {
+							refreshStarted <- struct{}{}
+							<-releaseRefresh
+						}
+						skills := make([]skill.SkillInfo, 40)
+						for i := range skills {
+							skills[i] = skill.SkillInfo{Name: fmt.Sprintf("skill-%02d", i), Description: "A sample skill", Disabled: i == 16 && syncing}
+						}
+						return skills
+					},
+					saveSkill: func(req runtimeprotocol.SetSkillDisabledParams) (runtime.SetDefinitionsResult, error) {
+						writes <- req
+						<-releaseSave
+						if mode != "success" {
+							return runtime.SetDefinitionsResult{}, fmt.Errorf("skill save rejected")
+						}
+						return runtime.SetDefinitionsResult{}, nil
+					},
+				}
+				tt := ui.NewTester(func() { d.applyAppearance(); d.workLocationDialog() }, viewport.width, 820)
+				defer tt.Close()
+				flush := func() { d.tasks.Wait(); win.dispatch(); tt.Frame() }
+				flush()
+				tt.Advance(time.Second) // 推进测试时钟，完成弹层动画。
+				initial, ok := tt.Find("skill-00")
+				if !ok {
+					t.Fatal(tt.Texts())
+				}
+				label := fmt.Sprintf(d.t("skill.enable"), target)
+				if err := tt.ScrollIntoView(label); err != nil {
+					t.Fatal(err)
+				}
+				offset := func() float32 {
+					if row, found := tt.Find("skill-00"); found {
+						return initial.Y - row.Y
+					}
+					return -1
+				}
+				before := offset()
+				if before < 200 {
+					t.Fatalf("did not scroll: %v", before)
+				}
+				if err := tt.Click(label); err != nil {
+					t.Fatal(err)
+				}
+				clicked := offset()
+				req := waitBrowserValue(t, writes)
+				if req.Name != target || !req.Disabled {
+					t.Errorf("wrong request %+v", req)
+				}
+				switch mode {
+				case "closed panel":
+					d.locationOpen.Set(false)
+				case "other conversation":
+					other := newDesktopConversation(readingTarget{server: d.serverConnection, ConversationID: "other"}, defs.Conversation{})
+					d.displayConversation(other, d.serverConnection)
+				}
+				close(releaseSave)
+				flush()
+				if mode == "success" {
+					saved := offset()
+					d.tasks.Wait()
+					syncing = true
+					d.handleClientEvent(d.serverConnection, &runtimeclient.ConversationSynced{ConversationID: d.workspace.record.ID, Conversation: d.workspace.record, SessionInfos: d.workspace.sessionInfos})
+					tt.Frame()
+					waitBrowserValue(t, refreshStarted)
+					duringRefresh := offset()
+					close(releaseRefresh)
+					flush()
+					after := offset()
+					t.Logf("offset before=%v clicked=%v saved=%v refreshing=%v reloaded=%v", before, clicked, saved, duringRefresh, after)
+					if before != clicked || before != saved || before != duringRefresh || before != after {
+						t.Error("Skill list moved during update")
+					}
+					sw, ok := tt.AccessByRole(ui.RoleSwitch, label)
+					if !ok || sw.Checked {
+						t.Error("switch did not reflect refreshed server state")
+					}
+					return
+				}
+				if mode == "inline error" {
+					sw, ok := tt.AccessByRole(ui.RoleSwitch, label)
+					if offset() != before || !ok || !sw.Checked || !tt.HasText("skill save rejected") || len(d.pendingToasts) != 0 {
+						t.Errorf("want rollback and inline error only; offset=%v, toasts=%v", offset(), d.pendingToasts)
+					}
+				} else if tt.HasText("skill save rejected") || len(d.pendingToasts) != 1 || d.pendingToasts[0].Description != "skill save rejected" {
+					t.Errorf("want exactly one error toast after leaving; toasts=%v", d.pendingToasts)
+				}
+			})
+		}
+	}
+}
+
+// TestConversationSkillToggleReopen 检查刷新等待和失败时重新打开面板仍显示已保存的开关。
+func TestConversationSkillToggleReopen(t *testing.T) {
+	ui.TakeTurn(t)
+	for _, viewport := range []struct {
+		name  string
+		width float32
+		touch bool
+	}{{"phone", 390, true}, {"desktop", 1280, false}} {
+		for _, fail := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/refresh_fail=%t", viewport.name, fail), func(t *testing.T) {
+				d := newWorkLocationTestDesktop()
+				d.mobilePlatform = &viewport.touch
+				d.openWorkLocation()
+				d.locationPage.Set("skill")
+				win := &testUpdateWindow{updates: make(chan func(), 16)}
+				d.window = win
+				initial := []skill.SkillInfo{{Name: "review"}, {Name: "other", Disabled: true}}
+				started, release := make(chan struct{}, 1), make(chan struct{})
+				var saved bool
+				d.client = &skillRefreshTestClient{
+					skillSettingsTestClient: skillSettingsTestClient{saveSkill: func(req runtimeprotocol.SetSkillDisabledParams) (runtime.SetDefinitionsResult, error) {
+						saved = req.Name == "review" && req.Disabled
+						return runtime.SetDefinitionsResult{}, nil
+					}},
+					refresh: func() ([]skill.SkillInfo, error) {
+						if !saved {
+							return initial, nil
+						}
+						started <- struct{}{}
+						<-release
+						if fail {
+							return nil, fmt.Errorf("refresh rejected")
+						}
+						// 服务端返回更新后的另一份状态，界面仍以查询结果为准。
+						return []skill.SkillInfo{{Name: "review"}, {Name: "other", Disabled: true}}, nil
+					},
+				}
+				tt := ui.NewTester(func() { d.applyAppearance(); d.workLocationDialog() }, viewport.width, 820)
+				defer tt.Close()
+				flush := func() { d.tasks.Wait(); win.dispatch(); tt.Advance(time.Second) }
+				flush()
+				label := fmt.Sprintf(d.t("skill.enable"), "review")
+				if err := tt.Click(label); err != nil {
+					t.Fatal(err)
+				}
+				d.tasks.Wait()
+				win.dispatch()
+				waitBrowserValue(t, started)
+				openAgain := func() {
+					d.locationOpen.Set(false)
+					tt.Advance(time.Second)
+					client := d.client
+					d.client = nil
+					d.openWorkLocation()
+					d.client = client
+					d.locationPage.Set("skill")
+					tt.Advance(time.Second)
+				}
+				assertSwitch := func(stage string, checked bool) {
+					sw, found := tt.AccessByRole(ui.RoleSwitch, label)
+					t.Logf("%s: found=%t checked=%t want=%t", stage, found, sw.Checked, checked)
+					if !found || sw.Checked != checked {
+						t.Errorf("%s: reopened switch has wrong state", stage)
+					}
+				}
+				openAgain()
+				assertSwitch("refresh blocked", false)
+				if initial[0].Disabled {
+					t.Error("save changed the client response's backing slice")
+				}
+				close(release)
+				flush()
+				openAgain()
+				assertSwitch("refresh finished", !fail)
+			})
+		}
+	}
+}
+
+type skillRefreshTestClient struct {
+	skillSettingsTestClient
+	refresh func() ([]skill.SkillInfo, error)
+}
+
+func (c *skillRefreshTestClient) GetSkills(context.Context, *runtimeclient.GetSkillsRequest) ([]skill.SkillInfo, error) {
+	return c.refresh()
+}

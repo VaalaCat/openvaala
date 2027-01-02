@@ -885,7 +885,7 @@ func (d *Desktop) skillsSettingsView() {
 			on := ui.NewSignal(!info.Disabled)
 			kit.FormRow(kit.FormRowOpt{Title: info.Name, Description: info.Description, Open: func() { d.settingsItem, d.settingsItemOpen = i, true; d.settingsChanged.Notify() }, Switch: on, SwitchLabel: fmt.Sprintf(d.t("skill.enable"), info.Name), Disabled: func() bool {
 				return d.settingsLoading || d.settingsError != nil || d.client == nil || d.serverConnection.skillSaving
-			}}).OnChange(func() { d.setSkillDisabled(info, !on.Peek()) })
+			}}).OnChange(func() { d.setSkillDisabled(info, !on.Peek(), nil) })
 		}
 
 	})
@@ -937,7 +937,7 @@ func (d *Desktop) loadHooksOrSkills(page string) {
 }
 
 // setSkillDisabled 保存即时开关，详情入口不写配置。
-func (d *Desktop) setSkillDisabled(info skill.SkillInfo, disabled bool) {
+func (d *Desktop) setSkillDisabled(info skill.SkillInfo, disabled bool, onError func(error)) {
 	server := d.serverConnection
 	// 2. 每台服务器一次保存一个开关，回执在窗口线程处理。
 	server.skillSaving = true
@@ -948,18 +948,34 @@ func (d *Desktop) setSkillDisabled(info skill.SkillInfo, disabled bool) {
 		d.window.Update(func() {
 			defer d.settingsChanged.Notify()
 			server.skillSaving = false
-			if d.closed || server != d.serverConnection {
+			if d.closed {
 				return
 			}
 			if err != nil {
-				d.showFailure(err)
+				if onError != nil {
+					onError(err)
+				} else {
+					d.showFailure(err)
+				}
 				return
 			}
-			// 3. 清理前台服务器的目录，重读设置页和已请求的输入补全。
+			if server != d.serverConnection {
+				return
+			}
+			// 3. 刷新当前管理目录和已请求的输入补全。
 			conversationID := d.workspace.record.ID
 			completionKey := getSkillCatalogKey(conversationID, d.newAgent, d.newExecutor, d.newDirectory)
+			managementKey := skillCatalogKey{ConversationID: conversationID, IncludeDisabled: true}
+			management := d.skillCatalogs[managementKey]
 			reloadCompletion := d.skillCatalogs[completionKey] != nil
 			clear(d.skillCatalogs)
+			if management != nil {
+				skills := slices.Clone(management.Skills)
+				if i := slices.IndexFunc(skills, func(item skill.SkillInfo) bool { return item.Name == info.Name }); i >= 0 {
+					skills[i].Disabled = disabled
+				}
+				d.refreshSkillCatalog(managementKey, skills)
+			}
 			if reloadCompletion {
 				d.loadSkillCatalog(completionKey)
 			}
